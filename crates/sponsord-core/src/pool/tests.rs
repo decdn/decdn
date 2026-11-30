@@ -6,7 +6,7 @@ use super::*;
 async fn a_malformed_rpc_url_stays_out_of_the_error() {
     let err = ChainPool::connect(
         "htt p://rpc.example/v2/SECRET-API-KEY",
-        Address::ZERO,
+        deployment(),
         PrivateKeySigner::random(),
     )
     .await
@@ -28,20 +28,44 @@ async fn an_unreachable_rpc_url_stays_out_of_the_error() {
         .port();
     let err = ChainPool::connect(
         &format!("http://127.0.0.1:{port}/v3/SECRET-API-KEY"),
-        Address::ZERO,
+        deployment(),
         PrivateKeySigner::random(),
     )
     .await
     .err()
     .unwrap();
     let err = format!("{err:#}");
-    assert!(err.contains("usdc()"), "{err}");
+    assert!(err.contains("eth_chainId"), "{err}");
     assert!(
         err.contains("tcp connect error"),
         "the cause is kept: {err}"
     );
     assert!(!err.contains("SECRET-API-KEY"), "{err}");
     assert!(!err.contains(&format!(":{port}")), "{err}");
+}
+
+/// An RPC that serves another chain fails the connect before any pool read,
+/// naming the configured and the served chain id.
+#[tokio::test]
+async fn an_rpc_on_another_chain_fails_the_connect() {
+    let stub = decdn_incentive::test_rpc::GasStub::spawn(21_000)
+        .await
+        .unwrap();
+    let err = ChainPool::connect(stub.url(), deployment(), PrivateKeySigner::random())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("chain_id is 421614"), "{err}");
+    assert!(err.contains("serves chain 1"), "{err}");
+}
+
+/// A deployment on chain 421614, which no stub serves.
+const fn deployment() -> Deployment {
+    Deployment {
+        chain_id: 421_614,
+        payment_pool: Address::ZERO,
+    }
 }
 
 /// One link of a hand-built error chain.
@@ -142,7 +166,7 @@ async fn no_chain_pool_error_names_the_rpc_url() {
     let url = format!("http://127.0.0.1:{port}/v3/SECRET-API-KEY");
     let signer = PrivateKeySigner::random();
     let owner = signer.address();
-    let provider = treasury_provider(url.parse().unwrap(), signer);
+    let provider = treasury_provider(url.parse().unwrap(), 1, signer);
     let pool = ChainPool {
         contract: PaymentPool::new(Address::ZERO, provider.clone()),
         provider,
@@ -191,7 +215,7 @@ async fn treasury_provider_marks_a_failed_send_request() {
         max_priority_fee_per_gas: Some(1),
         ..Default::default()
     };
-    let provider = treasury_provider("http://127.0.0.1:1".parse().unwrap(), signer);
+    let provider = treasury_provider("http://127.0.0.1:1".parse().unwrap(), 1, signer);
     let err = provider.send_transaction(request).await.unwrap_err();
     assert!(
         decdn_incentive::tx::SendLegFailure::from_transport_error(&err).is_some(),
@@ -218,7 +242,7 @@ async fn treasury_provider_sends_an_estimate_with_headroom() {
         max_priority_fee_per_gas: Some(1),
         ..Default::default()
     };
-    let provider = treasury_provider(stub.url().parse().unwrap(), signer);
+    let provider = treasury_provider(stub.url().parse().unwrap(), 1, signer);
     let _pending = provider.send_transaction(request).await.unwrap();
     assert_eq!(
         stub.sent_gas_limits(),

@@ -123,7 +123,7 @@ fn invalid_rpc_url_is_redacted_from_both_builders() {
     let url = "not a url/SECRETKEY123";
     let errors = [
         build_read_provider(url).err().unwrap(),
-        build_provider(url, &PrivateKeySigner::random())
+        build_provider(url, 1, &PrivateKeySigner::random())
             .err()
             .unwrap(),
     ];
@@ -158,7 +158,7 @@ fn specified_request(signer: &PrivateKeySigner) -> alloy::rpc::types::Transactio
 #[tokio::test]
 async fn wallet_builder_marks_a_failed_send_request() {
     let signer = PrivateKeySigner::random();
-    let provider = build_provider("http://127.0.0.1:1", &signer).unwrap();
+    let provider = build_provider("http://127.0.0.1:1", 1, &signer).unwrap();
     let err = provider
         .send_transaction(specified_request(&signer))
         .await
@@ -180,7 +180,7 @@ async fn wallet_builder_sends_an_estimate_with_headroom() {
         .await
         .unwrap();
     let signer = PrivateKeySigner::random();
-    let provider = build_provider(stub.url(), &signer).unwrap();
+    let provider = build_provider(stub.url(), 1, &signer).unwrap();
     let request = alloy::rpc::types::TransactionRequest {
         gas: None,
         ..specified_request(&signer)
@@ -205,5 +205,39 @@ fn read_builder_works_with_no_provider_installed() {
 /// [`read_builder_works_with_no_provider_installed`].
 #[test]
 fn wallet_builder_works_with_no_provider_installed() {
-    assert!(build_provider("https://rpc.example", &PrivateKeySigner::random()).is_ok());
+    assert!(build_provider("https://rpc.example", 1, &PrivateKeySigner::random()).is_ok());
+}
+
+/// The wallet-filled builder signs for the chain it is given, whatever the
+/// RPC serves: the stub serves chain 1, and the transaction names 42.
+#[tokio::test]
+async fn wallet_builder_signs_for_the_given_chain() {
+    let stub = decdn_incentive::test_rpc::GasStub::spawn(21_000)
+        .await
+        .unwrap();
+    let signer = PrivateKeySigner::random();
+    let provider = build_provider(stub.url(), 42, &signer).unwrap();
+    let request = alloy::rpc::types::TransactionRequest {
+        chain_id: None,
+        ..specified_request(&signer)
+    };
+    let _pending = provider.send_transaction(request).await.unwrap();
+    assert_eq!(stub.sent_chain_ids(), vec![Some(42)]);
+}
+
+/// `ensure_chain_id` names the configured and the served chain id when they
+/// differ, and passes when they match.
+#[tokio::test]
+async fn ensure_chain_id_names_both_ids_on_a_mismatch() {
+    let stub = decdn_incentive::test_rpc::GasStub::spawn(21_000)
+        .await
+        .unwrap();
+    ensure_chain_id(stub.url(), 1, "test chain").await.unwrap();
+    let err = ensure_chain_id(stub.url(), 421_614, "test chain")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("test chain"), "{err}");
+    assert!(err.contains("chain_id is 421614"), "{err}");
+    assert!(err.contains("serves chain 1"), "{err}");
 }

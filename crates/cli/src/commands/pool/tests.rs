@@ -853,7 +853,7 @@ fn an_unopened_pool_is_diagnosed_as_missing_not_as_a_wrong_keystore() {
 #[tokio::test]
 async fn an_unreachable_rpc_warns_and_still_issues() {
     let signer = PrivateKeySigner::random();
-    let rpc = provider::build_provider("http://127.0.0.1:1", &signer)
+    let rpc = provider::build_provider("http://127.0.0.1:1", 1, &signer)
         .expect("a well-formed URL builds a provider without dialing");
     let contract = PaymentPool::new(Address::ZERO, rpc);
     let owner = signer.address();

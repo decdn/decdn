@@ -105,7 +105,11 @@ impl Sponsor {
     where
         S: Signer + TxSigner<Signature> + Clone + Send + Sync + 'static,
     {
-        let pool = ChainPool::connect(&chain.rpc_url, chain.payment_pool, signer.clone()).await?;
+        let deployment = decdn_incentive::Deployment {
+            chain_id: chain.chain_id,
+            payment_pool: chain.payment_pool,
+        };
+        let pool = ChainPool::connect(&chain.rpc_url, deployment, signer.clone()).await?;
         let issuer = Issuer::new(
             signer,
             voucher_domain(chain.chain_id, chain.payment_pool),

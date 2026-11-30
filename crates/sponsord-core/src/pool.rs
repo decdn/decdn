@@ -16,6 +16,7 @@ use decdn_client::buyer_pool::{
     AllowanceShortfall, PoolNotOpen, TopUpUnconfirmed, ensure_allowance, top_up,
 };
 use decdn_common::redact::strip_urls;
+use decdn_incentive::Deployment;
 use decdn_incentive::payment_pool::PaymentPool;
 use sponsord_api::MicroUsdc;
 
@@ -100,7 +101,8 @@ pub enum TxState {
     Unknown,
 }
 
-/// A provider that sends as `signer` over `url`. Each transaction's nonce is
+/// A provider that sends as `signer` over `url`, signing every transaction
+/// for chain `chain_id` whatever the RPC reports. Each transaction's nonce is
 /// the node's pending count for the treasury, read when it is sent, rather
 /// than alloy's default cached count, which never re-syncs: after a dropped
 /// transaction it would leave every later one queued behind the unused
@@ -111,7 +113,11 @@ pub enum TxState {
 /// unconfirmed, one whose chain reads failed is not. Its gas filler sends an
 /// estimate with headroom on top, so a call whose path costs more in the
 /// block it mines in than at the estimate still fits (#2730).
-fn treasury_provider<S>(url: alloy::transports::http::reqwest::Url, signer: S) -> DynProvider
+fn treasury_provider<S>(
+    url: alloy::transports::http::reqwest::Url,
+    chain_id: u64,
+    signer: S,
+) -> DynProvider
 where
     S: TxSigner<Signature> + Send + Sync + 'static,
 {
@@ -122,7 +128,7 @@ where
         .layer(decdn_incentive::tx::SendLegLayer)
         .filler(decdn_incentive::tx::GasHeadroomFiller::default())
         .with_simple_nonce_management()
-        .fetch_chain_id()
+        .with_chain_id(chain_id)
         .wallet(EthereumWallet::new(signer))
         .connect_http(url)
         .erased()
@@ -216,17 +222,27 @@ impl std::fmt::Debug for ChainPool {
 }
 
 impl ChainPool {
-    /// Connect to the `PaymentPool` at `payment_pool` over `rpc_url`, sending
-    /// transactions as `signer`, and read its settlement token (the
-    /// contract's immutable `usdc()`).
+    /// Connect to the `PaymentPool` of `deployment` over `rpc_url`, sending
+    /// transactions as `signer` for the deployment's chain, and read its
+    /// settlement token (the contract's immutable `usdc()`). It first checks
+    /// that `rpc_url` serves that chain.
     ///
     /// # Errors
     ///
-    /// A malformed `rpc_url`, or the `usdc()` read fails.
-    pub async fn connect<S>(rpc_url: &str, payment_pool: Address, signer: S) -> anyhow::Result<Self>
+    /// A malformed `rpc_url`, an `rpc_url` that serves another chain, or the
+    /// chain id or `usdc()` read fails.
+    pub async fn connect<S>(
+        rpc_url: &str,
+        deployment: Deployment,
+        signer: S,
+    ) -> anyhow::Result<Self>
     where
         S: TxSigner<Signature> + Send + Sync + 'static,
     {
+        let Deployment {
+            chain_id,
+            payment_pool,
+        } = deployment;
         let owner = signer.address();
         // The URL stays out of every error `ChainPool` returns: RPC URLs often
         // carry an API key in their path or query. Here it is never formatted,
@@ -237,7 +253,13 @@ impl ChainPool {
                 rpc_url.len()
             )
         })?;
-        let provider = treasury_provider(url, signer);
+        decdn_client::provider::ensure_chain_id(
+            rpc_url,
+            chain_id,
+            format!("payment pool {}", deployment.pool_account()),
+        )
+        .await?;
+        let provider = treasury_provider(url, chain_id, signer);
         let contract = PaymentPool::new(payment_pool, provider.clone());
         let token = contract
             .usdc()

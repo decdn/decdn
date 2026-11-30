@@ -70,7 +70,8 @@ fn boot_against_a_closed_port(rust_log: Option<&str>) -> (u16, String, String) {
 fn an_unreachable_rpc_url_stays_out_of_the_exit_error() {
     let (port, stdout, stderr) = boot_against_a_closed_port(None);
     assert!(stderr.starts_with("Error: "), "{stderr}");
-    assert!(stderr.contains("usdc()"), "{stderr}");
+    // The boot's first chain read is the RPC's chain id.
+    assert!(stderr.contains("eth_chainId"), "{stderr}");
     assert!(
         stderr.contains("tcp connect error"),
         "the cause is kept: {stderr}"

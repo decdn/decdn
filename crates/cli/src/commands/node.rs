@@ -1640,7 +1640,7 @@ async fn rank_by_open(
     };
     let contract = decdn_incentive::payment_pool::PaymentPool::new(
         placeholder_pool.payment_pool,
-        decdn_client::provider::build_provider(&governance.rpc_url, &signer)?,
+        decdn_client::provider::build_provider(&governance.rpc_url, governance.chain_id, &signer)?,
     );
     let voucher_dom = placeholder_pool.voucher_domain();
     // A known pool: the context reads no chain to name one. No node reads it,

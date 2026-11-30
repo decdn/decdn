@@ -153,6 +153,31 @@ fn resolve_chain(args: &cli::PoolChainArgs, file: &FileConfig) -> anyhow::Result
     resolve_chain_for(args, file, first)
 }
 
+/// [`resolve_chain`], once its `rpc_url` is checked to serve its chain: the
+/// start of every `pool` command that reads or writes the chain, before it
+/// unlocks a keystore.
+async fn resolve_verified_chain(
+    args: &cli::PoolChainArgs,
+    file: &FileConfig,
+) -> anyhow::Result<Resolved> {
+    let chain = resolve_chain(args, file)?;
+    verify_pool_rpc(&chain.rpc_url, chain.deployment()).await?;
+    Ok(chain)
+}
+
+/// Fail unless `rpc_url` serves the chain of `deployment`.
+async fn verify_pool_rpc(rpc_url: &str, deployment: Deployment) -> anyhow::Result<()> {
+    provider::ensure_chain_id(
+        rpc_url,
+        deployment.chain_id,
+        format!(
+            "payment pool {} (blockchain.payment_chains)",
+            deployment.pool_account()
+        ),
+    )
+    .await
+}
+
 /// Buyer signer for the on-chain `pool` commands (vouchers +
 /// open/top-up/close/reclaim txs). Password from `KEYSTORE_PASSWORD_ENV`, else
 /// `--keystore-password-file`, else TTY.
@@ -197,10 +222,10 @@ async fn open(args: &cli::PoolOpenArgs, config_path: Option<&Path>) -> anyhow::R
     // not a degraded outcome, and the answer depends only on the data dir.
     let data_dir = resolve_data_dir(args.chain.data_dir.clone(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "open a pool")?;
-    let chain = resolve_chain(&args.chain, &file)?;
+    let chain = resolve_verified_chain(&args.chain, &file).await?;
     let signer = Arc::new(load_buyer_signer(&chain)?);
     let owner = signer.address();
-    let rpc = provider::build_provider(&chain.rpc_url, &signer)?;
+    let rpc = provider::build_provider(&chain.rpc_url, chain.chain_id, &signer)?;
     let contract = PaymentPool::new(chain.payment_pool, rpc.clone());
     let deployment = chain.deployment();
 
@@ -305,11 +330,11 @@ async fn top_up_cmd(args: &cli::PoolTopUpArgs, config_path: Option<&Path>) -> an
     let file = load_file_config(config_path)?;
     let data_dir = resolve_data_dir(args.chain.data_dir.clone(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "top up a pool")?;
-    let chain = resolve_chain(&args.chain, &file)?;
     let pool_id = parse_pool_id(&args.pool_id)?;
+    let chain = resolve_verified_chain(&args.chain, &file).await?;
     let signer = Arc::new(load_buyer_signer(&chain)?);
     let owner = signer.address();
-    let rpc = provider::build_provider(&chain.rpc_url, &signer)?;
+    let rpc = provider::build_provider(&chain.rpc_url, chain.chain_id, &signer)?;
     let contract = PaymentPool::new(chain.payment_pool, rpc.clone());
 
     let pool = contract
@@ -1177,13 +1202,13 @@ async fn close(args: &cli::PoolCloseArgs, config_path: Option<&Path>) -> anyhow:
         // dir it would close the pool the daemon is paying from right now.
         store_owner.refuse_sweep("close")?;
     }
-    let chain = resolve_chain(&args.chain, &file)?;
+    let chain = resolve_verified_chain(&args.chain, &file).await?;
     let store = store_owner.open_for_write()?;
     let buyer_db = node_buyer_db(&chain.data_dir);
     let books = LocalBookkeeping::new(store.as_ref(), &buyer_db, chain.deployment());
     let signer = Arc::new(load_buyer_signer(&chain)?);
     let owner = signer.address();
-    let rpc = provider::build_provider(&chain.rpc_url, &signer)?;
+    let rpc = provider::build_provider(&chain.rpc_url, chain.chain_id, &signer)?;
     let contract = PaymentPool::new(chain.payment_pool, rpc);
 
     let Some(pool_id) = target else {
@@ -1303,7 +1328,7 @@ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> any
     if target.is_none() {
         store_owner.refuse_sweep("reclaim")?;
     }
-    let chain = resolve_chain(&args.chain, &file)?;
+    let chain = resolve_verified_chain(&args.chain, &file).await?;
     let deployment = chain.deployment();
     if let Some(pool_id) = target {
         // `getPool` and the head block are reads, so they run on a wallet-free
@@ -1346,7 +1371,7 @@ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> any
     let books = LocalBookkeeping::new(store.as_ref(), &buyer_db, deployment);
     let signer = Arc::new(load_buyer_signer(&chain)?);
     let owner = signer.address();
-    let rpc = provider::build_provider(&chain.rpc_url, &signer)?;
+    let rpc = provider::build_provider(&chain.rpc_url, chain.chain_id, &signer)?;
     let contract = PaymentPool::new(chain.payment_pool, rpc);
 
     let Some(pool_id) = target else {
@@ -1638,13 +1663,23 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     // against the pool's real owner at redemption. A read that *succeeded* and
     // disagrees is different evidence entirely, and fails: see
     // `ensure_on_chain_owner`.
-    match provider::build_provider(&chain.rpc_url, &owner_signer) {
+    // An RPC that answers for another chain is evidence too: the owner read
+    // there would look at some other contract, so it fails like a mismatched
+    // owner.
+    let served = tokio::time::timeout(HEAD_READ_TIMEOUT, provider::served_chain_id(&chain.rpc_url))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {HEAD_READ_TIMEOUT:?}")));
+    match served.and_then(|served| {
+        provider::chain_id_matches(chain.chain_id, served, &chain.deployment().pool_account())?;
+        provider::build_provider(&chain.rpc_url, chain.chain_id, &owner_signer)
+    }) {
         Ok(rpc) => {
             let contract = PaymentPool::new(chain.payment_pool, rpc);
             ensure_on_chain_owner(&contract, pool_id, owner).await?;
         }
+        Err(e) if e.is::<provider::ChainMismatch>() => return Err(e),
         Err(e) => eprintln!(
-            "warning: could not build an RPC provider to check the on-chain owner of pool \
+            "warning: could not reach the RPC to check the on-chain owner of pool \
              {pool_id} ({}); issuing anyway — the node verifies the owner signature at redemption",
             sanitize_err_chain(&e)
         ),
@@ -1836,6 +1871,9 @@ async fn list_all(
     let first = targets
         .first()
         .context("no payment pool configured (pass --pool)")?;
+    for target in &targets {
+        verify_pool_rpc(&target.rpc_url, target.deployment).await?;
+    }
     let signer = Arc::new(load_buyer_signer(&resolve_chain_for(
         &args.chain,
         &file,
@@ -1847,7 +1885,7 @@ async fn list_all(
     // One block per `PaymentPool` contract, in configured order.
     let mut blocks = Vec::with_capacity(targets.len());
     for target in &targets {
-        let rpc = provider::build_provider(&target.rpc_url, &signer)?;
+        let rpc = provider::build_provider(&target.rpc_url, target.deployment.chain_id, &signer)?;
         let contract = PaymentPool::new(target.deployment.payment_pool, rpc);
         let ids = enumerate_owned_pools(&contract, owner).await?;
         let now = chain_ctx::head_timestamp(contract.provider()).await?;

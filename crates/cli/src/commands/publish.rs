@@ -27,7 +27,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use alloy::primitives::{Address, B256, Bytes, U256};
-use alloy::providers::{Provider, ProviderBuilder};
+use alloy::providers::Provider;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
@@ -110,9 +110,15 @@ async fn signer_and_provider(
     resolved: &ResolvedPublish,
     chain: &cli::PublishChainArgs,
 ) -> anyhow::Result<(PrivateKeySigner, impl Provider + Clone)> {
-    preflight_chain_id(&resolved.rpc_url, resolved.chain_id).await?;
+    decdn_client::provider::ensure_chain_id(
+        &resolved.rpc_url,
+        resolved.chain_id,
+        "--chain-id/config (--rpc-url)",
+    )
+    .await?;
     let signer = chain_ctx::load_operator_signer(&chain.common, &resolved.keystore).await?;
-    let provider = decdn_client::provider::build_provider(&resolved.rpc_url, &signer)?;
+    let provider =
+        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
     Ok((signer, provider))
 }
 
@@ -129,45 +135,6 @@ fn ensure_unique_operators(ops: &[Address]) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Fail if the RPC reports a different chain id than the resolved one, so a
-/// mis-pointed `--rpc-url` cannot submit to the wrong network. Pure so it is
-/// unit-testable; [`ensure_rpc_chain_id`] does the single network read.
-fn chain_id_guard(expected: u64, rpc: u64) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        expected == rpc,
-        "chain id mismatch: --chain-id/config expects {expected} but the RPC reports {rpc} \
-         (check --rpc-url points at the right network, or pass --chain-id {rpc})",
-    );
-    Ok(())
-}
-
-/// Read the RPC's chain id and enforce it matches `expected` before submitting.
-async fn ensure_rpc_chain_id<P: alloy::providers::Provider>(
-    provider: &P,
-    expected: u64,
-) -> anyhow::Result<()> {
-    let rpc = provider
-        .get_chain_id()
-        .await
-        .context("failed to read chainId from the RPC (is --rpc-url reachable?)")?;
-    chain_id_guard(expected, rpc)
-}
-
-/// Verify the RPC network matches `expected` using a read-only (wallet-less)
-/// provider, *before* any keystore decryption — so a mis-pointed `--rpc-url`
-/// fails fast without an interactive password prompt or the scrypt KDF. The
-/// `rpc_url` value is never echoed into the parse error (it commonly carries an
-/// API key), matching [`decdn_client::provider::build_provider`].
-async fn preflight_chain_id(rpc_url: &str, expected: u64) -> anyhow::Result<()> {
-    let provider = ProviderBuilder::new().connect_http(rpc_url.parse().with_context(|| {
-        format!(
-            "rpc_url is not a valid URL (<redacted>, {} chars)",
-            rpc_url.len()
-        )
-    })?);
-    ensure_rpc_chain_id(&provider, expected).await
 }
 
 // -------------------------------------------------------------------------

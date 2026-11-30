@@ -16,7 +16,8 @@ pub(crate) fn first_pass(
 }
 
 /// A chain config whose governance chain and one payment pool share
-/// `rpc_url` and `chain_id`.
+/// `rpc_url` and `chain_id`. It counts as verified, so an entry point reads
+/// no chain id from `rpc_url`.
 pub(crate) fn one_chain(
     rpc_url: String,
     chain_id: u64,
@@ -36,5 +37,8 @@ pub(crate) fn one_chain(
                 payment_pool,
             },
         }],
+        verified: super::Verified(std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(
+            (),
+        )))),
     }
 }

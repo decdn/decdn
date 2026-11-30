@@ -1,5 +1,5 @@
 //! An HTTP JSON-RPC stub that answers a gas estimate and records the gas
-//! limit of every transaction sent to it.
+//! limit and chain id of every transaction sent to it.
 //!
 //! The provider builders take a URL, not a transport, so a test that checks
 //! what a builder puts on the wire needs a real HTTP endpoint. [`GasStub`]
@@ -23,12 +23,12 @@ use super::SCRIPTED_TX;
 /// estimate it was spawned with, `eth_chainId` with 1,
 /// `eth_getTransactionCount` with 0, and the fee reads with 1 wei. It answers
 /// `eth_sendRawTransaction` with [`SCRIPTED_TX`] and records the transaction's
-/// gas limit. Every other method gets a "method not found" error. The server
+/// gas limit and chain id. Every other method gets a "method not found" error. The server
 /// stops when the stub drops.
 #[derive(Debug)]
 pub struct GasStub {
     url: String,
-    sent: Arc<Mutex<Vec<u64>>>,
+    sent: Arc<Mutex<Vec<TxEnvelope>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -56,6 +56,17 @@ impl GasStub {
     /// The gas limit of each transaction sent so far, in arrival order.
     #[must_use]
     pub fn sent_gas_limits(&self) -> Vec<u64> {
+        self.sent().iter().map(Transaction::gas_limit).collect()
+    }
+
+    /// The chain id each transaction sent so far was signed for, in arrival
+    /// order.
+    #[must_use]
+    pub fn sent_chain_ids(&self) -> Vec<Option<u64>> {
+        self.sent().iter().map(Transaction::chain_id).collect()
+    }
+
+    fn sent(&self) -> Vec<TxEnvelope> {
         self.sent
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -69,14 +80,14 @@ impl Drop for GasStub {
     }
 }
 
-async fn accept(listener: TcpListener, estimate: u64, sent: Arc<Mutex<Vec<u64>>>) {
+async fn accept(listener: TcpListener, estimate: u64, sent: Arc<Mutex<Vec<TxEnvelope>>>) {
     while let Ok((stream, _)) = listener.accept().await {
         tokio::spawn(serve(stream, estimate, Arc::clone(&sent)));
     }
 }
 
 /// Serve HTTP/1.1 requests on one keep-alive connection until it closes.
-async fn serve(stream: TcpStream, estimate: u64, sent: Arc<Mutex<Vec<u64>>>) {
+async fn serve(stream: TcpStream, estimate: u64, sent: Arc<Mutex<Vec<TxEnvelope>>>) {
     let mut reader = BufReader::new(stream);
     loop {
         let mut content_length = 0;
@@ -128,30 +139,27 @@ async fn serve(stream: TcpStream, estimate: u64, sent: Arc<Mutex<Vec<u64>>>) {
     }
 }
 
-fn answer(call: &Value, estimate: u64, sent: &Mutex<Vec<u64>>) -> Value {
+fn answer(call: &Value, estimate: u64, sent: &Mutex<Vec<TxEnvelope>>) -> Value {
     let id = call.get("id").cloned().unwrap_or(Value::Null);
     let result = match call.get("method").and_then(Value::as_str) {
         Some("eth_estimateGas") => json!(format!("{estimate:#x}")),
         Some("eth_chainId" | "eth_gasPrice" | "eth_maxPriorityFeePerGas") => json!("0x1"),
         Some("eth_getTransactionCount") => json!("0x0"),
         Some("eth_sendRawTransaction") => {
-            let limit = call
+            let tx = call
                 .get("params")
                 .and_then(|params| params.get(0))
                 .and_then(Value::as_str)
                 .and_then(|raw| hex::decode(raw).ok())
-                .and_then(|bytes| TxEnvelope::decode_2718(&mut bytes.as_slice()).ok())
-                .map(|tx| tx.gas_limit());
-            let Some(limit) = limit else {
+                .and_then(|bytes| TxEnvelope::decode_2718(&mut bytes.as_slice()).ok());
+            let Some(tx) = tx else {
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32602, "message": "undecodable transaction" },
                 });
             };
-            sent.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(limit);
+            sent.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
             json!(SCRIPTED_TX)
         }
         _ => {

@@ -321,8 +321,9 @@ async fn sweep_pool(
     dry_run: bool,
 ) -> anyhow::Result<SweepLine> {
     let account = pool.deployment.pool_account().to_string();
-    let provider = decdn_client::provider::build_provider(&pool.rpc_url, signer)?;
-    ensure_chain(&provider, pool.deployment.chain_id, &account).await?;
+    let chain_id = pool.deployment.chain_id;
+    decdn_client::provider::ensure_chain_id(&pool.rpc_url, chain_id, &account).await?;
+    let provider = decdn_client::provider::build_provider(&pool.rpc_url, chain_id, signer)?;
     let contract = PaymentPool::new(pool.deployment.payment_pool, &provider);
     let mut pending = Vec::with_capacity(operators.len());
     for &operator in operators {
@@ -406,17 +407,6 @@ fn chain_pools(
         .into_iter()
         .map(|target| target.pool)
         .collect())
-}
-
-/// Fail unless `provider` serves `chain_id`.
-async fn ensure_chain<P: Provider>(provider: &P, chain_id: u64, what: &str) -> anyhow::Result<()> {
-    let served = bounded("eth_chainId", provider.get_chain_id()).await?;
-    anyhow::ensure!(
-        served == chain_id,
-        "the RPC serves chain {served}, but {what} is on chain {chain_id}; pass the RPC of chain \
-         {chain_id}"
-    );
-    Ok(())
 }
 
 /// Print `lines` as one JSON array, or one text line each.
@@ -549,8 +539,14 @@ pub async fn receive_sweeps(
         return Ok(());
     }
 
-    let governance = decdn_client::provider::build_provider(&governance_rpc, &signer)?;
-    ensure_chain(&governance, governance_chain_id, "the governance chain").await?;
+    decdn_client::provider::ensure_chain_id(
+        &governance_rpc,
+        governance_chain_id,
+        "the governance chain",
+    )
+    .await?;
+    let governance =
+        decdn_client::provider::build_provider(&governance_rpc, governance_chain_id, &signer)?;
     let client = iris::client()?;
     let lines = receive_all(
         &sweeps,
@@ -619,8 +615,9 @@ async fn find_sweeps(
     for target in scan_targets(select, from_block, file)? {
         let deployment = target.pool.deployment;
         let pool = deployment.pool_account().to_string();
+        decdn_client::provider::ensure_chain_id(&target.pool.rpc_url, deployment.chain_id, &pool)
+            .await?;
         let provider = decdn_client::provider::build_read_provider(&target.pool.rpc_url)?;
-        ensure_chain(&provider, deployment.chain_id, &pool).await?;
         let head = bounded("eth_blockNumber", provider.get_block_number()).await?;
         eprintln!(
             "scanning pool {} on chain {} for {operator}'s Swept events over blocks {}..={head}",

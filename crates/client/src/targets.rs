@@ -1700,6 +1700,7 @@ pub async fn resolve_target_node(
         return Ok(open_pinned(chain, relays.first().cloned(), pinned, hash, open).await);
     }
 
+    chain.verify().await?;
     let capacity_bond = chain.governance.capacity_bond;
     // `--timeout-ms` bounds the registry read (#1349). Nothing did before: its
     // retry schedule alone can burn 36 s, so `decdn get --timeout-ms 5000`

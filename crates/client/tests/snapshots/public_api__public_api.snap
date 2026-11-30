@@ -396,8 +396,18 @@ pub const decdn_client::payer_window::DEFAULT_PAY_AHEAD_CAP_MICRO_USDC: u64
 pub const decdn_client::payer_window::DEFAULT_PAY_AHEAD_DIVISOR: u64
 pub const decdn_client::payer_window::WINDOW_FLOOR_BYTES: u64
 pub mod decdn_client::provider
-pub fn decdn_client::provider::build_provider(&str, &alloy_signer_local::PrivateKeySigner) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
+pub struct decdn_client::provider::ChainMismatch
+pub decdn_client::provider::ChainMismatch::expected: u64
+pub decdn_client::provider::ChainMismatch::served: u64
+pub decdn_client::provider::ChainMismatch::what: alloc::string::String
+impl core::error::Error for decdn_client::provider::ChainMismatch
+impl core::fmt::Display for decdn_client::provider::ChainMismatch
+pub fn decdn_client::provider::ChainMismatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn decdn_client::provider::build_provider(&str, u64, &alloy_signer_local::PrivateKeySigner) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
 pub fn decdn_client::provider::build_read_provider(&str) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
+pub fn decdn_client::provider::chain_id_matches(u64, u64, &impl core::fmt::Display) -> anyhow::Result<()>
+pub async fn decdn_client::provider::ensure_chain_id(&str, u64, impl core::fmt::Display) -> anyhow::Result<()>
+pub async fn decdn_client::provider::served_chain_id(&str) -> anyhow::Result<u64>
 pub mod decdn_client::quote
 #[non_exhaustive] pub struct decdn_client::quote::Census
 pub decdn_client::quote::Census::hashes: alloc::vec::Vec<decdn_client::quote::HashCensus>
@@ -591,6 +601,7 @@ pub fn decdn_client::session::ChainConfig::deployments(&self) -> alloc::vec::Vec
 pub fn decdn_client::session::ChainConfig::first_pool(&self) -> anyhow::Result<&decdn_client::session::PaymentPoolChain>
 pub fn decdn_client::session::ChainConfig::new(decdn_client::session::GovernanceChain, alloc::vec::Vec<decdn_client::session::PaymentPoolChain>) -> anyhow::Result<Self>
 pub fn decdn_client::session::ChainConfig::pool(&self, decdn_incentive::deployment::Deployment) -> core::option::Option<&decdn_client::session::PaymentPoolChain>
+pub async fn decdn_client::session::ChainConfig::verify(&self) -> anyhow::Result<()>
 pub struct decdn_client::session::DepositPolicy
 pub decdn_client::session::DepositPolicy::adoption: decdn_client::session::ChainAdoption
 pub decdn_client::session::DepositPolicy::max_approve: bool

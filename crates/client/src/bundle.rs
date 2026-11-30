@@ -599,6 +599,7 @@ pub async fn select_nodes(
             selection: Selection::Pinned(pinned),
         });
     }
+    chain.verify().await?;
     Ok(NodeSelection {
         selection: Selection::Registry(engine::discover_candidates(chain, site, discovery).await?),
     })
@@ -611,6 +612,7 @@ pub(crate) async fn registry_nodes(
     site: &PullSite,
     discovery: &DiscoveryOptions,
 ) -> anyhow::Result<(Vec<crate::discovery::NodeCandidate>, bool)> {
+    chain.verify().await?;
     let registry = engine::discover_candidates(chain, site, discovery).await?;
     Ok((registry.nodes, registry.outage_fallback))
 }
@@ -1115,15 +1117,17 @@ impl BundlePullerBuilder {
         self
     }
 
-    /// Build the puller: connect to the RPC endpoint and read the pool's
-    /// settlement token.
+    /// Build the puller: check that each RPC serves its configured chain
+    /// ([`ChainConfig::verify`]), connect to the RPC endpoint and read the
+    /// pool's settlement token.
     ///
     /// # Errors
     ///
-    /// The RPC URL is malformed, the capability does not decode, the buyer
-    /// store cannot read or record its lane salt (a self-owned run), or the
-    /// `PaymentPool` token read fails.
+    /// An RPC serves another chain, the RPC URL is malformed, the capability
+    /// does not decode, the buyer store cannot read or record its lane salt (a
+    /// self-owned run), or the `PaymentPool` token read fails.
     pub async fn build(self) -> anyhow::Result<BundlePuller> {
+        self.chain.verify().await?;
         // The first pass pays through the first pool of the buyer's route,
         // and pays only the nodes routed to it; each later pass pays through
         // the next pool a node is routed to (ADR 005 § Payment pool routing).
@@ -1170,7 +1174,10 @@ impl BundlePullerBuilder {
         let passes = PoolPasses::new(route);
         passes.start(deployment);
         let connect = move |pool: &PaymentPoolChain| {
-            Ok(crate::provider::build_provider(&pool.rpc_url, &signer)?.erased())
+            Ok(
+                crate::provider::build_provider(&pool.rpc_url, pool.deployment.chain_id, &signer)?
+                    .erased(),
+            )
         };
         let rpc = connect(&pool)?;
         let token = PaymentPool::new(deployment.payment_pool, rpc.clone())
