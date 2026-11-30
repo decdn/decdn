@@ -21,8 +21,12 @@
 //! requests and redirects a navigation to the other bundle's site. The
 //! browser's `Sec-Fetch-*` headers decide what may spend on a site origin
 //! (`site::may_spend`), and a site pays with the capabilities the gateway
-//! holds, as a content request does. The API paths answer on the gateway
-//! origin only.
+//! holds, as a content request does. On a loopback gateway, a top-level
+//! navigation to a site from a page on another site gets an interstitial
+//! that names the site, and the site serves nothing for that navigation.
+//! The interstitial's Continue links to its own URL, a same-origin
+//! navigation, which the site serves; a typed URL, a bookmark and the
+//! site's own links open it directly (`consent`). The API paths answer on the gateway origin only.
 //!
 //! **Capabilities.** A capability (ADR 003 § Capability delegation) lets a
 //! delegate key the gateway holds spend from a pool, so a pool owner funds a
@@ -61,6 +65,9 @@
 //! `Origin`, or a `User-Agent` that starts `Mozilla/`) gets 403. A client
 //! outside a browser sends none of these and passes. So another page can
 //! make the gateway pay only for content the browser opens as a whole page.
+//! A link on another site opens a site's pages, which spend on what they
+//! load, only once the user continues past its interstitial, and each link
+//! from another site asks again (`consent`).
 //! It answers nothing cross-origin, so a page reads no response. The gateway listens on loopback only and checks
 //! `Host` against DNS rebinding: it answers its own loopback names and
 //! well-formed site names on its port, nothing else.
@@ -123,9 +130,9 @@
 //! lookups come out of a budget per minute (`POINTER_LOOKUPS_PER_MINUTE`),
 //! so an anonymous flood of pointers costs the operator's RPC no more than
 //! that; a signer the gateway stored a pointer from before draws on a budget
-//! of its own per namespace (`KNOWN_SIGNER_LOOKUPS_PER_MINUTE`), which a
-//! stranger's keys cannot spend, so the flood does not keep a publisher from
-//! updating. A first pointer, or a new owner's, waits for the shared budget;
+//! of its own per namespace (`KNOWN_SIGNER_LOOKUPS_PER_MINUTE`), which neither
+//! a stranger's keys nor a former owner's can spend, so the flood does not
+//! keep a publisher from updating. A first pointer, or a new owner's, waits for the shared budget;
 //! limits per client belong on the proxy, which knows the client. Pointer
 //! writes run one at a time, lookup included, so a stale owner read never
 //! overtakes a fresher one. `decdn publish point` signs and sends one.
@@ -195,6 +202,7 @@ use super::fetch::{
 use super::local_http::{Body, allowed_hosts, full, host_header, json, private_dir, text, typed};
 use crate::known_chains;
 
+mod consent;
 mod delegates;
 mod metrics;
 pub(crate) mod pointer;
@@ -210,7 +218,7 @@ use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
 use scope::{Scope, SignedScope, scope_domain};
 use site::{Route, Site, SiteDomain};
-use worker::{FetchBackend, Job, PullWorker};
+use worker::{Bounds, FetchBackend, Job, PullWorker, Refused};
 
 /// The capability expiry margin nodes apply at the default redeem interval
 /// (ADR 003 § Revocation): inside it a node accepts no voucher under the
@@ -246,11 +254,22 @@ const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// frees its slot.
 const GIVE_UP_AFTER_SECS: u64 = 120;
 
-/// The most pulls that run at once; a request past it waits for a slot. Each
-/// pull stripes across up to `--max-sources` holders, so this also bounds the
-/// streams the gateway opens on one node's connection. A public gateway sees
-/// its proxy, not the client, so a per-client limit belongs on the proxy.
+/// The most pulls that run at once; a request past it waits for a slot, up to
+/// [`MAX_QUEUED_PULLS`]. Each pull stripes across up to `--max-sources`
+/// holders, so this also bounds the streams the gateway opens on one node's
+/// connection. A public gateway sees its proxy, not the client, so a
+/// per-client limit belongs on the proxy. A pull has no overall deadline and
+/// no byte-rate floor: a large blob from slow holders is a legitimate pull.
 const MAX_PULLS: usize = 16;
+
+/// The most pulls that wait for a slot while every slot runs one. A request
+/// past it is refused at once ([`busy`]). A request whose client goes away
+/// gives up its place.
+const MAX_QUEUED_PULLS: usize = 4 * MAX_PULLS;
+
+/// The seconds a client waits before it retries a request the gateway
+/// refused as busy: about the time a slot takes to turn over.
+const BUSY_RETRY_SECS: u64 = 2;
 
 /// The most parsed manifests the gateway keeps.
 const MAX_CACHED_MANIFESTS: usize = 16;
@@ -280,6 +299,12 @@ const MAX_VERDICT_TEXT: usize = 1024;
 
 /// The duplex buffer between a pull and its HTTP response.
 const PIPE_BYTES: usize = 1 << 20;
+
+/// The pull worker's bounds.
+const PULL_BOUNDS: Bounds = Bounds {
+    pulls: MAX_PULLS,
+    queued: MAX_QUEUED_PULLS,
+};
 
 /// The read size for response chunks.
 const CHUNK_BYTES: usize = 256 * 1024;
@@ -345,7 +370,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
             config_path: config_path.map(Path::to_path_buf),
             cache: cache.clone().map(CacheStores::new),
         },
-        MAX_PULLS,
+        PULL_BOUNDS,
         stall,
     )
     .await
@@ -779,7 +804,8 @@ struct Public {
     registry: Address,
     /// The owner lookups made this minute: the shared budget against
     /// [`POINTER_LOOKUPS_PER_MINUTE`], and each namespace's budget for its
-    /// known signers against [`KNOWN_SIGNER_LOOKUPS_PER_MINUTE`].
+    /// known signers against [`KNOWN_SIGNER_LOOKUPS_PER_MINUTE`], one per
+    /// (namespace, signer).
     lookups: std::sync::Mutex<Budgets>,
     /// Held from a pointer's owner lookup through its store, so two pointers
     /// for one namespace resolve in the order their owners were read, and a
@@ -810,28 +836,40 @@ impl Lookups {
     }
 }
 
-/// The lookup budgets: one shared by every stranger, one per namespace for
-/// the signers the gateway stored a pointer from before.
+/// The lookup budgets: one shared by every stranger, one per (namespace,
+/// signer) for the signers the gateway stored a pointer from before.
 #[derive(Debug, Default)]
 struct Budgets {
     shared: Lookups,
-    known: HashMap<u64, Lookups>,
+    /// The minute `known` counts.
+    minute: u64,
+    /// Each known signer's lookups this minute, keyed by namespace and
+    /// signer, so a former owner's key spends only its own budget, never the
+    /// current owner's. A signer enters it only once the gateway holds a
+    /// pointer from it, and the map clears when the minute turns, so it
+    /// holds at most the signers that wrote this minute.
+    known: HashMap<(u64, Address), Lookups>,
 }
 
 impl Public {
-    /// Take one owner lookup from this minute's budget: the namespace's own
-    /// when `known` names the namespace the signer is known on, else the
-    /// shared one. `Err` is the seconds until the minute turns and one is
-    /// free again.
-    fn take_lookup(&self, known: Option<u64>, now_secs: u64) -> Result<(), u64> {
+    /// Take one owner lookup from this minute's budget: the signer's own on
+    /// the namespace when `known` names the (namespace, signer) it is known
+    /// on, else the shared one. `Err` is the seconds until the minute turns
+    /// and one is free again.
+    fn take_lookup(&self, known: Option<(u64, Address)>, now_secs: u64) -> Result<(), u64> {
         let mut budgets = self
             .lookups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let minute = now_secs / 60;
+        if budgets.minute != minute {
+            budgets.minute = minute;
+            budgets.known.clear();
+        }
         match known {
-            Some(ns) => budgets
+            Some(key) => budgets
                 .known
-                .entry(ns)
+                .entry(key)
                 .or_default()
                 .take(KNOWN_SIGNER_LOOKUPS_PER_MINUTE, now_secs),
             None => budgets.shared.take(POINTER_LOOKUPS_PER_MINUTE, now_secs),
@@ -842,7 +880,7 @@ impl Public {
     /// spent.
     fn take_lookup_or_refuse(
         &self,
-        known: Option<u64>,
+        known: Option<(u64, Address)>,
         now_secs: u64,
     ) -> Result<(), Box<Response<Body>>> {
         self.take_lookup(known, now_secs).map_err(|retry_after| {
@@ -1022,7 +1060,19 @@ enum PullError {
     /// The blob cannot be read as a bundle manifest: it is over the manifest
     /// cap, or its bytes do not parse as one. Nothing upstream failed.
     NotManifest(anyhow::Error),
+    /// The gateway holds as many pulls as it runs and queues, or as many
+    /// manifest bytes as it buffers. A retry can succeed.
+    Busy,
     Other(anyhow::Error),
+}
+
+impl From<Refused> for PullError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Busy => Self::Busy,
+            Refused::Stopped => Self::Other(anyhow::anyhow!("the gateway is shutting down")),
+        }
+    }
 }
 
 /// How a response presents what it serves.
@@ -1208,12 +1258,15 @@ impl Gateway {
             && path == "/_status"
     }
 
-    /// The site policy on `response`.
+    /// The site policy on `response`, unless it carries its own (the
+    /// interstitial's, `consent::POLICY`).
     fn with_policy(mut response: Response<Body>) -> Response<Body> {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            header::HeaderValue::from_static(site::CONTENT_SECURITY_POLICY),
-        );
+        response
+            .headers_mut()
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(header::HeaderValue::from_static(
+                site::CONTENT_SECURITY_POLICY,
+            ));
         response
     }
 
@@ -1247,10 +1300,13 @@ impl Gateway {
         let headers = req.headers();
         // A public gateway serves anyone: the browser's headers decide
         // nothing there, and `curl` sends none.
-        if !self.public()
-            && let Err((status, why)) = site::may_spend(headers)
-        {
-            return text(status, why);
+        if !self.public() {
+            if consent::asks(headers) {
+                return consent::page(&site, &self.sites.site_host(&site));
+            }
+            if let Err((status, why)) = site::may_spend(headers) {
+                return text(status, why);
+            }
         }
         let target = req.uri().path_and_query().map_or(path, |pq| pq.as_str());
         // The pointer's own bundle, which a capability scoped to it pays for.
@@ -1348,12 +1404,13 @@ impl Gateway {
         {
             return stale_pointer(current);
         }
-        // A signer stored before was the owner once: it has the namespace's
-        // own budget. The budget is taken before the lock, so a caller past
-        // it waits on nothing. One pointer at a time from here: the owner
-        // read and the store are one step, so a read from before a transfer
-        // cannot land after one from after it.
-        let known = high_water.map(|_| ns);
+        // A signer stored before was the owner once: it has a budget of its
+        // own on the namespace, which no other signer spends. The budget is
+        // taken before the lock, so a caller past it waits on nothing. One
+        // pointer at a time from here: the owner read and the store are one
+        // step, so a read from before a transfer cannot land after one from
+        // after it.
+        let known = high_water.map(|_| (ns, signer));
         if let Err(response) = public.take_lookup_or_refuse(known, now_secs()) {
             return *response;
         }
@@ -1915,27 +1972,25 @@ impl Gateway {
         // pipe never reads as closed.
         let (writer, _reader) = tokio::io::duplex(1);
         let (done, ended) = oneshot::channel();
-        self.pulls
-            .pull(Job {
-                blob: BlobFetch {
-                    estimate: false,
-                    progress: None,
-                    hash: uri.hash,
-                    output: PathBuf::from("-"),
-                    namespace: uri.namespace,
-                    common: self.common.clone(),
-                    read_ahead: None,
-                    size_cap: None,
-                    range: None,
-                    size_only: true,
-                },
-                paying: paying.clone(),
-                writer,
-                done,
-                // A size lookup is not a pull in flight.
-                listing: Box::new(()),
-            })
-            .map_err(PullError::Other)?;
+        self.pulls.pull(Job {
+            blob: BlobFetch {
+                estimate: false,
+                progress: None,
+                hash: uri.hash,
+                output: PathBuf::from("-"),
+                namespace: uri.namespace,
+                common: self.common.clone(),
+                read_ahead: None,
+                size_cap: None,
+                range: None,
+                size_only: true,
+            },
+            paying: paying.clone(),
+            writer,
+            done,
+            // A size lookup is not a pull in flight.
+            listing: Box::new(()),
+        })?;
         match ended.await {
             Ok(Ok(())) => Ok(self.pulls.size(uri.hash).await),
             Ok(Err(e)) => Err(classify(e)),
@@ -2190,16 +2245,12 @@ impl Gateway {
     }
 
     /// `n` bytes of the manifest buffer budget ([`MANIFEST_BUFFER_BYTES`]),
-    /// or an error at once when the budget is spent.
+    /// or [`PullError::Busy`] at once when the budget is spent.
     fn manifest_buffer_bytes(&self, n: usize) -> Result<SemaphorePermit<'_>, PullError> {
         u32::try_from(n)
             .ok()
             .and_then(|n| self.manifest_buffer.try_acquire_many(n).ok())
-            .ok_or_else(|| {
-                PullError::Other(anyhow::anyhow!(
-                    "the gateway's manifest buffer is full; retry the request"
-                ))
-            })
+            .ok_or(PullError::Busy)
     }
 
     /// Pull `hash` under the manifest cap of `cap_mb` and parse it. Returns
@@ -2478,6 +2529,11 @@ impl Gateway {
     /// pull writes into a pipe the response reads from. It is listed as in
     /// flight until the worker's pull ends; the last value returned is its
     /// listing's count of delivered bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`PullError::Busy`] at once when the worker refuses the pull, or what
+    /// ends the pull before its first byte.
     async fn start_pull(
         self: &Arc<Self>,
         hash: [u8; 32],
@@ -2503,26 +2559,24 @@ impl Gateway {
         // slot shows as in flight.
         let guard = PullGuard::new(Arc::clone(self), paying, hash, namespace, range);
         let delivered = Arc::clone(&guard.delivered);
-        self.pulls
-            .pull(Job {
-                blob: BlobFetch {
-                    estimate: false,
-                    progress: None,
-                    hash,
-                    output: PathBuf::from("-"),
-                    namespace,
-                    common,
-                    read_ahead: self.public().then_some(PUBLIC_READ_AHEAD_BYTES),
-                    size_cap,
-                    range,
-                    size_only: false,
-                },
-                paying: paying.clone(),
-                writer,
-                done: done_tx,
-                listing: Box::new(guard),
-            })
-            .map_err(PullError::Other)?;
+        self.pulls.pull(Job {
+            blob: BlobFetch {
+                estimate: false,
+                progress: None,
+                hash,
+                output: PathBuf::from("-"),
+                namespace,
+                common,
+                read_ahead: self.public().then_some(PUBLIC_READ_AHEAD_BYTES),
+                size_cap,
+                range,
+                size_only: false,
+            },
+            paying: paying.clone(),
+            writer,
+            done: done_tx,
+            listing: Box::new(guard),
+        })?;
         let (first, done_rx) = first_chunk(&mut reader, done_rx).await?;
         Ok((first, reader, done_rx, delivered))
     }
@@ -3029,13 +3083,15 @@ fn pull_error_text(e: &PullError) -> String {
         PullError::Funding(e) | PullError::NotManifest(e) | PullError::Other(e) => {
             format!("{e:#}")
         }
+        PullError::Busy => BUSY.trim_end().to_owned(),
     }
 }
 
 /// The response headers a page on another origin may read from a public
 /// gateway: the body's length and type, the hash (`ETag`), the window
-/// (`Content-Range`, `Accept-Ranges`) and, on a 503, when to retry and
-/// where to fetch instead (`Retry-After`, `Link`). `Content-Encoding` tells the
+/// (`Content-Range`, `Accept-Ranges`), on a 429 or 503 when to retry
+/// (`Retry-After`), and on a 503 where to fetch instead (`Link`).
+/// `Content-Encoding` tells the
 /// page that a proxy in front encoded the body, so `Content-Length` counts the
 /// encoded bytes rather than the decoded body.
 const PUBLIC_EXPOSED: header::HeaderValue = header::HeaderValue::from_static(
@@ -3354,6 +3410,7 @@ fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
             tracing::warn!(error = %e, "the gateway's capability cannot pay");
             cannot_pay(uri)
         }
+        PullError::Busy => busy(),
         PullError::Other(e) if public => {
             tracing::warn!(error = format!("{e:#}"), %uri, "an upstream pull failed");
             text(StatusCode::BAD_GATEWAY, "the upstream pull failed\n")
@@ -3372,6 +3429,20 @@ fn stale_pointer(current: u64) -> Response<Body> {
             "seq": current,
         }),
     )
+}
+
+/// The body of [`busy`].
+const BUSY: &str = "the gateway is busy; retry the request\n";
+
+/// The `429` for [`PullError::Busy`]: a retry after [`BUSY_RETRY_SECS`] finds
+/// room as pulls end.
+fn busy() -> Response<Body> {
+    let mut response = text(StatusCode::TOO_MANY_REQUESTS, BUSY);
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from(BUSY_RETRY_SECS),
+    );
+    response
 }
 
 /// The seconds a client waits before it retries a request the gateway

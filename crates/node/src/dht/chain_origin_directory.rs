@@ -37,6 +37,7 @@ use std::sync::{Arc, RwLock};
 use alloy::primitives::{Address, U256};
 
 use crate::content_deny::ContentDenylist;
+use crate::dht::attestation::RegisteredOperators;
 use crate::dht::origin::OriginDirectory;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
@@ -47,8 +48,9 @@ use crate::dht::staker_set::StakerSet;
 /// projection.
 pub struct ChainOriginDirectory {
     seated: Arc<dyn SeatedOrigins>,
-    operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-    staker_set: Arc<dyn StakerSet>,
+    /// The registered set: the capacity-bond reverse projection and staker
+    /// liveness, the same rule the attestation verifier applies.
+    registered: RegisteredOperators,
     /// The node's live origin deny-set — the same union the delivery gate
     /// consults. A blacklisted operator is dropped from every resolved origin
     /// set, so this node never routes an origin-pull to one.
@@ -74,31 +76,23 @@ impl ChainOriginDirectory {
     ) -> Self {
         Self {
             seated,
-            operator_to_node,
-            staker_set,
+            registered: RegisteredOperators::new(operator_to_node, staker_set),
             content_deny,
         }
     }
 
     /// Resolve an operator address set to active origin `NodeId`s: drop any
-    /// operator the local deny-set blacklists, map each through the
-    /// capacity-bond reverse projection, keep only operators the `StakerSet`
-    /// reports active, and sort + dedup for a deterministic order. An operator
-    /// with no reverse binding is dropped: the registry has not observed its
-    /// node registration.
+    /// operator the local deny-set blacklists, keep each operator in the
+    /// registered set ([`RegisteredOperators::active_node`]) as its `NodeId`,
+    /// and sort + dedup for a deterministic order. An operator with no reverse
+    /// binding is dropped: the registry has not observed its node
+    /// registration.
     fn resolve(&self, operators: &[Address]) -> Vec<NodeId> {
-        let mut nodes: Vec<NodeId> = crate::dht::chain_projection::with_read(
-            &self.operator_to_node,
-            "chain operator reverse map",
-            |rev| {
-                operators
-                    .iter()
-                    .filter(|op| !self.content_deny.is_origin_denied(op))
-                    .filter_map(|op| rev.get(op).copied())
-                    .filter(|nid| self.staker_set.is_active(nid))
-                    .collect()
-            },
-        );
+        let mut nodes: Vec<NodeId> = operators
+            .iter()
+            .filter(|op| !self.content_deny.is_origin_denied(op))
+            .filter_map(|op| self.registered.active_node(op))
+            .collect();
         nodes.sort_unstable();
         nodes.dedup();
         nodes

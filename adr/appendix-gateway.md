@@ -195,6 +195,7 @@ The answers:
 |--------|------|---------|
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
 | 502 | The upstream pull failed. | A bare body. The detail is in the log. |
+| 429 | The pull queue is full, or the manifest buffer budget is spent (see [Pull slots](#pull-slots)). | `Retry-After: 2`, a text body. |
 
 A paying client continues from the `decdn:` URI on its own. A loopback
 gateway answers 402 with a text body when no capability can pay.
@@ -336,10 +337,28 @@ cannot change them. Thus a page that the user visits can make the gateway
 pay only for content that the browser opens as a whole page, and the page
 reads no answer. A browser that sends no `Sec-Fetch-Site` is refused. On a site origin,
 a request from a page also must be the site's own (`same-origin`), the
-user's (`none`), or a top-level navigation. On the bare host, a browser's
+user's (`none`), or a top-level navigation that the user lets through (see
+below). On the bare host, a browser's
 navigation (`Sec-Fetch-Mode: navigate`) to a bundle or an entry redirects to
 the bundle's site. A loopback gateway sends no CORS headers, so a page on
 another origin reads no answer.
+
+A site page spends the gateway's capabilities on the content that it loads.
+Thus a loopback gateway asks the user before a link on another site opens a
+site. A top-level navigation to a site origin with `Sec-Fetch-Site:
+cross-site` or `same-site` gets an interstitial page. The page names the site
+host, the bundle hash and the namespace. It tells the user that the site
+spends the gateway's capabilities. The site serves nothing for that
+navigation. The interstitial is on the site origin and keeps no state.
+Continue is a link to the same URL (`href=""`). When the user selects it, the
+browser sends a navigation with `Sec-Fetch-Site: same-origin`, and the site
+serves it. No other page can send a same-origin navigation to the site. The
+interstitial has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no
+other page can frame it. The consent applies to one navigation only. The
+gateway records nothing. A second link from another site asks again. A typed
+URL or a bookmark (`none`), the site's own navigation (`same-origin`) and a
+client outside a browser get no interstitial. A public gateway shows no
+interstitial.
 
 ## Cache
 
@@ -380,7 +399,24 @@ pulls can pay for the same chunk group once each.
 ## Pull slots
 
 The gateway runs at most 16 pulls at once. Each pull holds a slot. A request
-that finds no free slot waits for one. A pull gives up after
+that finds no free slot waits for one. At most 64 pulls wait at once. The
+gateway refuses a request at once when all 64 places in the queue are full.
+The answer is 429 with `Retry-After: 2` and a text body. The request starts
+no pull. A client retries after the wait.
+
+A request whose client goes away gives up its pull at once. A waiting pull
+leaves the queue. A running pull stops and frees its slot.
+
+Each pull reads into a 256 KiB buffer for its first frame. Thus the running
+and waiting pulls hold at most 20 MiB of these buffers.
+
+Manifest pulls share one buffer budget of four full manifests. A manifest
+pull takes budget as its bytes arrive. When the budget is spent, the gateway
+stops the pull and answers 429 in the same form. This refusal comes after
+the pull has started and has read its first frame.
+
+A pull has no overall deadline and no floor on its byte rate. A large blob
+from slow holders is a valid pull. A pull gives up after
 `--give-up-after-secs` (120 by default) with no verified byte. The fetch
 stops this clock while verified bytes wait for the response to read them.
 Thus a response that does not read can keep its slot with no end. A second
@@ -426,7 +462,7 @@ start.
 | `decdn_gateway_bytes_served_total` | counter | Content bytes handed to responses. A node counts bao wire bytes in `decdn_bytes_served_total`, for every requester. For one whole-blob pull, the node counts about 0.4% more than this counter. For a range, the node counts the wire bytes of the chunk-group-aligned span. The node also counts manifest pulls. |
 | `decdn_gateway_requests_ok_total` | counter | Answers with success or a redirect. |
 | `decdn_gateway_requests_not_found_total` | counter | Answers 404. |
-| `decdn_gateway_requests_refused_total` | counter | Answers refused before a pull: an unknown host, a refused browser request, a bad URI, a method, a range past the end. |
+| `decdn_gateway_requests_refused_total` | counter | Answers refused: an unknown host, a refused browser request, a bad URI, a method, and a range past the end, all before a pull, and every 429 of a busy gateway. |
 | `decdn_gateway_requests_payment_required_total` | counter | Answers 402: a loopback gateway holds no capability that can pay. |
 | `decdn_gateway_pull_failures_funding_total` | counter | Answers 503: a public gateway holds no capability that can pay. |
 | `decdn_gateway_pull_failures_other_total` | counter | Answers 502. |

@@ -3919,7 +3919,6 @@ where
                                     }
                                     return Err(err);
                                 }
-                                tracing::debug!(%provider, error = %decdn_common::redact::sanitize_err_chain(&err), "lane build failed");
                             }
                         }
                     }

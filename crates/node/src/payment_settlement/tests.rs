@@ -1134,8 +1134,8 @@ async fn a_read_that_finds_no_slot_is_refused_uncached() {
     );
 }
 
-/// #2706: `getAuthorization` reads share the admit-read slots with `getPool`.
-/// With every slot held, a signer confirm waits `ADMIT_CHAIN_READ_SLOT_WAIT`,
+/// #2706: signer reads share the admit batches with pool reads. While a
+/// batch runs, a signer confirm that no batch takes waits `ADMIT_CHAIN_READ_SLOT_WAIT`,
 /// sends no read, caches nothing for the signer, and counts on the slot-timeout
 /// counter.
 #[tokio::test(start_paused = true)]

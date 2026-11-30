@@ -196,7 +196,23 @@ async fn test_gateway_in(
     public: Option<Public>,
     worker_slots: usize,
 ) -> Arc<Gateway> {
-    test_gateway_cached(backend, common, sites, public, worker_slots, None).await
+    test_gateway_cached(backend, common, sites, public, slots(worker_slots), None).await
+}
+
+/// Worker bounds of `n` slots and the gateway's queue.
+const fn slots(n: usize) -> Bounds {
+    Bounds {
+        pulls: n,
+        queued: MAX_QUEUED_PULLS,
+    }
+}
+
+/// A loopback gateway on `backend` whose worker holds `bounds`.
+async fn test_gateway_bounded(backend: impl worker::Backend, bounds: Bounds) -> Arc<Gateway> {
+    let sites = SiteDomain::Loopback {
+        listen: "127.0.0.1:8484".parse().unwrap(),
+    };
+    test_gateway_cached(backend, flags(&[]), sites, None, bounds, None).await
 }
 
 /// [`test_gateway_in`] serving repeat requests out of `cache`.
@@ -205,7 +221,7 @@ async fn test_gateway_cached(
     common: cli::ClientFetchArgs,
     sites: SiteDomain,
     public: Option<Public>,
-    worker_slots: usize,
+    bounds: Bounds,
     cache: Option<CacheEngine>,
 ) -> Arc<Gateway> {
     assert_eq!(matches!(sites, SiteDomain::Public { .. }), public.is_some());
@@ -226,13 +242,9 @@ async fn test_gateway_cached(
         common,
         chain,
         delegates: std::sync::Mutex::default(),
-        pulls: PullWorker::start(
-            backend,
-            worker_slots,
-            Duration::from_secs(GIVE_UP_AFTER_SECS),
-        )
-        .await
-        .unwrap(),
+        pulls: PullWorker::start(backend, bounds, Duration::from_secs(GIVE_UP_AFTER_SECS))
+            .await
+            .unwrap(),
         cache,
         manifests: std::sync::Mutex::new(ManifestCache::default()),
         not_manifests: std::sync::Mutex::new(NotManifests::default()),
@@ -902,6 +914,12 @@ const RSS: &str = "<rss version=\"2.0\"><script xmlns=\"http://www.w3.org/1999/x
 /// `css/site.css`, `docs/index.html`, `feed.rss` and the empty `empty.rss`,
 /// the blob [`OTHER`], and the host of that site.
 async fn site_gateway() -> (Arc<Gateway>, String) {
+    let (gateway, host, _) = site_gateway_logged().await;
+    (gateway, host)
+}
+
+/// [`site_gateway`], and the cap of every pull it starts.
+async fn site_gateway_logged() -> (Arc<Gateway>, String, Arc<std::sync::Mutex<Vec<u64>>>) {
     let other = alloy::hex::encode(OTHER);
     let manifest = serde_json::json!({"version": 1, "entries": [
         {"path": "index.html", "hash": alloy::hex::encode(PAGE)},
@@ -925,12 +943,12 @@ async fn site_gateway() -> (Arc<Gateway>, String) {
         (FEED, Reply::Bytes(RSS.as_bytes().to_vec())),
         (OTHER, Reply::Bytes(b"other bytes".to_vec())),
     ]);
-    let (gateway, _) = recording_gateway_of(replies, &[]).await;
+    let (gateway, caps) = recording_gateway_of(replies, &[]).await;
     let host = gateway.sites.site_host(&Site {
         hash: BLOB,
         namespace: None,
     });
-    (gateway, host)
+    (gateway, host, caps)
 }
 
 #[tokio::test]
@@ -1139,11 +1157,88 @@ async fn other_pages_cannot_make_a_site_spend() {
         ("sec-fetch-dest", "document"),
     ];
     let deep = request(&gateway, &host, "/docs/", &link).await;
+    assert_eq!(deep.status, StatusCode::OK);
+    assert!(deep.body.contains("Open this decdn site?"), "{}", deep.body);
+}
+
+/// A link on another site, and one on a sibling site.
+const LINKED: &[&[(&str, &str)]] = &[
+    &[
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ],
+    &[
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ],
+];
+
+/// A link on another site opens a site's interstitial, which names the site,
+/// links Continue to its own URL, may not be framed, and pays for nothing:
+/// the site serves no entry for that navigation, and each link asks again.
+#[tokio::test]
+async fn a_cross_site_navigation_gets_the_interstitial_and_no_pull_starts() {
+    for linked in LINKED {
+        let (gateway, host, caps) = site_gateway_logged().await;
+        let page = request(&gateway, &host, "/docs/?tab=2", linked).await;
+        assert_eq!(page.status, StatusCode::OK, "{linked:?}");
+        assert!(page.body.contains(&host), "{}", page.body);
+        assert!(
+            page.body.contains(&alloy::hex::encode(BLOB)),
+            "{}",
+            page.body
+        );
+        assert!(!page.body.contains("<p>docs</p>"), "{}", page.body);
+        assert!(page.body.contains("<a class=\"go\" href=\"\">Continue</a>"));
+        let policy = page.header(header::CONTENT_SECURITY_POLICY).unwrap();
+        assert_eq!(policy, consent::POLICY);
+        assert_eq!(page.header(header::X_FRAME_OPTIONS), Some("DENY"));
+        assert_eq!(page.header(header::CACHE_CONTROL), Some("no-store"));
+        assert!(caps.lock().unwrap().is_empty(), "{linked:?}");
+        // A second link still asks.
+        let again = request(&gateway, &host, "/", linked).await;
+        assert!(again.body.contains("Open this decdn site?"));
+    }
+}
+
+/// Continue on the interstitial navigates to the same URL from the site's
+/// own origin (`same-origin`), and the site serves it and spends. The next
+/// link from another site asks again.
+#[tokio::test]
+async fn a_same_origin_navigation_to_the_same_url_serves_and_spends() {
+    let (gateway, host, caps) = site_gateway_logged().await;
+    let page = request(&gateway, &host, "/docs/?tab=2", LINKED[0]).await;
+    assert!(page.body.contains("Open this decdn site?"), "{}", page.body);
+    assert!(caps.lock().unwrap().is_empty());
+    let docs = request(&gateway, &host, "/docs/?tab=2", CLICK).await;
     assert_eq!(
-        deep.status,
-        StatusCode::OK,
-        "a link opens a site at any path"
+        (docs.status, docs.body.as_str()),
+        (StatusCode::OK, "<p>docs</p>")
     );
+    assert!(!caps.lock().unwrap().is_empty());
+    let again = request(&gateway, &host, "/docs/?tab=2", LINKED[0]).await;
+    assert!(
+        again.body.contains("Open this decdn site?"),
+        "{}",
+        again.body
+    );
+}
+
+/// A typed URL, a bookmark and the site's own navigation open a site with
+/// no interstitial.
+#[tokio::test]
+async fn typed_and_own_navigation_open_a_site_directly() {
+    let (gateway, host) = site_gateway().await;
+    for headers in [TYPED, CLICK] {
+        let docs = request(&gateway, &host, "/docs/", headers).await;
+        assert_eq!(
+            (docs.status, docs.body.as_str()),
+            (StatusCode::OK, "<p>docs</p>"),
+            "{headers:?}"
+        );
+    }
 }
 
 /// A client outside a browser sends no `Sec-Fetch-Site`, and a site spends
@@ -1711,7 +1806,7 @@ async fn a_known_signer_has_its_own_lookup_budget_per_namespace() {
         while public.take_lookup(None, now).is_ok() {}
         let shared_spent = put(7, 2).await;
         let mut seq = 3;
-        while public.take_lookup(Some(7), now).is_ok() {
+        while public.take_lookup(Some((7, owner.address())), now).is_ok() {
             seq += 1;
         }
         let known_spent = put(7, seq).await;
@@ -1739,6 +1834,49 @@ async fn a_known_signer_has_its_own_lookup_budget_per_namespace() {
         StatusCode::BAD_GATEWAY,
         "{}",
         other_namespace.body
+    );
+}
+
+/// The known-signer budget is per (namespace, signer): a former owner whose
+/// key the gateway still holds a `seq` for spends only its own budget, so it
+/// cannot keep the current owner's `PUT /_pointer` at 429 (#2851).
+#[tokio::test]
+async fn a_former_owner_cannot_spend_the_current_owners_lookup_budget() {
+    let (gateway, _logs, _) = public_gateway().await;
+    let domain = pointer_domain(gateway.chain.governance.chain_id, REGISTRY);
+    let former = PrivateKeySigner::random();
+    let current = PrivateKeySigner::random();
+    let public = gateway.public.as_ref().unwrap();
+    hold(&gateway, unsigned_pointer(7, BLOB, 1), former.address());
+    hold(&gateway, unsigned_pointer(7, BLOB, 1), current.address());
+    let put = |signer: &PrivateKeySigner, seq: u64| {
+        let pointer = SignedPointer::sign(signer, 7, OTHER, seq, &domain).unwrap();
+        let body = serde_json::to_string(&pointer).unwrap();
+        let gateway = Arc::clone(&gateway);
+        async move { send_body(&gateway, Method::PUT, "decdn.test", "/_pointer", &body).await }
+    };
+    let (former_spent, current_answer) = loop {
+        let now = now_secs();
+        while public.take_lookup(None, now).is_ok() {}
+        while public.take_lookup(Some((7, former.address())), now).is_ok() {}
+        let former_spent = put(&former, 2).await;
+        let current_answer = put(&current, 2).await;
+        if now_secs() / 60 == now / 60 {
+            break (former_spent, current_answer);
+        }
+    };
+    assert_eq!(
+        former_spent.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        former_spent.body
+    );
+    // The current owner's update reached the chain.
+    assert_eq!(
+        current_answer.status,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        current_answer.body
     );
 }
 
@@ -3090,12 +3228,12 @@ async fn the_capability_list_keeps_its_shape() {
 }
 
 /// A pull in flight is listed with its hash and payer until the worker's pull
-/// ends, which is when its slot frees. A dropped request leaves its pull
-/// listed while the worker still runs it.
+/// ends, which is when its slot frees. A dropped request ends its pull, which
+/// then leaves the list.
 #[tokio::test]
 async fn an_active_pull_is_listed_until_the_worker_ends_it() {
     let notice = Arc::new(tokio::sync::Notify::new());
-    let replies = HashMap::from([(HELD, Reply::FailOn(Arc::clone(&notice)))]);
+    let replies = HashMap::from([(HELD, Reply::FailOn(notice))]);
     let (gateway, _caps, _pointers) = public_gateway_replying(replies).await;
     assert!(gateway.active_pulls().is_empty());
     let held = alloy::hex::encode(HELD);
@@ -3131,21 +3269,103 @@ async fn an_active_pull_is_listed_until_the_worker_ends_it() {
     assert_eq!(pull.delivered_bytes, 0);
     pending.abort();
     let _ = pending.await;
-    assert_eq!(
-        gateway.active_pulls().len(),
-        1,
-        "the worker still runs the dropped request's pull"
-    );
-    assert_eq!(gateway.metrics.snapshot().pulls_active, 1);
-    notice.notify_one();
+    // The held pull never ends on its own: only the cancel ends it.
     tokio::time::timeout(Duration::from_secs(10), async {
         while !gateway.active_pulls().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the pull leaves the list when the worker's pull ends");
+    .expect("the dropped request's pull ends and leaves the list");
     assert_eq!(gateway.metrics.snapshot().pulls_active, 0);
+}
+
+/// A gateway on [`Recording`] that answers each blob in `replies`, knows the
+/// verified `sizes`, and whose worker holds `bounds`, holding a capability
+/// that pays.
+async fn bounded_gateway(
+    replies: HashMap<[u8; 32], Reply>,
+    sizes: HashMap<[u8; 32], u64>,
+    bounds: Bounds,
+) -> Arc<Gateway> {
+    let backend = Recording {
+        caps: Arc::default(),
+        size_caps: Arc::default(),
+        ranges: Arc::default(),
+        proofs: Arc::default(),
+        replies,
+        sizes: std::sync::Mutex::new(sizes),
+        proves: HashMap::new(),
+    };
+    let gateway = test_gateway_bounded(backend, bounds).await;
+    hold_capability(&gateway, 0);
+    gateway
+}
+
+/// Wait until `n` pulls are listed as in flight.
+async fn await_listed(gateway: &Arc<Gateway>, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while gateway.active_pulls().len() < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the held pulls are listed");
+}
+
+/// A request the gateway refuses as busy answers 429 with a retry hint, at
+/// once.
+async fn assert_busy(gateway: &Arc<Gateway>, path: &str) {
+    let answer = tokio::time::timeout(Duration::from_secs(5), loopback_get(gateway, path))
+        .await
+        .expect("a refusal answers at once");
+    assert_eq!(
+        answer.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        answer.body
+    );
+    assert_eq!(answer.body, BUSY);
+    let retry = BUSY_RETRY_SECS.to_string();
+    assert_eq!(answer.header(header::RETRY_AFTER), Some(retry.as_str()));
+}
+
+/// With every slot held and the queue at its bound, a further request for
+/// another blob is refused at once and starts no pull.
+#[tokio::test]
+async fn a_request_past_the_queue_is_refused_at_once() {
+    let (running, queued, refused) = ([0xc1; 32], [0xc2; 32], [0xc3; 32]);
+    let replies = HashMap::from([
+        (running, Reply::Hold),
+        (queued, Reply::Hold),
+        (refused, Reply::Bytes(b"late".to_vec())),
+    ]);
+    let bounds = Bounds {
+        pulls: 1,
+        queued: 1,
+    };
+    // Known sizes, so each request streams with no size lookup first.
+    let sizes = HashMap::from([(running, 4), (queued, 4), (refused, 4)]);
+    let gateway = bounded_gateway(replies, sizes, bounds).await;
+    let mut pending = Vec::new();
+    for hash in [running, queued] {
+        let gateway = Arc::clone(&gateway);
+        let path = format!("/{}", alloy::hex::encode(hash));
+        pending.push(tokio::spawn(
+            async move { loopback_get(&gateway, &path).await },
+        ));
+    }
+    await_listed(&gateway, 2).await;
+    assert_busy(&gateway, &format!("/{}", alloy::hex::encode(refused))).await;
+    assert_eq!(
+        gateway.active_pulls().len(),
+        2,
+        "the refused request lists no pull"
+    );
+    assert_eq!(gateway.metrics.snapshot().requests_refused, 1);
+    for task in pending {
+        task.abort();
+    }
 }
 
 /// `GET path` on the loopback host, with no browser headers.
@@ -3594,8 +3814,8 @@ async fn trickling_fills_block_no_other_manifest() {
     }
 }
 
-/// A fill that would pass the buffer budget fails at once instead of
-/// waiting, and the next fill runs once the budget frees.
+/// A fill that would pass the buffer budget is refused as busy at once
+/// instead of waiting, and the next fill runs once the budget frees.
 #[tokio::test]
 async fn a_spent_buffer_budget_fails_a_fill_fast() {
     let replies = HashMap::from([(BLOB, Reply::Bytes(noindex_manifest()))]);
@@ -3603,13 +3823,7 @@ async fn a_spent_buffer_budget_fails_a_fill_fast() {
     let spent = u32::try_from(MANIFEST_BUFFER_BYTES - 1).unwrap();
     let taken = gateway.manifest_buffer.try_acquire_many(spent).unwrap();
     let blob = alloy::hex::encode(BLOB);
-    let (status, body) = tokio::time::timeout(Duration::from_secs(10), async {
-        get(&gateway, &format!("/{blob}/")).await
-    })
-    .await
-    .expect("a fill past the budget does not wait");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert!(body.contains("manifest buffer is full"), "{body}");
+    assert_busy(&gateway, &format!("/{blob}/")).await;
     drop(taken);
     let (status, body) = get(&gateway, &format!("/{blob}/")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3785,7 +3999,15 @@ async fn cached_public_gateway(cache: CacheEngine, pointers_dir: &Path) -> Arc<G
         origin: "https://decdn.test".parse().unwrap(),
     };
     let public = public_with(pointers_dir);
-    test_gateway_cached(NoPulls, flags(&[]), sites, Some(public), 1, Some(cache)).await
+    test_gateway_cached(
+        NoPulls,
+        flags(&[]),
+        sites,
+        Some(public),
+        slots(1),
+        Some(cache),
+    )
+    .await
 }
 
 /// A blob the cache holds whole is served from it with its length, and with
@@ -3927,7 +4149,8 @@ async fn a_gateway_with_no_capability_serves_a_cached_blob() {
     let sites = SiteDomain::Loopback {
         listen: "127.0.0.1:8484".parse().unwrap(),
     };
-    let gateway = test_gateway_cached(NoPulls, flags(&[]), sites, None, 1, Some(cache)).await;
+    let gateway =
+        test_gateway_cached(NoPulls, flags(&[]), sites, None, slots(1), Some(cache)).await;
 
     let (status, body) = get(&gateway, &format!("/{}", alloy::hex::encode(hash))).await;
     assert_eq!(status, StatusCode::OK, "{body}");

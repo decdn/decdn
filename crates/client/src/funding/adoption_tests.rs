@@ -410,8 +410,9 @@ async fn a_row_from_another_deployment_is_not_reused() {
 /// owner closed (`Closing`) or that anyone reclaimed (`Closed`) is treated as
 /// no row, so the run opens another. A failed read, a pool the chain holds no
 /// record of yet, and a pool another owner holds keep the row: none of them
-/// shows this owner's pool closed.
-#[tokio::test]
+/// shows this owner's pool closed. A pool with no record is read again, and
+/// here that read faults.
+#[tokio::test(start_paused = true)]
 async fn a_tracked_pool_is_reused_only_while_the_chain_shows_it_open() {
     let signer = Arc::new(PrivateKeySigner::random());
     let owner = signer.address();
@@ -485,6 +486,131 @@ async fn a_tracked_pool_is_reused_only_while_the_chain_shows_it_open() {
             "{case}: the pool is noted live"
         );
         assert!(asserter.read_q().is_empty(), "{case}: the status was read");
+    }
+}
+
+/// A stored pool the chain holds no record of is read a second time. A second
+/// read with no record drops the row, and the run adopts or opens a pool, as
+/// for a closed one. A second read that finds the pool open keeps it: the
+/// first read lagged. A row another run moved to a new pool survives the drop.
+#[tokio::test(start_paused = true)]
+async fn a_tracked_pool_the_chain_twice_holds_no_record_of_is_dropped() {
+    let signer = Arc::new(PrivateKeySigner::random());
+    let owner = signer.address();
+    let id = B256::repeat_byte(0xCD);
+    let moved = B256::repeat_byte(0xCE);
+    let cases = [
+        ("unknown twice", no_record_on_chain(), false),
+        ("unknown, then open", still_open(owner), true),
+    ];
+    for (case, second, kept) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let store = client_store(&dir);
+        let row = BuyerPoolState::new(id, DEPLOYMENT, owner, TOKEN, U256::from(WORKING));
+        store.record(&row).unwrap();
+        let asserter = Asserter::new();
+        asserter.push_success(&no_record_on_chain());
+        asserter.push_success(&second);
+        let contract = PaymentPool::new(
+            PP,
+            ProviderBuilder::new()
+                .layer(SendLegLayer)
+                .connect_mocked_client(asserter.clone()),
+        );
+        let funding = RunFunding::default();
+        let started = tokio::time::Instant::now();
+        let tracked =
+            super::still_open(&contract, &store, owner, funding.escrows(), row.clone()).await;
+        assert_eq!(started.elapsed(), UNKNOWN_POOL_REREAD, "{case}: one wait");
+        assert!(
+            asserter.read_q().is_empty(),
+            "{case}: the pool was read twice"
+        );
+        assert_eq!(
+            tracked.map(|state| state.pool_id),
+            kept.then_some(id),
+            "{case}"
+        );
+        assert_eq!(
+            store
+                .get_by_owner(DEPLOYMENT, owner)
+                .unwrap()
+                .map(|state| state.pool_id),
+            kept.then_some(id),
+            "{case}: the stored row"
+        );
+    }
+
+    // Another run moved the row to a new pool while this run waited: the
+    // compare-and-delete keeps the moved row.
+    let dir = tempfile::tempdir().unwrap();
+    let store = client_store(&dir);
+    let row = BuyerPoolState::new(id, DEPLOYMENT, owner, TOKEN, U256::from(WORKING));
+    store
+        .record(&BuyerPoolState::new(
+            moved,
+            DEPLOYMENT,
+            owner,
+            TOKEN,
+            U256::from(WORKING),
+        ))
+        .unwrap();
+    let asserter = Asserter::new();
+    asserter.push_success(&no_record_on_chain());
+    asserter.push_success(&no_record_on_chain());
+    let contract = PaymentPool::new(
+        PP,
+        ProviderBuilder::new()
+            .layer(SendLegLayer)
+            .connect_mocked_client(asserter.clone()),
+    );
+    let funding = RunFunding::default();
+    let tracked = super::still_open(&contract, &store, owner, funding.escrows(), row).await;
+    assert!(tracked.is_none());
+    assert_eq!(
+        store
+            .get_by_owner(DEPLOYMENT, owner)
+            .unwrap()
+            .map(|state| state.pool_id),
+        Some(moved),
+        "the moved row survives"
+    );
+}
+
+/// A stored pool the chain holds no record of, but that the command saw live
+/// or may still fund, is read once and kept: the read lags.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_tracked_pool_the_command_holds_a_claim_on_is_kept() {
+    let signer = Arc::new(PrivateKeySigner::random());
+    let owner = signer.address();
+    let id = B256::repeat_byte(0xCF);
+    for case in ["seen live", "topUp unconfirmed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = client_store(&dir);
+        let row = BuyerPoolState::new(id, DEPLOYMENT, owner, TOKEN, U256::from(WORKING));
+        store.record(&row).unwrap();
+        let asserter = Asserter::new();
+        asserter.push_success(&no_record_on_chain());
+        let contract = PaymentPool::new(
+            PP,
+            ProviderBuilder::new()
+                .layer(SendLegLayer)
+                .connect_mocked_client(asserter.clone()),
+        );
+        let funding = RunFunding::default();
+        if case == "seen live" {
+            funding.escrows().note_live(id);
+        } else {
+            funding.escrows().hold_pending_for_test(HELD);
+        }
+        let started = tokio::time::Instant::now();
+        let tracked = super::still_open(&contract, &store, owner, funding.escrows(), row).await;
+        assert!(started.elapsed().is_zero(), "{case}: no wait");
+        assert_eq!(tracked.map(|state| state.pool_id), Some(id), "{case}");
+        assert!(
+            store.get_by_owner(DEPLOYMENT, owner).unwrap().is_some(),
+            "{case}: the row stays"
+        );
     }
 }
 
@@ -1842,8 +1968,13 @@ async fn a_mined_refill_shows_its_pool_live_after_an_inconclusive_read() {
     let signer = Arc::new(PrivateKeySigner::random());
     let pool_id = a_spent_pool(&store, &signer);
     let funding = RunFunding::default();
-    let rpc = ScriptedRpc::mined(mined_top_up())
-        .answering_calls([no_record_on_chain(), Bytes::from(U256::MAX.abi_encode())]);
+    // The lane build reads the pool with no record, and its second read
+    // returns nothing it can decode, so it keeps the row.
+    let rpc = ScriptedRpc::mined(mined_top_up()).answering_calls([
+        no_record_on_chain(),
+        Bytes::new(),
+        Bytes::from(U256::MAX.abi_encode()),
+    ]);
     run_scripted(&store, &signer, &rpc, &funding, &CancellationToken::new())
         .await
         .expect("the refill mines and the lane builds");
