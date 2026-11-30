@@ -25,8 +25,8 @@
 //! `ProviderBuilder::new().disable_recommended_fillers().filler(GasHeadroomFiller::default())`.
 //! A provider that keeps alloy's recommended fillers carries `GasFiller` as
 //! well: it takes a second estimate, and whichever filler runs last sets the
-//! gas limit. The builders in `decdn-client`, the node and `sponsord-core` each
-//! carry it, and a test per builder guards that.
+//! gas limit. The builders in `decdn-client`, the node and `decdn sponsor`
+//! each carry it, and a test per builder guards that.
 
 use alloy::network::{Network, TransactionBuilder};
 use alloy::providers::fillers::{FillerControlFlow, GasFiller, TxFiller};

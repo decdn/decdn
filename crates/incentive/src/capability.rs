@@ -16,7 +16,7 @@
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256, Signature, U256};
-use alloy::signers::SignerSync;
+use alloy::signers::{Signer, SignerSync};
 use alloy::sol_types::SolStruct;
 
 pub use crate::voucher::voucher_domain;
@@ -92,6 +92,27 @@ impl Capability {
     ) -> Result<SignedCapability, alloy::signers::Error> {
         let hash = self.signing_hash(domain);
         let signature = signer.sign_hash_sync(&hash)?;
+        Ok(SignedCapability {
+            capability: self,
+            signature,
+        })
+    }
+
+    /// Sign the capability with an async `signer`: a local key or a remote one
+    /// such as a KMS. The signature is normalized to low-`s`, which nodes and
+    /// the contract require and a remote signer may not give.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by the underlying signer.
+    pub async fn sign_async<S: Signer + Send + Sync + ?Sized>(
+        self,
+        signer: &S,
+        domain: &Eip712Domain,
+    ) -> Result<SignedCapability, alloy::signers::Error> {
+        let hash = self.signing_hash(domain);
+        let signature = signer.sign_hash(&hash).await?;
+        let signature = signature.normalize_s().unwrap_or(signature);
         Ok(SignedCapability {
             capability: self,
             signature,

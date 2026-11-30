@@ -23,6 +23,7 @@ pub mod receipt;
 pub mod run;
 pub mod self_update;
 pub mod setup;
+pub mod sponsor;
 pub mod whoami;
 
 pub use common::{
@@ -56,6 +57,7 @@ pub use receipt::{ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyA
 pub use run::RunArgs;
 pub use self_update::SelfUpdateArgs;
 pub use setup::SetupArgs;
+pub use sponsor::SponsorArgs;
 pub use whoami::WhoamiArgs;
 
 use std::path::PathBuf;
@@ -152,6 +154,11 @@ pub enum Command {
     /// Client-side payment-pool lifecycle (`list`/`status`, `open`, `top-up`,
     /// `close`, `reclaim`, `assign`).
     Pool(PoolArgs),
+    /// Sign capabilities on a pool this keystore owns, over HTTP, for a
+    /// backend holding the bearer token; optionally keep the pool topped up.
+    /// An internal service: run it beside that backend, never on the public
+    /// internet.
+    Sponsor(Box<SponsorArgs>),
     /// Publisher control plane: create namespaces, and seat or unseat
     /// authorized origins on-chain (issues #1029 / #1491).
     /// Content is bound to a namespace off-chain at fetch time, so there is no

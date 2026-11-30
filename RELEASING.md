@@ -72,9 +72,9 @@ scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, 
    `cargo binstall` accepts. `python3` for the Docker Hub overview push.
 
 5. **Registry logins.** `docker login ghcr.io` with a token carrying
-   `write:packages`, and `docker login docker.io` — all four images go to both
-   registries. The Docker Hub repositories `decdn/decdn-node`, `decdn/decdn`,
-   `decdn/sponsord` and `decdn/sponsord-onramp` must exist first. The same Docker Hub login writes each
+   `write:packages`, and `docker login docker.io` — both images go to both
+   registries. The Docker Hub repositories `decdn/decdn-node` and `decdn/decdn`
+   must exist first. The same Docker Hub login writes each
    repository's overview, through the Hub API. That API accepts a password or
    a personal access token with the *Read, Write, Delete* scope. If your
    `docker login` stored something else (a browser-based login can), set
@@ -88,14 +88,6 @@ scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, 
    to public (package settings, *Change visibility*). `sign-release.sh`
    checks every promoted repository without credentials and refuses to
    publish while one is private.
-
-   The `sponsord` and `sponsord-onramp` packages are named under the
-   organisation, and a workflow may push to an org package only from a
-   repository the package grants access to. Before the first release that
-   ships them, an org admin adds `decdn/decdn` with the **Write** role under
-   each package's *Manage Actions access* (package settings); otherwise the
-   `docker` job fails with `permission_denied: write_package` and
-   `sign-release.sh` refuses the draft for its missing digests.
 
 7. **Push access to decdn/devops.** `sign-release.sh` ends by opening the
    devops PR that pins this release (see
@@ -180,7 +172,7 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
 2. imports `KEYS` **from `origin/main`** and refuses the tag if it is not signed
    by a key published there, or if it no longer points at the commit that
    triggered the run;
-3. checks all sixteen crate versions match the tag;
+3. checks all eleven crate versions match the tag;
 4. re-runs `cargo fmt`, `clippy` and the test suite; then
    `cargo publish --workspace --dry-run`, which packages and verify-builds
    every crate. That runs here, before the draft exists, because a packaging
@@ -190,17 +182,15 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
    tag to diff against);
 5. creates the GitHub Release as a **draft**, with notes git-cliff generated in
    the job that runs steps 1–3;
-6. builds fifteen archives (`decdn-node` on five targets, `decdn` on six: the
-   same five plus Windows ARM64; `sponsord` and `sponsord-onramp` on the two
-   Linux targets) with `--locked`, one job per target, failing a Linux target
-   whose binaries need glibc newer than the 2.31 floor
+6. builds eleven archives (`decdn-node` on five targets, `decdn` on six: the
+   same five plus Windows ARM64) with `--locked`, one job per target, failing
+   a Linux target whose binaries need glibc newer than the 2.31 floor
    ([ADR 000](adr/000-language.md)). Once verification passes it uploads them
-   with a `SHA256SUMS` manifest, asserting all fifteen are present, and a
+   with a `SHA256SUMS` manifest, asserting all eleven are present, and a
    `source-commit.txt` naming the commit the run built;
-7. once the archives are uploaded, assembles four multi-arch images from the
+7. once the archives are uploaded, assembles two multi-arch images from the
    same Linux archives — `decdn-node` (the daemon, with the `decdn` CLI beside
-   it), `decdn` (the CLI only), `sponsord` and `sponsord-onramp` (one server
-   each). It does not compile from source, so every
+   it) and `decdn` (the CLI only). It does not compile from source, so every
    binary in an image is byte-identical to the archived one. It pushes each
    manifest **untagged**, scans it for an SBOM in a separate job that cannot
    write, and attaches each image's SBOM (`<stage>-<version>-sbom.spdx.json`)
@@ -318,8 +308,8 @@ Last, once the release is published, the script opens the PR that pins the
 downstream repository to this release. It clones
 [decdn/devops](https://github.com/decdn/devops) into a temporary directory and
 runs its `scripts/open-decdn-bump.sh <tag>`, which moves the Ansible role, Helm
-chart, Compose, sponsord and onramp pins. It takes the `SHA256SUMS` digest and
-the `decdn-node`, `sponsord` and `sponsord-onramp` image digests from the
+chart and Compose pins. It takes the `SHA256SUMS` digest and
+the `decdn-node` and `decdn` image digests from the
 release's assets once their signatures verify against its vendored `KEYS`, regenerates its mirrors from the tag, and lists in the PR
 body what a reviewer still has to do. It needs `python3`, gpg and
 `sha256sum`, and opens nothing for a pre-release or when `DECDN_REPO` is not
@@ -377,8 +367,7 @@ anything is uploaded.
 own `<archive>.minisig`, under the one key in the crate's
 `[package.metadata.binstall.signing] pubkey`. binstall reads that key from the
 `Cargo.toml` crates.io serves for the version, which is the one at the tag.
-`decdn-cli`, `decdn-node`, `sponsord` and `sponsord-onramp` each carry the
-field. It names the key line (the second line) of the releasing maintainer's
+`decdn-cli` and `decdn-node` each carry the field. It names the key line (the second line) of the releasing maintainer's
 `crates/cli/minisign-*.pub`, on one line of the form `pubkey = "<key>"`.
 
 The field holds one key, not a set, so it follows whoever signs. The rules
@@ -406,7 +395,7 @@ and no override carries a `signing` table of its own.
 ## Publishing to crates.io
 
 [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
-uploads the fourteen publishable crates. Once the release is out of draft,
+uploads the ten publishable crates. Once the release is out of draft,
 `sign-release.sh` dispatches it on `main` with the tag as its input, using your
 `gh` login. No crates.io token exists outside the run: crates.io [trusted publishing](https://crates.io/docs/trusted-publishing)
 trades the job's GitHub OIDC token for a crates.io token that lasts 30 minutes,
@@ -426,9 +415,9 @@ since the workflow is what holds the crates.io token:
 `main` itself is guarded by the `Protect Main` ruleset, which org admins
 bypass.
 
-`decdn-e2e` (test fixtures) and `sponsord-e2e` (the sponsord stack tests) are
-`publish = false` and cargo skips them. The workspace has sixteen members, and
-the CI version check covers all sixteen — only the upload is fourteen.
+`decdn-e2e` (test fixtures) is `publish = false` and cargo skips it. The
+workspace has eleven members, and the CI version check covers all eleven —
+only the upload is ten.
 
 The `prepare` job uploads nothing. It:
 

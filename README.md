@@ -74,8 +74,9 @@ resumes. A sponsor pays for the transfer, so you need no wallet, keys, or accoun
 Later, `decdn self-update` moves the installed binary to the latest signed release.
 
 The [catalogue on decdn.org](https://decdn.org/#try) lists more seeded content. To pay for
-your own users' downloads the same way, run [sponsord](docs/sponsord/README.md), the
-sponsorship daemon and onramp that ship with every release.
+your own users' downloads the same way, run [`decdn sponsor`](docs/sponsor.md) beside your
+backend, and put [the onramp](https://github.com/decdn/onramp), or your own gate, in front
+of it.
 
 ## ✨ Features
 
@@ -117,13 +118,11 @@ cargo binstall --locked decdn-cli decdn-node   # needs cargo-binstall; installs 
 cargo install --locked decdn-cli decdn-node    # or build from source
 docker pull ghcr.io/decdn/decdn-node     # daemon + CLI; mirrored to docker.io/decdn/decdn-node
 docker pull ghcr.io/decdn/decdn          # CLI only; mirrored to docker.io/decdn/decdn
-docker pull ghcr.io/decdn/sponsord       # sponsorship daemon, for publishers who pay for their users' downloads
-docker pull ghcr.io/decdn/sponsord-onramp # its public onramp; both mirrored to docker.io/decdn/…
 ```
 
 Each [GitHub release](https://github.com/decdn/decdn/releases) also carries
 `decdn-${VERSION}-${TARGET}` and `decdn-node-${VERSION}-${TARGET}` archives (`.tar.gz`,
-or `.zip` on Windows), and `sponsord-…` and `sponsord-onramp-…` archives for Linux.
+or `.zip` on Windows).
 [SECURITY.md](SECURITY.md) explains how to verify each channel.
 
 A `decdn` installed from an archive or by the one-liner updates itself:
@@ -363,8 +362,7 @@ cargo nextest run -p decdn-e2e --features anvil-e2e
 
 The node stack ships as two binaries, split like `dockerd` and `docker`
 ([appendix](adr/appendix-binaries.md)): **`decdn-node`** is the daemon, with one
-subcommand, `run`; **`decdn`** is every command a human types. The sponsorship
-daemon and its onramp are two more ([`docs/sponsord/`](docs/sponsord/README.md)). Run
+subcommand, `run`; **`decdn`** is every command a human types. Run
 `decdn <command> --help` for flags.
 
 <details>
@@ -381,6 +379,7 @@ daemon and its onramp are two more ([`docs/sponsord/`](docs/sponsord/README.md))
 | `quote` | Price a pull of a `decdn:` URI from the rates the nodes sign in their answers to unpaid stream opens, before any paid byte |
 | `receipt {verify,settle}` | Check the pull receipt `get --receipt` wrote, offline; add the on-chain redemptions that settle it ([appendix](adr/appendix-pull-receipts.md#appendix-pull-receipts)) |
 | `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up`, `close`, `reclaim`, `assign` |
+| `sponsor` | Sign capabilities on a pool you own over HTTP, for your backend to hand to its users ([docs](docs/sponsor.md)) |
 | `publish {…}` | Publisher control plane: `namespace create`; seat and unseat authorized origins with `assign` and `revoke` |
 | `origin {import}` | Write local content into a local filesystem origin store, offline and config-free |
 | `self-update` | Replace this binary with the latest release whose `SHA256SUMS.minisig` the embedded key verifies; `--check` only reports |
@@ -427,19 +426,12 @@ crates/
   incentive/    — payment pools, staking, vouchers (alloy for Ethereum)
   reputation/   — local per-peer reputation scoring (ADR 008)
   e2e/          — test-only Rust↔contract fixtures (anvil + the production deploy script)
-  sponsord/     — sponsorship daemon binary `sponsord`: signs download capabilities against a PaymentPool, keeps it topped up
-  sponsord-onramp/ — public onramp binary `sponsord-onramp`: the gate, the `decdn.sh` / `decdn.ps1` installers, the hand-off
-  sponsord-core/ — the daemon's logic as a library, built on `client` and `incentive`
-  sponsord-api/ — sponsord wire types, error codes and typed HTTP clients (leaf crate)
-  sponsord-e2e/ — test-only: the daemon, the onramp and an installer run together
 contracts/      — Solidity contracts + Foundry (excluded from the Cargo workspace)
 ```
 
 The daemon is itself a paying client on its upstream cache-miss leg, so `node` depends on
-`client` like any other consumer; so does `sponsord-core`, which opens the pool a sponsor
-pays from. The leaf crates keep the publisher CLI, the client SDK and the sponsord servers
-free of any blob store or AWS SDK. `.github/scripts/check_crate_edges.py` enforces that
-boundary in CI.
+`client` like any other consumer. The leaf crates keep the publisher CLI and the client SDK
+free of any AWS SDK. `.github/scripts/check_crate_edges.py` enforces that boundary in CI.
 
 The contracts cover operator bonding, USDC settlement and the fee split,
 served-bytes governance, content takedown, and publisher namespaces.
@@ -476,7 +468,7 @@ how they interact.
 | Operating a node | [Operator runbook](docs/runbook.md), [key rotation](adr/appendix-operator-key-rotation.md), [upgrade path](adr/appendix-operator-upgrade-path.md) |
 | Monitoring | [Dashboards and alert rules](https://github.com/decdn/devops/tree/main/charts/decdn-node/files/monitoring) (in `decdn/devops`); [metric surface](adr/appendix-observability.md) |
 | Contracts | [`contracts/README.md`](contracts/README.md) |
-| Sponsored downloads | [`docs/sponsord/`](docs/sponsord/README.md): the daemon and onramp behind `decdn.sh` and `decdn.ps1` |
+| Sponsored downloads | [`docs/sponsor.md`](docs/sponsor.md): the capability signer; [decdn/onramp](https://github.com/decdn/onramp): the gate page and the `decdn.sh` / `decdn.ps1` installers |
 | Releases | [RELEASING.md](RELEASING.md): cutting, signing, and publishing a release |
 
 ## 🤝 Contributing

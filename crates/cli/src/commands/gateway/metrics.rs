@@ -1,7 +1,7 @@
 //! The gateway's metrics: what it served, refused and failed, as Prometheus
 //! text exposition and as the `counters` of `/_status`. Hand-rolled as
-//! `sponsord`'s are (a registry crate would add a shape of its own for ten
-//! series).
+//! `decdn sponsor`'s are (a registry crate would add a shape of its own for
+//! ten series).
 //!
 //! One unlabeled sibling counter per outcome, as `adr/appendix-observability.md`
 //! § Reason splits prefers: each outcome has its own operator remedy (no

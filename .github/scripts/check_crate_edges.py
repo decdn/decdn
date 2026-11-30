@@ -2,11 +2,10 @@
 """Fail if a crate depends on one the design says it must not.
 
 Cargo enforces acyclicity and nothing more. The direction the workspace's
-crates depend on each other is a design decision — four leaves that pull in
-no sibling, `cli`, `e2e`, `sponsord` and `sponsord-e2e` as sinks nothing
-depends on, a publisher CLI and two sponsord servers that link no AWS SDK,
-and a sponsord onramp that links no blob store either — and CLAUDE.md § Crate
-Structure states it.
+crates depend on each other is a design decision — three leaves that pull in
+no sibling, `cli` and `e2e` as sinks nothing depends on, and a publisher CLI
+and client SDK that link no AWS SDK — and CLAUDE.md § Crate Structure states
+it.
 Without this check nothing enforces it: an edge added the wrong way compiles
 green, and the first thing to notice is a `decdn` binary that has grown an S3
 client.
@@ -21,17 +20,16 @@ Two passes:
   (`cli` tests the daemon it is shipped beside). A member with no row fails,
   and a row for a member that does not exist fails too.
 * **Closure**, over one `cargo tree -p <crate>` per FOOTPRINT_GUARDED crate —
-  the `decdn-cli` binary, the `decdn-client` SDK it builds on, and the
-  `sponsord` and `sponsord-onramp` servers. Their
+  the `decdn-cli` binary and the `decdn-client` SDK it builds on. Their
   transitive normal and build dependencies must not include the blob store,
   the AWS SDK, the aws-lc crypto library or the JSON-RPC server
   (MUST_NOT_LINK), except what MAY_LINK grants one of them: the SDK keeps each
   download in the blob store, so it and the crates built on it may link it.
-  The direct table cannot see this: `onramp → api` is allowed, so `api`
-  quietly growing an `iroh-blobs` edge would pass the first pass and still put
-  the blob store in the onramp. The SDK is guarded on its own, not only through
-  the CLI, because a third party links it without the CLI. A walk that visits
-  nothing is a failure, not a clean closure.
+  The direct table cannot see this: `cli → cache` is allowed, so `cache`'s S3
+  client turned on by default would pass the first pass and still put the AWS
+  SDK in the CLI. The SDK is guarded on its own, not only through the CLI,
+  because a third party links it without the CLI. A walk that visits nothing
+  is a failure, not a clean closure.
 
   The closure is resolved per crate, never from `cargo metadata`: metadata
   resolves features once for the whole workspace, so the daemon's own
@@ -93,28 +91,16 @@ ALLOWED: dict[str, frozenset[str]] = {
         }
     ),
     "decdn-e2e": ANY,
-    # sponsord: the wire types are a leaf; the core builds on the client SDK;
-    # the daemon is a sink; the onramp is an embeddable library over the wire
-    # types alone (its gate is pluggable), so it is not a sink.
-    "sponsord-api": frozenset(),
-    "sponsord-core": frozenset(
-        {"decdn-client", "decdn-common", "decdn-incentive", "sponsord-api"}
-    ),
-    "sponsord": frozenset({"decdn-common", "decdn-incentive", "sponsord-api", "sponsord-core"}),
-    "sponsord-onramp": frozenset({"sponsord-api"}),
-    "sponsord-e2e": ANY,
 }
 # Nothing may depend on these, dev-deps aside.
-SINKS = frozenset({"decdn-cli", "decdn-e2e", "sponsord", "sponsord-e2e"})
+SINKS = frozenset({"decdn-cli", "decdn-e2e"})
 # The client SDK is AWS-free (#578, #1150): it links no S3 SDK, so a crate
 # built on `decdn-client` inherits none. It links the blob store, a download's
-# resumable store (#2881), and so does every crate built on it: the CLI, whose
-# gateway cache is the blob store too, and the sponsord daemon. The onramp is
-# built on the wire types alone and links none. All of them link one TLS
-# backend, ring, and no JSON-RPC server (#2454): aws-lc is a second crypto
-# library and a C build on every client target, and only the daemon serves the
-# admin RPC.
-FOOTPRINT_GUARDED = ("decdn-cli", "decdn-client", "sponsord", "sponsord-onramp")
+# resumable store (#2881), and so does the CLI built on it, whose gateway cache
+# is the blob store too. Both link one TLS backend, ring, and no JSON-RPC
+# server (#2454): aws-lc is a second crypto library and a C build on every
+# client target, and only the daemon serves the admin RPC.
+FOOTPRINT_GUARDED = ("decdn-cli", "decdn-client")
 MUST_NOT_LINK = frozenset(
     {
         "iroh-blobs",
@@ -134,7 +120,6 @@ MUST_NOT_LINK_PREFIXES = ("aws-sdk-", "aws-smithy-", "aws-lc-")
 MAY_LINK: dict[str, frozenset[str]] = {
     "decdn-cli": frozenset({"iroh-blobs"}),
     "decdn-client": frozenset({"iroh-blobs"}),
-    "sponsord": frozenset({"iroh-blobs"}),
 }
 # A build script compiles the crate too, so a build-dependency is an edge the
 # design has to allow; only dev-dependencies are exempt.

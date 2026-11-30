@@ -11,7 +11,7 @@ Closes #
 ## Breaking
 
 <!-- Delete this section if nothing breaks. Pre-mainnet, a breaking change is fine: name what breaks
-     (wire / postcard, config, contract ABI, storage layout, sponsord API or installer arguments) and what
+     (wire / postcard, config, contract ABI, storage layout, `decdn sponsor` API) and what
      an operator or a running download sees. Put `!` after the type in the PR title (or a `BREAKING CHANGE:`
      footer in the squash body): git-cliff files it under Breaking in the changelog and the release notes. -->
 
@@ -34,7 +34,6 @@ Only if touched:
 
 - [ ] `contracts/`: `(cd contracts && forge fmt --check && FOUNDRY_PROFILE=ci forge build --sizes --deny warnings && forge test)`, and `.gas-snapshot` regenerated with `(cd contracts && FOUNDRY_PROFILE=ci forge snapshot --snap .gas-snapshot)`
 - [ ] Public API of `decdn-protocol` or `decdn-client`: the `.snap` regenerated ([CONTRIBUTING § Public API snapshot](https://github.com/decdn/decdn/blob/main/CONTRIBUTING.md#public-api-snapshot))
-- [ ] A type in `sponsord-api`: `UPDATE_OPENAPI=1 cargo test -p sponsord-api --test openapi`
 - [ ] `adr/`: `make -C adr check-refs`, `adr/architecture.md` summary updated, terms and parameters consistent across ADRs
 - [ ] A crate dependency edge: the table in `.github/scripts/check_crate_edges.py` and the CLAUDE.md § Crate Structure paragraph updated together
 - [ ] A metric name: the row in `adr/appendix-observability.md` and the dashboards in `decdn/devops`

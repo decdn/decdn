@@ -15,7 +15,7 @@ body:
         - cache (engine, origin pull-through, GC)
         - payments (pools, vouchers, redeem, staking)
         - contracts (Solidity)
-        - sponsord (daemon, onramp, decdn.sh / decdn.ps1 installers)
+        - sponsor (decdn sponsor capability signer)
         - protocol (wire format, ALPNs, discovery, probe)
         - docs / ADRs
         - CI / tooling / release

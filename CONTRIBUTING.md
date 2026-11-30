@@ -89,7 +89,7 @@ Each form sets the issue type (Bug, Feature, Task) and a `kind:` label; a mainta
 | Family | Answers | Values |
 |--------|---------|--------|
 | `kind:` | what it is | bug, feature, docs, security, chore, test, question |
-| `area:` | where it lives | node, cli, client, cache, payments, contracts, sponsord, protocol, ci |
+| `area:` | where it lives | node, cli, client, cache, payments, contracts, protocol, ci |
 | `prio:` | when it gets done | critical, high, medium, low |
 | `status:` | why it is not moving | blocked, backlog, mainnet-blocking |
 | `design:` | the ADR process | adr, missing-decision, consistency, economics |
@@ -104,7 +104,7 @@ The live set on GitHub is the source; there is no label file to keep in sync. Ad
 - The PR title is a [Conventional Commit](https://www.conventionalcommits.org/) and becomes the squash-merge subject: `type(scope): subject`, with a type from `feat`, `fix`, `docs`, `chore`, `refactor`, `perf`, `test`, `build`, `ci`, `revert`, a lowercase first letter in the subject, and `!` after the type or a `BREAKING CHANGE:` footer when something breaks. The `pr-title` job gates merge and does not re-run on a title edit; push, or re-run the job.
 - Write `Closes #N` once per issue. GitHub reads only the first issue after a single keyword.
 - `CHANGELOG.md` is generated, never edited: `cargo release` renders the whole Conventional Commit history with git-cliff ([RELEASING.md](RELEASING.md)), so the PR title is the changelog line and the release-notes line. A `!` after the type, or a `BREAKING CHANGE:` footer, files it under `### Breaking`.
-- The [PR template](.github/pull_request_template.md) carries the verification list: the always-run commands, and the extra gates when a PR touches contracts, a public API snapshot, `sponsord-api`, `adr/`, a crate edge or a metric name.
+- The [PR template](.github/pull_request_template.md) carries the verification list: the always-run commands, and the extra gates when a PR touches contracts, a public API snapshot, the `decdn sponsor` API, `adr/`, a crate edge or a metric name.
 
 ## Build and Test
 
@@ -127,26 +127,9 @@ CARGO_BUILD_WARNINGS=deny cargo clippy -p decdn-incentive --no-default-features 
 ```
 
 The `--all-features` run is the only one that reaches anything behind an off-by-default feature —
-the `anvil-e2e` targets (journeys, the two `decdn-node` anvil tests, and sponsord's `chain_pool`
-and `binary_anvil`), the `anvil-e2e` + `sdk-e2e` `gateway_sdk` and `gateway_sdk_python` targets, `public-api-test`, the
-sponsord `test-support` fakes. Run it before pushing
-a change that touches gated code, or the first thing that tells you is a red CI.
-
-The sponsord crates (`crates/sponsord*`, [`docs/sponsord/`](docs/sponsord/README.md)) have two
-checks of their own. Their anvil-backed tests need `anvil` and `forge` on `PATH`, like the
-journeys:
-
-```bash
-cargo nextest run --features sponsord-core/anvil-e2e,sponsord/anvil-e2e \
-  -p sponsord-core -p sponsord --test chain_pool --test binary_anvil
-```
-
-And `sponsord-api`'s OpenAPI documents are snapshot-tested against its types, so after changing
-one (a doc comment on a wire type is its OpenAPI description) regenerate them:
-
-```bash
-UPDATE_OPENAPI=1 cargo test -p sponsord-api --test openapi
-```
+the `anvil-e2e` targets (journeys and the two `decdn-node` anvil tests), the `anvil-e2e` +
+`sdk-e2e` `gateway_sdk` and `gateway_sdk_python` targets, and `public-api-test`. Run it before
+pushing a change that touches gated code, or the first thing that tells you is a red CI.
 
 ### Compiler cache
 
@@ -435,7 +418,7 @@ Notes and common snags:
 
 `rust-toolchain.toml` pins an exact stable release (currently `1.99.1`); CI uses the same pin via the `toolchain: 1.99.1` input of every `dtolnay/rust-toolchain` step (the action itself is pinned by commit SHA) so pre-commit's `cargo clippy` runs the identical lint *rules* as CI. Identical rules, not identical coverage: the hook runs one invocation over the default-feature workspace, while the `clippy` job runs four (see [Build and Test](#build-and-test)). Under a rustup-managed `cargo`, the pinned toolchain auto-installs and is selected on first `cargo` invocation; other setups need to install `1.99.1` manually.
 
-Dependabot bumps the `rust:` tag in `deploy/sponsord/Dockerfile` on its own — it does **not** touch `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` or the workflows' `toolchain:` inputs. A toolchain bump therefore touches four kinds of site: `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so a Dependabot bump stays red until `rust-toolchain.toml`, `Cargo.toml` and the other sites move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version.
+A toolchain bump touches three kinds of site: `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` and the workflows' `toolchain:` inputs. `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so they move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version.
 
 MSRV (`rust-version.workspace = true` → 1.99.1) is the lower bound the workspace must compile under. It equals the stable lint pin, so there is no separate MSRV job: every Rust job compiles on that toolchain (only release `verify`'s cargo-semver-checks step builds rustdoc JSON on `stable`), and the pin check keeps the two from drifting apart. If MSRV is ever lowered below the pinned toolchain, add a dedicated `cargo check` job on the older floor and relax the pin check to a floor comparison.
 

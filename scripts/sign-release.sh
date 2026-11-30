@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Signs and publishes a release draft staged by .github/workflows/release.yml.
 #
-# The workflow builds the archives, the four container images and their SBOMs,
+# The workflow builds the archives, both container images and their SBOMs,
 # but signs nothing and publishes nothing — the GitHub Release is left as a
 # draft and every image manifest is pushed untagged. This script is the human
 # step: a maintainer verifies what CI produced, signs it with their own GPG key,
@@ -30,9 +30,7 @@
 #   DECDN_SKIP_DOCKERHUB  set to 1 to tag on GHCR only, skipping the Docker Hub
 #                         mirror and overview (implied by DECDN_SKIP_IMAGE_TAGS)
 #   DECDN_DOCKERHUB_REPO  the Docker Hub counterpart of DECDN_REPO (default:
-#                         DECDN_REPO). The decdn images are <it>-node and <it>;
-#                         the sponsord images are <its owner>/sponsord and
-#                         <its owner>/sponsord-onramp.
+#                         DECDN_REPO). The images are <it>-node and <it>.
 #   DECDN_DOCKERHUB_USERNAME, DECDN_DOCKERHUB_TOKEN
 #                         a Docker Hub personal access token for the overview
 #                         push, when the `docker login` credential is not one
@@ -69,40 +67,22 @@ die() { echo "error: $*" >&2; exit 1; }
 [[ "$REPO" == */* ]] || die "DECDN_REPO must be <owner>/<repo>, got '$REPO'"
 [[ "$DOCKERHUB_REPO" == */* ]] ||
   die "DECDN_DOCKERHUB_REPO must be <namespace>/<repo> (e.g. decdn/decdn), got '$DOCKERHUB_REPO'"
-# The organisation (or user) each repository lives under: the sponsord images
-# are named under it, not under the repository. That is why a rehearsal must
-# run from a fork under ANOTHER owner: a DECDN_REPO under `decdn` would promote
-# the production `ghcr.io/decdn/sponsord*` tags while the decdn images went to
-# the rehearsal names.
-OWNER="${REPO%%/*}"
-DOCKERHUB_OWNER="${DOCKERHUB_REPO%%/*}"
-if [[ "$REPO" != "decdn/decdn" && "$OWNER" == "decdn" ]]; then
-  die "DECDN_REPO=$REPO is under the decdn organisation but is not decdn/decdn: the
-sponsord images are named per owner, so this run would promote the production
-ghcr.io/decdn/sponsord tags. Rehearse from a fork under another owner."
-fi
 
 # The images, keyed by Dockerfile stage. The stage name is also the prefix of
 # the image's release assets: <stage>-image-digest.txt and
 # <stage>-<version>-sbom.spdx.json. `decdn-node` (daemon + CLI) carries a
 # `-node` suffix; `decdn` (CLI only) takes the repository's own name, as the
-# binary does; `sponsord` and `sponsord-onramp` take their binaries' names
-# under the owner, so operators pull `ghcr.io/decdn/sponsord` whichever
-# repository builds it. IMAGES and GHCR_IMAGE must match the `target:` /
-# `image:` pairs of release.yml's docker matrix, which is what wrote the
-# digest files; .github/scripts/check-image-name.sh enforces that.
-IMAGES=( "decdn-node" "decdn" "sponsord" "sponsord-onramp" )
+# binary does. IMAGES and GHCR_IMAGE must match the `target:` / `image:` pairs
+# of release.yml's docker matrix, which is what wrote the digest files;
+# .github/scripts/check-image-name.sh enforces that.
+IMAGES=( "decdn-node" "decdn" )
 declare -A GHCR_IMAGE=(
   [decdn-node]="ghcr.io/${REPO}-node"
   [decdn]="ghcr.io/${REPO}"
-  [sponsord]="ghcr.io/${OWNER}/sponsord"
-  [sponsord-onramp]="ghcr.io/${OWNER}/sponsord-onramp"
 )
 declare -A DOCKERHUB_IMAGE=(
   [decdn-node]="docker.io/${DOCKERHUB_REPO}-node"
   [decdn]="docker.io/${DOCKERHUB_REPO}"
-  [sponsord]="docker.io/${DOCKERHUB_OWNER}/sponsord"
-  [sponsord-onramp]="docker.io/${DOCKERHUB_OWNER}/sponsord-onramp"
 )
 
 # The files a GPG signature covers. SHA256SUMS transitively covers every
@@ -842,9 +822,9 @@ fi
 
 # ---- downstream ------------------------------------------------------------
 
-# decdn/devops pins decdn at a release tag (the role, chart, Compose and onramp
-# pins; the digests come from the release's signed assets) and carries the
-# script that opens the PR moving its pin to this release. It pins vX.Y.Z
+# decdn/devops pins decdn at a release tag (the role, chart and Compose pins;
+# the digests come from the release's signed assets) and carries the script
+# that opens the PR moving its pin to this release. It pins vX.Y.Z
 # releases only, so a pre-release opens no devops PR.
 # The script runs from a fresh clone of devops's main: it commits as your git
 # identity, pushes with your git credentials for github.com and opens the PR

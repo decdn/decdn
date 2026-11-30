@@ -62,11 +62,11 @@ pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> 
 /// Chain coordinates resolved flag > `[blockchain]`/`[identity]` config >
 /// default. Pure (parse-only) so the precedence is unit-testable.
 #[derive(Debug)]
-struct Resolved {
-    rpc_url: String,
-    payment_pool: Address,
-    chain_id: u64,
-    data_dir: PathBuf,
+pub(super) struct Resolved {
+    pub(super) rpc_url: String,
+    pub(super) payment_pool: Address,
+    pub(super) chain_id: u64,
+    pub(super) data_dir: PathBuf,
     keystore: PathBuf,
     /// File holding the keystore password, consulted after the
     /// `DECDN_KEYSTORE_PASSWORD` env var and before a prompt. CLI/env-only —
@@ -76,7 +76,7 @@ struct Resolved {
 
 impl Resolved {
     /// The chain and `PaymentPool` this command runs against.
-    const fn deployment(&self) -> Deployment {
+    pub(super) const fn deployment(&self) -> Deployment {
         Deployment {
             chain_id: self.chain_id,
             payment_pool: self.payment_pool,
@@ -156,7 +156,7 @@ fn resolve_chain(args: &cli::PoolChainArgs, file: &FileConfig) -> anyhow::Result
 /// [`resolve_chain`], once its `rpc_url` is checked to serve its chain: the
 /// start of every `pool` command that reads or writes the chain, before it
 /// unlocks a keystore.
-async fn resolve_verified_chain(
+pub(super) async fn resolve_verified_chain(
     args: &cli::PoolChainArgs,
     file: &FileConfig,
 ) -> anyhow::Result<Resolved> {
@@ -181,7 +181,7 @@ async fn verify_pool_rpc(rpc_url: &str, deployment: Deployment) -> anyhow::Resul
 /// Buyer signer for the on-chain `pool` commands (vouchers +
 /// open/top-up/close/reclaim txs). Password from `KEYSTORE_PASSWORD_ENV`, else
 /// `--keystore-password-file`, else TTY.
-fn load_buyer_signer(chain: &Resolved) -> anyhow::Result<PrivateKeySigner> {
+pub(super) fn load_buyer_signer(chain: &Resolved) -> anyhow::Result<PrivateKeySigner> {
     let password = super::chain_ctx::read_keystore_password(
         &super::chain_ctx::password_sources(
             chain.keystore_password_file.as_deref(),
@@ -195,7 +195,7 @@ fn load_buyer_signer(chain: &Resolved) -> anyhow::Result<PrivateKeySigner> {
 
 /// Parse a user-supplied `--pool-id`: 64 hex chars, optionally `0x`-prefixed
 /// (the on-chain `poolId` is `keccak256(owner, ownerPoolNonce)`, a `bytes32`).
-fn parse_pool_id(s: &str) -> anyhow::Result<PoolId> {
+pub(super) fn parse_pool_id(s: &str) -> anyhow::Result<PoolId> {
     B256::from_str(s)
         .map_err(|e| anyhow::anyhow!("invalid --pool-id {s:?}: expected a 32-byte hex hash: {e}"))
 }
@@ -203,7 +203,11 @@ fn parse_pool_id(s: &str) -> anyhow::Result<PoolId> {
 /// Reject a `getPool` read whose on-chain `owner` isn't this keystore — a wrong
 /// keystore/contract or a stale `--pool-id` (a zero `owner` means the pool was
 /// never opened on this contract).
-fn ensure_owned(on_chain_owner: Address, ours: Address, pool_id: PoolId) -> anyhow::Result<()> {
+pub(super) fn ensure_owned(
+    on_chain_owner: Address,
+    ours: Address,
+    pool_id: PoolId,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         on_chain_owner == ours,
         "pool {pool_id} on-chain owner {on_chain_owner} is not this keystore's address {ours} \

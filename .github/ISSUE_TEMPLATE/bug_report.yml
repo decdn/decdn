@@ -1,5 +1,5 @@
 name: Bug report
-description: decdn-node, the decdn CLI, the client SDK, sponsord or the contracts do not behave as documented.
+description: decdn-node, the decdn CLI, the client SDK or the contracts do not behave as documented.
 type: Bug
 labels: ["kind:bug"]
 body:
@@ -21,7 +21,7 @@ body:
         - cache (engine, origin pull-through, GC)
         - payments (pools, vouchers, redeem, staking)
         - contracts (Solidity)
-        - sponsord (daemon, onramp, decdn.sh / decdn.ps1 installers)
+        - sponsor (decdn sponsor capability signer)
         - protocol (wire format, ALPNs, discovery, probe)
         - docs / ADRs
         - CI / tooling / release

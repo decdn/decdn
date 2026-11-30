@@ -70,19 +70,11 @@ GRAPH: dict[str, list[str]] = {
         "decdn-node",
         "decdn-protocol",
     ],
-    "sponsord-api": [],
-    "sponsord-core": ["decdn-client", "decdn-common", "decdn-incentive", "sponsord-api"],
-    "sponsord": ["decdn-common", "decdn-incentive", "sponsord-api", "sponsord-core"],
-    "sponsord-onramp": ["sponsord-api"],
-    "sponsord-e2e": [],
 }
 
 DEV: dict[str, list[str]] = {
     "decdn-cli": ["decdn-incentive", "decdn-node"],
     "decdn-node": ["decdn-client", "decdn-incentive"],
-    "sponsord": ["decdn-client", "decdn-e2e", "sponsord-core"],
-    "sponsord-core": ["decdn-e2e"],
-    "sponsord-e2e": ["sponsord", "sponsord-api", "sponsord-core", "sponsord-onramp", "decdn-incentive"],
 }
 
 # External crates and what they pull, enough to exercise the closure walk.
@@ -191,8 +183,6 @@ def test_leaf_gaining_an_external_looking_internal_edge_is_an_error():
     [
         ("decdn-node", "decdn-cli"),
         ("decdn-node", "decdn-e2e"),
-        ("sponsord-onramp", "sponsord"),
-        ("sponsord-core", "sponsord-e2e"),
     ],
 )
 def test_nothing_may_depend_on_a_sink(dependant, sink):
@@ -204,39 +194,11 @@ def test_nothing_may_depend_on_a_sink(dependant, sink):
     assert sink in errors[0] and "sink" in errors[0], errors[0]
 
 
-def test_the_onramp_is_not_a_sink():
-    """The onramp is an embeddable library; an edge into it is an ordinary table miss."""
-    assert "sponsord-onramp" not in cce.SINKS
-    graph = {k: list(v) for k, v in GRAPH.items()}
-    graph["sponsord"].append("sponsord-onramp")
-    errors = run(graph=graph)
-    assert len(errors) == 1, errors
-    assert "sink" not in errors[0], errors[0]
-
-
-def test_sponsord_e2e_may_depend_on_anything_but_a_sink():
-    graph = {k: list(v) for k, v in GRAPH.items()}
-    graph["sponsord-e2e"].append("decdn-reputation")
-    assert run(graph=graph) == []
-    graph["sponsord-e2e"].append("sponsord")
-    errors = run(graph=graph)
-    assert len(errors) == 1, errors
-
-
-def test_leak_under_the_wire_types_reaches_only_the_sponsord_crates():
-    """`sponsord-api` is under both sponsord servers and under nothing else guarded."""
-    ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
-    ext["sponsord-api"] = ["aws-sdk-s3"]
-    errors = run(external_edges=ext)
-    assert [e.split()[0] for e in errors] == ["sponsord", "sponsord-onramp"], errors
-    assert all("← sponsord-api ←" in e for e in errors), errors
-
-
 def test_a_guarded_root_that_is_not_a_member_is_an_error(monkeypatch):
-    monkeypatch.setattr(cce, "FOOTPRINT_GUARDED", (*cce.FOOTPRINT_GUARDED, "sponsord-typo"))
+    monkeypatch.setattr(cce, "FOOTPRINT_GUARDED", (*cce.FOOTPRINT_GUARDED, "decdn-typo"))
     errors = run()
     assert len(errors) == 1, errors
-    assert "sponsord-typo" in errors[0] and "not a workspace member" in errors[0], errors[0]
+    assert "decdn-typo" in errors[0] and "not a workspace member" in errors[0], errors[0]
 
 
 def test_e2e_may_depend_on_anything_but_cli():
@@ -255,23 +217,11 @@ def test_dev_dependencies_are_not_edges():
     assert run(dev=dev) == []
 
 
-def test_closure_must_not_reach_the_blob_store_from_the_onramp():
-    """Only the onramp may not link the blob store.
-
-    The SDK keeps each download in it, so the SDK and every guarded crate built
-    on it may link it; the onramp sits on the wire types alone. A leak below
-    the SDK blames nobody, and one below the wire types blames the onramp.
-    """
+def test_blob_store_below_the_sdk_blames_nobody():
+    """The SDK keeps each download in the blob store, so every guarded crate may link it."""
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-common"].append("iroh-blobs")
     assert run(external_edges=ext) == []
-
-    ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
-    ext["sponsord-api"] = ["iroh-blobs"]
-    errors = run(external_edges=ext)
-    assert [e.split()[0] for e in errors] == ["sponsord-onramp"], errors
-    assert "iroh-blobs" in errors[0]
-    assert "sponsord-api" in errors[0], "the path should name the crate that introduced it"
 
 
 def test_client_sdk_may_link_the_blob_store():
@@ -287,11 +237,8 @@ def test_client_sdk_is_guarded_without_the_cli():
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-client"] = ["aws-sdk-s3"]
     errors = [e for e in run(graph=graph, external_edges=ext) if " links " in e]
-    # The SDK's own error, and the sponsord daemon's, which links the SDK
-    # through sponsord-core.
-    assert len(errors) == 2, errors
+    assert len(errors) == 1, errors
     assert errors[0].startswith("decdn-client links aws-sdk-s3"), errors[0]
-    assert errors[1].startswith("sponsord links aws-sdk-s3"), errors[1]
 
 
 def test_cli_only_leak_does_not_blame_the_sdk():
@@ -331,10 +278,9 @@ def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-incentive"] = ["origin-sdk"]
     errors = run(external_edges=ext, external=external)
-    assert len(errors) == 3, errors
+    assert len(errors) == 2, errors
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-cli" in errors[0], errors[0]
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-client" in errors[1], errors[1]
-    assert f"{forbidden} ← origin-sdk ← decdn-incentive ← sponsord" in errors[2], errors[2]
 
 
 def test_aws_lc_reached_through_rustls_is_an_error():
@@ -343,8 +289,8 @@ def test_aws_lc_reached_through_rustls_is_an_error():
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-common"].append("rustls")
     errors = run(external_edges=ext, external=external)
-    # aws-lc-rs and aws-lc-sys, for each of the CLI, the SDK and the daemon.
-    assert len(errors) == 6, errors
+    # aws-lc-rs and aws-lc-sys, for each of the CLI and the SDK.
+    assert len(errors) == 4, errors
     assert "aws-lc-sys ← aws-lc-rs ← rustls ← decdn-common ← decdn-client" in "\n".join(errors)
 
 
