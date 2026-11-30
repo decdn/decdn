@@ -973,6 +973,10 @@ impl FetchHost {
             chain.data_dir_source,
             "fetch",
         )?);
+        // Before the first chain read, and after the data-dir guard, which
+        // needs no network: every configured RPC must serve the chain the
+        // configuration names.
+        chain.config.verify().await?;
 
         // One discovery-enabled endpoint, reused for probing and every delivery
         // dial.
@@ -1292,7 +1296,7 @@ async fn discovery_pool(
             deployment.pool_account()
         )
     })?;
-    let rpc = provider::build_provider(&pool.rpc_url, signer)?;
+    let rpc = provider::build_provider(&pool.rpc_url, deployment.chain_id, signer)?;
     let contract = PaymentPool::new(deployment.payment_pool, rpc);
     discovery_ctx(
         host.store.as_ref(),
@@ -1474,7 +1478,7 @@ pub(crate) async fn fetch_on(
                 pass_pool.pool_account()
             )
         })?;
-        let rpc = provider::build_provider(&pool.rpc_url, &signer)?;
+        let rpc = provider::build_provider(&pool.rpc_url, pass_pool.chain_id, &signer)?;
         let contract = PaymentPool::new(pass_pool.payment_pool, rpc.clone());
         let voucher_dom = pass_pool.voucher_domain();
         // The pool's token is `PaymentPool.usdc()`, immutable per contract, so
@@ -2400,6 +2404,8 @@ pub(crate) async fn resolve_delegation(
         return Ok(None);
     };
     chain.working_deposit = U256::ZERO;
+    // The owner read below runs on the configured RPCs.
+    chain.config.verify().await?;
     let pool = super::capability_pool::capability_pool(
         &grant,
         &chain.config.payment_pools,

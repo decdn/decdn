@@ -87,7 +87,7 @@ async fn remaining_grows_after_topup() {
 
     // 3. Build the sponsor's pool client against the fixture endpoint + pool addr,
     //    driving it exactly as sponsord does.
-    let pool = ChainPool::connect(&chain.rpc_url(), chain.addrs().payment_pool, signer.clone())
+    let pool = ChainPool::connect(&chain.rpc_url(), deployment, signer.clone())
         .await
         .expect("connect");
 

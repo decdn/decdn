@@ -97,7 +97,8 @@ impl Buyer {
     pub(crate) async fn connect(env: Env) -> Result<Self> {
         let signer = Arc::new(load_signer(&env.keystore, &env.keystore_password)?);
         let owner = signer.address();
-        let rpc = provider::build_provider(&env.rpc_url, &signer)?;
+        provider::ensure_chain_id(&env.rpc_url, env.chain_id, "DECDN_RPC_URL").await?;
+        let rpc = provider::build_provider(&env.rpc_url, env.chain_id, &signer)?;
         let contract = PaymentPool::new(env.payment_pool, rpc.clone());
         let deployment = Deployment {
             chain_id: env.chain_id,
@@ -196,7 +197,7 @@ impl Buyer {
         };
         let contract = PaymentPool::new(
             self.env.payment_pool,
-            provider::build_provider(&self.env.rpc_url, self.payer.owner())?,
+            provider::build_provider(&self.env.rpc_url, self.env.chain_id, self.payer.owner())?,
         );
         let ctx = decdn_client::funding::discovery_ctx(
             &self.store,
@@ -256,7 +257,7 @@ impl Buyer {
         let deadlines = PullDeadlines::new(Duration::from_secs(30), Duration::from_secs(30), 4096)?;
         let contract = PaymentPool::new(
             self.env.payment_pool,
-            provider::build_provider(&self.env.rpc_url, self.payer.owner())?,
+            provider::build_provider(&self.env.rpc_url, self.env.chain_id, self.payer.owner())?,
         );
 
         let mut candidates = Vec::with_capacity(holders.len());

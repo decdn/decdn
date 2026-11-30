@@ -2,7 +2,7 @@
 //! local state, how it funds its pool, and how it finds the holders.
 //!
 //! Each value is resolved once by the caller and read by every lane the pull
-//! builds. Nothing here touches the network.
+//! builds. Only [`ChainConfig::verify`] touches the network.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -52,7 +52,23 @@ pub struct ChainConfig {
     /// first. A fetch pays each node through one of them
     /// ([`crate::pool_route::PoolRoute`]).
     pub payment_pools: Vec<PaymentPoolChain>,
+    /// Whether [`ChainConfig::verify`] passed. Clones share it, so a config
+    /// handed to several entry points reads each RPC's chain id once.
+    verified: Verified,
 }
+
+/// The outcome of [`ChainConfig::verify`], shared by every clone of one
+/// config. It plays no part in equality.
+#[derive(Debug, Clone, Default)]
+struct Verified(std::sync::Arc<tokio::sync::OnceCell<()>>);
+
+impl PartialEq for Verified {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Verified {}
 
 impl ChainConfig {
     /// The chains a pull runs on, with at least one payment pool and no pool
@@ -82,7 +98,68 @@ impl ChainConfig {
         Ok(Self {
             governance,
             payment_pools,
+            verified: Verified::default(),
         })
+    }
+
+    /// Check that each configured `rpc_url` serves the chain the
+    /// configuration names: the governance chain's, and each payment pool's.
+    /// It reads `eth_chainId` once for each distinct RPC, concurrently, and
+    /// only on the first call: a later call on this config or a clone of it
+    /// returns at once, even if a field was changed since. Every SDK entry
+    /// point that reads the chain
+    /// ([`crate::bundle::select_nodes`], [`crate::quote::census_nodes`],
+    /// [`crate::targets::resolve_target_node`] and
+    /// [`crate::bundle::BundlePullerBuilder::build`]) calls it before its
+    /// first chain read; a pinned node needs no chain read to be selected.
+    ///
+    /// # Errors
+    ///
+    /// An RPC serves another chain (the error names the configured and the
+    /// served chain id), or a chain id read fails.
+    pub async fn verify(&self) -> anyhow::Result<()> {
+        self.verified
+            .0
+            .get_or_try_init(|| self.verify_uncached())
+            .await?;
+        Ok(())
+    }
+
+    async fn verify_uncached(&self) -> anyhow::Result<()> {
+        let mut urls: Vec<&str> = std::iter::once(self.governance.rpc_url.as_str())
+            .chain(self.payment_pools.iter().map(|pool| pool.rpc_url.as_str()))
+            .collect();
+        urls.sort_unstable();
+        urls.dedup();
+        let served = futures_util::future::try_join_all(urls.iter().map(|url| async move {
+            crate::provider::served_chain_id(url)
+                .await
+                .map(|chain_id| (*url, chain_id))
+        }))
+        .await?;
+        let served_by = |url: &str| {
+            served
+                .iter()
+                .find(|(served_url, _)| *served_url == url)
+                .map(|(_, chain_id)| *chain_id)
+                .ok_or_else(|| anyhow::anyhow!("no eth_chainId read for an rpc_url"))
+        };
+        crate::provider::chain_id_matches(
+            self.governance.chain_id,
+            served_by(&self.governance.rpc_url)?,
+            &"governance chain (blockchain)",
+        )?;
+        for pool in &self.payment_pools {
+            crate::provider::chain_id_matches(
+                pool.deployment.chain_id,
+                served_by(&pool.rpc_url)?,
+                &format_args!(
+                    "payment pool {} (blockchain.payment_chains)",
+                    pool.deployment.pool_account()
+                ),
+            )?;
+        }
+        Ok(())
     }
 
     /// The first configured payment pool: the pool a node with no
@@ -270,3 +347,7 @@ pub trait FetchMarks: Send + Sync {
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

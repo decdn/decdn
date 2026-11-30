@@ -302,14 +302,13 @@ async fn scan_pool(
 ) -> anyhow::Result<PoolScan> {
     let deployment = target.pool.deployment;
     let account = deployment.pool_account().to_string();
+    decdn_client::provider::ensure_chain_id(
+        &target.pool.rpc_url,
+        deployment.chain_id,
+        format!("pool {account} (--pool-rpc-url)"),
+    )
+    .await?;
     let provider = decdn_client::provider::build_read_provider(&target.pool.rpc_url)?;
-    let rpc_chain_id = bounded("eth_chainId", provider.get_chain_id()).await?;
-    anyhow::ensure!(
-        rpc_chain_id == deployment.chain_id,
-        "the RPC serves chain {rpc_chain_id}, but pool {account} is on chain {}; pass \
-         --pool-rpc-url for that chain",
-        deployment.chain_id
-    );
     let contract = PaymentPool::new(deployment.payment_pool, &provider);
     let usdc = bounded("PaymentPool.usdc()", contract.usdc().call()).await?;
     let operator_bps = bounded("PaymentPool.operatorBps()", contract.operatorBps().call())

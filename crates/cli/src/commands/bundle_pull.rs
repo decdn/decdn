@@ -876,6 +876,10 @@ pub(crate) async fn bundle_pull(
         chain.data_dir_source,
         "pull",
     )?);
+    // Before the first chain read, and after the data-dir guard, which needs
+    // no network: every configured RPC must serve the chain the configuration
+    // names.
+    chain.config.verify().await?;
     let endpoint = client_endpoint::client_endpoint(&relays, &disc).await?;
     // The body runs in `pull_over`, so the endpoint closes on every exit —
     // success, an early return, or an error — and its open connections end

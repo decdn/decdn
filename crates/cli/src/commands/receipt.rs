@@ -544,13 +544,13 @@ async fn settle_file(args: &ReceiptSettleArgs, config_path: Option<&Path>) -> an
         .transpose()?
         .and_then(|chains| chains.into_iter().find(|p| p.chain_id == chain_id));
     let (rpc_url, span) = settle_coordinates(args, chain_id, known_payment.as_ref(), config_path)?;
+    decdn_client::provider::ensure_chain_id(
+        &rpc_url,
+        chain_id,
+        "the receipt's payment chain (--rpc-url)",
+    )
+    .await?;
     let provider = decdn_client::provider::build_read_provider(&rpc_url)?;
-    let rpc_chain_id = bounded("eth_chainId", provider.get_chain_id()).await?;
-    anyhow::ensure!(
-        rpc_chain_id == chain_id,
-        "the RPC serves chain {rpc_chain_id}, but the receipt's pool is on payment chain \
-         {chain_id}; pass --rpc-url for that chain"
-    );
     let head = bounded("the latest block number", provider.get_block_number()).await?;
     let from = if let Some(block) = args.from_block {
         block

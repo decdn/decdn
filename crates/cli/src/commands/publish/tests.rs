@@ -904,14 +904,6 @@ fn unique_operators_accepts_distinct_rejects_dupes() {
     assert!(err.contains(&format!("{a:#x}")), "{err}");
 }
 
-#[test]
-fn chain_id_guard_matches_and_mismatches() {
-    assert!(chain_id_guard(421_614, 421_614).is_ok());
-    let err = chain_id_guard(421_614, 31_337).unwrap_err().to_string();
-    assert!(err.contains("421614"), "{err}");
-    assert!(err.contains("31337"), "{err}");
-}
-
 /// `publish point` prints what it signed and where it went: a dry run loads
 /// no keystore and submits nothing; a stored pointer names the namespace's
 /// URL.

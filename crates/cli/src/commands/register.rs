@@ -43,7 +43,8 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     let multiaddrs = registration_multiaddrs(&args.multiaddrs, &file, None)?;
 
     let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let provider = decdn_client::provider::build_provider(&resolved.rpc_url, &signer)?;
+    let provider =
+        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
     let bond = CapacityBond::new(cb_addr, &provider);
 
     // An oversized set fails here, before the terms prompt, and on `--dry-run`

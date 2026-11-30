@@ -346,6 +346,8 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     let file = load_file_config(config_path)?;
     fill_chain_defaults(&mut common, &file)?;
     let chain = resolve_chain(&common, &file)?.config;
+    // A gateway on the wrong chain fails at startup, not on its first pull.
+    chain.verify().await?;
     let stall = Duration::from_secs(*common.give_up_after_secs.get_or_insert(GIVE_UP_AFTER_SECS));
     let root = common
         .data_dir

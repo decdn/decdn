@@ -1,7 +1,8 @@
 //! HTTP provider builders for the `decdn` CLI and SDK clients — a
 //! wallet-filled builder that signs and sends transactions, and a wallet-free
-//! builder for reads that run before a keystore is unlocked — plus the
-//! retryable-vs-permanent classifier for a failed chain read
+//! builder for reads that run before a keystore is unlocked — the check that
+//! an RPC serves the chain the configuration names ([`ensure_chain_id`](crate::provider::ensure_chain_id)), and
+//! the retryable-vs-permanent classifier for a failed chain read
 //! ([`is_permanent_contract_error`](crate::provider::is_permanent_contract_error),
 //! [`is_permanent_rpc_error`](crate::provider::is_permanent_rpc_error)).
 //!
@@ -23,7 +24,10 @@ use anyhow::Context;
 use decdn_incentive::tx::{GasHeadroomFiller, SendLegLayer};
 
 /// Build a wallet-filled HTTP provider that signs and sends transactions as
-/// `signer`. It reads the pending nonce on every send, so it stays correct
+/// `signer` for chain `chain_id`. It never asks the RPC for the chain id, so
+/// a transaction is signed only for the chain the caller names; an RPC on
+/// another chain rejects it ([`ensure_chain_id`] fails before that). It reads
+/// the pending nonce on every send, so it stays correct
 /// after a send that pins its own nonce ([`crate::buyer_pool::top_up`]) or a
 /// transaction sent from elsewhere. It carries [`SendLegLayer`], which every
 /// reader of `decdn_incentive::tx::send_broadcast_unknown` (the senders in
@@ -46,6 +50,7 @@ use decdn_incentive::tx::{GasHeadroomFiller, SendLegLayer};
 // provider to APIs that need `P: 'static` (`DynProvider::erased`).
 pub fn build_provider(
     rpc_url: &str,
+    chain_id: u64,
     signer: &PrivateKeySigner,
 ) -> anyhow::Result<impl Provider + Clone + use<>> {
     decdn_common::tls::install_crypto_provider();
@@ -54,10 +59,102 @@ pub fn build_provider(
         .layer(SendLegLayer)
         .filler(GasHeadroomFiller::default())
         .with_simple_nonce_management()
-        .fetch_chain_id()
+        .with_chain_id(chain_id)
         .wallet(EthereumWallet::from(signer.clone()))
         .connect_http(parse_rpc_url(rpc_url)?))
 }
+
+/// How long [`served_chain_id`] waits for the RPC's answer.
+const CHAIN_ID_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The chain id `rpc_url` serves: its `eth_chainId`.
+///
+/// # Errors
+///
+/// `rpc_url` is not a valid URL, or the read fails or does not answer within
+/// 30 s. The error never echoes the URL: a URL in a transport error is
+/// stripped.
+pub async fn served_chain_id(rpc_url: &str) -> anyhow::Result<u64> {
+    let provider = build_read_provider(rpc_url)?;
+    match tokio::time::timeout(CHAIN_ID_TIMEOUT, provider.get_chain_id()).await {
+        // A transport error names the URL, which can carry an API key.
+        Ok(served) => served.map_err(|e| {
+            anyhow::anyhow!(
+                "read eth_chainId: {}",
+                decdn_common::redact::sanitize_error_sources(&e)
+            )
+        }),
+        Err(_) => anyhow::bail!(
+            "eth_chainId did not answer within {}s",
+            CHAIN_ID_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// Fail unless `rpc_url` serves chain `expected`. `what` names the
+/// configured chain in the error, which then names the configured and the
+/// served chain id.
+///
+/// # Errors
+///
+/// The RPC serves another chain, or [`served_chain_id`] fails.
+pub async fn ensure_chain_id(
+    rpc_url: &str,
+    expected: u64,
+    what: impl std::fmt::Display,
+) -> anyhow::Result<()> {
+    let served = served_chain_id(rpc_url)
+        .await
+        .with_context(|| what.to_string())?;
+    chain_id_matches(expected, served, &what)
+}
+
+/// The comparison [`ensure_chain_id`] makes, apart from its read: fail with
+/// a [`ChainMismatch`] unless `served` is `expected`.
+///
+/// # Errors
+///
+/// `served` is not `expected`.
+pub fn chain_id_matches(
+    expected: u64,
+    served: u64,
+    what: &impl std::fmt::Display,
+) -> anyhow::Result<()> {
+    if served == expected {
+        return Ok(());
+    }
+    Err(ChainMismatch {
+        what: what.to_string(),
+        expected,
+        served,
+    }
+    .into())
+}
+
+/// An `rpc_url` serves another chain than the configuration names. A caller
+/// tells it from a failed read with [`anyhow::Error::is`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainMismatch {
+    /// The configured chain the `rpc_url` belongs to.
+    pub what: String,
+    /// The configured chain id.
+    pub expected: u64,
+    /// The chain id the `rpc_url` serves.
+    pub served: u64,
+}
+
+impl std::fmt::Display for ChainMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: the configured chain_id is {} but its rpc_url serves chain {}; fix the \
+             chain_id or the rpc_url",
+            self.what, self.expected, self.served
+        )
+    }
+}
+
+impl std::error::Error for ChainMismatch {}
 
 /// Build a wallet-free HTTP provider for read-only calls. It lets a command
 /// read chain state before it unlocks a keystore, so a check that fails asks

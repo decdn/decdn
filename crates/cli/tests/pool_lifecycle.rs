@@ -106,10 +106,10 @@ async fn reclaim_with_unparseable_pool_id_errors_before_touching_chain() {
     assert!(err.to_string().contains("invalid --pool-id"), "{err}");
 }
 
-/// `reclaim --pool-id` reads the pool on a wallet-free provider before anything
-/// else touches local state: with no keystore and an unreachable RPC, the
-/// failure is the `getPool` read, not a keystore or password error, and the
-/// buyer-pool store is never created.
+/// `reclaim --pool-id` reads the chain (the RPC's chain id, then the pool) on
+/// a wallet-free provider before anything else touches local state: with no
+/// keystore and an unreachable RPC, the failure is the chain id read, not a
+/// keystore or password error, and the buyer-pool store is never created.
 #[tokio::test]
 async fn reclaim_pool_reads_chain_before_store_or_keystore() {
     let dir = data_dir();
@@ -125,7 +125,7 @@ async fn reclaim_pool_reads_chain_before_store_or_keystore() {
         .await
         .expect_err("an unreachable RPC must fail the pre-check");
     let msg = format!("{err:#}");
-    assert!(msg.contains("getPool failed"), "{msg}");
+    assert!(msg.contains("eth_chainId"), "{msg}");
     // The transport class stays in the chain beneath the context (#2277).
     assert!(
         msg.to_lowercase().contains("connection refused"),
