@@ -317,6 +317,16 @@ fn lifecycle_event_signatures_match_contract() {
     );
 }
 
+/// Batch companion selector for `getPool` (the node's batched admission read).
+#[test]
+fn get_pools_by_ids_signature_matches_contract() {
+    use alloy::sol_types::SolCall;
+    assert_eq!(
+        PaymentPool::getPoolsByIdsCall::SIGNATURE,
+        "getPoolsByIds(bytes32[])"
+    );
+}
+
 /// Batch companion selector for `getAuthorization` (ADR 003 § redeemer
 /// batching).
 #[test]

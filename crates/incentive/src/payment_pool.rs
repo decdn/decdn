@@ -19,7 +19,9 @@
 //!   the CCTP sweep route `tokenMessenger()`, `sweepRecipient()` and
 //!   `sweepDomain()`;
 //! - reads: `getPool(poolId)` (owner, status, deposit, dispute deadline,
-//!   totalRedeemed), `getAuthorization(poolId, signer)` (spending cap,
+//!   totalRedeemed), `getPoolsByIds(poolIds)` (the batch companion to
+//!   `getPool`, one record per id in input order),
+//!   `getAuthorization(poolId, signer)` (spending cap,
 //!   expiry, spent), `getAuthorizations(poolIds, signers)` (the batch
 //!   companion to `getAuthorization`, one read per pair in input order),
 //!   `getWatermark(poolId, signer, provider)` (the
@@ -223,6 +225,11 @@ mod sol_types {
 
             /// Full on-chain pool record.
             function getPool(bytes32 poolId) external view returns (Pool memory);
+
+            /// The batch companion to `getPool`: one record per id, in input
+            /// order. An unknown id reads as a zero record. The node's
+            /// admission reads of unseen pools go out in one call.
+            function getPoolsByIds(bytes32[] calldata poolIds) external view returns (Pool[] memory);
 
             /// A signer's spending cap, expiry, and spent-so-far against a
             /// pool. Zero cap and zero expiry means the signer is not yet

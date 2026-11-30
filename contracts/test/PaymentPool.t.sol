@@ -2563,6 +2563,52 @@ contract PaymentPoolTest is Test {
         pool.getAuthorizations(ids, signers);
     }
 
+    function test_getPoolsByIds_matchesGetPoolInInputOrder() public {
+        bytes32 open = _open();
+        bytes32 closing = _open();
+        vm.prank(owner);
+        pool.closePool(closing);
+
+        bytes32[] memory ids = new bytes32[](3);
+        ids[0] = closing;
+        ids[1] = keccak256("unknown pool");
+        ids[2] = open;
+
+        PaymentPoolBase.Pool[] memory records = pool.getPoolsByIds(ids);
+        assertEq(records.length, 3);
+        for (uint256 i = 0; i < ids.length; i++) {
+            PaymentPoolBase.Pool memory single = pool.getPool(ids[i]);
+            assertEq(records[i].owner, single.owner);
+            assertEq(uint8(records[i].status), uint8(single.status));
+            assertEq(uint256(records[i].disputeDeadline), uint256(single.disputeDeadline));
+            assertEq(uint256(records[i].deposit), uint256(single.deposit));
+            assertEq(uint256(records[i].totalRedeemed), uint256(single.totalRedeemed));
+        }
+        assertEq(records[0].owner, owner);
+        assertEq(uint8(records[0].status), uint8(PaymentPoolBase.Status.Closing));
+        // An unknown id reads as a zero record.
+        assertEq(records[1].owner, address(0));
+        assertEq(uint256(records[1].deposit), 0);
+        assertEq(uint256(records[2].deposit), uint256(DEPOSIT));
+    }
+
+    function test_getPoolsByIds_fullSizeBatch() public {
+        uint256 n = 512;
+        bytes32 id = _open();
+        bytes32[] memory ids = new bytes32[](n);
+        for (uint256 i = 0; i < n; i++) {
+            ids[i] = i % 2 == 0 ? id : bytes32(i);
+        }
+
+        PaymentPoolBase.Pool[] memory records = pool.getPoolsByIds(ids);
+        assertEq(records.length, n);
+    }
+
+    function test_getPoolsByIds_emptyBatchReturnsEmpty() public view {
+        bytes32[] memory ids = new bytes32[](0);
+        assertEq(pool.getPoolsByIds(ids).length, 0);
+    }
+
     function test_getWatermarks_batchesRedeemedAndUntouchedLanes() public {
         bytes32 id0 = _open();
         address provider2 = address(0xCAFE);
