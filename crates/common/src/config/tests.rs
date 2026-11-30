@@ -1135,6 +1135,7 @@ pub(super) fn test_payment_chain() -> types::PaymentChainConfig {
         rpc_url: Some("https://payment.example/rpc".to_owned()),
         chain_id: Some(84_532),
         payment_pools: vec![ALT_ADDR_1.to_owned()],
+        redeem_idle_floor_micro_usdc: None,
     }
 }
 
@@ -1200,11 +1201,13 @@ fn split_config_resolves_governance_and_payment_chains() -> anyhow::Result<()> {
                     rpc_url: "https://base.example/rpc".to_owned(),
                     chain_id: 84_532,
                     payment_pools: vec![one, two],
+                    redeem_idle_floor_micro_usdc: DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC,
                 },
                 ResolvedPaymentChain {
                     rpc_url: "https://arb.example/rpc".to_owned(),
                     chain_id: 421_614,
                     payment_pools: vec![one],
+                    redeem_idle_floor_micro_usdc: DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC,
                 },
             ],
         "{:?}",
@@ -1360,6 +1363,7 @@ fn payment_chain_fields_expand_env() -> anyhow::Result<()> {
                 rpc_url: Some("${HOME}/rpc".to_owned()),
                 chain_id: Some(84_532),
                 payment_pools: vec!["${HOME}/pool".to_owned()],
+                redeem_idle_floor_micro_usdc: None,
             }],
             ..Default::default()
         }),

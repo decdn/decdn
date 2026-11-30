@@ -100,6 +100,7 @@ fn default_config_template_covers_every_wired_field() {
         rpc_url: payment_rpc_url,
         chain_id: payment_chain_id,
         payment_pools,
+        redeem_idle_floor_micro_usdc,
     } = &config::types::PaymentChainConfig::default();
     let blockchain = [
         ("rpc_url =", rpc_url.is_none()),
@@ -108,6 +109,10 @@ fn default_config_template_covers_every_wired_field() {
         ("payment_pools =", payment_pools.is_empty()),
         ("rpc_url =", payment_rpc_url.is_none()),
         ("chain_id =", payment_chain_id.is_none()),
+        (
+            "redeem_idle_floor_micro_usdc =",
+            redeem_idle_floor_micro_usdc.is_none(),
+        ),
         (
             "cctp_sweep_receiver_address =",
             cctp_sweep_receiver_address.is_none(),

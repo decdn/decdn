@@ -181,6 +181,8 @@ pub struct ResolvedPaymentChain {
     /// The accepted `PaymentPool` contracts on this chain, in configured
     /// order, none twice.
     pub payment_pools: Vec<alloy::primitives::Address>,
+    /// The idle-lane redemption floor on this chain, in `µUSDC`, above zero.
+    pub redeem_idle_floor_micro_usdc: u64,
 }
 
 /// Resolved cache fields.

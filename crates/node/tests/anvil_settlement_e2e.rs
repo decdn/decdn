@@ -88,7 +88,7 @@ use decdn_node::buyer_pool::BuyerPoolService;
 use decdn_node::chain_events::boot_retry::BootRetry;
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
-use decdn_node::payment_settlement::PoolSettlementService;
+use decdn_node::payment_settlement::{PoolSettlementService, RedeemFloors};
 use decdn_node::pool_store::{Deployment, PersistentPoolStateStore};
 use decdn_protocol::ALPN_CLIENT;
 use iroh::EndpointAddr;
@@ -729,7 +729,10 @@ async fn run_e2e() -> anyhow::Result<()> {
         Arc::clone(&store),
         Arc::clone(&ledger),
         Arc::clone(&handler),
-        U256::from(REDEEM_THRESHOLD_MICRO_USDC),
+        RedeemFloors::new(
+            U256::from(REDEEM_THRESHOLD_MICRO_USDC),
+            U256::from(REDEEM_THRESHOLD_MICRO_USDC),
+        ),
         300,
         Duration::from_secs(300),
         Arc::clone(&metrics),

@@ -712,7 +712,7 @@ pub struct DecdnMetrics {
     /// Redeem hints the redeemer dropped because their lane is parked (#2340).
     /// A lane parks when its hint-path redemption hits a chain fault — a
     /// failed pre-redeem watermark read or a `redeemMany` that did not land,
-    /// an RPC fault or a revert alike. Each sweep (self-tick or serve cutoff)
+    /// an RPC fault or a revert alike. Each sweep (self-tick or idle wake)
     /// retries the parked lanes with every other lane, and only a sweep that
     /// finishes without a chain fault releases them. So an RPC outage costs one
     /// failed attempt per lane per interval: the sweep's batched retry. Hints

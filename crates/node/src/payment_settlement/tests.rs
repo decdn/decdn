@@ -1652,6 +1652,12 @@ fn open_pools() -> PoolProjection {
     projection
 }
 
+/// Floors whose idle floor equals the chunk floor `chunk`, so an idle lane
+/// redeems only where its chunk would.
+fn floors(chunk: U256) -> RedeemFloors {
+    RedeemFloors::new(chunk, chunk)
+}
+
 /// Build a [`PlannedLane`] for a given pool/signer, with an optional
 /// capability registration, for `group_by_pool` tests.
 fn planned(pool: u8, signer: u8, unredeemed: u64, register: bool) -> PlannedLane {
@@ -1671,7 +1677,7 @@ fn planned(pool: u8, signer: u8, unredeemed: u64, register: bool) -> PlannedLane
         },
         owed: U256::from(unredeemed),
         unredeemed: U256::from(unredeemed),
-        final_claim: false,
+        idle: false,
         voucher: PaymentPool::LaneVoucher {
             signer: signer_addr,
             cumulative: unredeemed,
@@ -2281,7 +2287,7 @@ async fn a_sub_floor_plan_set_reads_nothing_from_the_chain() -> Result<()> {
         &store,
         vec![planned(1, 0, 10, false)],
         SELLER,
-        U256::from(1_000_000u64),
+        floors(U256::from(1_000_000u64)),
         300,
         true,
         &metrics,
@@ -2332,7 +2338,7 @@ async fn a_set_that_clears_the_floor_in_total_reads_every_lane() -> Result<()> {
             planned(1, 2, 300_000, false),
         ],
         SELLER,
-        U256::from(500_000u64),
+        floors(U256::from(500_000u64)),
         2,
         true,
         &metrics,
@@ -2373,7 +2379,7 @@ async fn a_zero_floor_still_reads_every_lane() -> Result<()> {
         &store,
         vec![planned(1, 0, 1, false), planned(1, 1, 1, false)],
         SELLER,
-        U256::ZERO,
+        floors(U256::ZERO),
         300,
         false,
         &metrics,
@@ -2415,9 +2421,8 @@ fn shutdown_service<P: Provider + Clone + 'static>(
         store,
         paid: PaidWatermarks::default(),
         self_address,
-        redeem_threshold,
+        floors: floors(redeem_threshold),
         redeem_max_vouchers_per_tx: 300,
-        margin_secs: hour_tick_margin(),
         metrics,
         pool_view: open_pools(),
         recorder: test_recorder(),
@@ -2618,127 +2623,6 @@ fn expiring_lane(signer: u8, expiry: u64) -> LaneState {
     st
 }
 
-#[test]
-fn serve_cutoff_wake_is_one_second_past_the_cutoff() {
-    let me = Address::from([20u8; 20]);
-    let paid = PaidWatermarks::default();
-    let st = expiring_lane(1, 10_000);
-    assert_eq!(serve_cutoff_wake(&st, &paid, me, 420, 0, 0), Some(9_581));
-    assert_eq!(
-        serve_cutoff_wake(&st, &paid, me, 420, 9_580, 9_580),
-        Some(9_581),
-        "a wake still ahead of the last scan is kept"
-    );
-    assert_eq!(
-        serve_cutoff_wake(&st, &paid, me, 420, 9_581, 9_581),
-        None,
-        "the sweep at a cutoff does not schedule that cutoff again"
-    );
-    assert_eq!(
-        serve_cutoff_wake(&expiring_lane(1, 200), &paid, me, 100, 0, 0),
-        Some(101),
-        "an expiry inside the margin saturates instead of underflowing"
-    );
-}
-
-/// A cutoff that passed with no scan after it is due at once: at start
-/// (`swept_at == 0`), or for a hint handled after its lane's cutoff.
-#[test]
-fn a_cutoff_passed_unscanned_is_due_now() {
-    let me = Address::from([20u8; 20]);
-    let paid = PaidWatermarks::default();
-    let st = expiring_lane(1, 10_000);
-    assert_eq!(
-        serve_cutoff_wake(&st, &paid, me, 420, 0, 9_700),
-        Some(9_700),
-        "the node was down at the cutoff"
-    );
-    assert_eq!(
-        serve_cutoff_wake(&st, &paid, me, 420, 9_500, 9_700),
-        Some(9_700),
-        "the last scan ran before the cutoff"
-    );
-    assert_eq!(
-        serve_cutoff_wake(&st, &paid, me, 420, 9_600, 9_700),
-        None,
-        "a scan after the cutoff already read the final claim"
-    );
-    assert_eq!(
-        serve_cutoff_wake(&st, &paid, me, 420, 0, 10_000 - REDEEM_LANDING_SLACK_SECS),
-        None,
-        "a lane inside the landing slack cannot be redeemed, so it is not due"
-    );
-}
-
-#[test]
-fn serve_cutoff_wake_skips_lanes_that_need_no_redeem() {
-    let me = Address::from([20u8; 20]);
-    let paid = PaidWatermarks::default();
-    assert_eq!(
-        serve_cutoff_wake(&expiring_lane(1, 0), &paid, me, 420, 0, 0),
-        None,
-        "a lane with expiry 0 is already expired, so it gets no cutoff wake"
-    );
-    let other = Address::from([9u8; 20]);
-    assert_eq!(
-        serve_cutoff_wake(&expiring_lane(1, 10_000), &paid, other, 420, 0, 0),
-        None,
-        "another provider's lane"
-    );
-    let settled = expiring_lane(1, 10_000);
-    paid.set(settled.key(), settled.owed());
-    assert_eq!(
-        serve_cutoff_wake(&settled, &paid, me, 420, 0, 0),
-        None,
-        "a fully paid lane"
-    );
-}
-
-#[test]
-fn next_serve_cutoff_picks_the_earliest_wake() {
-    let me = Address::from([20u8; 20]);
-    let paid = PaidWatermarks::default();
-    let states = [
-        expiring_lane(1, 30_000),
-        expiring_lane(2, 0),
-        expiring_lane(3, 10_000),
-        expiring_lane(4, 20_000),
-    ];
-    assert_eq!(
-        next_serve_cutoff(&states, &paid, me, 420, 0, 0),
-        Some(9_581)
-    );
-    assert_eq!(
-        next_serve_cutoff(&states, &paid, me, 420, 9_581, 9_581),
-        Some(19_581),
-        "a scanned cutoff yields to the next one"
-    );
-    assert_eq!(
-        next_serve_cutoff(&states, &paid, me, 420, 0, 9_700),
-        Some(9_700),
-        "an unscanned passed cutoff comes first"
-    );
-    assert_eq!(next_serve_cutoff(&[], &paid, me, 420, 0, 0), None);
-}
-
-/// The voucher path's margin predicate refuses from the cutoff on, and the
-/// wake falls one second after it: no proof can land after the cutoff sweep
-/// reads the lane.
-#[test]
-fn the_cutoff_wake_follows_the_voucher_margin_gate() {
-    use decdn_common::config::inside_capability_expiry_margin;
-    let me = Address::from([20u8; 20]);
-    let paid = PaidWatermarks::default();
-    let (expiry, margin) = (10_000, 420);
-    let wake = serve_cutoff_wake(&expiring_lane(1, expiry), &paid, me, margin, 0, 0);
-    assert_eq!(wake, Some(9_581));
-    assert!(!inside_capability_expiry_margin(expiry, margin, 9_579));
-    assert!(
-        inside_capability_expiry_margin(expiry, margin, 9_580),
-        "the gate is closed one second before the wake"
-    );
-}
-
 /// An in-memory lane store that counts `load_all` calls and fails every
 /// call after the first `ok_loads`.
 struct CountingLoadStore {
@@ -2788,39 +2672,71 @@ impl PoolStateStore for CountingLoadStore {
     }
 }
 
-/// Spawn `redeemer_loop` with self-tick `interval`. With a one-hour tick,
-/// only a hint or a serve cutoff makes it act within a test. Returns the
-/// hint sender (drop it to end the loop), the loop's handle, and its margin.
+/// The pool the redeemer tests settle.
+fn test_deployment() -> Deployment {
+    Deployment {
+        chain_id: 31_337,
+        payment_pool: Address::ZERO,
+    }
+}
+
+/// An activity clock that holds no voucher stamp, so every lane reads idle,
+/// with idle period `idle_secs`.
+fn no_activity(idle_secs: u64) -> LaneActivity {
+    LaneActivity {
+        clock: LaneActivityClock::empty(),
+        deployment: test_deployment(),
+        idle_secs,
+    }
+}
+
+/// Spawn `redeemer_loop` with self-tick `interval` and chunk floor `floor`,
+/// its idle floor equal, and an hour-long idle period, so no idle wake fires
+/// within a test. With a one-hour tick, only a hint makes it act. Returns the
+/// hint sender (drop it to end the loop) and the loop's handle.
 fn spawn_redeemer<P: Provider + Clone + 'static>(
     contract: PaymentPool::PaymentPoolInstance<P>,
     store: Arc<dyn PoolStateStore>,
     floor: U256,
     interval: Duration,
     metrics: Arc<Metrics>,
-) -> (mpsc::Sender<LaneKey>, JoinHandle<()>, u64) {
-    let margin = capability_expiry_margin_secs(interval.as_secs());
+) -> (mpsc::Sender<LaneKey>, JoinHandle<()>) {
+    spawn_redeemer_with(
+        contract,
+        store,
+        floors(floor),
+        no_activity(3_600),
+        interval,
+        metrics,
+    )
+}
+
+/// [`spawn_redeemer`] with explicit floors and activity clock.
+fn spawn_redeemer_with<P: Provider + Clone + 'static>(
+    contract: PaymentPool::PaymentPoolInstance<P>,
+    store: Arc<dyn PoolStateStore>,
+    floors: RedeemFloors,
+    activity: LaneActivity,
+    interval: Duration,
+    metrics: Arc<Metrics>,
+) -> (mpsc::Sender<LaneKey>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(8);
     let handle = tokio::spawn(redeemer_loop(
         contract,
         store,
         PaidWatermarks::default(),
         Address::from([20u8; 20]),
-        floor,
+        floors,
         300,
         interval,
-        margin,
+        activity,
         rx,
         metrics,
         open_pools(),
         test_recorder(),
         RedeemSchedule::default(),
     ));
-    (tx, handle, margin)
-}
-
-/// The margin of a redeemer with a one-hour self-tick.
-fn hour_tick_margin() -> u64 {
-    capability_expiry_margin_secs(Duration::from_hours(1).as_secs())
+    (tx, handle)
 }
 
 /// Record a registered lane for each signer in `signers`, all expiring at
@@ -2866,13 +2782,12 @@ fn ensure_metric_lines(metrics: &Metrics, lines: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// #2233: several sub-floor lanes hold capabilities with the same expiry.
-/// Their serve cutoff is about 3 s away, long before the next hourly
-/// self-tick, and together they clear the floor. The lanes appear after the
-/// loop starts, so a hint registers the cutoff. The cutoff sweep sends one
+/// #2233: several sub-floor lanes that together clear the chunk floor appear
+/// after the loop starts. The hint schedules an idle wake one idle period
+/// out, long before the next hourly self-tick. The idle sweep sends one
 /// `redeemMany` for all of them, no earlier than the wake, and runs once.
 #[tokio::test]
-async fn sub_floor_lanes_are_redeemed_together_at_their_serve_cutoff() -> Result<()> {
+async fn sub_floor_lanes_are_redeemed_together_once_idle() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0), lane(0), lane(0)]]);
@@ -2881,31 +2796,33 @@ async fn sub_floor_lanes_are_redeemed_together_at_their_serve_cutoff() -> Result
 
     let lane_value = expiring_lane(1, 0).owed();
     let floor = lane_value * U256::from(3u64);
-    let (tx, handle, margin) = spawn_redeemer(
+    let idle = 2;
+    let (tx, handle) = spawn_redeemer_with(
         contract,
         Arc::clone(&store) as Arc<dyn PoolStateStore>,
-        floor,
+        floors(floor),
+        no_activity(idle),
         Duration::from_hours(1),
         Arc::clone(&metrics),
     );
     // Let the loop run its startup scan on the empty store.
     await_until("the startup scan", || Ok(store.loads() == 1)).await?;
 
-    let expiry = unix_now() + margin + 2;
-    let wake = expiry - margin + 1;
-    let (hinted, _) = record_lanes(store.as_ref(), 1..=3, expiry)?;
+    let (hinted, _) = record_lanes(store.as_ref(), 1..=3, u64::MAX)?;
     assert!(lane_value < floor, "each lane alone is below the floor");
+    let hinted_at = unix_now();
     tx.send(hinted).await?;
 
     await_metric_line(&metrics, "decdn_onchain_tx_send_failed_total 1").await?;
     assert!(
-        unix_now() >= wake,
-        "the cutoff sweep runs no earlier than the wake"
+        unix_now() >= hinted_at + idle,
+        "the idle sweep runs no earlier than one idle period after the hint"
     );
     assert_eq!(asserter.read_q().len(), 0, "the chunk was read and sent");
 
-    // The sweep does not re-fire its passed cutoff: any second sweep would
-    // reach the empty mock queue and count a reconcile failure.
+    // Every lane is idle after the sweep, so nothing schedules another wake:
+    // any second sweep would reach the empty mock queue and count a
+    // reconcile failure.
     tokio::time::sleep(Duration::from_secs(2)).await;
     ensure_metric_lines(
         &metrics,
@@ -2915,37 +2832,36 @@ async fn sub_floor_lanes_are_redeemed_together_at_their_serve_cutoff() -> Result
             "decdn_onchain_tx_send_failed_total 1",
         ],
     )?;
-    assert_eq!(store.loads(), 2, "the startup scan and one cutoff sweep");
+    assert_eq!(store.loads(), 2, "the startup scan and one idle sweep");
 
     drop(tx);
     handle.await?;
     Ok(())
 }
 
-/// Lanes persisted before the loop starts keep their cutoff sweep. A set
-/// that stays below the floor at the cutoff, with no final claim on the
-/// final-claim floor, is swept once and left unredeemed: the sweep reads
-/// nothing from the chain.
+/// Lanes persisted before the loop starts get an idle wake one idle period
+/// after start. A set below both floors is swept once and left unredeemed:
+/// the sweep reads nothing from the chain.
 #[tokio::test]
-async fn a_sub_floor_set_at_its_serve_cutoff_reads_nothing() -> Result<()> {
+async fn an_idle_set_below_both_floors_reads_nothing() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0), lane(0)]]);
-    let expiry = unix_now() + hour_tick_margin() + 2;
-    let (_, total) = record_lanes(store.as_ref(), 1..=2, expiry)?;
-    let (tx, handle, _) = spawn_redeemer(
+    let (_, total) = record_lanes(store.as_ref(), 1..=2, u64::MAX)?;
+    let (tx, handle) = spawn_redeemer_with(
         contract,
         Arc::clone(&store) as Arc<dyn PoolStateStore>,
-        total + U256::from(1u64),
+        floors(total + U256::from(1u64)),
+        no_activity(1),
         Duration::from_hours(1),
         Arc::clone(&metrics),
     );
 
     // Every sweep publishes the planned total, so this line marks the
-    // cutoff sweep.
+    // idle sweep.
     await_metric_line(&metrics, &format!("decdn_unredeemed_usdc {total}")).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(store.loads(), 2, "the startup scan and one cutoff sweep");
+    assert_eq!(store.loads(), 2, "the startup scan and one idle sweep");
     drop(tx);
     handle.await?;
     assert_eq!(
@@ -2956,131 +2872,119 @@ async fn a_sub_floor_set_at_its_serve_cutoff_reads_nothing() -> Result<()> {
     Ok(())
 }
 
-/// #2836: a capability whose whole cap sits below the chunk floor. Its lane
-/// never clears the floor, but at its serve cutoff the claim is final and
-/// clears the final-claim floor, so the cutoff sweep reads it and sends a
-/// one-lane `redeemMany` before the capability expires.
+/// #2836: a lane whose whole value sits below the chunk floor, its payer
+/// gone. One idle period after start the lane is idle and clears the idle
+/// floor, so the idle sweep reads it and sends a one-lane `redeemMany`.
 #[tokio::test]
-async fn a_sub_floor_lane_is_redeemed_at_its_serve_cutoff() -> Result<()> {
+async fn a_sub_floor_lane_is_redeemed_once_idle() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     let store = CountingLoadStore::new(usize::MAX);
     let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
     // The redeemMany send fails at its first RPC call, so the send is metered.
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
 
-    let expiry = unix_now() + hour_tick_margin() + 2;
+    let st = owed_lane(1, IDLE_FLOOR);
+    store.record(&st)?;
+    let floors = RedeemFloors::new(U256::from(1_000_000u64), U256::from(IDLE_FLOOR));
+    assert!(
+        st.owed() < U256::from(1_000_000u64),
+        "below the chunk floor"
+    );
+    let (tx, handle) = spawn_redeemer_with(
+        contract,
+        Arc::clone(&store) as Arc<dyn PoolStateStore>,
+        floors,
+        no_activity(1),
+        Duration::from_hours(1),
+        Arc::clone(&metrics),
+    );
+
+    await_metric_line(&metrics, "decdn_onchain_tx_send_failed_total 1").await?;
+    ensure_metric_lines(&metrics, &["decdn_redemption_reconcile_ok_total 1"])?;
+    assert_eq!(store.loads(), 2, "the startup scan and one idle sweep");
+
+    drop(tx);
+    handle.await?;
+    Ok(())
+}
+
+/// A lane that just accepted a voucher is not idle, so a sweep leaves it below
+/// the chunk floor even when it clears the idle floor: the sweeps read
+/// nothing from the chain.
+#[tokio::test]
+async fn an_active_lane_waits_for_the_chunk_floor() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store = CountingLoadStore::new(usize::MAX);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    let st = owed_lane(1, IDLE_FLOOR);
+    store.record(&st)?;
+    let activity = LaneActivity {
+        clock: LaneActivityClock::with_stamped_lanes(&[crate::handlers::client::LaneId {
+            deployment: test_deployment(),
+            key: st.key(),
+        }]),
+        deployment: test_deployment(),
+        idle_secs: 3_600,
+    };
+    let (tx, handle) = spawn_redeemer_with(
+        contract,
+        Arc::clone(&store) as Arc<dyn PoolStateStore>,
+        RedeemFloors::new(U256::from(1_000_000u64), U256::from(IDLE_FLOOR)),
+        activity,
+        Duration::from_secs(1),
+        Arc::clone(&metrics),
+    );
+
+    await_until("two self-tick sweeps", || Ok(store.loads() >= 3)).await?;
+    drop(tx);
+    handle.await?;
+    assert_eq!(
+        asserter.read_q().len(),
+        1,
+        "the queued getWatermarks response is untouched by an active lane"
+    );
+    Ok(())
+}
+
+/// A lane this node provides, owed `owed` micro-USDC, registered, with no
+/// capability expiry in sight.
+fn owed_lane(signer: u8, owed: u64) -> LaneState {
     let mut st = LaneState::hydrate(
         PoolId::from([1u8; 32]),
-        Address::from([1u8; 20]),
+        Address::from([signer; 20]),
         Address::from([20u8; 20]),
         U256::from(10_000_000u64),
-        expiry,
-        U256::from(FINAL_CLAIM_FLOOR_MICRO_USDC),
+        u64::MAX,
+        U256::from(owed),
         U256::from(1_048_576u64),
         Some(sig_with_v(0)),
         decdn_incentive::LaneChain::NONE,
     );
     st.registered_until = u64::MAX;
-    store.record(&st)?;
-    let floor = U256::from(1_000_000u64);
-    assert!(st.owed() < floor, "the lane alone is below the chunk floor");
-    let (tx, handle, _) = spawn_redeemer(
-        contract,
-        Arc::clone(&store) as Arc<dyn PoolStateStore>,
-        floor,
-        Duration::from_hours(1),
-        Arc::clone(&metrics),
-    );
-
-    await_metric_line(&metrics, "decdn_onchain_tx_send_failed_total 1").await?;
-    ensure_metric_lines(&metrics, &["decdn_redemption_reconcile_ok_total 1"])?;
-    assert_eq!(store.loads(), 2, "the startup scan and one cutoff sweep");
-
-    drop(tx);
-    handle.await?;
-    Ok(())
+    st
 }
 
-/// A lane whose cutoff passed while the node was down, with time left
-/// before the landing slack, is swept at once on start rather than after
-/// the first self-tick.
+/// A failed load at an idle wake drops the passed wake instead of re-firing
+/// it: the loop parks until the next tick or hint.
 #[tokio::test]
-async fn a_cutoff_passed_before_start_is_swept_at_once() -> Result<()> {
-    let metrics = Arc::new(Metrics::new());
-    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
-    asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
-    // The cutoff passed 10 s ago; the landing slack is an hour away.
-    let expiry = unix_now() + hour_tick_margin() - 10;
-    let (_, total) = record_lanes(store.as_ref(), 1..=1, expiry)?;
-    let (tx, handle, _) = spawn_redeemer(
-        contract,
-        store,
-        total,
-        Duration::from_hours(1),
-        Arc::clone(&metrics),
-    );
-
-    await_metric_line(&metrics, "decdn_onchain_tx_send_failed_total 1").await?;
-    ensure_metric_lines(&metrics, &["decdn_redemption_reconcile_ok_total 1"])?;
-
-    drop(tx);
-    handle.await?;
-    Ok(())
-}
-
-/// A hint handled after its lane's cutoff, with no sweep since, makes the
-/// cutoff sweep due at once rather than leaving the lane to the next tick.
-#[tokio::test]
-async fn a_hint_after_an_unscanned_cutoff_sweeps_at_once() -> Result<()> {
-    let metrics = Arc::new(Metrics::new());
-    let store = CountingLoadStore::new(usize::MAX);
-    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0), lane(0)]]);
-    asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
-    let lane_value = expiring_lane(1, 0).owed();
-    let (tx, handle, margin) = spawn_redeemer(
-        contract,
-        Arc::clone(&store) as Arc<dyn PoolStateStore>,
-        lane_value * U256::from(2u64),
-        Duration::from_hours(1),
-        Arc::clone(&metrics),
-    );
-    await_until("the startup scan", || Ok(store.loads() == 1)).await?;
-
-    // The cutoff passed 10 s ago; the landing slack is an hour away.
-    let expiry = unix_now() + margin - 10;
-    let (hinted, _) = record_lanes(store.as_ref(), 1..=2, expiry)?;
-    tx.send(hinted).await?;
-
-    await_metric_line(&metrics, "decdn_onchain_tx_send_failed_total 1").await?;
-    ensure_metric_lines(&metrics, &["decdn_redemption_reconcile_ok_total 1"])?;
-
-    drop(tx);
-    handle.await?;
-    Ok(())
-}
-
-/// A failed load at the cutoff sweep drops the passed cutoff instead of
-/// re-firing it: the loop parks until the next tick or hint.
-#[tokio::test]
-async fn a_failed_load_at_the_cutoff_does_not_spin() -> Result<()> {
+async fn a_failed_load_at_an_idle_wake_does_not_spin() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
     // The startup scan succeeds; every later load fails.
     let store = CountingLoadStore::new(1);
     let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
-    let expiry = unix_now() + hour_tick_margin() + 2;
-    let (_, total) = record_lanes(store.as_ref(), 1..=1, expiry)?;
-    let (tx, handle, _) = spawn_redeemer(
+    let (_, total) = record_lanes(store.as_ref(), 1..=1, u64::MAX)?;
+    let (tx, handle) = spawn_redeemer_with(
         contract,
         Arc::clone(&store) as Arc<dyn PoolStateStore>,
-        total,
+        floors(total),
+        no_activity(1),
         Duration::from_hours(1),
         Arc::clone(&metrics),
     );
 
-    await_until("the failed cutoff load", || Ok(store.loads() >= 2)).await?;
+    await_until("the failed idle load", || Ok(store.loads() >= 2)).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(store.loads(), 2, "the passed cutoff is not re-fired");
+    assert_eq!(store.loads(), 2, "the passed wake is not re-fired");
 
     drop(tx);
     handle.await?;
@@ -3096,7 +3000,7 @@ async fn the_self_tick_sweeps_a_lane_without_a_hint() -> Result<()> {
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     // A far-future expiry, so no cutoff wake fires within the test.
     let (_, total) = record_lanes(store.as_ref(), 1..=1, u64::MAX)?;
-    let (tx, handle, _) = spawn_redeemer(
+    let (tx, handle) = spawn_redeemer(
         contract,
         store,
         total,
@@ -3127,7 +3031,7 @@ async fn a_chain_fault_parks_the_lane_until_the_next_sweep() -> Result<()> {
     // A far-future expiry, so no cutoff wake fires, and a one-hour tick: only the
     // hints act within the test.
     let (hinted, total) = record_lanes(store.as_ref(), 1..=1, u64::MAX)?;
-    let (tx, handle, _) = spawn_redeemer(
+    let (tx, handle) = spawn_redeemer(
         contract,
         store,
         total,
@@ -3199,7 +3103,7 @@ async fn a_failed_sweep_keeps_the_lane_parked() -> Result<()> {
     let (contract, asserter) =
         mocked_redeem_pool(&[Some(vec![lane(0)]), None, Some(vec![lane(0)]), None]);
     let (hinted, total) = record_lanes(store.as_ref(), 1..=1, u64::MAX)?;
-    let (tx, handle, _) = spawn_redeemer(
+    let (tx, handle) = spawn_redeemer(
         contract,
         store,
         total,
@@ -3253,7 +3157,7 @@ async fn a_clean_sweep_releases_a_parked_lane() -> Result<()> {
     // the hint after it plans nothing and reads nothing.
     let (contract, asserter) =
         mocked_redeem_pool(&[Some(vec![lane(0)]), None, Some(vec![lane(settled)])]);
-    let (tx, handle, _) = spawn_redeemer(
+    let (tx, handle) = spawn_redeemer(
         contract,
         store,
         total,
@@ -3318,7 +3222,7 @@ async fn a_chain_fault_parks_only_its_own_lane() -> Result<()> {
     // one-lane hint clears it.
     let (lane_a, _) = record_lanes(store.as_ref(), 1..=2, u64::MAX)?;
     let lane_b = expiring_lane(2, 0).key();
-    let (tx, handle, _) = spawn_redeemer(
+    let (tx, handle) = spawn_redeemer(
         contract,
         store,
         expiring_lane(1, 0).owed(),
@@ -3361,7 +3265,7 @@ async fn a_failed_strict_flush_skips_the_submit_without_a_chain_fault() -> Resul
         &store,
         vec![planned(1, 0, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         true,
         &metrics,
@@ -3404,7 +3308,7 @@ async fn a_lane_on_an_unknown_pool_past_its_close_deadline_is_not_submitted() ->
             &store,
             vec![planned(1, 0, 1_000, false)],
             SELLER,
-            U256::from(1u64),
+            floors(U256::from(1u64)),
             300,
             true,
             &metrics,
@@ -3441,7 +3345,7 @@ async fn a_failed_pre_redeem_pool_read_holds_the_lane() -> Result<()> {
         &store,
         vec![planned(1, 0, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         true,
         &metrics,
@@ -3487,7 +3391,7 @@ async fn a_lane_on_an_unknown_open_pool_is_seeded_and_kept() -> Result<()> {
         &store,
         vec![planned(1, 0, 500, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         true,
         &metrics,
@@ -3540,7 +3444,7 @@ async fn a_faulted_pool_read_leaves_known_pools_to_redeem() -> Result<()> {
         &store,
         vec![planned(1, 0, 500, false), planned(9, 0, 500, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         true,
         &metrics,
@@ -3611,7 +3515,7 @@ async fn a_redeem_send_with_no_answer_is_possibly_broadcast() -> Result<()> {
         &store,
         vec![planned(1, 0, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         false,
         &metrics,
@@ -3670,7 +3574,7 @@ async fn redeem_after_failed_sends(
         &store,
         (0..lanes).map(|i| planned(1, i, 1_000, false)).collect(),
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         false,
         &metrics,
@@ -3765,7 +3669,7 @@ async fn a_reverted_multi_claim_chunk_halves_and_lands_the_healthy_claim() -> Re
         &store,
         vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         false,
         &metrics,
@@ -3827,7 +3731,7 @@ async fn an_estimate_reverting_multi_claim_chunk_halves_and_lands_the_healthy_cl
         &store,
         vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         false,
         &metrics,
@@ -3885,7 +3789,7 @@ async fn a_reverted_chunk_whose_halves_both_land_is_not_a_fault() -> Result<()> 
         &store,
         vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         false,
         &metrics,
@@ -3990,7 +3894,7 @@ async fn a_full_chunk_isolates_one_poisoned_claim_in_one_sweep_under_a_floor() -
         &store,
         plans,
         SELLER,
-        U256::from(1_000_000u64),
+        floors(U256::from(1_000_000u64)),
         CLAIMS,
         false,
         &metrics,
@@ -4158,7 +4062,7 @@ async fn a_redeem_whose_gas_fill_fails_is_refused() -> Result<()> {
         &store,
         vec![planned(1, 0, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         false,
         &metrics,
@@ -4195,7 +4099,7 @@ async fn a_failed_read_stays_a_chain_fault_past_a_failed_strict_flush() -> Resul
         &store,
         vec![planned(1, 0, 1_000, false)],
         SELLER,
-        U256::from(1u64),
+        floors(U256::from(1u64)),
         300,
         true,
         &metrics,
@@ -4218,7 +4122,7 @@ async fn a_failed_read_stays_a_chain_fault_past_a_failed_strict_flush() -> Resul
 fn chunk_redemptions_caps_vouchers_per_chunk() {
     // 5 lanes, cap 2 => 3 chunks (2 + 2 + 1). All above floor.
     let plans = (0..5).map(|i| planned(1, i, 1_000_000, false)).collect();
-    let chunks = chunk_redemptions(plans, U256::from(1u64), 2);
+    let chunks = chunk_redemptions(plans, floors(U256::from(1u64)), 2);
     assert_eq!(chunks.len(), 3);
     assert!(chunks.iter().all(|c| c.len() <= 2));
     assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 5);
@@ -4228,7 +4132,7 @@ fn chunk_redemptions_caps_vouchers_per_chunk() {
 fn chunk_redemptions_drops_below_floor_chunk() {
     // One dust lane, floor 1 USDC => nothing submitted (defers).
     let plans = vec![planned(1, 0, 10, false)];
-    let chunks = chunk_redemptions(plans, U256::from(1_000_000u64), 300);
+    let chunks = chunk_redemptions(plans, floors(U256::from(1_000_000u64)), 300);
     assert!(chunks.is_empty());
 }
 
@@ -4236,7 +4140,7 @@ fn chunk_redemptions_drops_below_floor_chunk() {
 fn chunk_redemptions_zero_floor_keeps_everything() {
     // A zero floor keeps even a pure-dust chunk.
     let plans = vec![planned(1, 0, 1, false), planned(1, 1, 1, false)];
-    let chunks = chunk_redemptions(plans, U256::ZERO, 300);
+    let chunks = chunk_redemptions(plans, floors(U256::ZERO), 300);
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks.first().map(Vec::len), Some(2));
 }
@@ -4251,7 +4155,7 @@ fn chunk_redemptions_spreads_value_so_dust_rides_along() {
         planned(1, 2, 5, false),         // dust
         planned(1, 3, 5, false),         // dust
     ];
-    let chunks = chunk_redemptions(plans, U256::from(500_000u64), 2);
+    let chunks = chunk_redemptions(plans, floors(U256::from(500_000u64)), 2);
     assert_eq!(chunks.len(), 2);
     // Every submitted chunk clears the floor (dust rode along with a whale).
     assert!(
@@ -4263,50 +4167,109 @@ fn chunk_redemptions_spreads_value_so_dust_rides_along() {
     assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 4);
 }
 
-/// A planned final claim worth `unredeemed`.
-fn planned_final(signer: u8, unredeemed: u64) -> PlannedLane {
+/// The default idle floor, in micro-USDC.
+const IDLE_FLOOR: u64 = decdn_common::config::DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC;
+
+/// A planned idle lane worth `unredeemed`.
+fn planned_idle(signer: u8, unredeemed: u64) -> PlannedLane {
     let mut plan = planned(1, signer, unredeemed, false);
-    plan.final_claim = true;
+    plan.idle = true;
     plan
 }
 
-/// #2836: below the chunk floor, a chunk redeems only its final claims that
-/// clear the final-claim floor. A smaller final claim and a live lane defer.
+/// #2836: below the chunk floor, a chunk redeems only its idle lanes that
+/// clear the idle floor. A smaller idle lane and an active lane defer.
 #[test]
-fn a_below_floor_chunk_redeems_only_its_final_claims_on_the_final_floor() {
-    let floor = U256::from(1_000_000u64);
+fn a_below_floor_chunk_redeems_only_its_idle_lanes_on_the_idle_floor() {
+    let floors = RedeemFloors::new(U256::from(1_000_000u64), U256::from(IDLE_FLOOR));
     let plans = vec![
-        planned_final(0, FINAL_CLAIM_FLOOR_MICRO_USDC),
-        planned_final(1, FINAL_CLAIM_FLOOR_MICRO_USDC - 1),
+        planned_idle(0, IDLE_FLOOR),
+        planned_idle(1, IDLE_FLOOR - 1),
         planned(1, 2, 50_000, false),
     ];
-    let chunks = chunk_redemptions(plans, floor, 300);
+    let chunks = chunk_redemptions(plans, floors, 300);
     let kept: Vec<Address> = chunks.iter().flatten().map(|p| p.key.signer).collect();
     assert_eq!(kept, vec![Address::from([0u8; 20])]);
 }
 
-/// A chunk that clears the chunk floor redeems whole: a final claim below the
-/// final-claim floor rides along with the value that cleared it.
+/// A chunk that clears the chunk floor redeems whole: an idle lane below the
+/// idle floor rides along with the value that cleared it.
 #[test]
-fn a_small_final_claim_rides_a_chunk_that_clears_the_floor() {
-    let plans = vec![planned(1, 0, 1_000_000, false), planned_final(1, 1)];
-    let chunks = chunk_redemptions(plans, U256::from(1_000_000u64), 300);
+fn a_small_idle_lane_rides_a_chunk_that_clears_the_floor() {
+    let floors = RedeemFloors::new(U256::from(1_000_000u64), U256::from(IDLE_FLOOR));
+    let plans = vec![planned(1, 0, 1_000_000, false), planned_idle(1, 1)];
+    let chunks = chunk_redemptions(plans, floors, 300);
     assert_eq!(chunks.first().map(Vec::len), Some(2));
 }
 
-/// The final-claim floor never exceeds the chunk floor.
+/// The idle floor never exceeds the chunk floor.
 #[test]
-fn the_final_floor_is_the_lower_of_the_two() {
-    assert_eq!(final_floor(U256::from(10u64)), U256::from(10u64));
+fn the_idle_floor_is_capped_at_the_chunk_floor() {
+    let small = RedeemFloors::new(U256::from(10u64), U256::from(IDLE_FLOOR));
+    assert!(small.idle_clears(&planned_idle(0, 10)));
+    let large = RedeemFloors::new(U256::from(1_000_000u64), U256::from(IDLE_FLOOR));
+    assert!(!large.idle_clears(&planned_idle(0, IDLE_FLOOR - 1)));
+    assert!(large.idle_clears(&planned_idle(0, IDLE_FLOOR)));
+    assert!(
+        !large.idle_clears(&planned(1, 0, IDLE_FLOOR, false)),
+        "an active lane never clears the idle floor"
+    );
+}
+
+/// A lane is idle half a redeem interval after its last voucher, or when it
+/// took none since the process started.
+#[test]
+fn idleness_reads_the_last_voucher_age() {
+    assert_eq!(idle_secs(300), 150);
+    assert_eq!(idle_secs(1), 1, "at least one second");
+    let key = expiring_lane(1, u64::MAX).key();
+    let mut ages = HashMap::new();
+    assert!(is_idle(&ages, &key, 150), "no voucher since start");
+    ages.insert(key, 149);
+    assert!(!is_idle(&ages, &key, 150));
+    ages.insert(key, 150);
+    assert!(is_idle(&ages, &key, 150));
+}
+
+/// The next idle wake is one idle period after the most recent voucher of the
+/// owed lane that turns idle first. An idle lane, a settled lane and another
+/// provider's lane schedule nothing.
+#[test]
+fn the_next_idle_wake_follows_the_earliest_last_voucher() {
+    let me = Address::from([20u8; 20]);
+    let paid = PaidWatermarks::default();
+    let active_a = expiring_lane(1, u64::MAX);
+    let active_b = expiring_lane(2, u64::MAX);
+    let idle = expiring_lane(3, u64::MAX);
+    let settled = expiring_lane(4, u64::MAX);
+    paid.set(settled.key(), settled.owed());
+    let ages = HashMap::from([
+        (active_a.key(), 10),
+        (active_b.key(), 100),
+        (idle.key(), 150),
+        (settled.key(), 0),
+    ]);
+    let states = [active_a, active_b, idle, settled];
     assert_eq!(
-        final_floor(U256::from(1_000_000u64)),
-        U256::from(FINAL_CLAIM_FLOOR_MICRO_USDC)
+        next_idle_wake(&states, &paid, me, &ages, 150, 1_000),
+        Some(1_000 - 100 + 150 + 1),
+        "the lane whose last voucher is oldest turns idle first"
+    );
+    let other = Address::from([9u8; 20]);
+    assert_eq!(
+        next_idle_wake(&states, &paid, other, &ages, 150, 1_000),
+        None
+    );
+    assert_eq!(
+        next_idle_wake(&states[2..], &paid, me, &ages, 150, 1_000),
+        None,
+        "an already idle lane needs no wake"
     );
 }
 
 #[test]
 fn chunk_redemptions_empty_input_is_empty() {
-    assert!(chunk_redemptions(Vec::new(), U256::ZERO, 300).is_empty());
+    assert!(chunk_redemptions(Vec::new(), floors(U256::ZERO), 300).is_empty());
 }
 
 /// A 65-byte `r‖s‖v` signature with a low `s` and the recovery byte set to
@@ -4511,54 +4474,17 @@ fn plan_lanes_skips_an_expired_capability() {
 
     let metrics = Arc::new(Metrics::new());
     let live_now = expiry - REDEEM_LANDING_SLACK_SECS - 1;
-    let plans = plan_lanes(
-        &paid,
-        me,
-        vec![st.clone()],
-        &metrics,
-        &projection,
-        0,
-        live_now,
-    );
+    let plans = plan_lanes(&paid, me, vec![st.clone()], &metrics, &projection, live_now);
     assert_eq!(plans.len(), 1, "a live capability plans");
     assert_eq!(skipped_expired(&metrics), 0);
 
     let late_now = expiry - REDEEM_LANDING_SLACK_SECS;
-    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, 0, late_now);
+    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, late_now);
     assert!(
         plans.is_empty(),
         "an expiring capability pays 0 and is skipped"
     );
     assert_eq!(skipped_expired(&metrics), 1);
-}
-
-/// A planned lane is final from its serve cutoff on: inside the expiry margin.
-#[test]
-fn plan_lanes_marks_a_lane_inside_the_margin_final() {
-    let me = Address::from([20u8; 20]);
-    let st = signed_lane_state(1, 10, 20, Some(sig_with_v(1)));
-    let margin = hour_tick_margin();
-    let cutoff = st.expiry - margin;
-    let paid = PaidWatermarks::default();
-    let projection = PoolProjection::new();
-    let metrics = Arc::new(Metrics::new());
-
-    let finality = |now| -> Vec<bool> {
-        plan_lanes(
-            &paid,
-            me,
-            vec![st.clone()],
-            &metrics,
-            &projection,
-            margin,
-            now,
-        )
-        .iter()
-        .map(|p| p.final_claim)
-        .collect()
-    };
-    assert_eq!(finality(cutoff - 1), vec![false]);
-    assert_eq!(finality(cutoff), vec![true]);
 }
 
 /// A lane with value owed and held registration material whose expiry is `0`
@@ -4573,7 +4499,7 @@ fn plan_lanes_never_plans_a_zero_expiry_lane() {
     let projection = PoolProjection::new();
     let metrics = Arc::new(Metrics::new());
 
-    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, 0, 0);
+    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, 0);
     assert!(plans.is_empty(), "a zero-expiry lane is never planned");
     assert_eq!(skipped_expired(&metrics), 1);
 }
@@ -4592,15 +4518,7 @@ fn plan_lanes_drops_an_expired_lane_with_nothing_owed_silently() {
     let metrics = Arc::new(Metrics::new());
 
     for _ in 0..3 {
-        let plans = plan_lanes(
-            &paid,
-            me,
-            vec![st.clone()],
-            &metrics,
-            &projection,
-            0,
-            late_now,
-        );
+        let plans = plan_lanes(&paid, me, vec![st.clone()], &metrics, &projection, late_now);
         assert!(
             plans.is_empty(),
             "a fully redeemed lane has nothing to plan"
@@ -4876,7 +4794,7 @@ mod redeem_schedule {
     }
 
     #[test]
-    fn the_next_sweep_is_the_earlier_of_tick_and_cutoff() {
+    fn the_next_sweep_is_the_earlier_of_tick_and_idle_wake() {
         assert_eq!(next_sweep_at(1_000, None), 1_000);
         assert_eq!(next_sweep_at(1_000, Some(700)), 700);
         assert_eq!(next_sweep_at(1_000, Some(1_300)), 1_000);
@@ -4896,10 +4814,10 @@ mod redeem_schedule {
             store,
             PaidWatermarks::default(),
             Address::from([20u8; 20]),
-            U256::from(1u64),
+            floors(U256::from(1u64)),
             300,
             interval,
-            capability_expiry_margin_secs(interval.as_secs()),
+            no_activity(idle_secs(interval.as_secs())),
             rx,
             Arc::new(Metrics::new()),
             PoolProjection::new(),
@@ -4927,28 +4845,28 @@ mod redeem_schedule {
         Ok(())
     }
 
-    /// A hinted lane whose serve cutoff falls before the next tick moves the
-    /// published next sweep to that cutoff. The lane is sub-floor, so the
-    /// hint reads nothing from the chain, and a hint is not a sweep, so
+    /// A hint moves the published next sweep to its idle wake, one idle period
+    /// out, when that falls before the next tick. The lane is sub-floor, so
+    /// the hint reads nothing from the chain, and a hint is not a sweep, so
     /// `swept_at` stays unset.
     #[tokio::test]
-    async fn a_hint_that_pulls_the_cutoff_forward_republishes_the_schedule() -> Result<()> {
+    async fn a_hint_that_pulls_the_idle_wake_forward_republishes_the_schedule() -> Result<()> {
         let schedule = RedeemSchedule::default();
         let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
         // Nothing queued: the sub-floor hint reads nothing from the chain.
         let (contract, _asserter) = mocked_getwatermarks_pool(&[]);
         let (tx, rx) = mpsc::channel(1);
         let interval = Duration::from_secs(3_600);
-        let margin = capability_expiry_margin_secs(interval.as_secs());
+        let idle = 600;
         let handle = tokio::spawn(redeemer_loop(
             contract,
             store.clone(),
             PaidWatermarks::default(),
             Address::from([20u8; 20]),
-            U256::MAX,
+            floors(U256::MAX),
             300,
             interval,
-            margin,
+            no_activity(idle),
             rx,
             Arc::new(Metrics::new()),
             PoolProjection::new(),
@@ -4974,26 +4892,20 @@ mod redeem_schedule {
             .await
             .map_err(|_| anyhow::anyhow!("the loop publishes within its first moments"))?
             .unwrap_or_default();
-        // A lane this node provides, expiring 10 minutes past its margin: its
-        // cutoff wake lands about 10 minutes out, well before the hour tick.
-        let expiry = unix_now() + margin + 600;
-        let mut st = expiring_lane(1, expiry);
-        st.registered_until = u64::MAX;
+        // A lane this node provides: its idle wake lands about 10 minutes
+        // out, well before the hour tick.
+        let st = owed_lane(1, 1_000);
         store.record(&st)?;
-        tx.send(LaneKey {
-            pool_id: st.pool_id,
-            signer: st.signer,
-            provider: st.provider,
-        })
-        .await?;
+        let hinted_at = unix_now();
+        tx.send(st.key()).await?;
         let moved = wait_for(Box::new(move |at| at.is_some_and(|at| at < first)))
             .await
             .map_err(|_| anyhow::anyhow!("the hint republishes the next sweep; last seen {first}"))?
             .unwrap_or_default();
-        let cutoff_wake = expiry - margin + 1;
-        assert_eq!(
-            moved, cutoff_wake,
-            "the next sweep is the lane's cutoff wake"
+        let done = unix_now();
+        assert!(
+            (hinted_at + idle + 1..=done + idle + 1).contains(&moved),
+            "the next sweep is the hint's idle wake: {moved}"
         );
         assert_eq!(schedule.swept_at(), None, "a hint is not a sweep");
         drop(tx);
@@ -5044,7 +4956,7 @@ mod settlement_ledger_rows {
             &store,
             vec![planned(1, 0, 1_000, false)],
             SELLER,
-            U256::from(1u64),
+            floors(U256::from(1u64)),
             300,
             false,
             &metrics,
