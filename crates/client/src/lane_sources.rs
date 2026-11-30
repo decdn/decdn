@@ -927,6 +927,11 @@ where
             .ok_or_else(|| anyhow::anyhow!("no known node for provider {}", holder.provider))?;
         let addr = self.discovery.pinned.and_then(|pinned| pinned.addr);
         let target = lane_target(&candidate, addr, self.relays);
+        // The lane seeds its ledger and its key's earlier spend from the
+        // store, so it waits for the watermark writes queued before it. A
+        // fetch dropped mid-stream queues its own without waiting, and a lane
+        // that read past it would sign below the voucher the node holds.
+        self.deps.writes.landed().await;
         // A lane built after a swap records the new key's earlier spend first.
         if let LanePayer::Delegated(slot) = self.payer {
             self.seed_spend(slot);

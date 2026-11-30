@@ -144,6 +144,15 @@ impl OrderedWrites {
         landed
     }
 
+    /// Wait until every write queued so far has run, so a store read that
+    /// follows sees what they record. A write a dropped fetch queued without
+    /// waiting counts too.
+    pub(crate) async fn landed(&self) {
+        // The barrier write cannot panic, so its receiver resolves once the
+        // writes before it have run.
+        let _ = self.queue_awaitable(|| ()).await;
+    }
+
     /// Wait, for at most [`WRITE_DRAIN`], until every write queued so far has
     /// run. A command calls this before it returns, on the interrupted path
     /// too, so a drop guard's watermark write is durable before the process

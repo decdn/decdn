@@ -1605,3 +1605,72 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
     fx.ep.close().await;
     Ok(())
 }
+
+/// A lane built while an earlier fetch's watermark write for it is still
+/// queued seeds its ledger from that write (#3046). A dropped fetch queues
+/// its watermark without waiting for it; a lane that read the store first
+/// would sign below the voucher the node holds, and the node refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyhow::Result<()> {
+    use crate::SourceProvider as _;
+
+    let fx = LaneFixture::delegated(1).await?;
+    let provider = Address::repeat_byte(5);
+    let lane_key = decdn_incentive::lane::LaneKey {
+        pool_id: fx.slot.pool_id(),
+        signer: fx.slot.current().signer.address(),
+        provider,
+    };
+    let written = decdn_incentive::buyer_pool::BuyerLaneProgress {
+        last_amount: alloy::primitives::U256::from(41u64),
+        last_bytes: alloy::primitives::U256::from(4_100u64),
+    };
+    // An earlier fetch's watermark write, queued and held until released.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let store = std::sync::Arc::clone(&fx.store);
+    let deployment = fx.pool.deployment;
+    fx.writes.queue(move || {
+        let _ = held.recv();
+        let _ = store.advance_delegate_progress(deployment, lane_key, written);
+    });
+
+    let deps = fx.deps(0)?;
+    let sources = fx.sources(&deps);
+    let candidate = crate::discovery::NodeCandidate {
+        node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
+        eth_address: provider,
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    let targets = crate::targets::ResolvedTargets {
+        candidates: vec![candidate.clone()],
+        coverage_by_node: std::collections::HashMap::new(),
+        samples: vec![(candidate.node_id, 10.0, 7)],
+        answers: Vec::new(),
+        pinned: false,
+        size_hint: None,
+        late: crate::targets::LateSlot::default(),
+        opened: crate::targets::OpenedSlot::default(),
+        pool_hints: std::collections::HashMap::new(),
+    };
+    let holders = sources.holders_from(&targets);
+    let holder = holders
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("the candidate is a holder"))?;
+    let ended = tokio_util::sync::CancellationToken::new();
+    let releaser = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = release.send(());
+    };
+    let (lane, ()) = tokio::join!(sources.connect(holder, &ended), releaser);
+    let lane = lane?;
+    let seed = lane.ledger.committed();
+    anyhow::ensure!(
+        seed.amount == written.last_amount && seed.bytes == written.last_bytes,
+        "the lane seeds from the queued write: {seed:?}"
+    );
+    drop(lane);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
