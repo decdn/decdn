@@ -36,6 +36,9 @@ use crate::streamer::StreamCandidate;
 pub(crate) const BUILD_RETRY_BASE: Duration = Duration::from_secs(1);
 /// The longest wait before a failed lane build is retried.
 pub(crate) const BUILD_RETRY_CAP: Duration = Duration::from_secs(30);
+/// The failed lane builds in a row at which the retry wait reaches
+/// [`BUILD_RETRY_CAP`]. From this count on, a build failure logs at warn.
+pub(crate) const BUILD_RETRY_WARN_AT: u32 = 6;
 /// The first wait between discoveries.
 pub(crate) const DISCOVERY_BASE: Duration = Duration::from_secs(5);
 /// The longest wait between discoveries.
@@ -602,7 +605,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     }
 
     /// Record the result of `connect` for `provider`. A failure schedules a
-    /// retry and comes back as a [`LaneBuildFault`].
+    /// retry, logs its fault, and comes back as a [`LaneBuildFault`].
     ///
     /// # Errors
     ///
@@ -626,9 +629,20 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                     .get(&provider)
                     .copied()
                     .unwrap_or(Backoff::new(now));
-                self.build_retry
-                    .insert(provider, prior.fail(now, BUILD_RETRY_BASE, BUILD_RETRY_CAP));
-                Err(anyhow::Error::new(LaneBuildFault(err)))
+                let retry = prior.fail(now, BUILD_RETRY_BASE, BUILD_RETRY_CAP);
+                self.build_retry.insert(provider, retry);
+                let err = anyhow::Error::new(LaneBuildFault(err));
+                let failures = retry.attempts;
+                let error = decdn_common::redact::sanitize_err_chain(&err);
+                // A build fault is chain-side, so one failure logs at debug.
+                // At the backoff cap the fault persists, so it logs at warn;
+                // the cap holds this line to one per 30 s per provider.
+                if failures >= BUILD_RETRY_WARN_AT {
+                    tracing::warn!(%provider, failures, %error, "lane build failed");
+                } else {
+                    tracing::debug!(%provider, failures, %error, "lane build failed");
+                }
+                Err(err)
             }
         }
     }

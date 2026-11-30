@@ -243,6 +243,84 @@ async fn a_lane_build_error_retries_later_without_cooling_the_source() -> anyhow
     Ok(())
 }
 
+/// The warn threshold is the failure count whose retry wait first reaches
+/// the cap, so a build logs at warn exactly once its backoff stops growing.
+#[test]
+fn the_build_warn_threshold_is_where_the_backoff_reaches_its_cap() {
+    let now = Instant::now();
+    let mut backoff = super::Backoff::new(now);
+    for _ in 1..super::BUILD_RETRY_WARN_AT {
+        backoff = backoff.fail(now, super::BUILD_RETRY_BASE, super::BUILD_RETRY_CAP);
+    }
+    assert!(backoff.next_at - now < super::BUILD_RETRY_CAP);
+    backoff = backoff.fail(now, super::BUILD_RETRY_BASE, super::BUILD_RETRY_CAP);
+    assert_eq!(backoff.attempts, super::BUILD_RETRY_WARN_AT);
+    assert_eq!(backoff.next_at - now, super::BUILD_RETRY_CAP);
+}
+
+/// A `tracing_subscriber::fmt` writer that keeps every line it is handed.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A lane build that keeps failing logs at debug below the backoff cap and
+/// at warn from the failure that reaches it, naming the provider, the
+/// failures in a row and the fault (#2371).
+#[tokio::test(start_paused = true)]
+async fn a_lane_build_logs_warn_once_its_backoff_reaches_the_cap() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set = SourceSet::new(&p, [0; 32], Arc::default(), vec![holder(A, 10.0)]);
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..super::BUILD_RETRY_WARN_AT {
+            let _ = set.lane_built(A, Err(anyhow::anyhow!("rpc timed out")), Instant::now());
+        }
+    });
+    let text = String::from_utf8_lossy(
+        &log.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+    .into_owned();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("lane build failed"))
+        .collect();
+    let warn_at = usize::try_from(super::BUILD_RETRY_WARN_AT)?;
+    assert_eq!(lines.len(), warn_at, "one line per failure: {text}");
+    for (i, line) in lines.iter().enumerate() {
+        let failures = i + 1;
+        let level = if failures >= warn_at {
+            " WARN "
+        } else {
+            " DEBUG "
+        };
+        assert!(line.contains(level), "line {i} logs at{level}: {line}");
+        assert!(line.contains(&format!("failures={failures}")), "{line}");
+        assert!(line.contains(&A.to_string()), "names the provider: {line}");
+        assert!(line.contains("rpc timed out"), "names the fault: {line}");
+    }
+    Ok(())
+}
+
 /// A built lane that finds no free stream waits until the time its
 /// caller names, and no longer however often it is refused: the wait
 /// does not grow like a build's. Only the first refusal since the lane

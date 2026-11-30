@@ -392,6 +392,8 @@ An event inside a span also has `span` and `spans`. `span` is the current span. 
 
 **Peer-triggered warnings.** A remote peer can fire some `WARN` lines at any rate: a bad client binding, a request with no binding, a request on an unknown lane, a capability that the pool owner did not sign, and a failed admit-path chain read (`getPool`, `getAuthorization`). Each of these lines passes a per-cause throttle. The throttle admits one line per window and counts the lines it drops. The admitted line carries `suppressed`, and `peer` when the line names the peer.
 
+**Lane build faults in the client.** A lane build fault is chain-side. It logs at `DEBUG` until the retry wait of its provider reaches the 30 s cap, at the sixth failure in a row. From then on it logs at `WARN` with `provider`, `failures`, and `error`. The backoff holds the provider to one build per 30 s in one source set. So the line repeats at most once per 30 s per provider per source set. A lane that builds resets the count.
+
 ### Trace Spans
 
 The node exports spans over OTLP when `observability.otlp_endpoint` is set. The export filter is separate from the log filter, so a change to `log_level` does not change the traces. The filter admits `INFO` spans and events from the deCDN crates. From other crates it admits `WARN` and `ERROR` events only, so a dependency failure lands on the deCDN span it happened in. The filter admits no span from another crate at any level. iroh opens its periodic network-report spans at `WARN`. These spans are more numerous than all deCDN spans, and they are not deCDN work. The OTLP transport crates are always off. A span covers one stream, pull, lookup, or transaction. No span covers a single frame.
