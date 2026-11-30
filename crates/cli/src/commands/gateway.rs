@@ -811,11 +811,6 @@ impl Lookups {
     }
 }
 
-/// The most (namespace, signer) budgets [`Budgets::known`] holds in one
-/// minute. Past it a known signer draws on the shared budget, so the map
-/// stays bounded however many former owners write in a minute.
-const MAX_KNOWN_SIGNER_BUDGETS: usize = 1024;
-
 /// The lookup budgets: one shared by every stranger, one per (namespace,
 /// signer) for the signers the gateway stored a pointer from before.
 #[derive(Debug, Default)]
@@ -825,7 +820,9 @@ struct Budgets {
     minute: u64,
     /// Each known signer's lookups this minute, keyed by namespace and
     /// signer, so a former owner's key spends only its own budget, never the
-    /// current owner's. Cleared when the minute turns.
+    /// current owner's. A signer enters it only once the gateway holds a
+    /// pointer from it, and the map clears when the minute turns, so it
+    /// holds at most the signers that wrote this minute.
     known: HashMap<(u64, Address), Lookups>,
 }
 
@@ -845,17 +842,12 @@ impl Public {
             budgets.known.clear();
         }
         match known {
-            Some(key)
-                if budgets.known.contains_key(&key)
-                    || budgets.known.len() < MAX_KNOWN_SIGNER_BUDGETS =>
-            {
-                budgets
-                    .known
-                    .entry(key)
-                    .or_default()
-                    .take(KNOWN_SIGNER_LOOKUPS_PER_MINUTE, now_secs)
-            }
-            _ => budgets.shared.take(POINTER_LOOKUPS_PER_MINUTE, now_secs),
+            Some(key) => budgets
+                .known
+                .entry(key)
+                .or_default()
+                .take(KNOWN_SIGNER_LOOKUPS_PER_MINUTE, now_secs),
+            None => budgets.shared.take(POINTER_LOOKUPS_PER_MINUTE, now_secs),
         }
     }
 

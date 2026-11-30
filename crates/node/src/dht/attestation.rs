@@ -69,12 +69,19 @@ impl RegisteredOperators {
     /// active. An operator with no binding is not registered.
     #[must_use]
     pub fn is_registered(&self, operator: &Address) -> bool {
+        self.active_node(operator).is_some()
+    }
+
+    /// The `NodeId` a registered `operator` is bound to, or `None` when
+    /// [`Self::is_registered`] is false for it.
+    #[must_use]
+    pub fn active_node(&self, operator: &Address) -> Option<NodeId> {
         crate::dht::chain_projection::with_read(
             &self.operator_to_node,
             "chain operator reverse map",
             |rev| rev.get(operator).copied(),
         )
-        .is_some_and(|node_id| self.staker_set.is_active(&node_id))
+        .filter(|node_id| self.staker_set.is_active(node_id))
     }
 }
 
