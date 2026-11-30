@@ -3,13 +3,13 @@
 //! store and the connections to nodes are built once, and runs every pull as
 //! a local task on it (a fetch future is not `Send`).
 //!
-//! Pulls run at once, up to a bound ([`Bounds`]). The worker admits a bounded
-//! number of pulls beyond those running, and manifest pulls up to a cap of
-//! their own; it refuses a pull past either bound at once ([`Refused::Busy`]).
-//! Each pull streams into its own pipe, so a
-//! response whose reader stops holds only its own pull, and only until its
-//! pipe write has waited for the stall limit ([`StallLimit`]). The pulls under one
-//! capability that overlap share one [`Payer`], and with it each lane's voucher
+//! Pulls run at once, up to a bound ([`Bounds`]). The worker queues a bounded
+//! number of pulls beyond those running and refuses a pull past that bound at
+//! once ([`Refused::Busy`]). A pull whose caller drops its result receiver
+//! leaves the queue, or ends if it runs. Each pull streams into its own pipe,
+//! so a response whose reader stops holds only its own pull, and only until
+//! its pipe write has waited for the stall limit ([`StallLimit`]). The pulls
+//! under one capability that overlap share one [`Payer`], and with it each lane's voucher
 //! ledger, so they advance the lane's cumulative voucher through one issuer.
 //! The payer drops when its last pull ends; every pull persists its lanes'
 //! watermarks before it ends, so the next one resumes from them.
@@ -61,27 +61,13 @@ pub(super) struct Job {
     /// write the response leaves waiting for the worker's stall limit fails,
     /// and the pull ends with it.
     pub(super) writer: DuplexStream,
-    /// The pull's result, sent once `writer` is closed.
+    /// The pull's result, sent once `writer` is closed. A caller that drops
+    /// its receiver cancels the pull: it leaves the queue, or ends if it runs.
     pub(super) done: oneshot::Sender<anyhow::Result<()>>,
     /// What lists the pull as in flight. The worker drops it when the pull
     /// ends, before it sends `done`, so a caller that has the result no
     /// longer counts the pull.
     pub(super) listing: Box<dyn Send>,
-    /// What the pull serves, for the slots its kind may hold.
-    pub(super) kind: PullKind,
-    /// Sent once the pull holds its worker slot, before it writes; dropped
-    /// unsent when the pull ends without one.
-    pub(super) slotted: oneshot::Sender<()>,
-}
-
-/// What a pull serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PullKind {
-    /// A blob a response streams, or a size lookup for one.
-    Blob,
-    /// A bundle manifest the gateway reads, capped at
-    /// [`Bounds::manifest_pulls`].
-    Manifest,
 }
 
 /// How many pulls the worker holds.
@@ -89,8 +75,6 @@ pub(super) enum PullKind {
 pub(super) struct Bounds {
     /// The pulls that run at once, each on a worker slot.
     pub(super) pulls: usize,
-    /// The manifest pulls admitted at once, running or waiting for a slot.
-    pub(super) manifest_pulls: usize,
     /// The pulls admitted beyond `pulls`, which wait for a slot.
     pub(super) queued: usize,
 }
@@ -98,18 +82,16 @@ pub(super) struct Bounds {
 /// Why the worker refused a pull.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Refused {
-    /// The pull's kind is at its cap, or the queue is at its bound.
+    /// The queue is at its bound.
     Busy,
     /// The worker has stopped.
     Stopped,
 }
 
-/// A pull the worker admitted, with the permits it holds until it ends: one
-/// of the admitted pulls, and for a manifest one of the manifest pulls.
+/// A pull the worker admitted, with the permit it holds until it ends.
 struct Admitted {
     job: Job,
     permit: OwnedSemaphorePermit,
-    kind_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// What the worker's buyer-pool store holds.
@@ -369,9 +351,6 @@ pub(super) struct PullWorker {
     /// The pulls admitted and not yet ended, running or waiting: one permit
     /// each, out of [`Bounds::pulls`] plus [`Bounds::queued`].
     admitted: Arc<Semaphore>,
-    /// The manifest pulls admitted and not yet ended, out of
-    /// [`Bounds::manifest_pulls`].
-    manifests: Arc<Semaphore>,
     stop: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -391,7 +370,6 @@ impl PullWorker {
     ) -> anyhow::Result<Self> {
         let max_pulls = bounds.pulls.max(1);
         let admitted = Arc::new(Semaphore::new(max_pulls.saturating_add(bounds.queued)));
-        let manifests = Arc::new(Semaphore::new(bounds.manifest_pulls));
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -420,38 +398,24 @@ impl PullWorker {
         Ok(Self {
             jobs: jobs_tx,
             admitted,
-            manifests,
             stop: std::sync::Mutex::new(Some(stop_tx)),
             thread: std::sync::Mutex::new(Some(thread)),
         })
     }
 
-    /// Hand `job` to the worker, or refuse it at once: a manifest pull past
-    /// [`Bounds::manifest_pulls`], or any pull past the running and queued
-    /// bound, never waits.
+    /// Hand `job` to the worker, or refuse it at once when the running and
+    /// queued pulls are at their bound: a pull never waits for admission.
     ///
     /// # Errors
     ///
-    /// [`Refused::Busy`] past a bound, [`Refused::Stopped`] once the worker
+    /// [`Refused::Busy`] past the bound, [`Refused::Stopped`] once the worker
     /// has stopped.
     pub(super) fn pull(&self, job: Job) -> Result<(), Refused> {
-        let kind = match job.kind {
-            PullKind::Manifest => Some(
-                Arc::clone(&self.manifests)
-                    .try_acquire_owned()
-                    .map_err(|_| Refused::Busy)?,
-            ),
-            PullKind::Blob => None,
-        };
-        let admitted = Arc::clone(&self.admitted)
+        let permit = Arc::clone(&self.admitted)
             .try_acquire_owned()
             .map_err(|_| Refused::Busy)?;
         self.jobs
-            .send(Request::Pull(Box::new(Admitted {
-                job,
-                permit: admitted,
-                kind_permit: kind,
-            })))
+            .send(Request::Pull(Box::new(Admitted { job, permit })))
             .map_err(|_| Refused::Stopped)
     }
 
@@ -590,7 +554,9 @@ async fn run<B: Backend>(
 
 /// One job, holding a pull slot while it runs. Its writer fails a write the
 /// response leaves waiting for `stall`, so a response nobody reads frees the
-/// slot. Its admission permits drop with its listing, before `done`.
+/// slot. Its admission permit drops with its listing, before `done`. A caller
+/// that drops its receiver of `done` gives up the job at once: its place in
+/// the queue, or its slot.
 async fn pull<B: Backend>(
     backend: Rc<B>,
     host: Rc<B::Host>,
@@ -605,19 +571,19 @@ async fn pull<B: Backend>(
                 blob,
                 paying,
                 writer,
-                done,
+                mut done,
                 listing,
-                kind: _,
-                slotted,
             },
         permit,
-        kind_permit,
     } = admitted;
-    let admission = (permit, kind_permit, listing);
-    let Ok(_slot) = slots.acquire().await else {
+    let admission = (permit, listing);
+    let slot = tokio::select! {
+        slot = slots.acquire() => slot,
+        () = done.closed() => return,
+    };
+    let Ok(_slot) = slot else {
         return;
     };
-    let _ = slotted.send(());
     let id = payer_id(&paying);
     let payer = match payer_for(&*backend, &payers, id, paying) {
         Ok(payer) => payer,
@@ -628,13 +594,19 @@ async fn pull<B: Backend>(
         }
     };
     let mut sink = Sink::Writer(Box::new(StallLimit::new(writer, stall, blob.hash)));
-    let result = backend.pull(&host, &payer, &blob, &mut sink).await;
+    // A fetch dropped mid-stream persists its lanes' watermarks on drop.
+    let result = tokio::select! {
+        result = backend.pull(&host, &payer, &blob, &mut sink) => Some(result),
+        () = done.closed() => None,
+    };
     // The gateway reads the pipe to its end before it waits for the result.
     drop(sink);
     release(&payers, id, &payer);
     drop(payer);
     drop(admission);
-    let _ = done.send(result);
+    if let Some(result) = result {
+        let _ = done.send(result);
+    }
 }
 
 /// A writer that fails a write, flush or shutdown its inner writer leaves

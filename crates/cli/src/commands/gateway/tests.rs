@@ -199,12 +199,10 @@ async fn test_gateway_in(
     test_gateway_cached(backend, common, sites, public, slots(worker_slots), None).await
 }
 
-/// Worker bounds of `n` slots, which every kind may fill, and the gateway's
-/// queue.
+/// Worker bounds of `n` slots and the gateway's queue.
 const fn slots(n: usize) -> Bounds {
     Bounds {
         pulls: n,
-        manifest_pulls: n,
         queued: MAX_QUEUED_PULLS,
     }
 }
@@ -3104,12 +3102,12 @@ async fn the_capability_list_keeps_its_shape() {
 }
 
 /// A pull in flight is listed with its hash and payer until the worker's pull
-/// ends, which is when its slot frees. A dropped request leaves its pull
-/// listed while the worker still runs it.
+/// ends, which is when its slot frees. A dropped request ends its pull, which
+/// then leaves the list.
 #[tokio::test]
 async fn an_active_pull_is_listed_until_the_worker_ends_it() {
     let notice = Arc::new(tokio::sync::Notify::new());
-    let replies = HashMap::from([(HELD, Reply::FailOn(Arc::clone(&notice)))]);
+    let replies = HashMap::from([(HELD, Reply::FailOn(notice))]);
     let (gateway, _caps, _pointers) = public_gateway_replying(replies).await;
     assert!(gateway.active_pulls().is_empty());
     let held = alloy::hex::encode(HELD);
@@ -3145,20 +3143,14 @@ async fn an_active_pull_is_listed_until_the_worker_ends_it() {
     assert_eq!(pull.delivered_bytes, 0);
     pending.abort();
     let _ = pending.await;
-    assert_eq!(
-        gateway.active_pulls().len(),
-        1,
-        "the worker still runs the dropped request's pull"
-    );
-    assert_eq!(gateway.metrics.snapshot().pulls_active, 1);
-    notice.notify_one();
+    // The held pull never ends on its own: only the cancel ends it.
     tokio::time::timeout(Duration::from_secs(10), async {
         while !gateway.active_pulls().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the pull leaves the list when the worker's pull ends");
+    .expect("the dropped request's pull ends and leaves the list");
     assert_eq!(gateway.metrics.snapshot().pulls_active, 0);
 }
 
@@ -3212,46 +3204,8 @@ async fn assert_busy(gateway: &Arc<Gateway>, path: &str) {
     assert_eq!(answer.header(header::RETRY_AFTER), Some(retry.as_str()));
 }
 
-/// With the manifest pulls at their cap, held, a further manifest request is
-/// refused at once, and a raw-blob request still answers.
-#[tokio::test]
-async fn a_raw_blob_answers_while_manifest_pulls_hold_their_cap() {
-    let (held, other, blob) = ([0xa1; 32], [0xa2; 32], [0xb1; 32]);
-    let replies = HashMap::from([
-        (held, Reply::Hold),
-        (other, Reply::Hold),
-        (blob, Reply::Bytes(b"raw".to_vec())),
-    ]);
-    let bounds = Bounds {
-        pulls: 2,
-        manifest_pulls: 1,
-        queued: 0,
-    };
-    let gateway = bounded_gateway(replies, HashMap::new(), bounds).await;
-    let index = format!("/{}/", alloy::hex::encode(held));
-    let pending = tokio::spawn({
-        let gateway = Arc::clone(&gateway);
-        async move { loopback_get(&gateway, &index).await }
-    });
-    await_listed(&gateway, 1).await;
-    assert_busy(&gateway, &format!("/{}/", alloy::hex::encode(other))).await;
-    let answer = tokio::time::timeout(
-        Duration::from_secs(10),
-        loopback_get(&gateway, &format!("/{}", alloy::hex::encode(blob))),
-    )
-    .await
-    .expect("the raw blob finds a slot");
-    assert_eq!(
-        (answer.status, answer.body.as_str()),
-        (StatusCode::OK, "raw")
-    );
-    pending.abort();
-}
-
 /// With every slot held and the queue at its bound, a further request for
-/// another blob is refused at once. The refusal comes from the worker's
-/// admission, before [`first_chunk`], so it allocates no read buffer; the
-/// queued request allocates none either until it holds a slot.
+/// another blob is refused at once and starts no pull.
 #[tokio::test]
 async fn a_request_past_the_queue_is_refused_at_once() {
     let (running, queued, refused) = ([0xc1; 32], [0xc2; 32], [0xc3; 32]);
@@ -3262,7 +3216,6 @@ async fn a_request_past_the_queue_is_refused_at_once() {
     ]);
     let bounds = Bounds {
         pulls: 1,
-        manifest_pulls: 1,
         queued: 1,
     };
     // Known sizes, so each request streams with no size lookup first.

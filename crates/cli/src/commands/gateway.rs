@@ -210,7 +210,7 @@ use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
 use scope::{Scope, SignedScope, scope_domain};
 use site::{Route, Site, SiteDomain};
-use worker::{Bounds, FetchBackend, Job, PullKind, PullWorker, Refused};
+use worker::{Bounds, FetchBackend, Job, PullWorker, Refused};
 
 /// The capability expiry margin nodes apply at the default redeem interval
 /// (ADR 003 § Revocation): inside it a node accepts no voucher under the
@@ -254,15 +254,9 @@ const GIVE_UP_AFTER_SECS: u64 = 120;
 /// no byte-rate floor: a large blob from slow holders is a legitimate pull.
 const MAX_PULLS: usize = 16;
 
-/// The most manifest fills admitted at once, running or waiting for a slot:
-/// a quarter of [`MAX_PULLS`], the fills [`MANIFEST_BUFFER_BYTES`] holds at
-/// full size, so raw-blob requests always find the other slots. A manifest
-/// request past it is refused at once ([`busy`]).
-const MAX_MANIFEST_PULLS: usize = MAX_PULLS / 4;
-
-/// The most pulls that wait for a slot while every slot runs one. A waiting
-/// pull holds no read buffer ([`first_chunk`] waits for its slot), only its
-/// pipe and listing. A request past it is refused at once ([`busy`]).
+/// The most pulls that wait for a slot while every slot runs one. A request
+/// past it is refused at once ([`busy`]). A request whose client goes away
+/// gives up its place.
 const MAX_QUEUED_PULLS: usize = 4 * MAX_PULLS;
 
 /// The seconds a client waits before it retries a request the gateway
@@ -280,8 +274,7 @@ const MANIFEST_CACHE_BYTES: usize = 64 << 20;
 const MAX_NOT_MANIFESTS: usize = 1024;
 
 /// The manifest bytes the gateway buffers at once over every fill in flight:
-/// [`MAX_MANIFEST_PULLS`] buffers at the manifest cap ([`MAX_MANIFEST_BYTES`]),
-/// which a fill whose pull has ended can still hold as it parses. A fill takes
+/// four buffers at the manifest cap ([`MAX_MANIFEST_BYTES`]). A fill takes
 /// budget for its buffer as the buffer grows, so a pull still looking for a
 /// holder, or one whose bytes trickle in, holds only what it has buffered. A
 /// fill that would pass the budget fails at once instead of waiting: a fill
@@ -289,7 +282,7 @@ const MAX_NOT_MANIFESTS: usize = 1024;
 /// each hold part of the budget would wait on each other. The budget counts
 /// manifest buffers only: a fill's worker slot and its first-chunk read
 /// buffer fall outside it.
-const MANIFEST_BUFFER_BYTES: usize = MAX_MANIFEST_PULLS * MAX_MANIFEST_BYTES;
+const MANIFEST_BUFFER_BYTES: usize = 4 * MAX_MANIFEST_BYTES;
 
 /// The most bytes of text a not-manifest verdict keeps. A parse error quotes
 /// the publisher's paths and hash strings, which a manifest under the cap can
@@ -302,7 +295,6 @@ const PIPE_BYTES: usize = 1 << 20;
 /// The pull worker's bounds.
 const PULL_BOUNDS: Bounds = Bounds {
     pulls: MAX_PULLS,
-    manifest_pulls: MAX_MANIFEST_PULLS,
     queued: MAX_QUEUED_PULLS,
 };
 
@@ -1047,8 +1039,8 @@ enum PullError {
     /// The blob cannot be read as a bundle manifest: it is over the manifest
     /// cap, or its bytes do not parse as one. Nothing upstream failed.
     NotManifest(anyhow::Error),
-    /// The gateway holds as many pulls as it takes, of the request's kind or
-    /// in all, or as many manifest bytes as it buffers. Nothing was pulled.
+    /// The gateway holds as many pulls as it runs and queues, or as many
+    /// manifest bytes as it buffers. A retry can succeed.
     Busy,
     Other(anyhow::Error),
 }
@@ -1970,8 +1962,6 @@ impl Gateway {
             done,
             // A size lookup is not a pull in flight.
             listing: Box::new(()),
-            kind: PullKind::Blob,
-            slotted: oneshot::channel().0,
         })?;
         match ended.await {
             Ok(Ok(())) => Ok(self.pulls.size(uri.hash).await),
@@ -2191,7 +2181,7 @@ impl Gateway {
         {
             return Err(PullError::Other(anyhow::anyhow!("{cause}")));
         }
-        let pulled = self.pull_manifest(hash, namespace, paying).await;
+        let pulled = self.pull_manifest(hash, namespace, paying, cap_mb).await;
         *failed = match &pulled {
             Err(ManifestStop::Pull(PullError::Other(cause))) if self.public() => {
                 Some(format!("{cause:#}"))
@@ -2235,16 +2225,17 @@ impl Gateway {
             .ok_or(PullError::Busy)
     }
 
-    /// Pull `hash` under the manifest cap and parse it. Returns the manifest
-    /// and its JSON length, the weight the manifest cache counts.
+    /// Pull `hash` under the manifest cap of `cap_mb` and parse it. Returns
+    /// the manifest and its JSON length, the weight the manifest cache counts.
     async fn pull_manifest(
         self: &Arc<Self>,
         hash: [u8; 32],
         namespace: Option<u64>,
         paying: &Credential,
+        cap_mb: u64,
     ) -> Result<(Arc<BundleManifest>, usize), ManifestStop> {
         let (first, mut reader, done, _delivered) = self
-            .start_pull(hash, namespace, paying, PullKind::Manifest, None, None)
+            .start_pull(hash, namespace, paying, cap_mb, None, None)
             .await
             .map_err(|e| over_manifest_cap(e.into()))?;
         // The buffer's capacity, held against the budget until the fill ends.
@@ -2311,7 +2302,7 @@ impl Gateway {
                 hash,
                 namespace,
                 paying,
-                PullKind::Blob,
+                self.common.max_blob_mb,
                 extent.size,
                 extent.window,
             )
@@ -2504,13 +2495,12 @@ impl Gateway {
         head_response(&content_type, length, entry.hash, Present::Site)
     }
 
-    /// Hand the pull of `hash` to the worker as a pull of `kind`, capped at
-    /// `--max-blob-mb` (at the manifest cap for a manifest) and at `size_cap`
-    /// bytes when the blob's size is known, over the byte window `range` or
-    /// the whole blob, and wait for its first verified bytes. The pull writes
-    /// into a pipe the response reads from. It is listed as in flight until
-    /// the worker's pull ends; the last value returned is its listing's count
-    /// of delivered bytes.
+    /// Hand the pull of `hash` to the worker, capped at `max_blob_mb` and at
+    /// `size_cap` bytes when the blob's size is known, over the byte window
+    /// `range` or the whole blob, and wait for its first verified bytes. The
+    /// pull writes into a pipe the response reads from. It is listed as in
+    /// flight until the worker's pull ends; the last value returned is its
+    /// listing's count of delivered bytes.
     ///
     /// # Errors
     ///
@@ -2521,7 +2511,7 @@ impl Gateway {
         hash: [u8; 32],
         namespace: Option<u64>,
         paying: &Credential,
-        kind: PullKind,
+        max_blob_mb: u64,
         size_cap: Option<u64>,
         range: Option<(u64, u64)>,
     ) -> Result<
@@ -2535,11 +2525,8 @@ impl Gateway {
     > {
         let (writer, mut reader) = tokio::io::duplex(PIPE_BYTES);
         let (done_tx, done_rx) = oneshot::channel();
-        let (slotted_tx, slotted_rx) = oneshot::channel();
         let mut common = self.common.clone();
-        if kind == PullKind::Manifest {
-            common.max_blob_mb = manifest_cap_mb(self.common.max_blob_mb);
-        }
+        common.max_blob_mb = max_blob_mb;
         // Listed before the worker has the job, so a pull waiting for its
         // slot shows as in flight.
         let guard = PullGuard::new(Arc::clone(self), paying, hash, namespace, range);
@@ -2561,12 +2548,7 @@ impl Gateway {
             writer,
             done: done_tx,
             listing: Box::new(guard),
-            kind,
-            slotted: slotted_tx,
         })?;
-        // A pull waiting for its slot holds no read buffer. A pull that ends
-        // without a slot drops the sender, and its pipe reads as closed.
-        let _ = slotted_rx.await;
         let (first, done_rx) = first_chunk(&mut reader, done_rx).await?;
         Ok((first, reader, done_rx, delivered))
     }
@@ -3424,14 +3406,14 @@ fn stale_pointer(current: u64) -> Response<Body> {
 /// The body of [`busy`].
 const BUSY: &str = "the gateway is busy; retry the request\n";
 
-/// The `429` when the gateway holds as many pulls as it takes: the request
-/// started no pull, and a retry after [`BUSY_RETRY_SECS`] finds a slot as
-/// pulls end.
+/// The `429` for [`PullError::Busy`]: a retry after [`BUSY_RETRY_SECS`] finds
+/// room as pulls end.
 fn busy() -> Response<Body> {
     let mut response = text(StatusCode::TOO_MANY_REQUESTS, BUSY);
-    if let Ok(retry) = header::HeaderValue::from_str(&BUSY_RETRY_SECS.to_string()) {
-        response.headers_mut().insert(header::RETRY_AFTER, retry);
-    }
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from(BUSY_RETRY_SECS),
+    );
     response
 }
 

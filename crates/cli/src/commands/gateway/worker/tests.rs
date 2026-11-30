@@ -16,8 +16,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Notify, oneshot};
 
 use super::{
-    Backend, Bounds, DelegateLanes, Job, PoolSnapshot, PullKind, PullWorker, Refused, StallLimit,
-    read_pools,
+    Backend, Bounds, DelegateLanes, Job, PoolSnapshot, PullWorker, Refused, StallLimit, read_pools,
 };
 use crate::commands::fetch::{BlobFetch, Credential, Sink};
 
@@ -195,30 +194,25 @@ fn send_paid(
     tokio::io::DuplexStream,
     oneshot::Receiver<anyhow::Result<()>>,
 ) {
-    let (reader, result, _slotted) =
-        try_send(worker, kind, PullKind::Blob, paying, pipe).expect("the worker takes the job");
-    (reader, result)
+    try_send(worker, kind, paying, pipe).expect("the worker takes the job")
 }
 
 /// What a test holds of a pull the worker took: the response's end of the
-/// pipe, the result, and the notice that the pull holds its slot.
+/// pipe and the result.
 type Sent = (
     tokio::io::DuplexStream,
     oneshot::Receiver<anyhow::Result<()>>,
-    oneshot::Receiver<()>,
 );
 
-/// A pull of blob `kind` as a pull of `pull_kind`, or the worker's refusal.
+/// A pull of blob `kind`, or the worker's refusal.
 fn try_send(
     worker: &PullWorker,
     kind: u8,
-    pull_kind: PullKind,
     paying: Credential,
     pipe: usize,
 ) -> Result<Sent, Refused> {
     let (writer, reader) = tokio::io::duplex(pipe);
     let (done, result) = oneshot::channel();
-    let (slotted_tx, slotted) = oneshot::channel();
     worker.pull(Job {
         blob: BlobFetch {
             estimate: false,
@@ -236,10 +230,8 @@ fn try_send(
         writer,
         done,
         listing: Box::new(()),
-        kind: pull_kind,
-        slotted: slotted_tx,
     })?;
-    Ok((reader, result, slotted))
+    Ok((reader, result))
 }
 
 /// A stall limit no test reaches unless it means to.
@@ -255,7 +247,6 @@ async fn start_with(
 ) -> (PullWorker, Arc<Mutex<Log>>, Arc<Notify>) {
     let bounds = Bounds {
         pulls: max_pulls,
-        manifest_pulls: max_pulls,
         queued: 64,
     };
     start_bounded(bounds, stall).await
@@ -319,63 +310,71 @@ async fn pulls_past_the_bound_wait_for_a_slot() {
     worker.stop().await;
 }
 
-/// Manifest pulls past their cap are refused at once, while a blob pull still
-/// runs on the other slots; a manifest pull that ends frees its place.
+/// Wait until the worker has started `n` pulls on its slots.
+async fn await_started(log: &Mutex<Log>, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while log.lock().unwrap().pulled_under.len() < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pulls start");
+}
+
+/// One slot and one queue place.
+const ONE_QUEUED: Bounds = Bounds {
+    pulls: 1,
+    queued: 1,
+};
+
+/// With every slot held and the queue at its bound, a further pull is
+/// refused at once, and the queued pull runs once the slot frees.
 #[tokio::test]
-async fn manifest_pulls_past_their_cap_are_refused() {
-    let bounds = Bounds {
-        pulls: 2,
-        manifest_pulls: 1,
-        queued: 4,
-    };
-    let (worker, _log, release) = start_bounded(bounds, LONG_STALL).await;
+async fn a_pull_past_the_queue_is_refused_at_once() {
+    let (worker, log, release) = start_bounded(ONE_QUEUED, LONG_STALL).await;
     let paying = credential(&Arc::new(PrivateKeySigner::random()));
-    let (_held, held_done, slotted) =
-        try_send(&worker, HOLD, PullKind::Manifest, paying.clone(), 1024).unwrap();
-    slotted.await.expect("the held manifest pull takes a slot");
-    let refused = try_send(&worker, HELLO, PullKind::Manifest, paying.clone(), 1024);
+    let (_held, held_done) = try_send(&worker, HOLD, paying.clone(), 1024).unwrap();
+    await_started(&log, 1).await;
+    let (reader, done) = try_send(&worker, HELLO, paying.clone(), 1024).unwrap();
+    let refused = try_send(&worker, STALL, paying, 1024);
     assert_eq!(refused.err(), Some(Refused::Busy));
-    let (reader, done, _) = try_send(&worker, HELLO, PullKind::Blob, paying.clone(), 1024).unwrap();
-    let bytes = tokio::time::timeout(Duration::from_secs(10), read_all(reader))
-        .await
-        .expect("a blob pull runs beside the held manifest pull");
-    assert_eq!(bytes, b"hello");
-    done.await.unwrap().unwrap();
     release.notify_one();
     held_done.await.unwrap().unwrap();
-    let (reader, done, _) = try_send(&worker, HELLO, PullKind::Manifest, paying, 1024)
-        .expect("the ended manifest pull frees its place");
     assert_eq!(read_all(reader).await, b"hello");
     done.await.unwrap().unwrap();
     worker.stop().await;
 }
 
-/// With every slot held and the queue at its bound, a further pull is
-/// refused at once. A queued pull is not told it holds a slot until it does,
-/// so its caller allocates no read buffer while it waits.
+/// A queued pull whose caller drops its result receiver gives up its queue
+/// place: a further pull is admitted, and the cancelled one never runs.
 #[tokio::test]
-async fn a_pull_past_the_queue_is_refused_at_once() {
-    let bounds = Bounds {
-        pulls: 1,
-        manifest_pulls: 1,
-        queued: 1,
-    };
-    let (worker, _log, release) = start_bounded(bounds, LONG_STALL).await;
+async fn a_cancelled_queued_pull_frees_its_place() {
+    let (worker, log, release) = start_bounded(ONE_QUEUED, LONG_STALL).await;
     let paying = credential(&Arc::new(PrivateKeySigner::random()));
-    let (_held, held_done, slotted) =
-        try_send(&worker, HOLD, PullKind::Blob, paying.clone(), 1024).unwrap();
-    slotted.await.expect("the held pull takes the slot");
-    let (reader, done, mut queued) =
-        try_send(&worker, HELLO, PullKind::Blob, paying.clone(), 1024).unwrap();
-    let refused = try_send(&worker, STALL, PullKind::Blob, paying.clone(), 1024);
-    assert_eq!(refused.err(), Some(Refused::Busy));
-    let waited = tokio::time::timeout(Duration::from_millis(200), &mut queued).await;
-    assert!(waited.is_err(), "the queued pull waits for the only slot");
+    let (_held, held_done) = try_send(&worker, HOLD, paying.clone(), 1024).unwrap();
+    await_started(&log, 1).await;
+    let cancelled = try_send(&worker, STALL, paying.clone(), 1024).unwrap();
+    drop(cancelled);
+    let (reader, done) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match try_send(&worker, HELLO, paying.clone(), 1024) {
+                Ok(sent) => break sent,
+                Err(refused) => assert_eq!(refused, Refused::Busy),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the cancelled pull frees its queue place");
     release.notify_one();
     held_done.await.unwrap().unwrap();
-    queued.await.expect("the queued pull takes the freed slot");
     assert_eq!(read_all(reader).await, b"hello");
     done.await.unwrap().unwrap();
+    assert_eq!(
+        log.lock().unwrap().pulled_under.len(),
+        2,
+        "the cancelled pull never runs"
+    );
     worker.stop().await;
 }
 
@@ -620,12 +619,7 @@ async fn a_host_that_cannot_be_built_fails_the_start() {
         }
         async fn close(&self, (): ()) {}
     }
-    let bounds = Bounds {
-        pulls: 1,
-        manifest_pulls: 1,
-        queued: 1,
-    };
-    let Err(err) = PullWorker::start(Broken, bounds, LONG_STALL).await else {
+    let Err(err) = PullWorker::start(Broken, ONE_QUEUED, LONG_STALL).await else {
         panic!("a broken host starts no worker");
     };
     assert!(format!("{err:#}").contains("no endpoint"), "{err:#}");
