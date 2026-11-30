@@ -639,10 +639,9 @@ pub struct PendingRedeem {
     /// `None` before the first sweep of this process.
     pub last_sweep_at_unix: Option<u64>,
     /// When the redeemer's next sweep is due, Unix seconds: the earlier of
-    /// its next interval tick and the next serve cutoff. `None` until the
+    /// its next interval tick and the next idle wake. `None` until the
     /// redeemer has published a schedule, which it does when its first
-    /// interval starts, after every sweep, and whenever a hinted lane moves
-    /// the next serve cutoff.
+    /// interval starts, after every sweep, and after every hint.
     pub next_sweep_at_unix: Option<u64>,
 }
 

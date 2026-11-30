@@ -1386,7 +1386,7 @@ async fn build_chain_and_handlers(
             pool.lane_store(),
             Arc::clone(&infra.settlement_ledger),
             Arc::clone(&client_handler),
-            U256::from(cfg.blockchain.redeem_threshold_micro_usdc),
+            redeem_floors(cfg, pool.deployment.chain_id),
             usize::try_from(cfg.blockchain.redeem_max_vouchers_per_tx).unwrap_or(usize::MAX),
             Duration::from_secs(cfg.blockchain.redeem_interval_secs),
             Arc::clone(&infra.node_metrics),
@@ -3597,6 +3597,26 @@ enum RpcProbe {
     Healthy,
     Transient(String),
     Fatal(String),
+}
+
+/// The redemption floors of a pool on payment chain `chain_id`: the node-wide
+/// threshold and the chain's idle floor. Every accepted pool's chain is
+/// configured, so the default idle floor only stands in for a chain config
+/// resolution never produces.
+fn redeem_floors(cfg: &ResolvedConfig, chain_id: u64) -> crate::payment_settlement::RedeemFloors {
+    let idle = cfg
+        .blockchain
+        .payment_chains
+        .iter()
+        .find(|chain| chain.chain_id == chain_id)
+        .map_or(
+            decdn_common::config::DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC,
+            |chain| chain.redeem_idle_floor_micro_usdc,
+        );
+    crate::payment_settlement::RedeemFloors::new(
+        U256::from(cfg.blockchain.redeem_threshold_micro_usdc),
+        U256::from(idle),
+    )
 }
 
 /// Every accepted payment pool, in configuration order, with providers on its

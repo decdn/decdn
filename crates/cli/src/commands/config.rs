@@ -1008,6 +1008,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # rpc_url = ""                       # REQUIRED: payment-chain JSON-RPC URL
 # chain_id = 84532                   # REQUIRED: payment-chain EIP-155 id (voucher and capability domains)
 # payment_pools = [""]               # REQUIRED: one or more 0x-prefixed PaymentPool addresses
+# redeem_idle_floor_micro_usdc = 10000  # a lane with no voucher for half a redeem interval redeems at this µUSDC, below the threshold; size it above this chain's gas for one lane plus one tx; default 0.01 USDC, must be > 0
 
 [cache]
 # cache_dir = "~/.decdn/cache"

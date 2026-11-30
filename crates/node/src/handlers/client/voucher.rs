@@ -318,8 +318,8 @@ impl ClientHandler {
         // Capability-expiry gate (ADR 003 §Revocation). The node stops accepting
         // vouchers a margin BEFORE the expiry: one redeem interval plus the
         // redeemer's landing slack. The preimage path applies the same gate, so
-        // the lane's claim is final when the margin starts, and the redeemer's
-        // cutoff sweep redeems it before the contract stops paying the
+        // the lane takes no voucher after the margin starts, and the redeemer's
+        // idle sweep redeems it before the contract stops paying the
         // capability. A grant inside the margin surfaces as `CapabilityExpired` —
         // distinct from a cap-exhausted `SpendingCapExhausted`, since the fix is
         // a fresh capability, not a cap raise.
@@ -534,7 +534,7 @@ impl ClientHandler {
         let mut guard = lane.lock().await;
         // The voucher path's capability-expiry gate. Without it a stream
         // anchored before the margin could keep extending the claim after the
-        // redeemer's cutoff sweep has read it.
+        // redeemer's idle sweep has read it.
         if self.inside_expiry_margin(guard.state.expiry) {
             drop(guard);
             return self

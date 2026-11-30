@@ -27,7 +27,7 @@
 //!   pool with a live lane, with a `getAuthorizations` read of that pool's live
 //!   signers. The redeemer reads `getPool` before a submit for a pool it holds
 //!   no fresh read of. A read that finds a pool `Closed` forgets its lanes.
-//! - **Redemption (per-chunk floor + on-shutdown).** On a redeem hint (a
+//! - **Redemption (chunk and idle floors + on-shutdown).** On a redeem hint (a
 //!   [`LaneKey`]) emitted by the voucher-accept path, the node reads the lane's
 //!   owed voucher and its cached paid watermark and plans the lane for
 //!   redemption — with no chain read. A signer this node has not yet registered
@@ -38,14 +38,13 @@
 //!   chunks, and submits a chunk — one `redeemMany` — only once the aggregate
 //!   unredeemed value across that chunk's lanes clears a configurable floor,
 //!   so a dropped hint never strands a lane whose chunk has cleared the floor.
-//!   The same sweep also runs at each serve cutoff: one second after the voucher
-//!   and preimage paths start to refuse a lane whose capability expiry is near.
-//!   The lane's claim is final there, and the sweep has about one redeem interval
-//!   to start the redemption and the landing slack to land it before the
-//!   contract stops paying the capability. On a restart, a lane whose cutoff
-//!   passed while the node was down is swept at once. A value that stays below
-//!   the floor is not redeemed by the cutoff sweep; a later sweep before the
-//!   landing slack can still pack it with other lanes.
+//!   The same sweep also runs when a lane turns idle: no voucher accepted for
+//!   half a redeem interval. An idle lane redeems at the lower
+//!   idle floor, alone when its chunk stays below the chunk floor, so a lane
+//!   whose whole value sits below the chunk floor is redeemed soon after its
+//!   payer stops (ADR 003 § Pool solvency and the refundable floor `M`). When
+//!   a lane redeems depends
+//!   only on its value and its activity, never on its capability's terms.
 //!   The node flushes the lane store durable after planning a chunk and before
 //!   submitting it, so post-crash on-disk `owed ≥ submitted`.
 //! - **Redeem before reclaim.** A pool is owner-owned and owner-closed; the node
@@ -54,7 +53,7 @@
 //!   no force-redeem on close: the self-tick sweep runs far inside the 48h grace
 //!   floor (`redeem_interval_secs` is capped well below it at config load), so it
 //!   redeems every lane worth the gas before the owner can `reclaim`. A lane below
-//!   the per-chunk floor is left for the owner to reclaim — spending more gas than
+//!   the redemption floors is left for the owner to reclaim — spending more gas than
 //!   it recovers is not worth it — and a node offline for the whole grace window
 //!   forfeits its unredeemed vouchers, a node-ops failure, not a protocol gap.
 //!   The pre-submit pool read gives the redeemer the pool's lifecycle, so it
@@ -76,7 +75,7 @@ use alloy::primitives::{Address, B256, Bytes, Signature, TxHash, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::TransactionReceipt;
 use anyhow::{Context, Result};
-use decdn_common::config::{REDEEM_LANDING_SLACK_SECS, capability_expiry_margin_secs};
+use decdn_common::config::REDEEM_LANDING_SLACK_SECS;
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
 use decdn_incentive::payment_pool::{PaymentPool, to_pool_u64};
 use decdn_incentive::sig_canon::is_high_s;
@@ -91,7 +90,7 @@ use tracing::{Instrument as _, debug, error, info, warn};
 
 use crate::chain_events::boot_retry::BootRetry;
 use crate::chain_events::timed;
-use crate::handlers::client::ClientHandler;
+use crate::handlers::client::{ClientHandler, LaneActivityClock};
 use crate::metrics::Metrics;
 use crate::onchain_tx::{TxOutcome, send_and_await_receipt};
 use crate::pool_view::{Lifecycle, POOL_REFRESH_INTERVAL, PoolProjection, PoolStatus};
@@ -270,9 +269,8 @@ pub(crate) fn unix_now() -> u64 {
 /// The redeemer's sweep schedule, published for `admin_v1_earnings` (#2598):
 /// when the last sweep ran and when the next is due. One shared cell, cloned
 /// into the redeemer task and the admin surface. The redeemer publishes after
-/// its skipped first tick, after every sweep, and after a hint-driven
-/// single-lane redemption moves the next serve cutoff; only a sweep sets
-/// `swept_at`.
+/// its skipped first tick, after every sweep, and after every hint; only a
+/// sweep sets `swept_at`.
 #[derive(Clone, Debug, Default)]
 pub struct RedeemSchedule {
     inner: Arc<Mutex<ScheduleState>>,
@@ -286,7 +284,7 @@ struct ScheduleState {
 
 impl RedeemSchedule {
     /// When the next sweep is due, Unix seconds: the earlier of the next
-    /// interval tick and the next serve cutoff. `None` until the redeemer has
+    /// interval tick and the next idle wake. `None` until the redeemer has
     /// published once, which it does when its first interval starts.
     #[must_use]
     pub fn next_sweep_at(&self) -> Option<u64> {
@@ -318,9 +316,9 @@ impl RedeemSchedule {
 }
 
 /// When the redeemer next sweeps: the earlier of its next interval tick and
-/// the next serve cutoff, if one is scheduled.
-fn next_sweep_at(next_tick_at: u64, next_cutoff: Option<u64>) -> u64 {
-    next_cutoff.map_or(next_tick_at, |cutoff| cutoff.min(next_tick_at))
+/// the next idle wake, if one is scheduled.
+fn next_sweep_at(next_tick_at: u64, next_wake: Option<u64>) -> u64 {
+    next_wake.map_or(next_tick_at, |wake| wake.min(next_tick_at))
 }
 
 /// In-memory index of every lane's paid-cumulative watermark, keyed by
@@ -447,7 +445,7 @@ pub struct PoolSettlementService<P: Provider + Clone + 'static> {
     store: Arc<dyn PoolStateStore>,
     paid: PaidWatermarks,
     self_address: Address,
-    redeem_threshold: U256,
+    floors: RedeemFloors,
     redeem_max_vouchers_per_tx: usize,
     metrics: Arc<Metrics>,
     pool_view: PoolProjection,
@@ -501,7 +499,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
         store: Arc<dyn PoolStateStore>,
         ledger: Arc<dyn SettlementLedger>,
         handler: Arc<ClientHandler>,
-        redeem_threshold: U256,
+        floors: RedeemFloors,
         redeem_max_vouchers_per_tx: usize,
         redeem_interval: Duration,
         metrics: Arc<Metrics>,
@@ -564,6 +562,11 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             closed.drain(&pool_view).await;
         }
 
+        let activity = LaneActivity {
+            clock: handler.lane_activity_clock(),
+            deployment,
+            idle_secs: idle_secs(redeem_interval.as_secs()),
+        };
         let refresher = tokio::spawn(pool_refresh_loop(view, handler, deployment, closed));
 
         let redeemer = tokio::spawn(redeemer_loop(
@@ -571,10 +574,10 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             Arc::clone(&store),
             paid.clone(),
             self_address,
-            redeem_threshold,
+            floors,
             redeem_max_vouchers_per_tx,
             redeem_interval,
-            capability_expiry_margin_secs(redeem_interval.as_secs()),
+            activity,
             redeem_rx,
             Arc::clone(&metrics),
             pool_view.clone(),
@@ -588,7 +591,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             store,
             paid,
             self_address,
-            redeem_threshold,
+            floors,
             redeem_max_vouchers_per_tx,
             metrics,
             pool_view,
@@ -627,12 +630,13 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
 
     /// One last pass of `redeemMany` chunks over every lane whose chunk clears the
     /// floor, so shutdown secures earnings the next boot would otherwise wait a
-    /// hint/sweep to collect.
+    /// hint/sweep to collect. The node serves nothing after it, so every lane
+    /// is idle and redeems on the idle floor.
     async fn final_redeem_sweep(&self) {
         // Shutdown redeems regardless of a flush failure (`strict_flush` false):
         // forfeiting the claim across the stop is worse than a bounded re-serve
-        // risk. It still applies the configured per-chunk floor, so sub-floor
-        // dust stays unredeemed across the stop.
+        // risk. It still applies the redemption floors, so sub-floor dust
+        // stays unredeemed across the stop.
         let Some(states) = load_lanes(self.store.as_ref()) else {
             return;
         };
@@ -644,8 +648,9 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             states,
             &self.paid,
             self.self_address,
-            self.redeem_threshold,
+            self.floors,
             self.redeem_max_vouchers_per_tx,
+            &|_| true,
             false,
             &self.metrics,
             &self.pool_view,
@@ -1387,39 +1392,38 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
 /// advisory hints ([`LaneKey`]) from the voucher-accept path, a low-frequency
 /// self-tick that sweeps every lane into chunked `redeemMany` transactions so a
 /// dropped hint can never strand a lane whose chunk has cleared the floor, and a
-/// sweep at the earliest serve cutoff of a lane with a finite capability expiry
-/// and value owed ([`serve_cutoff_wake`]). Ends cleanly when every hint sender
-/// is dropped.
+/// sweep when the earliest owed lane turns idle ([`next_idle_wake`]). Ends
+/// cleanly when every hint sender is dropped.
 ///
-/// The cutoff sweep is what makes a delegated lane's final claim redeemable. The
-/// claim stops growing at the serve cutoff, and the sweep then has about one
-/// redeem interval of room before [`capability_expired`] skips the lane. A
-/// self-tick alone leaves no room for delay: the last tick before the expiry can
-/// fall just before the landing slack, and the loop is serial, so a receipt wait
-/// that delays that tick forfeits the lane. The cutoff sweep waits behind an
-/// in-flight redemption too, but the interval absorbs that wait.
-/// `margin_secs` is the voucher path's capability-expiry margin.
+/// The idle sweep is what redeems a lane whose value stays below the chunk
+/// floor. A lane is idle once it accepts no voucher for [`idle_secs`]; it then
+/// redeems on the idle floor, batched or alone ([`chunk_redemptions`]). Each
+/// hint moves the next idle wake to one idle period after it, so a lane is
+/// swept about one idle period after its payer stops. A lane that accepted no
+/// voucher since this process started counts as idle, and the loop schedules
+/// one idle wake after start for the lanes it loads, so a lane whose payer
+/// stopped while the node was down is swept soon after start.
 ///
 /// A lane whose hint-path redemption hits a chain fault (an RPC fault or a
 /// revert) is parked: each later hint for it is dropped and counted into
-/// `redeem_hints_parked`. Each tick or cutoff sweep retries the parked lanes
+/// `redeem_hints_parked`. Each tick or idle sweep retries the parked lanes
 /// with every other lane. Only a sweep that runs and reports no chain fault
 /// clears the parked set. A failed lane load runs no sweep and keeps the set,
 /// and a sweep with any chain fault keeps the whole set. So during an RPC
 /// outage each lane costs one failed attempt per interval: the sweep's batched
 /// retry. Hints for a parked lane stay dropped until a sweep finishes without a
 /// chain fault. Parking delays only the hint path: the sweep retries every lane
-/// each interval, and a serve cutoff still wakes a sweep, so no claim strands.
+/// each interval, and an idle lane still wakes a sweep, so no claim strands.
 #[allow(clippy::too_many_arguments)]
 async fn redeemer_loop<P: Provider + Clone>(
     contract: PaymentPool::PaymentPoolInstance<P>,
     store: Arc<dyn PoolStateStore>,
     paid: PaidWatermarks,
     self_address: Address,
-    redeem_threshold: U256,
+    floors: RedeemFloors,
     max_vouchers: usize,
     redeem_interval: Duration,
-    margin_secs: u64,
+    activity: LaneActivity,
     mut redeem_rx: mpsc::Receiver<LaneKey>,
     metrics: Arc<Metrics>,
     pool_view: PoolProjection,
@@ -1428,47 +1432,41 @@ async fn redeemer_loop<P: Provider + Clone>(
 ) {
     let mut ticker = tokio::time::interval(redeem_interval);
     let interval_secs = redeem_interval.as_secs();
+    let idle = activity.idle_secs;
     // Skip the immediate first tick: new vouchers hint anyway, and the first
-    // sweep waits one interval. A lane persisted before a restart whose claim
-    // cannot wait that long gets its cutoff sweep instead: no scan has run yet,
-    // so a cutoff that passed while the node was down is due at once.
+    // sweep waits one interval. The lanes loaded at start get one idle wake
+    // instead, so a lane whose payer stopped while the node was down is swept
+    // one idle period after start.
     ticker.tick().await;
     // When the ticker fires next, for the published schedule. The ticker runs
-    // on its own clock, so a cutoff sweep between ticks does not move it.
+    // on its own clock, so an idle sweep between ticks does not move it.
     let mut next_tick_at = unix_now().saturating_add(interval_secs);
     let mut swept_at = 0;
     let mut parked: HashSet<LaneKey> = HashSet::new();
-    let mut next_cutoff = load_lanes(store.as_ref()).and_then(|states| {
-        next_serve_cutoff(
-            &states,
-            &paid,
-            self_address,
-            margin_secs,
-            swept_at,
-            unix_now(),
-        )
-    });
-    schedule.publish(None, next_sweep_at(next_tick_at, next_cutoff));
+    let mut next_wake = load_lanes(store.as_ref())
+        .filter(|states| has_owed_lane(states, &paid, self_address))
+        .map(|_| idle_wake_after(unix_now(), idle));
+    schedule.publish(None, next_sweep_at(next_tick_at, next_wake));
     loop {
         tokio::select! {
             hint = redeem_rx.recv() => match hint {
                 Some(key) => {
+                    // The hint marks a voucher just accepted on `key`: the lane
+                    // turns idle one idle period from now unless another comes.
+                    next_wake = next_wake.into_iter().chain([idle_wake_after(unix_now(), idle)]).min();
                     if parked.contains(&key) {
                         metrics.redeem_hint_parked();
-                        continue;
-                    }
-                    let outcome = redeem_one(
-                        &contract, &store, &paid, self_address, margin_secs, swept_at,
-                        redeem_threshold, max_vouchers, key, &metrics, &pool_view, &recorder,
+                    } else if redeem_one(
+                        &contract, &store, &paid, self_address, floors, max_vouchers, key,
+                        &metrics, &pool_view, &recorder,
                     )
-                    .await;
-                    if outcome.chain_fault {
+                    .await
+                    {
                         park_lane(&mut parked, key);
                     }
-                    next_cutoff = next_cutoff.into_iter().chain(outcome.wake).min();
-                    // A hint can pull the next cutoff forward; the published
+                    // A hint can pull the next sweep forward; the published
                     // schedule follows it. Not a sweep, so `swept_at` stays.
-                    schedule.publish(None, next_sweep_at(next_tick_at, next_cutoff));
+                    schedule.publish(None, next_sweep_at(next_tick_at, next_wake));
                     continue;
                 }
                 // All hint senders dropped — the service is going away.
@@ -1479,40 +1477,35 @@ async fn redeemer_loop<P: Provider + Clone>(
                 // A receipt a timed-out wait missed lands its ledger row here.
                 recorder.recover_sent(contract.provider()).await;
             }
-            () = sleep_until_unix(next_cutoff) => {}
+            () = sleep_until_unix(next_wake) => {}
         }
-        // A tick or a cutoff: sweep every lane, and schedule the next cutoff
-        // from the same scan. A failed load keeps every cutoff still ahead and
+        // A tick or an idle wake: sweep every lane, and schedule the next idle
+        // wake from the same scan. A failed load keeps a wake still ahead and
         // drops one that has passed, so the loop does not re-fire it at once;
         // the next tick retries the scan. The sweep retries the parked lanes
         // with every other lane. A failed load runs no sweep, so the parked set
         // stays.
         let Some(states) = load_lanes(store.as_ref()) else {
-            next_cutoff = next_cutoff.filter(|wake| *wake > unix_now());
+            next_wake = next_wake.filter(|wake| *wake > unix_now());
             schedule.publish(
                 (swept_at > 0).then_some(swept_at),
-                next_sweep_at(next_tick_at, next_cutoff),
+                next_sweep_at(next_tick_at, next_wake),
             );
             continue;
         };
         swept_at = unix_now();
-        next_cutoff = next_serve_cutoff(
-            &states,
-            &paid,
-            self_address,
-            margin_secs,
-            swept_at,
-            swept_at,
-        );
-        schedule.publish(Some(swept_at), next_sweep_at(next_tick_at, next_cutoff));
+        let ages = activity.ages().await;
+        next_wake = next_idle_wake(&states, &paid, self_address, &ages, idle, swept_at);
+        schedule.publish(Some(swept_at), next_sweep_at(next_tick_at, next_wake));
         let chain_fault = redeem_sweep(
             &contract,
             &store,
             states,
             &paid,
             self_address,
-            redeem_threshold,
+            floors,
             max_vouchers,
+            &|key| is_idle(&ages, key, idle),
             true,
             &metrics,
             &pool_view,
@@ -1531,9 +1524,9 @@ async fn redeemer_loop<P: Provider + Clone>(
 
 /// One lane planned for redemption: its pool, its persistence key (so a landed
 /// registration can be written back to `registered_until`), its full claim value
-/// and its unredeemed value (for the per-chunk floor), the highest voucher to
-/// submit, and — on the signer's first redemption — the owner-signed capability
-/// to register.
+/// and its unredeemed value (for the redemption floors), whether the lane is
+/// idle, the highest voucher to submit, and — on the signer's first
+/// redemption — the owner-signed capability to register.
 struct PlannedLane {
     pool_id: PoolId,
     key: LaneKey,
@@ -1543,6 +1536,9 @@ struct PlannedLane {
     /// already reaches this, and recomputes `unredeemed` from the fresh read.
     owed: U256,
     unredeemed: U256,
+    /// The lane accepted no voucher for [`idle_secs`] ([`is_idle`]), so it
+    /// redeems on the idle floor ([`RedeemFloors::idle`]).
+    idle: bool,
     voucher: PaymentPool::LaneVoucher,
     register: Option<PaymentPool::CapabilityReg>,
 }
@@ -1616,17 +1612,127 @@ fn group_by_pool(lanes: &[PlannedLane]) -> Vec<PaymentPool::PoolBatch> {
         .collect()
 }
 
+/// The redeemer's two floors, in USDC base units, for one pool's payment chain
+/// (ADR 003 § Pool solvency and the refundable floor `M`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedeemFloors {
+    /// A chunk redeems whole once its aggregate unredeemed value reaches this
+    /// (`blockchain.redeem_threshold_micro_usdc`).
+    chunk: U256,
+    /// An idle lane redeems once its unredeemed value reaches this, alone when
+    /// its chunk stays below [`Self::chunk`]
+    /// (`blockchain.payment_chains[].redeem_idle_floor_micro_usdc`). Never
+    /// above [`Self::chunk`].
+    idle: U256,
+}
+
+impl RedeemFloors {
+    /// The floors for chunk floor `chunk` and idle floor `idle`. The idle floor
+    /// is capped at the chunk floor: an idle lane at the chunk floor already
+    /// clears its chunk.
+    #[must_use]
+    pub fn new(chunk: U256, idle: U256) -> Self {
+        Self {
+            chunk,
+            idle: idle.min(chunk),
+        }
+    }
+
+    /// Whether `plan` is an idle lane that clears the idle floor.
+    fn idle_clears(&self, plan: &PlannedLane) -> bool {
+        plan.idle && plan.unredeemed >= self.idle
+    }
+}
+
+/// The idle period for a redeem interval of `redeem_interval_secs`: half of
+/// it, and at least one second. A lane that accepts no voucher for this long is
+/// idle. Half an interval leaves the redeemer half an interval to redeem a
+/// lane after its last voucher before a capability whose expiry margin starts
+/// at that voucher stops paying.
+const fn idle_secs(redeem_interval_secs: u64) -> u64 {
+    let half = redeem_interval_secs / 2;
+    if half == 0 { 1 } else { half }
+}
+
+/// The voucher-accept clock of one pool's lanes: when each lane last accepted
+/// a voucher in this process, the signal that tells an idle lane.
+#[derive(Debug, Clone)]
+pub(crate) struct LaneActivity {
+    /// The client handler's lane registry clock.
+    pub(crate) clock: LaneActivityClock,
+    /// The pool whose lanes this redeemer settles.
+    pub(crate) deployment: Deployment,
+    /// How long a lane goes without a voucher before it is idle
+    /// ([`idle_secs`] of the redeem interval).
+    pub(crate) idle_secs: u64,
+}
+
+impl LaneActivity {
+    /// Whole seconds since each lane of this pool last accepted a voucher. A
+    /// lane with no voucher since this process started is absent.
+    async fn ages(&self) -> HashMap<LaneKey, u64> {
+        self.clock
+            .ages()
+            .await
+            .into_iter()
+            .filter(|(lane, _)| lane.deployment == self.deployment)
+            .map(|(lane, age)| (lane.key, age))
+            .collect()
+    }
+}
+
+/// Whether lane `key` is idle: it accepted no voucher for `idle` seconds, or
+/// none since this process started.
+fn is_idle(ages: &HashMap<LaneKey, u64>, key: &LaneKey, idle: u64) -> bool {
+    ages.get(key).is_none_or(|age| *age >= idle)
+}
+
+/// The wake one idle period after `now`, one second late so the whole-second
+/// age the wake reads has reached the idle period.
+const fn idle_wake_after(now: u64, idle: u64) -> u64 {
+    now.saturating_add(idle).saturating_add(1)
+}
+
+/// Whether `states` holds a lane this node provides with value owed beyond its
+/// cached paid watermark.
+fn has_owed_lane(states: &[LaneState], paid: &PaidWatermarks, self_address: Address) -> bool {
+    states
+        .iter()
+        .any(|st| st.provider == self_address && st.owed() > lane_paid(paid, st))
+}
+
+/// When the next owed lane turns idle, scanned at `now`: the earliest
+/// [`idle_wake_after`] of the last voucher of a lane this node provides that
+/// has value owed and is not yet idle. `None` when every owed lane is already
+/// idle: the sweep at `now` handles those.
+fn next_idle_wake(
+    states: &[LaneState],
+    paid: &PaidWatermarks,
+    self_address: Address,
+    ages: &HashMap<LaneKey, u64>,
+    idle: u64,
+    now: u64,
+) -> Option<u64> {
+    states
+        .iter()
+        .filter(|st| st.provider == self_address && st.owed() > lane_paid(paid, st))
+        .filter_map(|st| ages.get(&st.key()))
+        .filter(|age| **age < idle)
+        .map(|age| idle_wake_after(now.saturating_sub(*age), idle))
+        .min()
+}
+
 /// Partition planned lanes into gas-bounded redemption chunks (each an
 /// independent `redeemMany`). Every returned chunk has at most `max_vouchers`
-/// lanes and an aggregate unredeemed value `>= floor`; a chunk that cannot clear
-/// the floor is dropped and its lanes defer to a later sweep (a zero floor
-/// keeps every chunk). The chunk count is the minimum that
-/// respects `max_vouchers`, and high-value lanes are dealt round-robin across the
-/// chunks so dust rides alongside real value instead of segregating into a
-/// below-floor chunk.
+/// lanes. A chunk whose aggregate unredeemed value reaches the chunk floor
+/// redeems whole. A chunk below it redeems only its idle lanes that clear the
+/// idle floor; its other lanes defer to a later sweep (a zero floor keeps
+/// every chunk). The chunk count is the minimum that respects `max_vouchers`,
+/// and high-value lanes are dealt round-robin across the chunks so dust rides
+/// alongside real value instead of segregating into a below-floor chunk.
 fn chunk_redemptions(
     mut plans: Vec<PlannedLane>,
-    floor: U256,
+    floors: RedeemFloors,
     max_vouchers: usize,
 ) -> Vec<Vec<PlannedLane>> {
     if plans.is_empty() {
@@ -1645,12 +1751,15 @@ fn chunk_redemptions(
     }
     buckets
         .into_iter()
-        .filter(|bucket| {
-            let sum = bucket
-                .iter()
-                .map(|l| l.unredeemed)
-                .fold(U256::ZERO, |a, b| a + b);
-            sum >= floor
+        .filter_map(|bucket| {
+            if sum_unredeemed(&bucket) >= floors.chunk {
+                return Some(bucket);
+            }
+            let idle: Vec<PlannedLane> = bucket
+                .into_iter()
+                .filter(|plan| floors.idle_clears(plan))
+                .collect();
+            (!idle.is_empty()).then_some(idle)
         })
         .collect()
 }
@@ -1710,70 +1819,6 @@ fn partition_redeemable(
 /// refuses it, and a persisted lane that still holds one is never swept.
 pub(crate) const fn capability_expired(expiry: u64, now: u64) -> bool {
     expiry == 0 || now.saturating_add(REDEEM_LANDING_SLACK_SECS) >= expiry
-}
-
-/// When the redeemer wakes for one lane's serve cutoff, in Unix seconds, or
-/// `None` when the lane needs no cutoff sweep.
-///
-/// The serve cutoff is `expiry − margin_secs`. From that second on, the voucher
-/// and preimage paths refuse the lane's proofs with `CapabilityExpired`
-/// ([`inside_capability_expiry_margin`](decdn_common::config::inside_capability_expiry_margin)),
-/// so the lane's claim is final. The wake
-/// is one second after the cutoff, because those paths read a coarse clock that
-/// can lag the wall clock by up to one refresh. A sweep at the wake has one
-/// redeem interval, less that second, to start the redemption before
-/// [`capability_expired`] skips the lane, and [`REDEEM_LANDING_SLACK_SECS`] to
-/// land it.
-///
-/// Only a lane this node provides, with a nonzero expiry and value owed beyond
-/// its cached paid watermark, needs a wake. An expiry of `0` is already past
-/// ([`capability_expired`]), so its lane has no cutoff to wake for.
-fn lane_cutoff_wake(
-    st: &LaneState,
-    paid: &PaidWatermarks,
-    self_address: Address,
-    margin_secs: u64,
-) -> Option<u64> {
-    if st.provider != self_address || st.expiry == 0 || st.owed() <= lane_paid(paid, st) {
-        return None;
-    }
-    Some(st.expiry.saturating_sub(margin_secs).saturating_add(1))
-}
-
-/// When the redeemer must sweep for one lane's cutoff, given that its last
-/// sweep scanned the lane store at `swept_at` (`0` before the first scan).
-///
-/// A scan at or after the lane's [`lane_cutoff_wake`] already read the final
-/// claim, so the lane needs no further cutoff sweep. Otherwise the sweep is due
-/// at the wake, or at `now` when the wake has passed unscanned: the node was
-/// down at the cutoff, or the lane's first hint waited behind redemption work
-/// until after it. A lane that [`capability_expired`] skips at `now` cannot be
-/// redeemed and needs no sweep.
-fn serve_cutoff_wake(
-    st: &LaneState,
-    paid: &PaidWatermarks,
-    self_address: Address,
-    margin_secs: u64,
-    swept_at: u64,
-    now: u64,
-) -> Option<u64> {
-    let wake = lane_cutoff_wake(st, paid, self_address, margin_secs)?;
-    (wake > swept_at && !capability_expired(st.expiry, now)).then_some(wake.max(now))
-}
-
-/// The earliest [`serve_cutoff_wake`] across `states`.
-fn next_serve_cutoff(
-    states: &[LaneState],
-    paid: &PaidWatermarks,
-    self_address: Address,
-    margin_secs: u64,
-    swept_at: u64,
-    now: u64,
-) -> Option<u64> {
-    states
-        .iter()
-        .filter_map(|st| serve_cutoff_wake(st, paid, self_address, margin_secs, swept_at, now))
-        .min()
 }
 
 /// Sleep until the Unix second `wake`, or forever when there is none.
@@ -1970,6 +2015,7 @@ fn plan_lane(
         key,
         owed,
         unredeemed,
+        idle: false,
         voucher,
         register,
     }))
@@ -2060,24 +2106,11 @@ fn park_lane(parked: &mut HashSet<LaneKey>, key: LaneKey) {
     parked.insert(key);
 }
 
-/// What one hint-path redemption tells [`redeemer_loop`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct HintOutcome {
-    /// The lane's [`serve_cutoff_wake`], if it has one.
-    wake: Option<u64>,
-    /// The redemption hit a chain fault: a failed watermark read or a
-    /// `redeemMany` that did not land. The loop parks the lane until the next
-    /// sweep.
-    chain_fault: bool,
-}
-
-/// Hint-path redemption: plan one lane and, if it clears the per-chunk `floor`,
-/// submit it as a one-lane `redeemMany`. A sub-floor hint defers to the next
+/// Hint-path redemption: plan one lane and, if it clears the chunk floor,
+/// submit it as a one-lane `redeemMany`. The hint marks a voucher just
+/// accepted, so the lane is not idle. A sub-floor hint defers to the next
 /// sweep, which packs it with other lanes, and reads nothing from the chain.
-/// Returns the lane's [`serve_cutoff_wake`] against the last sweep scan at
-/// `swept_at`, so a lane first seen between sweeps gets its cutoff sweep, even
-/// when the hint waited behind redemption work until after the cutoff. Also
-/// returns whether the redemption hit a chain fault. A lane the store cannot
+/// Returns whether the redemption hit a chain fault. A lane the store cannot
 /// load is a local fault, not a chain fault.
 #[allow(clippy::too_many_arguments)]
 async fn redeem_one<P: Provider + Clone>(
@@ -2085,46 +2118,41 @@ async fn redeem_one<P: Provider + Clone>(
     store: &Arc<dyn PoolStateStore>,
     paid: &PaidWatermarks,
     self_address: Address,
-    margin_secs: u64,
-    swept_at: u64,
-    floor: U256,
+    floors: RedeemFloors,
     max_vouchers: usize,
     key: LaneKey,
     metrics: &Arc<Metrics>,
     pool_view: &PoolProjection,
     recorder: &SettlementRecorder,
-) -> HintOutcome {
+) -> bool {
     let st = match store.get(key) {
         Ok(Some(st)) => st,
-        Ok(None) => return HintOutcome::default(),
+        Ok(None) => return false,
         Err(err) => {
             metrics.redemption_failure();
             warn!(error = %err, pool_id = %key.pool_id, "redemption planning failed to load lane");
-            return HintOutcome::default();
+            return false;
         }
     };
-    let now = unix_now();
-    let wake = serve_cutoff_wake(&st, paid, self_address, margin_secs, swept_at, now);
-    let plans = plan_lanes(paid, self_address, vec![st], metrics, pool_view, now);
+    let plans = plan_lanes(paid, self_address, vec![st], metrics, pool_view, unix_now());
     // Hint path: require the durability floor and skip the submit on a failed
     // flush (`strict_flush`); the lane defers to the next sweep.
-    let chain_fault = redeem_planned_lanes(
+    redeem_planned_lanes(
         contract,
         store,
         plans,
         self_address,
-        floor,
+        floors,
         max_vouchers,
         true,
         metrics,
         pool_view,
         recorder,
     )
-    .await;
-    HintOutcome { wake, chain_fault }
+    .await
 }
 
-/// Load every persisted lane for a sweep or for cutoff scheduling. A load
+/// Load every persisted lane for a sweep or for idle scheduling. A load
 /// failure is logged and returns `None`.
 fn load_lanes(store: &dyn PoolStateStore) -> Option<Vec<LaneState>> {
     store
@@ -2134,10 +2162,11 @@ fn load_lanes(store: &dyn PoolStateStore) -> Option<Vec<LaneState>> {
 }
 
 /// Sweep: plan every lane in `states` (per-lane error isolation through the
-/// planning phase), then chunk the survivors under the per-chunk floor +
+/// planning phase), then chunk the survivors under the redemption floors +
 /// voucher-count cap and submit each chunk as its own `redeemMany`. Value is
 /// spread across chunks so dust settles alongside real value; a chunk that
-/// cannot clear the floor defers to a later sweep.
+/// cannot clear the floors defers to a later sweep. `idle` names the idle
+/// lanes, which redeem on the idle floor.
 ///
 /// Returns whether the sweep hit a chain fault, as [`redeem_planned_lanes`]
 /// reports it. The periodic sweep in [`redeemer_loop`] releases the parked
@@ -2149,16 +2178,20 @@ async fn redeem_sweep<P: Provider + Clone>(
     states: Vec<LaneState>,
     paid: &PaidWatermarks,
     self_address: Address,
-    floor: U256,
+    floors: RedeemFloors,
     max_vouchers: usize,
+    idle: &(dyn Fn(&LaneKey) -> bool + Sync),
     strict_flush: bool,
     metrics: &Arc<Metrics>,
     pool_view: &PoolProjection,
     recorder: &SettlementRecorder,
 ) -> bool {
-    let plans = plan_lanes(paid, self_address, states, metrics, pool_view, unix_now());
+    let mut plans = plan_lanes(paid, self_address, states, metrics, pool_view, unix_now());
+    for plan in &mut plans {
+        plan.idle = idle(&plan.key);
+    }
     // Publish the pending-redemption total once per sweep. This is the whole
-    // planned set, before the per-chunk floor defers any dust — a lane below the
+    // planned set, before the floors defer any dust — a lane below the
     // floor is still owed and rides a later sweep, so counting it here is what
     // makes the gauge "USDC waiting to be redeemed" rather than "redeeming now".
     metrics.set_unredeemed_usdc(sum_unredeemed(&plans));
@@ -2177,7 +2210,7 @@ async fn redeem_sweep<P: Provider + Clone>(
         store,
         plans,
         self_address,
-        floor,
+        floors,
         max_vouchers,
         strict_flush,
         metrics,
@@ -2816,23 +2849,24 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
     (kept, read_failed)
 }
 
-/// Chunk planned lanes under the per-chunk floor + voucher-count cap and submit
-/// each chunk. Every caller passes the configured
-/// `blockchain.redeem_threshold_micro_usdc`, which config keeps above zero, so a
-/// sub-floor chunk defers on every path — the hint, the self-tick sweep, and the
-/// graceful-shutdown sweep alike. The floor is per CHUNK, and value is spread
-/// so dust rides alongside larger lanes: a sub-floor lane stays unredeemed
-/// only until its chunk's aggregate clears the floor, or until the pool owner
-/// reclaims it.
+/// Chunk planned lanes under the redemption floors + voucher-count cap and
+/// submit each chunk ([`chunk_redemptions`]). Every caller passes the
+/// configured floors, which config keeps above zero, so a sub-floor chunk
+/// defers on every path — the hint, the self-tick and idle sweeps, and the
+/// graceful-shutdown sweep alike. The chunk floor is per CHUNK, and value is
+/// spread so dust rides alongside larger lanes: a sub-floor lane stays
+/// unredeemed until its chunk's aggregate clears the chunk floor, until the
+/// lane is idle and clears the idle floor, or until the pool owner reclaims it.
 ///
-/// The floor gates the on-chain read too: when the whole set's cached
-/// `unredeemed` is below the floor, it returns before
-/// [`reconcile_onchain_watermarks`]. The cached paid watermark can only lag the
-/// chain, so a fresh read can only lower `unredeemed`, and no chunk after the
-/// read can hold more than the whole set. The gate is on the total, not per
-/// chunk, because a lane the read drops can shrink the chunk count and re-pack
-/// lanes from a failing chunk into one that clears. A sub-floor hint therefore
-/// costs no `eth_call`. At `floor == 0` the gate always passes.
+/// The floors gate the on-chain read too: unless an idle lane clears the idle
+/// floor, it returns before [`reconcile_onchain_watermarks`] when the whole
+/// set's cached `unredeemed` is below the chunk floor. The cached paid
+/// watermark can only lag the chain, so a fresh read can only lower
+/// `unredeemed`, and no chunk after the read can hold more than the whole set.
+/// The gate is on the total, not per chunk, because a lane the read drops can
+/// shrink the chunk count and re-pack lanes from a failing chunk into one that
+/// clears. A sub-floor hint therefore costs no `eth_call`. At a zero chunk
+/// floor the gate always passes.
 ///
 /// Floors the redeemed watermark first: flushes the lane store durable AFTER the
 /// lanes were planned (their cumulative amounts already read) and BEFORE any
@@ -2855,15 +2889,18 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
     store: &Arc<dyn PoolStateStore>,
     plans: Vec<PlannedLane>,
     signer: Address,
-    floor: U256,
+    floors: RedeemFloors,
     max_vouchers: usize,
     strict_flush: bool,
     metrics: &Arc<Metrics>,
     pool_view: &PoolProjection,
     recorder: &SettlementRecorder,
 ) -> bool {
-    // Apply the floor on the cached total before any chain read.
-    if plans.is_empty() || sum_unredeemed(&plans) < floor {
+    // Apply the floors on the cached values before any chain read.
+    if plans.is_empty()
+        || (sum_unredeemed(&plans) < floors.chunk
+            && !plans.iter().any(|plan| floors.idle_clears(plan)))
+    {
         return false;
     }
     // Every submitted lane's pool must be known to the projection and able to
@@ -2877,7 +2914,7 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
     let (plans, read_failed) = reconcile_onchain_watermarks(contract, plans, metrics).await;
     record_reconciled_paid(store.as_ref(), &owed, &plans, read_failed);
     let read_failed = read_failed || resolve_failed;
-    let chunks = chunk_redemptions(plans, floor, max_vouchers);
+    let chunks = chunk_redemptions(plans, floors, max_vouchers);
     if chunks.is_empty() {
         return read_failed;
     }

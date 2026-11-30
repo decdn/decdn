@@ -157,6 +157,13 @@ pub const DEFAULT_GET_LOGS_MAX_BLOCK_SPAN: u64 = 10_000;
 /// lane's gas near 5% of what it redeems with room for a 10x fee spike, while
 /// a lane that ends below the threshold leaves at most 0.05 USDC unredeemed.
 const DEFAULT_REDEEM_THRESHOLD_MICRO_USDC: u64 = 50_000;
+/// Default idle-lane redemption floor of a payment chain: 0.01 USDC (`10_000`
+/// `µUSDC`). An idle lane at or above it redeems even when its chunk stays
+/// below the threshold. That is about five times one first-time lane's gas on
+/// Arbitrum One at a 0.01 gwei base fee and $3,000 ETH, and one lane plus a
+/// `redeemMany`'s fixed gas costs less than three lanes, so an idle lane that
+/// redeems alone pays for its whole transaction.
+pub const DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC: u64 = 10_000;
 /// Default redemption chunk size: 300 vouchers per `redeemMany` transaction.
 /// The benchmarks in `contracts/test/PaymentPool.t.sol` pin two marginals for
 /// one added cold-lane voucher: ~34.5k gas when the signer is already
@@ -1234,10 +1241,25 @@ fn resolve_payment_chains(
                 payment_pools.push(address);
             }
         }
+        let idle_field = format!("blockchain.payment_chains[{i}].redeem_idle_floor_micro_usdc");
+        let redeem_idle_floor_micro_usdc = entry
+            .redeem_idle_floor_micro_usdc
+            .unwrap_or(DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC);
+        bag.check_with(
+            redeem_idle_floor_micro_usdc > 0,
+            idle_field.as_str(),
+            || {
+                format!(
+                    "{idle_field} must be > 0: a 0 floor would redeem an idle lane worth \
+                     less than its gas"
+                )
+            },
+        );
         out.push(ResolvedPaymentChain {
             rpc_url,
             chain_id,
             payment_pools,
+            redeem_idle_floor_micro_usdc,
         });
     }
     // Every stream answer lists the pools a node accepts, and a receiver keeps

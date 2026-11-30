@@ -328,6 +328,13 @@ pub struct PaymentChainConfig {
     /// At least one.
     #[serde(default)]
     pub payment_pools: Vec<String>,
+    /// The idle-lane redemption floor on this chain, in `µUSDC`: a lane that
+    /// accepted no voucher for half a redeem interval redeems once its
+    /// unredeemed value reaches this, even when its chunk stays below
+    /// `blockchain.redeem_threshold_micro_usdc`. Size it above the chain's gas
+    /// for one lane plus one transaction. Default
+    /// [`crate::config::DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC`]; must be > 0.
+    pub redeem_idle_floor_micro_usdc: Option<u64>,
 }
 
 /// Cache section of the config file.
