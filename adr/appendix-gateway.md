@@ -336,10 +336,28 @@ cannot change them. Thus a page that the user visits can make the gateway
 pay only for content that the browser opens as a whole page, and the page
 reads no answer. A browser that sends no `Sec-Fetch-Site` is refused. On a site origin,
 a request from a page also must be the site's own (`same-origin`), the
-user's (`none`), or a top-level navigation. On the bare host, a browser's
+user's (`none`), or a top-level navigation that the user lets through (see
+below). On the bare host, a browser's
 navigation (`Sec-Fetch-Mode: navigate`) to a bundle or an entry redirects to
 the bundle's site. A loopback gateway sends no CORS headers, so a page on
 another origin reads no answer.
+
+A site page spends the gateway's capabilities on the content that it loads.
+Thus a loopback gateway asks the user before a link on another site opens a
+site. A top-level navigation to a site origin with `Sec-Fetch-Site:
+cross-site` or `same-site` gets an interstitial page. The page names the site
+host, the bundle hash and the namespace. It tells the user that the site
+spends the gateway's capabilities. The site serves nothing for that
+navigation. The interstitial is on the site origin and keeps no state.
+Continue is a link to the same URL (`href=""`). When the user selects it, the
+browser sends a navigation with `Sec-Fetch-Site: same-origin`, and the site
+serves it. No other page can send a same-origin navigation to the site. The
+interstitial has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no
+other page can frame it. The consent applies to one navigation only. The
+gateway records nothing. A second link from another site asks again. A typed
+URL or a bookmark (`none`), the site's own navigation (`same-origin`) and a
+client outside a browser get no interstitial. A public gateway shows no
+interstitial.
 
 ## Cache
 

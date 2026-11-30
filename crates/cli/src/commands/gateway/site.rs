@@ -19,7 +19,8 @@
 //!
 //! The browser's `Sec-Fetch-*` headers and `Origin`, which page scripts
 //! cannot set, decide what a request to a loopback gateway may spend
-//! ([`browser_gate`], [`may_spend`]).
+//! ([`browser_gate`], [`may_spend`], and the interstitial a site shows when
+//! another site links to it, `consent`).
 
 use std::net::SocketAddr;
 
@@ -225,9 +226,10 @@ pub(super) fn browser_gate(
 /// Whether a request that passed [`browser_gate`] may spend on a site
 /// origin: in a browser, the site's own requests (`same-origin`), the user's
 /// own (`none`: a typed URL, a bookmark), and a top-level navigation from
-/// anywhere, so a link opens a site at any path. Every other request from a
-/// page is refused, so no other page can make the gateway pay. A client
-/// outside a browser sends no `Sec-Fetch-Site` and may.
+/// anywhere, so a link opens a site at any path (a link from another site
+/// first gets the interstitial, `consent`). Every other request from a page
+/// is refused, so no other page can make the gateway pay. A client outside a
+/// browser sends no `Sec-Fetch-Site` and may.
 pub(super) fn may_spend(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     let Some(fetch_site) = header(headers, "sec-fetch-site") else {
         return Ok(());

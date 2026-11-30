@@ -21,8 +21,12 @@
 //! requests and redirects a navigation to the other bundle's site. The
 //! browser's `Sec-Fetch-*` headers decide what may spend on a site origin
 //! (`site::may_spend`), and a site pays with the capabilities the gateway
-//! holds, as a content request does. The API paths answer on the gateway
-//! origin only.
+//! holds, as a content request does. On a loopback gateway, a top-level
+//! navigation to a site from a page on another site gets an interstitial
+//! that names the site, and the site serves nothing for that navigation.
+//! The interstitial's Continue links to its own URL, a same-origin
+//! navigation, which the site serves; a typed URL, a bookmark and the
+//! site's own links open it directly (`consent`). The API paths answer on the gateway origin only.
 //!
 //! **Capabilities.** A capability (ADR 003 § Capability delegation) lets a
 //! delegate key the gateway holds spend from a pool, so a pool owner funds a
@@ -61,6 +65,9 @@
 //! `Origin`, or a `User-Agent` that starts `Mozilla/`) gets 403. A client
 //! outside a browser sends none of these and passes. So another page can
 //! make the gateway pay only for content the browser opens as a whole page.
+//! A link on another site opens a site's pages, which spend on what they
+//! load, only once the user continues past its interstitial, and each link
+//! from another site asks again (`consent`).
 //! It answers nothing cross-origin, so a page reads no response. The gateway listens on loopback only and checks
 //! `Host` against DNS rebinding: it answers its own loopback names and
 //! well-formed site names on its port, nothing else.
@@ -195,6 +202,7 @@ use super::fetch::{
 use super::local_http::{Body, allowed_hosts, full, host_header, json, private_dir, text, typed};
 use crate::known_chains;
 
+mod consent;
 mod delegates;
 mod metrics;
 pub(crate) mod pointer;
@@ -1208,12 +1216,15 @@ impl Gateway {
             && path == "/_status"
     }
 
-    /// The site policy on `response`.
+    /// The site policy on `response`, unless it carries its own (the
+    /// interstitial's, `consent::POLICY`).
     fn with_policy(mut response: Response<Body>) -> Response<Body> {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            header::HeaderValue::from_static(site::CONTENT_SECURITY_POLICY),
-        );
+        response
+            .headers_mut()
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(header::HeaderValue::from_static(
+                site::CONTENT_SECURITY_POLICY,
+            ));
         response
     }
 
@@ -1247,10 +1258,13 @@ impl Gateway {
         let headers = req.headers();
         // A public gateway serves anyone: the browser's headers decide
         // nothing there, and `curl` sends none.
-        if !self.public()
-            && let Err((status, why)) = site::may_spend(headers)
-        {
-            return text(status, why);
+        if !self.public() {
+            if consent::asks(headers) {
+                return consent::page(&site, &self.sites.site_host(&site));
+            }
+            if let Err((status, why)) = site::may_spend(headers) {
+                return text(status, why);
+            }
         }
         let target = req.uri().path_and_query().map_or(path, |pq| pq.as_str());
         // The pointer's own bundle, which a capability scoped to it pays for.

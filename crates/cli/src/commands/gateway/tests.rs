@@ -902,6 +902,12 @@ const RSS: &str = "<rss version=\"2.0\"><script xmlns=\"http://www.w3.org/1999/x
 /// `css/site.css`, `docs/index.html`, `feed.rss` and the empty `empty.rss`,
 /// the blob [`OTHER`], and the host of that site.
 async fn site_gateway() -> (Arc<Gateway>, String) {
+    let (gateway, host, _) = site_gateway_logged().await;
+    (gateway, host)
+}
+
+/// [`site_gateway`], and the cap of every pull it starts.
+async fn site_gateway_logged() -> (Arc<Gateway>, String, Arc<std::sync::Mutex<Vec<u64>>>) {
     let other = alloy::hex::encode(OTHER);
     let manifest = serde_json::json!({"version": 1, "entries": [
         {"path": "index.html", "hash": alloy::hex::encode(PAGE)},
@@ -925,12 +931,12 @@ async fn site_gateway() -> (Arc<Gateway>, String) {
         (FEED, Reply::Bytes(RSS.as_bytes().to_vec())),
         (OTHER, Reply::Bytes(b"other bytes".to_vec())),
     ]);
-    let (gateway, _) = recording_gateway_of(replies, &[]).await;
+    let (gateway, caps) = recording_gateway_of(replies, &[]).await;
     let host = gateway.sites.site_host(&Site {
         hash: BLOB,
         namespace: None,
     });
-    (gateway, host)
+    (gateway, host, caps)
 }
 
 #[tokio::test]
@@ -1139,11 +1145,88 @@ async fn other_pages_cannot_make_a_site_spend() {
         ("sec-fetch-dest", "document"),
     ];
     let deep = request(&gateway, &host, "/docs/", &link).await;
+    assert_eq!(deep.status, StatusCode::OK);
+    assert!(deep.body.contains("Open this decdn site?"), "{}", deep.body);
+}
+
+/// A link on another site, and one on a sibling site.
+const LINKED: &[&[(&str, &str)]] = &[
+    &[
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ],
+    &[
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+    ],
+];
+
+/// A link on another site opens a site's interstitial, which names the site,
+/// links Continue to its own URL, may not be framed, and pays for nothing:
+/// the site serves no entry for that navigation, and each link asks again.
+#[tokio::test]
+async fn a_cross_site_navigation_gets_the_interstitial_and_no_pull_starts() {
+    for linked in LINKED {
+        let (gateway, host, caps) = site_gateway_logged().await;
+        let page = request(&gateway, &host, "/docs/?tab=2", linked).await;
+        assert_eq!(page.status, StatusCode::OK, "{linked:?}");
+        assert!(page.body.contains(&host), "{}", page.body);
+        assert!(
+            page.body.contains(&alloy::hex::encode(BLOB)),
+            "{}",
+            page.body
+        );
+        assert!(!page.body.contains("<p>docs</p>"), "{}", page.body);
+        assert!(page.body.contains("<a class=\"go\" href=\"\">Continue</a>"));
+        let policy = page.header(header::CONTENT_SECURITY_POLICY).unwrap();
+        assert_eq!(policy, consent::POLICY);
+        assert_eq!(page.header(header::X_FRAME_OPTIONS), Some("DENY"));
+        assert_eq!(page.header(header::CACHE_CONTROL), Some("no-store"));
+        assert!(caps.lock().unwrap().is_empty(), "{linked:?}");
+        // A second link still asks.
+        let again = request(&gateway, &host, "/", linked).await;
+        assert!(again.body.contains("Open this decdn site?"));
+    }
+}
+
+/// Continue on the interstitial navigates to the same URL from the site's
+/// own origin (`same-origin`), and the site serves it and spends. The next
+/// link from another site asks again.
+#[tokio::test]
+async fn a_same_origin_navigation_to_the_same_url_serves_and_spends() {
+    let (gateway, host, caps) = site_gateway_logged().await;
+    let page = request(&gateway, &host, "/docs/?tab=2", LINKED[0]).await;
+    assert!(page.body.contains("Open this decdn site?"), "{}", page.body);
+    assert!(caps.lock().unwrap().is_empty());
+    let docs = request(&gateway, &host, "/docs/?tab=2", CLICK).await;
     assert_eq!(
-        deep.status,
-        StatusCode::OK,
-        "a link opens a site at any path"
+        (docs.status, docs.body.as_str()),
+        (StatusCode::OK, "<p>docs</p>")
     );
+    assert!(!caps.lock().unwrap().is_empty());
+    let again = request(&gateway, &host, "/docs/?tab=2", LINKED[0]).await;
+    assert!(
+        again.body.contains("Open this decdn site?"),
+        "{}",
+        again.body
+    );
+}
+
+/// A typed URL, a bookmark and the site's own navigation open a site with
+/// no interstitial.
+#[tokio::test]
+async fn typed_and_own_navigation_open_a_site_directly() {
+    let (gateway, host) = site_gateway().await;
+    for headers in [TYPED, CLICK] {
+        let docs = request(&gateway, &host, "/docs/", headers).await;
+        assert_eq!(
+            (docs.status, docs.body.as_str()),
+            (StatusCode::OK, "<p>docs</p>"),
+            "{headers:?}"
+        );
+    }
 }
 
 /// A client outside a browser sends no `Sec-Fetch-Site`, and a site spends
