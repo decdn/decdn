@@ -1097,7 +1097,6 @@ async fn funding_gates_with_capability(
     };
     handler
         .funding_gates(
-            &iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             &req,
             &ext,
             TEST_DEPLOYMENT,
@@ -1181,47 +1180,150 @@ async fn an_expiring_capability_is_refused_before_its_lane_registers() {
     );
 }
 
-/// #2770: the lane GC drops an expired lane that never carried a voucher,
-/// from the live map and the pool store, and keeps a lane that carried a
-/// voucher or whose capability is still live.
+/// A [`FixedPoolView`] that counts its signer reads.
+#[derive(Debug)]
+struct SignerReadCountingView {
+    owner: Address,
+    signer_reads: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::pool_view::PoolView for SignerReadCountingView {
+    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }.status(pool_id).await
+    }
+
+    async fn signer_authorization(
+        &self,
+        _pool_id: B256,
+        _signer: Address,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        self.signer_reads.fetch_add(1, Ordering::SeqCst);
+        Some(decdn_incentive::payment_pool::SignerAuthorization::Unregistered)
+    }
+}
+
+/// #2770: a bound requester with no lane and no verified capability costs no
+/// signer read. It refuses later as an unknown lane. A requester that presents
+/// a verified capability reads its signer.
 #[tokio::test]
-async fn expired_voucherless_lanes_are_dropped() {
+async fn only_a_proven_requester_reads_its_signer() {
+    let metrics = Arc::new(Metrics::new());
+    let owner = PrivateKeySigner::random();
+    let view = Arc::new(SignerReadCountingView {
+        owner: owner.address(),
+        signer_reads: AtomicUsize::new(0),
+    });
+    let (handler, _dir) = handler_with_pool_view(&metrics, Arc::clone(&view) as _).await;
+    let pool_id = B256::repeat_byte(0x7a);
+    let signer = Address::repeat_byte(0x13);
+    let lane_key = LaneKey {
+        pool_id,
+        signer,
+        provider: handler.eth_signer.address(),
+    };
+    let req = decdn_protocol::client::StreamRequest {
+        hash: [0x42; 32],
+        namespace_id: decdn_protocol::client::NO_NAMESPACE,
+        payment_pool: decdn_protocol::PoolAccount::eip155(421_614, [0x34; 20]),
+        pool_id: pool_id.into(),
+        byte_offset: 0,
+        byte_len: 0,
+        timestamp_us: 0,
+    };
+    let unproven = handler
+        .funding_gates(
+            &req,
+            &decdn_protocol::client::StreamRequestExt::default(),
+            TEST_DEPLOYMENT,
+            Some(signer),
+            Some(tid(lane_key)),
+            1,
+        )
+        .await
+        .expect("the gates pass an unproven requester on to the lane check");
+    assert!(unproven.known_lane.is_none());
+    assert_eq!(
+        view.signer_reads.load(Ordering::SeqCst),
+        0,
+        "no signer read"
+    );
+
+    let expiry = handler.coarse_clock.unix_seconds() + 86_400;
+    let grant = Capability {
+        signer,
+        spending_cap: 1_000_000,
+        pool_id,
+        expiry,
+    }
+    .sign(&owner, &TEST_DEPLOYMENT.voucher_domain())
+    .expect("sign capability");
+    let capability = decdn_protocol::client::WireCapability {
+        spending_cap: 1_000_000,
+        expiry,
+        owner_signature: grant.signature.as_bytes().to_vec(),
+    };
+    funding_gates_with_capability(&handler, pool_id, signer, capability)
+        .await
+        .expect("a verified capability is admitted");
+    assert_eq!(
+        view.signer_reads.load(Ordering::SeqCst),
+        1,
+        "a verified capability reads its signer"
+    );
+}
+
+/// #2770: the lane GC drops a lane that never carried a voucher once it is
+/// old, whatever its capability expiry, from the live map and the pool store.
+/// It keeps a young lane, a lane that carried a voucher, and a lane a stream
+/// still holds.
+#[tokio::test]
+async fn old_voucherless_lanes_are_dropped() {
     let metrics = Arc::new(Metrics::new());
     let (handler, _dir) = handler_with_capability_intake(&metrics, Address::ZERO).await;
     let provider = handler.eth_signer.address();
     let pool_id = B256::repeat_byte(0x79);
-    let now = handler.coarse_clock.unix_seconds();
-    let lane = |signer: u8, expiry: u64, voucher: Option<[u8; 65]>| {
+    let lane = |signer: u8, voucher: Option<[u8; 65]>| {
         LaneState::hydrate(
             pool_id,
             Address::repeat_byte(signer),
             provider,
             U256::from(1_000_000u64),
-            expiry,
+            u64::MAX,
             U256::from(u64::from(voucher.is_some())),
             U256::ZERO,
             voucher,
             decdn_incentive::LaneChain::NONE,
         )
     };
-    let expired_unused = lane(1, 1, None);
-    let expired_paid = lane(2, 1, Some([9u8; 65]));
-    let live_unused = lane(3, now + 3_600, None);
-    for state in [&expired_unused, &expired_paid, &live_unused] {
+    let unused = lane(1, None);
+    let paid = lane(2, Some([9u8; 65]));
+    let held = lane(3, None);
+    for state in [&unused, &paid, &held] {
         handler
             .register_lane(TEST_DEPLOYMENT, state.clone())
             .expect("register lane");
     }
+    let live = |state: &LaneState| handler.lanes.contains_key(&tid(state.key()));
+    let stream_handle = handler
+        .lanes
+        .get(&tid(held.key()))
+        .map(|e| Arc::clone(e.value()))
+        .expect("held lane");
+
+    let young = handler
+        .forget_voucherless_lanes(TEST_DEPLOYMENT, std::time::Duration::from_secs(3_600))
+        .await;
+    assert_eq!(young, 0, "a lane younger than the age is kept");
 
     let dropped = handler
-        .forget_voucherless_expired_lanes(TEST_DEPLOYMENT)
+        .forget_voucherless_lanes(TEST_DEPLOYMENT, std::time::Duration::ZERO)
         .await;
-
     assert_eq!(dropped, 1);
-    let live = |state: &LaneState| handler.lanes.contains_key(&tid(state.key()));
-    assert!(!live(&expired_unused), "the expired unused lane is dropped");
-    assert!(live(&expired_paid), "a lane with a voucher holds a claim");
-    assert!(live(&live_unused), "a live capability can still pay");
+    assert!(!live(&unused), "the old unused lane is dropped");
+    assert!(live(&paid), "a lane with a voucher holds a claim");
+    assert!(live(&held), "a lane a stream holds is kept");
+    drop(stream_handle);
     let store = handler
         .pool_route(TEST_DEPLOYMENT)
         .map(|route| Arc::clone(&route.store))
@@ -1233,7 +1335,7 @@ async fn expired_voucherless_lanes_are_dropped() {
         .map(|lane| lane.signer)
         .collect();
     assert!(
-        !stored.contains(&expired_unused.signer),
+        !stored.contains(&unused.signer),
         "the dropped lane leaves the pool store"
     );
     assert_eq!(stored.len(), 2);
@@ -2047,7 +2149,6 @@ async fn midstream_signer_recheck_trips_when_the_refresh_reads_a_drain() -> anyh
             ProviderBuilder::new().connect_mocked_client(asserter.clone()),
         ),
         projection.clone(),
-        Arc::default(),
         Arc::clone(&metrics),
     ));
     let (handler, _dir) = handler_with_pool_view(&metrics, Arc::clone(&view) as _).await;
@@ -2062,7 +2163,9 @@ async fn midstream_signer_recheck_trips_when_the_refresh_reads_a_drain() -> anyh
 
     // At admission the signer has spent eight windows at other nodes.
     asserter.push_success(&alloy::primitives::Bytes::from(
-        authorization(ow.saturating_mul(8)).abi_encode(),
+        PaymentPool::getAuthorizationsCall::abi_encode_returns(&vec![authorization(
+            ow.saturating_mul(8),
+        )]),
     ));
     anyhow::ensure!(view.signer_authorization(pool.1, signer).await.is_some());
     anyhow::ensure!(
@@ -2173,6 +2276,7 @@ async fn lane_activity_clock_ages_reports_stamped_and_omits_unstamped() {
             claimed: U256::ZERO,
             last_voucher_at: AtomicU64::new(stamp),
             last_credit_conn: None,
+            registered_at: 0,
         }))
     };
     let map = DashMap::new();
@@ -2397,7 +2501,7 @@ fn paid_lane(paid: u64) -> LaneDeliveryState {
         None,
         decdn_incentive::LaneChain::NONE,
     );
-    let mut lane = LaneDeliveryState::hydrated(state);
+    let mut lane = LaneDeliveryState::hydrated(state, 0);
     lane.paid_bytes = U256::from(paid);
     lane
 }

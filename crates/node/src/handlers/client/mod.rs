@@ -269,13 +269,19 @@ struct LaneDeliveryState {
     /// different connection is a payer that lost its watermark, as a restarted
     /// one has.
     last_credit_conn: Option<usize>,
+    /// Unix seconds when this process registered the lane, or `0` for a lane
+    /// it loaded from disk. In memory only.
+    /// [`ClientHandler::forget_voucherless_lanes`] drops a lane with no voucher
+    /// once it is old.
+    registered_at: u64,
 }
 
 impl LaneDeliveryState {
-    /// The delivery state for a lane this process loads or registers. Every
-    /// byte the lane has paid so far counts as claimed: credit lives with the
-    /// streams that claimed it, and those streams did not survive the load.
-    fn hydrated(state: LaneState) -> Self {
+    /// The delivery state for a lane this process loads or registers at
+    /// `registered_at`. Every byte the lane has paid so far counts as claimed:
+    /// credit lives with the streams that claimed it, and those streams did
+    /// not survive the load.
+    fn hydrated(state: LaneState, registered_at: u64) -> Self {
         let paid_bytes = state.owed_bytes();
         Self {
             state,
@@ -283,6 +289,7 @@ impl LaneDeliveryState {
             claimed: paid_bytes,
             last_voucher_at: AtomicU64::new(0),
             last_credit_conn: None,
+            registered_at,
         }
     }
 
@@ -385,6 +392,7 @@ impl LaneActivityClock {
                     claimed: U256::ZERO,
                     last_voucher_at: AtomicU64::new(now),
                     last_credit_conn: None,
+                    registered_at: 0,
                 })),
             );
         }
@@ -1348,7 +1356,7 @@ impl ClientHandler {
                         deployment: pool.deployment,
                         key: state.key(),
                     },
-                    Arc::new(Mutex::new(LaneDeliveryState::hydrated(state))),
+                    Arc::new(Mutex::new(LaneDeliveryState::hydrated(state, 0))),
                 );
             }
         }
@@ -1909,7 +1917,10 @@ impl ClientHandler {
             // A failed record leaves the slot vacant: the live map never holds
             // a lane the store did not accept.
             route.store.record(&state)?;
-            entry.insert(Arc::new(Mutex::new(LaneDeliveryState::hydrated(state))));
+            let now = self.coarse_clock.unix_seconds();
+            entry.insert(Arc::new(Mutex::new(LaneDeliveryState::hydrated(
+                state, now,
+            ))));
             self.tune_lane_gauge(1);
         }
         Ok(())
@@ -2003,20 +2014,27 @@ impl ClientHandler {
             .map_err(|e| StoreError::Backend(format!("forget_lane join: {e}")))?
     }
 
-    /// Drop every lane of `deployment` that never carried a voucher and whose
-    /// capability has expired, from the live map and the lane store (#2770).
-    /// Returns how many it dropped.
+    /// Drop every lane of `deployment` that never carried a voucher and that
+    /// this process registered more than `older_than` ago, or loaded from
+    /// disk, from the live map and the lane store (#2770). Returns how many it
+    /// dropped.
     ///
     /// Capability intake registers a lane before its first voucher, and a pool
-    /// owner can sign a fresh signer for every request, so without this pass
-    /// such lanes would grow without bound. A voucherless lane holds no claim,
-    /// so dropping it loses nothing. The voucher path refuses a voucher inside
-    /// the capability's expiry margin, so a lane past its expiry takes no
-    /// further voucher, and the check under the lane's lock cannot race one.
-    /// A later request that presents a live capability for the same signer
-    /// registers the lane again.
-    pub async fn forget_voucherless_expired_lanes(&self, deployment: Deployment) -> usize {
-        let now = self.coarse_clock.unix_seconds();
+    /// owner can sign a new signer for every request, so without this pass
+    /// such lanes grow without bound. A lane with no voucher holds no claim,
+    /// so dropping it loses nothing. A lane that a stream holds or locks is
+    /// kept: the map entry goes only while no other handle to it exists, so
+    /// no stream can pay into a dropped lane. A later request that presents
+    /// its capability again registers the lane again.
+    pub async fn forget_voucherless_lanes(
+        &self,
+        deployment: Deployment,
+        older_than: std::time::Duration,
+    ) -> usize {
+        let cutoff = self
+            .coarse_clock
+            .unix_seconds()
+            .saturating_sub(older_than.as_secs());
         let handles: Vec<(LaneId, Arc<Mutex<LaneDeliveryState>>)> = self
             .lanes
             .iter()
@@ -2025,27 +2043,36 @@ impl ClientHandler {
             .collect();
         let mut dropped = 0usize;
         for (lane, state) in handles {
-            let expired_unused = {
-                let guard = state.lock().await;
-                guard.state.last_signature().is_none() && guard.state.expiry <= now
+            let Ok(guard) = state.try_lock() else {
+                continue;
             };
-            if !expired_unused {
+            if guard.state.last_signature().is_some() || guard.registered_at > cutoff {
                 continue;
             }
+            // The map and `handles` hold the only two handles.
+            if self
+                .lanes
+                .remove_if(&lane, |_, held| Arc::strong_count(held) == 2)
+                .is_none()
+            {
+                continue;
+            }
+            drop(guard);
+            self.tune_lane_gauge(-1);
             match self.forget_lane(lane).await {
                 Ok(()) => dropped = dropped.saturating_add(1),
                 Err(e) => tracing::warn!(
                     pool_id = %lane.key.pool_id,
                     signer = %lane.key.signer,
                     error = %e,
-                    "failed to drop an expired lane that carried no voucher"
+                    "failed to drop a lane that carried no voucher"
                 ),
             }
         }
         if dropped > 0 {
             self.metrics
                 .lanes_dropped_voucherless_by(u64::try_from(dropped).unwrap_or(u64::MAX));
-            tracing::info!(dropped, "dropped expired lanes that carried no voucher");
+            tracing::info!(dropped, "dropped lanes that carried no voucher");
         }
         dropped
     }

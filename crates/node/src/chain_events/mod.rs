@@ -47,7 +47,7 @@ pub(crate) const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// This helper guarantees only that a call is *bounded*. What a timeout **means**
 /// is the call site's decision, and each documents its own. The serve-admission
-/// reads in `ResolvingPoolView` (`getPool`, `getAuthorization`) refuse the
+/// reads of `ResolvingPoolView` (`getPoolsByIds`, `getAuthorizations`) refuse the
 /// request. The `admin_v1_lanes` owner read (`ChainPoolOwners`) reports that
 /// lane's owner as unknown for the one call.
 ///

@@ -775,25 +775,16 @@ pub struct DecdnMetrics {
     /// cycle. Operator-visible name:
     /// `decdn_redemption_skipped_pool_unresolved_total`.
     pub redemption_skipped_pool_unresolved: Counter,
-    /// Admission chain reads (`getPool`, `getAuthorization`) that found every
-    /// read slot taken for the whole slot wait and were refused without a read
-    /// (#2706). The request answers `NotFound` and counts on
+    /// Admission chain reads (pool or signer) that no batch took within the
+    /// slot wait and were refused without a read (#2706). The request answers
+    /// `NotFound` and counts on
     /// `decdn_serve_stream_rejected_pool_unconfirmed_total` or the signer
     /// refusal; this counter says the node was busy, not that the pool or
     /// signer failed to resolve. Operator-visible name:
     /// `decdn_serve_admit_read_slot_timeouts_total`.
     pub serve_admit_read_slot_timeouts: Counter,
-    /// Admission chain reads (`getPool`, `getAuthorization`) refused without a
-    /// read because the requesting peer's read bucket was empty (#2770). The
-    /// request refuses as a slot timeout does. Operator-visible name:
-    /// `decdn_serve_admit_read_rate_limited_per_peer_total`.
-    pub serve_admit_read_rate_limited_per_peer: Counter,
-    /// Sibling of `serve_admit_read_rate_limited_per_peer` for the chain-wide
-    /// read bucket of each payment chain. Operator-visible name:
-    /// `decdn_serve_admit_read_rate_limited_global_total`.
-    pub serve_admit_read_rate_limited_global: Counter,
-    /// Lanes dropped because their capability expired before they carried a
-    /// voucher (#2770). Such a lane holds no claim, so dropping it loses
+    /// Lanes dropped because they carried no voucher long after they were
+    /// registered (#2770). Such a lane holds no claim, so dropping it loses
     /// nothing. Operator-visible name: `decdn_lanes_dropped_voucherless_total`.
     pub lanes_dropped_voucherless: Counter,
     /// Lanes with value owed that the redeemer skipped because the signer's
@@ -1527,13 +1518,13 @@ pub struct DecdnMetrics {
     pub serve_signer_auth_cached: Counter,
     /// `decdn_serve_signer_auth_first_read_total`: admit-path signer confirms for
     /// a `(pool, signer)` the node holds no read of: a new signer, or one
-    /// evicted from the bounded cache. Each waits on a `getAuthorization`, its
-    /// own or one already in flight for the pair.
+    /// evicted from the bounded cache. Each waits on a batched
+    /// `getAuthorizations` read.
     pub serve_signer_auth_first_read: Counter,
     /// `decdn_serve_signer_auth_reread_total`: admit-path signer confirms that
     /// re-read a `(pool, signer)` whose held read is older than
-    /// `POOL_REFRESH_INTERVAL`. Each waits on a
-    /// `getAuthorization`, its own or one already in flight for the pair.
+    /// `POOL_REFRESH_INTERVAL`. Each waits on a batched `getAuthorizations`
+    /// read.
     pub serve_signer_auth_reread: Counter,
     /// `decdn_serve_response_hit_seconds`: the response phase of a paid hit,
     /// from the tier pick to the signed `StreamResponse` written. It covers the
@@ -1643,10 +1634,10 @@ pub struct DecdnMetrics {
     pub serve_stream_rejected_insufficient_deposit: Counter,
     /// Delivery refused at admission because a wired `PoolView` could not confirm
     /// the pool on-chain — the pool has no on-chain record, is closed/reclaimed, or
-    /// the admit-path `getPool` faulted — or could not confirm the voucher signer:
-    /// the admit-path `getAuthorization` faulted and the node holds no cached
-    /// registered read of the signer. Either read also refuses when it finds no
-    /// free read slot in time, which `serve_admit_read_slot_timeouts` counts
+    /// the admit-path pool read faulted — or could not confirm the voucher signer:
+    /// the admit-path signer read faulted and the node holds no cached
+    /// registered read of the signer. Either read also refuses when no batch
+    /// takes it in time, which `serve_admit_read_slot_timeouts` counts
     /// apart. Wire class `NotFound`, like a cache miss,
     /// so this counter is the only place the reason lives;
     /// kept distinct from `insufficient_deposit` so a real drained-pool refusal is
@@ -2729,17 +2720,11 @@ recorders! {
     /// after the pre-submit `getPool` (`resolve_unknown_pools`).
     redemption_skipped_pool_unresolved_by(n: u64) => redemption_skipped_pool_unresolved.inc_by(n);
 
-    /// An admission chain read found no free read slot within its wait.
+    /// No admit batch took an admission chain read within its wait.
     serve_admit_read_slot_timeout => serve_admit_read_slot_timeouts.inc();
 
-    /// An admission chain read found its peer's read bucket empty.
-    serve_admit_read_rate_limited_per_peer => serve_admit_read_rate_limited_per_peer.inc();
-
-    /// An admission chain read found its payment chain's read bucket empty.
-    serve_admit_read_rate_limited_global => serve_admit_read_rate_limited_global.inc();
-
-    /// `n` lanes were dropped because their capability expired before they
-    /// carried a voucher.
+    /// `n` lanes were dropped because they carried no voucher long after
+    /// they were registered.
     lanes_dropped_voucherless_by(n: u64) => lanes_dropped_voucherless.inc_by(n);
 
     /// `n` lanes were dropped from a redeem batch by the pre-submit on-chain

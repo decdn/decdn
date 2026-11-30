@@ -47,7 +47,7 @@ async fn verify_voucher_advances_candidate() {
         None,
         decdn_incentive::LaneChain::NONE,
     );
-    let lane = Arc::new(Mutex::new(LaneDeliveryState::hydrated(seed)));
+    let lane = Arc::new(Mutex::new(LaneDeliveryState::hydrated(seed, 0)));
     handler.lanes.insert(
         crate::handlers::client::LaneId {
             deployment: crate::handlers::client::TEST_DEPLOYMENT,
