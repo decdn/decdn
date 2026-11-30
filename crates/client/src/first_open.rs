@@ -225,7 +225,6 @@ where
                         if let Fault::Fatal(_) = classify(&err) {
                             return Err(err);
                         }
-                        sources.log_build_fault(provider);
                     }
                 }
             }
@@ -259,7 +258,7 @@ where
                 sources.discovery_done(found, Instant::now(), deposit);
             }
             () = sleep_until_opt(wake) => {}
-            gave_up = stop.expired() => return Err(sources.give_up(gave_up)),
+            gave_up = stop.expired() => return Err(anyhow::Error::new(gave_up)),
             halted = stop.halted() => return Err(anyhow::Error::new(halted)),
         }
     }

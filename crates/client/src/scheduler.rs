@@ -3919,7 +3919,6 @@ where
                                     }
                                     return Err(err);
                                 }
-                                sources.log_build_fault(provider);
                             }
                         }
                     }
@@ -3976,7 +3975,7 @@ where
                     }
                 }
                 gave_up = env.stop.expired() => {
-                    return Err(sources.give_up(gave_up));
+                    return Err(anyhow::Error::new(gave_up));
                 }
                 halted = env.stop.halted() => {
                     return Err(anyhow::Error::new(halted));
