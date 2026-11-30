@@ -33,8 +33,11 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         contract only varies *who* vets under the manual procedure.
 ///
 ///         `nonces` exists only to void outstanding signatures on an un-vet.
-///         A `Vetting` signature has no expiry: revoking the signer's role or
-///         un-vetting the publisher voids it.
+///         A `Vetting` signature has no expiry. Un-vetting the publisher voids
+///         it. The role check is live: while the signer lacks `VETTER_ROLE`
+///         its signatures fail, and a re-grant to the same key makes them
+///         valid again. To void a vetter's signatures for good, rotate the
+///         role to a new key.
 ///
 ///         Holds no funds and makes no external calls, so no `ReentrancyGuard`.
 contract ManualVettingPolicy is AccessControl, EIP712, IVettingPolicy {
@@ -88,9 +91,9 @@ contract ManualVettingPolicy is AccessControl, EIP712, IVettingPolicy {
     /// @notice Vet `publisher` with a `Vetting(publisher, nonces[publisher])`
     ///         signature from a current `VETTER_ROLE` holder. Permissionless:
     ///         the signature binds the publisher, so the caller only pays the
-    ///         gas. A signature dies when its signer loses `VETTER_ROLE` or the
-    ///         publisher is un-vetted. Resubmitting a live signature only emits
-    ///         the event again.
+    ///         gas. A signature fails while its signer lacks `VETTER_ROLE`, and
+    ///         dies when the publisher is un-vetted. Resubmitting a live
+    ///         signature only emits the event again.
     function claimVetting(address publisher, bytes calldata signature) external {
         bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(VETTING_TYPEHASH, publisher, nonces[publisher])));
         // slither-disable-next-line unused-return

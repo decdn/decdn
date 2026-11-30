@@ -842,14 +842,18 @@ pub(crate) fn parse_vetting_signature(s: &str) -> anyhow::Result<Bytes> {
 }
 
 /// The outcome of `publish vet`'s single `claimVetting` transaction. Same
-/// states as [`RevokeStatus`]. No state needs a retry warning: a claim that
-/// already landed makes a re-run change nothing.
+/// states as [`RevokeStatus`], plus [`Self::AlreadyVetted`]. No state needs a
+/// retry warning: a re-run reads `isVetted` first and sends nothing once the
+/// signer is vetted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VetStatus {
     /// `--dry-run`: nothing was sent, and no keystore was loaded.
     DryRun,
-    /// Nothing was sent: the vetting policy lookup failed, or the node
-    /// rejected the send before broadcast.
+    /// The installed policy's `isVetted` already returns true for the signer,
+    /// so nothing was sent.
+    AlreadyVetted,
+    /// Nothing was sent: a vetting policy read failed, or the node rejected
+    /// the send before broadcast.
     Failed,
     /// The send failed in transport, so the transaction may or may not have
     /// been broadcast, and no hash was captured.
@@ -867,7 +871,7 @@ impl VetStatus {
     const fn tx(self) -> Option<B256> {
         match self {
             Self::InFlight(hash) | Self::Reverted(hash) | Self::Vetted(hash) => Some(hash),
-            Self::DryRun | Self::Failed | Self::MaybeBroadcast => None,
+            Self::DryRun | Self::AlreadyVetted | Self::Failed | Self::MaybeBroadcast => None,
         }
     }
 
@@ -876,7 +880,7 @@ impl VetStatus {
         match self {
             Self::MaybeBroadcast => None,
             Self::InFlight(_) | Self::Reverted(_) | Self::Vetted(_) => Some(true),
-            Self::DryRun | Self::Failed => Some(false),
+            Self::DryRun | Self::AlreadyVetted | Self::Failed => Some(false),
         }
     }
 
@@ -888,7 +892,7 @@ impl VetStatus {
             Self::MaybeBroadcast => "maybe_broadcast",
             Self::InFlight(_) => "unknown",
             Self::Reverted(_) => "reverted",
-            Self::Vetted(_) => "vetted",
+            Self::AlreadyVetted | Self::Vetted(_) => "vetted",
         }
     }
 }
@@ -961,28 +965,20 @@ async fn vet(args: &cli::VetArgs, global_config: Option<&Path>) -> anyhow::Resul
             Ok(policy_addr) => {
                 vetting_policy = Some(policy_addr);
                 let policy = ManualVettingPolicy::new(policy_addr, &provider);
-                let mut send = SendOutcome::NotSent;
-                match decdn_incentive::tx::send_for_receipt(
-                    policy.claimVetting(signer.address(), signature),
-                    "claimVetting",
-                    Some(
-                        "the signature must be a live Vetting approval for this signer's address                          from a current VETTER_ROLE holder on the installed vetting policy; an                          un-vet voids earlier approvals, so ask the vetter for a new one",
-                    ),
-                    &mut send,
-                )
-                .await
+                // `isVetted` is on every `IVettingPolicy`, so this read works
+                // whatever policy is installed. A vetted signer needs no claim,
+                // and a claim against a policy without `claimVetting` reverts.
+                match policy
+                    .isVetted(signer.address())
+                    .call()
+                    .await
+                    .context("read isVetted on the vetting policy")
                 {
-                    Ok(receipt) => status = VetStatus::Vetted(receipt.transaction_hash),
-                    Err(err) => {
-                        status = match send {
-                            SendOutcome::InFlight(hash) => VetStatus::InFlight(hash),
-                            SendOutcome::Reverted(hash) => VetStatus::Reverted(hash),
-                            SendOutcome::MaybeBroadcast => VetStatus::MaybeBroadcast,
-                            SendOutcome::Rejected
-                            | SendOutcome::Confirmed(_)
-                            | SendOutcome::NotSent => VetStatus::Failed,
-                        };
-                        chain_err = Some(err);
+                    Err(err) => chain_err = Some(err),
+                    Ok(true) => status = VetStatus::AlreadyVetted,
+                    Ok(false) => {
+                        (status, chain_err) =
+                            claim_vetting(&policy, signer.address(), signature).await;
                     }
                 }
             }
@@ -1008,6 +1004,41 @@ async fn vet(args: &cli::VetArgs, global_config: Option<&Path>) -> anyhow::Resul
     )
 }
 
+/// The `claimVetting` failure hint.
+const CLAIM_VETTING_HINT: &str = "the signature must be a live Vetting approval for this \
+     signer's address from a current VETTER_ROLE holder on the installed vetting policy; an \
+     un-vet voids earlier approvals, so ask the vetter for a new one";
+
+/// Send `claimVetting` and map the send to a [`VetStatus`], with the error
+/// when it did not confirm.
+async fn claim_vetting<P: alloy::providers::Provider>(
+    policy: &ManualVettingPolicy::ManualVettingPolicyInstance<P>,
+    publisher: Address,
+    signature: Bytes,
+) -> (VetStatus, Option<anyhow::Error>) {
+    let mut send = SendOutcome::NotSent;
+    match decdn_incentive::tx::send_for_receipt(
+        policy.claimVetting(publisher, signature),
+        "claimVetting",
+        Some(CLAIM_VETTING_HINT),
+        &mut send,
+    )
+    .await
+    {
+        Ok(receipt) => (VetStatus::Vetted(receipt.transaction_hash), None),
+        Err(err) => {
+            let status = match send {
+                SendOutcome::InFlight(hash) => VetStatus::InFlight(hash),
+                SendOutcome::Reverted(hash) => VetStatus::Reverted(hash),
+                SendOutcome::MaybeBroadcast => VetStatus::MaybeBroadcast,
+                SendOutcome::Rejected | SendOutcome::Confirmed(_) | SendOutcome::NotSent => {
+                    VetStatus::Failed
+                }
+            };
+            (status, Some(err))
+        }
+    }
+}
 // -------------------------------------------------------------------------
 // revoke
 // -------------------------------------------------------------------------

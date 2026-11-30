@@ -1054,3 +1054,25 @@ fn vet_status_labels_and_hashes_match_their_states() {
     assert_eq!(VetStatus::Failed.submitted(), Some(false));
     assert_eq!(VetStatus::Failed.tx(), None);
 }
+
+#[test]
+fn already_vetted_reports_vetted_with_nothing_sent() {
+    let o = VetOutcome {
+        publisher: Some(Address::repeat_byte(0xCD)),
+        origin_assignment: Address::repeat_byte(0x02),
+        vetting_policy: Some(Address::repeat_byte(0x33)),
+        status: VetStatus::AlreadyVetted,
+    };
+    let mut buf = Vec::new();
+    write_vet_outcome(&mut buf, &o, false).unwrap();
+    let s = String::from_utf8(buf).unwrap();
+    assert!(s.contains("status=vetted submitted=false"), "{s}");
+    assert!(!s.contains("tx="), "{s}");
+
+    let mut buf = Vec::new();
+    write_vet_outcome(&mut buf, &o, true).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(v["status"], serde_json::json!("vetted"));
+    assert_eq!(v["submitted"], serde_json::json!(false));
+    assert_eq!(v["tx"], serde_json::Value::Null);
+}
