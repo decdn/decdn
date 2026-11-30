@@ -296,8 +296,9 @@ pub enum CapabilityCause {
     CapSpent,
     /// It expires inside the node's expiry margin.
     Expired,
-    /// Nodes refuse it although its cap and expiry still cover the work.
-    Revoked,
+    /// Nodes refuse it although its cap and expiry still cover the work, as
+    /// when its registered on-chain terms are spent at other nodes.
+    Refused,
 }
 
 impl std::fmt::Display for CapabilityCause {
@@ -305,7 +306,7 @@ impl std::fmt::Display for CapabilityCause {
         f.write_str(match self {
             Self::CapSpent => "has spent its cap",
             Self::Expired => "has expired",
-            Self::Revoked => "was revoked",
+            Self::Refused => "was refused by nodes",
         })
     }
 }
@@ -504,11 +505,11 @@ impl CredentialView {
     /// owner can help. The local [`Self::cause`] comes first. A cap with
     /// nothing left is spent even when no work is priced yet. A capability
     /// nodes refused (`capability_refused`) while it still covers the work
-    /// reads as revoked.
+    /// reads as refused.
     pub(crate) fn funding_cause(&self, capability_refused: bool) -> Option<CapabilityCause> {
         self.cause()
             .or(self.headroom.is_zero().then_some(CapabilityCause::CapSpent))
-            .or(capability_refused.then_some(CapabilityCause::Revoked))
+            .or(capability_refused.then_some(CapabilityCause::Refused))
     }
 }
 

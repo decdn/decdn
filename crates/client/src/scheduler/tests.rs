@@ -7468,9 +7468,9 @@ async fn spend_recorded_at_another_provider_counts_toward_the_cap() -> anyhow::R
 }
 
 /// A capability that nodes refuse while its local cap and expiry still cover
-/// the work reads as revoked.
+/// the work reads as refused.
 #[tokio::test(start_paused = true)]
-async fn a_capability_refused_with_headroom_left_reads_as_revoked() -> anyhow::Result<()> {
+async fn a_capability_refused_with_headroom_left_reads_as_refused() -> anyhow::Result<()> {
     let source = ScriptedSource::new(blob(1024 * 1024))?.with_fault_after(0, cap_rejection);
     let (root, total) = (source.root(), source.total_bytes());
     let (store, _dir) = fresh_store(root, total);
@@ -7485,7 +7485,7 @@ async fn a_capability_refused_with_headroom_left_reads_as_revoked() -> anyhow::R
         err.downcast_ref::<crate::FundingNeeded>(),
         Some(&crate::FundingNeeded::NewCapability {
             pool: B256::repeat_byte(0x11),
-            cause: crate::CapabilityCause::Revoked,
+            cause: crate::CapabilityCause::Refused,
         }),
         "{err:#}"
     );
