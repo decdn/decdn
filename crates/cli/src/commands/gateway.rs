@@ -218,7 +218,7 @@ use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
 use scope::{Scope, SignedScope, scope_domain};
 use site::{Route, Site, SiteDomain};
-use worker::{FetchBackend, Job, PullWorker};
+use worker::{Bounds, FetchBackend, Job, PullWorker, Refused};
 
 /// The capability expiry margin nodes apply at the default redeem interval
 /// (ADR 003 § Revocation): inside it a node accepts no voucher under the
@@ -254,11 +254,22 @@ const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// frees its slot.
 const GIVE_UP_AFTER_SECS: u64 = 120;
 
-/// The most pulls that run at once; a request past it waits for a slot. Each
-/// pull stripes across up to `--max-sources` holders, so this also bounds the
-/// streams the gateway opens on one node's connection. A public gateway sees
-/// its proxy, not the client, so a per-client limit belongs on the proxy.
+/// The most pulls that run at once; a request past it waits for a slot, up to
+/// [`MAX_QUEUED_PULLS`]. Each pull stripes across up to `--max-sources`
+/// holders, so this also bounds the streams the gateway opens on one node's
+/// connection. A public gateway sees its proxy, not the client, so a
+/// per-client limit belongs on the proxy. A pull has no overall deadline and
+/// no byte-rate floor: a large blob from slow holders is a legitimate pull.
 const MAX_PULLS: usize = 16;
+
+/// The most pulls that wait for a slot while every slot runs one. A request
+/// past it is refused at once ([`busy`]). A request whose client goes away
+/// gives up its place.
+const MAX_QUEUED_PULLS: usize = 4 * MAX_PULLS;
+
+/// The seconds a client waits before it retries a request the gateway
+/// refused as busy: about the time a slot takes to turn over.
+const BUSY_RETRY_SECS: u64 = 2;
 
 /// The most parsed manifests the gateway keeps.
 const MAX_CACHED_MANIFESTS: usize = 16;
@@ -288,6 +299,12 @@ const MAX_VERDICT_TEXT: usize = 1024;
 
 /// The duplex buffer between a pull and its HTTP response.
 const PIPE_BYTES: usize = 1 << 20;
+
+/// The pull worker's bounds.
+const PULL_BOUNDS: Bounds = Bounds {
+    pulls: MAX_PULLS,
+    queued: MAX_QUEUED_PULLS,
+};
 
 /// The read size for response chunks.
 const CHUNK_BYTES: usize = 256 * 1024;
@@ -353,7 +370,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
             config_path: config_path.map(Path::to_path_buf),
             cache: cache.clone().map(CacheStores::new),
         },
-        MAX_PULLS,
+        PULL_BOUNDS,
         stall,
     )
     .await
@@ -1030,7 +1047,19 @@ enum PullError {
     /// The blob cannot be read as a bundle manifest: it is over the manifest
     /// cap, or its bytes do not parse as one. Nothing upstream failed.
     NotManifest(anyhow::Error),
+    /// The gateway holds as many pulls as it runs and queues, or as many
+    /// manifest bytes as it buffers. A retry can succeed.
+    Busy,
     Other(anyhow::Error),
+}
+
+impl From<Refused> for PullError {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Busy => Self::Busy,
+            Refused::Stopped => Self::Other(anyhow::anyhow!("the gateway is shutting down")),
+        }
+    }
 }
 
 /// How a response presents what it serves.
@@ -1929,27 +1958,25 @@ impl Gateway {
         // pipe never reads as closed.
         let (writer, _reader) = tokio::io::duplex(1);
         let (done, ended) = oneshot::channel();
-        self.pulls
-            .pull(Job {
-                blob: BlobFetch {
-                    estimate: false,
-                    progress: None,
-                    hash: uri.hash,
-                    output: PathBuf::from("-"),
-                    namespace: uri.namespace,
-                    common: self.common.clone(),
-                    read_ahead: None,
-                    size_cap: None,
-                    range: None,
-                    size_only: true,
-                },
-                paying: paying.clone(),
-                writer,
-                done,
-                // A size lookup is not a pull in flight.
-                listing: Box::new(()),
-            })
-            .map_err(PullError::Other)?;
+        self.pulls.pull(Job {
+            blob: BlobFetch {
+                estimate: false,
+                progress: None,
+                hash: uri.hash,
+                output: PathBuf::from("-"),
+                namespace: uri.namespace,
+                common: self.common.clone(),
+                read_ahead: None,
+                size_cap: None,
+                range: None,
+                size_only: true,
+            },
+            paying: paying.clone(),
+            writer,
+            done,
+            // A size lookup is not a pull in flight.
+            listing: Box::new(()),
+        })?;
         match ended.await {
             Ok(Ok(())) => Ok(self.pulls.size(uri.hash).await),
             Ok(Err(e)) => Err(classify(e)),
@@ -2204,16 +2231,12 @@ impl Gateway {
     }
 
     /// `n` bytes of the manifest buffer budget ([`MANIFEST_BUFFER_BYTES`]),
-    /// or an error at once when the budget is spent.
+    /// or [`PullError::Busy`] at once when the budget is spent.
     fn manifest_buffer_bytes(&self, n: usize) -> Result<SemaphorePermit<'_>, PullError> {
         u32::try_from(n)
             .ok()
             .and_then(|n| self.manifest_buffer.try_acquire_many(n).ok())
-            .ok_or_else(|| {
-                PullError::Other(anyhow::anyhow!(
-                    "the gateway's manifest buffer is full; retry the request"
-                ))
-            })
+            .ok_or(PullError::Busy)
     }
 
     /// Pull `hash` under the manifest cap of `cap_mb` and parse it. Returns
@@ -2492,6 +2515,11 @@ impl Gateway {
     /// pull writes into a pipe the response reads from. It is listed as in
     /// flight until the worker's pull ends; the last value returned is its
     /// listing's count of delivered bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`PullError::Busy`] at once when the worker refuses the pull, or what
+    /// ends the pull before its first byte.
     async fn start_pull(
         self: &Arc<Self>,
         hash: [u8; 32],
@@ -2517,26 +2545,24 @@ impl Gateway {
         // slot shows as in flight.
         let guard = PullGuard::new(Arc::clone(self), paying, hash, namespace, range);
         let delivered = Arc::clone(&guard.delivered);
-        self.pulls
-            .pull(Job {
-                blob: BlobFetch {
-                    estimate: false,
-                    progress: None,
-                    hash,
-                    output: PathBuf::from("-"),
-                    namespace,
-                    common,
-                    read_ahead: self.public().then_some(PUBLIC_READ_AHEAD_BYTES),
-                    size_cap,
-                    range,
-                    size_only: false,
-                },
-                paying: paying.clone(),
-                writer,
-                done: done_tx,
-                listing: Box::new(guard),
-            })
-            .map_err(PullError::Other)?;
+        self.pulls.pull(Job {
+            blob: BlobFetch {
+                estimate: false,
+                progress: None,
+                hash,
+                output: PathBuf::from("-"),
+                namespace,
+                common,
+                read_ahead: self.public().then_some(PUBLIC_READ_AHEAD_BYTES),
+                size_cap,
+                range,
+                size_only: false,
+            },
+            paying: paying.clone(),
+            writer,
+            done: done_tx,
+            listing: Box::new(guard),
+        })?;
         let (first, done_rx) = first_chunk(&mut reader, done_rx).await?;
         Ok((first, reader, done_rx, delivered))
     }
@@ -3043,13 +3069,15 @@ fn pull_error_text(e: &PullError) -> String {
         PullError::Funding(e) | PullError::NotManifest(e) | PullError::Other(e) => {
             format!("{e:#}")
         }
+        PullError::Busy => BUSY.trim_end().to_owned(),
     }
 }
 
 /// The response headers a page on another origin may read from a public
 /// gateway: the body's length and type, the hash (`ETag`), the window
-/// (`Content-Range`, `Accept-Ranges`) and, on a 503, when to retry and
-/// where to fetch instead (`Retry-After`, `Link`). `Content-Encoding` tells the
+/// (`Content-Range`, `Accept-Ranges`), on a 429 or 503 when to retry
+/// (`Retry-After`), and on a 503 where to fetch instead (`Link`).
+/// `Content-Encoding` tells the
 /// page that a proxy in front encoded the body, so `Content-Length` counts the
 /// encoded bytes rather than the decoded body.
 const PUBLIC_EXPOSED: header::HeaderValue = header::HeaderValue::from_static(
@@ -3368,6 +3396,7 @@ fn pull_failed(e: PullError, uri: &DecdnUri, public: bool) -> Response<Body> {
             tracing::warn!(error = %e, "the gateway's capability cannot pay");
             cannot_pay(uri)
         }
+        PullError::Busy => busy(),
         PullError::Other(e) if public => {
             tracing::warn!(error = format!("{e:#}"), %uri, "an upstream pull failed");
             text(StatusCode::BAD_GATEWAY, "the upstream pull failed\n")
@@ -3386,6 +3415,20 @@ fn stale_pointer(current: u64) -> Response<Body> {
             "seq": current,
         }),
     )
+}
+
+/// The body of [`busy`].
+const BUSY: &str = "the gateway is busy; retry the request\n";
+
+/// The `429` for [`PullError::Busy`]: a retry after [`BUSY_RETRY_SECS`] finds
+/// room as pulls end.
+fn busy() -> Response<Body> {
+    let mut response = text(StatusCode::TOO_MANY_REQUESTS, BUSY);
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        header::HeaderValue::from(BUSY_RETRY_SECS),
+    );
+    response
 }
 
 /// The seconds a client waits before it retries a request the gateway

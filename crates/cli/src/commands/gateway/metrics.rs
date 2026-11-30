@@ -40,7 +40,8 @@ pub(super) struct Counters {
     pub(super) requests_ok: u64,
     /// Requests for a path, entry or manifest that does not exist.
     pub(super) requests_not_found: u64,
-    /// Requests refused before any pull, a missing token's 401 among them.
+    /// Requests refused, a missing token's 401 and a busy gateway's 429 among
+    /// them.
     pub(super) requests_refused: u64,
     /// Requests answered 402: a loopback gateway holds no capability that
     /// can pay.
@@ -159,8 +160,8 @@ impl Metrics {
             (
                 "decdn_gateway_requests_refused_total",
                 "counter",
-                "Requests refused before any pull: an unknown host, a missing token, a bad URI, a \
-                 method, a range past the end.",
+                "Requests refused: an unknown host, a missing token, a bad URI, a method, a range \
+                 past the end, a busy gateway (429).",
                 requests_refused,
             ),
             (
