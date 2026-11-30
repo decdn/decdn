@@ -149,7 +149,10 @@ impl HashCensus {
             .iter()
             .map(|a| (a.candidate.node_id, a))
             .collect();
-        let order = failover_order(holders, &non_holders, warming).order;
+        // A fetch decides each answer as it arrives, and answers arrive about
+        // in RTT order, so the census models that order.
+        holders.sort_by(|a, b| a.rtt_ms.total_cmp(&b.rtt_ms));
+        let order = failover_order(&holders, &non_holders, warming).order;
         let all = order.len();
         discovery::admit_sources(order, all)
             .iter()

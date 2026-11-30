@@ -36,8 +36,9 @@ pub(crate) fn two_holder_targets() -> (ResolvedTargets, NodeCandidate, NodeCandi
     let (node_a, node_b) = (a.candidate.clone(), b.candidate.clone());
     // Distinct rates, so a test that keys a rate to the wrong node fails.
     let samples = vec![(node_a.node_id, a.rtt_ms, 3), (node_b.node_id, b.rtt_ms, 9)];
+    // In answer order: the nearer holder answered first.
     let ordered = super::failover_order(
-        vec![b, a],
+        &[a, b],
         &[],
         ProxyWarmingParams {
             enabled: false,
@@ -49,6 +50,7 @@ pub(crate) fn two_holder_targets() -> (ResolvedTargets, NodeCandidate, NodeCandi
         candidates: ordered.order,
         coverage_by_node: ordered.coverage_by_node,
         samples,
+        answers: Vec::new(),
         pinned: false,
         size_hint: Some(ProvenSize::assume_for_tests(128 * 1024 * 1024)),
         late: super::LateSlot::default(),

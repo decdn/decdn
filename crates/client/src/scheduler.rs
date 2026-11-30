@@ -3353,7 +3353,8 @@ where
     let mut connecting: FuturesUnordered<Connecting<'p, P::Source>> = FuturesUnordered::new();
     let mut connecting_set: HashSet<Address> = HashSet::new();
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
-    // Holders the provider pushes after the start. While the stream is open
+    // Holders the provider pushes after the start, and after each discovery:
+    // the answers its round had not yet received. While the stream is open
     // the loop asks for no discovery: the pushed holders are the answer a
     // discovery would wait for.
     let mut arrivals: Option<SourceStream<'p, Holder>> = sources.provider().arrivals();
@@ -3927,6 +3928,9 @@ where
                     discovering = None;
                     let deposit = pool_deposit(&deposit_rx, &started.0);
                     sources.discovery_done(found, Instant::now(), deposit);
+                    if arrivals.is_none() {
+                        arrivals = sources.provider().arrivals();
+                    }
                 }
                 arrived = next_opt(&mut arrivals), if arrivals.is_some() => {
                     match arrived {

@@ -104,68 +104,29 @@ fn no_serve_target_error_names_the_clock_when_enough_nodes_refuse_the_timestamp(
 /// the terminal error can name the clock.
 #[test]
 fn a_round_tallies_a_timestamp_refusal_apart_from_silence() {
-    let tally = OpenTally::of(2, vec![OpenOutcome::ClockSkewed, OpenOutcome::Unreachable]);
+    let tally = OpenTally::of(
+        2,
+        vec![
+            (OpenOutcome::ClockSkewed, None),
+            (OpenOutcome::Unreachable, None),
+        ],
+    );
     assert_eq!(
         (tally.dropouts.clock_skewed, tally.dropouts.unreachable),
         (1, 1)
     );
 }
 
-/// An open outcome after `ms` on the paused clock: `(id, holder)`.
-async fn answer_after(ms: u64, id: u32, holder: bool) -> (u32, bool) {
+/// An open outcome after `ms` on the paused clock: `(id, lane)`.
+async fn answer_after(ms: u64, id: u32, lane: bool) -> (u32, bool) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
-    (id, holder)
+    (id, lane)
 }
 
-/// Every open that answers within the grace after the first holder is kept.
+/// The round returns at the first answer that is a lane, with no wait after
+/// it; the opens still pending are its tail and complete when polled.
 #[tokio::test(start_paused = true)]
-async fn settle_keeps_every_answer_inside_the_grace() {
-    let grace = Duration::from_millis(250);
-    let opens = vec![
-        answer_after(20, 1, true),
-        answer_after(150, 2, false),
-        answer_after(260, 3, true),
-    ];
-    let (mut got, tail) = settle_opens(opens, grace, None, |&(_, h)| h, |_| true).await;
-    got.sort_unstable();
-    assert_eq!(got, vec![(1, true), (2, false), (3, true)]);
-    assert!(tail.is_empty());
-}
-
-/// An open still pending at the first holder's answer plus the grace is
-/// left in the tail, and the round ends at that moment.
-#[tokio::test(start_paused = true)]
-async fn settle_leaves_a_straggler_past_the_grace_in_the_tail() {
-    let grace = Duration::from_millis(250);
-    let started = tokio::time::Instant::now();
-    let opens = vec![
-        answer_after(25, 1, true),
-        answer_after(170, 2, false),
-        answer_after(1850, 3, true),
-    ];
-    let (mut got, tail) = settle_opens(opens, grace, None, |&(_, h)| h, |_| true).await;
-    got.sort_unstable();
-    assert_eq!(got, vec![(1, true), (2, false)]);
-    assert_eq!(tail.len(), 1);
-    assert_eq!(started.elapsed(), Duration::from_millis(275));
-}
-
-/// With no holder, the round waits for every open.
-#[tokio::test(start_paused = true)]
-async fn settle_waits_for_every_open_without_a_holder() {
-    let grace = Duration::from_millis(250);
-    let started = tokio::time::Instant::now();
-    let opens = vec![answer_after(25, 1, false), answer_after(1850, 2, false)];
-    let (got, tail) = settle_opens(opens, grace, None, |&(_, h)| h, |_| true).await;
-    assert_eq!(got.len(), 2);
-    assert!(tail.is_empty());
-    assert_eq!(started.elapsed(), Duration::from_millis(1850));
-}
-
-/// A streamed round returns at the first holder; the straggler is in the
-/// tail and completes when polled.
-#[tokio::test(start_paused = true)]
-async fn settle_streams_from_the_first_holder() {
+async fn a_round_returns_at_its_first_lane() {
     use futures_util::StreamExt as _;
     let started = tokio::time::Instant::now();
     let opens = vec![
@@ -173,7 +134,7 @@ async fn settle_streams_from_the_first_holder() {
         answer_after(170, 2, false),
         answer_after(1850, 3, true),
     ];
-    let (got, mut tail) = settle_opens(opens, Duration::ZERO, None, |&(_, h)| h, |_| true).await;
+    let (got, mut tail) = until_first_lane(opens, |&(_, lane)| lane).await;
     assert_eq!(got, vec![(1, true)]);
     assert_eq!(started.elapsed(), Duration::from_millis(25));
     let mut late = Vec::new();
@@ -183,26 +144,54 @@ async fn settle_streams_from_the_first_holder() {
     assert_eq!(late, vec![(2, false), (3, true)]);
 }
 
-/// An answer already in when the first holder answers is collected, not
-/// left in the tail.
+/// Answers that are not lanes do not end the round: they come with the first
+/// lane, in answer order.
 #[tokio::test(start_paused = true)]
-async fn settle_collects_answers_ready_with_the_first_holder() {
+async fn answers_before_the_first_lane_come_with_it() {
+    let started = tokio::time::Instant::now();
+    let opens = vec![
+        answer_after(10, 1, false),
+        answer_after(120, 2, true),
+        answer_after(1850, 3, false),
+    ];
+    let (got, tail) = until_first_lane(opens, |&(_, lane)| lane).await;
+    assert_eq!(got, vec![(1, false), (2, true)]);
+    assert_eq!(started.elapsed(), Duration::from_millis(120));
+    assert_eq!(tail.len(), 1);
+}
+
+/// An answer already in when the first lane answers is collected, not left
+/// in the tail.
+#[tokio::test(start_paused = true)]
+async fn a_round_collects_answers_ready_with_its_first_lane() {
     let opens = vec![
         answer_after(25, 1, true),
         answer_after(25, 2, false),
         answer_after(900, 3, true),
     ];
-    let (mut got, tail) = settle_opens(opens, Duration::ZERO, None, |&(_, h)| h, |_| true).await;
+    let (mut got, tail) = until_first_lane(opens, |&(_, lane)| lane).await;
     got.sort_unstable();
     assert_eq!(got, vec![(1, true), (2, false)]);
     assert_eq!(tail.len(), 1);
+}
+
+/// With no lane, every open runs to its end and the tail is empty.
+#[tokio::test(start_paused = true)]
+async fn a_round_with_no_lane_runs_every_open() {
+    let started = tokio::time::Instant::now();
+    let opens = vec![answer_after(25, 1, false), answer_after(1850, 2, false)];
+    let (got, tail) = until_first_lane(opens, |&(_, lane)| lane).await;
+    assert_eq!(got.len(), 2);
+    assert!(tail.is_empty());
+    assert_eq!(started.elapsed(), Duration::from_millis(1850));
 }
 
 /// A late open that records when it answers, then reports `Unreachable`.
 fn recording_open(
     after: Duration,
     answered: &Arc<std::sync::Mutex<Option<Duration>>>,
-) -> impl std::future::Future<Output = OpenOutcome> + Send + 'static {
+) -> impl std::future::Future<Output = (OpenOutcome, Option<iroh::endpoint::Connection>)> + Send + 'static
+{
     let answered = Arc::clone(answered);
     let started = tokio::time::Instant::now();
     async move {
@@ -210,7 +199,7 @@ fn recording_open(
         if let Ok(mut slot) = answered.lock() {
             *slot = Some(started.elapsed());
         }
-        OpenOutcome::Unreachable
+        (OpenOutcome::Unreachable, None)
     }
 }
 
@@ -222,23 +211,23 @@ fn no_warming() -> ProxyWarmingParams {
     }
 }
 
-/// A streamed round's pending opens keep running while nothing polls the
-/// tail, so a slow lane build between the round and the fetch neither times
-/// them out nor inflates their RTT. The answer waits in the tail.
+/// A round's pending opens keep running while nothing polls the tail, so a
+/// slow lane build between the round and the fetch neither times them out nor
+/// inflates their RTT. The answer waits in the tail.
 #[tokio::test(start_paused = true)]
 async fn late_opens_run_while_the_tail_is_not_polled() {
     use futures_util::StreamExt as _;
     let answered = Arc::new(std::sync::Mutex::new(None));
     let tail: futures_util::stream::FuturesUnordered<_> =
         std::iter::once(recording_open(Duration::from_millis(100), &answered)).collect();
-    let slot = late_stream_slot(OpenRound::Stream, false, tail, &[], no_warming());
+    let slot = late_stream_slot(false, tail, &[], no_warming());
 
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(*answered.lock().unwrap(), Some(Duration::from_millis(100)));
-    let mut late = slot.take().expect("a streamed round keeps its tail");
+    let mut late = slot.take().expect("a round keeps its tail");
     assert!(matches!(
         late.tail.next().await,
-        Some(OpenOutcome::Unreachable)
+        Some((OpenOutcome::Unreachable, None))
     ));
     assert!(late.tail.next().await.is_none());
 }
@@ -249,70 +238,11 @@ async fn late_opens_stop_when_dropped() {
     let answered = Arc::new(std::sync::Mutex::new(None));
     let tail: futures_util::stream::FuturesUnordered<_> =
         std::iter::once(recording_open(Duration::from_secs(1), &answered)).collect();
-    let slot = late_stream_slot(OpenRound::Stream, false, tail, &[], no_warming());
+    let slot = late_stream_slot(false, tail, &[], no_warming());
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(slot);
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(*answered.lock().unwrap(), None);
-}
-
-/// Without a cold cutoff, a round with no holder waits for every open and
-/// leaves no tail.
-#[tokio::test(start_paused = true)]
-async fn settle_without_a_cold_cutoff_waits_for_every_open() {
-    let opens = vec![answer_after(25, 1, false), answer_after(1850, 2, false)];
-    let (got, tail) = settle_opens(opens, Duration::ZERO, None, |&(_, h)| h, |_| true).await;
-    assert_eq!(got.len(), 2);
-    assert!(tail.is_empty());
-}
-
-/// With no holder in hand, a cold cutoff ends the round its grace after
-/// the first answer; the late holder stays in the tail.
-#[tokio::test(start_paused = true)]
-async fn settle_cold_cutoff_returns_the_non_holders_in_hand() {
-    use futures_util::StreamExt as _;
-    let started = tokio::time::Instant::now();
-    let opens = vec![
-        answer_after(25, 1, false),
-        answer_after(100, 2, false),
-        answer_after(1850, 3, true),
-    ];
-    let cold = Some(Duration::from_millis(250));
-    let (got, mut tail) = settle_opens(opens, Duration::ZERO, cold, |&(_, h)| h, |_| true).await;
-    assert_eq!(got, vec![(1, false), (2, false)]);
-    assert_eq!(started.elapsed(), Duration::from_millis(275));
-    assert_eq!(tail.next().await, Some((3, true)));
-}
-
-/// A holder that answers inside the cold window ends the round at once,
-/// as it would with no window.
-#[tokio::test(start_paused = true)]
-async fn settle_cold_cutoff_yields_to_a_holder() {
-    let started = tokio::time::Instant::now();
-    let opens = vec![
-        answer_after(25, 1, false),
-        answer_after(120, 2, true),
-        answer_after(1850, 3, false),
-    ];
-    let cold = Some(Duration::from_millis(250));
-    let (got, tail) = settle_opens(opens, Duration::ZERO, cold, |&(_, h)| h, |_| true).await;
-    assert_eq!(got, vec![(1, false), (2, true)]);
-    assert_eq!(started.elapsed(), Duration::from_millis(120));
-    assert_eq!(tail.len(), 1);
-}
-
-/// Only a verified answer opens the cold window: a failed open does not.
-#[tokio::test(start_paused = true)]
-async fn settle_cold_cutoff_ignores_failed_opens() {
-    let started = tokio::time::Instant::now();
-    // `(id, holder)`; id 9 stands for a failed open.
-    let opens = vec![answer_after(10, 9, false), answer_after(600, 1, false)];
-    let cold = Some(Duration::from_millis(250));
-    let (got, tail) =
-        settle_opens(opens, Duration::ZERO, cold, |&(_, h)| h, |&(id, _)| id != 9).await;
-    assert_eq!(got.len(), 2);
-    assert!(tail.is_empty());
-    assert_eq!(started.elapsed(), Duration::from_millis(600));
 }
 
 /// A loopback `cdn/client/v1` server that closes every connection with
@@ -387,7 +317,6 @@ async fn a_pinned_node_that_sheds_its_open_stays_the_holder_with_no_hint() {
     let ctx = open_ctx();
     let open = OpenOpts {
         marks: None,
-        round: OpenRound::Stream,
         known_size: None,
         spec: spec(&conns, &ctx, 0),
     };
@@ -434,7 +363,6 @@ async fn a_pinned_fetch_with_a_known_size_opens_nothing() {
     let ctx = open_ctx();
     let open = OpenOpts {
         marks: None,
-        round: OpenRound::Stream,
         known_size: Some(ProvenSize::assume_for_tests(4096)),
         spec: spec(&conns, &ctx, 0),
     };
@@ -754,15 +682,15 @@ fn warming_params(enabled: bool) -> ProxyWarmingParams {
     }
 }
 
-/// With warming off, the failover order is exactly the holders, nearest RTT
-/// first, and no proxy leads.
+/// With warming off, the failover order is exactly the holders in the order
+/// they answered, and no proxy leads: nothing ranks them upfront.
 #[test]
-fn failover_order_is_holders_by_rtt_when_warming_off() {
+fn failover_order_keeps_holders_in_answer_order_when_warming_off() {
     let holders = vec![holder(3, 300.0), holder(1, 100.0), holder(2, 200.0)];
-    let out = super::failover_order(holders, &[], warming_params(false));
+    let out = super::failover_order(&holders, &[], warming_params(false));
     assert!(out.warming_lead.is_none());
     let ids: Vec<_> = out.order.iter().map(|c| c.node_id).collect();
-    assert_eq!(ids, vec![node_key(1), node_key(2), node_key(3)]);
+    assert_eq!(ids, vec![node_key(3), node_key(1), node_key(2)]);
 }
 
 /// When warming engages, a nearer non-holder leads the list, the rest of the
@@ -796,7 +724,7 @@ fn failover_order_prepends_proxies_then_holders() {
             payment_pools: None,
         },
     ];
-    let out = super::failover_order(holders, &warming_pool, warming_params(true));
+    let out = super::failover_order(&holders, &warming_pool, warming_params(true));
 
     // The nearest qualifying proxy (90ms) leads and is reported for the log.
     let lead = out.warming_lead.expect("a proxy should lead");
@@ -831,7 +759,7 @@ fn failover_order_no_qualifying_proxy_is_holders_only() {
         multiaddrs: Bytes::new(),
         payment_pools: None,
     }];
-    let out = super::failover_order(holders, &warming_pool, warming_params(true));
+    let out = super::failover_order(&holders, &warming_pool, warming_params(true));
     assert!(out.warming_lead.is_none());
     let ids: Vec<_> = out.order.iter().map(|c| c.node_id).collect();
     assert_eq!(ids, vec![node_key(10)]);
@@ -861,7 +789,7 @@ fn failover_order_empty_holders_falls_back_to_non_holders_by_rtt() {
             payment_pools: None,
         },
     ];
-    let out = super::failover_order(Vec::new(), &non_holders, warming_params(false));
+    let out = super::failover_order(&[], &non_holders, warming_params(false));
 
     assert!(out.warming_lead.is_none(), "no holder to warm toward");
     assert!(
@@ -896,7 +824,7 @@ fn failover_order_carries_registry_multiaddrs() -> anyhow::Result<()> {
         payment_pools: None,
     }];
 
-    let warm = super::failover_order(vec![holder(10, 200.0)], &pool, warming_params(true));
+    let warm = super::failover_order(&[holder(10, 200.0)], &pool, warming_params(true));
     let proxy = warm.order.first().context("proxy leads the order")?;
     assert_eq!(proxy.node_id, node_key(21));
     assert_eq!(
@@ -904,7 +832,7 @@ fn failover_order_carries_registry_multiaddrs() -> anyhow::Result<()> {
         "warming proxy keeps its addresses"
     );
 
-    let cold = super::failover_order(Vec::new(), &pool, warming_params(false));
+    let cold = super::failover_order(&[], &pool, warming_params(false));
     let target = cold
         .order
         .first()
@@ -918,7 +846,7 @@ fn failover_order_carries_registry_multiaddrs() -> anyhow::Result<()> {
 /// it ever calls this.
 #[test]
 fn failover_order_empty_when_no_holder_and_no_non_holder() {
-    let out = super::failover_order(Vec::new(), &[], warming_params(true));
+    let out = super::failover_order(&[], &[], warming_params(true));
     assert!(out.order.is_empty());
     assert!(out.warming_lead.is_none());
 }
@@ -935,7 +863,7 @@ fn failover_order_coverage_by_node_carries_each_holders_real_coverage() {
     let mut h2 = holder(2, 200.0);
     h2.coverage = decdn_protocol::Coverage::from_block_indices(2, [1].into_iter());
 
-    let out = super::failover_order(vec![h1.clone(), h2.clone()], &[], warming_params(false));
+    let out = super::failover_order(&[h1.clone(), h2.clone()], &[], warming_params(false));
 
     assert_eq!(out.coverage_by_node.get(&node_key(1)), Some(&h1.coverage));
     assert_eq!(out.coverage_by_node.get(&node_key(2)), Some(&h2.coverage));
@@ -1069,7 +997,6 @@ async fn a_not_found_answer_is_a_warming_candidate() -> anyhow::Result<()> {
         spec(&conns, &ctx, 0),
         no_warming(),
         &open_domain(),
-        OpenRound::Stream,
     )
     .await?;
     assert_eq!(
@@ -1123,7 +1050,6 @@ async fn an_over_max_quote_is_excluded() -> anyhow::Result<()> {
         spec(&conns, &ctx, 10),
         no_warming(),
         &open_domain(),
-        OpenRound::Settle,
     )
     .await?;
     assert_eq!(
@@ -1148,7 +1074,6 @@ async fn an_over_max_quote_is_excluded() -> anyhow::Result<()> {
         spec(&conns, &ctx, 10),
         no_warming(),
         &open_domain(),
-        OpenRound::Settle,
     )
     .await
     .err()
@@ -1193,7 +1118,6 @@ async fn a_coverage_inconsistent_answer_is_unverifiable() -> anyhow::Result<()> 
         spec(&conns, &ctx, 0),
         no_warming(),
         &open_domain(),
-        OpenRound::Settle,
     )
     .await
     .err()
@@ -1228,7 +1152,6 @@ async fn a_declined_answer_is_named_in_the_terminal_error() -> anyhow::Result<()
         spec(&conns, &ctx, 0),
         no_warming(),
         &open_domain(),
-        OpenRound::Settle,
     )
     .await
     .err()
@@ -1282,7 +1205,6 @@ async fn a_node_that_refuses_the_pool_is_routed_by_its_hint() -> anyhow::Result<
         spec(&conns, &ctx, 0),
         no_warming(),
         &open_domain(),
-        OpenRound::Settle,
     )
     .await?;
     assert_eq!(targets.pool_hints.get(&cand.node_id), Some(&accepted));
@@ -1315,7 +1237,6 @@ async fn a_round_keeps_each_holders_stream_until_the_targets_drop() -> anyhow::R
         spec(&conns, &ctx, 0),
         no_warming(),
         &open_domain(),
-        OpenRound::Stream,
     )
     .await?;
     assert_eq!(targets.opened.len(), 1);
@@ -1363,15 +1284,14 @@ async fn a_late_answer_keeps_its_facts_and_cancels_its_stream() -> anyhow::Resul
         false,
     )
     .await;
+    let conn = res.as_ref().ok().map(OpenedStream::connection);
     let (outcome, stream) = classify_open(&cand, res, 0);
     let tail: futures_util::stream::FuturesUnordered<_> =
-        std::iter::once(std::future::ready((cand.node_id, outcome, stream))).collect();
-    let slot = late_slot(OpenRound::Stream, tail, &[], no_warming());
-    let mut late = slot
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("a streamed tail"))?;
+        std::iter::once(std::future::ready((cand.node_id, outcome, stream, conn))).collect();
+    let slot = late_slot(tail, &[], no_warming());
+    let mut late = slot.take().ok_or_else(|| anyhow::anyhow!("a tail"))?;
     match late.tail.next().await {
-        Some(OpenOutcome::Holder(discovered, _)) => {
+        Some((OpenOutcome::Holder(discovered, _), Some(_))) => {
             assert_eq!(
                 discovered.total_bytes.map(ProvenSize::get),
                 Some(u64::try_from(blob.len())?)
@@ -1379,7 +1299,7 @@ async fn a_late_answer_keeps_its_facts_and_cancels_its_stream() -> anyhow::Resul
             assert_eq!(discovered.rate_per_mb, 4);
             assert!(!discovered.coverage.is_empty());
         }
-        _ => anyhow::bail!("the late holder keeps its facts"),
+        _ => anyhow::bail!("the late holder keeps its facts and its connection"),
     }
     eventually("the late stream reset", || {
         Seen::count(&node.seen.resets) == 1
@@ -1417,7 +1337,6 @@ async fn a_pinned_open_asks_pull_through_and_keeps_its_stream() -> anyhow::Resul
     };
     let open = OpenOpts {
         marks: None,
-        round: OpenRound::Stream,
         known_size: None,
         spec: spec(&conns, &ctx, 0),
     };
@@ -1440,32 +1359,6 @@ async fn a_pinned_open_asks_pull_through_and_keeps_its_stream() -> anyhow::Resul
     drop(targets);
     client.close().await;
     Ok(())
-}
-
-/// Within one RTT band the cheaper quote leads, then the wider coverage; a
-/// nearer band always leads whatever its quote.
-#[test]
-fn holders_rank_by_rtt_band_then_quote_then_coverage() {
-    let mut near_dear = holder(1, 5.0);
-    near_dear.rate_per_mb = 9;
-    let mut near_cheap = holder(2, 15.0);
-    near_cheap.rate_per_mb = 3;
-    let mut near_cheap_wide = holder(3, 18.0);
-    near_cheap_wide.rate_per_mb = 3;
-    near_cheap_wide.coverage = decdn_protocol::Coverage::full(4);
-    let mut far_cheapest = holder(4, 45.0);
-    far_cheapest.rate_per_mb = 1;
-    let out = super::failover_order(
-        vec![far_cheapest, near_dear, near_cheap, near_cheap_wide],
-        &[],
-        warming_params(false),
-    );
-    let ids: Vec<_> = out.order.iter().map(|c| c.node_id).collect();
-    assert_eq!(
-        ids,
-        vec![node_key(3), node_key(2), node_key(1), node_key(4)],
-        "band 0 by quote then coverage, then band 2"
-    );
 }
 
 /// A node that holds part of the blob and does not cover the span refuses it
@@ -1513,6 +1406,8 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
         }
         _ => anyhow::bail!("a NotFound with held blocks is a partial holder with no stream"),
     }
+    // A partial holder is no lane: the round returns at the holder that
+    // serves the span, and keeps only that holder's stream.
     let targets = open_and_order(
         &[full_cand.clone(), partial_cand.clone()],
         None,
@@ -1520,21 +1415,41 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
         spec(&conns, &ctx, 0),
         no_warming(),
         &open_domain(),
-        OpenRound::Settle,
     )
     .await?;
-    assert_eq!(targets.candidates.len(), 2, "both holders are ordered");
-    assert_eq!(
-        targets.coverage_by_node.get(&partial_cand.node_id),
-        Some(&held)
+    assert!(
+        targets
+            .candidates
+            .iter()
+            .any(|c| c.node_id == full_cand.node_id)
     );
     assert_eq!(
         targets.opened.len(),
         1,
         "only the serving holder's stream is kept"
     );
-    let holders =
-        crate::lane_sources::holders_from(&targets, &mut std::collections::HashMap::new());
+    drop(targets);
+    // With no holder that serves the span, the round runs every open, and
+    // the partial holder is a holder of its blocks.
+    let targets = open_and_order(
+        std::slice::from_ref(&partial_cand),
+        None,
+        hash,
+        spec(&conns, &ctx, 0),
+        no_warming(),
+        &open_domain(),
+    )
+    .await?;
+    assert_eq!(
+        targets.coverage_by_node.get(&partial_cand.node_id),
+        Some(&held)
+    );
+    assert_eq!(targets.opened.len(), 0);
+    let holders = crate::lane_sources::holders_from(
+        &targets,
+        &std::collections::HashSet::new(),
+        &mut std::collections::HashMap::new(),
+    );
     let partial_holder = holders
         .iter()
         .find(|h| h.provider == partial_cand.eth_address)

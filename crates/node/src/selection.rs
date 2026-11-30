@@ -33,22 +33,13 @@ pub const MAX_PROVIDER_ATTEMPTS: usize = 3;
 /// then visible in one file, which is what stops the next one from being guessed.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How long a discovery open waits after its answer for hole punching to
-/// select a direct path, so it ranks the peer on that path's RTT. When none
-/// comes in time, it ranks on the selected path's estimate, which can be the
-/// relay detour; that RTT still feeds the ADR 030 region-latency penalty.
-/// Equal to the client's own grace, which the open applies.
-pub const OPEN_PATH_GRACE: Duration = Duration::from_millis(500);
-
 /// The ceiling on one discovery open, start to finish: its wait for a free
 /// discovery slot on the upstream's connection, the dial and the exchange
-/// ([`OPEN_TIMEOUT`] each), and the path-RTT wait ([`OPEN_PATH_GRACE`]).
-/// Because a round opens its candidates concurrently, this also bounds the
-/// whole collection phase. A candidate past it is dropped, by design: it must
-/// not burn the caller's miss-latency budget.
-pub const OPEN_CEILING: Duration = OPEN_TIMEOUT
-    .saturating_mul(2)
-    .saturating_add(OPEN_PATH_GRACE);
+/// ([`OPEN_TIMEOUT`] each). The answer counts as it arrives, with the path RTT
+/// the connection reports then. Because a round opens its candidates
+/// concurrently, this also bounds the whole collection phase. A candidate past
+/// it is dropped, by design: it must not burn the caller's miss-latency budget.
+pub const OPEN_CEILING: Duration = OPEN_TIMEOUT.saturating_mul(2);
 
 /// How many blob-holding candidates a SINGLE-SOURCE discovery round collects
 /// before it stops waiting on the rest. [`OPEN_CEILING`] stays the ceiling — a
@@ -83,12 +74,12 @@ pub const OPEN_EARLY_EXIT_CANDIDATES: usize = MAX_PROVIDER_ATTEMPTS;
 /// **Derived, not chosen** (#1145 review). A flat constant would be smaller than the thing
 /// it is named for:
 ///
-/// - the discovery opens are concurrent, so they cost one [`OPEN_CEILING`] — 2.5 s; but
+/// - the discovery opens are concurrent, so they cost one [`OPEN_CEILING`] — 2 s; but
 /// - discovery is `find_providers`, whose rounds are each bounded by
 ///   [`DEFAULT_ROUND_TIMEOUT`] (8 s) and whose round count is capped by
 ///   [`MAX_LOOKUP_ROUNDS`] (4).
 ///
-/// At those defaults, four lookup rounds plus the open phase can cost 34.5 s. A flat
+/// At those defaults, four lookup rounds plus the open phase can cost 34 s. A flat
 /// budget short of that leaves the outer deadline short of what the fetch can actually spend,
 /// so the `tokio::time::timeout` around `discover → open → rank → pull` can fire while
 /// candidate #3 is still in its stall window — the #859 fallback starvation this formula
