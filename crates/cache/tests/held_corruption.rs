@@ -155,11 +155,6 @@ async fn a_serve_that_trips_stored_corruption_quarantines_the_hash() -> anyhow::
         !engine.iter_hashes().await?.contains(&hash),
         "a quarantined hash leaves the announce enumeration"
     );
-    anyhow::ensure!(
-        engine.populate(hash).await.is_err(),
-        "a quarantined hash still on disk is not re-acquired"
-    );
-
     // A second trip is the same quarantine, not a second count.
     let _ = engine
         .outboard_pairs(hash, &bao_tree::ChunkRanges::all())

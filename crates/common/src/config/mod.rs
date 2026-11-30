@@ -2209,7 +2209,7 @@ pub const fn role_derived_pull_through(explicit: Option<bool>, has_origin: bool)
 /// pull-through" — an operator who wrote `origins = []` almost
 /// certainly meant to populate it later and forgot. Failing at config
 /// load surfaces the mistake before the first cache miss instead of
-/// silently degrading to `NoOrigin`.
+/// silently serving no origin content.
 ///
 /// Duplicate entries (same kind + identity key) are permitted, with a
 /// [`ConfigNotice`] recorded per duplicate. Two HTTP origins pointing at the

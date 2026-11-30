@@ -1515,8 +1515,7 @@ fn resolve_cache_origin_singular_resolves_to_one_element_vec() -> anyhow::Result
 #[test]
 fn resolve_cache_no_origin_resolves_to_empty_vec() -> anyhow::Result<()> {
     // Absent both `[cache.origin]` and `[[cache.origins]]` means "no
-    // pull-through configured". The resolver returns an empty vec;
-    // engine's `pull_through` short-circuits to NoOrigin.
+    // origin configured". The resolver returns an empty vec.
     let cli = empty_cache_args();
     let toml = types::CacheConfig::default();
     let resolved = resolve_cache(&cli, Some(&toml), Path::new("/tmp"))?;

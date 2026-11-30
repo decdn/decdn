@@ -380,8 +380,8 @@ pub struct CacheConfig {
     /// settles, with only its vote-weight byte credit clamped at redemption).
     pub max_rate_per_mb: Option<u64>,
     /// Single origin backend for cache pull-through (#437). Absent =>
-    /// no pull-through (unless [`Self::origins`] is set); cache misses
-    /// fail with `NoOrigin`. The variant (`http`, `fs`, or `s3`) is
+    /// no origin (unless [`Self::origins`] is set); the node serves only
+    /// cached content. The variant (`http`, `fs`, or `s3`) is
     /// selected by the `kind` field on the inner `[cache.origin]`
     /// table. Mutually exclusive with [`Self::origins`] — operators
     /// who need an ordered fallback list use the `[[cache.origins]]`

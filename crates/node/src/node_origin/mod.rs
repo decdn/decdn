@@ -1,12 +1,9 @@
-//! `NodeOrigin` — the node-to-node cache-miss pull-through origin (#831, ADR
-//! 001/022).
+//! `NodeOrigin` — the node-to-node cache-miss pull-through (#831, #856, ADR
+//! 001/022/037).
 //!
-//! A whole-blob cache miss reaches the network through the engine's origin
-//! chain, so the production shape of "on a miss, discover a provider, open a
-//! paid lane, pull, and populate the cache" is an [`Origin`] implementation
-//! injected into that chain (appended last, so configured HTTP/FS/S3 origins
-//! are tried first and the paid network pull is the final fallback). On
-//! [`Origin::fetch`] this:
+//! A serve miss the node's own origin cannot answer reaches the network
+//! through the pull leg (`NodeOrigin::open_pull_leg`, `run_pull_leg`),
+//! which:
 //!
 //! 1. discovers providers for the hash (DHT [`crate::dht::find_providers`],
 //!    with the origin-directory fallback),
@@ -14,34 +11,30 @@
 //!    answers with its signed quote, its proven size of the blob and its
 //!    coverage, and ranks them by the quote, the path RTT and the local
 //!    reputation score ([`crate::selection::rank_candidates`]),
-//! 3. pins the best candidate's lane on the node's buyer pool, adopts its
-//!    discovery stream as the first leg, and streams the whole blob straight
-//!    into the local cache via the gap-driven
-//!    [`decdn_client::drive`] loop (#1682 — resumable, so a pool that
-//!    runs dry mid-blob is topped up and the pull continues at the paid frontier;
-//!    no whole-blob buffer is ever held in RAM), falling back through up to
-//!    [`crate::selection::MAX_PROVIDER_ATTEMPTS`] providers,
+//! 3. pins each planned run's lane on the node's buyer pool, adopts the first
+//!    holder's discovery stream as the first leg, and streams the missing
+//!    ranges straight into the local cache via the gap-driven
+//!    [`decdn_client::drive`] loop (#1682 — resumable, so a pool that runs dry
+//!    mid-blob is topped up and the pull continues at the paid frontier; no
+//!    whole-blob buffer is ever held in RAM), reassigning a faulted range to
+//!    another holder and searching for more holders when none is left,
 //! 4. records the per-provider [`Outcome`] into the local reputation score
 //!    (ADR 008 §Local Score Calculation).
 //!
 //! Every chunk group of the bao verified-stream is verified against the content
-//! root as it lands and admitted straight into the cache (ADR 038, via
-//! `admit_bao_stream`), so a dishonest provider is detected (and scored
-//! [`Outcome::Corruption`]) rather than surfaced to the caller. On the window
-//! path the corruption detector is the cache TEE's verifying decoder; its
-//! verdict reaches the scorer via the pull leg's post-drive `record_outcome`
-//! (#915).
+//! root as it lands and admitted straight into the cache (ADR 038), so a
+//! dishonest provider is detected (and scored [`Outcome::Corruption`]) rather
+//! than surfaced to the caller. The corruption detector is the cache TEE's
+//! verifying decoder; its verdict reaches the scorer via the pull leg's
+//! post-drive `record_outcome` (#915).
 //!
 //! # Deferred initialisation
 //!
-//! The engine is constructed early in runtime bring-up — before the endpoint,
-//! DHT, buyer pool service, and reputation handles `NodeOrigin` depends on
-//! exist — and takes its origin chain only at construction (there is no
-//! `add_origin`). So `NodeOrigin` is built empty, placed in the chain, and its
+//! `NodeOrigin` is built early in runtime bring-up — before the endpoint, DHT,
+//! buyer pool service, and reputation handles it depends on exist — and its
 //! dependencies are injected later via a write-once [`OnceLock`] (see
-//! [`NodeOrigin::provision`]). Until that set lands — the feature is off, or the
-//! buyer bootstrap failed — `fetch` returns [`OriginFetch::NotFound`], a clean
-//! miss that leaves the handler behaving exactly as it did before pull-through.
+//! [`NodeOrigin::provision`]). Until that set lands — the feature is off, or
+//! the buyer bootstrap failed — the pull leg open answers a clean miss.
 
 pub(crate) mod attestation_refresh;
 mod backend_source;
@@ -56,38 +49,30 @@ mod timed_source;
 pub(crate) use backend_source::BackendSource;
 pub(crate) use decdn_cache::CacheStore;
 pub(crate) use funder::NodeFunder;
-use funder::{SETTLE_POLL_STEP, settle_window};
+#[cfg(any(test, feature = "test-support"))]
+pub use pull_leg::TestPull;
 pub(crate) use pull_leg::{
     CandidateSource, PrimeLeg, PullLegMiss, PullLegTarget, PullLegTrail, run_local_pull_leg,
     run_pull_leg,
 };
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256, U256};
-use decdn_bao_range::align_range;
-use decdn_cache::origin::{Origin, OriginFetch};
-use decdn_cache::{Hash, OriginKind, OriginPullError};
-use decdn_client::{
-    BudgetPacer, Connections, PeerSource, PrimedSource, RecoveryGate, Stepped, drive, first_leg,
-};
+use decdn_cache::Hash;
+use decdn_client::{Connections, RecoveryGate, Stepped};
 use decdn_common::redact::sanitize_err_chain;
 use decdn_protocol::client::{StreamError, VoucherRejectReason};
 use iroh::{Endpoint, EndpointAddr, PublicKey};
-use timed_source::{TimedSource, UpstreamUnattested, timed_open};
-use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, debug, info, warn};
+use timed_source::UpstreamUnattested;
+use tracing::{debug, info, warn};
 
 use decdn_reputation::{LocalReputation, Outcome};
 
 use decdn_incentive::PoolOpenFailureReason;
-use decdn_protocol::client::NO_NAMESPACE;
 
 use crate::buyer_ledgers::BuyerLedgers;
 use crate::buyer_pool::{OpenReported, PoolOpenPending, PoolOpener};
@@ -99,13 +84,12 @@ use crate::dht::{
 };
 use crate::metrics::Metrics;
 use crate::selection::{
-    Candidate, MAX_PROVIDER_ATTEMPTS, OPEN_CEILING, OPEN_EARLY_EXIT_CANDIDATES, OPEN_TIMEOUT,
-    POOL_OPEN_CALLER_BUDGET, rank_candidates,
+    Candidate, OPEN_CEILING, OPEN_TIMEOUT, POOL_OPEN_CALLER_BUDGET, rank_candidates,
 };
 use decdn_client::buyer_pool::ProgressWrite;
 use decdn_client::{
     BlobTooLarge, Cumulative, HashMismatch, LegNoProgress, LocalPullFault, PoolContext, PoolLedger,
-    PullDeadlines, PullStalled, PullTimeout, RateAboveCeiling, RateCeiling, ResumeOffsetPastEnd,
+    PullDeadlines, PullStalled, PullTimeout, RateAboveCeiling, ResumeOffsetPastEnd,
     UpstreamRateLimited, UpstreamRefused, UpstreamTimestampRejected, UpstreamVoucherRejected,
     VoucherProgress, sign_client_binding,
 };
@@ -167,27 +151,6 @@ fn record_upstream_timestamp_rejected(
              upstream's clock is wrong). Suppressing the pair briefly, not scoring the upstream"
         );
     }
-}
-
-/// How a discovery round decides it has collected enough holders (#1506).
-#[derive(Clone, Copy)]
-pub(crate) enum OpenGather {
-    /// Single-source failover: stop once [`OPEN_EARLY_EXIT_CANDIDATES`] holders
-    /// answer, because the single-source pull loop tries at most that many.
-    EarlyExit,
-    /// Ranged assembly: stop once the admitted holders' coverage UNION spans the
-    /// blob, so a set of partial holders whose fastest answers all cover the same
-    /// discovery block is not mistaken for enough. A holder whose answer proves
-    /// the blob size pins the block count the union must span; absent any size
-    /// the round drains to the open fan-out ceiling. The empty root has no
-    /// block, so its first admitted holder spans it (#2526).
-    ///
-    /// A round whose holders cannot span the blob is followed by a second round
-    /// over the namespace's origin-directory candidates it did not open (#2195).
-    /// An origin advertises every block, so its answer normally closes the union.
-    /// Each round takes its own `open_fanout`, so a gather sends at most twice
-    /// that many opens and stays bounded.
-    CoverageUnion,
 }
 
 /// The coverage union of a set of discovered holders, and whether it spans
@@ -821,7 +784,7 @@ fn prune_and_check_wedged(
     wedged.contains_key(peer)
 }
 
-/// Node-to-node pull-through [`Origin`]. Cheap to clone via the shared inner
+/// The node-to-node cache-miss puller. Cheap to clone via the shared inner
 /// [`Arc`]; the runtime holds one and injects its dependencies once.
 #[derive(Debug, Clone)]
 pub struct NodeOrigin {
@@ -901,260 +864,6 @@ impl Default for NodeOrigin {
     }
 }
 
-impl Origin for NodeOrigin {
-    // One fetch: the cached walk, then discovery and the cold walk, sharing one
-    // attempt budget. Splitting it would scatter the budget across helpers.
-    #[allow(clippy::too_many_lines)]
-    fn fetch(
-        &self,
-        hash: Hash,
-        _max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginFetch, OriginPullError>> + Send + '_>> {
-        let deps_lock = Arc::clone(&self.deps);
-        let span = tracing::info_span!(
-            "node_pull",
-            %hash,
-            outcome = tracing::field::Empty,
-        );
-        Box::pin(async move {
-            let result = async move {
-                let Some(deps) = deps_lock.get() else {
-                    // Pull-through not provisioned (feature disabled or the buyer
-                    // bootstrap failed). A clean miss — the engine surfaces NotFound
-                    // to the handler, which returns it to the client. The engine
-                    // enforces `max_bytes` on whatever any provisioned pull returns,
-                    // so it is not consulted here.
-                    return Ok(OriginFetch::NotFound);
-                };
-                let hash_bytes = *hash.as_bytes();
-                let target = DhtHash::from_bytes(hash_bytes);
-                // ONE budget for the whole fetch, spent across both phases — see
-                // `PullOutcome`.
-                let mut budget = MAX_PROVIDER_ATTEMPTS;
-                // `node_pull_attempts` counts pull ORCHESTRATIONS ("found ≥1 candidate
-                // to try"), and is the denominator for the success / corruption /
-                // unreachable rates. One `fetch` is one orchestration however many
-                // candidate lists it walks, so a candidate-cache hit that exhausts its
-                // providers and falls through to the cold path must still meter
-                // exactly once — otherwise every such fetch inflates the denominator
-                // and quietly deflates every rate built on it.
-                let mut attempt_metered = false;
-                // Latched across BOTH walks, like `attempt_metered` — see
-                // `miss_answer` for what it buys.
-                let mut miss = PullMiss::Clean;
-                // The fill's funding recovery state (ADR 003 § Funding recovery),
-                // and the candidates of both walks that refused this node's
-                // funding: the ones the step asks again.
-                let gate = Arc::new(RecoveryGate::with_settle(settle_window(
-                    deps.config.upstream_pool_refresh,
-                )));
-                // The deposit this fill starts at. A sibling fill's step that
-                // lands above it serves this fill too.
-                let seen = deps.buyer.pool_deposit().unwrap_or(U256::ZERO);
-                let mut unfunded: Vec<Candidate> = Vec::new();
-
-                // ADR 001 §Candidate cache: "On a cache miss the requester checks the
-                // candidate cache first; if a valid entry exists, it skips DHT lookup
-                // and goes straight to selection."
-                if let Some(cached) = cached_candidates(deps, target).await {
-                    deps.metrics.candidate_cache_hit();
-                    deps.metrics.node_pull_attempt();
-                    attempt_metered = true;
-                    // A cache hit opened no stream: each pull opens its own.
-                    let outcome = try_pull(
-                        &deps_lock,
-                        deps,
-                        &cached,
-                        hash_bytes,
-                        budget,
-                        &gate,
-                        &mut OpenStreams::default(),
-                    )
-                    .await;
-                    match outcome.payload {
-                        Ok(()) => return Ok(OriginFetch::AlreadyAdmitted),
-                        Err(failed) => miss = miss.or(failed),
-                    }
-                    unfunded.extend(outcome.unfunded);
-                    budget = budget.saturating_sub(outcome.attempts);
-                    // Every cached provider we had budget to try failed to deliver.
-                    // The entry has been disproved by the only evidence that outranks
-                    // an answer — actual pulls — so drop it rather than let it keep
-                    // hitting for the rest of its TTL. Any untried tail beyond
-                    // `budget` is forfeited with it: a fresh discovery is cheaper
-                    // than trusting a list whose top-ranked members just failed.
-                    deps.candidate_cache.invalidate(&target);
-                    if budget == 0 {
-                        // The cached candidates ate the whole fetch-wide budget.
-                        // Running a fresh lookup and discovery now would either exceed the
-                        // worst case `outer_pull_deadline` is sized for, or discover
-                        // providers it has no attempts left to try. The entry is gone,
-                        // so the next fetch goes cold.
-                        //
-                        // Answered through `miss_answer` like the cold-path arm below,
-                        // so an exhausted budget spent on OUR faults is not signed to a
-                        // client as an absent blob (#1560).
-                        debug!(%hash, "node-origin: candidate-cache candidates exhausted the attempt budget");
-                        return recover_unfunded(
-                            &deps_lock, deps, hash_bytes, unfunded, miss, &gate, seen,
-                        )
-                        .await;
-                    }
-                } else {
-                    deps.metrics.candidate_cache_miss();
-                }
-
-                // ADR 001 §Candidate cache: "if all fail, run a fresh DHT lookup and
-                // discovery."
-                // This is the generic `Origin::fetch` path (the buffered `populate` fill),
-                // a hash-only pull with no client namespace, so it takes no on-chain
-                // origin-directory fallback (`NO_NAMESPACE`), and no requester to
-                // drop. The namespace-aware client-serve serve-miss path is
-                // `open_pull_leg`.
-                let discovered = discover(deps, hash_bytes, U256::ZERO, None).await;
-                let providers = discovered.providers;
-                if providers.is_empty() {
-                    // `node_pull_no_providers` means "the blob is unavailable on the
-                    // network, NOT a pull failure" — mutually exclusive with
-                    // `node_pull_attempts` per fetch. A hit-then-fallthrough fetch
-                    // already TRIED cached providers (and metered the attempt), so an
-                    // empty re-discovery here is a pull story, not an availability
-                    // one; metering both would break that exclusivity.
-                    if !attempt_metered {
-                        deps.metrics.node_pull_no_providers();
-                    }
-                    debug!(%hash, "node-origin: no providers discovered for cache-miss pull");
-                    return recover_unfunded(
-                        &deps_lock, deps, hash_bytes, unfunded, miss, &gate, seen,
-                    )
-                    .await;
-                }
-                if !attempt_metered {
-                    deps.metrics.node_pull_attempt();
-                }
-                let ctx = match discovery_ctx(deps).await {
-                    Ok(ctx) => ctx,
-                    Err((failed, _)) => {
-                        return recover_unfunded(
-                            &deps_lock,
-                            deps,
-                            hash_bytes,
-                            unfunded,
-                            miss.or(failed),
-                            &gate,
-                            seen,
-                        )
-                        .await;
-                    }
-                };
-                // Writes the candidate cache at its tail. The buffered fill is a
-                // single-source whole-blob pull (`try_pull`), so one working holder
-                // is enough, and each open asks for the whole blob: the stream a
-                // holder serves is the pull's first leg.
-                let spec = OpenSpec::new(ctx, NO_NAMESPACE, (0, 0));
-                let Discovery {
-                    ranked,
-                    mut streams,
-                } = open_and_rank(
-                    deps,
-                    providers,
-                    &discovered.attested,
-                    hash_bytes,
-                    OpenGather::EarlyExit,
-                    U256::ZERO,
-                    &spec,
-                    &mut OpenTally::default(),
-                )
-                .await;
-                let outcome = try_pull(
-                    &deps_lock,
-                    deps,
-                    &ranked,
-                    hash_bytes,
-                    budget,
-                    &gate,
-                    &mut streams,
-                )
-                .await;
-                match outcome.payload {
-                    Ok(()) => Ok(OriginFetch::AlreadyAdmitted),
-                    Err(failed) => {
-                        // The exhausted candidate set: both walks and a fresh
-                        // discovery delivered nothing. Funding recovery for the
-                        // candidates that refused this node's funding.
-                        unfunded.extend(outcome.unfunded);
-                        recover_unfunded(
-                            &deps_lock,
-                            deps,
-                            hash_bytes,
-                            unfunded,
-                            miss.or(failed),
-                            &gate,
-                            seen,
-                        )
-                        .await
-                    }
-                }
-            }
-            .instrument(span.clone())
-            .await;
-            span.record(
-                "outcome",
-                match &result {
-                    Ok(OriginFetch::AlreadyAdmitted) => "filled",
-                    Ok(OriginFetch::NotFound) => "not_found",
-                    Err(_) => "failed",
-                },
-            );
-            result
-        })
-    }
-
-    fn kind(&self) -> OriginKind {
-        OriginKind::Peer
-    }
-}
-
-/// The buffered pull's answer for a walk that delivered nothing (#1560).
-///
-/// A [`PullMiss::Clean`] is a `NotFound`: no provider had it, or every one of them
-/// refused, stalled, or timed out. That is a true statement about what this node
-/// could obtain, and the engine surfaces it as `CacheError::NotFound`.
-///
-/// A [`PullMiss::LocalFault`] is not. The blob may exist on every candidate we
-/// asked; what failed is US — a buyer key that cannot sign, a deadline config that
-/// cannot run, a signature the upstream cannot verify, a cache store that cannot
-/// take the bytes. Reported as a miss it
-/// becomes a signed wire `NotFound`, a false claim about content that a broken
-/// node must not make. So it surfaces as an origin error instead, which a
-/// cache caller reports as `CacheError::OriginError`, a fault, not an absence.
-///
-/// [`OriginPullError::Permanent`] rather than `Transient`, on three counts: the
-/// retry loop must not re-run a pull whose signer or store is broken; `Permanent` records
-/// `OriginOutcome::Available` on the per-origin circuit breaker, so our own defect
-/// does not trip a breaker that describes the PEER origin's health; and the engine's
-/// chain walk lets any error outrank a `NotFound` from another origin, which is the
-/// precedence this fix wants.
-///
-/// A [`PullMiss::BelowMargin`] answers the same `NotFound` as [`PullMiss::Clean`]:
-/// this node's serve-economics buy ceiling is a local policy decision, not a fact
-/// about the content, and it must never reach the wire as a distinct code — that
-/// would let a client fingerprint this node's pricing floor by probing for it. A
-/// [`PullMiss::FundingNeeded`] and [`PullMiss::Unfunded`] answer it too: this
-/// node's own funding gap is not the requester's to recover.
-fn miss_answer(miss: PullMiss) -> Result<OriginFetch, OriginPullError> {
-    match miss {
-        PullMiss::Clean | PullMiss::BelowMargin | PullMiss::FundingNeeded | PullMiss::Unfunded => {
-            Ok(OriginFetch::NotFound)
-        }
-        PullMiss::LocalFault => Err(OriginPullError::Permanent(anyhow::anyhow!(
-            "node-origin: a LOCAL fault hit at least one attempted candidate and none \
-             delivered; this node cannot complete the pull, so it refuses rather than \
-             signing a NotFound for content that may well exist (#1560)"
-        ))),
-    }
-}
-
 /// A discovery's answer: the providers and where they came from (#2366).
 struct Discovered {
     /// The providers to open.
@@ -1170,10 +879,10 @@ struct Discovered {
 
 /// Discover candidate providers for `hash`: the DHT iterative lookup first,
 /// falling back to the on-chain origin directory keyed on `namespace_id` when the
-/// lookup converges empty (ADR 022 §`FIND_VALUE` Flow). On the ranged pull leg
-/// ([`OpenGather::CoverageUnion`]), a non-empty DHT answer whose holders cannot
-/// span the blob gets the directory's origins in [`open_and_rank`] instead,
-/// because only a discovery open's answer proves the blob size that decides it.
+/// lookup converges empty (ADR 022 §`FIND_VALUE` Flow). A non-empty DHT answer
+/// whose holders cannot span the blob gets the directory's origins in
+/// [`open_and_rank`] instead, because only a discovery open's answer proves the
+/// blob size that decides it.
 ///
 /// `requester` is the node the serve answers, when there is one. It is never a
 /// candidate (ADR 037 § Node serving), so both lists drop it here, before the
@@ -1189,7 +898,7 @@ struct Discovered {
 /// its own pull-through gate resolves (#1401, threaded by the progressive
 /// client-serve path). Origin backends (S3/HTTP/FS) are hash-keyed and never see
 /// it. `NO_NAMESPACE` (0) resolves to no authorized origins, so a hash-only pull
-/// (the buffered fill) simply gets no directory fallback (ADR 002 §Namespace 0).
+/// gets no directory fallback (ADR 002 §Namespace 0).
 async fn discover(
     deps: &NodeOriginDeps,
     hash_bytes: [u8; 32],
@@ -1490,40 +1199,30 @@ struct Gathered {
 /// the blob from its own backend for any requester, so it answers as a holder
 /// like any other.
 ///
-/// Under [`OpenGather::CoverageUnion`], a round whose holders cannot span the
-/// blob also opens the `attested` origins and the origin directory's
-/// candidates for `namespace_id` that the first round did not resolve (ADR 022
-/// §`FIND_VALUE` Flow, #2195). A DHT answer can hold only partial holders, and
-/// the ranged assembly needs a candidate set that covers every block. An
+/// Each round gathers holders until their coverage union spans the blob
+/// (#1506). A round whose holders cannot span the blob also opens the
+/// `attested` origins and the origin directory's candidates for
+/// `namespace_id` that the first round did not resolve (ADR 022
+/// §`FIND_VALUE` Flow, #2195). A DHT answer can hold only partial holders,
+/// and the ranged assembly needs a candidate set that covers every block. An
 /// origin past the first round's `open_fanout` cut is opened here even when
 /// `providers` named it; an origin the first round skipped as suppressed or
-/// wedged is not asked again.
-#[allow(clippy::too_many_arguments)]
+/// wedged is not asked again. An origin answers as a holder of every block,
+/// so its answer normally closes the union. Each round takes its own
+/// `open_fanout`, so a gather sends at most twice that many opens.
 async fn open_and_rank(
     deps: &NodeOriginDeps,
     providers: Vec<DhtNodeId>,
     attested: &[DhtNodeId],
     hash_bytes: [u8; 32],
-    gather: OpenGather,
     namespace_id: U256,
     spec: &OpenSpec,
     tally: &mut OpenTally,
 ) -> Discovery {
     let target = DhtHash::from_bytes(hash_bytes);
     let mut gathered = Gathered::default();
-    let resolved = open_round(
-        deps,
-        &providers,
-        hash_bytes,
-        gather,
-        spec,
-        &mut gathered,
-        tally,
-    )
-    .await;
-    if matches!(gather, OpenGather::CoverageUnion)
-        && !coverage_spans(hash_bytes, &gathered.candidates)
-    {
+    let resolved = open_round(deps, &providers, hash_bytes, spec, &mut gathered, tally).await;
+    if !coverage_spans(hash_bytes, &gathered.candidates) {
         // The supplement can list the requester; the pull leg drops it from the
         // ranked list after this round.
         let directory = fallback_origins(deps, namespace_id, attested, None).await;
@@ -1544,16 +1243,7 @@ async fn open_and_rank(
                  adds no unopened candidate"
             );
         } else {
-            open_round(
-                deps,
-                &origins,
-                hash_bytes,
-                gather,
-                spec,
-                &mut gathered,
-                tally,
-            )
-            .await;
+            open_round(deps, &origins, hash_bytes, spec, &mut gathered, tally).await;
             debug!(
                 %hash,
                 %namespace_id,
@@ -1608,8 +1298,8 @@ fn cache_holders(deps: &NodeOriginDeps, target: DhtHash, ranked: &[Candidate]) {
 
 /// One concurrent discovery round over `peers`, pushing each holder into
 /// `gathered.candidates` and the stream of each holder that served the span
-/// into `gathered.streams`, until `gather`'s stop condition holds or the round
-/// drains.
+/// into `gathered.streams`, until the holders' coverage union spans the blob
+/// or the round drains.
 /// Returns the peers the round resolved: those it opened, and those the
 /// negative-cache and wedged filters skipped. A peer past the `open_fanout`
 /// cut is in neither, so a later round can open it. `tally` counts the peers
@@ -1617,14 +1307,16 @@ fn cache_holders(deps: &NodeOriginDeps, target: DhtHash, ranked: &[Candidate]) {
 /// candidate; an open still pending when the stop condition holds counts as
 /// sent and nothing else, and is dropped unanswered.
 ///
-/// Under [`OpenGather::CoverageUnion`] the stop condition counts the holders
-/// already in `candidates`, so a second round stops as soon as its answers close
-/// the union the first round left open.
+/// The stop condition counts the holders already in `candidates`, so a second
+/// round stops as soon as its answers close the union the first round left
+/// open. A holder whose answer proves the blob size pins the block count the
+/// union must span; absent any size the round drains to the open fan-out
+/// ceiling. The empty root has no block, so its first admitted holder spans
+/// it (#2526).
 async fn open_round(
     deps: &NodeOriginDeps,
     peers: &[DhtNodeId],
     hash_bytes: [u8; 32],
-    gather: OpenGather,
     spec: &OpenSpec,
     gathered: &mut Gathered,
     tally: &mut OpenTally,
@@ -1686,11 +1378,9 @@ async fn open_round(
     // the stop condition simply drains to the ceiling; a healthy round selects at the speed
     // of its fastest good answers.
     //
-    // The stop condition depends on `gather`: [`OpenGather::EarlyExit`] stops at a fixed
-    // count of holders (single-source failover), while [`OpenGather::CoverageUnion`] stops
-    // once the admitted holders' coverage union spans the blob (ranged assembly, #1506) — a
-    // set of partial holders whose fastest answers all cover the same block must not stop
-    // short of the holders that cover the rest.
+    // The round stops once the admitted holders' coverage union spans the blob (ranged
+    // assembly, #1506): a set of partial holders whose fastest answers all cover the same
+    // block must not stop short of the holders that cover the rest.
     while let Some(result) = opens.next().await {
         let (candidate, stream) = match result {
             Ok(opened) => opened,
@@ -1702,22 +1392,12 @@ async fn open_round(
         if let Some(stream) = stream {
             gathered.streams.insert(candidate.node_id, *stream);
         }
-        let candidates = &mut gathered.candidates;
-        let done = match gather {
-            OpenGather::EarlyExit => {
-                candidates.push(candidate);
-                candidates.len() >= OPEN_EARLY_EXIT_CANDIDATES
-            }
-            OpenGather::CoverageUnion => {
-                // `union` also carries every holder an earlier round admitted.
-                union.add(&candidate);
-                candidates.push(candidate);
-                // With no proven size this stays false and the round drains
-                // to the open-fanout ceiling.
-                union.spans()
-            }
-        };
-        if done {
+        // `union` also carries every holder an earlier round admitted.
+        union.add(&candidate);
+        gathered.candidates.push(candidate);
+        // With no proven size this stays false and the round drains to the
+        // open-fanout ceiling.
+        if union.spans() {
             break;
         }
     }
@@ -2167,33 +1847,21 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
 
 /// What one walk of a ranked candidate list consumed and produced.
 ///
-/// The `attempts` count is the load-bearing half (#1165). [`MAX_PROVIDER_ATTEMPTS`]
-/// is a budget for the whole FETCH, not for each list, and a fetch that hits the
-/// candidate cache walks two lists: the cached providers, then — if they all fail — a
-/// freshly discovered one. Handing each list its own [`MAX_PROVIDER_ATTEMPTS`]
-/// would double the worst case to six sequential pulls, silently blowing through
-/// [`crate::selection::outer_pull_deadline`], which budgets for exactly three
-/// (`(open + pull + stall) × MAX_PROVIDER_ATTEMPTS + slack`, 172s at defaults).
-/// The deadline is enforced OUTSIDE this path, so nothing would fail loudly: the
-/// fetch would just be killed mid-pull by a timeout sized for a world it no
-/// longer lived in — the #859 starvation that formula exists to prevent.
+/// The `attempts` count is the load-bearing half (#1165).
+/// [`crate::selection::MAX_PROVIDER_ATTEMPTS`] is a budget for the whole pull
+/// leg open, not for each list: a cached list that fails falls through to a
+/// freshly discovered one, and handing each list its own budget would blow
+/// through [`crate::selection::outer_pull_deadline`], which budgets for exactly
+/// that many sequential attempts (#859). So the caller carries a
+/// remaining-attempts budget across both lists and this reports what was spent.
 ///
-/// So the caller carries a remaining-attempts budget across both phases and this
-/// reports what was spent.
-///
-/// Generic over the payload so both walkers share it: [`try_pull`] returns
-/// `PullOutcome<Bytes>` (the buffered blob) and the pull leg's candidate walk
-/// returns the opened leg. A plain type parameter — no future is generic here,
-/// only the value a successful walk hands back.
+/// The pull leg's candidate walk returns the opened leg as `T`.
 struct PullOutcome<T> {
     /// The delivered payload, or why the walk produced none.
     payload: Result<T, PullMiss>,
     /// Candidates actually TRIED — i.e. per-candidate attempts, whether or
     /// not they delivered. Never exceeds the `budget` passed in.
     attempts: usize,
-    /// The tried candidates that refused this node's funding
-    /// ([`PullMiss::Unfunded`]): the ones a funding recovery step asks again.
-    unfunded: Vec<Candidate>,
     /// Why the last attempt failed, as the pull-leg trail names it (#2366).
     /// `None` when no attempt ran, or on a walk that does not record it.
     last_fault: Option<&'static str>,
@@ -2468,124 +2136,6 @@ fn heat_of(deps: &NodeOriginDeps, hash_bytes: [u8; 32]) -> u32 {
         .map_or(0, |e| e.estimate(Hash::from(hash_bytes)))
 }
 
-/// Walk the ranked candidates (best-first), pinning a lane and pulling from
-/// each until one delivers, bounded by `budget` remaining attempts. Records a
-/// reputation outcome for every candidate that reaches the wire;
-/// candidates skipped earlier for an unresolvable operator address or a local
-/// pool-open failure are intentionally not scored (neither is the provider's
-/// fault). `budget` is the fetch-wide [`MAX_PROVIDER_ATTEMPTS`] remainder rather
-/// than the constant itself (see [`PullOutcome`]). Every verified byte counts
-/// toward the fill's funding recovery `gate`.
-///
-/// The first candidate the walk tries adopts its discovery stream from
-/// `streams` as its pull's first leg, when it has one. Every other stream is
-/// cancelled before that pull starts: a whole-blob pull can run long, and an
-/// upstream holds an unpaid stream's blob pinned until the stream ends. A later
-/// candidate opens its own stream.
-async fn try_pull(
-    deps_lock: &Arc<OnceLock<NodeOriginDeps>>,
-    deps: &NodeOriginDeps,
-    ranked: &[Candidate],
-    hash_bytes: [u8; 32],
-    budget: usize,
-    gate: &Arc<RecoveryGate>,
-    streams: &mut OpenStreams,
-) -> PullOutcome<()> {
-    let mut attempts = 0;
-    let mut miss = PullMiss::Clean;
-    let mut unfunded = Vec::new();
-    for candidate in ranked.iter().take(budget) {
-        attempts += 1;
-        let stream = streams.take(&candidate.node_id);
-        streams.cancel_all();
-        match pull_from_candidate(deps_lock, deps, candidate, hash_bytes, gate, stream).await {
-            Ok(()) => {
-                return PullOutcome {
-                    payload: Ok(()),
-                    attempts,
-                    unfunded,
-                    last_fault: None,
-                };
-            }
-            Err(failed) => {
-                if failed == PullMiss::Unfunded {
-                    unfunded.push(candidate.clone());
-                }
-                miss = miss.or(failed);
-            }
-        }
-    }
-    PullOutcome {
-        payload: Err(miss),
-        attempts,
-        unfunded,
-        last_fault: None,
-    }
-}
-
-/// The end of a fill whose walks delivered nothing: when some candidates
-/// refused this node's funding, run the fill's funding recovery step (ADR 003
-/// § Funding recovery) and ask those candidates once more, else answer `miss`.
-///
-/// The first step of a fill is always allowed; a further step only after a
-/// byte verified since the last one. A step that tops the pool up opens the
-/// gate's settle window: a candidate that still refuses inside it holds a
-/// pool read older than the new deposit, so the fill waits a
-/// [`SETTLE_POLL_STEP`] and asks again instead of taking another step. A fill
-/// that can take no step ends "funding needed" ([`PullMiss::FundingNeeded`]),
-/// which still answers the client `NotFound`.
-async fn recover_unfunded(
-    deps_lock: &Arc<OnceLock<NodeOriginDeps>>,
-    deps: &NodeOriginDeps,
-    hash_bytes: [u8; 32],
-    mut unfunded: Vec<Candidate>,
-    mut miss: PullMiss,
-    gate: &Arc<RecoveryGate>,
-    mut seen: U256,
-) -> Result<OriginFetch, OriginPullError> {
-    while !unfunded.is_empty() {
-        if gate.settling(tokio::time::Instant::now()) {
-            tokio::time::sleep(SETTLE_POLL_STEP).await;
-        } else {
-            match node_step(gate, deps, seen, unfunded.len()).await {
-                Ok(deposit) => seen = deposit,
-                Err(end) => return miss_answer(miss.or(end)),
-            }
-        }
-        let outcome = try_pull(
-            deps_lock,
-            deps,
-            &unfunded,
-            hash_bytes,
-            unfunded.len(),
-            gate,
-            &mut OpenStreams::default(),
-        )
-        .await;
-        match outcome.payload {
-            Ok(()) => return Ok(OriginFetch::AlreadyAdmitted),
-            Err(failed) => miss = miss.or(failed),
-        }
-        unfunded = outcome.unfunded;
-    }
-    miss_answer(miss)
-}
-
-/// The content bytes `store` holds of its `total_bytes` blob, or `None` when
-/// the store cannot answer.
-async fn held_bytes(store: &CacheStore, total_bytes: u64) -> Option<u64> {
-    use decdn_client::RangedStore as _;
-    let missing = store.missing_ranges(0, total_bytes).await.ok()?;
-    let chunk = |n: bao_tree::ChunkNum| n.0.saturating_mul(1024).min(total_bytes);
-    let mut bounds = missing.boundaries().iter().copied();
-    let mut missing_bytes = 0u64;
-    while let Some(start) = bounds.next() {
-        let end = bounds.next().map_or(total_bytes, chunk);
-        missing_bytes = missing_bytes.saturating_add(end.saturating_sub(chunk(start)));
-    }
-    Some(total_bytes.saturating_sub(missing_bytes))
-}
-
 /// Run one funding recovery step of a fill under `gate`, for `candidates`
 /// candidates that refused this node's funding. `seen` is the deposit the fill
 /// last saw. A pool row above it is a sibling fill's step: the gate takes it as
@@ -2699,508 +2249,12 @@ fn lane_ledger(
     )
 }
 
-/// Attempt a single paid pull from one candidate: resolve its operator address,
-/// open or reuse the node's buyer pool and pin this candidate's lane, and stream the whole blob into `deps.engine` via
-/// the gap-driven [`drive`] loop, recording the reputation outcome. On success
-/// the blob is admitted and durable in the store — no whole-blob buffer is ever
-/// held in RAM (#1682). Returns the [`PullMiss`] this failure is on a miss (try
-/// the next candidate either way — a local fault latches, it does not abort the
-/// walk, #1560).
-///
-/// Runs inside an `upstream_stream` span. Its `hash`, `pool_id`, `peer` and
-/// `local_node_id` fields match the upstream's `serve_stream` span field for
-/// field (with `peer` and `local_node_id` swapped), so one trace query joins
-/// the two sides of the transfer across nodes. Each gap the pull opens is a
-/// child `open_progressive_pull` span that adds the gap's `byte_offset` and
-/// `byte_len`.
-async fn pull_from_candidate(
-    deps_lock: &Arc<OnceLock<NodeOriginDeps>>,
-    deps: &NodeOriginDeps,
-    candidate: &Candidate,
-    hash_bytes: [u8; 32],
-    gate: &Arc<RecoveryGate>,
-    stream: HeldOpen,
-) -> Result<(), PullMiss> {
-    let span = tracing::info_span!(
-        "upstream_stream",
-        otel.kind = "client",
-        direction = "outbound",
-        peer = %DhtNodeId::from_bytes(candidate.node_id),
-        local_node_id = %deps.endpoint.id(),
-        hash = %DhtHash::from_bytes(hash_bytes),
-        pool_id = tracing::field::Empty,
-        outcome = tracing::field::Empty,
-    );
-    let opened = AtomicBool::new(false);
-    let result = pull_from_candidate_in_span(
-        deps_lock, deps, candidate, hash_bytes, &opened, gate, stream,
-    )
-    .instrument(span.clone())
-    .await;
-    // Only a candidate the pull opened a stream to has a stream outcome; one
-    // skipped before that (no address, above the buy ceiling, a pool-open
-    // failure) is not a failed stream.
-    if opened.load(Ordering::Relaxed) {
-        deps.metrics.outbound_stream_ended(result.is_ok());
-    }
-    span.record(
-        "outcome",
-        match result {
-            Ok(()) => "filled",
-            Err(miss) => miss.as_str(),
-        },
-    );
-    result
-}
-
-/// The body of [`pull_from_candidate`], run inside its span.
-// Sequential resolve → open → fetch → classify pipeline; the tracing macros and
-// the success/failure classification inflate the cognitive-complexity + line
-// metrics past threshold (same inflation noted in `chain_staker_set`). Splitting
-// it would scatter a single linear flow across helpers.
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-async fn pull_from_candidate_in_span(
-    deps_lock: &Arc<OnceLock<NodeOriginDeps>>,
-    deps: &NodeOriginDeps,
-    candidate: &Candidate,
-    hash_bytes: [u8; 32],
-    opened: &AtomicBool,
-    gate: &Arc<RecoveryGate>,
-    mut stream: HeldOpen,
-) -> Result<(), PullMiss> {
-    let Ok(pk) = PublicKey::from_bytes(&candidate.node_id) else {
-        return Err(PullMiss::Clean);
-    };
-    let Some(provider_addr) = deps
-        .addr_resolver
-        .address_of(&DhtNodeId::from_bytes(candidate.node_id))
-    else {
-        // No bonded address → we cannot safely open a lane to, or verify the
-        // `operator_sig` of, this provider. Skip rather than guess.
-        debug!("node-origin: candidate has no resolvable operator address; skipping");
-        return Err(PullMiss::Clean);
-    };
-    // ADR 041 buy-side gate: refuse a candidate quoting above this node's buy ceiling
-    // BEFORE opening or reusing the pool. A skip folds into the walk as `BelowMargin`.
-    let heat = heat_of(deps, hash_bytes);
-    // The lane's ceiling: the candidate's discovery quote, under the buy cap. A
-    // later stream to it that quotes above is refused unpaid.
-    let (rate_ceiling, speculative) =
-        match economic_ceiling(deps, candidate.node_id.into(), heat, candidate.rate_per_mb) {
-            EconGate::Allow {
-                rate_ceiling,
-                speculative,
-            } => (
-                RateCeiling::quoted(rate_ceiling, candidate.rate_per_mb),
-                speculative,
-            ),
-            EconGate::Skip => return Err(PullMiss::BelowMargin),
-        };
-    let ctx = match deps
-        .buyer
-        // Same pool-open bound as the window path (#1143) — see there.
-        .open_or_reuse_pool(provider_addr, crate::selection::POOL_OPEN_CALLER_BUDGET)
-        .await
-    {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            // A pool-open failure is OUR payment-side problem, not the
-            // provider's fault — don't tar its reputation; just try the next.
-            // Whether it is also a fault that must change our WIRE answer is a
-            // per-reason question the classifier owns (#1560).
-            return Err(record_pool_open_failure(deps, Some(provider_addr), &err));
-        }
-    };
-    // #1117: bind the request so the upstream can chain a reactive pull.
-    let ctx = match bind_upstream_ctx(deps, ctx) {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            // As on the window path: our signing fault, metered as ours, peer unscored.
-            // No pool id: the bind failed before we could present a voucher on a lane.
-            let verdict = classify_pull_failure(deps, pk, provider_addr, hash_bytes, None, &err);
-            return Err(PullMiss::for_verdict(verdict));
-        }
-    };
-    tracing::Span::current().record("pool_id", tracing::field::display(ctx.pool_id));
-    let started = Instant::now();
-    // The ledger is CALLER-owned, and the watermark is settled from it by a `Drop`
-    // guard ([`SettleOnDrop`]) rather than by a copy-back after the await (#1145
-    // review). Both halves of that matter.
-    //
-    // A `&mut VoucherProgress` out-param can only be copied back on a RETURN, and
-    // this pull's defining property is that it need not return: it runs
-    // with `hard_cap: None`, so nothing inside it ends a slow-but-progressing
-    // transfer, and everything that does end one is external and DROPS the future —
-    // the foreground `outer_pull_deadline`, or the serve future being dropped (client
-    // disconnect, node shutdown). On every one of those paths the copy-back would never run
-    // and the acked watermark would die with the frame, while the USDC it recorded
-    // has already left the node. The next pull would then re-sign a cumulative
-    // watermark the upstream has already advanced past, the upstream would reject it
-    // as a regression, and the lane would wedge.
-    //
-    // The settle guard lives on the PULL THREAD, not here (see the `spawn_blocking`
-    // block below): `drive` advances the shared lane `PoolLedger` from that thread,
-    // and a cooperative cancel drops the `drive` future there, so the guard must
-    // persist the FINAL watermark AFTER the drive has fully stopped advancing it.
-    // Settling from this outer future instead would race the still-running thread and
-    // persist a STALE cumulative, wedging the lane exactly as the copy-back did. So
-    // nothing pre-`drive` on this outer future settles: the pool-open, bind, and
-    // header handshake below issue no voucher.
-    // As on the window path: a zero budget is our own misconfiguration, metered as ours.
-    // Checked BEFORE the ledger, so a pull that cannot legally run never reaches the
-    // wire and has nothing to settle.
-    let deadlines = match deps.config.deadlines() {
-        Ok(deadlines) => deadlines,
-        Err(err) => {
-            let verdict = classify_pull_failure(deps, pk, provider_addr, hash_bytes, None, &err);
-            return Err(PullMiss::for_verdict(verdict));
-        }
-    };
-    let ledger = lane_ledger(deps, provider_addr, &ctx);
-
-    // Streaming is bounded by INACTIVITY, with no overall wall-clock cap (#1134).
-    //
-    // An overall `pull_timeout` around this whole fetch would quietly cap the blob
-    // size a node can pull through at roughly `pull_timeout × link speed` — at
-    // the 20 s default, any blob needing more than ~20 s of transfer would be
-    // unfetchable on this path. The stall bound catches the thing a deadline
-    // should catch (an upstream that stops delivering) without penalising size or
-    // link speed.
-    //
-    // The FOREGROUND serve path is still bounded — the delivery handler wraps the
-    // whole `discover → open → rank → pull` in `outer_pull_deadline`, so a client
-    // never waits longer than that; on expiry it gets a clean miss and nothing
-    // continues (#1610 removed the detached warm). So "no hard cap here" does not mean
-    // "a client can wait forever".
-    let _stream_guard = deps.metrics.outbound_stream_guard();
-    opened.store(true, Ordering::Relaxed);
-
-    // Header handshake: a whole-blob pull whose header carries the committed
-    // `total_bytes`. The drive below pulls the whole blob, so when this node holds
-    // none of it the drive's first leg is this same pull, and it adopts the pull
-    // (#2063) rather than the upstream serving a throwaway open and then the same
-    // range again. The candidate's discovery stream, when it served the whole
-    // blob, is that pull: it is adopted on this lane, and no second stream opens.
-    // Otherwise the handshake opens one. `NO_NAMESPACE`, as this hash-only
-    // populate path carries no served-client namespace. `rate_ceiling` is the
-    // candidate's discovery quote with the ADR 041 buy cap folded in (computed
-    // above with the skip decision). Either stream
-    // runs on the node's shared connection to the upstream, whose driver runs on
-    // the main runtime and outlives the pull thread that adopts the pull.
-    let handshake_source = PeerSource::new(
-        &deps.endpoint,
-        EndpointAddr::new(pk),
-        Arc::new(Mutex::new(ctx.clone())),
-        Arc::clone(&ledger),
-        &deps.stream_domain,
-        provider_addr,
-        NO_NAMESPACE,
-        deps.config.max_blob_size_bytes,
-        rate_ceiling.clone(),
-        deadlines,
-        Some(deps.connections.clone()),
-    );
-    let adoptable = match stream.take() {
-        Some(discovered) if handshake_source.can_adopt(&discovered) => Some(discovered),
-        Some(discovered) => {
-            discovered.cancel();
-            None
-        }
-        None => None,
-    };
-    // The drive adopts the pull only while it is fresh: an adopted stream is as
-    // old as its answer.
-    let answered_at = adoptable
-        .as_ref()
-        .map(decdn_client::OpenedStream::answered_at);
-    let handshake = timed_open(
-        async {
-            match adoptable {
-                Some(discovered) => handshake_source.adopt_reader(discovered),
-                None => handshake_source.open_whole(hash_bytes).await,
-            }
-        },
-        Arc::clone(&deps.metrics),
-    );
-    let (header, whole) = match handshake.await {
-        Ok(pair)
-            if deps
-                .attestations
-                .keep_offered(hash_bytes, pair.0.origin_attestation.as_ref()) =>
-        {
-            pair
-        }
-        Ok(_) => {
-            // Served without a valid origin attestation: this node could not
-            // serve what it pulls. The stream drops unread, so no voucher is
-            // paid.
-            debug!(%provider_addr, "node-origin: upstream served without a valid origin attestation");
-            return Err(PullMiss::Clean);
-        }
-        Err(err) => {
-            // No bytes pulled, no voucher paid — nothing to settle.
-            return Err(candidate_miss(
-                deps,
-                pk,
-                provider_addr,
-                hash_bytes,
-                ctx.pool_id,
-                &err,
-            ));
-        }
-    };
-    // The drive adopts the pull only while it is fresh, measured from the
-    // answer of an adopted discovery stream, else from here: the thread and
-    // runtime below start before the drive's first open.
-    let opened_at = answered_at.unwrap_or_else(tokio::time::Instant::now);
-    let total_bytes = header.total_bytes;
-
-    // Run `drive()` on a dedicated blocking-pool thread with its own current-thread
-    // runtime, exactly as the window-paced serve-miss pull leg does
-    // (`node_origin::pull_leg::run_pull_leg`). `drive`'s future is non-`Send`
-    // categorically — `IngestStore::ingest_stream` is a
-    // return-position-impl-trait-in-trait with no `Send` bound, for any
-    // `R: BaoRangeReader` (see `decdn_client::source::IngestStore`'s docs) — which
-    // `Origin::fetch`'s `+ Send` trait bound forbids inline. Every axis is therefore
-    // captured OWNED: no `FillSession` (no serve leg reads beside a populate) and no
-    // window/leech pacer (this tier has no downstream paid frontier to pace against, so
-    // it pulls the whole blob under a plain [`BudgetPacer`]).
-    //
-    // Cancellation, settle and the shared connection map mirror `run_pull_leg`, and
-    // each is load-bearing:
-    //
-    // - CANCELLATION. `spawn_blocking` tasks are never aborted when their `JoinHandle`
-    //   is dropped, so a bare thread would keep pulling and PAYING vouchers for a blob
-    //   nobody awaits once the `fetch` future is dropped (`outer_pull_deadline` expiry,
-    //   client disconnect, node shutdown — #1610). The outer future holds a
-    //   `cancel.drop_guard()`, so dropping it cancels the token; the pull thread runs
-    //   `drive` under a `select!` against `cancel.cancelled()` and stops.
-    // - ON-THREAD SETTLE. `drive` advances the shared lane `PoolLedger` from the pull
-    //   thread, so the [`SettleOnDrop`] guard lives THERE, holding the shared deps
-    //   `Arc`, and persists the FINAL watermark (#852) only after `drive` has fully
-    //   stopped advancing it. Settling from the outer future would race the still-running
-    //   thread and persist a STALE cumulative, wedging the lane.
-    // - CONNECTIONS ON THE MAIN RUNTIME. The pull thread's runtime drops when the
-    //   thread returns, so every leg opens its stream on the node's shared
-    //   connection to the upstream (`deps.connections`), which dials on the main
-    //   runtime. Each connection's QUIC driver lives there and carries its close
-    //   through to draining, so the node's `Endpoint::close()` never waits on a
-    //   connection whose driver died with this runtime.
-    let hash = Hash::from(hash_bytes);
-    let endpoint = deps.endpoint.clone();
-    let connections = deps.connections.clone();
-    let stream_domain = deps.stream_domain.clone();
-    let engine = deps.engine.clone();
-    let metrics = Arc::clone(&deps.metrics);
-    let attestations = Arc::clone(&deps.attestations);
-    let ledger_for_drive = Arc::clone(&ledger);
-    let deps_for_thread = Arc::clone(deps_lock);
-    let max_blob_size_bytes = deps.config.max_blob_size_bytes;
-    // Every newly verified byte counts toward the fill's funding recovery gate.
-    let gate_for_thread = Arc::clone(gate);
-    // The outer `fetch`-side future owns the drop guard: dropping this future (deadline
-    // expiry / disconnect / shutdown) cancels the token, which the pull thread selects
-    // on to stop the drive.
-    let cancel = CancellationToken::new();
-    let cancel_for_thread = cancel.clone();
-    let _cancel_guard = cancel.drop_guard();
-    // The pull runs on its own thread and runtime, which starts with no span.
-    // Carry the caller's span across so the pull's events stay in its trace.
-    let pull_span = tracing::Span::current();
-    let join = tokio::task::spawn_blocking(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let _entered = pull_span.enter();
-        Ok::<_, std::io::Error>(rt.block_on(async move {
-            let store =
-                CacheStore::new(engine, hash, total_bytes).on_admitted(counting_received(&metrics));
-            // Capture the lane seed before `ctx` moves behind the mutex, so the
-            // on-thread settle can tell whether this stream advanced the watermark.
-            let pool_id = ctx.pool_id;
-            let prior_amount = ctx.prior_amount;
-            let ctx = Arc::new(std::sync::Mutex::new(ctx));
-            // #852: persist the buyer watermark on EVERY exit — clean completion, a
-            // terminal drive error, or a cooperative cancel — from THIS pull thread,
-            // AFTER the `drive` below has fully stopped advancing the shared ledger.
-            let _settle = SettleOnDrop {
-                deps: Arc::clone(&deps_for_thread),
-                provider_addr,
-                pool_id,
-                prior_amount,
-                ledger: Arc::clone(&ledger_for_drive),
-            };
-            let source = PeerSource::new(
-                &endpoint,
-                EndpointAddr::new(pk),
-                Arc::clone(&ctx),
-                Arc::clone(&ledger_for_drive),
-                &stream_domain,
-                provider_addr,
-                NO_NAMESPACE,
-                max_blob_size_bytes,
-                rate_ceiling,
-                deadlines,
-                // A stream on the node's shared connection to the upstream,
-                // whose driver runs on the main runtime.
-                Some(connections),
-            );
-            let source = PrimedSource::new(TimedSource::new(
-                source,
-                Arc::clone(&metrics),
-                Some(attestations),
-            ));
-            // The handshake's pull is the drive's first leg only when that leg is
-            // the whole blob: this node holds none of it.
-            let whole_range = align_range(0, 0, total_bytes).ok();
-            let first = first_leg(&store, &[(0, 0)], u64::MAX, max_blob_size_bytes)
-                .await
-                .ok()
-                .flatten();
-            match whole_range {
-                Some(range) if first.as_ref() == Some(&range) => {
-                    source.prime(hash_bytes, range, header, whole, opened_at);
-                }
-                _ => drop((header, whole)),
-            }
-            let pacer = BudgetPacer::new();
-            // The bytes the store holds before the drive: what it holds after,
-            // less these, is the newly verified bytes the fill's funding
-            // recovery gate counts. Bytes a leg re-delivers to bill them are
-            // already held, so they count nothing.
-            let held_before = held_bytes(&store, total_bytes).await;
-            // Whole blob: offset 0, len `total_bytes`. `drive` derives missing ranges
-            // from the ranged store, so a later pull of the same blob resumes by
-            // re-deriving gaps: no truncate, no rewind buffer. `drive` finalizes the
-            // store when the whole blob is present, so the caller holds no whole-blob
-            // buffer of its own on success.
-            let cancelled;
-            let result = tokio::select! {
-                biased;
-                r = drive(
-                    &store,
-                    &source,
-                    &pacer,
-                    &ctx,
-                    &ledger_for_drive,
-                    hash_bytes,
-                    0,
-                    total_bytes,
-                    None,
-                    None,
-                    None,
-                    // Single-source candidate pull: one lane is the whole pool.
-                    None,
-                ) => {
-                    cancelled = false;
-                    r
-                }
-                () = cancel_for_thread.cancelled() => {
-                    cancelled = true;
-                    Ok(())
-                }
-            };
-            if let (Some(before), Some(after)) =
-                (held_before, held_bytes(&store, total_bytes).await)
-                && after > before
-            {
-                gate_for_thread.record_verified(after - before);
-            }
-            // A primed pull the drive never opened closes now.
-            source.clear();
-            (result, pool_id, cancelled)
-        }))
-    })
-    .await;
-    let elapsed = started.elapsed();
-    // A genuine cooperative cancel (the `fetch` future was dropped) is neither a clean
-    // delivery nor a fault: do not score or classify it. The two THREAD-LEVEL failure
-    // shapes — the blocking task panicked (`JoinError`) or its dedicated runtime failed
-    // to build (`io::Error`, resource exhaustion) — say nothing about the PROVIDER, but
-    // they are OUR fault and must not launder into a clean miss (#1560), so they map to
-    // [`PullMiss::LocalFault`] directly rather than falling through the transport-fault
-    // classifier onto `PullMiss::Clean`.
-    let (result, pool_id, cancelled) = match join {
-        Ok(Ok(triple)) => triple,
-        Ok(Err(err)) => {
-            warn!(error = %err, "node-origin: pull-thread runtime build failed; local fault");
-            return Err(PullMiss::LocalFault);
-        }
-        Err(join_err) => {
-            warn!(%join_err, "node-origin: pull thread panicked; local fault");
-            return Err(PullMiss::LocalFault);
-        }
-    };
-    if cancelled {
-        // The pull was abandoned mid-transfer; the on-thread settle already persisted
-        // the watermark. Nothing to score.
-        return Err(PullMiss::Clean);
-    }
-    match result {
-        Ok(()) => {
-            // Content delivered by this provider for a from-zero whole-blob pull is
-            // `total_bytes`. `paid_wait` is not subtracted here, matching the
-            // gap-driven `run_pull_leg` path (settle waits are rare and the driver
-            // bounds them).
-            // ADR 041: a clean speculative pull debits the source's warming allowance
-            // by the full buy cost (whole MB at the candidate's buy rate).
-            if speculative {
-                deps.config.warming.debit_speculative(
-                    candidate.node_id.into(),
-                    Hash::from_bytes(hash_bytes),
-                    candidate.rate_per_mb.saturating_mul(mb_of(total_bytes)),
-                );
-            }
-            record_outcome(
-                deps,
-                pk,
-                &Outcome::Delivered {
-                    bytes: total_bytes,
-                    elapsed,
-                },
-            );
-            Ok(())
-        }
-        Err(err) => Err(candidate_miss(
-            deps,
-            pk,
-            provider_addr,
-            hash_bytes,
-            pool_id,
-            &err,
-        )),
-    }
-}
-
-/// The miss one candidate's failed pull is, after [`classify_pull_failure`]
-/// scored and metered it. A failure that names no fault of this node and that
-/// refused this node's funding ([`decdn_client::Fault::Unaffordable`]: an
-/// `Unfunded` refusal, a funding voucher rejection, or this node's pool short
-/// of the next voucher) is [`PullMiss::Unfunded`], so the walk's funding
-/// recovery step can ask the candidate again (ADR 003 § Funding recovery).
-fn candidate_miss(
-    deps: &NodeOriginDeps,
-    pk: PublicKey,
-    provider_addr: Address,
-    hash_bytes: [u8; 32],
-    pool_id: B256,
-    err: &anyhow::Error,
-) -> PullMiss {
-    let verdict = classify_pull_failure(deps, pk, provider_addr, hash_bytes, Some(pool_id), err);
-    match PullMiss::for_verdict(verdict) {
-        PullMiss::Clean if decdn_client::classify(err) == decdn_client::Fault::Unaffordable => {
-            PullMiss::Unfunded
-        }
-        miss => miss,
-    }
-}
-
 /// Settles what a pull paid — on EVERY way out of it, including a drop.
 ///
 /// This is a `Drop` guard rather than a pair of calls after the await because the
 /// pull can end without returning, and on that path the money is already gone
-/// (#1145 review). See the comment at its construction in [`pull_from_candidate`]
-/// for which cancellations are reachable and why each one is by design.
+/// (#1145 review). The pull leg's run drops its future on every cancellation:
+/// the serve finished, the client left, or the node shut down.
 ///
 /// It settles the voucher watermark, so the next reuse of this lane signs the
 /// nonce the upstream actually committed to (#852) — just as real on a cancelled
@@ -3263,9 +2317,8 @@ impl Drop for SettleOnDrop {
 /// have advanced the upstream's accepted-voucher watermark. Skipping this lets
 /// the lane re-sign a stale voucher on its next reuse and be rejected. The
 /// bytes are already paid for, so a persist failure must not fail the pull;
-/// surface it loudly instead (it breaks the next reuse). Both the buffered
-/// [`pull_from_candidate`] and the window-paced pull leg reach it via
-/// [`SettleOnDrop`].
+/// surface it loudly instead (it breaks the next reuse). The pull leg reaches
+/// it via [`SettleOnDrop`].
 fn persist_buyer_progress(
     deps: &NodeOriginDeps,
     provider_addr: Address,
@@ -3835,7 +2888,7 @@ fn record_backpressure_exhausted(
 }
 
 /// Classify a failed pull and fold the appropriate (or no) reputation outcome,
-/// shared by the buffered and window-paced paths (#856). Buyer-side faults are
+/// for the pull leg's handshakes and runs (#856). Buyer-side faults are
 /// exonerated (don't tar the provider); a refusal is exonerated too (#1144 — a
 /// peer that answers is reachable, whatever it answers); a transport-level
 /// rate-limit shed is exonerated the same way (#1986); a hash mismatch is

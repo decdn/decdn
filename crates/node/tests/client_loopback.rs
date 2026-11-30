@@ -886,8 +886,7 @@ async fn restarted_sub_chunk_transfer(earlier: u64) -> anyhow::Result<()> {
 }
 
 /// One served stream timed its first frame, in the `class` sibling (`hit` or
-/// `miss`) and not the other. A buffered fill serves a miss through the
-/// cache-hit delivery loop, and must still record as a miss.
+/// `miss`) and not the other.
 fn assert_first_byte_class(metrics: &Metrics, class: &str) -> anyhow::Result<()> {
     let encoded = metrics.encode()?;
     for sibling in ["hit", "miss"] {
@@ -6135,7 +6134,7 @@ async fn drained_pool_stops_a_paid_serve_miss_stream() -> anyhow::Result<()> {
     // 16 MiB = 16 intervals, so the decisive boundary is `!done` and the re-check
     // runs there.
     let payload = vec![0xC4u8; 16 * 1024 * 1024];
-    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
+    let (cache, hash, _cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
 
     let signer = Arc::new(PrivateKeySigner::random());
@@ -6222,16 +6221,10 @@ async fn drained_pool_stops_a_paid_serve_miss_stream() -> anyhow::Result<()> {
         counter(&metrics, "decdn_serve_stream_midstream_pool_closed_total")? == 0,
         "a drained pool is not counted as a closed one"
     );
-    // The own-origin spine served the miss: its tier counter fired once, and
-    // the buffered populate never pulled the whole blob.
+    // The own-origin spine served the miss: its tier counter fired once.
     anyhow::ensure!(
         counter(&metrics, "decdn_local_outboard_serves_total")? == 1,
         "the miss must route through the own-origin spine"
-    );
-    anyhow::ensure!(
-        cache_metrics.origin_fetches.get() == 0,
-        "the buffered populate must not run, got {} origin fetches",
-        cache_metrics.origin_fetches.get()
     );
 
     conn.close(0u32.into(), b"done");
@@ -6395,33 +6388,22 @@ fn closing_pool_view() -> (
 }
 
 /// Assert the serve-miss stream ran through the own-origin spine.
-fn assert_own_origin_spine(metrics: &Metrics, cache_metrics: &CacheMetrics) -> anyhow::Result<()> {
+fn assert_own_origin_spine(metrics: &Metrics) -> anyhow::Result<()> {
     anyhow::ensure!(
         counter(metrics, "decdn_local_outboard_serves_total")? == 1,
         "the miss must route through the own-origin spine"
-    );
-    anyhow::ensure!(
-        cache_metrics.origin_fetches.get() == 0,
-        "the buffered populate must not run, got {} origin fetches",
-        cache_metrics.origin_fetches.get()
     );
     Ok(())
 }
 
 /// Assert the node served `payload` from a cold cache by reading its own
-/// origin once through the own-origin spine: the outboard and every data byte,
-/// and no buffered populate.
+/// origin once through the own-origin spine: the outboard and every data byte.
 fn assert_one_own_origin_read(cache_metrics: &CacheMetrics, payload: &[u8]) -> anyhow::Result<()> {
     let want = support::own_origin_egress(payload)?;
     anyhow::ensure!(
         cache_metrics.pull_through_bytes.get() == want,
         "expected one own-origin read of {want} bytes, got {}",
         cache_metrics.pull_through_bytes.get()
-    );
-    anyhow::ensure!(
-        cache_metrics.origin_fetches.get() == 0,
-        "the buffered populate must not run, got {} origin fetches",
-        cache_metrics.origin_fetches.get()
     );
     Ok(())
 }
@@ -6468,12 +6450,12 @@ async fn forgotten_signer_stops_a_cache_hit_stream_as_pool_closed() -> anyhow::R
 #[tokio::test(flavor = "multi_thread")]
 async fn forgotten_pool_stops_a_serve_miss_stream() -> anyhow::Result<()> {
     let payload = vec![0xC6u8; 16 * 1024 * 1024];
-    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
+    let (cache, hash, _cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let signer = Arc::new(PrivateKeySigner::random());
     let metrics =
         closed_pool_stops_the_stream(cache, hash, signer, forgotten_pool_view(), || {}).await?;
-    assert_own_origin_spine(&metrics, &cache_metrics)
+    assert_own_origin_spine(&metrics)
 }
 
 /// The owner calls `initiateClose` under a live cache-hit stream: the `deliver`
@@ -6497,7 +6479,7 @@ async fn closing_pool_stops_a_cache_hit_stream() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_pool_stops_a_serve_miss_stream() -> anyhow::Result<()> {
     let payload = vec![0xC8u8; 16 * 1024 * 1024];
-    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
+    let (cache, hash, _cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let signer = Arc::new(PrivateKeySigner::random());
     let (view, closing) = closing_pool_view();
@@ -6505,7 +6487,7 @@ async fn closing_pool_stops_a_serve_miss_stream() -> anyhow::Result<()> {
         closing.store(true, std::sync::atomic::Ordering::Relaxed);
     })
     .await?;
-    assert_own_origin_spine(&metrics, &cache_metrics)
+    assert_own_origin_spine(&metrics)
 }
 
 /// A slow payer pays a sliver of the owed chunk after the pool turns
@@ -6528,14 +6510,14 @@ async fn closing_pool_stops_a_slow_payers_cache_hit_batch_between_proofs() -> an
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_pool_stops_a_slow_payers_serve_miss_batch_between_proofs() -> anyhow::Result<()> {
     let payload = vec![0xCCu8; 16 * 1024 * 1024];
-    let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
+    let (cache, hash, _cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let signer = Arc::new(PrivateKeySigner::random());
     let (view, closing) = closing_pool_view();
     let close = || closing.store(true, std::sync::atomic::Ordering::Relaxed);
     let metrics =
         closed_pool_stops_the_stream_after(cache, hash, signer, view, close, SLIVER_BYTES).await?;
-    assert_own_origin_spine(&metrics, &cache_metrics)
+    assert_own_origin_spine(&metrics)
 }
 
 /// #2664: a mid-stream `PoolExhausted` follows proofs the node accepted, and
@@ -9823,7 +9805,7 @@ async fn origin_only_node_declines_a_foreign_hash() -> anyhow::Result<()> {
 
     // Declined BEFORE any origin egress / discovery.
     anyhow::ensure!(
-        cache_metrics.pull_through_bytes.get() == 0 && cache_metrics.origin_fetches.get() == 0,
+        cache_metrics.pull_through_bytes.get() == 0,
         "foreign decline must not read the origin, got {} bytes",
         cache_metrics.pull_through_bytes.get()
     );
@@ -10196,7 +10178,7 @@ async fn unbound_client_fetch_is_refused_on_origin_only_blob() -> anyhow::Result
     // front upstream/origin work. Prove the gate refused BEFORE any origin
     // egress, not that it read the origin and then refused.
     anyhow::ensure!(
-        cache_metrics.pull_through_bytes.get() == 0 && cache_metrics.origin_fetches.get() == 0,
+        cache_metrics.pull_through_bytes.get() == 0,
         "unbound request must not read the origin, got {} bytes",
         cache_metrics.pull_through_bytes.get()
     );
@@ -10347,7 +10329,7 @@ async fn own_origin_absence_is_clean_cache_miss() -> anyhow::Result<()> {
     // request falls through to a clean refusal because node→node is off, the
     // only further tier.
     anyhow::ensure!(
-        cache_metrics.pull_through_bytes.get() == 0 && cache_metrics.origin_fetches.get() == 0,
+        cache_metrics.pull_through_bytes.get() == 0,
         "an origin with no size for the blob is not read from, got {} bytes",
         cache_metrics.pull_through_bytes.get()
     );
@@ -10438,7 +10420,7 @@ async fn a_miss_with_no_pull_through_refuses_on_a_throttled_line() -> anyhow::Re
     }
     // No fill tier ran: the own origin was never read.
     anyhow::ensure!(
-        cache_metrics.pull_through_bytes.get() == 0 && cache_metrics.origin_fetches.get() == 0,
+        cache_metrics.pull_through_bytes.get() == 0,
         "an unbound request must not read the own origin, got {} bytes",
         cache_metrics.pull_through_bytes.get()
     );
@@ -10520,9 +10502,8 @@ async fn lane_registered_mid_request_skips_the_own_origin_spine() -> anyhow::Res
         "precondition: the armed lane must be registered mid-request"
     );
     anyhow::ensure!(
-        cache_metrics.origin_fetches.get() == 0 && cache_metrics.pull_through_bytes.get() == 0,
-        "no fill tier may run for the request, got {} buffered fetches and {} origin bytes",
-        cache_metrics.origin_fetches.get(),
+        cache_metrics.pull_through_bytes.get() == 0,
+        "no fill tier may run for the request, got {} origin bytes",
         cache_metrics.pull_through_bytes.get()
     );
     anyhow::ensure!(
@@ -10691,15 +10672,12 @@ fn assert_one_miss_line(
 /// fault. A fault is NOT an absence: the blob may well exist and be servable
 /// once the origin recovers (#1129).
 ///
-/// With `OriginKind::Http` it is the operator's own backend, and its
-/// `{H}.sizeproof` read fails, so `CacheEngine::origin_presence` answers
-/// `Fault`. With `OriginKind::Peer` it is the buffered node-to-node tier's
-/// origin: it states no size proof (the presence read answers `Absent`) and its
-/// blob fetch fails. `hits` counts the failed reads.
+/// It is the operator's own HTTP backend, and its `{H}.sizeproof` read fails,
+/// so `CacheEngine::origin_presence` answers `Fault`. `hits` counts the failed
+/// reads.
 #[derive(Debug)]
 struct FailingOrigin {
     hits: Arc<std::sync::atomic::AtomicUsize>,
-    kind: decdn_cache::OriginKind,
 }
 
 impl FailingOrigin {
@@ -10724,44 +10702,19 @@ impl decdn_cache::Origin for FailingOrigin {
                 + '_,
         >,
     > {
-        let result = if self.kind == decdn_cache::OriginKind::Peer {
-            Ok(None)
-        } else {
-            Err(self.outage())
-        };
-        Box::pin(async move { result })
-    }
-
-    fn fetch(
-        &self,
-        _hash: decdn_cache::Hash,
-        _max_bytes: u64,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<decdn_cache::origin::OriginFetch, decdn_cache::OriginPullError>,
-                > + Send
-                + '_,
-        >,
-    > {
-        let result = if self.kind == decdn_cache::OriginKind::Peer {
-            Err(self.outage())
-        } else {
-            Ok(decdn_cache::origin::OriginFetch::NotFound)
-        };
+        let result = Err(self.outage());
         Box::pin(async move { result })
     }
 
     fn kind(&self) -> decdn_cache::OriginKind {
-        self.kind
+        decdn_cache::OriginKind::Http
     }
 }
 
-/// A cache whose sole configured origin is a [`FailingOrigin`] of `kind`. The
-/// local store starts empty, so a serve request is a miss that meets the fault.
+/// A cache whose sole configured origin is a [`FailingOrigin`]. The local
+/// store starts empty, so a serve request is a miss that meets the fault.
 async fn empty_cache_with_failing_origin(
     payload: &[u8],
-    kind: decdn_cache::OriginKind,
 ) -> anyhow::Result<(
     CacheEngine,
     decdn_cache::Hash,
@@ -10773,7 +10726,6 @@ async fn empty_cache_with_failing_origin(
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let origin = Arc::new(FailingOrigin {
         hits: Arc::clone(&hits),
-        kind,
     });
     let cache = CacheEngine::open_full(
         cache_dir.path(),
@@ -10801,8 +10753,7 @@ async fn empty_cache_with_failing_origin(
 #[tokio::test(flavor = "multi_thread")]
 async fn own_origin_fault_is_internal_error_not_signed_not_found() -> anyhow::Result<()> {
     let payload = vec![0x7Eu8; 64 * 1024];
-    let (cache, hash, origin_hits, _cache_tmp) =
-        empty_cache_with_failing_origin(&payload, decdn_cache::OriginKind::Http).await?;
+    let (cache, hash, origin_hits, _cache_tmp) = empty_cache_with_failing_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
     let (target, server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::None).await?;
@@ -10863,8 +10814,7 @@ async fn own_origin_fault_is_internal_error_not_signed_not_found() -> anyhow::Re
 async fn own_origin_fault_survives_fallthrough_to_the_window_tier() -> anyhow::Result<()> {
     let spans = support::capture_spans();
     let payload = vec![0x3Du8; 64 * 1024];
-    let (cache, hash, origin_hits, _cache_tmp) =
-        empty_cache_with_failing_origin(&payload, decdn_cache::OriginKind::Http).await?;
+    let (cache, hash, origin_hits, _cache_tmp) = empty_cache_with_failing_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
     let (target, server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::Window).await?;
@@ -14361,10 +14311,6 @@ async fn an_open_on_an_origin_held_blob_answers_full_coverage_and_fills_nothing(
     anyhow::ensure!(
         cache.in_flight_total(hash).is_none() && !cache.has(hash).await?,
         "an open that waits for its first proof starts no fill"
-    );
-    anyhow::ensure!(
-        cache_metrics.origin_fetches.get() == 0,
-        "an open fetches no origin object"
     );
     anyhow::ensure!(
         cache_metrics.pull_through_bytes.get() == 0,

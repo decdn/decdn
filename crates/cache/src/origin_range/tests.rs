@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::error::OriginPullError;
-use crate::origin::{OriginFetch, OutboardFetch};
+use crate::origin::OutboardFetch;
 use crate::range_pull::align_range;
 use std::assert_matches;
 
@@ -38,14 +38,6 @@ struct MemOrigin {
 impl Origin for MemOrigin {
     fn kind(&self) -> OriginKind {
         OriginKind::Http
-    }
-
-    fn fetch(
-        &self,
-        _hash: Hash,
-        _max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async { Ok(OriginFetch::NotFound) })
     }
 
     fn fetch_outboard(

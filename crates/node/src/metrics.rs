@@ -39,8 +39,8 @@ const OPEN_COLLECTION_BUCKETS: [f64; 9] = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.
 
 /// Bucket upper bounds shared by the time-to-first-byte histograms. A cache hit
 /// resolves in the low buckets. A serve miss includes discovery and an upstream
-/// fill — the whole blob, on a buffered fill — and a pull leg includes its open
-/// and a stall window, so the top bucket reaches past the outer pull deadline at
+/// fill, and a pull leg includes its open and a stall window, so the top bucket
+/// reaches past the outer pull deadline at
 /// the default timeouts (`selection::outer_pull_deadline`). A value in `+Inf`
 /// alone pins `histogram_quantile` at the top finite bound.
 const FIRST_BYTE_BUCKETS: [f64; 15] = [
@@ -1491,12 +1491,10 @@ pub struct DecdnMetrics {
     /// the availability gate classed as a miss — the same window as
     /// `serve_first_byte_hit_seconds`, which here also covers the upstream or
     /// origin fill that produces the first frame. A pull-through miss runs
-    /// funding admission and discovery before it answers. An own-origin serve
-    /// answers first and admits at the payer's first proof, as a hit does, and
-    /// the clock leaves its wait for that proof out. A
-    /// window-paced fill streams its first frame early; a buffered fill
-    /// completes the whole blob first, so on that tier the value grows with
-    /// blob size.
+    /// discovery and the upstream handshake before it answers. Every miss
+    /// admits at the payer's first proof, as a hit does, and the clock leaves
+    /// its wait for that proof out. The window-paced fill streams its first
+    /// frame early.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub serve_first_byte_miss_seconds: Histogram,
     /// `decdn_serve_admission_seconds`: the first phase of a paid serve's time
@@ -1533,11 +1531,8 @@ pub struct DecdnMetrics {
     pub serve_response_hit_seconds: Histogram,
     /// `decdn_serve_response_miss_seconds`: the response phase of a paid miss,
     /// from the tier pick to the signed `StreamResponse` written. It covers the
-    /// own-origin size and range probes. On a pull-through miss it also covers
-    /// the load-shed admit, the funding gates with their chain reads, the
-    /// pre-spend deposit gate and, on a node-to-node fill, the upstream
-    /// discovery, pool open and handshake. A buffered fill imports the whole
-    /// blob in this phase.
+    /// own-origin size and range probes. On a node-to-node fill it also covers
+    /// the upstream discovery, pool open and handshake.
     #[default(Histogram::new(FIRST_BYTE_BUCKETS.to_vec()))]
     pub serve_response_miss_seconds: Histogram,
     /// `decdn_serve_first_frame_hit_seconds`: the first-frame phase of a paid

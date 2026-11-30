@@ -586,40 +586,6 @@ counts; see
    service is bounded by what a deposit funds, which is exactly what this refusal
    is enforcing.
 
-## Cache coalescing mutex poisoned
-
-**Symptoms:** none that a user would notice. This is a latent-bug report, not a
-degradation — the node keeps coalescing correctly.
-
-**Detect:** `DecdnCacheInflightMutexPoisoned` fires on
-`decdn_cache_inflight_mutex_poisoned_total > 0`, alongside a single
-`inflight coalescing mutex poisoned` line at `ERROR`. The log is latched to one
-line per process; the counter carries the true count of poisonings (the engine
-clears the poison each time, so it counts incidents, not requests that followed
-one).
-
-**What it means:** some task panicked while holding the cache's in-flight
-fill-coalescing map. The workspace anti-panic policy (`unwrap`/`expect`/`panic`
-denied by clippy) means no production path is supposed to be able to do this, so
-**any** nonzero value is a bug worth filing with the surrounding logs — not a
-threshold to tune. The engine recovers the guard and coalescing survives, so
-there is no operator action beyond reporting it.
-
-**Why it is metered at all:** before #1517 the node discarded the poison and
-fell through to an uncoalesced direct pull. Because nothing cleared the poison, and a
-`std::sync::Mutex` stays poisoned until something does, one panic permanently
-turned every concurrent request for a missing blob into its own origin fetch — unbounded
-egress on a metered `http`/`s3` origin, and duplicate USDC vouchers upstream on
-a node-to-node pull. The only symptom was
-`decdn_cache_pull_through_bytes_total` climbing faster than request volume.
-
-**Remediate:** nothing operational — **do not restart**. The engine calls
-`Mutex::clear_poison` after recovering the guard, so the mutex is already
-healthy and coalescing never stopped. File the panic with the surrounding logs.
-The counter does not reset without a restart, which is deliberate: the evidence
-should outlive the incident. Alert on `> 0` rather than `rate()` for the same
-reason.
-
 ## Active-staker set repair not running
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and

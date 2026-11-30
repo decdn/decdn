@@ -1,6 +1,5 @@
 use super::*;
 use decdn_protocol::{Coverage, VoucherRejectReason};
-use std::assert_matches;
 
 /// An unprovisioned origin knows no staker set, so it holds no requester to be
 /// an active staker; its pull leg finds no candidate and misses cleanly.
@@ -190,10 +189,6 @@ fn an_unfundable_wallet_is_funding_needed_and_answers_not_found() {
         .context(OpenReported)
         .context(LocalPullFault);
     assert_eq!(classify_pool_open_arm(&err), PoolOpenArm::FundingNeeded);
-    assert_matches!(
-        miss_answer(PullMiss::FundingNeeded),
-        Ok(OriginFetch::NotFound)
-    );
     assert_eq!(
         PullMiss::Clean.or(PullMiss::FundingNeeded),
         PullMiss::FundingNeeded
@@ -226,15 +221,17 @@ fn an_unmarked_failure_is_the_residual() {
     assert_eq!(classify_pool_open_arm(&err), PoolOpenArm::Residual);
 }
 
-/// An unprovisioned `NodeOrigin` is a clean miss for any hash, so wiring it
-/// into the engine chain before its dependencies exist (or with the feature
-/// off) never disturbs the existing miss behaviour.
+/// An unprovisioned `NodeOrigin`'s pull leg is a clean miss for any hash, so a
+/// serve miss before its dependencies exist answers `NotFound`.
 #[tokio::test]
-async fn unprovisioned_fetch_is_not_found() {
+async fn an_unprovisioned_pull_leg_is_a_clean_miss() {
     let origin = NodeOrigin::new();
-    let got = origin.fetch(Hash::new(b"anything"), 1 << 20).await.unwrap();
-    assert_matches!(got, OriginFetch::NotFound);
-    assert_eq!(origin.kind(), OriginKind::Peer);
+    let got = origin
+        .open_pull_leg(Hash::new(b"anything"), U256::ZERO, None, [0u8; 32])
+        .await
+        .err()
+        .map(|leg| leg.miss);
+    assert_eq!(got, Some(PullMiss::Clean));
 }
 
 #[test]
@@ -244,7 +241,7 @@ fn ms_to_u32_saturates_and_floors() {
     assert_eq!(ms_to_u32(f64::from(u32::MAX) + 1.0), u32::MAX);
 }
 
-/// The whole #857 fix hinges on `pull_from_candidate` recovering the buyer-side
+/// The whole #857 fix hinges on the pull leg recovering the buyer-side
 /// sentinels via `downcast_ref` after they round-trip through `anyhow::Error`
 /// (the timeout path even double-wraps via `??`). Pin that contract at the
 /// boundary — using the SAME `downcast_ref` call production uses — so a future
@@ -581,11 +578,9 @@ fn only_our_own_fault_may_withhold_a_not_found() {
 /// ceiling by probing for the wire difference).
 #[test]
 fn below_margin_is_wire_identical_to_clean() {
-    assert_matches!(miss_answer(PullMiss::Clean), Ok(OriginFetch::NotFound));
-    assert_matches!(
-        miss_answer(PullMiss::BelowMargin),
-        Ok(OriginFetch::NotFound)
-    );
+    // The serve miss answers `InternalError` only for a local fault.
+    assert!(!PullMiss::Clean.is_local_fault());
+    assert!(!PullMiss::BelowMargin.is_local_fault());
 }
 
 /// A [`PullMiss::BelowMargin`] never masks, and is never masked by, a

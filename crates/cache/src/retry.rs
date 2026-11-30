@@ -6,32 +6,6 @@
 //! module only decides *how many* transient retries to run and *how long*
 //! to sleep between them. `ReadGuard` runs each read of an origin's ranged
 //! objects under the origin's circuit breaker, this retry loop and a deadline.
-//!
-//! ## Coalescing interaction and the retry-amplification bound (#1615)
-//!
-//! [`crate::CacheEngine::populate`] coalesces concurrent misses for the same hash
-//! through a single owner task (#305). The retry loop runs *inside* that owner;
-//! waiters block on the shared `Notify` until the owner either succeeds or
-//! exhausts. After an owner exhausts, one waiter re-elects itself as the next
-//! owner and runs its own full retry budget — so, taken alone, a burst of `N`
-//! concurrent waiters on a down origin could drive up to `N` *sequential* full
-//! retry budgets.
-//!
-//! That amplification is bounded, but by the per-origin circuit-breaker
-//! ([`crate::circuit_breaker`], #963) rather than by anything in this module.
-//! Each budget-exhaustion against a down origin records one `Unavailable`
-//! outcome; after `failure_threshold` consecutive exhaustions the breaker
-//! trips OPEN and every later waiter short-circuits *before* the retry loop
-//! runs. The worst case is therefore `failure_threshold` full budgets per
-//! origin per cooldown window — a constant, independent of `N`. The
-//! integration test `coalesced_owner_exhaustion_bounded_by_circuit_breaker`
-//! pins this, and also pins the O(`N`) fallback that returns when an operator
-//! disables the breaker.
-//!
-//! A tighter per-hash bound — the owner's failure *shared* to all waiters so
-//! not even `failure_threshold` budgets run — is deliberately NOT implemented.
-//! The circuit-breaker already sheds the outage load, so a shared budget is
-//! not worth its risk on this hot, cancellation-sensitive path.
 
 use std::future::Future;
 use std::sync::Arc;

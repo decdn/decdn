@@ -429,7 +429,7 @@ async fn build_cache_constructs_s3_origin_for_default_chain() {
     // Construction must succeed end-to-end. A failure here means the
     // resolver-to-runtime conversion regressed or the SDK's lazy-
     // connect contract changed (and we'd be doing I/O at startup).
-    let _engine = build_cache(&cfg, metrics_handle, None)
+    let _engine = build_cache(&cfg, metrics_handle)
         .await
         .expect("S3 origin must construct without I/O");
 }
@@ -457,7 +457,7 @@ async fn build_cache_constructs_s3_origin_for_static_credentials() {
     let (_tmp, cfg) = cfg_with_origin(Some(ResolvedOrigin::S3(s3)));
     let metrics_handle = Arc::new(metrics::Metrics::new());
 
-    let _engine = build_cache(&cfg, metrics_handle, None)
+    let _engine = build_cache(&cfg, metrics_handle)
         .await
         .expect("S3 origin with static credentials must construct without I/O");
 }
@@ -471,7 +471,7 @@ async fn build_cache_wires_the_origin_read_budget() {
     let (_tmp, mut cfg) = cfg_with_origin(None);
     cfg.cache.node_pull_stall_window_sec = 7;
     cfg.cache.node_pull_min_throughput_bps = 12_345;
-    let cache = build_cache(&cfg, Arc::new(metrics::Metrics::new()), None)
+    let cache = build_cache(&cfg, Arc::new(metrics::Metrics::new()))
         .await
         .expect("cache must construct");
     assert_eq!(
@@ -481,7 +481,7 @@ async fn build_cache_wires_the_origin_read_budget() {
 
     let (_tmp, mut cfg) = cfg_with_origin(None);
     cfg.cache.node_pull_min_throughput_bps = 0;
-    let cache = build_cache(&cfg, Arc::new(metrics::Metrics::new()), None)
+    let cache = build_cache(&cfg, Arc::new(metrics::Metrics::new()))
         .await
         .expect("cache must construct");
     assert_eq!(cache.origin_read_budget_parts(), None);
@@ -508,7 +508,7 @@ async fn margin_policy_builds_estimator_without_tinylfu_cache_policy() {
     cfg.cache.serve_economics.policy = "margin".to_string();
 
     let metrics_handle = Arc::new(metrics::Metrics::new());
-    let cache = build_cache(&cfg, metrics_handle, None)
+    let cache = build_cache(&cfg, metrics_handle)
         .await
         .expect("cache must construct");
     assert!(

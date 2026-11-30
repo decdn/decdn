@@ -1019,7 +1019,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # pinned_hashes = []                       # blob hashes (hex) exempted from LRU eviction (#276)
 # user_agent = "decdn-node/<version>"      # User-Agent on HTTP origin pull-through (#435); default embeds the crate version
 # Pull-through origin (singular). Mutually exclusive with the plural [[cache.origins]] form below.
-# Empty => no pull-through; cache misses return NoOrigin.
+# Empty => no origin; the node serves only cached content.
 # [cache.origin]
 # kind = "http"
 # url = "https://origin.example/"

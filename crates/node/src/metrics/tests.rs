@@ -565,10 +565,7 @@ fn cache_metrics_counters_start_at_zero() {
     let metrics = Metrics::new();
     let text = metrics.encode().unwrap();
     for name in [
-        "decdn_cache_origin_fetches_total",
         "decdn_cache_origin_retry_exhausted_total",
-        "decdn_cache_origin_fallback_total",
-        "decdn_cache_misses_total",
         "decdn_cache_pull_through_bytes_total",
         // GC counters (#518). The Rust struct fields are `gc_runs`
         // / `gc_bytes_reclaimed`; the OpenMetrics encoder appends
@@ -605,11 +602,6 @@ fn cache_metrics_counters_start_at_zero() {
         // Best-effort tag-deletion failures. The array is hand-maintained, so
         // a new `CacheMetrics` field is covered only if someone adds it.
         "decdn_cache_tag_drop_failures_total",
-        // In-flight coalescing mutex poison (#1517). The struct field is
-        // `inflight_mutex_poisoned`. Any nonzero value is a bug report, so
-        // the series must exist from a fresh registry — an operator has to
-        // be able to alert on `> 0` before it has ever fired.
-        "decdn_cache_inflight_mutex_poisoned_total",
         // Origin-rescan probe faults. The struct field is
         // `origin_probe_failures`. The announce set shrinks silently
         // without it, so an operator has to be able to alert on `> 0`
@@ -1065,7 +1057,6 @@ async fn engine_bumps_surface_in_openmetrics_output() {
     use std::sync::Arc;
 
     use decdn_cache::{CacheEngine, PinnedHashes, RetryPolicy};
-    use iroh_blobs::Hash;
 
     let metrics = Arc::new(Metrics::new());
     let cache_handle = metrics.cache_metrics();
@@ -1083,22 +1074,21 @@ async fn engine_bumps_surface_in_openmetrics_output() {
     .await
     .unwrap();
 
-    // One miss (no origin to fill from); a held blob's fill is no miss.
-    let _ = engine.populate(Hash::new(b"absent")).await;
+    // One operator evict of a held blob; nothing is read from an origin.
     let held = engine
         .insert_blob(b"hello /metrics integration".to_vec())
         .await
         .unwrap();
-    engine.populate(held).await.unwrap();
+    engine.evict(held).await.unwrap();
 
     let text = metrics.encode().unwrap();
     for (name, expected) in [
-        ("decdn_cache_misses_total", 1u64),
+        ("decdn_cache_evicted_operator_total", 1u64),
         ("decdn_cache_pull_through_bytes_total", 0),
     ] {
         assert!(
             has_metric_line(&text, name, expected),
-            "counter {name} should report {expected} after one miss:\n{text}"
+            "counter {name} should report {expected} after one evict:\n{text}"
         );
     }
 }
@@ -1201,10 +1191,7 @@ fn cache_metrics_handle_shares_atomic_with_registered_group() {
     // appearing in the scrape output.
     let metrics = Metrics::new();
     let handle = metrics.cache_metrics();
-    handle.origin_fetches.inc();
     handle.origin_retry_exhausted.inc();
-    handle.origin_fallback.inc();
-    handle.misses.inc();
     handle.pull_through_bytes.inc_by(2048);
     // GC counters (#518). The struct fields are `gc_runs` /
     // `gc_bytes_reclaimed`; bumping them here and asserting the
@@ -1214,9 +1201,7 @@ fn cache_metrics_handle_shares_atomic_with_registered_group() {
     handle.gc_bytes_reclaimed.inc_by(4096);
     let text = metrics.encode().unwrap();
     for (name, expected) in [
-        ("decdn_cache_origin_fetches_total", 1u64),
-        ("decdn_cache_origin_retry_exhausted_total", 1),
-        ("decdn_cache_misses_total", 1),
+        ("decdn_cache_origin_retry_exhausted_total", 1u64),
         ("decdn_cache_pull_through_bytes_total", 2048),
         ("decdn_cache_gc_runs_total", 1),
         ("decdn_cache_gc_bytes_reclaimed_total", 4096),
