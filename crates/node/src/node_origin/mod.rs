@@ -1495,6 +1495,11 @@ impl OpenStreams {
         HeldOpen(self.0.remove(node_id))
     }
 
+    /// Whether a served open on `node_id` is held.
+    fn holds(&self, node_id: &[u8; 32]) -> bool {
+        self.0.contains_key(node_id)
+    }
+
     /// Cancel every stream still held.
     pub(super) fn cancel_all(&mut self) {
         for (_, stream) in self.0.drain() {
@@ -1584,8 +1589,10 @@ struct Gathered {
 
 /// Open up to `open_fanout` providers with voucher-less `cdn/client/v1`
 /// streams of `spec`, build a [`Candidate`] for each that answers as a holder,
-/// and rank them by the combined reputation-weighted selection score. `tally`
-/// receives what the rounds saw.
+/// and order them as each answer arrived decides ([`lead_then_rank`]): the
+/// first holder that served the span leads, because the pull pays on its
+/// stream at once, and the combined reputation-weighted selection score orders
+/// the rest. `tally` receives what the rounds saw.
 ///
 /// `assigned` names the peers known to be the hash's assigned origins: the
 /// attested origins and the origin directory's. An assigned origin that
@@ -1679,7 +1686,7 @@ async fn open_and_rank(
     } = gathered;
     tally.holders = count_u16(candidates.len());
     tally.spans = coverage_spans(hash_bytes, &candidates);
-    let ranked = rank(candidates);
+    let ranked = lead_then_rank(candidates, |c| streams.holds(&c.node_id));
     cache_holders(deps, target, &ranked);
     Discovery {
         ranked,
@@ -1692,8 +1699,9 @@ async fn open_and_rank(
 fn cache_holders(deps: &NodeOriginDeps, target: DhtHash, ranked: &[Candidate]) {
     // ADR 001 §Candidate cache: retain the top 10 by selection score, so a
     // repeat miss for this hash inside the TTL skips the lookup and the
-    // discovery fan-out. `insert` does the truncation; `ranked` is already in
-    // selection order, which is the ordering that claim depends on.
+    // discovery fan-out. `insert` does the truncation; `ranked` is the first
+    // served answer and then selection order, and a hit ranks the entry again
+    // by score (`cached_candidates`), since it holds no stream to pay on.
     //
     // The triple plus the answer's UNSIGNED coverage and proven size is stored
     // — never the signed `StreamResponse` (its `operator_sig` is another node's
@@ -1923,6 +1931,21 @@ fn rank(candidates: Vec<Candidate>) -> Vec<Candidate> {
         .into_iter()
         .map(|r| r.candidate)
         .collect()
+}
+
+/// `candidates`, in answer order, as the order a pull takes them: the first
+/// that `served` accepts (an answer whose stream the pull pays on at once)
+/// leads, and the ADR 001 selection score orders the rest, which wait for
+/// the lane ([`rank`]). With no served answer, the score orders them all.
+pub(super) fn lead_then_rank(
+    mut candidates: Vec<Candidate>,
+    served: impl Fn(&Candidate) -> bool,
+) -> Vec<Candidate> {
+    let Some(lead) = candidates.iter().position(served) else {
+        return rank(candidates);
+    };
+    let lead = candidates.remove(lead);
+    std::iter::once(lead).chain(rank(candidates)).collect()
 }
 
 /// One discovery open of `spec` on `pk`, its answer's `operator_sig` recovering to

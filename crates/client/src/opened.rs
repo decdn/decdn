@@ -24,7 +24,7 @@ use iroh::EndpointAddr;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 
 use crate::connection::ConnOwner;
-use crate::path_rtt::{DIRECT_PATH_GRACE, PathRtt, path_rtt};
+use crate::path_rtt::{PathRtt, path_rtt};
 use crate::{
     BlobTooLarge, ConnSource, Connections, PoolContext, PoolLedger, ProvenSize, PullDeadlines,
     PullTimeout, RateCeiling, StreamMeter, UpstreamPull, UpstreamPullHeader, UpstreamRefused,
@@ -74,8 +74,8 @@ pub struct OpenedStream {
     /// The key the request bound: the lane signer every voucher on the
     /// stream must sign under.
     pub(crate) signer: Address,
-    /// The connection's path RTT, measured after the answer by a discovery
-    /// open; `None` for a pull's open, which does not wait for it.
+    /// The connection's path RTT as the answer arrived, read by a discovery
+    /// open; `None` for a pull's open, which does not read it.
     pub(crate) rtt: Option<PathRtt>,
     /// When the answer arrived.
     pub(crate) answered_at: tokio::time::Instant,
@@ -150,6 +150,12 @@ impl OpenedStream {
     #[must_use]
     pub fn rtt(&self) -> Option<(f64, bool)> {
         self.rtt.map(|rtt| (rtt.ms(), rtt.direct))
+    }
+
+    /// The connection the stream runs on, kept after the stream ends so a
+    /// caller can read its path RTT later ([`path_rtt_ms`]).
+    pub(crate) fn connection(&self) -> Connection {
+        self.conn.clone()
     }
 
     /// When the answer arrived. A node drops a stream that sees no voucher
@@ -381,10 +387,16 @@ pub(crate) struct OpenArgs<'a> {
     pub(crate) pull_through: bool,
 }
 
+/// `conn`'s path RTT in milliseconds now ([`path_rtt`]); `None` for a
+/// connection with no open path.
+pub(crate) fn path_rtt_ms(conn: &Connection) -> Option<f64> {
+    path_rtt(conn).map(PathRtt::ms)
+}
+
 /// Open one stream on `source` and verify its answer ([`verify_response`]).
 /// A verification fault is tagged [`UnverifiedAnswer`] when `tag_unverified`
-/// is set. `measure_rtt` waits after the answer for the connection's path RTT
-/// ([`path_rtt`]).
+/// is set. `measure_rtt` reads the connection's path RTT as the answer
+/// arrives ([`path_rtt`]), with no wait.
 pub(crate) async fn open_answer(
     source: ConnSource<'_>,
     owner: ConnOwner,
@@ -413,11 +425,7 @@ pub(crate) async fn open_answer(
     let payment_pool = crate::payment_pool(&args.ctx.voucher_domain)
         .map_err(|e| e.context(crate::LocalPullFault))?;
     let answered_at = tokio::time::Instant::now();
-    let rtt = if measure_rtt {
-        path_rtt(&conn, DIRECT_PATH_GRACE).await
-    } else {
-        None
-    };
+    let rtt = if measure_rtt { path_rtt(&conn) } else { None };
     Ok(OpenedStream {
         conn,
         owner,
@@ -526,7 +534,7 @@ async fn open_on_warm(
 
 /// Open `hash` on `target` for discovery: one stream on the target's shared
 /// connection in `conns`, its answer verified, and the connection's path RTT
-/// measured after it. No voucher is sent: the caller adopts the stream
+/// read as it arrives. No voucher is sent: the caller adopts the stream
 /// ([`OpenedStream::into_pull`]) or cancels it ([`OpenedStream::cancel`]).
 ///
 /// The request carries `ctx`'s pool, binding and capability like any open,
@@ -535,10 +543,10 @@ async fn open_on_warm(
 /// signed `NotFound` at once and does no upstream work; with it set, the node
 /// runs its miss path and admits the payer before it fills.
 ///
-/// The RTT waits up to 500 ms after the answer for hole punching to select a
-/// direct path, and keeps the selected path's estimate when none comes. It is
-/// the transport's estimate, never the time to the answer, which includes any
-/// work the node did before it answered.
+/// The RTT is the estimate of the path the connection sends on as the answer
+/// arrives, direct or relayed: the answer counts at once. It is the
+/// transport's estimate, never the time to the answer, which includes any work
+/// the node did before it answered.
 ///
 /// `open` bounds the dial, and again the exchange. The node ends the stream
 /// when no voucher follows the answer within its first-voucher deadline

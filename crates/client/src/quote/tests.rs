@@ -152,8 +152,9 @@ fn price_extends_the_sample_to_unsampled_bytes() {
     assert_eq!(got.likely, U256::from(80));
 }
 
-/// The serve order is the pull's: holders by RTT band, then quote, then
-/// nothing else, with one node per operator and none above the ceiling.
+/// The serve order models the pull's: holders nearest RTT first, as their
+/// answers arrive, whatever they quote, with one node per operator and none
+/// above the ceiling.
 #[test]
 fn serve_order_is_holders_by_rtt_within_the_ceiling() {
     let census = census_of(vec![

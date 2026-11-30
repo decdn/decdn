@@ -15317,7 +15317,6 @@ async fn a_discovery_open_past_the_end_asks_for_the_whole_blob() -> anyhow::Resu
             margin_ms: 30.0,
         },
         &stream_domain(),
-        decdn_client::targets::OpenRound::Settle,
     )
     .await?;
     anyhow::ensure!(

@@ -54,7 +54,7 @@ use decdn_client::session::{
     PoolOpen, ProxyWarmingParams, PullSite,
 };
 use decdn_client::targets::{
-    OpenOpts, OpenRound, OpenSpec, ResolveConfigFault, holders_or_none, resolve_target_node,
+    OpenOpts, OpenSpec, ResolveConfigFault, holders_or_none, resolve_target_node,
 };
 use decdn_client::{
     Connections, CredentialSlot, DownloadTarget, Downloader, Holder, LaneLedgers,
@@ -1427,7 +1427,6 @@ pub(crate) async fn fetch_on(
             // and a pinned node is not opened for it.
             let open = OpenOpts {
                 marks: Some(timings),
-                round: OpenRound::Stream,
                 known_size: known_size(&hash, sizes),
                 spec: OpenSpec {
                     conns: connections,

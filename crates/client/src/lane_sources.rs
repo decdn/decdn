@@ -33,7 +33,7 @@ use crate::source::{PrimedSource, SourceFuture, SourceStream};
 use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
-    LateOpens, OpenOpts, OpenOutcome, OpenRound, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
+    Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
     now_secs, pinned_targets, resolve_target_node, spawn_harvest,
 };
 use crate::{
@@ -258,10 +258,14 @@ pub struct LaneSources<'a, P> {
     /// The proven size of the last resolve that gave one
     /// ([`ResolvedTargets::size_hint`]): the fetch's first size.
     size_hint: Mutex<Option<crate::ProvenSize>>,
-    /// The pending opens of the streamed round the holders came from
+    /// The pending opens of the latest round the holders came from
     /// ([`ResolvedTargets::late`]), until [`SourceProvider::arrivals`] takes
     /// them.
     late: Mutex<Option<LateOpens>>,
+    /// Every verified answer of the fetch's rounds, with the connection it
+    /// came on, until the fetch files them in the peer store once its lanes
+    /// have run ([`Self::file_answers`]).
+    answers: Mutex<Vec<Answer>>,
     /// Each provider's rate ceiling in this fetch, keyed by its on-chain
     /// address: its first verified quote, under the fetch's
     /// `max_rate_per_mb`. Every lane built for the provider holds a clone.
@@ -312,6 +316,7 @@ where
             parked: Mutex::new(HashMap::new()),
             size_hint: Mutex::new(None),
             late: Mutex::new(None),
+            answers: Mutex::new(Vec::new()),
             ceilings: Mutex::new(HashMap::new()),
         }
     }
@@ -327,11 +332,11 @@ where
     }
 
     /// The holders `targets` names, indexing each one's node for `connect`.
-    /// A proven size is kept for [`Self::first_claim`], the holders' open
-    /// streams for the first claim to adopt, and a streamed round's pending
-    /// opens for [`SourceProvider::arrivals`]. Each holder's verified quote
-    /// in `targets` is its first quote in the fetch, unless it has one
-    /// ([`RateCeiling`]).
+    /// A proven size is kept for [`Self::first_claim`], the served holders'
+    /// open streams for the first claim to pay on, the round's pending opens
+    /// for [`SourceProvider::arrivals`], and its answers for the peer store
+    /// ([`Self::file_answers`]). Each holder's verified quote in `targets` is
+    /// its first quote in the fetch, unless it has one ([`RateCeiling`]).
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
         if let Some(hint) = targets.size_hint {
             *self
@@ -342,13 +347,18 @@ where
         if let Some(late) = targets.late.take() {
             *self.late.lock().unwrap_or_else(PoisonError::into_inner) = Some(late);
         }
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(targets.answers.iter().cloned());
         let opened = targets.opened.take();
+        let served: std::collections::HashSet<iroh::PublicKey> = opened.keys().copied().collect();
         if !opened.is_empty() {
             self.opened.replace(opened);
         }
         let holders: Vec<Holder> = {
             let mut nodes = self.lock_nodes();
-            holders_from(targets, &mut nodes)
+            holders_from(targets, &served, &mut nodes)
                 .into_iter()
                 .filter(|holder| {
                     let hint = nodes
@@ -735,9 +745,39 @@ where
         Ok((header, PullReader::new(pull), range))
     }
 
+    /// File every answer of the fetch's rounds in the peer store, off the
+    /// fetch's path ([`spawn_harvest`]). The fetch's lanes have run by now,
+    /// so each answer's RTT is its connection's path RTT read now, when the
+    /// paid traffic has had time to select the direct path. An answer whose
+    /// connection has no open path keeps the RTT it arrived with. Each answer
+    /// is filed once. A drop outside a runtime files nothing.
+    fn file_answers(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let answers =
+            std::mem::take(&mut *self.answers.lock().unwrap_or_else(PoisonError::into_inner));
+        if answers.is_empty() {
+            return;
+        }
+        let samples = answers
+            .into_iter()
+            .map(|((node_id, rtt_ms, rate_per_mb), conn)| {
+                let rtt_ms = conn
+                    .as_ref()
+                    .and_then(crate::opened::path_rtt_ms)
+                    .unwrap_or(rtt_ms);
+                (node_id, rtt_ms, rate_per_mb)
+            })
+            .collect();
+        drop(spawn_harvest(&self.deps.site.data_dir, Vec::new(), samples));
+    }
+
     /// Persist every built lane's voucher watermark, and return once the
-    /// writes land ([`queue_face_watermarks`]).
+    /// writes land ([`queue_face_watermarks`]). The fetch's answers go to the
+    /// peer store too ([`Self::file_answers`]).
     pub async fn persist_watermarks(&self) {
+        self.file_answers();
         if self.queue_watermarks().await.is_ok() {
             return;
         }
@@ -760,8 +800,10 @@ where
     }
 
     /// Persist every built lane's voucher watermark without waiting for the
-    /// writes: the settle a dropped fetch runs from its drop guard.
+    /// writes: the settle a dropped fetch runs from its drop guard. The
+    /// fetch's answers go to the peer store too ([`Self::file_answers`]).
     pub fn persist_watermarks_detached(&self) {
+        self.file_answers();
         drop(self.queue_watermarks());
     }
 
@@ -974,14 +1016,15 @@ where
             if let Some(pinned) = self.discovery.pinned {
                 return Ok(self.holders_from(&pinned_targets(pinned.node_id, pinned.provider)));
             }
-            // A fresh look: skip the peer store's fast path. A rediscovery
-            // settles its round and drops the tail.
+            // A fresh look: skip the peer store's fast path. The round
+            // returns at its first holder that serves the blob, and its
+            // pending opens join the fetch as they answer
+            // ([`SourceProvider::arrivals`]).
             let mut opts = self.discovery.clone();
             opts.rediscover = true;
             let ctx = self.discovery_ctx().await?;
             let open = OpenOpts {
                 marks: None,
-                round: OpenRound::Settle,
                 known_size: None,
                 spec: OpenSpec {
                     conns: self.deps.connections,
@@ -1005,10 +1048,10 @@ where
         })
     }
 
-    /// The late answers of the streamed round the holders came from: each
-    /// holder, and each non-holder the warming rule picks ([`late_join`]), as
-    /// it answers. Every verified answer's sample is harvested into the peer
-    /// store once the round ends.
+    /// The late answers of the latest round the holders came from, each
+    /// decided as it arrives: each holder, and each non-holder the warming
+    /// rule picks ([`late_join`]). Every verified answer is kept for the peer
+    /// store ([`Self::file_answers`]).
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
         use futures_util::StreamExt as _;
         let LateOpens {
@@ -1020,27 +1063,23 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()?;
-        let dir = self.deps.site.data_dir.clone();
         Some(Box::pin(futures_util::stream::unfold(
-            (tail, best_holder_rtt_ms, Vec::new()),
-            move |(mut tail, mut best, mut samples)| {
-                let dir = dir.clone();
-                async move {
-                    while let Some(outcome) = tail.next().await {
-                        if let Some(sample) = outcome.sample() {
-                            samples.push(sample);
-                        }
-                        if let Some(holder) = late_join(outcome, &mut best, warming)
-                            .and_then(|join| self.register_late(join))
-                        {
-                            return Some((holder, (tail, best, samples)));
-                        }
+            (tail, best_holder_rtt_ms),
+            move |(mut tail, mut best)| async move {
+                while let Some((outcome, conn)) = tail.next().await {
+                    if let Some(sample) = outcome.sample() {
+                        self.answers
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((sample, conn));
                     }
-                    if !samples.is_empty() {
-                        drop(spawn_harvest(&dir, Vec::new(), samples));
+                    if let Some(holder) = late_join(outcome, &mut best, warming)
+                        .and_then(|join| self.register_late(join))
+                    {
+                        return Some((holder, (tail, best)));
                     }
-                    None
                 }
+                None
             },
         )))
     }
@@ -1222,13 +1261,15 @@ pub(crate) fn admit_late(
 /// lane build dials the node the latest round ranked. A lane already built
 /// keeps its node.
 ///
-/// The acquire loop starts the holder with the lowest RTT first, and the
-/// order ranks a cheaper or wider holder ahead of a nearer one in the same
-/// RTT band (`holder_rank`). So each holder's RTT is raised to the RTT of the
-/// holder ranked before it, and the loop starts holders in failover order. The
-/// raise is at most one rank band.
+/// The acquire loop gives each free lane to the waiting holder with the
+/// lowest RTT. A holder in `served` answered with a stream open on the span,
+/// which its lane pays on at once, so it starts before every other discovered
+/// holder: the RTT of a discovered holder with no stream is raised above the
+/// highest RTT in `served`. A proxy-warming target keeps its RTT, so the
+/// nearer proxy still leads (ADR 037). That is the only ranking a holder gets.
 pub(crate) fn holders_from(
     targets: &ResolvedTargets,
+    served: &std::collections::HashSet<iroh::PublicKey>,
     nodes: &mut HashMap<Address, NodeCandidate>,
 ) -> Vec<Holder> {
     let rtt: HashMap<_, f64> = targets
@@ -1236,19 +1277,33 @@ pub(crate) fn holders_from(
         .iter()
         .map(|&(node_id, rtt_ms, _)| (node_id, rtt_ms))
         .collect();
+    let rtt_of = |rank: usize, candidate: &NodeCandidate| {
+        rtt.get(&candidate.node_id)
+            .copied()
+            .unwrap_or_else(|| f64::from(u32::try_from(rank).unwrap_or(u32::MAX)))
+    };
+    // Just above the highest served RTT, so a tie never hands the first lane
+    // to a holder with no stream.
+    let served_floor = targets
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| served.contains(&candidate.node_id))
+        .map(|(rank, candidate)| rtt_of(rank, candidate))
+        .fold(0.0_f64, f64::max)
+        .next_up();
     let mut holders: Vec<Holder> = Vec::with_capacity(targets.candidates.len());
-    let mut floor = 0.0_f64;
     for (rank, candidate) in targets.candidates.iter().enumerate() {
         if holders.iter().any(|h| h.provider == candidate.eth_address) {
             continue;
         }
-        let rtt_ms = rtt
-            .get(&candidate.node_id)
-            .copied()
-            .unwrap_or_else(|| f64::from(u32::try_from(rank).unwrap_or(u32::MAX)))
-            .max(floor);
-        floor = rtt_ms;
         let coverage = targets.coverage_by_node.get(&candidate.node_id).cloned();
+        let rtt_ms =
+            if served.is_empty() || served.contains(&candidate.node_id) || coverage.is_none() {
+                rtt_of(rank, candidate)
+            } else {
+                rtt_of(rank, candidate).max(served_floor)
+            };
         holders.push(Holder {
             provider: candidate.eth_address,
             discovered_holder: targets.pinned || coverage.is_some(),

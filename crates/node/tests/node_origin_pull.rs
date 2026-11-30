@@ -11583,7 +11583,8 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
     // Fetch #2: cache hit on N alone. The cached phase spends 1 of the 3-attempt
     // budget on N (refused again), leaving budget > 0, so the fetch falls
     // through — WITHIN THIS CALL — to a fresh lookup that discovers both N and
-    // H, ranks H first (cheaper rate), and delivers via H without retrying N.
+    // H. The first of them to answer leads the walk: N refuses once more on its
+    // own discovery stream, or H delivers first. Either way H delivers.
     let second = Origin::fetch(&origin, hash, u64::MAX)
         .await
         .map_err(|e| anyhow::anyhow!("second fetch: {e}"))?;
@@ -11593,12 +11594,11 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
         "the second fetch must deliver the blob via the cold fallthrough"
     );
     // Three streams: fetch #1's discovery open (adopted, refused), fetch #2's
-    // cached pull, and fetch #2's fresh discovery open, which the walk cancels
-    // once H (ranked first) delivers. No paid pull retries N.
+    // cached pull, and fetch #2's fresh discovery open, which the walk either
+    // adopts (N led) or cancels (H led). No pull opens a fourth stream on N.
     anyhow::ensure!(
         streams_n.load(Ordering::SeqCst) == 3,
-        "N must be pulled-from once per fetch, plus one cancelled discovery open — the cold \
-         path must not retry it once H (ranked first) delivers, got {}",
+        "N must see one stream per open and no extra pull, got {}",
         streams_n.load(Ordering::SeqCst)
     );
     anyhow::ensure!(
@@ -11614,8 +11614,11 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
     );
     assert_counter(&b_metrics, "candidate_cache_hits_total", 1)?;
     assert_counter(&b_metrics, "candidate_cache_misses_total", 1)?;
-    assert_counter(&b_metrics, "node_pull_refused_total", 2)?;
-    // Still only fetch #1's unreachable H: N's second refusal and H's successful
+    // Fetch #1's refusal and the cached phase's, plus one more when N led the
+    // cold walk.
+    assert_counter(&b_metrics, "node_pull_refused_total", 2)
+        .or_else(|_| assert_counter(&b_metrics, "node_pull_refused_total", 3))?;
+    // Still only fetch #1's unreachable H: N's refusals and H's successful
     // cold-path open and delivery add none.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 1)?;
     // THE property under test: one orchestration per fetch, however many
