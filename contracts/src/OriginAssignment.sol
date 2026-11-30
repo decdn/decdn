@@ -26,8 +26,8 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///           namespace is suspended its seats do not count: `getOrigins` is
 ///           empty and `isAuthorizedOrigin` is false, so every origin
 ///           attestation under it fails at the node's next seat read. The
-///           suspension lapses at the end of its term. Governance lifts it
-///           earlier with `liftSuspension`.
+///           suspension lapses at the end of its term. Governance or the
+///           emergency authority lifts it earlier with `liftSuspension`.
 ///         Namespace 0 (`namespaceId == 0`) has no publisher, so no operator is
 ///         ever seated for it — `getOrigins(0)` is empty and
 ///         `isAuthorizedOrigin(0, op)` is always false. Authorized sets are
@@ -52,7 +52,7 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
     /// @notice The emergency authority (ADR 009 § Emergency Multisig). Holds
-    ///         `suspendNamespace` only. Its admin is `GOVERNANCE_ROLE`, so
+    ///         `suspendNamespace` and `liftSuspension` only. Its admin is `GOVERNANCE_ROLE`, so
     ///         governance assigns and rotates the holder.
     bytes32 public constant EMERGENCY_ROLE = keccak256("EMERGENCY_ROLE");
 
@@ -154,6 +154,7 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     error EmergencySuspensionUsed(uint256 namespaceId);
     error ZeroNoticeDigest();
     error NotSuspended(uint256 namespaceId);
+    error NotGovernanceOrEmergency(address caller);
 
     // -----------------------------------------------------------------
     // Constructor (ADR 016 § Deployment Order, step 10)
@@ -299,9 +300,14 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
         emit NamespaceSuspended(namespaceId, until, noticeDigest, msg.sender);
     }
 
-    /// @notice Governance ends a live suspension before its term. The
-    ///         namespace's seats count again at once.
-    function liftSuspension(uint256 namespaceId) external onlyRole(GOVERNANCE_ROLE) {
+    /// @notice Governance or the emergency authority ends a live suspension
+    ///         before its term. The namespace's seats count again at once. A
+    ///         lift leaves `emergencySuspensionUsed` set, so the emergency
+    ///         authority cannot suspend the namespace again.
+    function liftSuspension(uint256 namespaceId) external {
+        if (!hasRole(GOVERNANCE_ROLE, msg.sender) && !hasRole(EMERGENCY_ROLE, msg.sender)) {
+            revert NotGovernanceOrEmergency(msg.sender);
+        }
         if (!isSuspended(namespaceId)) revert NotSuspended(namespaceId);
         suspendedUntil[namespaceId] = 0;
         emit NamespaceSuspensionLifted(namespaceId, msg.sender);

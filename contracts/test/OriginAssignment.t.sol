@@ -684,13 +684,33 @@ contract OriginAssignmentTest is Test {
         oa.liftSuspension(NS);
     }
 
-    function test_lift_onlyGovernance() public {
+    /// The emergency authority lifts its own suspension, and the lift does not
+    /// give it a second use on that namespace.
+    function test_lift_byEmergencyKeepsTheUseSpent() public {
+        _vetAndSeatBoth();
         _grantEmergency();
         _suspend(NS);
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.NamespaceSuspensionLifted(NS, emergency);
         vm.prank(emergency);
-        vm.expectRevert(
-            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, emergency, GOVERNANCE_ROLE)
-        );
+        oa.liftSuspension(NS);
+
+        assertEq(oa.getOrigins(NS).length, 2);
+        assertTrue(oa.emergencySuspensionUsed(NS));
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.EmergencySuspensionUsed.selector, NS));
+        oa.suspendNamespace(NS, NOTICE);
+    }
+
+    function test_lift_revertsForOtherCallers() public {
+        _grantEmergency();
+        _suspend(NS);
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotGovernanceOrEmergency.selector, stranger));
+        oa.liftSuspension(NS);
+        vm.prank(publisher);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotGovernanceOrEmergency.selector, publisher));
         oa.liftSuspension(NS);
     }
 

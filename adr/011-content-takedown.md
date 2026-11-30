@@ -364,8 +364,8 @@ interface IOriginAssignment {
     // Reverts on a zero noticeDigest, and if the emergency authority already
     // suspended this namespace once.
     function suspendNamespace(uint256 namespaceId, bytes32 noticeDigest) external;
-    // GOVERNANCE_ROLE only. Ends a live suspension. Reverts if the namespace
-    // is not suspended.
+    // GOVERNANCE_ROLE or EMERGENCY_ROLE. Ends a live suspension. Reverts if
+    // the namespace is not suspended. A lift leaves emergencySuspensionUsed set.
     function liftSuspension(uint256 namespaceId) external;
     function isSuspended(uint256 namespaceId) external view returns (bool);
     function suspendedUntil(uint256 namespaceId) external view returns (uint64);
@@ -434,7 +434,8 @@ A publisher withdraws its own content: it unseats its origins, or its origins st
 - **Effect.** While a namespace is suspended, its seats do not count. `getOrigins` returns an empty list and `isAuthorizedOrigin` returns false. The seats stay in storage. Each node drops the namespace's seats at its next seat-set read, so every origin attestation under the namespace becomes invalid ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). A cache then stops serving a hash of the namespace, unless it holds a live attestation for the hash in another namespace. Other namespaces of the same publisher do not change.
 - **Term.** A suspension lasts `SUSPENSION_TERM`, 14 days. The term is a constant. It is longer than one governance vote, so governance can act before the suspension lapses. When the term ends, the seats count again with no transaction.
 - **One use per namespace.** The emergency authority suspends each namespace one time only. A lapse or a lift does not give it a second use. Thus the emergency authority cannot keep a namespace off the network past one term without a vote.
-- **Governance.** Governance lifts a live suspension at any time with `liftSuspension`. To keep a namespace off the network after the term, governance unseats its origins with `removeOrigin` and un-vets the publisher through the installed policy, so that the publisher cannot seat new origins.
+- **Lift.** Governance or the emergency authority lifts a live suspension at any time with `liftSuspension`. The emergency authority lifts its own suspension when it was a mistake or when the publisher has already removed the content, so the namespace does not wait for a vote. A lift only reduces the suspension: it leaves the one use spent.
+- **Governance.** To keep a namespace off the network after the term, governance unseats its origins with `removeOrigin` and un-vets the publisher through the installed policy, so that the publisher cannot seat new origins.
 - **Notice.** Each suspension commits to a notice document through `noticeDigest`, a non-zero `bytes32`. The `NamespaceSuspended` event records it, so each use is publicly attributable to a document. The document itself stays off-chain.
 - **Publisher seating during a suspension.** The publisher can still call `addOrigin` and `removeOrigin`. A new seat does not count until the suspension ends.
 
