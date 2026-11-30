@@ -1671,6 +1671,7 @@ fn planned(pool: u8, signer: u8, unredeemed: u64, register: bool) -> PlannedLane
         },
         owed: U256::from(unredeemed),
         unredeemed: U256::from(unredeemed),
+        final_claim: false,
         voucher: PaymentPool::LaneVoucher {
             signer: signer_addr,
             cumulative: unredeemed,
@@ -2416,6 +2417,7 @@ fn shutdown_service<P: Provider + Clone + 'static>(
         self_address,
         redeem_threshold,
         redeem_max_vouchers_per_tx: 300,
+        margin_secs: hour_tick_margin(),
         metrics,
         pool_view: open_pools(),
         recorder: test_recorder(),
@@ -2921,8 +2923,9 @@ async fn sub_floor_lanes_are_redeemed_together_at_their_serve_cutoff() -> Result
 }
 
 /// Lanes persisted before the loop starts keep their cutoff sweep. A set
-/// that stays below the floor at the cutoff is swept once and left
-/// unredeemed: the sweep reads nothing from the chain.
+/// that stays below the floor at the cutoff, with no final claim on the
+/// final-claim floor, is swept once and left unredeemed: the sweep reads
+/// nothing from the chain.
 #[tokio::test]
 async fn a_sub_floor_set_at_its_serve_cutoff_reads_nothing() -> Result<()> {
     let metrics = Arc::new(Metrics::new());
@@ -2950,6 +2953,51 @@ async fn a_sub_floor_set_at_its_serve_cutoff_reads_nothing() -> Result<()> {
         1,
         "the queued getWatermarks response is untouched by a sub-floor set"
     );
+    Ok(())
+}
+
+/// #2836: a capability whose whole cap sits below the chunk floor. Its lane
+/// never clears the floor, but at its serve cutoff the claim is final and
+/// clears the final-claim floor, so the cutoff sweep reads it and sends a
+/// one-lane `redeemMany` before the capability expires.
+#[tokio::test]
+async fn a_sub_floor_lane_is_redeemed_at_its_serve_cutoff() -> Result<()> {
+    let metrics = Arc::new(Metrics::new());
+    let store = CountingLoadStore::new(usize::MAX);
+    let (contract, asserter) = mocked_getwatermarks_pool(&[vec![lane(0)]]);
+    // The redeemMany send fails at its first RPC call, so the send is metered.
+    asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
+
+    let expiry = unix_now() + hour_tick_margin() + 2;
+    let mut st = LaneState::hydrate(
+        PoolId::from([1u8; 32]),
+        Address::from([1u8; 20]),
+        Address::from([20u8; 20]),
+        U256::from(10_000_000u64),
+        expiry,
+        U256::from(FINAL_CLAIM_FLOOR_MICRO_USDC),
+        U256::from(1_048_576u64),
+        Some(sig_with_v(0)),
+        decdn_incentive::LaneChain::NONE,
+    );
+    st.registered_until = u64::MAX;
+    store.record(&st)?;
+    let floor = U256::from(1_000_000u64);
+    assert!(st.owed() < floor, "the lane alone is below the chunk floor");
+    let (tx, handle, _) = spawn_redeemer(
+        contract,
+        Arc::clone(&store) as Arc<dyn PoolStateStore>,
+        floor,
+        Duration::from_hours(1),
+        Arc::clone(&metrics),
+    );
+
+    await_metric_line(&metrics, "decdn_onchain_tx_send_failed_total 1").await?;
+    ensure_metric_lines(&metrics, &["decdn_redemption_reconcile_ok_total 1"])?;
+    assert_eq!(store.loads(), 2, "the startup scan and one cutoff sweep");
+
+    drop(tx);
+    handle.await?;
     Ok(())
 }
 
@@ -4215,6 +4263,47 @@ fn chunk_redemptions_spreads_value_so_dust_rides_along() {
     assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 4);
 }
 
+/// A planned final claim worth `unredeemed`.
+fn planned_final(signer: u8, unredeemed: u64) -> PlannedLane {
+    let mut plan = planned(1, signer, unredeemed, false);
+    plan.final_claim = true;
+    plan
+}
+
+/// #2836: below the chunk floor, a chunk redeems only its final claims that
+/// clear the final-claim floor. A smaller final claim and a live lane defer.
+#[test]
+fn a_below_floor_chunk_redeems_only_its_final_claims_on_the_final_floor() {
+    let floor = U256::from(1_000_000u64);
+    let plans = vec![
+        planned_final(0, FINAL_CLAIM_FLOOR_MICRO_USDC),
+        planned_final(1, FINAL_CLAIM_FLOOR_MICRO_USDC - 1),
+        planned(1, 2, 50_000, false),
+    ];
+    let chunks = chunk_redemptions(plans, floor, 300);
+    let kept: Vec<Address> = chunks.iter().flatten().map(|p| p.key.signer).collect();
+    assert_eq!(kept, vec![Address::from([0u8; 20])]);
+}
+
+/// A chunk that clears the chunk floor redeems whole: a final claim below the
+/// final-claim floor rides along with the value that cleared it.
+#[test]
+fn a_small_final_claim_rides_a_chunk_that_clears_the_floor() {
+    let plans = vec![planned(1, 0, 1_000_000, false), planned_final(1, 1)];
+    let chunks = chunk_redemptions(plans, U256::from(1_000_000u64), 300);
+    assert_eq!(chunks.first().map(Vec::len), Some(2));
+}
+
+/// The final-claim floor never exceeds the chunk floor.
+#[test]
+fn the_final_floor_is_the_lower_of_the_two() {
+    assert_eq!(final_floor(U256::from(10u64)), U256::from(10u64));
+    assert_eq!(
+        final_floor(U256::from(1_000_000u64)),
+        U256::from(FINAL_CLAIM_FLOOR_MICRO_USDC)
+    );
+}
+
 #[test]
 fn chunk_redemptions_empty_input_is_empty() {
     assert!(chunk_redemptions(Vec::new(), U256::ZERO, 300).is_empty());
@@ -4422,17 +4511,54 @@ fn plan_lanes_skips_an_expired_capability() {
 
     let metrics = Arc::new(Metrics::new());
     let live_now = expiry - REDEEM_LANDING_SLACK_SECS - 1;
-    let plans = plan_lanes(&paid, me, vec![st.clone()], &metrics, &projection, live_now);
+    let plans = plan_lanes(
+        &paid,
+        me,
+        vec![st.clone()],
+        &metrics,
+        &projection,
+        0,
+        live_now,
+    );
     assert_eq!(plans.len(), 1, "a live capability plans");
     assert_eq!(skipped_expired(&metrics), 0);
 
     let late_now = expiry - REDEEM_LANDING_SLACK_SECS;
-    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, late_now);
+    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, 0, late_now);
     assert!(
         plans.is_empty(),
         "an expiring capability pays 0 and is skipped"
     );
     assert_eq!(skipped_expired(&metrics), 1);
+}
+
+/// A planned lane is final from its serve cutoff on: inside the expiry margin.
+#[test]
+fn plan_lanes_marks_a_lane_inside_the_margin_final() {
+    let me = Address::from([20u8; 20]);
+    let st = signed_lane_state(1, 10, 20, Some(sig_with_v(1)));
+    let margin = hour_tick_margin();
+    let cutoff = st.expiry - margin;
+    let paid = PaidWatermarks::default();
+    let projection = PoolProjection::new();
+    let metrics = Arc::new(Metrics::new());
+
+    let finality = |now| -> Vec<bool> {
+        plan_lanes(
+            &paid,
+            me,
+            vec![st.clone()],
+            &metrics,
+            &projection,
+            margin,
+            now,
+        )
+        .iter()
+        .map(|p| p.final_claim)
+        .collect()
+    };
+    assert_eq!(finality(cutoff - 1), vec![false]);
+    assert_eq!(finality(cutoff), vec![true]);
 }
 
 /// A lane with value owed and held registration material whose expiry is `0`
@@ -4447,7 +4573,7 @@ fn plan_lanes_never_plans_a_zero_expiry_lane() {
     let projection = PoolProjection::new();
     let metrics = Arc::new(Metrics::new());
 
-    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, 0);
+    let plans = plan_lanes(&paid, me, vec![st], &metrics, &projection, 0, 0);
     assert!(plans.is_empty(), "a zero-expiry lane is never planned");
     assert_eq!(skipped_expired(&metrics), 1);
 }
@@ -4466,7 +4592,15 @@ fn plan_lanes_drops_an_expired_lane_with_nothing_owed_silently() {
     let metrics = Arc::new(Metrics::new());
 
     for _ in 0..3 {
-        let plans = plan_lanes(&paid, me, vec![st.clone()], &metrics, &projection, late_now);
+        let plans = plan_lanes(
+            &paid,
+            me,
+            vec![st.clone()],
+            &metrics,
+            &projection,
+            0,
+            late_now,
+        );
         assert!(
             plans.is_empty(),
             "a fully redeemed lane has nothing to plan"
