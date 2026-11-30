@@ -213,7 +213,7 @@ fn one_rule_names_the_capability_cause() {
     );
     assert_eq!(
         view(1_000, 0, FAR).funding_cause(true),
-        Some(CapabilityCause::Revoked)
+        Some(CapabilityCause::Refused)
     );
     assert_eq!(view(1_000, 0, FAR).funding_cause(false), None);
 }

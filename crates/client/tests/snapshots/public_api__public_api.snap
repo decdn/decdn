@@ -261,7 +261,7 @@ pub mod decdn_client::credential
 #[non_exhaustive] pub enum decdn_client::credential::CapabilityCause
 pub decdn_client::credential::CapabilityCause::CapSpent
 pub decdn_client::credential::CapabilityCause::Expired
-pub decdn_client::credential::CapabilityCause::Revoked
+pub decdn_client::credential::CapabilityCause::Refused
 impl core::fmt::Display for decdn_client::credential::CapabilityCause
 pub fn decdn_client::credential::CapabilityCause::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum decdn_client::credential::FundingEvent
@@ -807,7 +807,7 @@ pub const decdn_client::uri::SCHEME: &str
 #[non_exhaustive] pub enum decdn_client::CapabilityCause
 pub decdn_client::CapabilityCause::CapSpent
 pub decdn_client::CapabilityCause::Expired
-pub decdn_client::CapabilityCause::Revoked
+pub decdn_client::CapabilityCause::Refused
 impl core::fmt::Display for decdn_client::credential::CapabilityCause
 pub fn decdn_client::credential::CapabilityCause::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum decdn_client::DeadlineError

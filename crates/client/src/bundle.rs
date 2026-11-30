@@ -761,7 +761,7 @@ pub enum BundleEnd {
     /// those resolve escrows again.
     Interrupted,
     /// The pool cannot pay for the rest: the capability is spent, expired or
-    /// revoked, or the delegated pool is unfunded. `error` is the whole
+    /// refused by nodes, or the delegated pool is unfunded. `error` is the whole
     /// chain.
     FundingNeeded {
         /// What funding the pull needs.

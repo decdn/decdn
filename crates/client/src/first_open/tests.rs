@@ -460,7 +460,7 @@ async fn a_delegated_first_open_ends_with_a_typed_funding_needed() -> anyhow::Re
             },
             crate::FundingNeeded::NewCapability {
                 pool,
-                cause: crate::CapabilityCause::Revoked,
+                cause: crate::CapabilityCause::Refused,
             },
         ),
         (unfunded, crate::FundingNeeded::PublisherPool { pool }),
