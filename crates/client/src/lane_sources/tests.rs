@@ -787,7 +787,6 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
     use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
     use decdn_incentive::payment_pool::PaymentPool;
 
-    use crate::SourceProvider as _;
     use crate::lanes::{LaneDeps, LanePayer};
     use crate::pool_route::{PoolPasses, PoolRoute};
     use crate::session::{
@@ -911,12 +910,6 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         );
         passes.start(pool.deployment);
         let holders = sources.holders_from(&targets);
-        // The holder on pool A refuses it and names pool B.
-        if pool.deployment == pool_a.deployment
-            && let Some(refused) = holders.iter().find(|h| h.provider == on_a.eth_address)
-        {
-            sources.on_pool_declined(refused, &[pool_b.deployment.pool_account()]);
-        }
         Ok(holders.iter().map(|h| h.provider).collect())
     };
 
@@ -926,13 +919,9 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         providers_in_pass(&pool_a)?,
         vec![on_a.eth_address, no_hint.eth_address]
     );
-    // Pass B: the holder routed to B, and the retry of the one that refused
-    // A.
+    // Pass B: the holder routed to B alone.
     assert_eq!(passes.next(), Some(pool_b.deployment));
-    assert_eq!(
-        providers_in_pass(&pool_b)?,
-        vec![on_a.eth_address, on_b.eth_address]
-    );
+    assert_eq!(providers_in_pass(&pool_b)?, vec![on_b.eth_address]);
     assert_eq!(passes.next(), None);
     ep.close().await;
     Ok(())

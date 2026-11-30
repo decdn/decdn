@@ -471,8 +471,10 @@ enum ServeRejectReason {
     Withdrawn,
     CacheMiss,
     /// The request names a `payment_pool` this node does not accept (ADR 005
-    /// § Payment pool routing). Signed `Declined`, carrying the pools the node
-    /// does accept, before any pool read or chain call.
+    /// § Payment pool routing). Refused `Declined` at admission, before any
+    /// pool read or chain call: at the first proof of an open that answered,
+    /// or at open for a miss that pulls through. The open's answer already
+    /// listed the pools the node accepts.
     UnacceptedPool,
     /// A fault in this node: a local store fault, or a fill that faulted on
     /// this node's own side. Signed `Declined`, never a false absence.
@@ -1458,6 +1460,12 @@ impl ClientHandler {
         deployment: Deployment,
     ) -> Option<&Arc<dyn crate::pool_view::PoolView>> {
         self.pool_route(deployment)?.pool_view.as_ref()
+    }
+
+    /// Whether any accepted pool has a pool view wired. Without one (dev/test)
+    /// admission reads no chain state.
+    pub(super) fn wires_pool_views(&self) -> bool {
+        self.pools.iter().any(|route| route.pool_view.is_some())
     }
 
     /// The pools this node accepts as wire accounts, in configuration order.

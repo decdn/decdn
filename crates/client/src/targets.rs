@@ -645,17 +645,7 @@ pub(crate) fn classify_open(
     if !opened.served() {
         let error = opened.ext().error().cloned();
         let coverage = opened.coverage().clone();
-        let declines_pool = opened.declines_pool();
         opened.cancel();
-        // A node that refuses the open's payment pool says nothing about the
-        // blob, and names the pools it accepts: a serve target that a pass on
-        // one of them pays (ADR 005 § Payment pool routing).
-        if declines_pool {
-            return (
-                OpenOutcome::NonHolder(warming_candidate(cand, rtt_ms, payment_pools), sample),
-                None,
-            );
-        }
         return match error {
             // A partial holder that does not cover the span refuses it with
             // the blocks it holds: a holder of those blocks, with no stream.

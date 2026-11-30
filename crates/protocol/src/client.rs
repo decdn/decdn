@@ -569,15 +569,6 @@ impl StreamResponseExt {
         }
     }
 
-    /// The [`StreamError::Declined`] refusal of a `payment_pool` the node does
-    /// not accept, carrying the pools it does accept (ADR 005 § Payment pool
-    /// routing). Keeps the first [`crate::MAX_PAYMENT_POOLS`] entries.
-    #[must_use]
-    pub fn pool_declined(payment_pools: Vec<crate::PoolAccount>) -> Self {
-        Self::refused(StreamError::Declined, crate::Coverage::empty())
-            .with_payment_pools(payment_pools)
-    }
-
     /// This answer with `payment_pools` as the contracts the node accepts.
     /// Keeps the first [`crate::MAX_PAYMENT_POOLS`] entries.
     #[must_use]
@@ -585,19 +576,6 @@ impl StreamResponseExt {
         payment_pools.truncate(crate::MAX_PAYMENT_POOLS);
         self.payment_pools = Some(payment_pools);
         self
-    }
-
-    /// Whether this answer refuses the request's `payment_pool` itself: a
-    /// [`StreamError::Declined`] whose `payment_pools` does not list
-    /// `requested`. A `Declined` that lists it, or one with no list, refuses
-    /// the blob or the span instead.
-    #[must_use]
-    pub fn declines_pool(&self, requested: &crate::PoolAccount) -> bool {
-        matches!(self.error(), Some(StreamError::Declined))
-            && self
-                .payment_pools
-                .as_ref()
-                .is_some_and(|pools| !pools.contains(requested))
     }
 
     /// Does this ext's `coverage` agree with the signed `body`, for a request

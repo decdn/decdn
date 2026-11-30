@@ -497,9 +497,9 @@ fn stream_response_wire_format_is_stable() -> Result<(), Box<dyn std::error::Err
 
     let declined = encode_stream_response(
         &resp,
-        Some(&StreamResponseExt::pool_declined(vec![
-            crate::PoolAccount::new("eip155:1:0xab")?,
-        ])),
+        Some(&declined_listing(vec![crate::PoolAccount::new(
+            "eip155:1:0xab",
+        )?])),
     )?;
     let mut expected_declined = vec![1u8];
     expected_declined.extend_from_slice(&expected);
@@ -994,8 +994,8 @@ fn stream_response_ext_validate_accepts_payment_pools_on_every_answer()
 -> Result<(), crate::SizeProofTooLong> {
     let pools = vec![crate::PoolAccount::eip155(10, [1; 20])];
     for (ok, ext) in [
-        (false, StreamResponseExt::pool_declined(pools.clone())),
-        (false, StreamResponseExt::pool_declined(Vec::new())),
+        (false, declined_listing(pools.clone())),
+        (false, declined_listing(Vec::new())),
         (
             false,
             StreamResponseExt::refused(StreamError::NotFound, Coverage::empty()),
@@ -1019,24 +1019,10 @@ fn stream_response_ext_validate_accepts_payment_pools_on_every_answer()
     Ok(())
 }
 
-/// A `Declined` refuses the request's pool only when its list leaves that
-/// pool out; one that lists it, or lists nothing, refuses the blob.
-#[test]
-fn declines_pool_reads_the_list() {
-    let requested = crate::PoolAccount::eip155(10, [1; 20]);
-    let other = crate::PoolAccount::eip155(10, [2; 20]);
-    assert!(StreamResponseExt::pool_declined(vec![other]).declines_pool(&requested));
-    assert!(StreamResponseExt::pool_declined(Vec::new()).declines_pool(&requested));
-    assert!(!StreamResponseExt::pool_declined(vec![requested, other]).declines_pool(&requested));
-    assert!(
-        !StreamResponseExt::refused(StreamError::Declined, Coverage::empty())
-            .declines_pool(&requested)
-    );
-    assert!(
-        !StreamResponseExt::refused(StreamError::NotFound, Coverage::empty())
-            .with_payment_pools(vec![other])
-            .declines_pool(&requested)
-    );
+/// A `Declined` refusal that lists `payment_pools`.
+fn declined_listing(payment_pools: Vec<crate::PoolAccount>) -> StreamResponseExt {
+    StreamResponseExt::refused(StreamError::Declined, Coverage::empty())
+        .with_payment_pools(payment_pools)
 }
 
 /// The sender helper keeps the first eight pools, and so does the receiver
@@ -1044,7 +1030,7 @@ fn declines_pool_reads_the_list() {
 #[test]
 fn payment_pools_keep_the_first_eight() -> Result<(), Box<dyn std::error::Error>> {
     let pools = widest_pools(12)?;
-    let built = StreamResponseExt::pool_declined(pools.clone());
+    let built = declined_listing(pools.clone());
     assert_eq!(
         built.payment_pools.as_deref(),
         pools.get(..crate::MAX_PAYMENT_POOLS)
@@ -1068,9 +1054,9 @@ fn payment_pools_keep_the_first_eight() -> Result<(), Box<dyn std::error::Error>
 #[test]
 fn stream_response_ext_with_a_malformed_pool_account_does_not_decode() -> Result<(), postcard::Error>
 {
-    let mut bytes = postcard::to_allocvec(&StreamResponseExt::pool_declined(vec![
-        crate::PoolAccount::eip155(1, [0x34; 20]),
-    ]))?;
+    let mut bytes = postcard::to_allocvec(&declined_listing(vec![crate::PoolAccount::eip155(
+        1, [0x34; 20],
+    )]))?;
     assert!(parse_stream_response_ext(&bytes).is_ok());
     let last = bytes
         .last_mut()

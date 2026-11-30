@@ -51,8 +51,9 @@ pub(super) struct DeferredAdmission {
     req: Box<StreamRequest>,
     /// The request's extension, for its capability.
     ext: StreamRequestExt,
-    /// The accepted `PaymentPool` contract the request names.
-    deployment: Deployment,
+    /// The `PaymentPool` contract the request names, or `None` when this
+    /// node does not accept it: admission refuses that request.
+    deployment: Option<Deployment>,
     /// The verified client binding the request resolved, if any.
     verified_client: Option<Address>,
     /// The lane the request names, or `None` when it carries no binding.
@@ -79,7 +80,7 @@ impl DeferredAdmission {
     pub(super) fn new(
         req: StreamRequest,
         ext: StreamRequestExt,
-        deployment: Deployment,
+        deployment: Option<Deployment>,
         verified_client: Option<Address>,
         lane_key: Option<LaneId>,
         peer: PublicKey,
@@ -285,8 +286,10 @@ impl ClientHandler {
     /// lane the stream pays on, then the deposit gate. Returns the admitted
     /// lane, the stream's send checks and its load-shed slot, or the refusal.
     ///
-    /// The load-shed gate runs first, so a loaded node reads no chain state
-    /// for a stream it sheds. It refuses `LoadShedHit` or `LoadShedMiss` by the
+    /// A request that names a pool this node does not accept refuses
+    /// `UnacceptedPool` first, with no pin, slot or chain read. The load-shed
+    /// gate runs next, so a loaded node reads no chain state for a stream it
+    /// sheds. It refuses `LoadShedHit` or `LoadShedMiss` by the
     /// open's tier; both sign `NotFound`. A request with no verified binding
     /// names no lane and refuses `OwnerMismatch`; a bound request with no lane
     /// refuses `UnknownLane`. Both sign `NotFound`, so a requester cannot map
@@ -299,6 +302,9 @@ impl ClientHandler {
         // connection has now carried a voucher, whatever admission decides. A
         // paid stream keeps its blob pinned for its life.
         adm.voucher_seen.mark();
+        let Some(deployment) = adm.deployment else {
+            return Err(ServeRejectReason::UnacceptedPool);
+        };
         let pin = self.cache.hold_in_use(Hash::from_bytes(adm.req.hash));
         let shed = match self.shed.try_admit(adm.class, adm.client_node_id) {
             Ok(slot) => slot,
@@ -320,7 +326,7 @@ impl ClientHandler {
             .funding_gates(
                 &adm.req,
                 &adm.ext,
-                adm.deployment,
+                deployment,
                 adm.verified_client,
                 adm.lane_key,
                 adm.rate_per_mb,
