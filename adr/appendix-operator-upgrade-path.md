@@ -22,7 +22,7 @@ Per [ADR 013 § Decision](013-schema-evolution.md#adr-013-schema-evolution), eac
 
 Tier-independent: this applies to every restart — a Tier 1 pull-and-restart, a config change, host maintenance — not just to protocol upgrades.
 
-A requester pays on the stream that its discovery open opened, and the node pins the blob of each open stream until the stream ends ([ADR 005 § Open-stream pin](005-protocol.md#open-stream-pin)). A restart ends every open stream. A requester that was about to pay on one loses that answer and goes to another node — an availability/reputation failure with the requester ([ADR 008](008-reputation.md#adr-008-reputation-system)), scored against this node's local standing.
+A requester pays on the stream that its discovery open opened, and the node pins the blob of each paid stream until the stream ends ([ADR 005 § Unpaid streams](005-protocol.md#unpaid-streams)). A restart ends every open stream. A requester that was about to pay on one loses that answer and goes to another node — an availability/reputation failure with the requester ([ADR 008](008-reputation.md#adr-008-reputation-system)), scored against this node's local standing.
 
 1. **Stop new inbound connections** at your load balancer or firewall. This is the step `decdn node drain` cannot do for you — drain is graceful *shutdown* (the `admin_v1_drain` call in [`appendix-local-admin-http.md`](appendix-local-admin-http.md#appendix-local-admin-http-surface), equivalent to SIGTERM), not a stop-accepting mode, so anything it takes down is already committed.
 2. **Wait for the inbound stream gauge to reach zero** on `/metrics` (canonical registry: [`appendix-observability.md`](appendix-observability.md#appendix-observability-and-metrics)):
@@ -67,6 +67,6 @@ The current runtime supports the `…/v1` identifiers documented by the protocol
 ## Cross-ADR Impact
 
 - [ADR 013 — Schema Evolution: framing, enum discipline, evolution tiers, and signed-field freezing](013-schema-evolution.md#adr-013-schema-evolution)
-- [ADR 005 — Open-stream pin (drain prerequisite)](005-protocol.md#open-stream-pin)
+- [ADR 005 — Unpaid streams (drain prerequisite)](005-protocol.md#unpaid-streams)
 - [`appendix-local-admin-http.md` — `admin_v1_drain` invocation](appendix-local-admin-http.md#appendix-local-admin-http-surface)
 - [`appendix-observability.md` — metrics referenced in the restart and Tier 2 checklists](appendix-observability.md#appendix-observability-and-metrics)

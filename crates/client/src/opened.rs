@@ -79,11 +79,6 @@ pub struct OpenedStream {
     pub(crate) rtt: Option<PathRtt>,
     /// When the answer arrived.
     pub(crate) answered_at: tokio::time::Instant,
-    /// The open's place on its node's connection
-    /// ([`Connections::open_permit`], [`Connections::discovery_permit`]): an
-    /// adopting pull holds it until its first voucher, and it frees when the
-    /// stream ends. `None` for an open on a connection of its own.
-    pub(crate) permit: Option<crate::connection::OpenPermit>,
 }
 
 impl std::fmt::Debug for OpenedStream {
@@ -263,7 +258,6 @@ impl OpenedStream {
             hash,
             byte_offset,
             byte_len,
-            permit,
             payment_pool,
             ..
         } = self;
@@ -340,7 +334,6 @@ impl OpenedStream {
             opened_at: tokio::time::Instant::now(),
             narrowed: false,
             pay_end: expected_wire_bytes,
-            open_permit: permit,
         };
         Ok((header, pull))
     }
@@ -441,7 +434,6 @@ pub(crate) async fn open_answer(
         signer: args.ctx.client_signer.address(),
         rtt,
         answered_at,
-        permit: None,
     })
 }
 
@@ -492,23 +484,6 @@ pub(crate) async fn open_shared(
     open_on_warm(conns, &fresh, args, tag_unverified, measure_rtt)
         .await
         .with_context(|| format!("after a redial; the pinned connection failed: {err:#}"))
-}
-
-/// Wait for an open's place on its node's connection (`permit`), under
-/// `open`. A node whose places are all held makes the open time out rather
-/// than wait without end.
-///
-/// # Errors
-///
-/// [`PullTimeout`] when no place frees within `open`, or the error the wait
-/// returns.
-pub(crate) async fn permit_within(
-    open: Duration,
-    permit: impl Future<Output = anyhow::Result<crate::connection::OpenPermit>>,
-) -> anyhow::Result<crate::connection::OpenPermit> {
-    tokio::time::timeout(open, permit)
-        .await
-        .map_err(|_| anyhow::Error::new(PullTimeout { after: open }))?
 }
 
 /// `target`'s connection in `conns`, dialled when it has none, under `open`.
@@ -565,13 +540,9 @@ async fn open_on_warm(
 /// the transport's estimate, never the time to the answer, which includes any
 /// work the node did before it answered.
 ///
-/// `open` bounds the dial, and again the exchange. Before either, the open
-/// waits for a discovery place on the target's connection in `conns`, also
-/// under `open`. The
-/// stream holds it until it ends, or
-/// until its adopting pull sends its first voucher: a node resets the streams
-/// past its bound on one connection's streams with no voucher yet, so a
-/// caller that discovers many hashes at once on one node queues instead.
+/// `open` bounds the dial, and again the exchange. The node ends the stream
+/// when no voucher follows the answer within its first-voucher deadline
+/// (about 2 s), so the caller adopts or cancels it soon after the answer.
 ///
 /// # Errors
 ///
@@ -606,9 +577,6 @@ pub async fn discovery_open(
     pull_through: bool,
     open: Duration,
 ) -> anyhow::Result<OpenedStream> {
-    // Taken before the timestamp is stamped: a wait for a permit must not
-    // age the request.
-    let permit = permit_within(open, conns.discovery_permit(target.id)).await?;
     let args = OpenArgs {
         ctx,
         stream_domain,
@@ -621,9 +589,7 @@ pub async fn discovery_open(
         open,
         pull_through,
     };
-    let mut opened = open_shared(conns, target, args, true, true).await?;
-    opened.permit = Some(permit);
-    Ok(opened)
+    open_shared(conns, target, args, true, true).await
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use tokio::task::{JoinError, JoinSet};
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
 
-use super::admission::{Admission, Admitted, DeferredAdmission, Places, UnadmittedSlot};
+use super::admission::{Admission, Admitted, DeferredAdmission, VoucherSeen};
 use super::outcome::{ErrEnd, ResetCause, ServeEnd};
 use crate::load_shed::RequestClass;
 use crate::metrics::FirstByteClock;
@@ -108,7 +108,10 @@ impl ClientHandler {
     /// idle-close: once no stream is in flight, a connection with no new stream
     /// for [`APP_IDLE_TIMEOUT`] is closed (any activity re-arms the clock). This
     /// reclaims a peer that keeps the QUIC connection alive with keep-alive PINGs
-    /// but sends no streams — which the transport idle timer never reaps.
+    /// but sends no streams — which the transport idle timer never reaps. A
+    /// connection that has never carried a voucher closes after
+    /// [`UNPAID_IDLE_TIMEOUT`](super::UNPAID_IDLE_TIMEOUT) instead (ADR 005
+    /// § Unpaid streams).
     #[allow(clippy::cognitive_complexity)] // linear accept/select loop; splitting obscures it.
     pub(super) async fn serve(self: Arc<Self>, conn: Connection) -> anyhow::Result<()> {
         let _permit = match self.limiter.acquire(&conn) {
@@ -138,29 +141,26 @@ impl ClientHandler {
         // the fallback for its own unbound streams — no lane it cannot already
         // sign for.
         let bound_addr: Arc<ArcSwapOption<Address>> = Arc::new(ArcSwapOption::empty());
-        // The connection's streams that have not passed admission
-        // (`MAX_UNADMITTED_STREAMS_PER_CONNECTION`).
-        let unadmitted = Arc::new(Places::new(
-            decdn_protocol::client::MAX_UNADMITTED_STREAMS_PER_CONNECTION,
-        ));
+        // Set once a stream on the connection carries a voucher; it picks the
+        // idle close below.
+        let voucher_seen = VoucherSeen::default();
         let peer = conn.remote_id();
 
-        let idle_timeout = self.idle_timeout.unwrap_or(APP_IDLE_TIMEOUT);
+        let paid_idle = self.idle_timeout.unwrap_or(APP_IDLE_TIMEOUT);
+        let unpaid_idle = paid_idle.min(super::UNPAID_IDLE_TIMEOUT);
         let mut inflight: JoinSet<()> = JoinSet::new();
         loop {
+            let idle_timeout = if voucher_seen.get() {
+                paid_idle
+            } else {
+                unpaid_idle
+            };
             tokio::select! {
                 biased;
                 accepted = conn.accept_bi() => match accepted {
                     Ok((send, recv)) => {
                         let permit = Arc::clone(&stream_sem).try_acquire_owned().ok();
                         let bound = Arc::clone(&bound_addr);
-                        // Reserved before the request is read, so a burst of
-                        // opens cannot pass the cap. A stream the stream cap
-                        // resets reserves none.
-                        let unadmitted_slot = permit
-                            .as_ref()
-                            .and_then(|_| unadmitted.try_take())
-                            .map(UnadmittedSlot::new);
                         let this = Arc::clone(&self);
                         // Boxed: the serve future is large (clippy::large_futures),
                         // and spawning the boxed future keeps it off the accept
@@ -172,7 +172,7 @@ impl ClientHandler {
                             recv,
                             permit,
                             bound,
-                            unadmitted_slot,
+                            voucher_seen.clone(),
                             peer,
                         ));
                         inflight.spawn(
@@ -219,7 +219,9 @@ impl ClientHandler {
                 },
                 // ADR 005 §Connection lifetime: close the connection after
                 // `idle_timeout` elapses with no stream — measured from the last
-                // stream's close, or from accept if none ever opened.
+                // stream's close, or from accept if none ever opened. A
+                // connection that has never carried a voucher has the short
+                // unpaid idle (ADR 005 § Unpaid streams).
                 // Gated on `is_empty()` so an active stream keeps the connection
                 // open; the fresh `sleep` per iteration re-arms on any activity,
                 // so the clock counts from the last stream's close. `biased`
@@ -315,31 +317,13 @@ impl ClientHandler {
         }
     }
 
-    /// Pin `hash` against capacity eviction for an open that has not passed
-    /// funding admission, counting the pin in `slot` against the node's pin
-    /// budget ([`super::MAX_UNADMITTED_PINS`]). Past the budget the open takes
-    /// no pin, and its blob stays evictable until admission pins it.
-    fn pin_unadmitted(
-        &self,
-        hash: Hash,
-        slot: &mut Option<UnadmittedSlot>,
-    ) -> Option<decdn_cache::InUse> {
-        let slot = slot.as_mut()?;
-        let Some(place) = self.unadmitted_pins.try_take() else {
-            tracing::debug!(%hash, "unadmitted pin budget spent; the open takes no pin");
-            return None;
-        };
-        slot.count_pin(place);
-        Some(self.cache.hold_in_use(hash))
-    }
-
     /// Serve one delivery stream end to end. Returns how the stream ended
     /// ([`ServeEnd`]); an `Err` is recorded on the span as `outcome = failed`.
     /// `conn` is the stream's connection: each proof wait reads its transport
     /// progress ([`proof_wait`](super::proof_wait)).
     ///
-    /// Kept as one linear, ADR-ordered sequence (stream caps → read → timestamp
-    /// gate → bind → deny gates → pin → blob gate → tier → sign → admit →
+    /// Kept as one linear, ADR-ordered sequence (stream cap → read → timestamp
+    /// gate → bind → deny gates → blob gate → tier → sign → admit → pin →
     /// deliver); splitting it would scatter the ADR-005 ordering invariants
     /// across helpers.
     ///
@@ -349,7 +333,7 @@ impl ClientHandler {
     /// ([`super::admission`]). A miss answers `NotFound` at once unless the
     /// request sets `pull_through`; one that sets it runs the funding gates,
     /// then the fill tiers. The stream holds its blob against capacity
-    /// eviction (`InUse`) while it lives.
+    /// eviction (`InUse`) from admission to its end.
     #[allow(
         clippy::cognitive_complexity,
         clippy::too_many_lines,
@@ -362,7 +346,7 @@ impl ClientHandler {
         mut recv: RecvStream,
         permit: Option<OwnedSemaphorePermit>,
         bound_addr: Arc<ArcSwapOption<Address>>,
-        unadmitted_slot: Option<UnadmittedSlot>,
+        voucher_seen: VoucherSeen,
         peer: PublicKey,
     ) -> anyhow::Result<ServeEnd> {
         // Stream-cap exhausted: reset the stream before reading anything and with
@@ -375,18 +359,6 @@ impl ClientHandler {
             reset_stream(&mut send, &mut recv, APP_ERR_RATE_LIMITED);
             return Ok(ServeEnd::Reset(ResetCause::StreamCapFull));
         }
-        // Unadmitted cap, on the same footing as the stream cap: a connection
-        // that holds its cap of streams not yet admitted gets no more of them.
-        // An open that answers before admission pins its blob, so without the
-        // cap one peer could hold many blobs against capacity eviction for
-        // free. The slot was reserved at accept; it moves into the stream's
-        // deferred admission, or drops once the stream is admitted at open or
-        // ends.
-        let Some(unadmitted_slot) = unadmitted_slot else {
-            reset_stream(&mut send, &mut recv, APP_ERR_RATE_LIMITED);
-            return Ok(ServeEnd::Reset(ResetCause::UnadmittedCapFull));
-        };
-        let mut unadmitted_slot = Some(unadmitted_slot);
         // Per-request limiter (ADR 005 §Request rate limiting), on the same
         // footing as the stream cap: refuse before the request is read, with no
         // signed response. Most refusals after the request is read sign a
@@ -680,12 +652,6 @@ impl ClientHandler {
             }
         }
 
-        // Hold the blob against capacity eviction while this stream lives
-        // (`InUse`), so an open that answers before admission still has its
-        // blob when the payer's first proof arrives. A takedown `evict` still
-        // removes a held blob. A miss drops the hold below: it holds nothing.
-        let mut pin = self.pin_unadmitted(hash, &mut unadmitted_slot);
-
         // Blob availability gate. A store fault is NOT an absence: an
         // `Unavailable` audit means the node genuinely lacks the blob (NotFound
         // / Withdrawn), but `Err` is a transient local store failure
@@ -716,7 +682,6 @@ impl ClientHandler {
         // quarantine holds the corrupt entry until GC reclaims it, so a fill
         // would pay for bytes that can never serve. Both answer `Withdrawn`.
         if audit.is_withdrawn() {
-            drop(pin.take());
             return self
                 .respond_error(&mut send, &req, ServeRejectReason::Withdrawn, rate_per_mb)
                 .await;
@@ -733,6 +698,11 @@ impl ClientHandler {
         // An open that answers before admission takes its slot at admission
         // (`super::admission`), so an unpaid open holds none.
         let mut shed_slot: Option<crate::load_shed::ShedSlot> = None;
+        // The blob pin of a miss that pulls through, taken at its admission
+        // and held at fn scope. An open that answers before admission takes
+        // its pin at admission (`super::admission`), so an unpaid open holds
+        // none.
+        let mut pin: Option<decdn_cache::InUse> = None;
         // The serve tier. The shed gate admits under it and the first-byte clock
         // records under it. The class is fixed here, because a buffered fill below
         // serves a miss through the cache-hit `deliver`, and that loop cannot tell.
@@ -750,7 +720,6 @@ impl ClientHandler {
                 .await
         };
         if (audit.is_serveable() || partial_size.is_some()) && !self.attested(hash).await {
-            drop(pin.take());
             return self
                 .respond_error(&mut send, &req, ServeRejectReason::Unattested, rate_per_mb)
                 .await;
@@ -779,12 +748,6 @@ impl ClientHandler {
             hit_size = Some(size);
             partial_hit = true;
         } else {
-            // A miss holds nothing to pin. A fill below that lands the blob
-            // takes a new hold before delivery.
-            drop(pin.take());
-            if let Some(slot) = unadmitted_slot.as_mut() {
-                slot.release_pin();
-            }
             // The miss sibling of the two hit counters above, on the same
             // pre-shed footing: the gate cannot satisfy this request from held
             // bytes. It records that classification only — the pull-through
@@ -862,7 +825,7 @@ impl ClientHandler {
                         total,
                         request_class,
                         client_node_id,
-                        unadmitted_slot.take(),
+                        voucher_seen,
                     );
                     // Boxed: the serve future is large
                     // (clippy::large_futures).
@@ -935,9 +898,9 @@ impl ClientHandler {
                         .await;
                 }
             }
-            // Admitted at its funding gates: the stream leaves the unadmitted
-            // count before the gates read the chain.
-            drop(unadmitted_slot.take());
+            // Admitted at its funding gates. The connection's idle close treats
+            // it as a paid connection from here.
+            voucher_seen.mark();
             let funding = match self
                 .funding_gates(
                     &req,
@@ -957,6 +920,9 @@ impl ClientHandler {
                 }
             };
             let pool_status = funding.pool_status;
+            // Admission takes the pin: the fill below lands into a held hash,
+            // and the stream holds it to its end.
+            pin = Some(self.cache.hold_in_use(hash));
 
             // Node-to-node cache-miss pull-through (#831). Fronting upstream
             // USDC egress is privileged: gate it on the request PROVING
@@ -1097,8 +1063,6 @@ impl ClientHandler {
                     .respond_error(&mut send, &req, ServeRejectReason::Unattested, rate_per_mb)
                     .await;
             }
-            // The blob landed: hold it for the rest of the stream.
-            pin = Some(self.cache.hold_in_use(hash));
             admitted_at_open = Some(funding);
         }
         // Held at fn scope so the slot lives across `deliver` / `serve_via_*` and
@@ -1267,7 +1231,7 @@ impl ClientHandler {
                 total_bytes,
                 request_class,
                 client_node_id,
-                unadmitted_slot.take(),
+                voucher_seen,
             )),
         };
 

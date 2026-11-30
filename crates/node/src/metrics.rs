@@ -98,7 +98,6 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_signer_cap_exhausted_total",
     "decdn_serve_stream_rejected_stream_cap_full_total",
     "decdn_serve_stream_rejected_timestamp_skew_total",
-    "decdn_serve_stream_rejected_unadmitted_cap_full_total",
     "decdn_serve_stream_rejected_unaccepted_pool_total",
     "decdn_serve_stream_rejected_unattested_total",
     "decdn_serve_stream_rejected_unknown_lane_total",
@@ -476,10 +475,11 @@ pub struct DecdnMetrics {
     pub unredeemed_usdc: Gauge,
     /// `cdn/client/v1` connections closed by the application-layer idle reaper
     /// (ADR 005 §Connection lifetime): no stream for `APP_IDLE_TIMEOUT` after the
-    /// last one closed. A sustained rate flags peers parking streamless
-    /// keep-alive'd connections — the abuse pattern the reaper exists to reclaim,
-    /// invisible in `active_connections` alone. Operator-visible name:
-    /// `decdn_client_idle_close_total`.
+    /// last one closed, or for `UNPAID_IDLE_TIMEOUT` on a connection that has
+    /// never carried a voucher (ADR 005 § Unpaid streams). A sustained rate flags
+    /// peers parking streamless keep-alive'd connections, or opening streams
+    /// they never pay for, invisible in `active_connections` alone.
+    /// Operator-visible name: `decdn_client_idle_close_total`.
     pub client_idle_close: Counter,
     /// OTLP span-export batches whose export call failed (connect error,
     /// non-OK gRPC status, or timeout), counted at the batch exporter. Spans
@@ -1893,13 +1893,6 @@ pub struct DecdnMetrics {
     /// sends no signed response. A client that opens more concurrent streams
     /// than the cap drives it.
     pub serve_stream_rejected_stream_cap_full: Counter,
-    /// `decdn_serve_stream_rejected_unadmitted_cap_full_total`:
-    /// `cdn/client/v1` streams reset with `RATE_LIMITED` because the connection
-    /// already held `MAX_UNADMITTED_STREAMS_PER_CONNECTION` streams that have
-    /// not passed admission. The node reads no request and sends no signed
-    /// response. A peer that opens streams and
-    /// does not pay on them drives it.
-    pub serve_stream_rejected_unadmitted_cap_full: Counter,
     /// `decdn_serve_stream_request_unreadable_total`: `cdn/client/v1` streams
     /// reset because the node could not read the first request: the read timed
     /// out, the peer reset the stream or dropped the connection, the length
@@ -3025,10 +3018,6 @@ recorders! {
     /// Record a `cdn/client/v1` stream reset because the connection's stream cap
     /// was full.
     serve_stream_rejected_stream_cap_full => serve_stream_rejected_stream_cap_full.inc();
-
-    /// Record a `cdn/client/v1` stream reset because the connection held its cap
-    /// of streams that have not passed admission.
-    serve_stream_rejected_unadmitted_cap_full => serve_stream_rejected_unadmitted_cap_full.inc();
 
     /// Record a `cdn/client/v1` stream reset because its first request could not
     /// be read. Peer-side.

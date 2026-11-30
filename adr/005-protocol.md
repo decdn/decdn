@@ -71,7 +71,7 @@ A client whose persisted peer store holds enough fresh peers does not send disco
 
 **Bounds.** A client bounds each discovery open at 5 s. It holds at most 8 discovery opens on one node at a time. A node bounds each discovery open of its miss path at 2.5 s (`OPEN_CEILING`): 1 s for the dial, 1 s for the exchange, and the 500 ms path grace.
 
-**A discovery open is public information.** The answer shows content availability, the quote and the node identity. None of this is confidential. Node identities are in a public on-chain registry. An open needs a pool and a verified client binding, but a client can make a binding for a new key at no cost. So any party can map availability and quotes by bulk opens. This is inherent to a system where nodes must be discoverable to serve content. The request rate limit ([§ Request rate limiting](#request-rate-limiting)) and the unadmitted-stream cap ([§ Open-stream pin](#open-stream-pin)) bound the cost of bulk opens to the node. The signature on an answer exists for accountability, not for confidentiality.
+**A discovery open is public information.** The answer shows content availability, the quote and the node identity. None of this is confidential. Node identities are in a public on-chain registry. An open needs a pool and a verified client binding, but a client can make a binding for a new key at no cost. So any party can map availability and quotes by bulk opens. This is inherent to a system where nodes must be discoverable to serve content. The request rate limit ([§ Request rate limiting](#request-rate-limiting)) and the short life of an unpaid stream ([§ Unpaid streams](#unpaid-streams)) bound the cost of bulk opens to the node. The signature on an answer exists for accountability, not for confidentiality.
 
 #### Coverage consistency
 
@@ -107,17 +107,18 @@ A node runs funding admission before it sends a byte. Admission checks the pool 
 
 So a discovery open costs the node no chain read, and an unpaid stream cannot spend the RPC quota of the node. Load shedding also waits for the first voucher on a deferred open, so an unpaid open takes no shed slot.
 
-#### Open-stream pin
+#### Unpaid streams
 
-A node pins the blob of an open stream against capacity eviction ([ADR 040](040-cache-policy.md#pinning-durable-operator-evict-and-the-open-stream-pin-stay-engine-enforced)). The node takes the pin before it checks its store for the blob. It drops the pin on a miss, and takes it again when a fill lands. Otherwise the pin ends when the stream ends: on payment to the end, a cancel, a reset or a timeout. So capacity eviction does not remove the blob between the answer and the first voucher. A takedown or an operator evict still removes a pinned blob.
+A stream is unpaid from its answer until its first voucher. The first voucher starts admission ([§ Deferred admission](#deferred-admission)). Admission pins the blob against capacity eviction ([ADR 040](040-cache-policy.md#pinning-durable-operator-evict-and-the-open-stream-pin-stay-engine-enforced)). A miss with `pull_through` set runs admission at open, so it takes the pin before its fill. The pin ends when the stream ends: on payment to the end, a cancel, a reset or a timeout. A takedown or an operator evict still removes a pinned blob.
 
-Without a bound, one peer could pin many blobs with unpaid opens and block capacity eviction for paid fills. Three bounds apply:
+An unpaid stream holds no pin, no load-shed slot and no chain read. Capacity eviction can remove its blob before the first voucher. Then the stream ends before any `ChunkData`, and the requester opens the span on another holder.
 
-- **Per connection.** A node caps the streams on one connection that have not passed funding admission at `MAX_UNADMITTED_STREAMS_PER_CONNECTION` (10). The node reserves a slot when it accepts a stream, before it reads the request. A stream past the cap is reset with `RATE_LIMITED`, and the node signs no response for it. The slot is free when the stream is admitted or ends. A miss with `pull_through` set is admitted at its funding gates. Any other stream is admitted at its first voucher.
-- **Per node.** Binding keys cost nothing, so one peer can open many connections. A node holds at most `MAX_UNADMITTED_PINS` (256) pins for streams that have not passed admission, over all its connections. This is one pin for each connection handler at the default `max_concurrent_handlers` (256). An open past this budget still answers, but it takes no pin, so its blob stays evictable. Admission pins the blob of every admitted stream for the rest of the stream.
-- **In time.** A node waits for the first voucher of a stream that has not passed admission for a fixed `VOUCHER_READ_TIMEOUT` (10 s) from the answer. Traffic on other streams of the connection does not extend this wait. Then the stream ends and its pin ends.
+An unpaid stream dies within seconds. Two time bounds apply:
 
-A client keeps its own streams inside the per-connection cap. It holds at most `MAX_UNADMITTED_STREAMS_PER_CONNECTION` opens on one node's connection, from the open until the first voucher of the stream, or until the stream is cancelled or fails. This includes discovery opens, lane opens, gap fills and retries, and the upstream opens of a node. Discovery opens use at most 8 of these places, so lane opens always have room. An open past the client's bound waits for a free place. It is never reset.
+- **First voucher.** A node waits for the first voucher of an unpaid stream for a fixed `FIRST_VOUCHER_TIMEOUT` (2 s) from the answer. Traffic on other streams of the connection does not extend this wait. A requester that takes the answer pays about one round trip after it. After the deadline, the stream ends. The proof wait of a paid stream is separate: `VOUCHER_READ_TIMEOUT` (10 s) with no transport progress (#2230).
+- **Connection.** A connection that has never carried a voucher closes `UNPAID_IDLE_TIMEOUT` (3 s) after its last stream ends ([§ Connection lifetime](#connection-lifetime)). A connection that has carried a voucher keeps the idle close of `APP_IDLE_TIMEOUT` (30 s).
+
+The node has no count of unpaid streams. The per-connection stream cap ([§ Concurrent stream limits](#concurrent-stream-limits)) and the request rate limit ([§ Request rate limiting](#request-rate-limiting)) bound the unpaid streams of one peer. A client keeps no count of its unpaid streams on a node.
 
 #### Rate bounds
 
@@ -381,7 +382,7 @@ Implementation constraint: the payer must have a single voucher-signing and chai
 #### Connection lifetime
 
 - Connections remain open while any stream is active (on-chain pool closure does not affect connection lifetime).
-- **Idle timeout:** 30 seconds after the last stream closes and no unacknowledged vouchers remain in flight. Endpoints SHOULD send periodic QUIC PING frames when otherwise idle, with a default interval of 10 seconds (below the idle timeout) to prevent NAT middleboxes from dropping the mapping.
+- **Idle timeout:** 30 seconds after the last stream closes and no unacknowledged vouchers remain in flight. A connection that has never carried a voucher closes 3 seconds after its last stream closes ([§ Unpaid streams](#unpaid-streams)). Endpoints SHOULD send periodic QUIC PING frames when otherwise idle, with a default interval of 10 seconds (below the idle timeout) to prevent NAT middleboxes from dropping the mapping.
 
 ### Error Handling and Retry Semantics
 
@@ -443,7 +444,7 @@ Every refusal scopes to the node that sent it, for the current fetch. A requeste
 
 **`Unfunded` is gated on a proven requester.** The node speaks `Unfunded` only to a requester that passed the lane-ownership proof: it holds a lane on this node or presents a verified capability for the pool. Any other requester gets `NotFound` for the same state. So a requester cannot tell "no such content" from "this pool cannot pay", and pool and signer state stay unmappable off the wire ([ADR 003 § Pool solvency](003-payments.md#pool-solvency-and-the-refundable-floor-m)).
 
-**A withdrawn blob gets `Declined`.** A node withdraws a blob by an operator evict or by a quarantine of corrupt bytes. An `ok: true` answer followed by a later refusal is not a fault. Capacity eviction does not withdraw a blob while a stream on it is open ([§ Open-stream pin](#open-stream-pin)). A high rate of these refusals means that the operator evicts often, or that the store finds corrupt bytes.
+**A withdrawn blob gets `Declined`.** A node withdraws a blob by an operator evict or by a quarantine of corrupt bytes. An `ok: true` answer followed by a later refusal is not a fault. Capacity eviction does not withdraw a blob while a paid stream on it is open ([§ Unpaid streams](#unpaid-streams)). A high rate of these refusals means that the operator evicts often, or that the store finds corrupt bytes.
 
 #### `VoucherRejected` semantics
 
@@ -588,7 +589,7 @@ All protocol messages use [postcard](https://docs.rs/postcard) — compact, no-s
 - The path RTT does not time the connect, because iroh's NAT traversal on a first connection adds time that the paid stream does not see. The requester waits up to 500 ms after the answer for hole punching to select a direct path. A peer that is still on the relay when the wait ends reads its relay RTT, which can be high, and the requester marks that RTT as not direct
 - A node under load can answer discovery opens quickly but deliver slowly — path RTT is necessary but not sufficient. Reputation (a separate system) provides the longer-term signal
 - Each candidate in a discovery round signs an answer and, when it serves, sends a size proof, though only one candidate gets paid. The request rate limit bounds this unpaid work
-- An open stream pins its blob and holds an unadmitted slot until the requester pays or cancels. A requester that does neither holds them until the proof-wait timeout of the node. The per-connection cap bounds this
+- An unpaid stream holds no pin, so capacity eviction can remove its blob before the first voucher. The stream then ends before any `ChunkData`, and the requester opens the span on another holder. The first-voucher deadline keeps this window to about one round trip
 - Wire frame size is a node-local choice, so two nodes serving the same blob can frame it differently. This is sound because the bao codec verifies chunk groups independently of frame boundaries ([ADR 038](038-bao-verified-range-streaming.md#adr-038-bao-verified-range-streaming-on-cdnclientv1)) and the payment meter counts bytes, not frames. The cost is that a serve path must buffer to its target size before it can emit a frame
 - `ChunkPreimage` is a new `ClientMessage` variant, so adding it renumbers the variant tail. Before mainnet, this is a straight in-place change with no compatibility shim ([ADR 013](013-schema-evolution.md#adr-013-schema-evolution)); after the mainnet deployment the same change would be Tier-3 and require `cdn/client/v2`
 - Concurrent streams sharing a `pool_id` require the payer to maintain one hash chain and one signing task per lane; per-stream independence is lost for payment tracking

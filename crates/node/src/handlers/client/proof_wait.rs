@@ -20,11 +20,12 @@
 //!
 //! The first proof of a stream that has not passed funding admission does not
 //! wait that way ([`await_first_proof`]). Its wait is a fixed
-//! [`VOUCHER_READ_TIMEOUT`] from the answer, and no transport progress extends
+//! [`FIRST_VOUCHER_TIMEOUT`] from the answer, and no transport progress extends
 //! it. Before that proof the node has sent the stream nothing but its answer,
 //! so progress on the connection is traffic of other streams. Otherwise cheap
-//! opens on sibling streams could hold an unpaid stream, and the blob it pins,
-//! open until the ceiling.
+//! opens on sibling streams could hold an unpaid stream open until the
+//! ceiling. A payer that takes the answer pays about one round trip after it,
+//! so the deadline is short, and an unpaid stream ends within seconds.
 //!
 //! The ceiling is per owed chunk, not per proof. A chunk can take up to
 //! `MAX_PROOFS_PER_CHUNK` proofs, and [`ChunkProofs`] counts them and holds
@@ -49,7 +50,7 @@ use iroh::TransportAddr;
 use iroh::endpoint::{Connection, PathStats};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::{MAX_PROOFS_PER_CHUNK, VOUCHER_READ_TIMEOUT};
+use super::{FIRST_VOUCHER_TIMEOUT, MAX_PROOFS_PER_CHUNK, VOUCHER_READ_TIMEOUT};
 
 /// The longest the serve loop waits for the proofs of one owed chunk,
 /// transport progress or not. The clock starts with the chunk's first proof
@@ -268,7 +269,7 @@ async fn wait_for_proof<T>(
 }
 
 /// Wait for `read`, the first proof of a stream that has not passed funding
-/// admission, on `conn`: at most [`VOUCHER_READ_TIMEOUT`] from now, whatever
+/// admission, on `conn`: at most [`FIRST_VOUCHER_TIMEOUT`] from now, whatever
 /// the connection sends meanwhile (see the module docs).
 ///
 /// # Errors
@@ -288,13 +289,13 @@ async fn wait_for_first_proof<T>(
     read: impl Future<Output = anyhow::Result<T>>,
     path: impl Fn() -> String,
 ) -> anyhow::Result<T> {
-    tokio::time::timeout(VOUCHER_READ_TIMEOUT, read)
+    tokio::time::timeout(FIRST_VOUCHER_TIMEOUT, read)
         .await
         .unwrap_or_else(|_| {
             Err(ProofWaitFault {
                 kind: ProofWaitKind::Stalled,
                 detail: format!(
-                    "no first proof within {VOUCHER_READ_TIMEOUT:.1?} of the answer; traffic on \
+                    "no first proof within {FIRST_VOUCHER_TIMEOUT:.1?} of the answer; traffic on \
                      other streams does not extend this wait ({})",
                     path()
                 ),
