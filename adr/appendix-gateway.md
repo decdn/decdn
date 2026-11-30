@@ -348,17 +348,16 @@ site. A top-level navigation to a site origin with `Sec-Fetch-Site:
 cross-site` or `same-site` gets an interstitial page. The page names the site
 host, the bundle hash and the namespace. It tells the user that the site
 spends the gateway's capabilities. The site serves nothing for that
-navigation until the user selects Continue. Continue is a form that posts to
-the same URL with a token. The token is a keyed BLAKE3 hash of the site host.
-The gateway makes the key at start. The gateway accepts the post only with
-`Sec-Fetch-Site: same-origin` and an `Origin` that is the site origin, so no
-other page can submit it. The interstitial has `frame-ancestors 'none'` and
-`X-Frame-Options: DENY`, so no other page can frame it. After the post, the
-gateway redirects (303) to the URL, and the site serves it. The consent
-applies to that site origin until the gateway stops. The gateway keeps it in
-memory only. A typed URL or a bookmark (`none`), the site's own navigation
-(`same-origin`) and a client outside a browser get no interstitial. A public
-gateway shows no interstitial.
+navigation. The interstitial is on the site origin and keeps no state.
+Continue is a link to the same URL (`href=""`). When the user selects it, the
+browser sends a navigation with `Sec-Fetch-Site: same-origin`, and the site
+serves it. No other page can send a same-origin navigation to the site. The
+interstitial has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no
+other page can frame it. The consent applies to one navigation only. The
+gateway records nothing. A second link from another site asks again. A typed
+URL or a bookmark (`none`), the site's own navigation (`same-origin`) and a
+client outside a browser get no interstitial. A public gateway shows no
+interstitial.
 
 ## Cache
 

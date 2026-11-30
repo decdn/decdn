@@ -240,7 +240,6 @@ async fn test_gateway_cached(
         manifest_buffer: Semaphore::new(MANIFEST_BUFFER_BYTES),
         hosts: allowed_hosts("127.0.0.1:8484".parse().unwrap()),
         sites,
-        consents: Consents::default(),
         metrics: Metrics::default(),
         active: std::sync::Mutex::new(HashMap::new()),
         next_pull: AtomicU64::new(0),
@@ -847,18 +846,6 @@ async fn send(
     path: &str,
     headers: &[(&str, &str)],
 ) -> Answer {
-    send_with(gateway, method, host, path, headers, "").await
-}
-
-/// [`send`] with `body`.
-async fn send_with(
-    gateway: &Arc<Gateway>,
-    method: Method,
-    host: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> Answer {
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -867,7 +854,7 @@ async fn send_with(
         req = req.header(*name, *value);
     }
     let response = Arc::clone(gateway)
-        .handle(req.body(Full::new(Bytes::from(body.to_owned()))).unwrap())
+        .handle(req.body(Full::new(Bytes::new())).unwrap())
         .await;
     let status = response.status();
     let headers = response.headers().clone();
@@ -1176,28 +1163,11 @@ const LINKED: &[&[(&str, &str)]] = &[
     ],
 ];
 
-/// The token in an interstitial's Continue form.
-fn form_token(page: &str) -> String {
-    let start = page.find("name=\"token\" value=\"").unwrap() + "name=\"token\" value=\"".len();
-    page[start..].split('"').next().unwrap().to_owned()
-}
-
-/// The browser headers of the interstitial's own Continue post.
-fn continue_headers(origin: &str) -> [(&str, &str); 5] {
-    [
-        ("sec-fetch-site", "same-origin"),
-        ("sec-fetch-mode", "navigate"),
-        ("sec-fetch-dest", "document"),
-        ("origin", origin),
-        ("content-type", "application/x-www-form-urlencoded"),
-    ]
-}
-
 /// A link on another site opens a site's interstitial, which names the site,
-/// may not be framed, and pays for nothing: the site serves no entry for
-/// that navigation until the user continues.
+/// links Continue to its own URL, may not be framed, and pays for nothing:
+/// the site serves no entry for that navigation, and each link asks again.
 #[tokio::test]
-async fn a_link_from_another_site_opens_the_interstitial_and_pays_nothing() {
+async fn a_cross_site_navigation_gets_the_interstitial_and_no_pull_starts() {
     for linked in LINKED {
         let (gateway, host, caps) = site_gateway_logged().await;
         let page = request(&gateway, &host, "/docs/?tab=2", linked).await;
@@ -1209,6 +1179,7 @@ async fn a_link_from_another_site_opens_the_interstitial_and_pays_nothing() {
             page.body
         );
         assert!(!page.body.contains("<p>docs</p>"), "{}", page.body);
+        assert!(page.body.contains("<a class=\"go\" href=\"\">Continue</a>"));
         let policy = page.header(header::CONTENT_SECURITY_POLICY).unwrap();
         assert_eq!(policy, consent::POLICY);
         assert_eq!(page.header(header::X_FRAME_OPTIONS), Some("DENY"));
@@ -1220,92 +1191,27 @@ async fn a_link_from_another_site_opens_the_interstitial_and_pays_nothing() {
     }
 }
 
-/// After Continue, the site serves the link's page and its pages spend, and
-/// a later link from another site opens it directly.
+/// Continue on the interstitial navigates to the same URL from the site's
+/// own origin (`same-origin`), and the site serves it and spends. The next
+/// link from another site asks again.
 #[tokio::test]
-async fn continue_lets_a_linked_site_serve_and_spend() {
-    let (gateway, host) = site_gateway().await;
-    let origin = gateway.sites.origin(&host);
-    let linked = LINKED[0];
-    let page = request(&gateway, &host, "/docs/?tab=2", linked).await;
-    let token = form_token(&page.body);
-    let posted = send_with(
-        &gateway,
-        Method::POST,
-        &host,
-        "/docs/?tab=2",
-        &continue_headers(&origin),
-        &format!("token={token}"),
-    )
-    .await;
-    assert_eq!(posted.status, StatusCode::SEE_OTHER, "{}", posted.body);
-    let back = format!("{origin}/docs/?tab=2");
-    assert_eq!(posted.header(header::LOCATION), Some(back.as_str()));
-    let docs = request(&gateway, &host, "/docs/", linked).await;
+async fn a_same_origin_navigation_to_the_same_url_serves_and_spends() {
+    let (gateway, host, caps) = site_gateway_logged().await;
+    let page = request(&gateway, &host, "/docs/?tab=2", LINKED[0]).await;
+    assert!(page.body.contains("Open this decdn site?"), "{}", page.body);
+    assert!(caps.lock().unwrap().is_empty());
+    let docs = request(&gateway, &host, "/docs/?tab=2", CLICK).await;
     assert_eq!(
         (docs.status, docs.body.as_str()),
         (StatusCode::OK, "<p>docs</p>")
     );
-    let style = request(&gateway, &host, "/css/site.css", SAME_ORIGIN).await;
-    assert_eq!(style.status, StatusCode::OK);
-
-    // The consent is the site's alone: the same bundle under a namespace is
-    // another origin, and asks.
-    let other = gateway.sites.site_host(&Site {
-        hash: BLOB,
-        namespace: Some(7),
-    });
-    let asked = request(&gateway, &other, "/docs/", linked).await;
+    assert!(!caps.lock().unwrap().is_empty());
+    let again = request(&gateway, &host, "/docs/?tab=2", LINKED[0]).await;
     assert!(
-        asked.body.contains("Open this decdn site?"),
+        again.body.contains("Open this decdn site?"),
         "{}",
-        asked.body
+        again.body
     );
-    assert!(asked.body.contains("<code>7</code>"), "{}", asked.body);
-}
-
-/// Only the interstitial's own post, from the site's origin with the site's
-/// token, continues: another page's post, or a wrong token, is refused, and
-/// the site still asks.
-#[tokio::test]
-async fn only_the_sites_own_interstitial_continues() {
-    let (gateway, host, caps) = site_gateway_logged().await;
-    let origin = gateway.sites.origin(&host);
-    let page = request(&gateway, &host, "/", LINKED[0]).await;
-    let token = form_token(&page.body);
-    let other = gateway.sites.site_host(&Site {
-        hash: OTHER,
-        namespace: None,
-    });
-    let other_origin = gateway.sites.origin(&other);
-    // The token the other site's interstitial carries.
-    let other_token = form_token(&request(&gateway, &other, "/", LINKED[0]).await.body);
-    let cross = [
-        ("sec-fetch-site", "cross-site"),
-        ("sec-fetch-mode", "navigate"),
-        ("sec-fetch-dest", "document"),
-        ("origin", "http://evil.example"),
-    ];
-    let sibling = continue_headers(&other_origin);
-    let sibling = [sibling[0], sibling[1], sibling[2], sibling[3]];
-    let refused: [(&[(&str, &str)], String); 5] = [
-        (&cross, format!("token={token}")),
-        (&sibling, format!("token={token}")),
-        (&continue_headers(&origin), format!("token={other_token}")),
-        (&continue_headers(&origin), "token=00".to_owned()),
-        (&[], format!("token={token}")),
-    ];
-    for (headers, body) in &refused {
-        let answer = send_with(&gateway, Method::POST, &host, "/", headers, body).await;
-        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{headers:?} {body}");
-    }
-    let still = request(&gateway, &host, "/", LINKED[0]).await;
-    assert!(
-        still.body.contains("Open this decdn site?"),
-        "{}",
-        still.body
-    );
-    assert!(caps.lock().unwrap().is_empty());
 }
 
 /// A typed URL, a bookmark and the site's own navigation open a site with
