@@ -539,6 +539,15 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         return pools[poolId];
     }
 
+    /// @notice One `pools[poolIds[i]]` read per id, in input order. An unknown
+    ///         id reads as a zero record, as in `getPool`.
+    function getPoolsByIds(bytes32[] calldata poolIds) external view returns (Pool[] memory records) {
+        records = new Pool[](poolIds.length);
+        for (uint256 i = 0; i < poolIds.length; i++) {
+            records[i] = pools[poolIds[i]];
+        }
+    }
+
     /// @notice The registration of `signer` on `poolId`.
     function getAuthorization(bytes32 poolId, address signer) external view returns (Authorization memory) {
         return authorized[poolId][signer];

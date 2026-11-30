@@ -20,8 +20,9 @@
 //!   so a receipt the node missed or another redeemer's landing never costs a
 //!   no-op `redeemMany`.
 //! - **Pool reads.** The serve path's `{owner, remaining, lifecycle}` comes from
-//!   `getPool` reads held in a [`PoolProjection`]: one on an admission that
-//!   holds no fresh read, and a refresh every
+//!   pool reads held in a [`PoolProjection`]: one on an admission that holds
+//!   no fresh read, batched with the other admissions' reads into one
+//!   `getPoolsByIds` call, and a `getPool` refresh every
 //!   [`crate::pool_view::POOL_REFRESH_INTERVAL`] of every
 //!   pool with a live lane, with a `getAuthorizations` read of that pool's live
 //!   signers. The redeemer reads `getPool` before a submit for a pool it holds
@@ -81,7 +82,7 @@ use decdn_incentive::payment_pool::{PaymentPool, to_pool_u64};
 use decdn_incentive::sig_canon::is_high_s;
 use decdn_incentive::{Deployment, LaneKey, LaneState, PoolId, PoolStateStore, SettlementLedger};
 use futures_util::StreamExt as _;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::warn_throttle::WarnThrottle;
@@ -119,8 +120,8 @@ const RESOLVE_VERDICT_TTL: Duration = Duration::from_mins(1);
 /// is admitted again a few seconds after the RPC recovers. It is not zero: in an
 /// outage a request inside the window refuses at once instead of waiting out a
 /// read of its own. The window starts when the read ends; while a read is in
-/// flight, other requests for that pool wait on it (see [`ReadSlot`]), so an
-/// outage costs one read per pool at a time.
+/// flight, other requests wait for the next batch ([`admit_read_worker`]), so
+/// an outage costs one batch read at a time.
 const RESOLVE_FAULT_TTL: Duration = Duration::from_secs(5);
 
 /// Why a pool sits in the admit-path negative cache. The reason picks the
@@ -146,37 +147,29 @@ impl NegativeReason {
 /// Cap on the admit-path negative cache, bounding its memory against a flood of
 /// distinct nonexistent pool ids. At the cap an insert first prunes lapsed
 /// entries; if the cache is still full it skips the insert, so a flood of
-/// distinct in-window negatives past the cap pays one `getPool` per admit rather
-/// than growing the cache without limit.
+/// distinct in-window negatives past the cap pays one batched read per admit
+/// rather than growing the cache without limit.
 const RESOLVE_NEGATIVE_CACHE_MAX: usize = 4096;
 
 /// Cap on the admit-path signer-auth cache, bounding its memory against a flood of
 /// distinct `(pool, signer)` pairs. At the cap an insert first prunes lapsed
 /// reads, then evicts the oldest read, so the map never grows without bound and
-/// an evicted signer pays one `getAuthorization` on its next admit.
+/// an evicted signer pays one batched read on its next admit.
 const AUTH_CACHE_MAX: usize = 4096;
 
-/// How many admit-path chain reads (`getPool`, `getAuthorization`) may be in
-/// flight at once, across every pool and signer. Each distinct key coalesces to
-/// one read, but a flood of distinct pool ids or signers would otherwise send
-/// one read each at once and spend the operator's RPC quota, and a stalled
-/// provider then refuses every serve. A read's own timeout starts once it holds
-/// a slot.
-const ADMIT_CHAIN_READ_CONCURRENCY: usize = 16;
-
-/// How long an admit-path read waits for a free slot
-/// ([`ADMIT_CHAIN_READ_CONCURRENCY`]) before the node refuses the request. A wait
-/// that runs out says this node is busy, not that the pool or signer faulted,
-/// so it is not negative-cached: the next request reads again. Shorter than
-/// the 10 s read timeout, so a refused request waits less than one read could.
+/// How long an admit-path read waits for a batch to take it
+/// ([`admit_read_worker`]) before the node refuses the request. A wait that
+/// runs out says this node is busy, not that the pool or signer faulted, so it
+/// is not negative-cached: the next request reads again. Shorter than the 10 s
+/// read timeout, so a refused request waits less than one read could.
 const ADMIT_CHAIN_READ_SLOT_WAIT: Duration = Duration::from_secs(5);
 
-/// Minimum gap between `warn!` lines for a failed admit-path chain read. A
-/// remote peer drives one read per fresh pool id or signer, so a failing
-/// endpoint would otherwise log once per request.
+/// Minimum gap between `warn!` lines for a failed admit-path batch read. A
+/// remote peer drives a batch with each fresh pool id or signer, so a failing
+/// endpoint would otherwise log once per batch.
 const ADMIT_READ_FAULT_WARN_INTERVAL: Duration = Duration::from_mins(1);
 
-/// One `getAuthorization` read held in the signer-auth cache.
+/// One signer authorization read held in the signer-auth cache.
 ///
 /// A registered signer's `cap`, `expiry` and `spent` grow as providers land
 /// capabilities and redemptions, and an unregistered signer may
@@ -802,11 +795,11 @@ impl ClosedPools {
 /// before a serve is admitted.
 ///
 /// [`status`](crate::pool_view::PoolView::status) answers from a `getPool` read
-/// younger than [`POOL_REFRESH_INTERVAL`] and otherwise does ONE `getPool` at
+/// younger than [`POOL_REFRESH_INTERVAL`] and otherwise reads the pool once at
 /// admission — a read the admission path tolerates (it may block) — holds a
 /// servable pool's read in the projection, and refuses an absent, closed, or
-/// faulted pool. Every admit-path chain read (`getPool` and the signer's
-/// `getAuthorization`) runs under `chain_events::timed`'s default bound, so a
+/// faulted pool. Every admit-path chain read (`getPoolsByIds` and the signer's
+/// `getAuthorizations`) runs under `chain_events::timed`'s default bound, so a
 /// hung read times out and takes the fault path instead of stalling admission.
 /// The settlement service re-reads every pool and signer with a live lane each
 /// [`POOL_REFRESH_INTERVAL`] ([`Self::refresh_live`]).
@@ -820,21 +813,22 @@ impl ClosedPools {
 /// found not-servable (`RESOLVE_VERDICT_TTL`) or whose read faulted (the far
 /// shorter `RESOLVE_FAULT_TTL`), so a client re-requesting the same dead pool
 /// every request cannot drive one `getPool` per request, and one failed read does
-/// not refuse a live pool for the full verdict window. Reads are coalesced per
-/// pool: a request that finds a `getPool` in flight for its pool waits for it
-/// and takes its answer.
+/// not refuse a live pool for the full verdict window.
 ///
-/// The signer confirm reads `getAuthorization` once per `(pool, signer)` and
-/// keeps the answer for [`POOL_REFRESH_INTERVAL`] (see `AuthRead`). Those reads
-/// are coalesced per pair the same way.
+/// The signer confirm reads a `(pool, signer)` once and keeps the answer for
+/// [`POOL_REFRESH_INTERVAL`] (see `AuthRead`).
 ///
-/// Every read, of either kind, first takes one of
-/// `ADMIT_CHAIN_READ_CONCURRENCY` node-wide slots; a request that finds none
-/// within `ADMIT_CHAIN_READ_SLOT_WAIT` is refused and nothing is cached.
+/// Every admit read, of either kind, goes to one `admit_read_worker`, which
+/// has one batch in flight at a time. The misses that arrive while a batch
+/// runs gather into the next one, so a flood of unseen pools or signers costs
+/// one call per `WATERMARK_READ_BATCH_MAX` keys, not one call per key. A
+/// request that no batch takes within `ADMIT_CHAIN_READ_SLOT_WAIT` is refused
+/// and nothing is cached.
 pub struct ResolvingPoolView<P: Provider + Clone> {
-    /// The wallet/RPC-backed `PaymentPool` binding for the admit-path reads
-    /// (`getPool`, `getAuthorization`).
+    /// The wallet/RPC-backed `PaymentPool` binding for the live refresh.
     contract: PaymentPool::PaymentPoolInstance<P>,
+    /// The queue of the admit-read worker, which owns its own binding.
+    admit_reads: mpsc::UnboundedSender<AdmitRead>,
     /// The held `getPool` reads this view answers from and writes. Shared with
     /// the redeemer.
     projection: PoolProjection,
@@ -843,24 +837,11 @@ pub struct ResolvingPoolView<P: Provider + Clone> {
     /// The guard is held only to read/insert one entry, never across the
     /// `getPool` await.
     negative: Mutex<HashMap<B256, (NegativeReason, Instant)>>,
-    /// Pool id → a receiver for the in-flight admit `getPool` of that pool,
-    /// which carries the read's answer. See [`ReadSlot`]. The guard is held only to
-    /// read/insert one entry, never across the `getPool` await.
-    inflight: InflightReads<B256, Option<PoolStatus>>,
-    /// `(pool_id, signer)` → the last `getAuthorization` read of that pair, for
+    /// `(pool_id, signer)` → the last authorization read of that pair, for
     /// the admit-path signer confirm. [`cached_auth`] decides whether a read
     /// still answers. The guard is held only to read/insert one entry, never
-    /// across the `getAuthorization` await.
+    /// across a chain read.
     auth_cache: Mutex<HashMap<(B256, Address), AuthRead>>,
-    /// `(pool_id, signer)` → a receiver for the in-flight admit
-    /// `getAuthorization` of that pair. See [`ReadSlot`].
-    auth_inflight: InflightReads<(B256, Address), Option<SignerAuthorization>>,
-    /// Slots for admit-path chain reads; see [`ADMIT_CHAIN_READ_CONCURRENCY`].
-    chain_reads: tokio::sync::Semaphore,
-    /// Throttle for the `warn!` on a failed admit-path `getPool` or
-    /// `getAuthorization`. One window for both: they share one remedy, the
-    /// chain endpoint. Each fault also counts on `decdn_rpc_requests_total`.
-    read_fault_warn: WarnThrottle,
     /// Counts each signer confirm by what the cache held for it.
     metrics: Arc<Metrics>,
 }
@@ -874,42 +855,58 @@ impl<P: Provider + Clone> std::fmt::Debug for ResolvingPoolView<P> {
     }
 }
 
-impl<P: Provider + Clone> ResolvingPoolView<P> {
-    /// Wrap `projection` with admit-path `getPool` and `getAuthorization`
-    /// reads against `contract`.
+impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
+    /// Wrap `projection` with admit-path pool and signer reads against
+    /// `contract`, and spawn their `admit_read_worker`. The worker ends
+    /// when the view drops.
     #[must_use]
     pub fn new(
         contract: PaymentPool::PaymentPoolInstance<P>,
         projection: PoolProjection,
         metrics: Arc<Metrics>,
     ) -> Self {
+        let (admit_reads, queue) = mpsc::unbounded_channel();
+        tokio::spawn(admit_read_worker(contract.clone(), queue));
         Self {
             contract,
+            admit_reads,
             projection,
             negative: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashMap::new()),
             auth_cache: Mutex::new(HashMap::new()),
-            auth_inflight: Mutex::new(HashMap::new()),
-            chain_reads: tokio::sync::Semaphore::new(ADMIT_CHAIN_READ_CONCURRENCY),
-            read_fault_warn: WarnThrottle::new(ADMIT_READ_FAULT_WARN_INTERVAL),
             metrics,
         }
     }
+}
 
-    /// A slot for one admit-path chain read, or `None` when none frees up
-    /// within [`ADMIT_CHAIN_READ_SLOT_WAIT`]. A wait that runs out counts on
-    /// `serve_admit_read_slot_timeouts`, so an operator can tell a busy node
-    /// from pools that fail to resolve. The semaphore is never closed, so the
-    /// only `None` is a wait that ran out.
-    async fn read_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
-        let slot = tokio::time::timeout(ADMIT_CHAIN_READ_SLOT_WAIT, self.chain_reads.acquire())
-            .await
-            .ok()
-            .and_then(Result::ok);
-        if slot.is_none() {
-            self.metrics.serve_admit_read_slot_timeout();
+impl<P: Provider + Clone> ResolvingPoolView<P> {
+    /// Queue `key` for the next admit batch and wait for its answer. A request
+    /// that no batch takes within [`ADMIT_CHAIN_READ_SLOT_WAIT`] is
+    /// [`AdmitAnswer::Busy`] and counts on `serve_admit_read_slot_timeouts`,
+    /// so an operator can tell a busy node from pools that fail to resolve.
+    async fn admit_read<K, V>(
+        &self,
+        key: K,
+        wrap: fn(AdmitRequest<K, V>) -> AdmitRead,
+    ) -> AdmitAnswer<V> {
+        let (started, taken) = oneshot::channel();
+        let (answer, read) = oneshot::channel();
+        let queued = self.admit_reads.send(wrap(AdmitRequest {
+            key,
+            started,
+            answer,
+        }));
+        if queued.is_err() {
+            return AdmitAnswer::Fault;
         }
-        slot
+        match tokio::time::timeout(ADMIT_CHAIN_READ_SLOT_WAIT, taken).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return AdmitAnswer::Fault,
+            Err(_) => {
+                self.metrics.serve_admit_read_slot_timeout();
+                return AdmitAnswer::Busy;
+            }
+        }
+        read.await.map_or(AdmitAnswer::Fault, AdmitAnswer::Read)
     }
 
     /// The held `getPool` reads this view answers from.
@@ -991,35 +988,22 @@ impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
     }
 }
 
-impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
-    /// Read `pool_id` on-chain once and record the result: hold a servable
-    /// pool's read in the projection ([`PoolProjection::record_read`]), or
-    /// negative-cache
-    /// an absent / `Closed` pool as a [`NegativeReason::Verdict`] and a failed
-    /// read as a [`NegativeReason::Fault`]. A read that finds no admit-read slot
-    /// within [`ADMIT_CHAIN_READ_SLOT_WAIT`] caches nothing and answers `None`.
-    /// The caller holds the pool's [`ReadSlot::Lead`].
+impl<P: Provider + Clone> ResolvingPoolView<P> {
+    /// Read `pool_id` on-chain in the next admit batch and record the result:
+    /// hold a servable pool's read in the projection
+    /// ([`PoolProjection::record_read`]), or negative-cache an absent /
+    /// `Closed` pool as a [`NegativeReason::Verdict`] and a failed read as a
+    /// [`NegativeReason::Fault`]. A request that no batch takes in time caches
+    /// nothing and answers `None`.
     async fn resolve(&self, pool_id: B256) -> Option<PoolStatus> {
-        let Some(_slot) = self.read_slot().await else {
-            debug!(%pool_id, "admit getPool: no read slot free; refusing without caching");
-            return None;
-        };
-        // Bounded: the alloy HTTP provider sets no timeout of its own, so a hung
-        // read times out here and takes the fault path below.
-        let pool = match timed(None, "admit getPool", self.contract.getPool(pool_id).call()).await {
-            Ok(pool) => pool,
-            Err(err) => {
-                if let Some(suppressed) = self.read_fault_warn.admit() {
-                    warn!(
-                        error = %sanitize_err_chain(&err),
-                        %pool_id,
-                        suppressed_for = ?RESOLVE_FAULT_TTL,
-                        suppressed,
-                        interval = ?self.read_fault_warn.interval(),
-                        "admit getPool failed; refusing this pool until the negative cache lapses"
-                    );
-                }
+        let pool = match self.admit_read(pool_id, AdmitRead::Pool).await {
+            AdmitAnswer::Read(pool) => pool,
+            AdmitAnswer::Fault => {
                 remember_negative(&mut self.negative_cache(), pool_id, NegativeReason::Fault);
+                return None;
+            }
+            AdmitAnswer::Busy => {
+                debug!(%pool_id, "admit pool read: no batch took it in time; refusing uncached");
                 return None;
             }
         };
@@ -1062,44 +1046,22 @@ impl<P: Provider + Clone> ResolvingPoolView<P> {
 #[async_trait::async_trait]
 impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPoolView<P> {
     async fn status(&self, pool_id: B256) -> Option<PoolStatus> {
-        loop {
-            // Fast path: a read younger than the refresh interval — no chain call.
-            if let Some(status) = self.projection.fresh(pool_id) {
-                return Some(status);
-            }
-            // A pool recently found not-servable, or whose read faulted, is
-            // suppressed for its reason's window, so a re-request flood cannot
-            // storm `getPool`.
-            {
-                let guard = self
-                    .negative
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(reason) = negative_cache_hit(&guard, pool_id) {
-                    debug!(
-                        %pool_id,
-                        ?reason,
-                        "admit getPool suppressed by the negative cache; refusing"
-                    );
-                    return None;
-                }
-            }
-            match claim_read(&self.inflight, pool_id) {
-                ReadSlot::Lead(read) => {
-                    let status = self.resolve(pool_id).await;
-                    read.finish(status);
-                    return status;
-                }
-                // The reader sends its answer before it ends the read. A read
-                // that ends with no answer was cancelled: re-check, and take
-                // the read over if no other waiter has.
-                ReadSlot::Wait(mut done) => {
-                    if done.changed().await.is_ok() {
-                        return *done.borrow();
-                    }
-                }
-            }
+        // Fast path: a read younger than the refresh interval — no chain call.
+        if let Some(status) = self.projection.fresh(pool_id) {
+            return Some(status);
         }
+        // A pool recently found not-servable, or whose read faulted, is
+        // suppressed for its reason's window, so a re-request flood cannot
+        // storm the chain.
+        if let Some(reason) = negative_cache_hit(&self.negative_cache(), pool_id) {
+            debug!(
+                %pool_id,
+                ?reason,
+                "admit pool read suppressed by the negative cache; refusing"
+            );
+            return None;
+        }
+        self.resolve(pool_id).await
     }
 
     async fn cached_status(&self, pool_id: B256) -> Option<PoolStatus> {
@@ -1131,67 +1093,15 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
             CachedAuth::Absent => self.metrics.serve_signer_auth_first_read(),
             CachedAuth::Lapsed => self.metrics.serve_signer_auth_reread(),
         }
-        loop {
-            match claim_read(&self.auth_inflight, (pool_id, signer)) {
-                ReadSlot::Lead(read) => {
-                    let auth = self.read_authorization(pool_id, signer).await;
-                    read.finish(auth);
-                    return auth;
-                }
-                // A read that ends with no answer was cancelled: take the
-                // cache's answer if it landed one, else take the read over.
-                ReadSlot::Wait(mut done) => {
-                    if done.changed().await.is_ok() {
-                        return *done.borrow();
-                    }
-                    if let CachedAuth::Fresh(auth) = self.lookup_auth(pool_id, signer) {
-                        return Some(auth);
-                    }
-                }
+        // A fault or a busy refusal caches nothing and answers `None`, which
+        // refuses the signer as unconfirmed.
+        match self.admit_read((pool_id, signer), AdmitRead::Signer).await {
+            AdmitAnswer::Read(auth) => {
+                self.hold_auth(pool_id, signer, auth);
+                Some(auth)
             }
+            AdmitAnswer::Fault | AdmitAnswer::Busy => None,
         }
-    }
-}
-
-impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
-    /// Read `getAuthorization` for `(pool_id, signer)` and cache the answer. A
-    /// fault (an error or a timeout) caches nothing and answers `None`, which
-    /// refuses the signer as unconfirmed. The caller holds the pair's
-    /// [`ReadSlot::Lead`].
-    async fn read_authorization(
-        &self,
-        pool_id: B256,
-        signer: Address,
-    ) -> Option<SignerAuthorization> {
-        let Some(_slot) = self.read_slot().await else {
-            debug!(%pool_id, %signer, "admit getAuthorization: no read slot free; refusing");
-            return None;
-        };
-        // Bounded: a hung read times out here and takes the fault path below.
-        let auth = match timed(
-            None,
-            "admit getAuthorization",
-            self.contract.getAuthorization(pool_id, signer).call(),
-        )
-        .await
-        {
-            Ok(auth) => SignerAuthorization::from_onchain(&auth),
-            Err(err) => {
-                if let Some(suppressed) = self.read_fault_warn.admit() {
-                    warn!(
-                        error = %sanitize_err_chain(&err),
-                        %pool_id,
-                        %signer,
-                        suppressed,
-                        interval = ?self.read_fault_warn.interval(),
-                        "admit getAuthorization failed; refusing this signer"
-                    );
-                }
-                return None;
-            }
-        };
-        self.hold_auth(pool_id, signer, auth);
-        Some(auth)
     }
 }
 
@@ -1226,74 +1136,148 @@ fn remember_negative(
     }
 }
 
-/// Read key → a receiver for that key's in-flight admit chain read. The channel
-/// starts at a seen `V::default()` and carries the read's answer once it ends.
-type InflightReads<K, V> = Mutex<HashMap<K, watch::Receiver<V>>>;
-
-/// A request's place in the admit chain read for one key. At most one request
-/// per key reads at a time; the rest wait for it.
-enum ReadSlot<'a, K: Eq + Hash, V> {
-    /// No read is in flight: this request reads, and the guard ends the read.
-    Lead(InflightRead<'a, K, V>),
-    /// A read is in flight: the receiver's `changed` returns `Ok` with the
-    /// read's answer, or an error when the read ends unanswered.
-    Wait(watch::Receiver<V>),
-}
-
-/// A key's in-flight read. [`finish`](Self::finish) hands the answer to every
-/// waiter. Dropping it ends the read: it removes the key's entry, then drops
-/// the sender, which wakes every waiter. A cancelled reader ends the read with
-/// no answer, so a waiter then re-checks and takes over the read.
-struct InflightRead<'a, K: Eq + Hash, V> {
-    /// The map this read is registered in.
-    inflight: &'a InflightReads<K, V>,
-    /// The key being read.
+/// One admission miss queued for the [`admit_read_worker`].
+struct AdmitRequest<K, V> {
+    /// The pool id or `(pool, signer)` to read.
     key: K,
-    /// Carries the answer to the waiters. Dropped after [`Drop::drop`] removes
-    /// the entry, which closes the channel.
-    done: watch::Sender<V>,
+    /// Fires when a batch takes the request. A request whose waiter has gone
+    /// is left out of the batch.
+    started: oneshot::Sender<()>,
+    /// Carries the read's answer. A fault drops it unanswered.
+    answer: oneshot::Sender<V>,
 }
 
-impl<K: Eq + Hash, V> InflightRead<'_, K, V> {
-    /// Hand `answer` to every waiter, then end the read. The waiters take it
-    /// as their own answer, so the read's outcome reaches them whether or not
-    /// a cache had room to record it.
-    fn finish(self, answer: V) {
-        self.done.send_replace(answer);
+/// An admit read of either kind.
+enum AdmitRead {
+    /// A pool, read with `getPoolsByIds`.
+    Pool(AdmitRequest<B256, PaymentPool::Pool>),
+    /// A signer, read with `getAuthorizations`.
+    Signer(AdmitRequest<(B256, Address), SignerAuthorization>),
+}
+
+/// What an admit read answers its waiter.
+enum AdmitAnswer<V> {
+    /// The chain's answer.
+    Read(V),
+    /// The read failed or timed out.
+    Fault,
+    /// No batch took the request within [`ADMIT_CHAIN_READ_SLOT_WAIT`].
+    Busy,
+}
+
+/// The waiters of one batch, by key. Each key goes out once, however many
+/// requests wait on it.
+type Waiters<K, V> = HashMap<K, Vec<oneshot::Sender<V>>>;
+
+/// Move `request` into `waiters` and tell its waiter the batch took it. A
+/// request whose waiter has gone is dropped.
+fn take_request<K: Eq + Hash, V>(waiters: &mut Waiters<K, V>, request: AdmitRequest<K, V>) {
+    if request.started.send(()).is_ok() {
+        waiters.entry(request.key).or_default().push(request.answer);
     }
 }
 
-impl<K: Eq + Hash, V> Drop for InflightRead<'_, K, V> {
-    fn drop(&mut self) {
-        self.inflight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.key);
+/// Hand `answer` to every waiter of `key`.
+fn answer_waiters<K: Eq + Hash, V: Clone>(waiters: &mut Waiters<K, V>, key: &K, answer: &V) {
+    for waiter in waiters.remove(key).into_iter().flatten() {
+        let _gone = waiter.send(answer.clone());
     }
 }
 
-/// Join the in-flight read for `key`, or start one.
-fn claim_read<K: Eq + Hash + Copy, V: Default>(
-    inflight: &InflightReads<K, V>,
-    key: K,
-) -> ReadSlot<'_, K, V> {
-    let mut guard = inflight
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A closed channel means its read already ended: start a new one rather
-    // than wait on it, which would return at once and spin the caller's loop.
-    if let Some(done) = guard.get(&key)
-        && done.has_changed().is_ok()
-    {
-        return ReadSlot::Wait(done.clone());
+/// Serve the admit reads of one `PaymentPool` deployment, one batch at a time.
+/// A batch takes every request queued so far; the requests that arrive while
+/// it runs wait for the next batch. Pools go out in `getPoolsByIds` calls and
+/// signers in `getAuthorizations` calls, at most [`WATERMARK_READ_BATCH_MAX`]
+/// keys per call. The first fault of a kind ends that kind's reads for the
+/// batch, so an RPC outage costs one timeout per batch. Its unanswered waiters
+/// take the fault path. Ends when the view drops its queue.
+async fn admit_read_worker<P: Provider + Clone>(
+    contract: PaymentPool::PaymentPoolInstance<P>,
+    mut queue: mpsc::UnboundedReceiver<AdmitRead>,
+) {
+    // One window for both kinds: they share one remedy, the chain endpoint.
+    // Each fault also counts on `decdn_rpc_requests_total`.
+    let fault_warn = WarnThrottle::new(ADMIT_READ_FAULT_WARN_INTERVAL);
+    while let Some(first) = queue.recv().await {
+        let mut pools: Waiters<B256, PaymentPool::Pool> = HashMap::new();
+        let mut signers: Waiters<(B256, Address), SignerAuthorization> = HashMap::new();
+        let mut next = Some(first);
+        while let Some(read) = next {
+            match read {
+                AdmitRead::Pool(request) => take_request(&mut pools, request),
+                AdmitRead::Signer(request) => take_request(&mut signers, request),
+            }
+            next = queue.try_recv().ok();
+        }
+        read_admit_pools(&contract, pools, &fault_warn).await;
+        read_admit_signers(&contract, signers, &fault_warn).await;
     }
-    let (done, waiters) = watch::channel(V::default());
-    guard.insert(key, waiters);
-    ReadSlot::Lead(InflightRead {
-        inflight,
-        key,
-        done,
-    })
+}
+
+/// Read the pools of one admit batch and answer their waiters.
+async fn read_admit_pools<P: Provider + Clone>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    mut pools: Waiters<B256, PaymentPool::Pool>,
+    fault_warn: &WarnThrottle,
+) {
+    let ids: Vec<B256> = pools.keys().copied().collect();
+    for chunk in ids.chunks(WATERMARK_READ_BATCH_MAX) {
+        let call = contract.getPoolsByIds(chunk.to_vec());
+        match timed(None, "admit getPoolsByIds", call.call()).await {
+            Ok(records) => {
+                for (pool_id, record) in chunk.iter().zip(&records) {
+                    answer_waiters(&mut pools, pool_id, record);
+                }
+            }
+            Err(err) => {
+                if let Some(suppressed) = fault_warn.admit() {
+                    warn!(
+                        error = %sanitize_err_chain(&err),
+                        pools = ids.len(),
+                        suppressed_for = ?RESOLVE_FAULT_TTL,
+                        suppressed,
+                        interval = ?fault_warn.interval(),
+                        "admit pool read failed; refusing these pools until the negative cache lapses"
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Read the signers of one admit batch and answer their waiters.
+async fn read_admit_signers<P: Provider + Clone>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    mut signers: Waiters<(B256, Address), SignerAuthorization>,
+    fault_warn: &WarnThrottle,
+) {
+    let pairs: Vec<(B256, Address)> = signers.keys().copied().collect();
+    for chunk in pairs.chunks(WATERMARK_READ_BATCH_MAX) {
+        let pool_ids = chunk.iter().map(|(pool, _)| *pool).collect();
+        let addrs = chunk.iter().map(|(_, signer)| *signer).collect();
+        let call = contract.getAuthorizations(pool_ids, addrs);
+        match timed(None, "admit getAuthorizations", call.call()).await {
+            Ok(auths) => {
+                for (pair, auth) in chunk.iter().zip(&auths) {
+                    let auth = SignerAuthorization::from_onchain(auth);
+                    answer_waiters(&mut signers, pair, &auth);
+                }
+            }
+            Err(err) => {
+                if let Some(suppressed) = fault_warn.admit() {
+                    warn!(
+                        error = %sanitize_err_chain(&err),
+                        signers = pairs.len(),
+                        suppressed,
+                        interval = ?fault_warn.interval(),
+                        "admit signer read failed; refusing these signers"
+                    );
+                }
+                return;
+            }
+        }
+    }
 }
 
 /// The serve-path serve status a resolved `getPool` snapshot maps to, or `None`
@@ -1366,12 +1350,16 @@ async fn read_pools<P: Provider + Clone>(
 
 /// How recently a lane must have accepted a voucher to count as live for the
 /// pool refresh: two refresh intervals, so a lane paying at the voucher cadence
-/// never drops out between two refreshes.
+/// never drops out between two refreshes. Also how long a registered lane may
+/// wait for its first voucher before the refresh drops it.
 const LIVE_LANE_WINDOW: Duration = Duration::from_secs(2 * POOL_REFRESH_INTERVAL.as_secs());
 
 /// Re-read every pool and signer with a live lane on `deployment` each
-/// [`POOL_REFRESH_INTERVAL`], and forget the lanes of pools a read found
-/// `Closed`. The loop exists because the serve path's mid-stream solvency and
+/// [`POOL_REFRESH_INTERVAL`], forget the lanes of pools a read found
+/// `Closed`, and drop the lanes that carried no voucher within
+/// [`LIVE_LANE_WINDOW`] of their registration
+/// ([`ClientHandler::forget_voucherless_lanes`]). The loop exists because the
+/// serve path's mid-stream solvency and
 /// signer-cap re-checks read only held reads, so a live stream's reads must
 /// stay at most one interval old.
 async fn pool_refresh_loop<P: Provider + Clone + 'static>(
@@ -1388,6 +1376,9 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
         let live = handler.live_lanes(deployment, LIVE_LANE_WINDOW).await;
         view.refresh_live(&live).await;
         closed.drain(view.projection()).await;
+        handler
+            .forget_voucherless_lanes(deployment, LIVE_LANE_WINDOW)
+            .await;
     }
 }
 

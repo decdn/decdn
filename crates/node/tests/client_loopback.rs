@@ -5539,15 +5539,16 @@ impl DrainedSignerPoolView {
 }
 
 /// A node that refuses a drained capability signer at admission answers
-/// `Unfunded`: the requester holds a verified binding for a registered signer,
-/// so it is proven, and the class alone tells it to recover its funding (ADR 005
-/// §Open-time refusal classes, #2338).
+/// `Unfunded`: the requester holds a verified binding for a signer with a lane
+/// on this node, so it is proven, and the class alone tells it to recover its
+/// funding (ADR 005 §Open-time refusal classes, #2338).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drained_signer_refused_at_admission_is_unfunded() -> anyhow::Result<()> {
     let payload = vec![0x5Du8; 300_000];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let client_signer = Arc::new(PrivateKeySigner::random());
     let pool_store = Arc::new(MemoryPoolStateStore::new());
+    pool_store.record(&fresh_lane(client_signer.address(), U256::from(40u64)))?;
     let server_sk = fresh_key();
     let server_id = server_sk.public();
     let server_eth = operator_signer();

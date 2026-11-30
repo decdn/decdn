@@ -35,6 +35,7 @@ contract PaymentPoolInterfaceFreezeTest is Test {
         assertEq(p.unpause.selector, bytes4(keccak256("unpause()")), "unpause");
 
         assertEq(p.getPool.selector, bytes4(keccak256("getPool(bytes32)")), "getPool");
+        assertEq(p.getPoolsByIds.selector, bytes4(keccak256("getPoolsByIds(bytes32[])")), "getPoolsByIds");
         assertEq(
             p.getAuthorization.selector, bytes4(keccak256("getAuthorization(bytes32,address)")), "getAuthorization"
         );

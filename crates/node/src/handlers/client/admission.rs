@@ -220,8 +220,9 @@ impl UnadmittedSlot {
 impl ClientHandler {
     /// The funding gates up to the deposit gate, for a request that names
     /// `lane_key` on the accepted pool `deployment` (ADR 003 § Pool solvency,
-    /// § Capability delegation): the pool status, the signer's authorization,
-    /// the funder deny, capability verification, a closing pool, then the
+    /// § Capability delegation): the pool status, capability verification,
+    /// the signer's authorization for a requester that holds a lane or a
+    /// verified grant, the funder deny, a closing pool, then the
     /// grant's lane registration, the lane, and the expiry margin of the lane
     /// or, with no lane, of the grant. A refused request registers no lane.
     /// Returns what they read, or the refusal.
@@ -241,7 +242,7 @@ impl ClientHandler {
         let pool_view = self.pool_view(deployment);
         // The pool's `getPool` view (owner, remaining, lifecycle), read once and
         // reused by every gate below. The wired view answers from its projection
-        // and confirms a pool it has not folded with one `getPool`. `None` with a
+        // and confirms a pool it has not folded with one batched read. `None` with a
         // view wired means the pool does not exist, is closed, or the read
         // faulted, so the node refuses rather than serve a pool it cannot
         // confirm.
@@ -253,11 +254,28 @@ impl ClientHandler {
             return Err(ServeRejectReason::PoolUnconfirmed);
         }
 
+        // Capability intake (ADR 003 § Capability delegation): a capability
+        // whose owner signature verifies against the pool owner authorizes a
+        // lane. It runs only with a confirmed pool, so the owner is known. The
+        // grant registers its lane only after the closing and expiry gates
+        // below, so a refused request leaves no lane behind.
+        let grant = match (verified_client, ext.capability.as_ref(), pool_status) {
+            (Some(signer), Some(capability), Some(status)) => {
+                self.verify_capability(deployment, pool_id, signer, status.owner, capability)
+            }
+            _ => None,
+        };
+        let holds_lane = lane_key.is_some_and(|key| self.lanes.contains_key(&key));
+
         // Refuse a registered signer whose registration expired or whose
-        // `cap - spent` cannot pay one chunk. A `getAuthorization` fault with no
-        // earlier registered read refuses as unconfirmed, never as an exhausted
-        // cap.
-        if let (Some(view), Some(signer)) = (pool_view, verified_client) {
+        // `cap - spent` cannot pay one chunk. Only a proven requester costs a
+        // signer read: one that holds a lane or presents a verified grant.
+        // Any other request reads nothing here and refuses as an unknown lane
+        // below. A read fault with no earlier registered read refuses as
+        // unconfirmed, never as an exhausted cap.
+        if let (Some(view), Some(signer)) = (pool_view, verified_client)
+            && (holds_lane || grant.is_some())
+        {
             let floor_micro = decdn_incentive::min_payment(CHUNK_BYTES, rate_per_mb);
             let auth = view.signer_authorization(pool_id, signer).await;
             let now = self.coarse_clock.unix_seconds();
@@ -277,18 +295,6 @@ impl ClientHandler {
             return Err(ServeRejectReason::OriginDenied);
         }
 
-        // Capability intake (ADR 003 § Capability delegation): a capability
-        // whose owner signature verifies against the pool owner authorizes a
-        // lane. It runs only with a confirmed pool, so the owner is known. The
-        // grant registers its lane only after the closing and expiry gates
-        // below, so a refused request leaves no lane behind.
-        let grant = match (verified_client, ext.capability.as_ref(), pool_status) {
-            (Some(signer), Some(capability), Some(status)) => {
-                self.verify_capability(deployment, pool_id, signer, status.owner, capability)
-            }
-            _ => None,
-        };
-
         // A `Closing` pool takes no top-up, and its redemption ends at the
         // dispute deadline, so this node does not serve on it. A requester that
         // holds a lane, or presents a verified grant for one, hears `Unfunded`;
@@ -296,7 +302,6 @@ impl ClientHandler {
         if let Some(status) = pool_status
             && matches!(status.lifecycle, Lifecycle::Closing { .. })
         {
-            let holds_lane = lane_key.is_some_and(|key| self.lanes.contains_key(&key));
             return Err(ServeRejectReason::PoolClosing {
                 proven: grant.is_some() || holds_lane,
             });

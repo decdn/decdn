@@ -100,7 +100,7 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// implementation MAY do slow work. The bare [`PoolProjection`] reads from
     /// memory and returns `None` for a pool it does not hold; the production
     /// wrapper ([`crate::payment_settlement::ResolvingPoolView`]) confirms such a
-    /// pool with one `getPool` before returning, so the admit gate refuses a
+    /// pool with one batched pool read before returning, so the admit gate refuses a
     /// pool it still cannot confirm rather than failing open.
     async fn status(&self, pool_id: B256) -> Option<PoolStatus>;
 
@@ -130,7 +130,7 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     /// The default reports every signer unregistered: the bare [`PoolProjection`]
     /// and test doubles hold no chain. The production wrapper
     /// ([`crate::payment_settlement::ResolvingPoolView`]) overrides it with one
-    /// `getAuthorization` per `(pool, signer)` that answers for
+    /// batched signer read per `(pool, signer)` that answers for
     /// [`POOL_REFRESH_INTERVAL`].
     async fn signer_authorization(
         &self,
