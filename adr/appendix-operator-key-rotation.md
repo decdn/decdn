@@ -80,7 +80,7 @@ Use `--bind-existing` to bind the key that is already at `node.secret`. This rep
 2. **Drain** the node — refuse new inbound connections, let existing streams complete (`decdn node drain`, surfaced via `admin_v1_drain` in [`appendix-local-admin-http.md`](appendix-local-admin-http.md#appendix-local-admin-http-surface)). Confirm:
    - `decdn_streams_active{direction="inbound"} == 0`
 
-   The gauge counts unpaid discovery opens too. Rotating before it reaches zero ends the open streams of requesters that were about to pay on them — an availability/reputation ding with those requesters. See [ADR 005 § Open-stream pin](005-protocol.md#open-stream-pin).
+   The gauge counts unpaid discovery opens too. Rotating before it reaches zero ends the open streams of requesters that were about to pay on them — an availability/reputation ding with those requesters. See [ADR 005 § Unpaid streams](005-protocol.md#unpaid-streams).
 3. **Stop** the node process.
 4. **Build the signature `bindNodeId` requires.** It is the ed25519 ownership proof, signed with the **new** iroh ed25519 private key, proving control of the NodeId being bound — `ed25519Signature = ed25519_sign(newIrohKey, keccak256(abi.encodePacked(newNodeId, ethAddress, block.chainid, registrationNonce[newNodeId])))` (see [ADR 003 § NodeId Ownership Verification](003-payments.md#nodeid-ownership-verification) for the exact preimage). Signing over `newNodeId` alone builds the wrong digest and reverts with `InvalidEd25519Signature`. The `ethAddress` in the preimage is the `msg.sender` of the submit in step 5.
 5. **Submit** `CapacityBond.bindNodeId(newNodeId, ed25519Signature)`. The transaction must originate from the same Ethereum address that owns the existing binding. Wait one block confirmation and verify the `NodeIdBound` event.
@@ -186,7 +186,7 @@ Exception: **emergency compromise of the Ethereum key.** Run [§ Ethereum signin
 
 - [ADR 001 — On-chain registry, `registerNode`, NodeId ownership verification](001-network.md#adr-001-network-topology-and-peer-mesh)
 - [ADR 003 — `bindNodeId` rebinding, `nodeIdToAddress`](003-payments.md#nodeid-to-ethereum-binding)
-- [ADR 005 — Open-stream pin (drain prerequisite)](005-protocol.md#open-stream-pin)
+- [ADR 005 — Unpaid streams (drain prerequisite)](005-protocol.md#unpaid-streams)
 - [ADR 008 — Local per-peer reputation](008-reputation.md#adr-008-reputation-system)
 - [ADR 012 — Client iroh-key rotation analogue](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model)
 - [ADR 019 — `registerNode`, `deregisterNode`, re-onboarding flow](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)

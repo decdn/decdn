@@ -16763,17 +16763,15 @@ async fn a_requester_holder_does_not_hide_the_directory_origin() -> Result<()> {
     Ok(())
 }
 
-/// More concurrent misses than a node accepts unadmitted streams on one
-/// connection, all for one upstream with a slow chain view: every miss opens
-/// on the node's one shared connection to it. The client side holds each
-/// open's place until its first voucher, and the upstream frees a stream's
-/// slot at that voucher, before its funding reads. So the upstream never
-/// resets one with `RATE_LIMITED`: the opens past its bound queue, and every
+/// Many concurrent misses for one upstream with a slow chain view: every miss
+/// opens on the node's one shared connection to it, and every open waits for
+/// its first voucher at once. The upstream bounds unpaid opens only by the
+/// connection's stream cap, so it resets none with `RATE_LIMITED`, and every
 /// miss fills.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn more_concurrent_misses_than_the_unadmitted_cap_share_one_upstream() -> Result<()> {
-    let misses = decdn_protocol::client::MAX_UNADMITTED_STREAMS_PER_CONNECTION + 4;
+async fn many_concurrent_misses_share_one_upstream() -> Result<()> {
+    let misses = 14;
     let payloads: Vec<Vec<u8>> = (0..misses)
         .map(|i| vec![u8::try_from(i).unwrap_or(u8::MAX); 64 * 1024])
         .collect();
@@ -16803,9 +16801,8 @@ async fn more_concurrent_misses_than_the_unadmitted_cap_share_one_upstream() -> 
         voucher: voucher_dom(),
         binding: binding_dom(),
     };
-    // A slow chain view: every pool read takes a while, so a node that counted
-    // streams as unadmitted through their funding reads would hold every
-    // concurrent miss's stream in the count at once.
+    // A slow chain view: every pool read takes a while, so every concurrent
+    // miss's stream waits in admission at once.
     let pool_view = Arc::new(SlowPoolView {
         status: decdn_node::pool_view::PoolStatus {
             owner: b_buyer.address(),
@@ -16879,10 +16876,7 @@ async fn more_concurrent_misses_than_the_unadmitted_cap_share_one_upstream() -> 
         anyhow::ensure!(support::fetch_blob(&engine, *hash).await?.as_ref() == payload.as_slice());
     }
     anyhow::ensure!(
-        counter_value(
-            &metrics_a,
-            "serve_stream_rejected_unadmitted_cap_full_total"
-        )? == 0,
+        counter_value(&metrics_a, "serve_stream_rejected_stream_cap_full_total")? == 0,
         "the upstream reset no open with RATE_LIMITED"
     );
 

@@ -16,17 +16,13 @@
 //!   ([`ClientHandler::funding_gates`]) before any upstream work, and refuses
 //!   with a signed `ok: false`.
 //!
-//! An open that answers before admission holds no load-shed slot: it takes
-//! the node-wide and per-client slots at admission, so unpaid opens cannot shed
-//! paid serves. The empty blob sells no byte and skips admission.
-//!
-//! The node holds the blob (`InUse`) for the whole stream, so an open that
-//! waits for its first proof keeps its blob. [`Places`] bounds how many
-//! streams one connection holds before admission, and how many pins such
-//! streams hold across the node; an open past the pin budget answers with no
-//! pin, and admission pins its blob.
+//! An open that answers before admission holds no load-shed slot and no blob
+//! pin: it takes the node-wide and per-client slots and pins its blob
+//! (`InUse`) at admission, so unpaid opens cannot shed paid serves or hold
+//! blobs against capacity eviction. The empty blob sells no byte and skips
+//! admission.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::credit::SendGuards;
 use super::outcome::ServeEnd;
@@ -48,8 +44,7 @@ pub(super) struct Funding {
 }
 
 /// An open that answered before admission: what its load-shed and funding
-/// gates need when the payer's first proof arrives. It holds its stream's
-/// [`UnadmittedSlot`] until admission consumes it or the stream ends.
+/// gates need when the payer's first proof arrives.
 pub(super) struct DeferredAdmission {
     /// The stream's request. Boxed: its pool account makes it the largest
     /// part of the admission.
@@ -72,8 +67,9 @@ pub(super) struct DeferredAdmission {
     class: RequestClass,
     /// The requesting peer's node id, the load-shed gate's per-client key.
     client_node_id: B256,
-    /// The connection's slot for this unadmitted stream.
-    slot: Option<UnadmittedSlot>,
+    /// The connection's voucher mark, set when the payer's first proof
+    /// arrives.
+    voucher_seen: VoucherSeen,
 }
 
 impl DeferredAdmission {
@@ -91,7 +87,7 @@ impl DeferredAdmission {
         total_bytes: u64,
         class: RequestClass,
         client_node_id: B256,
-        slot: Option<UnadmittedSlot>,
+        voucher_seen: VoucherSeen,
     ) -> Self {
         Self {
             req: Box::new(req),
@@ -104,7 +100,7 @@ impl DeferredAdmission {
             total_bytes,
             class,
             client_node_id,
-            slot,
+            voucher_seen,
         }
     }
 }
@@ -122,8 +118,7 @@ pub(super) struct Admitted {
     /// `None` when the stream holds its slot elsewhere.
     pub(super) shed: Option<ShedSlot>,
     /// The blob pin admission took for the rest of the stream, or `None` when
-    /// the stream holds its pin elsewhere. An open past the node's pin budget
-    /// answered without one, so its pin starts here.
+    /// the stream holds its pin elsewhere.
     pub(super) pin: Option<decdn_cache::InUse>,
 }
 
@@ -135,85 +130,22 @@ pub(super) enum Admission {
     OnFirstProof(DeferredAdmission),
 }
 
-/// A count of places under a fixed cap: one connection's streams that have
-/// not passed admission (`decdn_protocol`'s
-/// `MAX_UNADMITTED_STREAMS_PER_CONNECTION`), or the node's blob pins held by
-/// such streams ([`MAX_UNADMITTED_PINS`](super::MAX_UNADMITTED_PINS)). A place
-/// is held until the returned [`Place`] drops. The bound is exact: a burst of
-/// takes cannot pass it.
-#[derive(Debug)]
-pub(super) struct Places {
-    /// Live [`Place`]s.
-    count: AtomicUsize,
-    /// The most places held at once.
-    cap: usize,
-}
+/// Whether a connection has carried a voucher: set when a stream on it
+/// receives the payer's first proof, or passes admission at open. The accept
+/// loop reads it to pick the connection's idle close (ADR 005 § Unpaid
+/// streams). Every stream on the connection shares one mark.
+#[derive(Debug, Clone, Default)]
+pub(super) struct VoucherSeen(Arc<AtomicBool>);
 
-impl Places {
-    /// No place held, under `cap`.
-    pub(super) const fn new(cap: usize) -> Self {
-        Self {
-            count: AtomicUsize::new(0),
-            cap,
-        }
+impl VoucherSeen {
+    /// Mark the connection as one that has carried a voucher.
+    pub(super) fn mark(&self) {
+        self.0.store(true, Ordering::Release);
     }
 
-    /// Take one place, held until the returned place drops, or `None` when
-    /// the count is at its cap.
-    pub(super) fn try_take(self: &Arc<Self>) -> Option<Place> {
-        self.count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < self.cap).then(|| count.saturating_add(1))
-            })
-            .ok()?;
-        Some(Place {
-            places: Arc::clone(self),
-        })
-    }
-}
-
-/// One place in a [`Places`] count. Dropping it frees the place.
-#[derive(Debug)]
-pub(super) struct Place {
-    /// The count it holds a place in.
-    places: Arc<Places>,
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        self.places.count.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// One unadmitted stream's place in its connection's count of such streams,
-/// and the place its blob pin holds in the node's pin budget, if it took one.
-/// The stream accepts with the first and takes the second when it pins its
-/// blob. Both free when the stream is admitted or ends.
-#[derive(Debug)]
-pub(super) struct UnadmittedSlot {
-    /// The stream's place among its connection's unadmitted streams.
-    _stream: Place,
-    /// The place its blob pin holds in the node's pin budget.
-    pin: Option<Place>,
-}
-
-impl UnadmittedSlot {
-    /// The slot of a stream that holds `stream`, with no pin yet.
-    pub(super) const fn new(stream: Place) -> Self {
-        Self {
-            _stream: stream,
-            pin: None,
-        }
-    }
-
-    /// Count this stream's blob pin against the node's budget.
-    pub(super) fn count_pin(&mut self, pin: Place) {
-        self.pin = Some(pin);
-    }
-
-    /// Free the pin budget this stream holds: it holds no pin any more.
-    pub(super) fn release_pin(&mut self) {
-        self.pin = None;
+    /// Whether the connection has carried a voucher.
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -361,12 +293,12 @@ impl ClientHandler {
     /// lane existence.
     pub(super) async fn admit_on_first_proof(
         &self,
-        mut adm: DeferredAdmission,
+        adm: DeferredAdmission,
     ) -> Result<Admitted, ServeRejectReason> {
-        // The payer's first proof admits the stream: it leaves its
-        // connection's unadmitted streams, and its pin leaves the node's pin
-        // budget. A paid stream keeps its blob pinned for its life.
-        drop(adm.slot.take());
+        // The payer's first proof starts admission and the pin. The
+        // connection has now carried a voucher, whatever admission decides. A
+        // paid stream keeps its blob pinned for its life.
+        adm.voucher_seen.mark();
         let pin = self.cache.hold_in_use(Hash::from_bytes(adm.req.hash));
         let shed = match self.shed.try_admit(adm.class, adm.client_node_id) {
             Ok(slot) => slot,

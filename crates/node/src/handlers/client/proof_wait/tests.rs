@@ -354,7 +354,7 @@ async fn the_first_proof_wait_ends_at_its_fixed_deadline() -> anyhow::Result<()>
     let Err(err) = wait_for_first_proof(never, || "path".into()).await else {
         anyhow::bail!("a first proof that never comes faults");
     };
-    assert_eq!(start.elapsed(), VOUCHER_READ_TIMEOUT);
+    assert_eq!(start.elapsed(), FIRST_VOUCHER_TIMEOUT);
     assert!(
         err.downcast_ref::<super::super::wire::PeerFault>()
             .is_some()
@@ -367,7 +367,7 @@ async fn the_first_proof_wait_ends_at_its_fixed_deadline() -> anyhow::Result<()>
 #[tokio::test(start_paused = true)]
 async fn a_first_proof_before_its_deadline_ends_the_wait() -> anyhow::Result<()> {
     let read = async {
-        tokio::time::sleep(VOUCHER_READ_TIMEOUT.saturating_sub(SECOND)).await;
+        tokio::time::sleep(FIRST_VOUCHER_TIMEOUT.saturating_sub(SECOND)).await;
         Ok::<_, anyhow::Error>(7)
     };
     assert_eq!(wait_for_first_proof(read, || "path".into()).await?, 7);

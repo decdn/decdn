@@ -1478,7 +1478,7 @@ impl OpenSpec {
 /// whose served answer is in hand, keyed by node id. A pull adopts its
 /// candidate's stream ([`Self::take`]) instead of opening the same range again.
 /// Every stream still held when this drops is cancelled, so the upstream
-/// releases its pin and its unadmitted slot at once.
+/// ends it at once.
 #[derive(Default)]
 pub(super) struct OpenStreams(HashMap<[u8; 32], decdn_client::OpenedStream>);
 

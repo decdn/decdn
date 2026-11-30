@@ -47,10 +47,6 @@ pub(super) enum ServeEnd {
 pub(super) enum ResetCause {
     /// The per-connection stream cap was full (`RATE_LIMITED`).
     StreamCapFull,
-    /// The connection held its cap of streams that have not passed admission
-    /// (`RATE_LIMITED`,
-    /// [`MAX_UNADMITTED_STREAMS_PER_CONNECTION`](decdn_protocol::client::MAX_UNADMITTED_STREAMS_PER_CONNECTION)).
-    UnadmittedCapFull,
     /// The `[serve.rate_limit]` limiter refused the stream at this layer
     /// (`RATE_LIMITED`, ADR 005 §Request rate limiting).
     RateLimited(RejectLayer),
@@ -72,7 +68,6 @@ impl ResetCause {
     const fn as_str(self) -> &'static str {
         match self {
             Self::StreamCapFull => "stream_cap_full",
-            Self::UnadmittedCapFull => "unadmitted_cap_full",
             Self::RateLimited(_) => "rate_limited",
             Self::BadBinding => "bad_binding",
             Self::TimestampSkew => "timestamp_skew",
@@ -184,9 +179,6 @@ impl ServeEnd {
             },
             Self::Reset(cause) => match cause {
                 ResetCause::StreamCapFull => metrics.serve_stream_rejected_stream_cap_full(),
-                ResetCause::UnadmittedCapFull => {
-                    metrics.serve_stream_rejected_unadmitted_cap_full();
-                }
                 ResetCause::RateLimited(RejectLayer::PerPeer) => {
                     metrics.serve_rate_limit_rejected_per_peer();
                 }

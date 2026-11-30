@@ -362,12 +362,11 @@ periodic GC. When GC is off, the hash stays quarantined and the bytes stay on
 disk.
 
 **The open-stream pin composes above policy.** A node pins the blob of each
-open `cdn/client/v1` stream for the life of the stream, per [ADR 005 §
-Open-stream pin](005-protocol.md#open-stream-pin). An in-use hash is exempt
-from cache-pressure eviction regardless of segment or frequency, even when it
-is deny-listed. `CacheEngine::evict` still removes it. The per-connection cap
-on unadmitted streams, the node-wide budget of their pins and the fixed wait
-for their first voucher bound the blobs that unpaid opens pin.
+admitted `cdn/client/v1` stream from its first voucher to its end, per [ADR
+005 § Unpaid streams](005-protocol.md#unpaid-streams). An in-use hash is
+exempt from cache-pressure eviction regardless of segment or frequency, even
+when it is deny-listed. `CacheEngine::evict` still removes it. An unpaid open
+pins nothing, so unpaid opens cannot hold blobs against eviction.
 
 Reputation does not factor into admission or eviction. The unified
 reputation score governs peer *selection*

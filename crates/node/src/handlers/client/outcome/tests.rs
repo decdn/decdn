@@ -230,7 +230,6 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
     ];
     let resets = [
         ResetCause::StreamCapFull,
-        ResetCause::UnadmittedCapFull,
         ResetCause::BadBinding,
         ResetCause::TimestampSkew,
         ResetCause::RequestUnreadable,

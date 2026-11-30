@@ -72,7 +72,7 @@ use decdn_protocol::client::{
 use decdn_protocol::{ALPN_CLIENT, decode_message, encode_stream_request, read_frame, write_frame};
 use iroh::endpoint::{
     ApplicationClose, Connection, ConnectionError, ReadError, ReadToEndError, RecvStream,
-    SendStream, VarInt, WriteError,
+    SendStream, VarInt,
 };
 use iroh::protocol::ProtocolHandler as _;
 use iroh::{Endpoint, EndpointAddr};
@@ -1068,7 +1068,9 @@ async fn read_exact_chunks(recv: &mut RecvStream, expect: u64) -> anyhow::Result
 /// return — and it returns fast, so the timeout only bounds how long we wait to
 /// catch that bug, never whether a correct server passes.
 async fn assert_parked_awaiting_voucher(recv: &mut RecvStream) -> anyhow::Result<()> {
-    match tokio::time::timeout(Duration::from_secs(2), read_client_msg(recv)).await {
+    // Well inside the node's 2 s first-voucher deadline, so a stream parked
+    // before its first voucher is still open when the test pays.
+    match tokio::time::timeout(Duration::from_millis(500), read_client_msg(recv)).await {
         Err(_elapsed) => Ok(()),
         Ok(Ok(ClientMessage::ChunkData(chunk))) => anyhow::bail!(
             "server sent {} more wire bytes past the credit window instead of parking for a voucher",
@@ -2207,9 +2209,9 @@ struct VoucherTotals {
 /// credit, so with a payload well under one chunk the server waits for the one
 /// voucher that pays the whole `expected_wire` delivery — the stall is a
 /// protocol-level rendezvous, not a race, and it holds until the test pays or
-/// the handler's proof wait ends it. The first-proof wait is a fixed 10s
-/// (`VOUCHER_READ_TIMEOUT`) from the answer, whatever sibling streams on the
-/// connection send.
+/// the handler's proof wait ends it. The first-proof wait is a fixed 2 s
+/// (`FIRST_VOUCHER_TIMEOUT`) from the answer, whatever sibling streams on the
+/// connection send, so a test pays within that window.
 async fn stall_delivery_at_closing_voucher(
     conn: &Connection,
     hash: [u8; 32],
@@ -14248,9 +14250,12 @@ async fn a_payer_that_stops_reading_faults_at_the_no_progress_timeout() -> anyho
         .map_err(|e| anyhow::anyhow!("write request: {e}"))?;
     let (resp, resp_ext) = read_stream_response(&mut recv).await?;
     anyhow::ensure!(resp.body.ok, "delivery refused: {:?}", resp_ext.error());
+    // The first voucher admits the stream, so the paid stream's no-progress
+    // wait applies from here, not the first-voucher deadline.
+    admit_with_first_frames(&mut send, &mut recv, &fx.client_signer).await?;
 
-    // Read nothing more and pay nothing. The node ends the stream by dropping
-    // its receive half, which stops this send half.
+    // Read nothing more and pay nothing more. The node ends the stream by
+    // dropping its receive half, which stops this send half.
     let waiting_since = Instant::now();
     let stopped = tokio::time::timeout(Duration::from_secs(25), send.stopped()).await;
     let waited = waiting_since.elapsed();
@@ -14277,12 +14282,14 @@ async fn a_payer_that_stops_reading_faults_at_the_no_progress_timeout() -> anyho
         "a stalled payer must not count as a node fault"
     );
 
-    // No proof was ever accepted, so the lane watermark stayed at zero.
+    // Only the admitting voucher was accepted, so the lane watermark stays at
+    // the bytes it paid.
     let persisted = fx.store.load_all()?;
     if let Some(lane) = persisted.first() {
         anyhow::ensure!(
-            lane.last_bytes_delivered() == U256::ZERO,
-            "an unpaid delivery must advance no watermark, got {}",
+            lane.last_bytes_delivered() == U256::from(ADMIT_PAY_BYTES),
+            "the stalled delivery must advance the watermark by the admitting voucher \
+             alone, got {}",
             lane.last_bytes_delivered()
         );
     }
@@ -15447,15 +15454,15 @@ async fn an_unbound_open_answers_and_its_admission_refuses_it() -> anyhow::Resul
     Ok(())
 }
 
-/// The node holds an open's blob against capacity eviction while it waits for
-/// the first proof, and lets it go when the requester cancels. A takedown still
-/// evicts the held blob.
+/// An open that waits for its first proof holds no pin: capacity eviction can
+/// take its blob. The first voucher admits the stream and pins the blob for
+/// the rest of the stream. A takedown still evicts the pinned blob.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_pins_its_blob_until_it_ends() -> anyhow::Result<()> {
-    let payload = vec![0x74u8; 64 * 1024];
+async fn the_first_voucher_pins_the_blob() -> anyhow::Result<()> {
+    let payload = vec![0x74u8; 300_000];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, _deposit) = seeded_store()?;
-    let (target, _server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, _metrics) =
         spawn_open_server(cache.clone(), store, None, 16).await?;
     let client_sk = fresh_key();
     let client_node_id = B256::from(*client_sk.public().as_bytes());
@@ -15470,31 +15477,19 @@ async fn an_open_pins_its_blob_until_it_ends() -> anyhow::Result<()> {
     let mut open =
         stall_delivery_at_closing_voucher(&conn, *hash.as_bytes(), wire, Some(&ext)).await?;
     anyhow::ensure!(
-        cache.is_in_use(hash),
-        "an open waiting for its proof pins its blob"
+        !cache.is_in_use(hash),
+        "an open waiting for its first proof holds no pin"
     );
+
+    // The first voucher admits the stream and pins its blob.
+    admit_with_first_frames(&mut open.send, &mut open.recv, &signer).await?;
+    anyhow::ensure!(cache.is_in_use(hash), "admission pins the blob");
     anyhow::ensure!(
         cache.release_for_eviction(hash).await? == 0 && cache.has(hash).await?,
         "capacity eviction refuses a pinned blob"
     );
 
-    // The requester cancels: the node ends the stream and drops the pin.
-    open.send.reset(0u32.into())?;
-    let _ = open.recv.stop(0u32.into());
-    anyhow::ensure!(
-        eventually(Duration::from_secs(5), || !cache.is_in_use(hash)).await,
-        "a cancelled open releases its pin"
-    );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    anyhow::ensure!(
-        counter(&metrics, "decdn_serve_stream_unclaimed_total")? == 1,
-        "an open cancelled before its first proof counts as unclaimed"
-    );
-
-    // A takedown evicts a blob an open holds.
-    let _held =
-        stall_delivery_at_closing_voucher(&conn, *hash.as_bytes(), wire, Some(&ext)).await?;
-    anyhow::ensure!(cache.is_in_use(hash));
+    // A takedown evicts a blob a paid stream holds.
     cache.evict(hash).await?;
     anyhow::ensure!(
         cache.is_evicted(hash) && !cache.has(hash).await?,
@@ -15506,10 +15501,11 @@ async fn an_open_pins_its_blob_until_it_ends() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An open whose payer sends nothing ends at the proof wait's no-progress
-/// timeout, releases its pin, and counts as unclaimed.
+/// An open whose payer sends nothing ends at the first-voucher deadline
+/// (about 2 s from the answer), well before the 10 s proof wait, and counts
+/// as unclaimed.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_that_times_out_releases_its_pin() -> anyhow::Result<()> {
+async fn an_unpaid_open_ends_at_the_first_voucher_deadline() -> anyhow::Result<()> {
     let payload = vec![0x75u8; 64 * 1024];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, _deposit) = seeded_store()?;
@@ -15524,12 +15520,18 @@ async fn an_open_that_times_out_releases_its_pin() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = binding_ext(&signer, client_node_id)?;
     let wire = support::bao_wire_len_whole(payload.len() as u64);
-    let _open =
+    let mut open =
         stall_delivery_at_closing_voucher(&conn, *hash.as_bytes(), wire, Some(&ext)).await?;
-    anyhow::ensure!(cache.is_in_use(hash));
+    let answered_at = tokio::time::Instant::now();
+    let ended = tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut open.recv)).await;
     anyhow::ensure!(
-        eventually(Duration::from_secs(20), || !cache.is_in_use(hash)).await,
-        "an open with no proof releases its pin at the proof wait's timeout"
+        matches!(ended, Ok(Err(_))),
+        "the node ends an unpaid open before the 10 s proof wait: {ended:?}"
+    );
+    anyhow::ensure!(
+        answered_at.elapsed() >= Duration::from_millis(1500),
+        "the open ended {:?} after its answer, before its deadline",
+        answered_at.elapsed()
     );
     support::assert_inbound_failures_attributed(&metrics, 1).await?;
     anyhow::ensure!(
@@ -15541,109 +15543,10 @@ async fn an_open_that_times_out_releases_its_pin() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The node-wide budget of pins held by unadmitted streams binds across
-/// connections. With a budget of one, a second connection's open past it still
-/// answers `ok: true`, but takes no pin: its blob stays evictable. When the
-/// first open ends, its place in the budget frees, and a new open pins again.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_open_past_the_pin_budget_answers_without_a_pin() -> anyhow::Result<()> {
-    let (pinned_payload, spare_payload) = (vec![0x78u8; 64 * 1024], vec![0x79u8; 64 * 1024]);
-    let (cache, pinned, spare, _cache_tmp) =
-        cache_with_two_blobs(&pinned_payload, &spare_payload).await?;
-    let (store, signer, _deposit) = seeded_store()?;
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let metrics = Arc::new(Metrics::new());
-    let handler = build_handler_limited_configured(
-        server_id,
-        &operator_signer(),
-        &metrics,
-        permissive_limiter(&metrics),
-        cache.clone(),
-        store,
-        RATE_PER_MB,
-        16,
-        |deps| deps.unadmitted_pin_budget = 1,
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    // Serve each connection on its own task: `spawn_server` serves one
-    // connection at a time, and both stay open here.
-    let accept_ep = server_ep.clone();
-    let server_task = tokio::spawn(async move {
-        while let Some(incoming) = accept_ep.accept().await {
-            let Ok(connecting) = incoming.accept() else {
-                continue;
-            };
-            let Ok(conn) = connecting.await else { continue };
-            let handler = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let _ = ClientProtocol::new(handler).accept(conn).await;
-            });
-        }
-    });
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-    let wire = support::bao_wire_len_whole(64 * 1024);
-
-    let mut conns = Vec::new();
-    let mut eps = Vec::new();
-    for _ in 0..2 {
-        let client_sk = fresh_key();
-        let client_node_id = B256::from(*client_sk.public().as_bytes());
-        let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conn = client_ep
-            .connect(target.clone(), ALPN_CLIENT)
-            .await
-            .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-        conns.push((conn, binding_ext(&signer, client_node_id)?));
-        eps.push(client_ep);
-    }
-    let [(first_conn, first_ext), (second_conn, second_ext)] = conns.as_slice() else {
-        anyhow::bail!("two connections");
-    };
-
-    let mut holder =
-        stall_delivery_at_closing_voucher(first_conn, *pinned.as_bytes(), wire, Some(first_ext))
-            .await?;
-    anyhow::ensure!(cache.is_in_use(pinned), "the first open pins its blob");
-    let _past =
-        stall_delivery_at_closing_voucher(second_conn, *spare.as_bytes(), wire, Some(second_ext))
-            .await?;
-    anyhow::ensure!(
-        !cache.is_in_use(spare),
-        "an open past the budget answers and takes no pin"
-    );
-    anyhow::ensure!(
-        cache.release_for_eviction(spare).await? > 0,
-        "capacity eviction releases the unpinned blob"
-    );
-
-    holder.send.reset(0u32.into())?;
-    let _ = holder.recv.stop(0u32.into());
-    anyhow::ensure!(
-        eventually(Duration::from_secs(5), || !cache.is_in_use(pinned)).await,
-        "the cancelled open frees its pin"
-    );
-    let _again =
-        stall_delivery_at_closing_voucher(second_conn, *pinned.as_bytes(), wire, Some(second_ext))
-            .await?;
-    anyhow::ensure!(
-        cache.is_in_use(pinned),
-        "a freed place in the budget pins the next open"
-    );
-
-    first_conn.close(0u32.into(), b"done");
-    second_conn.close(0u32.into(), b"done");
-    let [first_ep, second_ep] = eps.as_slice() else {
-        anyhow::bail!("two client endpoints");
-    };
-    shutdown([server_task], [first_ep, second_ep, &server_ep]).await?;
-    Ok(())
-}
-
 /// The first-proof wait of an unadmitted stream is a fixed deadline: a
 /// sibling stream that sends on the same connection every half second does
-/// not hold the open past the no-progress budget (`VOUCHER_READ_TIMEOUT`, 10
-/// s), well short of the 30 s proof-wait ceiling.
+/// not hold the open past its first-voucher deadline (about 2 s), well short
+/// of the 10 s no-progress budget that sibling traffic extends.
 #[tokio::test(flavor = "multi_thread")]
 async fn sibling_traffic_does_not_extend_the_first_proof_wait() -> anyhow::Result<()> {
     let (held_payload, sibling_payload) = (vec![0x7Au8; 64 * 1024], vec![0x7Bu8; 64 * 1024]);
@@ -15662,10 +15565,9 @@ async fn sibling_traffic_does_not_extend_the_first_proof_wait() -> anyhow::Resul
     let ext = binding_ext(&signer, client_node_id)?;
     let wire = support::bao_wire_len_whole(64 * 1024);
 
-    let _open =
+    let mut open =
         stall_delivery_at_closing_voucher(&conn, *held.as_bytes(), wire, Some(&ext)).await?;
     let opened_at = tokio::time::Instant::now();
-    anyhow::ensure!(cache.is_in_use(held));
     // Sibling traffic: an open every half second, each answered with a
     // STREAM frame and then cancelled.
     let siblings = {
@@ -15683,14 +15585,15 @@ async fn sibling_traffic_does_not_extend_the_first_proof_wait() -> anyhow::Resul
             }
         })
     };
-    let released = eventually(Duration::from_secs(16), || !cache.is_in_use(held)).await;
+    let ended = tokio::time::timeout(Duration::from_secs(8), read_client_msg(&mut open.recv)).await;
     siblings.abort();
     anyhow::ensure!(
-        released,
-        "the open must end at its fixed first-proof deadline despite sibling traffic"
+        matches!(ended, Ok(Err(_))),
+        "the open must end at its fixed first-proof deadline despite sibling traffic: \
+         {ended:?}"
     );
     anyhow::ensure!(
-        opened_at.elapsed() < Duration::from_secs(16),
+        opened_at.elapsed() < Duration::from_secs(8),
         "the open ended {:?} after its answer",
         opened_at.elapsed()
     );
@@ -15700,84 +15603,17 @@ async fn sibling_traffic_does_not_extend_the_first_proof_wait() -> anyhow::Resul
     Ok(())
 }
 
-/// A connection holds at most
-/// [`MAX_UNADMITTED_STREAMS_PER_CONNECTION`](decdn_protocol::client::MAX_UNADMITTED_STREAMS_PER_CONNECTION)
-/// opens that wait for their first proof. The next open resets with
-/// `RATE_LIMITED` before its request is read; once one open is admitted, a new
-/// one answers again.
+/// Unpaid opens on one connection have no cap of their own: only the
+/// connection's stream cap bounds them. A burst of opens written at once on
+/// one connection all answer `ok: true`, and none holds a pin.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_unadmitted_cap_resets_the_open_past_it() -> anyhow::Result<()> {
-    let cap = decdn_protocol::client::MAX_UNADMITTED_STREAMS_PER_CONNECTION;
-    let payload = vec![0x76u8; 64 * 1024];
-    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
-    let (store, signer, _deposit) = seeded_store()?;
-    let (target, _server_eth, server_ep, server_task, metrics) =
-        spawn_open_server(cache, store, None, 4 * cap).await?;
-    let client_sk = fresh_key();
-    let client_node_id = B256::from(*client_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let conn = client_ep
-        .connect(target, ALPN_CLIENT)
-        .await
-        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-    let ext = binding_ext(&signer, client_node_id)?;
-    let wire = support::bao_wire_len_whole(payload.len() as u64);
-
-    let mut opens = Vec::with_capacity(cap);
-    for _ in 0..cap {
-        opens.push(
-            stall_delivery_at_closing_voucher(&conn, *hash.as_bytes(), wire, Some(&ext)).await?,
-        );
-    }
-
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
-    let payload_req = encode_stream_request(&whole_blob_request(*hash.as_bytes()), Some(&ext))?;
-    let mut frame = support::frame_len_prefix(u32::try_from(payload_req.len())?);
-    frame.extend_from_slice(&payload_req);
-    match send.write_all(&frame).await {
-        Ok(()) => {}
-        Err(WriteError::Stopped(code))
-            if code == VarInt::from_u32(decdn_protocol::APP_ERR_RATE_LIMITED) => {}
-        Err(e) => anyhow::bail!("write the open past the cap: {e}"),
-    }
-    assert_stream_reset(&mut recv, decdn_protocol::APP_ERR_RATE_LIMITED).await?;
-    anyhow::ensure!(
-        counter(
-            &metrics,
-            "decdn_serve_stream_rejected_unadmitted_cap_full_total"
-        )? == 1,
-        "the open past the cap counts on its own reason"
-    );
-
-    // Paying one open admits it and frees its place.
-    let first = opens
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("the cap holds at least one open"))?;
-    first
-        .pay_and_finish(&signer, VoucherTotals::default())
-        .await?;
-    let _next =
-        stall_delivery_at_closing_voucher(&conn, *hash.as_bytes(), wire, Some(&ext)).await?;
-
-    conn.close(0u32.into(), b"done");
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// The unadmitted cap is reserved when a stream is accepted, so a burst of
-/// opens cannot pass it: of `cap + 1` opens written at once on one connection,
-/// exactly one resets with `RATE_LIMITED` and the rest answer.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_burst_of_opens_cannot_pass_the_unadmitted_cap() -> anyhow::Result<()> {
-    let cap = decdn_protocol::client::MAX_UNADMITTED_STREAMS_PER_CONNECTION;
+async fn a_burst_of_unpaid_opens_all_answer() -> anyhow::Result<()> {
+    let opens_in_burst = 24;
     let payload = vec![0x77u8; 64 * 1024];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, _deposit) = seeded_store()?;
     let (target, _server_eth, server_ep, server_task, metrics) =
-        spawn_open_server(cache, store, None, 4 * cap).await?;
+        spawn_open_server(cache.clone(), store, None, 2 * opens_in_burst).await?;
     let client_sk = fresh_key();
     let client_node_id = B256::from(*client_sk.public().as_bytes());
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
@@ -15788,7 +15624,7 @@ async fn a_burst_of_opens_cannot_pass_the_unadmitted_cap() -> anyhow::Result<()>
     let ext = binding_ext(&signer, client_node_id)?;
     let req = whole_blob_request(*hash.as_bytes());
 
-    let opens = (0..=cap).map(|_| {
+    let opens = (0..opens_in_burst).map(|_| {
         let (conn, req, ext) = (&conn, &req, &ext);
         async move {
             let (mut send, mut recv) = conn
@@ -15812,20 +15648,84 @@ async fn a_burst_of_opens_cannot_pass_the_unadmitted_cap() -> anyhow::Result<()>
         }
     }
     anyhow::ensure!(
-        answered.len() == cap && answered.iter().all(|(_, _, (resp, _))| resp.body.ok),
-        "{cap} opens answer ok: true, got {} answers",
+        answered.len() == opens_in_burst && answered.iter().all(|(_, _, (resp, _))| resp.body.ok),
+        "{opens_in_burst} opens answer ok: true, got {} answers",
         answered.len()
     );
     anyhow::ensure!(
         counter(
             &metrics,
-            "decdn_serve_stream_rejected_unadmitted_cap_full_total"
-        )? == 1,
-        "exactly the open past the cap resets"
+            "decdn_serve_stream_rejected_stream_cap_full_total"
+        )? == 0,
+        "no open resets"
     );
+    anyhow::ensure!(!cache.is_in_use(hash), "an unpaid open holds no pin");
 
     conn.close(0u32.into(), b"done");
     shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// A connection that has never carried a voucher closes a few seconds
+/// (`UNPAID_IDLE_TIMEOUT`, 3 s) after its last unpaid stream ends, though
+/// the handler's idle close is much longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_with_no_voucher_closes_soon_after_its_last_stream() -> anyhow::Result<()> {
+    let fx = idle_fixture(&vec![0x7Cu8; 64 * 1024], Duration::from_mins(1)).await?;
+    let blob = fx.blob(0)?;
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let conn = client_ep
+        .connect(fx.target.clone(), ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let mut open =
+        stall_delivery_at_closing_voucher(&conn, *blob.hash.as_bytes(), blob.wire_bytes, None)
+            .await?;
+    open.send.reset(0u32.into())?;
+    let _ = open.recv.stop(0u32.into());
+    let cancelled_at = tokio::time::Instant::now();
+
+    let err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+        .await
+        .map_err(|_| anyhow::anyhow!("an unpaid connection stayed open past 10 s"))?;
+    ensure_graceful_idle_close(&err)?;
+    anyhow::ensure!(
+        cancelled_at.elapsed() >= Duration::from_secs(2),
+        "the unpaid connection closed {:?} after its last stream, before its idle window",
+        cancelled_at.elapsed()
+    );
+
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A connection that has carried a voucher keeps the handler's idle close:
+/// it stays open past the unpaid idle window once its paid stream ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_carried_a_voucher_keeps_its_idle_close() -> anyhow::Result<()> {
+    let fx = idle_fixture(&vec![0x7Du8; 64 * 1024], Duration::from_mins(1)).await?;
+    let blob = fx.blob(0)?;
+    let client_sk = fresh_key();
+    let client_node_id = B256::from(*client_sk.public().as_bytes());
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    let conn = client_ep
+        .connect(fx.target.clone(), ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    let ext = binding_ext(&fx.client_signer, client_node_id)?;
+    stall_delivery_at_closing_voucher(&conn, *blob.hash.as_bytes(), blob.wire_bytes, Some(&ext))
+        .await?
+        .pay_and_finish(&fx.client_signer, VoucherTotals::default())
+        .await?;
+
+    let closed = tokio::time::timeout(Duration::from_secs(6), conn.closed()).await;
+    anyhow::ensure!(
+        closed.is_err(),
+        "a connection that carried a voucher closed in the unpaid idle window: {closed:?}"
+    );
+
+    conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
     Ok(())
 }
 

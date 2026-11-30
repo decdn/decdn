@@ -477,16 +477,6 @@ impl<'a> PeerSource<'a> {
         byte_offset: u64,
         byte_len: u64,
     ) -> anyhow::Result<(UpstreamPullHeader, UpstreamPull)> {
-        // A place on the node's connection, held until the pull's first
-        // voucher, so this command's opens never pass the node's bound on
-        // streams with no voucher. Taken before the timestamp is stamped: a
-        // wait for a place must not age the request. The wait runs under the
-        // open's budget, so a node whose places are all held times out.
-        let permit = crate::opened::permit_within(
-            self.deadlines.open,
-            connections.open_permit(self.target.id),
-        )
-        .await?;
         let args = crate::opened::OpenArgs {
             ctx,
             stream_domain: self.stream_domain,
@@ -501,9 +491,8 @@ impl<'a> PeerSource<'a> {
             // misses.
             pull_through: true,
         };
-        let mut opened =
+        let opened =
             crate::opened::open_shared(connections, &self.target, args, false, false).await?;
-        opened.permit = Some(permit);
         self.adopt_with(ctx, opened)
     }
 
