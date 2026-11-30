@@ -11,8 +11,10 @@
 //! its pipe write has waited for the stall limit ([`StallLimit`]). The pulls
 //! under one capability that overlap share one [`Payer`], and with it each lane's voucher
 //! ledger, so they advance the lane's cumulative voucher through one issuer.
-//! The payer drops when its last pull ends; every pull persists its lanes'
-//! watermarks before it ends, so the next one resumes from them.
+//! The payer drops when its last pull ends. Every pull queues its lanes'
+//! watermarks on the host's ordered writes as it ends, a dropped pull
+//! included, and a lane the next pull builds waits for the queued writes
+//! before it reads the store, so the next pull resumes from them.
 //!
 //! The worker answers the size a fetch on its host verified
 //! for a blob ([`PullWorker::size`]), with no pull slot, so the gateway can
