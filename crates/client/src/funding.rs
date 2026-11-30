@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
@@ -1233,8 +1234,9 @@ where
 /// reclaim it once its dispute window ends. Nodes answer a request on a closed
 /// pool `NotFound`, the same as a missing blob, so a fetch on it never reaches
 /// a funding recovery step. So the first lane build of a run reads the pool
-/// once ([`still_open`]), and a pool the chain shows `Closing` or `Closed` is
-/// treated as no row: the run adopts or opens another.
+/// ([`still_open`]), and a pool the chain shows `Closing` or `Closed` is
+/// treated as no row: the run adopts or opens another. So is a pool the chain
+/// twice holds no record of, which nodes refuse `NotFound` too.
 ///
 /// No row is not the same as no pool. The store loses rows — a reset data dir, a
 /// new machine, a store-format change — while the pool they named is still open
@@ -1265,7 +1267,7 @@ where
     // A lane of this run already pays from the pool, so its first build read it.
     let tracked = match tracked {
         Some(state) if funding.pool_id() != Some(state.pool_id) => {
-            let kept = still_open(contract, self_address, funding.escrows(), state).await;
+            let kept = still_open(contract, store, self_address, funding.escrows(), state).await;
             if let Some(state) = &kept {
                 funding.note_pool(state.pool_id);
             }
@@ -1317,11 +1319,26 @@ fn pool_standing(pool: &PaymentPool::Pool, owner: Address) -> PoolStanding {
     }
 }
 
+/// How long [`still_open`] waits before it reads a pool the chain holds no
+/// record of a second time. A lagging RPC catches up on a pool opened moments
+/// ago within this wait.
+const UNKNOWN_POOL_REREAD: Duration = Duration::from_secs(3);
+
 /// `state` while the chain shows its pool open, or `None` once the chain shows
-/// this owner's pool `Closing` or `Closed`. A failed read, or a pool the chain
-/// holds no record of yet, keeps `state`: a lagging RPC can miss a pool opened
+/// this owner's pool `Closing` or `Closed`. A failed read keeps `state`. So
+/// does a pool another owner holds.
+///
+/// A pool the chain holds no record of is read once more after
+/// [`UNKNOWN_POOL_REREAD`], because a lagging RPC can miss a pool opened
 /// moments ago, and replacing it on that read would escrow a second deposit.
-/// The funding recovery step tells the two apart
+/// Nodes refuse such a pool `NotFound`, so a fetch on it never reaches a
+/// funding recovery step. If the second read again shows no record, and
+/// `escrows` holds no claim on the pool ([`holds_claim`]), the row is dropped
+/// ([`BuyerPoolStore::forget_if_pool`]) and the run adopts or opens a pool, as
+/// for a closed one. A row another run already moved to a new pool survives
+/// the drop.
+///
+/// The funding recovery step tells a lagging read from a gone pool
 /// ([`PoolFunder::chain_remaining`]), so an open pool is noted live in
 /// `escrows` ([`UnconfirmedEscrows::note_live`]).
 /// An open pool's `state` takes in its on-chain deposit and redeemed spend
@@ -1330,6 +1347,7 @@ fn pool_standing(pool: &PaymentPool::Pool, owner: Address) -> PoolStanding {
 /// reconciled spend sets the run's baseline ([`RunFunding::join_lane`]).
 async fn still_open<P>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
+    store: &dyn BuyerPoolStore,
     self_address: Address,
     escrows: &UnconfirmedEscrows,
     state: BuyerPoolState,
@@ -1337,8 +1355,17 @@ async fn still_open<P>(
 where
     P: alloy::providers::Provider + Clone,
 {
-    match contract.getPool(state.pool_id).call().await {
-        Ok(pool) => match pool_standing(&pool, self_address) {
+    let mut read = read_standing(contract, self_address, state.pool_id).await;
+    if matches!(read, Some((PoolStanding::Unknown, _))) && !holds_claim(escrows, state.pool_id) {
+        tokio::time::sleep(UNKNOWN_POOL_REREAD).await;
+        read = read_standing(contract, self_address, state.pool_id).await;
+        if matches!(read, Some((PoolStanding::Unknown, _))) {
+            forget_unknown_pool(store, &state);
+            return None;
+        }
+    }
+    match read {
+        Some((standing, pool)) => match standing {
             PoolStanding::NotAccepting => {
                 tracing::info!(
                     pool_id = %state.pool_id,
@@ -1358,14 +1385,58 @@ where
             }
             PoolStanding::Unknown | PoolStanding::Foreign => Some(state),
         },
+        None => Some(state),
+    }
+}
+
+/// One `getPool` read of `pool_id`, classified for `owner`, or `None` if the
+/// read fails.
+async fn read_standing<P>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    owner: Address,
+    pool_id: PoolId,
+) -> Option<(PoolStanding, PaymentPool::Pool)>
+where
+    P: alloy::providers::Provider + Clone,
+{
+    match contract.getPool(pool_id).call().await {
+        Ok(pool) => Some((pool_standing(&pool, owner), pool)),
         Err(error) => {
             tracing::warn!(
-                pool_id = %state.pool_id,
-                error = %error,
+                %pool_id,
+                %error,
                 "could not read the tracked buyer pool's status; reusing it"
             );
-            Some(state)
+            None
         }
+    }
+}
+
+/// Whether the command behind `escrows` holds a claim on `pool_id` that a read
+/// with no record must not override: it saw the pool live, or a `topUp` or an
+/// escrow of it is unconfirmed or untracked and can still mine on the pool.
+fn holds_claim(escrows: &UnconfirmedEscrows, pool_id: PoolId) -> bool {
+    escrows.saw_live(pool_id) || !escrows.top_ups().is_empty() || !escrows.untracked().is_empty()
+}
+
+/// Drop `state`'s row once the chain twice shows no record of its pool
+/// ([`still_open`]). The drop is compare-and-delete, so a row another run
+/// moved to a new pool survives. A failed drop leaves the row for the pool
+/// this run adopts or opens to replace.
+fn forget_unknown_pool(store: &dyn BuyerPoolStore, state: &BuyerPoolState) {
+    let pool_id = state.pool_id;
+    match store.forget_if_pool(state.deployment, state.owner, pool_id) {
+        Ok(_) => tracing::info!(
+            %pool_id,
+            "the chain holds no record of the stored buyer pool; dropped its row, \
+             and a new pool replaces it"
+        ),
+        Err(error) => tracing::warn!(
+            %pool_id,
+            %error,
+            "the chain holds no record of the stored buyer pool, and dropping its row failed; \
+             a new pool replaces it"
+        ),
     }
 }
 
