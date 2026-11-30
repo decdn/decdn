@@ -2992,14 +2992,17 @@ async fn a_sub_floor_lane_is_redeemed_at_its_serve_cutoff_when_its_final_claim_c
     // The redeemMany send fails at its first RPC call, so the send is metered.
     asserter.push_failure(alloy_json_rpc::ErrorPayload::internal_error());
     let lane_value = expiring_lane(1, 0).owed();
-    // A one-lane chunk must pay 20 × (lane + lane / 3): far above the lane.
-    // The final claim needs 3 × (lane / 3): at most the lane.
-    let floors = priced(lane_value, lane_value / U256::from(3u64));
+    // A one-lane chunk must pay 20 × (lane / 3 + lane / 3): far above the
+    // lane. The final claim needs 3 × (lane / 3), and its transaction's gas
+    // is 2 × (lane / 3): both at most the lane.
+    let third = lane_value / U256::from(3u64);
+    let floors = priced(third, third);
     assert!(
         lane_value < floors.chunk(1),
         "the lane is below the chunk floor"
     );
     assert!(lane_value >= floors.final_claim(), "the final claim clears");
+    assert!(lane_value >= floors.gas(1), "the final claim pays its gas");
     let (tx, handle, margin) = spawn_redeemer(
         contract,
         Arc::clone(&store) as Arc<dyn PoolStateStore>,
@@ -3028,64 +3031,6 @@ async fn a_sub_floor_lane_is_redeemed_at_its_serve_cutoff_when_its_final_claim_c
     drop(tx);
     handle.await?;
     Ok(())
-}
-
-/// #2836: a lane below the final-claim floor at its expiry adds its value to
-/// its pool's stranded value, and a pool over one floor of stranded value
-/// refuses new lanes. A lane worth its gas, or one not yet expired, adds
-/// nothing.
-#[test]
-fn an_expired_sub_floor_lane_strands_its_value_on_its_pool() {
-    let paid = PaidWatermarks::default();
-    let me = Address::from([20u8; 20]);
-    let lane_value = expiring_lane(1, 0).owed();
-    let final_floor = lane_value + U256::from(1u64);
-    let now = 1_000_000;
-    // Two expired lanes on pool 1 below the floor, one expired lane worth its
-    // gas, and one live lane.
-    let mut states: Vec<LaneState> = (1..=2).map(|s| expiring_lane(s, now - 1)).collect();
-    let rich = LaneState::hydrate(
-        PoolId::from([1u8; 32]),
-        Address::from([3u8; 20]),
-        me,
-        U256::from(10_000_000u64),
-        now - 1,
-        final_floor * U256::from(2u64),
-        U256::from(1_048_576u64),
-        Some(sig_with_v(0)),
-        decdn_incentive::LaneChain::NONE,
-    );
-    states.push(rich);
-    states.push(expiring_lane(4, now + 10_000));
-
-    let stranded = stranded_by_pool(&states, &paid, me, final_floor, now);
-    let pool = expiring_lane(1, 0).pool_id;
-    assert_eq!(
-        stranded.get(&pool).copied(),
-        Some(lane_value * U256::from(2u64))
-    );
-
-    let view = PoolProjection::new();
-    publish_stranded(&view, &states, &paid, me, final_floor, now);
-    assert!(
-        view.is_stranded(pool),
-        "two sub-floor lanes exceed one floor"
-    );
-    assert!(crate::pool_view::PoolView::refuses_new_lanes(&view, pool));
-
-    // One stranded lane does not exceed one floor.
-    publish_stranded(
-        &view,
-        states.get(..1).unwrap_or_default(),
-        &paid,
-        me,
-        final_floor,
-        now,
-    );
-    assert!(
-        !view.is_stranded(pool),
-        "one sub-floor lane is within the cap"
-    );
 }
 
 /// A lane whose cutoff passed while the node was down, with time left
@@ -4392,18 +4337,20 @@ fn chunk_redemptions_prices_each_lane_into_the_chunk_floor() {
 }
 
 /// A final claim that clears the final-claim floor carries its chunk, though
-/// the chunk is below the chunk floor. A final claim below it joins no
-/// chunk: it pays less than its own gas.
+/// the chunk is below the chunk floor. A live lane that pays its own claim gas
+/// rides along; one that does not defers. A final claim below its floor joins
+/// no chunk: it pays less than its own gas.
 #[test]
 fn chunk_redemptions_sends_a_final_claim_on_the_final_claim_floor() {
-    // Chunk floor 20 × (100 + 10n), final-claim floor 3 × 10 = 30.
-    let floors = priced(U256::from(100u64), U256::from(10u64));
+    // Chunk floor 20 × (10 + 10n), final-claim floor 3 × 10 = 30, claim gas 10.
+    let floors = priced(U256::from(10u64), U256::from(10u64));
     let mut clears = planned(1, 0, 30, false);
     clears.final_claim = true;
     let mut dust = planned(1, 1, 29, false);
     dust.final_claim = true;
-    let rider = planned(1, 2, 5, false);
-    let chunks = chunk_redemptions(vec![clears, dust, rider], &floors, 300);
+    let rider = planned(1, 2, 10, false);
+    let below_gas = planned(1, 3, 9, false);
+    let chunks = chunk_redemptions(vec![clears, dust, rider, below_gas], &floors, 300);
     assert_eq!(chunks.len(), 1);
     let sent: Vec<u8> = chunks
         .iter()
@@ -4411,8 +4358,45 @@ fn chunk_redemptions_sends_a_final_claim_on_the_final_claim_floor() {
         .filter_map(|lane| lane.key.signer.0.first().copied())
         .collect();
     assert!(sent.contains(&0), "the final claim that clears is sent");
-    assert!(sent.contains(&2), "a live lane rides along");
+    assert!(
+        sent.contains(&2),
+        "a live lane that pays its claim gas rides along"
+    );
+    assert!(!sent.contains(&3), "a live lane below its claim gas defers");
     assert!(!sent.contains(&1), "a final claim below its floor is not");
+}
+
+/// #2836: a pool owner opens many near-zero lanes beside one final claim on
+/// the final-claim floor. The lanes fit in one chunk, but they do not ride
+/// on the final claim: the submitted chunk pays its own gas, so the node
+/// never spends about 32 claims' gas to recover 3.
+#[test]
+fn near_zero_lanes_do_not_ride_on_a_final_claim() {
+    // 1 µUSDC per wei at a gas price of 1 wei: the real claim and transaction
+    // gas, priced one-for-one.
+    let floors = RedeemFloors::new(
+        crate::redeem_floor::GasQuote {
+            gas_price_wei: 1,
+            l1_wei_per_byte: U256::ZERO,
+            l1_wei_per_tx: U256::ZERO,
+        },
+        1_000_000_000_000_000_000,
+    );
+    let final_value = u64::try_from(floors.final_claim()).unwrap_or(u64::MAX);
+    let mut carrier = planned(1, 0, final_value, false);
+    carrier.final_claim = true;
+    let mut plans = vec![carrier];
+    plans.extend((1..=30).map(|signer| planned(1, signer, 1, false)));
+
+    let chunks = chunk_redemptions(plans, &floors, 300);
+
+    assert_eq!(chunks.len(), 1);
+    let chunk = chunks.first().map(Vec::as_slice).unwrap_or_default();
+    assert_eq!(chunk.len(), 1, "only the final claim is sent");
+    assert!(
+        total_unredeemed(chunk) >= floors.gas(chunk.len()),
+        "the chunk pays its own gas"
+    );
 }
 
 /// The planner marks a lane final once its capability is inside the expiry

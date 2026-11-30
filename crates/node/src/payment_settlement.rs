@@ -45,9 +45,8 @@
 //!   The sweep has about one redeem interval to start the redemption and the
 //!   landing slack to land it before the contract stops paying the capability.
 //!   On a restart, a lane whose cutoff passed while the node was down is swept
-//!   at once. A final claim below its floor is never redeemed; its value counts
-//!   toward its pool's stranded value, and a pool over one floor of stranded
-//!   value takes no new lane (ADR 003 § Redemption floor).
+//!   at once. A final claim below its floor pays less than its own gas, so it
+//!   is never redeemed (ADR 003 § Redemption floor).
 //!   The node flushes the lane store durable after planning a chunk and before
 //!   submitting it, so post-crash on-disk `owed ≥ submitted`.
 //! - **Redeem before reclaim.** A pool is owner-owned and owner-closed; the node
@@ -1123,10 +1122,6 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
         self.projection.snapshot(pool_id)
     }
 
-    fn refuses_new_lanes(&self, pool_id: B256) -> bool {
-        self.projection.is_stranded(pool_id)
-    }
-
     async fn signer_spent_cached(&self, pool_id: B256, signer: Address) -> Option<u64> {
         // The mid-stream signer cap-headroom re-check: the held read, whatever
         // its age, never a fresh `getAuthorization`. The settlement service
@@ -1412,7 +1407,7 @@ async fn pool_refresh_loop<P: Provider + Clone + 'static>(
 }
 
 /// Redemption task: chunk lanes' accrued claims and `redeemMany` a chunk once
-/// it clears the redemption floors (`floors`, [`chunk_clears`]), driven by
+/// it clears the redemption floors (`floors`, [`redeemable_chunk`]), driven by
 /// three sources — advisory hints ([`LaneKey`]) from the voucher-accept path, a
 /// low-frequency self-tick that sweeps every lane into chunked `redeemMany`
 /// transactions so a dropped hint can never strand a lane whose chunk has
@@ -1658,20 +1653,44 @@ fn final_below_floor(plan: &PlannedLane, floors: &RedeemFloors) -> bool {
     plan.final_claim && plan.unredeemed < floors.final_claim()
 }
 
-/// Whether a chunk of planned lanes is worth one `redeemMany`: it carries a
-/// final claim that clears the final-claim floor, or its unredeemed value
-/// clears the chunk floor for its lane count ([`RedeemFloors::chunk`]).
-fn chunk_clears(chunk: &[PlannedLane], floors: &RedeemFloors) -> bool {
+/// The part of a chunk of planned lanes worth one `redeemMany`, or `None`.
+///
+/// A chunk whose unredeemed value clears the chunk floor for its lane count
+/// ([`RedeemFloors::chunk`]) redeems whole. Below that floor, a chunk that
+/// carries a final claim clearing the final-claim floor redeems its final
+/// claims and the lanes that each pay their own claim gas
+/// ([`RedeemFloors::claim`]), once that set pays the gas of its own
+/// transaction ([`RedeemFloors::gas`]). The other lanes defer to a later sweep,
+/// so near-zero lanes cannot ride on a final claim and spend more gas than
+/// the transaction recovers.
+fn redeemable_chunk(chunk: Vec<PlannedLane>, floors: &RedeemFloors) -> Option<Vec<PlannedLane>> {
+    if sum_unredeemed(&chunk) >= floors.chunk(chunk.len()) {
+        return Some(chunk);
+    }
     let final_floor = floors.final_claim();
-    chunk
+    if !chunk
         .iter()
         .any(|plan| plan.final_claim && plan.unredeemed >= final_floor)
-        || sum_unredeemed(chunk) >= floors.chunk(chunk.len())
+    {
+        return None;
+    }
+    let claim_gas = floors.claim();
+    let kept: Vec<PlannedLane> = chunk
+        .into_iter()
+        .filter(|plan| {
+            if plan.final_claim {
+                plan.unredeemed >= final_floor
+            } else {
+                plan.unredeemed >= claim_gas
+            }
+        })
+        .collect();
+    (sum_unredeemed(&kept) >= floors.gas(kept.len())).then_some(kept)
 }
 
 /// Partition planned lanes into gas-bounded redemption chunks (each an
 /// independent `redeemMany`). Every returned chunk has at most `max_vouchers`
-/// lanes and clears the redemption floors ([`chunk_clears`]); a chunk that
+/// lanes and clears the redemption floors ([`redeemable_chunk`]); a chunk that
 /// cannot clear them is dropped and its lanes defer to a later sweep. A final
 /// claim below the final-claim floor ([`final_below_floor`]) joins no chunk.
 /// The chunk count is the minimum that respects `max_vouchers`, and high-value
@@ -1699,7 +1718,7 @@ fn chunk_redemptions(
     }
     buckets
         .into_iter()
-        .filter(|bucket| chunk_clears(bucket, floors))
+        .filter_map(|bucket| redeemable_chunk(bucket, floors))
         .collect()
 }
 
@@ -2210,72 +2229,11 @@ fn load_lanes(store: &dyn PoolStateStore) -> Option<Vec<LaneState>> {
         .ok()
 }
 
-/// Per pool, the value this node's lanes left unredeemed when their capability
-/// expired below the final-claim floor (ADR 003 § Redemption floor). Such a
-/// lane paid less than its own gas, so the redeemer never submitted it, and
-/// the contract pays nothing for it now. The lanes stay in the store until
-/// their pool is reclaimed, so the sum is read from the store as it stands.
-/// A lane that expired above the floor is not counted: it was worth its gas,
-/// and its loss is the node's own fault, not the pool's.
-fn stranded_by_pool(
-    states: &[LaneState],
-    paid: &PaidWatermarks,
-    self_address: Address,
-    final_floor: U256,
-    now: u64,
-) -> HashMap<PoolId, U256> {
-    let mut stranded: HashMap<PoolId, U256> = HashMap::new();
-    for st in states {
-        if st.provider != self_address || !capability_expired(st.expiry, now) {
-            continue;
-        }
-        let unredeemed = st.owed().saturating_sub(lane_paid(paid, st));
-        if unredeemed.is_zero() || unredeemed >= final_floor {
-            continue;
-        }
-        let sum = stranded.entry(st.pool_id).or_default();
-        *sum = sum.saturating_add(unredeemed);
-    }
-    stranded
-}
-
-/// Publish to `pool_view` the pools whose stranded value exceeds one
-/// final-claim floor. Each such pool takes no new lane at admission, so a pool
-/// owner that keeps signers just under the floor pays an `openPool` for each
-/// further pool.
-fn publish_stranded(
-    pool_view: &PoolProjection,
-    states: &[LaneState],
-    paid: &PaidWatermarks,
-    self_address: Address,
-    final_floor: U256,
-    now: u64,
-) {
-    let over: HashSet<PoolId> = stranded_by_pool(states, paid, self_address, final_floor, now)
-        .into_iter()
-        .filter(|(_, sum)| *sum > final_floor)
-        .map(|(pool_id, sum)| {
-            if !pool_view.is_stranded(pool_id) {
-                warn!(
-                    %pool_id,
-                    stranded = %sum,
-                    floor = %final_floor,
-                    "pool left more than one redeem floor stranded on expired lanes; \
-                     refusing new lanes on it"
-                );
-            }
-            pool_id
-        })
-        .collect();
-    pool_view.set_stranded(over);
-}
-
 /// Sweep: plan every lane in `states` (per-lane error isolation through the
 /// planning phase), then chunk the survivors under the redemption floors +
 /// voucher-count cap and submit each chunk as its own `redeemMany`. Value is
 /// spread across chunks so dust settles alongside real value; a chunk that
-/// cannot clear the floors defers to a later sweep. The sweep also publishes
-/// the pools over their stranded-value cap ([`publish_stranded`]).
+/// cannot clear the floors defers to a later sweep.
 ///
 /// Returns whether the sweep hit a chain fault, as [`redeem_planned_lanes`]
 /// reports it, or a gas quote the node cannot read. The periodic sweep in
@@ -2297,16 +2255,6 @@ async fn redeem_sweep<P: Provider + Clone>(
 ) -> bool {
     let now = unix_now();
     let floors = floors.floors().await;
-    if let Some(floors) = floors {
-        publish_stranded(
-            pool_view,
-            &states,
-            paid,
-            self_address,
-            floors.final_claim(),
-            now,
-        );
-    }
     let plans = plan_lanes(
         paid,
         self_address,

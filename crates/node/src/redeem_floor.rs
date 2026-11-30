@@ -161,12 +161,23 @@ impl RedeemFloors {
     /// them.
     #[must_use]
     pub fn chunk(&self, claims: usize) -> U256 {
-        let wei = self
-            .claim_wei
-            .saturating_mul(U256::from(claims))
-            .saturating_add(self.tx_wei)
-            .saturating_mul(U256::from(CHUNK_COST_MULTIPLE));
-        self.micro_usdc_of(wei)
+        self.micro_usdc_of(
+            self.gas_wei(claims)
+                .saturating_mul(U256::from(CHUNK_COST_MULTIPLE)),
+        )
+    }
+
+    /// The gas of a `redeemMany` that carries `claims` claims, with no
+    /// multiple.
+    #[must_use]
+    pub fn gas(&self, claims: usize) -> U256 {
+        self.micro_usdc_of(self.gas_wei(claims))
+    }
+
+    /// The gas of one claim in a `redeemMany`, with no multiple.
+    #[must_use]
+    pub fn claim(&self) -> U256 {
+        self.micro_usdc_of(self.claim_wei)
     }
 
     /// The least a final claim must pay to redeem:
@@ -177,6 +188,13 @@ impl RedeemFloors {
             .claim_wei
             .saturating_mul(U256::from(FINAL_CLAIM_COST_MULTIPLE));
         self.micro_usdc_of(wei)
+    }
+
+    /// Wei of a `redeemMany` that carries `claims` claims.
+    fn gas_wei(&self, claims: usize) -> U256 {
+        self.claim_wei
+            .saturating_mul(U256::from(claims))
+            .saturating_add(self.tx_wei)
     }
 
     /// `wei` of gas token in `µUSDC`, rounded up.
