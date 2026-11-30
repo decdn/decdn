@@ -24,15 +24,6 @@ pub enum OriginKind {
     Filesystem,
     /// Pull-through from an S3-compatible object store.
     S3,
-    /// Paid pull-through from another deCDN node over `cdn/client/v1`
-    /// (node-to-node cache-miss fill, #831). Unlike the other kinds this
-    /// egress is billed in USDC per MB (an upstream provider charges this
-    /// node), so an eviction-preview caller should treat a re-fetch from a
-    /// `Peer` origin as the most expensive option. This variant is
-    /// node-internal — it is never parsed from operator TOML (the
-    /// `[cache.origin]` table only accepts `http`/`filesystem`/`s3`); it
-    /// only ever appears in admin/eviction output to tag the network origin.
-    Peer,
 }
 
 impl OriginKind {
@@ -44,7 +35,6 @@ impl OriginKind {
             Self::Http => "http",
             Self::Filesystem => "filesystem",
             Self::S3 => "s3",
-            Self::Peer => "peer",
         }
     }
 }

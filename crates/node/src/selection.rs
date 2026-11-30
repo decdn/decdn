@@ -41,31 +41,6 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(1);
 /// it is dropped, by design: it must not burn the caller's miss-latency budget.
 pub const OPEN_CEILING: Duration = OPEN_TIMEOUT.saturating_mul(2);
 
-/// How many blob-holding candidates a SINGLE-SOURCE discovery round collects
-/// before it stops waiting on the rest. [`OPEN_CEILING`] stays the ceiling — a
-/// sparse round that never reaches this count still waits it out — but when
-/// this many good providers have already answered, the round selects among
-/// them instead of waiting the full window for a straggler or a dead peer that
-/// will only time out. The count leaves at least one alternate in hand for
-/// per-blob failover while keeping cold-miss discovery latency at the speed of
-/// the fastest good answers rather than the ceiling. ADR 001 § Open response
-/// collection.
-///
-/// Equal to [`MAX_PROVIDER_ATTEMPTS`] on purpose: the single-source pull loop
-/// tries at most that many providers, so collecting that many viable candidates
-/// already fills the failover budget — waiting for more only serves stragglers
-/// the loop would never reach.
-///
-/// This fixed count is CORRECT only when one working provider is enough — the
-/// buffered single-source pull. The ranged-drive assembly path (#1506, ADR 039)
-/// needs a candidate set whose coverage UNION spans the requested range, not a
-/// fixed count: three responders that all hold discovery block 0 do not cover a
-/// three-block blob, yet stopping at this count would drop the block-1/block-2
-/// holders in the same fan-out. That path gathers by coverage union instead (see
-/// `node_origin::open_and_rank`'s `OpenGather::CoverageUnion`), bounded only by
-/// the open fan-out.
-pub const OPEN_EARLY_EXIT_CANDIDATES: usize = MAX_PROVIDER_ATTEMPTS;
-
 /// One-time headroom added on top of the `MAX_PROVIDER_ATTEMPTS` sequential per-candidate
 /// costs when computing the outer pull-through deadline (#859). It covers the *one-time*
 /// `discover → open → rank` overhead: work that runs under the outer deadline but does not

@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -23,18 +23,16 @@ use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::{GcConfig, ProtectOutcome};
 use iroh_blobs::{Hash, HashAndFormat};
 use iroh_io::AsyncStreamReader;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::broadcast;
 
 use decdn_config_types::{CircuitBreakerPolicy, DeniedHashes, PinDiff, PinnedHashes, RetryPolicy};
 
-use crate::circuit_breaker::{
-    Admission, Clock, OriginBreaker, OriginOutcome, SystemClock, TrialGuard,
-};
-use crate::error::{CacheError, CacheResult, OriginPullError};
+use crate::circuit_breaker::{Clock, OriginBreaker, SystemClock};
+use crate::error::{CacheError, CacheResult};
 use crate::fill_session::{FillClaim, FillRegistry, FillSession};
 use crate::flights::Flights;
 use crate::metrics::CacheMetrics;
-use crate::origin::{Origin, OriginFetch, OriginKind, OutboardFetch};
+use crate::origin::{Origin, OriginKind, OutboardFetch};
 use crate::origin_probe::{OriginProbeMemo, OriginProbePolicy, Presence};
 use crate::origin_range::{
     MAX_CONCURRENT_RANGE_PULLS, OriginRangeCursor, OriginRangeWire, OriginReadBudget,
@@ -42,7 +40,7 @@ use crate::origin_range::{
 };
 use crate::outboard_cache::{OUTBOARD_CACHE_BYTES, OUTBOARD_CACHE_ENTRIES, OutboardCache};
 use crate::range_pull::{AlignedRange, align_range_clamped};
-use crate::retry::{Deadline, ReadFailure, ReadGuard, TerminalFailure, run_with_retry_classified};
+use crate::retry::{Deadline, ReadFailure, ReadGuard};
 use crate::size_proofs::{SIZE_PROOF_ENTRIES, SizeProofMemo};
 use crate::{from_store_hash, to_store_hash};
 
@@ -212,20 +210,18 @@ pub struct CacheEngine {
 struct Inner {
     store: FsStore,
     /// Ordered list of origin backends consulted on cache misses
-    /// (#284). Empty vec => no origin configured; `pull_through`
-    /// short-circuits to `CacheError::NoOrigin`. A single-element vec
-    /// is the single-origin case. Entries are tried in operator-supplied
-    /// order; the next entry is consulted on `NotFound`, permanent error,
-    /// or retry-budget exhaustion.
+    /// (#284). Empty vec => no origin configured: every origin presence
+    /// read answers `Absent`. A single-element vec is the single-origin
+    /// case. Entries are tried in operator-supplied order; the next entry
+    /// is consulted on `NotFound`, a permanent error, or retry-budget
+    /// exhaustion.
     origins: Vec<Arc<dyn Origin>>,
     /// Per-origin circuit-breakers (#963), parallel to `origins` by
-    /// index. `breakers[i]` fronts every read of `origins[i]`: the
-    /// pull-through retry loop and each ranged-object read
-    /// ([`CacheEngine::read_guard`]). A sustained outage on one backend fast-fails
-    /// its reads without burning retry/backoff, while the chain still
-    /// advances to the next backend. Always the same length as `origins`
-    /// (built together in `open_full`); an empty `origins` yields an empty
-    /// `breakers` and the `NoOrigin` short-circuit never reaches them.
+    /// index. `breakers[i]` fronts every ranged-object read of
+    /// `origins[i]` ([`CacheEngine::read_guard`]). A sustained outage on
+    /// one backend fast-fails its reads without burning retry/backoff,
+    /// while the chain still advances to the next backend. Always the same
+    /// length as `origins` (built together in `open_full`).
     breakers: Vec<Arc<OriginBreaker>>,
     max_blob_bytes: u64,
     /// Per-hash recency for eviction ordering: the instant of the last access,
@@ -268,20 +264,6 @@ struct Inner {
     /// [`PARTIAL_SIZE_TTL`] for why the walks do not re-observe every
     /// partial every time.
     partial_sizes: Arc<PartialSizeMemo>,
-    /// In-flight pull-through requests. When a pull is in progress for a hash,
-    /// subsequent callers wait on the [`Notify`] rather than issuing a
-    /// duplicate origin fetch (coalescing, fixes #305).
-    ///
-    /// Production code locks it only through [`Inner::lock_inflight`] —
-    /// never `.lock()` directly. See that method for why poison must be
-    /// recovered here rather than skipped. (Tests below reach for `.lock()`
-    /// deliberately, to poison it and to read its length through
-    /// `PoisonError::into_inner`.)
-    inflight: Mutex<HashMap<Hash, Arc<Notify>>>,
-    /// One-shot latch for the [`Inner::lock_inflight`] poison log (#1517).
-    /// The counter carries the true count of poisonings; this bounds the
-    /// log to one line even under a pathological panic loop.
-    inflight_poison_logged: AtomicBool,
     /// Operator-pinned blob hashes (#276). Pinned hashes are excluded from
     /// the eviction-candidates snapshot and therefore survive any LRU
     /// pressure. Held in [`ArcSwap`] so SIGHUP reloads can swap in a new
@@ -344,7 +326,7 @@ struct Inner {
     ///
     /// It lives HERE rather than beside the origin deny-set in `decdn-node`
     /// because "will this node serve/announce/acquire `hash`" has four
-    /// consumers — the serve path, the DHT republisher, `populate`, and the
+    /// consumers — the serve path, the DHT republisher, the fill paths, and the
     /// per-MB in-flight re-check that terminates a stream already running when
     /// a takedown lands — and the ADR requires one answer for all of them. Keeping it next to `evicted` is what lets
     /// [`CacheEngine::refuses`] be the single predicate they all call, so the
@@ -372,7 +354,7 @@ struct Inner {
     chain_denied: ArcSwap<HashSet<Hash>>,
     /// Hashes the operator has explicitly evicted via [`CacheEngine::evict`]
     /// (issue #279). Membership is honored by [`CacheEngine::has`] and
-    /// [`CacheEngine::populate`] so an evicted blob is not served, even though
+    /// [`CacheEngine::refuses`] so an evicted blob is not served, even though
     /// the underlying iroh-blobs store may still hold the bytes —
     /// `Blobs::delete` is `pub(crate)` in iroh-blobs and reserved for the
     /// GC task. [`CacheEngine::evict`] deletes the blob's protecting named
@@ -450,13 +432,13 @@ struct Inner {
     /// read is a single struct copy.
     retry_policy: RetryPolicy,
     /// Optional handle to the cache-side `OpenMetrics` counters (#285).
-    /// The engine bumps `origin_fetches` once per pull-through and the
-    /// retry loop bumps `origin_retry_exhausted` on terminal exhaustion.
+    /// The retry loop bumps `origin_retry_exhausted` on terminal exhaustion.
     /// `None` in tests / non-metrics builds — bumps short-circuit.
     metrics: Option<Arc<CacheMetrics>>,
     /// Broadcast channel announcing successful blob commits to interested
-    /// subscribers (DHT republish per ADR 022 §STORE Flow). Producers (the
-    /// `pull_through` success arm) call `send` and ignore the
+    /// subscribers (DHT republish per ADR 022 §STORE Flow). Producers (a
+    /// verified admit that completes a block, and `insert_blob`) call `send`
+    /// and ignore the
     /// "no-active-receivers" error — broadcast is fire-and-forget. The
     /// channel is bounded; lagged receivers see [`broadcast::error::RecvError::Lagged`]
     /// on the next recv and decide for themselves whether to backfill —
@@ -543,65 +525,6 @@ struct Inner {
     /// Throughput floor, in bytes per second, that the rest of that budget
     /// scales with. `0` means no budget.
     origin_read_min_bps: AtomicU64,
-}
-
-impl Inner {
-    /// The only way to lock [`Inner::inflight`] (#1517).
-    ///
-    /// **Poison is recovered and cleared, not skipped.** This mutex guards
-    /// the fill-coalescing map, which is what stops N concurrent requests
-    /// for one missing blob from opening N origin pulls. Skipping the
-    /// critical section — what `.lock().ok()` did before #1517 — loses
-    /// coalescing, and because nothing cleared the poison, it lost it for
-    /// the rest of the process. On a metered `http`/`s3` origin that is an
-    /// unbounded multiplier on the egress bill; on the `Peer` origin
-    /// reached via `populate` it is a double-spend of USDC vouchers to
-    /// upstream nodes — the hazard the in-flight coalescing map exists to prevent.
-    /// Recovering the guard keeps that invariant intact, and matches the
-    /// reasoning already written down for `evicted` (see
-    /// [`CacheEngine::evict`] and [`CacheEngine::is_evicted`]).
-    ///
-    /// The map is only ever read, inserted into, and removed from under
-    /// this lock — no user code runs inside the critical section, at any of
-    /// the six call sites — so a recovered guard cannot observe a torn
-    /// `HashMap`. Having established that, [`Mutex::clear_poison`] (stable
-    /// since 1.77) returns the mutex to a healthy state. That
-    /// is what makes the counter below mean *"how many tasks panicked in
-    /// here"* rather than *"how many times we locked since one did"* — the
-    /// latter climbs at request rate forever and reads on a `rate()` panel
-    /// as a raging ongoing incident long after a single panic.
-    ///
-    /// **It is still reported.** The anti-panic policy makes poison close
-    /// to unreachable, so a firing here is a genuine bug: it bumps
-    /// `decdn_cache_inflight_mutex_poisoned_total` once per poisoning, and
-    /// logs on the first one (latched via `inflight_poison_logged` — with
-    /// the clear above, a repeat means a *new* panic rather than an echo of
-    /// the old one, but the latch still bounds a pathological panic loop).
-    ///
-    /// Note the coalescing wait this guards (`notify.notified().await` in
-    /// [`CacheEngine::populate`]) has no deadline of its own; callers impose
-    /// their own (the node wraps `populate` in `tokio::time::timeout`).
-    fn lock_inflight(&self) -> MutexGuard<'_, HashMap<Hash, Arc<Notify>>> {
-        match self.inflight.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                if let Some(m) = &self.metrics {
-                    m.inflight_mutex_poisoned.inc();
-                }
-                if !self.inflight_poison_logged.swap(true, Ordering::Relaxed) {
-                    tracing::error!(
-                        "inflight coalescing mutex poisoned; recovering inner state and \
-                         clearing the poison. A task panicked while holding it — this is a \
-                         bug, not an operational condition. Coalescing is preserved and no \
-                         restart is needed; any further poisonings are counted by \
-                         decdn_cache_inflight_mutex_poisoned_total but not re-logged."
-                    );
-                }
-                self.inflight.clear_poison();
-                poisoned.into_inner()
-            }
-        }
-    }
 }
 
 // `PinnedHashes` and `PinDiff` moved to the `decdn-config-types` leaf
@@ -1167,30 +1090,6 @@ impl<'a> IntoIterator for &'a EvictionCandidates {
     }
 }
 
-/// RAII cleanup for an inflight pull-through entry. Removing the entry and
-/// waking waiters in `Drop` keeps the coalescing map consistent even if the
-/// owning task is cancelled (or panics) mid-fetch — without this, a cancelled
-/// pull would leave the entry in place and every subsequent request for the
-/// same hash would block forever on a `Notify` that never fires.
-struct InflightGuard<'a> {
-    hash: Hash,
-    inner: &'a Inner,
-    notify: &'a Arc<Notify>,
-}
-
-impl Drop for InflightGuard<'_> {
-    fn drop(&mut self) {
-        // Removal goes through `lock_inflight`, which recovers a poisoned
-        // guard (#1517). Dropping the removal on poison — what the previous
-        // `if let Ok(..)` did — leaked the entry, and since `notify_waiters`
-        // only wakes *current* waiters, every later request for this hash
-        // would then park on a `Notify` that never fires again: the exact
-        // permanent hang this guard exists to prevent.
-        self.inner.lock_inflight().remove(&self.hash);
-        self.notify.notify_waiters();
-    }
-}
-
 /// Hard cap on the number of distinct hashes the in-memory `evicted`
 /// set may hold. Bounds (a) the resident memory of the set itself and
 /// (b) the unbounded growth of `<cache_dir>/evicted.log` under e.g. a
@@ -1283,9 +1182,9 @@ const fn hex_digit(c: u8) -> Option<u8> {
 /// the current blob set, attributes "what disappeared since the last
 /// snapshot" to the previous sweep's reclaim, bumps the cache metrics,
 /// and saves the snapshot for the next cycle's diff. Always returns
-/// without adding any hashes to `live` — named-tag promotion in
-/// [`CacheEngine::pull_through`] and `TempTag` lifetimes are what protect
-/// cached / in-progress blobs; this callback is purely instrumentation.
+/// without adding any hashes to `live` — the named tag a fill sets and
+/// `TempTag` lifetimes are what protect cached / in-progress blobs; this
+/// callback is purely instrumentation.
 ///
 /// **Why the spawn-and-wait dance:** iroh-blobs requires the
 /// `ProtectCb` future to be `Send + Sync`, but its own RPC layer
@@ -1386,9 +1285,6 @@ async fn gc_protect_inner(
         // Poison handling in this file is decided **per lock site**, not
         // per mutex, so the honest summary is a spectrum rather than a
         // taxonomy:
-        // - `inflight` recovers, clears the poison, `error!`s once and
-        //   counts it at all six sites, because losing its invariant costs
-        //   origin egress and USDC. See [`Inner::lock_inflight`].
         // - `evicted` recovers silently everywhere. That is load-bearing
         //   (skipping would resume serving a DMCA-takedown hash) and written up
         //   at `evict`/`is_evicted`.
@@ -1768,8 +1664,6 @@ impl CacheEngine {
                 cold_seed_at,
                 partial_protected: DashMap::new(),
                 partial_sizes,
-                inflight: Mutex::new(HashMap::new()),
-                inflight_poison_logged: AtomicBool::new(false),
                 pinned: ArcSwap::from(Arc::new(
                     pinned
                         .iter()
@@ -2408,7 +2302,7 @@ impl CacheEngine {
     /// A `Fault` also says whether it is worth waiting out
     /// ([`ChainProbe::transient`]): `true` when at least one origin failed with
     /// a retry-eligible error, or the walk hit its ceiling. A `Fault` built only
-    /// from [`OriginPullError::Permanent`] or a broken object — a symlink
+    /// from [`crate::OriginPullError::Permanent`] or a broken object — a symlink
     /// escape, a permission denied, an HTTP 4xx, a proof that does not verify
     /// — will still be there on the next pass and the one after, so a caller
     /// that would otherwise hold state open on the strength of "this might
@@ -3006,9 +2900,8 @@ impl CacheEngine {
         Ok(aligned.chunk_ranges().clone() - present.chunk_ranges())
     }
 
-    /// Mark `hash` as evicted: subsequent [`Self::has`] / [`Self::populate`]
-    /// calls behave as if the blob is absent (returning `false` / `NotFound`
-    /// respectively). The corresponding [`Self::access_times_snapshot`] entry
+    /// Mark `hash` as evicted: subsequent [`Self::has`] calls return `false`
+    /// and [`Self::refuses`] returns `true`. The corresponding [`Self::access_times_snapshot`] entry
     /// is cleared so future LRU sweeps don't re-surface the hash.
     ///
     /// Serving stops immediately via the logical-evicted set (`Blobs::delete`
@@ -3797,95 +3690,6 @@ impl CacheEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Ensure `hash` is present locally, pulling it through the origin chain on
-    /// a miss. Only the node-to-node origin pulls a whole blob
-    /// ([`Origin::fetch`]): it admits the verified stream into the store
-    /// itself, so the blob never lands in RAM here (#1132). Every other origin
-    /// answers `NotFound`, so a chain of fs/http/s3 origins alone surfaces
-    /// [`CacheError::NotFound`]; those origins serve through
-    /// [`Self::origin_range_wire`]. A hit is a no-op.
-    ///
-    /// Concurrent fills of one hash coalesce on a single owner (#305); each
-    /// origin runs under its own circuit breaker and retry budget, and the
-    /// chain advances on a miss, a permanent error or an exhausted budget.
-    ///
-    /// # Errors
-    ///
-    /// - [`CacheError::NoOrigin`] — miss with no origin configured.
-    /// - [`CacheError::NotFound`] — every origin answered not-found, or the
-    ///   hash is refused ([`Self::refuses`]).
-    /// - [`CacheError::OriginError`] — an origin failed, or every eligible
-    ///   origin's breaker is open.
-    /// - [`CacheError::Store`] — local iroh-blobs store I/O failure.
-    pub async fn populate(&self, hash: Hash) -> CacheResult<()> {
-        if self.has(hash).await? {
-            // Recency only — a fill is not a hit sighting. The paired serve
-            // emits the one `observe` through `observe_hit` (ADR 040).
-            self.record_access(hash);
-            return Ok(());
-        }
-        // Logical-eviction guard (#279): never re-pull a deliberately evicted
-        // hash. The eviction is sticky for the life of
-        // `<cache_dir>/evicted.log`.
-        if self.refuses(hash) {
-            if let Some(m) = &self.inner.metrics {
-                m.misses.inc();
-            }
-            return Err(CacheError::NotFound { hash });
-        }
-        // Coalesce concurrent fills for the same hash (#305). A single lock
-        // acquisition atomically checks and inserts, so tasks that all see an
-        // empty map cannot all proceed to pull. `populate` fills as a side
-        // effect, so it counts neither a hit nor returned bytes.
-        loop {
-            let state = {
-                let mut guard = self.inner.lock_inflight();
-                if let Some(n) = guard.get(&hash) {
-                    Err(Arc::clone(n))
-                } else {
-                    let n = Arc::new(Notify::new());
-                    guard.insert(hash, Arc::clone(&n));
-                    Ok(n)
-                }
-            };
-            match state {
-                // Another task owns the pull — wait, then re-check presence.
-                Err(notify) => {
-                    notify.notified().await;
-                    if self.has(hash).await? {
-                        break;
-                    }
-                }
-                // We own the pull — the guard wakes waiters + clears the entry
-                // even on cancellation.
-                Ok(notify) => {
-                    let _guard = InflightGuard {
-                        hash,
-                        inner: &self.inner,
-                        notify: &notify,
-                    };
-                    self.pull_through(hash).await?;
-                    // ADR 040: consult the admission policy now that the fill
-                    // succeeded and record the chosen segment. Under the default
-                    // `AlwaysAdmit` the segment is `Main`, so `set_segment` is a
-                    // no-op and the tag path below is unaffected — membership is
-                    // pure in-memory metadata, no tag I/O.
-                    let admission_ctx = crate::policy::AdmissionContext {
-                        hash,
-                        known_size: None,
-                    };
-                    let segment = self.admission_segment(&admission_ctx);
-                    self.set_segment(hash, segment);
-                    break;
-                }
-            }
-        }
-        // Recency only — the fill's admission read above already consulted the
-        // estimate; the paired serve emits the one hit sighting (ADR 040).
-        self.record_access(hash);
-        Ok(())
     }
 
     /// A permit from the own-origin draw pool ([`MAX_CONCURRENT_RANGE_PULLS`]).
@@ -4907,9 +4711,9 @@ impl CacheEngine {
     ///
     /// Every client-facing serve chokepoint calls this exactly once per served
     /// request — the `node` crate's `deliver` / `serve_leg` on the paid serve
-    /// paths. The fill paths
-    /// ([`Self::populate`], [`Self::admit_bao_stream`]) deliberately do NOT emit
-    /// it; they only record recency, so a miss that fills and then serves counts
+    /// paths. The fill path
+    /// ([`Self::admit_bao_stream`]) deliberately does NOT emit
+    /// it; it only records recency, so a miss that fills and then serves counts
     /// as ONE sighting (the serve's), never two. This also
     /// preserves the admission ordering invariant: a fill reads the frequency
     /// estimate for its admission decision before the paired serve emits this
@@ -5402,239 +5206,6 @@ impl CacheEngine {
         Ok(out)
     }
 
-    /// Walk the origin chain to fill `hash` ([`Self::populate`]).
-    ///
-    /// Runs inside an `origin_pull` span: one per chain walk, with the paid
-    /// node→node pull's `node_pull` span nested inside when the walk reaches
-    /// the `Peer` origin.
-    #[tracing::instrument(
-        name = "origin_pull",
-        skip_all,
-        fields(
-            %hash,
-            outcome = tracing::field::Empty,
-            error = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-        )
-    )]
-    async fn pull_through(&self, hash: Hash) -> CacheResult<()> {
-        let result: CacheResult<()> = async {
-            // Every pull_through entry is a cache miss, regardless of how the
-            // pull resolves. Coalesced waiters that find the blob on retry
-            // never call `pull_through`, so they never reach this bump.
-            if let Some(m) = &self.inner.metrics {
-                m.misses.inc();
-            }
-            // Reject pulls with no origin early, before the `origin_fetches`
-            // bump, so that metric counts only real fetch attempts.
-            if self.inner.origins.is_empty() {
-                return Err(CacheError::NoOrigin { hash });
-            }
-
-            // Bump the per-fetch denominator once per `pull_through` —
-            // preserving #285 semantics where the counter is per
-            // cache-miss-call, not per origin attempted. Alerts that
-            // page on `origin_retry_exhausted_total / origin_fetches_total`
-            // continue to be a per-call ratio; the new
-            // `origin_fallback_total` separately counts chain-walk steps.
-            if let Some(m) = &self.inner.metrics {
-                m.origin_fetches.inc();
-            }
-            let max_blob_bytes = self.inner.max_blob_bytes;
-            let policy = self.inner.retry_policy;
-
-            // Fallback chain walk (#284). Each origin gets its own retry
-            // budget; on retry-exhaustion / Permanent / NotFound we advance
-            // to the next entry.
-            let mut last_err: Option<OriginPullError> = None;
-            let mut any_not_found = false;
-            let mut any_short_circuit = false;
-            let total = self.inner.origins.len();
-            for (idx, origin) in self.inner.origins.iter().enumerate() {
-                let origin = Arc::clone(origin);
-                // Per-origin circuit-breaker (#963). An OPEN breaker
-                // short-circuits this origin *before* the retry/backoff
-                // loop runs, so a sustained outage on this backend costs no
-                // backoff — the chain just advances to the next origin (or,
-                // if every origin is OPEN, surfaces a fast `OriginError`).
-                // `breakers` is parallel to `origins` by index; `get` keeps
-                // the access non-panicking per the workspace anti-panic
-                // policy (a missing slot would be a construction bug, in
-                // which case we degrade to "no breaker" rather than panic).
-                let breaker = self.inner.breakers.get(idx).map(Arc::as_ref);
-                // Admit (or short-circuit) under the breaker. The `Proceed`
-                // arm carries a `TrialGuard` that owns any HALF-OPEN trial
-                // slot; it MUST stay alive across the `.await` below so that
-                // a cancelled future (client disconnect / timeout) drops it
-                // and reclaims the slot rather than leaking it (#963). A
-                // `None` breaker (construction degraded to "no breaker")
-                // admits unconditionally with no guard.
-                let trial_guard = match breaker.map(OriginBreaker::acquire) {
-                    Some(Admission::ShortCircuit) => {
-                        any_short_circuit = true;
-                        self.emit_breaker_short_circuit_advance(hash, idx, total, origin.kind());
-                        continue;
-                    }
-                    Some(Admission::Proceed(_state, guard)) => Some(guard),
-                    None => None,
-                };
-
-                let (outcome, terminal) =
-                    run_with_retry_classified(policy, self.inner.metrics.as_ref(), hash, || {
-                        origin.fetch(hash, max_blob_bytes)
-                    })
-                    .await;
-                // Commit the breaker outcome through the guard (defusing its
-                // cancellation-release path). A `None` guard is the degraded
-                // "no breaker" case and records nothing.
-                Self::record_breaker_outcome(trial_guard, terminal);
-
-                // Track *this iteration's* outcome class so the post-match
-                // log records the correct cause. `last_err.is_some()` is
-                // cumulative across iterations and would mislabel a later
-                // NotFound advance as "primary failed" once any earlier
-                // origin had errored.
-                let advance_was_error = match outcome {
-                    Ok(OriginFetch::AlreadyAdmitted) => {
-                        // Announce the successful commit to any DHT
-                        // republish-scheduler subscribers (ADR 022 §STORE
-                        // Flow). `broadcast::send` returns `Err(SendError)`
-                        // only when there are no active subscribers, which
-                        // is the normal state when no DHT republish task
-                        // exists — ignore. A local-store hit does not emit:
-                        // a hit changes nothing the republisher advertises;
-                        // commits and completed blocks do.
-                        let _ = self.inner.inserts_tx.send(hash);
-                        return Ok(());
-                    }
-                    Ok(OriginFetch::NotFound) => {
-                        any_not_found = true;
-                        false
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        true
-                    }
-                };
-
-                // Final entry already tried; don't log a "fallback" for a
-                // chain that has nowhere left to advance.
-                if idx + 1 < total {
-                    self.emit_chain_advance(
-                        hash,
-                        idx,
-                        origin.kind(),
-                        advance_was_error,
-                        last_err.as_ref(),
-                    );
-                }
-            }
-
-            // All origins exhausted. Any non-NotFound failure beats a pure
-            // NotFound because "known backend errored" is more diagnostic
-            // than "no backend had it" — operators triaging a 5xx benefit
-            // from the underlying error, and a real NotFound only fires
-            // when every origin agreed the blob is absent.
-            if let Some(e) = last_err {
-                Err(CacheError::OriginError {
-                    hash,
-                    source: e.into_inner(),
-                })
-            } else if any_short_circuit {
-                // Every origin that wasn't a definitive NotFound was
-                // short-circuited by an OPEN breaker (#963). There is no
-                // `last_err` to surface (we never ran the retry loop for
-                // those origins), but returning `NotFound` would be wrong —
-                // the blob may well exist; we just refused to pull it while
-                // the origin is shedding load. Surface a fast `OriginError`
-                // so the caller sees "origin unavailable" rather than a
-                // spurious 404, *without* having incurred any backoff.
-                Err(CacheError::OriginError {
-                    hash,
-                    source: anyhow::anyhow!(
-                        "origin circuit-breaker open: all eligible origins are \
-                         fast-failing during a sustained outage (#963)"
-                    ),
-                })
-            } else if any_not_found {
-                Err(CacheError::NotFound { hash })
-            } else {
-                // Structurally unreachable: every iteration of the loop
-                // above takes exactly one match arm. The `AlreadyAdmitted`
-                // arm returns; the `NotFound` arm sets `any_not_found`; the
-                // breaker short-circuit sets `any_short_circuit`; the `Err`
-                // arm sets `last_err`. To reach this branch the chain must be
-                // non-empty (`is_empty()` check at the top of `pull_through`)
-                // and have produced none of them — impossible under the
-                // current `OriginFetch` taxonomy. Reaching it would mean a
-                // future variant was added without wiring the corresponding
-                // flag. Emit an operator-visible log and fall through to a
-                // `NotFound` surface so the observable behaviour stays bounded
-                // (the workspace policy prefers a logged fallback over a
-                // release-panic in a hot path).
-                tracing::error!(
-                    hash = %hash,
-                    "internal invariant violated: non-empty origin chain produced \
-                     neither a NotFound nor an Err — likely a missing flag on a new \
-                     OriginFetch variant",
-                );
-                Err(CacheError::NotFound { hash })
-            }
-        }
-        .await;
-        record_origin_pull(&tracing::Span::current(), &result);
-        result
-    }
-
-    /// Bump the `origin_fallback` counter and emit a structured log for
-    /// the chain-advance event (#284). Kept out of `pull_through`'s
-    /// hot-path loop body so it stays small enough for clippy's
-    /// cognitive-complexity lint, and so the WHY of the
-    /// `warn!`-vs-`info!` branch decision lives in one named place
-    /// rather than inline with retry control flow.
-    ///
-    /// `advance_was_error` is the *current iteration's* outcome class
-    /// (not the cumulative `last_err.is_some()`), so a chain like
-    /// `[Permanent, NotFound, Found]` logs `warn!` at the 0→1 step
-    /// and `info!` at the 1→2 step rather than mislabeling the second
-    /// step as "primary failed" by virtue of an earlier error still
-    /// living in `last_err`. The caller is responsible for the
-    /// `idx + 1 < total` guard that prevents a final-entry log; this
-    /// method assumes a real advance is about to happen.
-    fn emit_chain_advance(
-        &self,
-        hash: Hash,
-        idx: usize,
-        origin_kind: OriginKind,
-        advance_was_error: bool,
-        last_err: Option<&OriginPullError>,
-    ) {
-        if let Some(m) = &self.inner.metrics {
-            m.origin_fallback.inc();
-        }
-        if advance_was_error {
-            // Carry this origin's error in the log so operators
-            // triaging the user-visible 5xx see *this* backend's
-            // failure mode, not just the chain-final one surfaced via
-            // `CacheError::OriginError`. `last_err` was assigned by
-            // the `Err(e)` arm of this iteration and is `Some` here.
-            tracing::warn!(
-                hash = %hash,
-                origin_index = idx,
-                origin_kind = ?origin_kind,
-                error = last_err.map(|e| format!("{e:#}")).unwrap_or_default(),
-                "advancing to next origin in fallback chain (origin failed)",
-            );
-        } else {
-            tracing::info!(
-                hash = %hash,
-                origin_index = idx,
-                origin_kind = ?origin_kind,
-                "advancing to next origin in fallback chain (NotFound)",
-            );
-        }
-    }
-
     /// The breaker and retry policy every read of the origin at `ix` runs
     /// under ([`ReadGuard::run`]). An index past the chain reads with no
     /// breaker (a construction bug, degraded rather than a panic).
@@ -5656,62 +5227,6 @@ impl CacheEngine {
             RetryPolicy::disabled(),
             self.inner.metrics.clone(),
         )
-    }
-
-    /// Commit a per-origin breaker the health verdict for a completed
-    /// attempt (#963) by recording it through the admission's
-    /// [`crate::circuit_breaker::TrialGuard`].
-    ///
-    /// A transient that exhausted the retry budget is `Unavailable`
-    /// (counts toward the trip threshold); everything else — a fill,
-    /// `NotFound`, permanent per-object errors (the origin DID respond) — is
-    /// `Available` and resets the failure count.
-    ///
-    /// Recording defuses the guard's cancellation-release path, so the
-    /// HALF-OPEN trial slot it may own is resolved exactly once. A `None`
-    /// guard is the degraded "no breaker" case (construction produced no
-    /// breaker for this index) and records nothing.
-    fn record_breaker_outcome(guard: Option<TrialGuard<'_>>, terminal: Option<TerminalFailure>) {
-        let Some(guard) = guard else { return };
-        let outcome = match terminal {
-            Some(TerminalFailure::TransientExhausted) => OriginOutcome::Unavailable,
-            Some(TerminalFailure::Permanent) | None => OriginOutcome::Available,
-        };
-        guard.record(outcome);
-    }
-
-    /// Handle a per-origin circuit-breaker short-circuit (#963) that
-    /// advances the fallback chain: bump `origin_fallback` and emit the
-    /// operator-visible advance breadcrumb, both gated by `idx + 1 <
-    /// total` so a short-circuit on the chain-final origin neither
-    /// logs nor counts a non-existent advance.
-    ///
-    /// The `origin_fallback` bump matches the non-breaker advances in
-    /// [`Self::emit_chain_advance`] — a short-circuit IS a real
-    /// fallback-chain step, so omitting it would make
-    /// `origin_fallback_total` undercount. The short-circuit *load-shed*
-    /// counter itself is bumped separately inside
-    /// [`crate::circuit_breaker::OriginBreaker::acquire`] (so it counts
-    /// even on the chain-final origin, where no advance fires).
-    fn emit_breaker_short_circuit_advance(
-        &self,
-        hash: Hash,
-        idx: usize,
-        total: usize,
-        origin_kind: OriginKind,
-    ) {
-        if idx + 1 >= total {
-            return;
-        }
-        if let Some(m) = &self.inner.metrics {
-            m.origin_fallback.inc();
-        }
-        tracing::warn!(
-            hash = %hash,
-            origin_index = idx,
-            origin_kind = ?origin_kind,
-            "advancing to next origin in fallback chain (circuit-breaker open)",
-        );
     }
 }
 
@@ -5759,26 +5274,6 @@ fn classify_admit_decode_error(hash: Hash, e: std::io::Error) -> CacheError {
 /// exceeds `u64` (it cannot for any real blob).
 pub(crate) fn expected_outboard_len(blob_size: u64) -> u64 {
     bao_tree::BaoTree::new(blob_size, crate::range_pull::IROH_BLOCK_SIZE).outboard_size()
-}
-
-/// Record the end of an `origin_pull` span once. A
-/// clean miss (`NotFound` / `NoOrigin`) is `not_found` with no error status,
-/// since walking a chain that lacks the blob is normal; every other failure
-/// is `failed` with its error text and an error status.
-fn record_origin_pull<T>(span: &tracing::Span, result: &CacheResult<T>) {
-    match result {
-        Ok(_) => {
-            span.record("outcome", "filled");
-        }
-        Err(CacheError::NotFound { .. } | CacheError::NoOrigin { .. }) => {
-            span.record("outcome", "not_found");
-        }
-        Err(e) => {
-            span.record("outcome", "failed");
-            span.record("error", tracing::field::display(e.display_chain()));
-            span.record("otel.status_code", "ERROR");
-        }
-    }
 }
 
 /// Name prefix of every size proof tag. A tag is

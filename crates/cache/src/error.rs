@@ -59,13 +59,6 @@ pub enum CacheError {
         limit_bytes: u64,
     },
 
-    /// The cache engine was asked to pull a miss but no origin was configured.
-    #[error("cache miss for {hash} but no origin is configured")]
-    NoOrigin {
-        /// The hash that was requested.
-        hash: Hash,
-    },
-
     /// The origin backend failed (network error, non-200 status, etc).
     #[error("origin error fetching {hash}")]
     OriginError {

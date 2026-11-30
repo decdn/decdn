@@ -22,10 +22,6 @@ fn origin_kind_serialises_to_stable_lowercase_strings() {
         serde_json::to_string(&OriginKind::S3).expect("serialise"),
         "\"s3\""
     );
-    assert_eq!(
-        serde_json::to_string(&OriginKind::Peer).expect("serialise"),
-        "\"peer\""
-    );
 }
 
 /// Round-trip via JSON to lock both the serialise *and* deserialise
@@ -34,12 +30,7 @@ fn origin_kind_serialises_to_stable_lowercase_strings() {
 /// still drift the operator-visible string.
 #[test]
 fn origin_kind_round_trips_through_json() {
-    for variant in [
-        OriginKind::Http,
-        OriginKind::Filesystem,
-        OriginKind::S3,
-        OriginKind::Peer,
-    ] {
+    for variant in [OriginKind::Http, OriginKind::Filesystem, OriginKind::S3] {
         let s = serde_json::to_string(&variant).expect("serialise");
         let back: OriginKind = serde_json::from_str(&s).expect("deserialise");
         assert_eq!(variant, back, "round-trip for {variant:?}");
@@ -52,12 +43,7 @@ fn origin_kind_round_trips_through_json() {
 /// The two paths must not drift.
 #[test]
 fn origin_kind_as_str_and_display_match_serde_tag() {
-    for variant in [
-        OriginKind::Http,
-        OriginKind::Filesystem,
-        OriginKind::S3,
-        OriginKind::Peer,
-    ] {
+    for variant in [OriginKind::Http, OriginKind::Filesystem, OriginKind::S3] {
         let json = serde_json::to_string(&variant).expect("serialise");
         // JSON wraps the tag in quotes; strip them.
         let unquoted = json.trim_matches('"');

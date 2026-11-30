@@ -3535,7 +3535,7 @@ async fn concurrent_whole_blob_own_origin_misses_coalesce_to_one_pull() -> anyho
     let server_eth = Arc::new(PrivateKeySigner::random());
     let provider = server_eth.address();
     // A generous pull-through deadline so the coalesced waiter WAITS on the
-    // in-flight entry (populate) instead of a bare presence check.
+    // in-flight fill instead of a bare presence check.
     let (handler, cache, metrics, _cache_tmp) = handler_two_pools_over_http_origin(
         &server.uri(),
         owner_pool,

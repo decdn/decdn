@@ -24,8 +24,6 @@
 //!   decdn_serve_cache_partial_hit_total + decdn_serve_cache_miss_total)`.
 //!   The node crate's serve path owns this family: the engine serves every
 //!   blob by range through `export_bao_range_stream` and counts no hits.
-//!   `decdn_cache_misses_total` counts `populate` fills, not serves, so it
-//!   is no hit-rate term.
 //! - **Origin egress amplification** —
 //!   `decdn_cache_pull_through_bytes_total / decdn_bytes_served_total`.
 //!   Approaches — and on a pure pass-through stays just under — 1.0; trends
@@ -40,10 +38,8 @@
 //! - **Origin retry health** —
 //!   `rate(decdn_cache_origin_retry_exhausted_total)`. Sustained nonzero
 //!   rate = user-visible origin failures the retry budget couldn't save
-//!   (#285). It counts every retried origin read (the node-to-node
-//!   `pull_through` fetch, the outboard and each range window), so it is no
-//!   ratio of `decdn_cache_origin_fetches_total`, which counts only the
-//!   `pull_through` calls.
+//!   (#285). It counts every retried origin read: the outboard and each
+//!   range window.
 //! - **GC reclaim ratio** —
 //!   `rate(decdn_cache_gc_bytes_reclaimed_total) /
 //!   rate(decdn_cache_pull_through_bytes_total)` over a recent
@@ -56,12 +52,6 @@
 //!   `gc_bytes_reclaimed`). The counter reads low, so the ratio reads
 //!   low by up to roughly the walk-to-mark window over
 //!   `cache.gc_interval_sec`, as a fraction of its value.
-//!
-//! Miss accounting (#418): `CacheEngine::populate` bumps `misses` once per
-//! fill that finds the blob absent (or refused), however the fill resolves.
-//! A store I/O error on the local lookup (`has`) bumps nothing: the cache
-//! can't *determine* whether the blob is present, so a degraded local store
-//! does not silently classify reads as misses.
 //!
 //! The cache crate owns this group rather than re-exporting node-side
 //! state so the cache stays self-describing. Node wires `Arc<CacheMetrics>`
@@ -78,10 +68,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Serialize, Deserialize, MetricsGroup)]
 #[metrics(name = "cache")]
 pub struct CacheMetrics {
-    /// Origin pull-through fetches attempted (one per `pull_through`
-    /// call, success or failure). Denominator for any retry-exhaustion
-    /// alert.
-    pub origin_fetches: Counter,
     /// Serve-miss fill claims NOT coalesced onto a live same-hash fill whose
     /// covered range overlaps the request, because the request starts ahead of
     /// that fill's paid frontier (#2062): attaching would park the request on a
@@ -95,27 +81,10 @@ pub struct CacheMetrics {
     /// ahead of what payers have cleared.
     pub fill_not_coalesced: Counter,
     /// Retried origin reads that gave up after exhausting `max_retries`
-    /// (#285): the node-to-node `pull_through` fetch, an outboard read or a
-    /// range-window read. Operator-actionable: any nonzero rate =
-    /// user-visible origin failures the retry budget couldn't save.
+    /// (#285): an outboard read or a range-window read. Operator-actionable:
+    /// any nonzero rate = user-visible origin failures the retry budget
+    /// couldn't save.
     pub origin_retry_exhausted: Counter,
-    /// Times `pull_through` advanced from one origin to the next in
-    /// the operator-configured fallback chain (#284). One bump per
-    /// chain-walk step, *not* per per-origin retry — the latter is
-    /// covered by `origin_retry_exhausted`. Bumped only when there is
-    /// a next entry to try, so a single-origin chain (the common case)
-    /// keeps this counter flat at zero. The denominator
-    /// for a "what fraction of misses needed fallback" alert is
-    /// `decdn_cache_origin_fetches_total`. Sustained nonzero against
-    /// a healthy primary backend suggests the chain is masking an
-    /// outage that should be paged on instead.
-    pub origin_fallback: Counter,
-    /// `populate()` calls that did not find the blob locally (#418). Bumped
-    /// once on every operator-evicted `NotFound` return and once at the
-    /// entry of every pull-through — the latter covers all pull-through
-    /// outcomes without enumerating each. See the module-level doc for the
-    /// store-error carve-out.
-    pub misses: Counter,
     /// Bytes fetched from origin during pull-through (#418). Counted
     /// the moment bytes are received from origin, regardless of whether
     /// they pass BLAKE3 verification or land in the store — origin
@@ -177,7 +146,7 @@ pub struct CacheMetrics {
     /// Best-effort named-tag deletions that failed (#860/#837). Bumped when
     /// `evict()` (DMCA/corruption takedown) cannot delete a blob's protecting
     /// named tag. Serving is unaffected — the logical-evicted set still blocks
-    /// `has`/`populate` — but the bytes stay GC-protected on disk because the
+    /// `has`/`refuses` — but the bytes stay GC-protected on disk because the
     /// tag survives, and nothing re-attempts the delete.
     ///
     /// Operator-actionable: any sustained nonzero rate means disk reclaim is
@@ -372,38 +341,6 @@ pub struct CacheMetrics {
     /// Field name omits `_total`: the emitted name is
     /// `decdn_cache_partial_size_observe_failures_total`.
     pub partial_size_observe_failures: Counter,
-    /// Times the in-flight fill-coalescing mutex was found poisoned
-    /// (#1517). A poison means some earlier task panicked while holding
-    /// the map guard; the workspace anti-panic policy (`unwrap_used` /
-    /// `expect_used` / `panic` denied) makes that close to unreachable,
-    /// so **any** nonzero value is a genuine bug worth filing rather
-    /// than an operational condition worth tuning.
-    ///
-    /// The engine recovers the guard via `PoisonError::into_inner`, clears
-    /// the poison, and keeps coalescing — so this is a report, not a
-    /// degradation: it does not mean duplicate origin pulls happened, and
-    /// it does not call for a restart. It is metered because the
-    /// alternative — discarding the error — silently disables coalescing
-    /// for the life of the process, and the only observable is
-    /// `decdn_cache_pull_through_bytes_total` rising faster than request
-    /// volume.
-    ///
-    /// **Counts poisonings, not locks-since-a-poisoning.** Because the
-    /// engine clears the poison, one panic bumps this exactly once; a
-    /// `rate()` panel therefore shows the incidents rather than the
-    /// request rate that followed them. Paired with a single
-    /// `tracing::error!`, latched so a pathological panic loop cannot spam
-    /// the log while this counter keeps the true total.
-    ///
-    /// Note: the bump is skipped when the engine was built with no metrics
-    /// handle (`CacheEngine::open`'s 3-arg form, test-only today — the
-    /// daemon always wires `Some(..)`). There the latched log line is the
-    /// whole signal.
-    ///
-    /// Field name omits `_total`: the `OpenMetrics` encoder appends it
-    /// automatically, so the emitted name is
-    /// `decdn_cache_inflight_mutex_poisoned_total`.
-    pub inflight_mutex_poisoned: Counter,
     /// Hashes removed via the durable operator-evict path
     /// (`decdn_cache_evicted_operator_total`) — `decdn node evict` / DMCA
     /// takedown. Bumped once per takedown that actually stopped serving: an

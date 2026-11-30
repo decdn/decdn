@@ -8,12 +8,11 @@
 //! the rest as an amount regression. `open_progressive_pull` therefore takes the
 //! LANE's `Arc<PoolLedger>`, never a per-pull one.
 //!
-//! Both node pull paths built a FRESH ledger per pull and so broke that contract (#1145
-//! review). It is reachable at the defaults, on an ordinary node doing nothing unusual: the
-//! cache engine coalesces in-flight pulls **by hash** (`cache::engine::inflight`), so two
-//! misses for *different* blobs run concurrent `NodeOrigin::fetch` calls, and on a
-//! tens-of-nodes network both routinely rank the same provider first. Both then take the
-//! lane-reuse fast path, read the same prior watermark, and collide.
+//! A pull that built a FRESH ledger per pull would break that contract (#1145 review). It is
+//! reachable at the defaults, on an ordinary node doing nothing unusual: the cache engine
+//! coalesces fills **by hash**, so two misses for *different* blobs run concurrent pull legs,
+//! and on a tens-of-nodes network both routinely rank the same provider first. Both then take
+//! the lane-reuse fast path, read the same prior watermark, and collide.
 //!
 //! What made that fatal rather than merely wasteful is that an amount regression is a
 //! terminal verdict: the losing pull's collision wedges the lane until the pool's deposit is

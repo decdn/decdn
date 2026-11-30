@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::origin::{Origin, OriginFetch, OriginKind};
+use crate::origin::{Origin, OriginKind};
 use std::assert_matches;
 
 /// An origin that holds nothing, standing in for a configured HTTP origin.
@@ -20,100 +20,6 @@ impl Origin for StubOrigin {
         // `Origin::kind` is a tag, not a behavioural switch.
         OriginKind::Http
     }
-}
-
-/// A whole-blob origin shaped like the node-to-node origin: `fetch` admits
-/// its blob into the engine's store itself and answers `AlreadyAdmitted`, so
-/// `populate` runs its real fill path. `engine` is set once the engine that
-/// owns this origin is open. Counts the fetches; an optional delay keeps a
-/// fetch in flight while other callers arrive.
-#[derive(Debug, Default)]
-struct AdmittingOrigin {
-    engine: std::sync::OnceLock<CacheEngine>,
-    blobs: std::collections::HashMap<Hash, Bytes>,
-    fetches: AtomicUsize,
-    delay: Option<Duration>,
-}
-
-impl AdmittingOrigin {
-    fn new(payloads: &[&[u8]]) -> Self {
-        Self {
-            blobs: payloads
-                .iter()
-                .map(|p| (Hash::new(p), Bytes::from(p.to_vec())))
-                .collect(),
-            ..Self::default()
-        }
-    }
-
-    fn slow(payloads: &[&[u8]], delay: Duration) -> Self {
-        Self {
-            delay: Some(delay),
-            ..Self::new(payloads)
-        }
-    }
-
-    fn fetches(&self) -> usize {
-        self.fetches.load(Ordering::SeqCst)
-    }
-}
-
-impl Origin for AdmittingOrigin {
-    fn kind(&self) -> OriginKind {
-        OriginKind::Peer
-    }
-
-    fn fetch(
-        &self,
-        hash: Hash,
-        _max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginFetch, crate::OriginPullError>> + Send + '_>>
-    {
-        Box::pin(async move {
-            self.fetches.fetch_add(1, Ordering::SeqCst);
-            if let Some(d) = self.delay {
-                tokio::time::sleep(d).await;
-            }
-            let (Some(engine), Some(blob)) = (self.engine.get(), self.blobs.get(&hash)) else {
-                return Ok(OriginFetch::NotFound);
-            };
-            engine
-                .insert_blob(blob.clone())
-                .await
-                .map_err(|e| crate::OriginPullError::Permanent(anyhow::Error::from(e)))?;
-            Ok(OriginFetch::AlreadyAdmitted)
-        })
-    }
-}
-
-/// Open an engine in `dir` over the one origin `origin`, and point `origin`
-/// at it.
-async fn admitting_engine(
-    dir: &Path,
-    origin: &Arc<AdmittingOrigin>,
-) -> anyhow::Result<CacheEngine> {
-    admitting_engine_with_metrics(dir, origin, None).await
-}
-
-/// [`admitting_engine`] with a metrics handle.
-async fn admitting_engine_with_metrics(
-    dir: &Path,
-    origin: &Arc<AdmittingOrigin>,
-    metrics: Option<Arc<CacheMetrics>>,
-) -> anyhow::Result<CacheEngine> {
-    let engine = CacheEngine::open_full(
-        dir,
-        vec![Arc::clone(origin) as Arc<dyn Origin>],
-        10,
-        PinnedHashes::empty(),
-        RetryPolicy::default(),
-        CircuitBreakerPolicy::default(),
-        metrics,
-        Duration::ZERO,
-    )
-    .await?;
-    let _ = origin.engine.set(engine.clone());
-    Ok(engine)
 }
 
 /// `total_bytes` must sum the on-disk footprint — it is the eviction
@@ -752,110 +658,20 @@ async fn release_for_eviction_reclaims_a_deny_listed_pinned_hash() -> anyhow::Re
     Ok(())
 }
 
-#[tokio::test]
-async fn subscribe_inserts_emits_on_pull_through_success() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"hello dht hook";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let engine = admitting_engine(tmp.path(), &origin).await?;
-    let mut rx = engine.subscribe_inserts();
-
-    // Successful pull-through must announce the hash to the
-    // subscriber. The DHT republish scheduler (#320)
-    // consumes this stream to drive `Store` fan-out to the K+3
-    // closest peers.
-    engine.populate(hash).await?;
-    let announced = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for subscribe_inserts emit"))?
-        .map_err(|e| anyhow::anyhow!("recv: {e}"))?;
-    anyhow::ensure!(
-        announced == hash,
-        "expected announced hash to equal committed hash"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn subscribe_inserts_does_not_emit_on_cache_hit() -> anyhow::Result<()> {
-    // A `populate` that hits the local store (no pull-through, no new
-    // commit) must NOT emit on the channel — only fresh commits
-    // do, because the consumer's job is to schedule a NEW publish
-    // cycle for newly-cached blobs.
-    let tmp = tempfile::tempdir()?;
-    let payload = b"hello cached-hit";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let engine = admitting_engine(tmp.path(), &origin).await?;
-
-    // First populate: pull-through, should emit. Drain every emission so
-    // the channel is empty before the second populate.
-    let mut rx = engine.subscribe_inserts();
-    engine.populate(hash).await?;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-        .await
-        .map_err(|_| anyhow::anyhow!("first pull-through emission missing"))?
-        .map_err(|e| anyhow::anyhow!("recv first: {e}"))?;
-    while rx.try_recv().is_ok() {}
-
-    // Second populate: cache hit. No emission expected.
-    engine.populate(hash).await?;
-    let r = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await;
-    anyhow::ensure!(
-        r.is_err(),
-        "cache hit must not emit on subscribe_inserts; got {r:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn second_populate_updates_access_time() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"hello update";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let engine = admitting_engine(tmp.path(), &origin).await?;
-
-    // First access (pull-through).
-    engine.populate(hash).await?;
-    anyhow::ensure!(origin.fetches() == 1, "the miss pulls through");
-    let first = engine
-        .last_accessed(hash)
-        .ok_or_else(|| anyhow::anyhow!("expected Some after first populate"))?;
-
-    // Burn a tiny bit of real wall-clock time so Instant::now() advances.
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-
-    // Second access (cache hit).
-    engine.populate(hash).await?;
-    let second = engine
-        .last_accessed(hash)
-        .ok_or_else(|| anyhow::anyhow!("expected Some after second get"))?;
-
-    anyhow::ensure!(
-        second > first,
-        "access time should advance: first={first:?}, second={second:?}"
-    );
-    Ok(())
-}
-
-/// ADR 040 serve-hit signal: the fill path emits NO hit sighting (so a
-/// fill-and-serve miss never double-counts), and each served request emits
-/// exactly one sighting through the serve chokepoint's
-/// [`CacheEngine::observe_hit`]. A hot RESIDENT blob served repeatedly must
-/// therefore accumulate frequency and become promotable — the case that was
-/// inverted before serve paths emitted the signal.
+/// ADR 040 serve-hit signal: admission reads the estimate without adding a
+/// sighting, and each served request adds exactly one sighting through the
+/// serve chokepoint's [`CacheEngine::observe_hit`]. A hot resident blob
+/// served repeatedly therefore accumulates frequency and becomes promotable.
 #[tokio::test]
 async fn serve_hit_signal_fires_once_per_serve_and_promotes_a_hot_resident_blob()
 -> anyhow::Result<()> {
-    use crate::policy::{FrequencyEstimator, ProbationAdmission, Segment, TinyLfuEstimator};
+    use crate::policy::{
+        AdmissionContext, FrequencyEstimator, ProbationAdmission, Segment, TinyLfuEstimator,
+    };
 
     let tmp = tempfile::tempdir()?;
     let payload = b"hot resident blob";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let engine = admitting_engine(tmp.path(), &origin).await?;
+    let engine = CacheEngine::open(tmp.path(), Vec::new(), 10).await?;
 
     let promotion_threshold = 3u32;
     let freq: Arc<dyn FrequencyEstimator> = Arc::new(TinyLfuEstimator::new(4096));
@@ -865,10 +681,14 @@ async fn serve_hit_signal_fires_once_per_serve_and_promotes_a_hot_resident_blob(
         promotion_threshold,
     }));
 
-    // Fill as a miss. The fill path reads the estimate for admission (0 ->
-    // Probation) but must NOT emit the hit signal, so estimate stays 0 — this
-    // is what keeps a fill-and-serve miss at one sighting, not two.
-    engine.populate(hash).await?;
+    // Fill as a miss: admission reads the estimate (0 -> Probation) and adds
+    // no sighting, so a fill-and-serve miss counts once, not twice.
+    let hash = engine.insert_blob(payload.as_slice()).await?;
+    let segment = engine.admission_segment_for_test(&AdmissionContext {
+        hash,
+        known_size: Some(payload.len() as u64),
+    });
+    engine.set_segment(hash, segment);
     anyhow::ensure!(
         freq.estimate(hash) == 0,
         "the fill alone must not observe (no double-count with the serve)"
@@ -1233,301 +1053,6 @@ async fn iter_hashes_includes_pinned_blobs() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn concurrent_populates_coalesce_into_single_origin_fetch() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"coalesce me";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::slow(
-        &[payload],
-        std::time::Duration::from_millis(50),
-    ));
-    let cm = Arc::new(CacheMetrics::default());
-    let engine = admitting_engine_with_metrics(tmp.path(), &origin, Some(Arc::clone(&cm))).await?;
-
-    // Spawn several concurrent populates for the same hash.
-    let mut handles = Vec::new();
-    for _ in 0..5 {
-        let e = engine.clone();
-        handles.push(tokio::spawn(async move { e.populate(hash).await }));
-    }
-
-    // Await all — they should all succeed.
-    for handle in handles {
-        let result = handle
-            .await
-            .map_err(|e| anyhow::anyhow!("task join: {e}"))?;
-        anyhow::ensure!(result.is_ok(), "expected Ok, got {result:?}");
-    }
-
-    // The origin should have been called at most once (coalesced).
-    let count = origin.fetches();
-    anyhow::ensure!(count == 1, "expected exactly 1 origin fetch, got {count}");
-
-    // Counter accounting under coalescing (#418): exactly one task becomes
-    // the owner and counts as a miss; the waiters find the blob present.
-    anyhow::ensure!(
-        cm.misses.get() == 1,
-        "owner pulls once → exactly 1 miss, got {}",
-        cm.misses.get()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn inflight_map_is_empty_after_pull_completes() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"cleanup check";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let engine = admitting_engine(tmp.path(), &origin).await?;
-
-    engine.populate(hash).await?;
-
-    let inflight_len = inflight_len(&engine);
-    anyhow::ensure!(
-        inflight_len == 0,
-        "inflight map should be empty after pull, had {inflight_len} entries"
-    );
-    Ok(())
-}
-
-/// Cancelling the owner mid-pull must not leave the inflight entry
-/// orphaned — otherwise every subsequent `populate()` for the same hash hangs
-/// on a `Notify` that never fires. The `InflightGuard`'s `Drop` impl
-/// wakes waiters and clears the entry even on cancellation.
-#[tokio::test]
-async fn cancelled_owner_does_not_orphan_inflight_entry() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"cancel test";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::slow(
-        &[payload],
-        std::time::Duration::from_secs(10),
-    ));
-    let engine = admitting_engine(tmp.path(), &origin).await?;
-
-    // Spawn the owner with a tiny timeout so it gets cancelled mid-pull.
-    let owner_engine = engine.clone();
-    let owner = tokio::spawn(async move {
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            owner_engine.populate(hash),
-        )
-        .await
-    });
-    // Wait for the owner task to finish (timeout fires → future dropped).
-    let _ = owner.await?;
-
-    // The inflight map must be empty — InflightGuard::drop ran on cancel.
-    let inflight_len = inflight_len(&engine);
-    anyhow::ensure!(
-        inflight_len == 0,
-        "inflight map should be empty after cancellation, had {inflight_len} entries"
-    );
-    Ok(())
-}
-
-// ----- In-flight mutex poisoning (#1517) -----
-
-/// Poison `inner.inflight` the only way a `std::sync::Mutex` can be
-/// poisoned: panic while holding the guard.
-///
-/// This is synthetic by construction — the workspace anti-panic policy
-/// (`unwrap_used` / `expect_used` / `panic` denied) is precisely why no
-/// production path can do this, and precisely why a real firing would be
-/// a bug worth an `error!` rather than a condition worth tuning.
-#[allow(clippy::panic)]
-fn poison_inflight(engine: &CacheEngine) {
-    let inner = Arc::clone(&engine.inner);
-    let handle = std::thread::spawn(move || {
-        let _guard = inner.inflight.lock();
-        panic!("deliberately poisoning the inflight mutex");
-    });
-    // Panicked by construction, so `join` returns the panic payload.
-    drop(handle.join());
-}
-
-/// Read the map length without laundering poison into a false `0` —
-/// `lock().ok()` would report an empty map on a poisoned mutex and make
-/// the orphan assertion below vacuously true.
-fn inflight_len(engine: &CacheEngine) -> usize {
-    engine
-        .inner
-        .inflight
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len()
-}
-
-/// Two separate poisonings count twice while the log stays latched at one.
-///
-/// Two poisonings, not one, is the whole point: because `lock_inflight`
-/// clears the poison, a single panic yields a single bump, so only a
-/// *second* panic can show the counter advancing past the latch. This is
-/// also the test that pins "counts poisonings, not locks-since-a-poisoning"
-/// — drop the `clear_poison` and the first `populate` alone drives the
-/// counter to 2, which the exact-value assertions below reject.
-///
-/// The latch itself is asserted through the private `AtomicBool` rather
-/// than by capturing log output: no crate in the workspace carries a
-/// `tracing` capture layer in dev-deps, and that is a weak proxy — it
-/// cannot catch a mutation that logs unconditionally *and* sets the flag.
-/// Recorded rather than papered over; the counter assertions are the ones
-/// carrying real weight here.
-#[tokio::test]
-async fn separate_poisonings_each_count_while_the_log_latches() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"latch check";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let cm = Arc::new(CacheMetrics::default());
-    let engine = admitting_engine_with_metrics(tmp.path(), &origin, Some(Arc::clone(&cm))).await?;
-
-    poison_inflight(&engine);
-
-    anyhow::ensure!(
-        !engine.inner.inflight_poison_logged.load(Ordering::Relaxed),
-        "the latch must not be set before any lock is taken"
-    );
-
-    // One miss takes the lock twice (claim the entry, then release it in
-    // `InflightGuard::drop`) but sees the poison only on the first, since
-    // that lock clears it.
-    engine.populate(hash).await?;
-    let after_first = cm.inflight_mutex_poisoned.get();
-    anyhow::ensure!(
-        after_first == 1,
-        "one poisoning, one bump — the poison must have been cleared; got {after_first}"
-    );
-    anyhow::ensure!(
-        engine.inner.inflight_poison_logged.load(Ordering::Relaxed),
-        "the first poisoned lock must latch the log"
-    );
-
-    // A second, independent panic. A second `populate` would add nothing on
-    // its own — it is a cache hit and returns above the coalescing loop
-    // without locking at all — so poison directly and take one more lock.
-    poison_inflight(&engine);
-    drop(engine.inner.lock_inflight());
-    let after_second = cm.inflight_mutex_poisoned.get();
-
-    anyhow::ensure!(
-        after_second == 2,
-        "the counter must count the second poisoning too, got {after_second}"
-    );
-    anyhow::ensure!(
-        engine.inner.inflight_poison_logged.load(Ordering::Relaxed),
-        "the latch must stay set — the second poisoning must not re-log"
-    );
-    Ok(())
-}
-
-/// The load-bearing half of #1517: a poisoned coalescing mutex must not
-/// cost upstream egress. `populate` walks the `Peer` origin, so a lost claim
-/// here is the duplicate *paid* upstream pull — the USDC double-spend #1517
-/// names — and std poison is sticky for the process lifetime unless
-/// `lock_inflight` clears it.
-///
-/// One origin fetch under a poisoned mutex is the whole assertion.
-#[tokio::test]
-async fn poisoned_populate_still_coalesces_into_one_fill() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"populate under poison";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::slow(
-        &[payload],
-        std::time::Duration::from_millis(50),
-    ));
-    let cm = Arc::new(CacheMetrics::default());
-    let engine = admitting_engine_with_metrics(tmp.path(), &origin, Some(Arc::clone(&cm))).await?;
-
-    poison_inflight(&engine);
-
-    let mut handles = Vec::new();
-    for _ in 0..5 {
-        let e = engine.clone();
-        handles.push(tokio::spawn(async move { e.populate(hash).await }));
-    }
-    for handle in handles {
-        let result = handle
-            .await
-            .map_err(|e| anyhow::anyhow!("task join: {e}"))?;
-        anyhow::ensure!(result.is_ok(), "expected Ok, got {result:?}");
-    }
-
-    let count = origin.fetches();
-    anyhow::ensure!(
-        count == 1,
-        "populate must coalesce under poison — expected 1 origin fetch, got {count}"
-    );
-    // Exactly one: `lock_inflight` clears the poison, so a single panic is a
-    // single bump no matter how many locks follow it.
-    let bumps = cm.inflight_mutex_poisoned.get();
-    anyhow::ensure!(bumps == 1, "one poisoning, one bump; got {bumps}");
-    anyhow::ensure!(inflight_len(&engine) == 0, "the claim must be released");
-    Ok(())
-}
-
-/// The drop-path half of #1517. If `InflightGuard::drop` swallowed the
-/// `PoisonError` and skipped the removal, then — since `notify_waiters`
-/// only wakes *current* waiters — the leaked entry would make every later
-/// request for that hash park on a `Notify` that never fires again — a
-/// permanent hang, which is the exact failure the guard exists to prevent.
-///
-/// The unpoisoned cancellation case is covered by
-/// [`cancelled_owner_does_not_orphan_inflight_entry`]; this is its poisoned
-/// twin, and it reads the map with `into_inner` so poison cannot fake a
-/// pass.
-#[tokio::test]
-async fn poisoned_mutex_does_not_orphan_inflight_entry() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"poisoned cancel";
-    let hash = Hash::new(payload);
-    let origin_handle = Arc::new(AdmittingOrigin::slow(
-        &[payload],
-        std::time::Duration::from_secs(10),
-    ));
-    let engine = admitting_engine(tmp.path(), &origin_handle).await?;
-
-    poison_inflight(&engine);
-
-    let owner_engine = engine.clone();
-    let owner = tokio::spawn(async move {
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            owner_engine.populate(hash),
-        )
-        .await
-    });
-    let _ = owner.await?;
-
-    // Prove the owner actually claimed the entry before asserting it was
-    // released. Without this the test passes vacuously whenever the 50 ms
-    // timeout lands before the pull starts — `populate` does `has()` (fs
-    // store I/O) and `refuses()` first — and an empty map then proves
-    // nothing, even under a leaking drop impl (#1517). A loaded CI box makes
-    // that a silent false pass rather than a visible flake.
-    let claimed = origin_handle.fetches();
-    anyhow::ensure!(
-        claimed == 1,
-        "owner must have reached the pull (and so held the entry), got {claimed} fetches"
-    );
-
-    // An empty map is the assertion proper, and it reads through
-    // `into_inner` so poison cannot fake it. Under a leaking drop impl (#1517)
-    // the entry survives here and `len == 1`. There is deliberately no
-    // "now issue another populate and time it" probe: this origin sleeps for ten
-    // seconds by design, so any such timeout would measure the stub rather
-    // than the orphaned `Notify`.
-    let len = inflight_len(&engine);
-    anyhow::ensure!(
-        len == 0,
-        "InflightGuard::drop must clear the entry under poison, had {len}"
-    );
-    Ok(())
-}
-
 // ----- Pinning (#276) -----
 
 #[tokio::test]
@@ -1684,9 +1209,9 @@ async fn set_pinned_atomically_updates_filter() -> anyhow::Result<()> {
 // ----- Operator-evict (#279) -----
 
 /// `evict` must take a previously-cached hash off the served set. After
-/// evict, `has` reports false and `populate` returns `NotFound` rather than
-/// silently re-pulling from the origin (which would defeat the point of
-/// the takedown use case behind issue #279).
+/// evict, `has` reports false and `refuses` reports true, so no fill path
+/// re-acquires it (which would defeat the point of the takedown use case
+/// behind issue #279).
 #[tokio::test]
 async fn evict_blocks_subsequent_serve() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -1712,12 +1237,8 @@ async fn evict_blocks_subsequent_serve() -> anyhow::Result<()> {
         !engine.has(hash).await?,
         "has() should report absent after evict"
     );
-    match engine.populate(hash).await {
-        Err(CacheError::NotFound { .. }) => Ok(()),
-        other => Err(anyhow::anyhow!(
-            "expected NotFound after evict, got {other:?}"
-        )),
-    }
+    anyhow::ensure!(engine.refuses(hash), "an evicted hash must be refused");
+    Ok(())
 }
 
 /// Eviction must survive a process restart — operators running DMCA
@@ -2462,107 +1983,6 @@ async fn inspect_reports_no_origin_kinds_when_cache_only() -> anyhow::Result<()>
         preview.origin_kinds.is_empty(),
         "expected empty Vec for cache-only mode, got {:?}",
         preview.origin_kinds,
-    );
-    Ok(())
-}
-
-// -------------------------------------------------------------------
-// Cache miss counters (#418)
-// -------------------------------------------------------------------
-
-#[tokio::test]
-async fn populate_fill_counts_one_miss() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"populate counts one miss per fill";
-    let hash = Hash::new(payload);
-    let origin = Arc::new(AdmittingOrigin::new(&[payload]));
-    let cm = Arc::new(CacheMetrics::default());
-    let engine = admitting_engine_with_metrics(tmp.path(), &origin, Some(Arc::clone(&cm))).await?;
-
-    engine.populate(hash).await?;
-    anyhow::ensure!(engine.has(hash).await?, "populate must fill the store");
-    anyhow::ensure!(cm.misses.get() == 1, "the fill is one miss");
-    anyhow::ensure!(cm.origin_fetches.get() == 1, "the fill is one origin fetch");
-
-    // A populate on an already-present hash is a no-op (no second pull).
-    engine.populate(hash).await?;
-    anyhow::ensure!(
-        origin.fetches() == 1,
-        "a populate for an already-present blob must not re-pull"
-    );
-    anyhow::ensure!(cm.misses.get() == 1, "a hit is no miss");
-    Ok(())
-}
-
-#[tokio::test]
-async fn no_origin_increments_misses_only() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let cm = Arc::new(CacheMetrics::default());
-    let engine = CacheEngine::open_full(
-        tmp.path(),
-        Vec::new(),
-        10,
-        crate::PinnedHashes::empty(),
-        crate::RetryPolicy::default(),
-        CircuitBreakerPolicy::default(),
-        Some(Arc::clone(&cm)),
-        Duration::ZERO,
-    )
-    .await?;
-
-    let hash = Hash::new(b"missing payload");
-    let Err(err) = engine.populate(hash).await else {
-        anyhow::bail!("expected NoOrigin, got Ok");
-    };
-    anyhow::ensure!(
-        matches!(err, CacheError::NoOrigin { .. }),
-        "expected NoOrigin"
-    );
-    anyhow::ensure!(
-        cm.misses.get() == 1,
-        "exactly one miss for a NoOrigin populate"
-    );
-    anyhow::ensure!(
-        cm.origin_fetches.get() == 0,
-        "no origin fetch since no origin is configured"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn evicted_hash_increments_misses() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let payload = b"hello evicted miss";
-    let hash = Hash::new(payload);
-    let origin = StubOrigin;
-    let cm = Arc::new(CacheMetrics::default());
-    let engine = CacheEngine::open_full(
-        tmp.path(),
-        vec![Arc::new(origin) as Arc<dyn Origin>],
-        10,
-        crate::PinnedHashes::empty(),
-        crate::RetryPolicy::default(),
-        CircuitBreakerPolicy::default(),
-        Some(Arc::clone(&cm)),
-        Duration::ZERO,
-    )
-    .await?;
-
-    // Prime then evict so the next populate hits the evicted branch.
-    let _ = engine.insert_blob(payload.to_vec()).await?;
-    engine.evict(hash).await?;
-    let misses_before = cm.misses.get();
-
-    let Err(err) = engine.populate(hash).await else {
-        anyhow::bail!("expected NotFound, got Ok");
-    };
-    anyhow::ensure!(
-        matches!(err, CacheError::NotFound { .. }),
-        "evicted populate must surface NotFound"
-    );
-    anyhow::ensure!(
-        cm.misses.get() == misses_before + 1,
-        "misses should bump by exactly 1 on an evicted-hash populate"
     );
     Ok(())
 }
@@ -5059,19 +4479,11 @@ fn present_byte_count_clamps_to_size() {
     );
 }
 
-/// An origin that admits the blob into the store itself (as the ported
-/// `NodeOrigin` does) and returns `AlreadyAdmitted`; the engine must then
-/// serve it from the store without re-ingesting.
-///
-/// The origin needs a handle to the same `CacheEngine` it is registered
-/// on to call `admit_bao_stream`, but `CacheEngine::open` needs the
-/// origin list up front — so the handle is late-bound through a
-/// `OnceLock` set right after `open` returns, mirroring how the node
-/// wires its own origin against the engine it is constructed for.
+/// A whole blob admitted as a verified bao stream lands complete, and the
+/// store serves its bytes back.
 #[tokio::test]
-async fn already_admitted_short_circuits_and_serves_from_store() -> anyhow::Result<()> {
-    /// Header-less bao wire reader for [`CacheEngine::admit_bao_stream`]
-    /// in [`already_admitted_short_circuits_and_serves_from_store`].
+async fn an_admitted_bao_stream_serves_from_store() -> anyhow::Result<()> {
+    /// Header-less bao wire reader for [`CacheEngine::admit_bao_stream`].
     struct AdmitReader(bytes::Bytes);
     impl iroh_io::AsyncStreamReader for AdmitReader {
         async fn read_bytes(&mut self, len: usize) -> std::io::Result<bytes::Bytes> {
@@ -5091,54 +4503,6 @@ async fn already_admitted_short_circuits_and_serves_from_store() -> anyhow::Resu
         }
     }
 
-    /// An origin whose `fetch` admits the blob into its own engine (via
-    /// a late-bound handle — see the test doc comment) and returns
-    /// `AlreadyAdmitted`, exactly as the ported `NodeOrigin` will.
-    #[derive(Debug)]
-    struct AdmittingOrigin {
-        engine: std::sync::Arc<std::sync::OnceLock<CacheEngine>>,
-        hash: Hash,
-        total: u64,
-        wire: bytes::Bytes,
-        ranges: bao_tree::ChunkRanges,
-    }
-
-    impl Origin for AdmittingOrigin {
-        fn kind(&self) -> OriginKind {
-            OriginKind::Peer
-        }
-
-        fn fetch(
-            &self,
-            hash: Hash,
-            _max_bytes: u64,
-        ) -> Pin<Box<dyn Future<Output = Result<OriginFetch, crate::OriginPullError>> + Send + '_>>
-        {
-            Box::pin(async move {
-                if hash != self.hash {
-                    return Ok(OriginFetch::NotFound);
-                }
-                let engine = self
-                    .engine
-                    .get()
-                    .expect("engine set by the caller right after open");
-                engine
-                    .admit_bao_stream(
-                        self.hash,
-                        self.ranges.clone(),
-                        self.total,
-                        AdmitReader(self.wire.clone()),
-                        None,
-                    )
-                    .await
-                    .map_err(|(_reader, e)| {
-                        crate::OriginPullError::Permanent(anyhow::Error::from(e))
-                    })?;
-                Ok(OriginFetch::AlreadyAdmitted)
-            })
-        }
-    }
-
     let group = crate::CHUNK_GROUP_BYTES;
     let total = 5 * group + 321;
     let (root, plaintext, outboard) = synth_blob(total as usize);
@@ -5149,26 +4513,15 @@ async fn already_admitted_short_circuits_and_serves_from_store() -> anyhow::Resu
     );
     let wire = wire.slice(8..);
 
-    let engine_cell = std::sync::Arc::new(std::sync::OnceLock::<CacheEngine>::new());
-    let origin = std::sync::Arc::new(AdmittingOrigin {
-        engine: engine_cell.clone(),
-        hash,
-        total,
-        wire,
-        ranges: ranges.clone(),
-    }) as Arc<dyn Origin>;
-
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin], 16).await?;
-    engine_cell
-        .set(engine.clone())
-        .map_err(|_| anyhow::anyhow!("engine cell already set"))?;
-
-    // populate → blob present without re-ingest.
-    engine.populate(hash).await?;
+    let engine = CacheEngine::open(tmp.path(), Vec::new(), 16).await?;
+    engine
+        .admit_bao_stream(hash, ranges, total, AdmitReader(wire), None)
+        .await
+        .map_err(|(_reader, e)| anyhow::Error::from(e))?;
     anyhow::ensure!(
         engine.has(hash).await?,
-        "blob must be present after AlreadyAdmitted populate"
+        "blob must be present after its whole stream is admitted"
     );
     // The bytes read back from the store equal the content.
     let got = engine.read_blob(hash).await?;

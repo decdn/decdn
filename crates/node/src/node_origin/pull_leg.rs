@@ -66,10 +66,10 @@ use super::funder::{SETTLE_POLL_STEP, settle_window};
 use super::ranged_pull::{AssembleOutcome, RecoveryEnd, RunOutcome, RunSink, assemble};
 use super::timed_source::{TimedReader, TimedSource, timed_open};
 use super::{
-    Discovery, EconGate, HeldOpen, NodeOrigin, NodeOriginDeps, OpenGather, OpenSpec, OpenStreams,
-    OpenTally, PullMiss, PullOutcome, PullVerdict, SettleOnDrop, bind_upstream_ctx,
-    cached_candidates, classify_pool_open_arm, classify_pull_failure, count_u16, coverage_spans,
-    discover, discovery_ctx, economic_ceiling, heat_of, lane_ledger, mb_of, open_and_rank,
+    Discovery, EconGate, HeldOpen, NodeOrigin, NodeOriginDeps, OpenSpec, OpenStreams, OpenTally,
+    PullMiss, PullOutcome, PullVerdict, SettleOnDrop, bind_upstream_ctx, cached_candidates,
+    classify_pool_open_arm, classify_pull_failure, count_u16, coverage_spans, discover,
+    discovery_ctx, economic_ceiling, heat_of, lane_ledger, mb_of, open_and_rank,
     record_backpressure_exhausted, record_backpressure_refusal, record_outcome,
     record_pool_open_failure,
 };
@@ -109,6 +109,9 @@ pub(crate) struct PullLegTarget {
     pub(crate) size_proof: Option<decdn_protocol::SizeProof>,
     /// The served client's namespace, threaded onto every lane (ADR 005), big-endian.
     namespace_id: [u8; 32],
+    /// The node the serve answers. It is never a candidate, in the first walk
+    /// or in the assembly's rediscovery round.
+    requester: [u8; 32],
     /// The ranked candidates (best-first), each with its open-confirmed
     /// `coverage`. The loop plans the missing range across these
     /// ([`decdn_client::plan_covered_runs`]) and opens one payment lane per
@@ -714,6 +717,78 @@ pub(crate) struct PullLegMiss {
     pub(crate) trail: PullLegTrail,
 }
 
+/// How a [`NodeOrigin::pull_for_test`] ended.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestPull {
+    /// The pull leg filled the whole blob into the cache.
+    Filled,
+    /// The pull leg open ended without a target. The string names the
+    /// [`PullMiss`] the serve answers with (`clean_miss`, `below_margin`,
+    /// `local_fault`, `funding_needed` or `unfunded`).
+    Refused(&'static str),
+    /// The pull leg opened, then ended before the blob was whole.
+    Ended(String),
+}
+
+impl NodeOrigin {
+    /// Run the live pull leg for the whole blob `hash` into this node's cache,
+    /// as a serve miss runs it, with the downstream frontier already paid to
+    /// the blob's end. Test-only: it drives the open, the ranked candidate walk,
+    /// the paid assembly and its funding recovery with no downstream client.
+    /// Dropping the returned future cancels the pull, as a finished serve does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn pull_for_test(&self, hash: Hash) -> TestPull {
+        // The span a serve miss runs its pull under, on both runtimes.
+        let pull_span = tracing::info_span!("serve_miss_pull", tier = "node", %hash);
+        let open = self
+            .open_pull_leg(hash, U256::ZERO, Some(PrimeLeg::new(0, 0)), [0u8; 32])
+            .instrument(pull_span.clone())
+            .await;
+        let target = match open {
+            Ok(target) => target,
+            Err(leg) => return TestPull::Refused(leg.miss.as_str()),
+        };
+        let Some(deps) = self.deps.get() else {
+            return TestPull::Refused(PullMiss::Clean.as_str());
+        };
+        let total = target.total_bytes;
+        let root = bao_tree::blake3::Hash::from(*hash.as_bytes());
+        let session = FillSession::new(root, total);
+        session.advance_served(total);
+        let deps_lock = self.deps_arc();
+        let engine = deps.engine.clone();
+        let cancel = session.cancel_token().clone();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let thread_session = Arc::clone(&session);
+        let joined = tokio::task::spawn_blocking(move || {
+            let _entered = pull_span.enter();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(run_pull_leg(
+                deps_lock,
+                target,
+                engine,
+                hash,
+                0,
+                total,
+                thread_session,
+                cancel,
+            ));
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        match (joined, session.outcome()) {
+            (Ok(Ok(())), Some(Ok(()))) => TestPull::Filled,
+            (Ok(Ok(())), Some(Err(err))) => TestPull::Ended(err.to_string()),
+            (Ok(Ok(())), None) => TestPull::Ended("the pull leg recorded no outcome".to_string()),
+            (Ok(Err(err)), _) => TestPull::Ended(err.to_string()),
+            (Err(err), _) => TestPull::Ended(err.to_string()),
+        }
+    }
+}
+
 impl NodeOrigin {
     /// Discover, rank, and open a lane to the best available provider for
     /// `hash`, returning the bound [`PullLegTarget`] (with the upstream `total_bytes`)
@@ -744,9 +819,9 @@ impl NodeOrigin {
     /// path for this node, an active staker ([`NodeOrigin::is_active_staker`]),
     /// so no longer loop forms either.
     ///
-    /// Shares the buffered [`decdn_cache::Origin::fetch`] path's cached-first
-    /// discover → open → rank pipeline and its open-time candidate fallback, but
-    /// stops at the header instead of pulling any bytes.
+    /// The walk is cached-first: a candidate-cache entry that spans the blob is
+    /// tried before discovery, and both share one attempt budget. It stops at
+    /// the header instead of pulling any bytes.
     ///
     /// # Errors
     ///
@@ -811,6 +886,7 @@ impl NodeOrigin {
                         total_bytes,
                         size_proof,
                         namespace_id: namespace_bytes,
+                        requester,
                         candidates: cached,
                         primed,
                     });
@@ -874,7 +950,6 @@ impl NodeOrigin {
             providers,
             &attested,
             hash_bytes,
-            OpenGather::CoverageUnion,
             namespace_id,
             &spec,
             &mut tally,
@@ -908,6 +983,7 @@ impl NodeOrigin {
                 total_bytes,
                 size_proof,
                 namespace_id: namespace_bytes,
+                requester,
                 candidates: ranked,
                 primed,
             }),
@@ -975,7 +1051,6 @@ impl NodeOrigin {
                     return PullOutcome {
                         payload: Ok(answer),
                         attempts,
-                        unfunded: Vec::new(),
                         last_fault: None,
                     };
                 }
@@ -990,7 +1065,6 @@ impl NodeOrigin {
         PullOutcome {
             payload: Err(miss),
             attempts,
-            unfunded: Vec::new(),
             last_fault,
         }
     }
@@ -1429,6 +1503,7 @@ pub(crate) async fn run_pull_leg(
         total_bytes,
         size_proof: _,
         namespace_id,
+        requester,
         candidates,
         primed,
     } = target;
@@ -1473,7 +1548,8 @@ pub(crate) async fn run_pull_leg(
     let sink = PeerRunSink {
         deps,
         deps_lock: &deps_lock,
-        candidates: &candidates,
+        candidates: std::sync::Mutex::new(candidates),
+        requester,
         hash_bytes,
         namespace_id,
         total_bytes,
@@ -1488,10 +1564,13 @@ pub(crate) async fn run_pull_leg(
         primed: std::sync::Mutex::new(primed),
     };
 
-    // The plan never reaches past the request's end or past the bytes the
-    // node holds for one blob.
-    let len = super::ranged_pull::planned_len(len, deps.config.max_blob_size_bytes);
+    // The plan never reaches past the request's end, past the bytes the node
+    // holds for one blob, or past the blob's own end. A plan of `0` is to the
+    // end, which the empty blob's plan always is.
+    let len = super::ranged_pull::planned_len(len, deps.config.max_blob_size_bytes)
+        .min(total_bytes.saturating_sub(offset));
     let outcome = assemble(&sink, &coverages, offset, len, total_bytes).await;
+    let candidate_count = sink.candidate_count();
     // One outbound outcome per assembled range. A cancelled assembly (the serve
     // leg finished first) is neither.
     match &outcome {
@@ -1505,13 +1584,7 @@ pub(crate) async fn run_pull_leg(
         }
         AssembleOutcome::Cancelled => {}
     }
-    session.mark_ended(assembly_result(
-        outcome,
-        hash,
-        offset,
-        len,
-        candidates.len(),
-    ));
+    session.mark_ended(assembly_result(outcome, hash, offset, len, candidate_count));
     // Each run's per-lane `SettleOnDrop` already persisted its buyer watermark (#852)
     // as that run ended.
 }
@@ -1582,8 +1655,10 @@ struct PeerRunSink<'a> {
     /// persist the watermark after the run ends.
     deps_lock: &'a Arc<OnceLock<NodeOriginDeps>>,
     /// Ranked candidates, index-aligned with the coverage `assemble` plans over;
-    /// `CoveredRun.source_ix` indexes here.
-    candidates: &'a [Candidate],
+    /// `CoveredRun.source_ix` indexes here. [`RunSink::rediscover`] appends.
+    candidates: std::sync::Mutex<Vec<Candidate>>,
+    /// The node the serve answers, never a candidate.
+    requester: [u8; 32],
     hash_bytes: [u8; 32],
     namespace_id: [u8; 32],
     total_bytes: u64,
@@ -1609,6 +1684,23 @@ struct PeerRunSink<'a> {
 }
 
 impl PeerRunSink<'_> {
+    /// The candidate at source index `ix`.
+    fn candidate(&self, ix: usize) -> Option<Candidate> {
+        self.candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(ix)
+            .cloned()
+    }
+
+    /// How many candidates the assembly plans over.
+    fn candidate_count(&self) -> usize {
+        self.candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// Hand the handshake's primed pull to `source` when `run` opens exactly its
     /// leg, on its source, through its lane (`pool_id`, `ledger`) — see
     /// [`PrimeKey::answers`]. Only the first run gets the chance: the pull is taken
@@ -1706,8 +1798,7 @@ impl RunSink for PeerRunSink<'_> {
 
     fn backpressure_exhausted(&self, source_ix: usize, waits: u32) {
         let Some(pk) = self
-            .candidates
-            .get(source_ix)
+            .candidate(source_ix)
             .and_then(|c| PublicKey::from_bytes(&c.node_id).ok())
         else {
             return;
@@ -1745,7 +1836,7 @@ impl RunSink for PeerRunSink<'_> {
             .seen_deposit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match super::node_step(&self.recovery, self.deps, seen, self.candidates.len()).await {
+        match super::node_step(&self.recovery, self.deps, seen, self.candidate_count()).await {
             Ok(deposit) => {
                 *self
                     .seen_deposit
@@ -1756,6 +1847,65 @@ impl RunSink for PeerRunSink<'_> {
             Err(super::PullMiss::LocalFault) => Err(RecoveryEnd::Failed),
             Err(_) => Err(RecoveryEnd::FundingNeeded),
         }
+    }
+
+    /// A fresh discovery and open round over the providers this assembly does
+    /// not plan over yet. The first round stopped at the first holders whose
+    /// coverage spans the blob, so the providers it did not open, and any the
+    /// lookup names now, may hold the range a refusing source left. Every
+    /// stream the round opens is cancelled: each run opens its own lane.
+    async fn rediscover(&self) -> Vec<decdn_protocol::Coverage> {
+        let known: std::collections::HashSet<[u8; 32]> = self
+            .candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|c| c.node_id)
+            .collect();
+        let fresh = |id: &DhtNodeId| !known.contains(id.as_bytes());
+        let namespace_id = U256::from_be_bytes(self.namespace_id);
+        let discovered = discover(
+            self.deps,
+            self.hash_bytes,
+            namespace_id,
+            Some(DhtNodeId::from_bytes(self.requester)),
+        )
+        .await;
+        let providers: Vec<DhtNodeId> = discovered.providers.into_iter().filter(fresh).collect();
+        let attested: Vec<DhtNodeId> = discovered.attested.into_iter().filter(fresh).collect();
+        if providers.is_empty() && attested.is_empty() {
+            return Vec::new();
+        }
+        let Ok(ctx) = discovery_ctx(self.deps).await else {
+            return Vec::new();
+        };
+        let spec = OpenSpec::new(ctx, self.namespace_id, (0, 0));
+        let Discovery {
+            mut ranked,
+            streams,
+        } = open_and_rank(
+            self.deps,
+            providers,
+            &attested,
+            self.hash_bytes,
+            namespace_id,
+            &spec,
+            &mut OpenTally::default(),
+        )
+        .await;
+        drop(streams);
+        ranked.retain(|c| c.node_id != self.requester && !known.contains(&c.node_id));
+        debug!(
+            hash = %DhtHash::from_bytes(self.hash_bytes),
+            found = ranked.len(),
+            "node-origin: no surviving source covers the range; rediscovered holders"
+        );
+        let coverage = ranked.iter().map(|c| c.coverage.clone()).collect();
+        self.candidates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(ranked);
+        coverage
     }
 
     async fn missing(&self, offset: u64, len: u64) -> ChunkRanges {
@@ -1769,9 +1919,11 @@ impl RunSink for PeerRunSink<'_> {
     }
 
     /// One attempt to pull `run` from one candidate, in an `upstream_stream`
-    /// span: the ranged twin of the span `pull_from_candidate` opens on the
-    /// buffered path, with the same fields in the same renderings. The span
-    /// records the run's `outcome` once, when the run ends. A run that ends
+    /// span. Its `hash`, `pool_id`, `peer` and `local_node_id` fields match the
+    /// upstream's `serve_stream` span field for field (with `peer` and
+    /// `local_node_id` swapped), so one trace query joins the two sides of the
+    /// transfer across nodes. The span records the run's `outcome` once, when
+    /// the run ends. A run that ends
     /// before its lane binds has no `pool_id`, and a first run that adopts the
     /// primed handshake pull has no `open_progressive_pull` child for that leg.
     async fn drive_run(&self, run: CoveredRun) -> RunOutcome {
@@ -1785,7 +1937,7 @@ impl RunSink for PeerRunSink<'_> {
             pool_id = tracing::field::Empty,
             outcome = tracing::field::Empty,
         );
-        if let Some(candidate) = self.candidates.get(run.source_ix) {
+        if let Some(candidate) = self.candidate(run.source_ix) {
             span.record(
                 "peer",
                 tracing::field::display(DhtNodeId::from_bytes(candidate.node_id)),
@@ -1800,8 +1952,8 @@ impl RunSink for PeerRunSink<'_> {
 impl PeerRunSink<'_> {
     // Sequential resolve → econ-gate → open → bind → drive → classify pipeline; the
     // tracing macros and the success/failure classification inflate the
-    // cognitive-complexity + line metrics past threshold, exactly as the buffered
-    // `pull_from_candidate_in_span` twin does. Splitting it would scatter one linear flow.
+    // cognitive-complexity + line metrics past threshold. Splitting it would scatter
+    // one linear flow.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn drive_run_in_span(&self, run: CoveredRun) -> RunOutcome {
         // Cancellation before the lane open (#1506). Each run opens its OWN lane
@@ -1813,11 +1965,12 @@ impl PeerRunSink<'_> {
         if self.cancel.is_cancelled() {
             return RunOutcome::Cancelled;
         }
-        let Some(candidate) = self.candidates.get(run.source_ix) else {
+        let Some(candidate) = self.candidate(run.source_ix) else {
             // Cannot happen — `source_ix` is a live index into `candidates` — but
             // drop the source rather than panic (anti-panic policy).
             return RunOutcome::Reassign;
         };
+        let candidate = &candidate;
         let Ok(pk) = PublicKey::from_bytes(&candidate.node_id) else {
             return RunOutcome::Reassign;
         };

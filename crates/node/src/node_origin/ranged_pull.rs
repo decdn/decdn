@@ -30,7 +30,9 @@
 //! has not shown that it cannot serve. The common cause is a load shed at the
 //! source, and the refusal clears as its load drains. When
 //! another survivor covers the still-missing gap, the loop reassigns as for any
-//! other fault. When no survivor does, dropping the source would end the assembly
+//! other fault. When no survivor does, the loop first asks the sink for
+//! holders it does not plan over yet ([`RunSink::rediscover`]); one that covers
+//! the gap takes over. Otherwise dropping the source would end the assembly
 //! and fail every serve stream attached to it, so the loop keeps the source, waits
 //! ([`RunSink::backoff`]), and drives it again. A source that still refuses after
 //! [`MAX_BACKPRESSURE_RETRIES`] waits without gap progress ends the assembly
@@ -224,6 +226,15 @@ pub(crate) trait RunSink {
     /// rose (or is settling after a rise), so those sources may be asked
     /// again. `Err` names the assembly's end.
     async fn recover(&self, gap_chunks: u64) -> Result<(), RecoveryEnd>;
+
+    /// Find holders the assembly does not plan over yet: no surviving source
+    /// can fill a still-missing range. The open round stops at the first
+    /// holders whose coverage spans the blob, so a holder that then refuses
+    /// can leave no spare. Returns the coverage of each new candidate, which
+    /// the assembly appends after its existing source indices, ranked
+    /// best-first. Every candidate it returns is one it never returned
+    /// before, so an empty answer ends the search.
+    async fn rediscover(&self) -> Vec<Coverage>;
 }
 
 /// Why the assembly's funding recovery step lets no dropped source be asked
@@ -255,7 +266,11 @@ impl From<RecoveryEnd> for AssembleOutcome {
 /// waits and re-drives that source instead (see the module's `# Backpressure`).
 /// A source that refuses this node's funding leaves the plan; once no survivor
 /// can fill the gap, the funding recovery step decides whether those sources
-/// are asked again (see the module's `# Funding recovery`).
+/// are asked again (see the module's `# Funding recovery`). Each time no
+/// survivor can fill the gap, the loop asks the sink for holders it does not
+/// plan over yet ([`RunSink::rediscover`]) and plans over them too, until the
+/// sink finds none; the reassign budget bounds how many sources a search can
+/// drop.
 /// Terminates on a fully-present gap ([`AssembleOutcome::Complete`]),
 /// an uncovered range ([`AssembleOutcome::Unavailable`]), a sole source that
 /// outlasts the wait budget ([`AssembleOutcome::Backpressured`]), funding
@@ -281,12 +296,7 @@ pub(crate) async fn assemble<S: RunSink>(
     len: u64,
     total_bytes: u64,
 ) -> AssembleOutcome {
-    // Surviving candidate indices, best-first. A source that faults
-    // non-terminally is dropped from here and never re-planned.
-    let mut surviving: Vec<usize> = (0..coverage.len()).collect();
-    // Sources dropped because they refused this node's funding. They come back
-    // only after a funding recovery step raises the deposit.
-    let mut unfunded: Vec<usize> = Vec::new();
+    let mut sources = Sources::new(coverage);
     // The prior round's gap measure and whether it dropped a source or waited
     // out a backpressure refusal — the two inputs the no-progress guard reads.
     let mut prev_gap_chunks: Option<u64> = None;
@@ -302,19 +312,16 @@ pub(crate) async fn assemble<S: RunSink>(
             return AssembleOutcome::Complete;
         }
         let gap_chunks = chunk_count(&gap);
-        if surviving.is_empty() {
-            // Every candidate that covered a still-missing range faulted. When
-            // some refused this node's funding, the funding recovery step
-            // decides; otherwise nothing is left to try. Wire-identical to the
+        if sources.surviving.is_empty() {
+            // Every candidate that covered a still-missing range faulted. Once
+            // no source is left to try, the end is wire-identical to the
             // no-provider miss.
-            if unfunded.is_empty() {
-                return AssembleOutcome::Unavailable(UnavailableCause::NoSurvivors);
+            if let Err(end) = sources
+                .refill(sink, gap_chunks, UnavailableCause::NoSurvivors)
+                .await
+            {
+                return end;
             }
-            if let Err(end) = sink.recover(gap_chunks).await {
-                return end.into();
-            }
-            surviving.append(&mut unfunded);
-            surviving.sort_unstable();
             prev_gap_chunks = None;
             continue;
         }
@@ -335,19 +342,15 @@ pub(crate) async fn assemble<S: RunSink>(
         prev_gap_chunks = Some(gap_chunks);
         // `surviving` is already in ranked order and IS the rank the concentrate
         // planner ties-breaks on.
-        let (runs, uncovered) = plan_over(&gap, total_bytes, coverage, &surviving);
+        let (runs, uncovered) = plan_over(&gap, total_bytes, &sources.coverage, &sources.surviving);
         if !uncovered.is_empty() {
-            // No survivor covers a still-missing range. A source dropped for
-            // refusing this node's funding may: the funding recovery step
-            // decides whether it is asked again.
-            if unfunded.is_empty() {
-                return AssembleOutcome::Unavailable(UnavailableCause::Uncovered);
+            // No survivor covers a still-missing range.
+            if let Err(end) = sources
+                .refill(sink, gap_chunks, UnavailableCause::Uncovered)
+                .await
+            {
+                return end;
             }
-            if let Err(end) = sink.recover(gap_chunks).await {
-                return end.into();
-            }
-            surviving.append(&mut unfunded);
-            surviving.sort_unstable();
             prev_gap_chunks = None;
             continue;
         }
@@ -378,22 +381,25 @@ pub(crate) async fn assemble<S: RunSink>(
         // A funding refusal scopes to its source: it leaves the plan without
         // spending the reassign budget, and the other survivors carry on.
         if matches!(outcome, RunOutcome::Unfunded) {
-            surviving.retain(|&s| s != ix);
-            unfunded.push(ix);
+            sources.surviving.retain(|&s| s != ix);
+            sources.unfunded.push(ix);
             continue;
         }
         let backpressure = matches!(outcome, RunOutcome::Backpressure);
         // A backpressure refusal keeps its source when no survivor can take over
         // the still-missing gap: dropping it would end the assembly over a cap
-        // that usually clears with time. Past the wait budget the assembly ends
-        // and names the refusal as its cause.
+        // that usually clears with time. The sink first looks for more holders;
+        // one that covers the gap takes over. Past the wait budget the
+        // assembly ends and names the refusal as its cause.
         if backpressure {
             let remaining = sink.missing(offset, len).await;
             if remaining.is_empty() {
                 continue;
             }
-            let others: Vec<usize> = surviving.iter().copied().filter(|&s| s != ix).collect();
-            let (_, uncovered) = plan_over(&remaining, total_bytes, coverage, &others);
+            let mut uncovered = sources.uncovered_by_others(&remaining, total_bytes, ix);
+            if !uncovered.is_empty() && sources.extend(sink).await {
+                uncovered = sources.uncovered_by_others(&remaining, total_bytes, ix);
+            }
             if !uncovered.is_empty() {
                 if backoffs >= MAX_BACKPRESSURE_RETRIES {
                     sink.backpressure_exhausted(ix, backoffs);
@@ -414,7 +420,89 @@ pub(crate) async fn assemble<S: RunSink>(
         if reassigns >= MAX_REASSIGN_ATTEMPTS {
             return AssembleOutcome::Unavailable(UnavailableCause::ReassignBudget);
         }
-        surviving.retain(|&s| s != ix);
+        sources.surviving.retain(|&s| s != ix);
+    }
+}
+
+/// The sources an [`assemble`] plans over.
+struct Sources {
+    /// Every source's coverage, by source index. Grows when the sink finds
+    /// holders an earlier plan did not have.
+    coverage: Vec<Coverage>,
+    /// Surviving source indices, best-first. A source that faults
+    /// non-terminally leaves this list and is never re-planned.
+    surviving: Vec<usize>,
+    /// Sources dropped because they refused this node's funding. They come
+    /// back only after a funding recovery step raises the deposit.
+    unfunded: Vec<usize>,
+    /// Whether the sink's last search for more holders found none.
+    exhausted: bool,
+}
+
+impl Sources {
+    /// Every source in `coverage` surviving, in its given order.
+    fn new(coverage: &[Coverage]) -> Self {
+        Self {
+            coverage: coverage.to_vec(),
+            surviving: (0..coverage.len()).collect(),
+            unfunded: Vec::new(),
+            exhausted: false,
+        }
+    }
+
+    /// Ask `sink` for holders the assembly does not plan over yet, and add
+    /// them after the existing sources. Returns whether any was added. Once a
+    /// search finds none, no later call asks again.
+    async fn extend<S: RunSink>(&mut self, sink: &S) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let found = sink.rediscover().await;
+        if found.is_empty() {
+            self.exhausted = true;
+            return false;
+        }
+        let first = self.coverage.len();
+        self.coverage.extend(found);
+        self.surviving.extend(first..self.coverage.len());
+        true
+    }
+
+    /// Add sources when no survivor covers the gap. Sources dropped for
+    /// refusing this node's funding come back after the funding recovery
+    /// step; with none, the sink looks for more holders. `Err` ends the
+    /// assembly: with the recovery step's end, or with `cause` once a search
+    /// finds no new holder.
+    async fn refill<S: RunSink>(
+        &mut self,
+        sink: &S,
+        gap_chunks: u64,
+        cause: UnavailableCause,
+    ) -> Result<(), AssembleOutcome> {
+        if self.unfunded.is_empty() {
+            return if self.extend(sink).await {
+                Ok(())
+            } else {
+                Err(AssembleOutcome::Unavailable(cause))
+            };
+        }
+        if let Err(end) = sink.recover(gap_chunks).await {
+            return Err(end.into());
+        }
+        self.surviving.append(&mut self.unfunded);
+        self.surviving.sort_unstable();
+        Ok(())
+    }
+
+    /// The part of `gap` that no surviving source other than `ix` covers.
+    fn uncovered_by_others(&self, gap: &ChunkRanges, total_bytes: u64, ix: usize) -> ChunkRanges {
+        let others: Vec<usize> = self
+            .surviving
+            .iter()
+            .copied()
+            .filter(|&s| s != ix)
+            .collect();
+        plan_over(gap, total_bytes, &self.coverage, &others).1
     }
 }
 

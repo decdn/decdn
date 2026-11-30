@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::CHUNK_GROUP_BYTES;
+use crate::error::OriginPullError;
 use crate::origin::FilesystemOrigin;
 use std::sync::atomic::AtomicUsize;
 

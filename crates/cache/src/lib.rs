@@ -13,7 +13,6 @@
 //! |---|---|
 //! | Open a store | [`CacheEngine::open`] and its variants |
 //! | Learn whether an origin holds a blob, and its proven size | [`CacheEngine::origin_presence`], [`CacheEngine::size_proof`] |
-//! | Fill a whole blob through the node-to-node origin | [`CacheEngine::populate`] |
 //! | Stream a verified sub-range from the origin, one window per draw | [`CacheEngine::origin_range_wire`] |
 //! | Export a stored range as the bao wire encoding | [`CacheEngine::export_bao_range_stream`] |
 //! | Admit a verified bao stream into the store | [`CacheEngine::admit_bao_stream`] |
@@ -27,9 +26,9 @@
 //! # Seams
 //!
 //! This crate has no payment logic, so it runs on its own for local
-//! development and tests. A paid node-to-node pull is one more [`Origin`]: the
-//! node supplies an origin that pays a peer over `cdn/client/v1`. The crate has
-//! no mode branching. The node's wiring layer picks the backends
+//! development and tests. A paid node-to-node pull fills the store through
+//! [`CacheStore`]: the node's pull leg pays a peer over `cdn/client/v1` and
+//! the engine verifies what lands. The crate has no mode branching. The node's wiring layer picks the backends
 //! ([PoC/production seams]).
 //!
 //! # Features
@@ -94,8 +93,7 @@ pub use flights::Flights;
 pub use iroh_blobs::Hash;
 pub use metrics::CacheMetrics;
 pub use origin::{
-    FilesystemOrigin, HttpOrigin, Origin, OriginFetch, OriginRangeFetch, OriginRangeRequest,
-    OutboardFetch,
+    FilesystemOrigin, HttpOrigin, Origin, OriginRangeFetch, OriginRangeRequest, OutboardFetch,
 };
 #[cfg(feature = "s3")]
 pub use origin::{S3Credentials, S3Origin, S3OriginConfig};

@@ -97,6 +97,10 @@ struct FakeSink {
     recovers: RefCell<Vec<Result<(), RecoveryEnd>>>,
     /// Every `gap_chunks` passed to `recover`, in order.
     recover_calls: RefCell<Vec<u64>>,
+    /// The coverage `rediscover` hands back, taken on its first call.
+    rediscovers: RefCell<Vec<Coverage>>,
+    /// How many times `rediscover` was asked.
+    rediscover_calls: RefCell<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,11 +142,19 @@ impl FakeSink {
             exhausted: RefCell::new(Vec::new()),
             recovers: RefCell::new(Vec::new()),
             recover_calls: RefCell::new(Vec::new()),
+            rediscovers: RefCell::new(Vec::new()),
+            rediscover_calls: RefCell::new(0),
         }
     }
 
     fn recovering(self, answers: &[Result<(), RecoveryEnd>]) -> Self {
         *self.recovers.borrow_mut() = answers.to_vec();
+        self
+    }
+
+    /// The holders `rediscover` finds, by coverage.
+    fn rediscovering(self, found: &[Coverage]) -> Self {
+        *self.rediscovers.borrow_mut() = found.to_vec();
         self
     }
 
@@ -246,6 +258,73 @@ impl RunSink for FakeSink {
             answers.remove(0)
         }
     }
+
+    async fn rediscover(&self) -> Vec<Coverage> {
+        *self.rediscover_calls.borrow_mut() += 1;
+        std::mem::take(&mut *self.rediscovers.borrow_mut())
+    }
+}
+
+/// A sole holder that faults leaves no survivor, so the assembly asks for more
+/// holders once and a rediscovered one fills the range.
+#[tokio::test]
+async fn a_rediscovered_holder_fills_after_the_sole_holder_faults() {
+    let total = DISCOVERY_BLOCK_BYTES;
+    let sink = FakeSink::new(total)
+        .script(0, &[Disposition::Reassign])
+        .rediscovering(&[cov(1, &[0])]);
+    let coverage = vec![cov(1, &[0])];
+
+    let outcome = assemble(&sink, &coverage, 0, total, total).await;
+    assert!(matches!(outcome, AssembleOutcome::Complete));
+    assert_eq!(*sink.rediscover_calls.borrow(), 1, "asked once");
+    let driven: Vec<usize> = sink.driven.borrow().iter().map(|d| d.0).collect();
+    assert_eq!(
+        driven,
+        vec![0, 1],
+        "the sole holder, then the rediscovered one"
+    );
+}
+
+/// A sole holder that refuses for backpressure is replaced by a rediscovered
+/// holder that covers the range, without a backpressure wait.
+#[tokio::test]
+async fn a_rediscovered_holder_takes_over_from_a_backpressured_sole_holder() {
+    let total = DISCOVERY_BLOCK_BYTES;
+    let sink = FakeSink::new(total)
+        .script(0, &[Disposition::Backpressure])
+        .rediscovering(&[cov(1, &[0])]);
+    let coverage = vec![cov(1, &[0])];
+
+    let outcome = assemble(&sink, &coverage, 0, total, total).await;
+    assert!(matches!(outcome, AssembleOutcome::Complete));
+    assert!(sink.backoffs.borrow().is_empty(), "no backpressure wait");
+    let driven: Vec<usize> = sink.driven.borrow().iter().map(|d| d.0).collect();
+    assert_eq!(driven, vec![0, 1]);
+}
+
+/// The assembly asks for more holders each time no survivor covers the gap,
+/// and stops once a search finds none: the rediscovered holder faults too, the
+/// next search is empty, and the assembly ends with no survivor.
+#[tokio::test]
+async fn rediscovery_stops_when_a_search_finds_no_new_holder() {
+    let total = DISCOVERY_BLOCK_BYTES;
+    let sink = FakeSink::new(total)
+        .script(0, &[Disposition::Reassign])
+        .script(1, &[Disposition::Reassign])
+        .rediscovering(&[cov(1, &[0])]);
+    let coverage = vec![cov(1, &[0])];
+
+    let outcome = assemble(&sink, &coverage, 0, total, total).await;
+    assert!(matches!(
+        outcome,
+        AssembleOutcome::Unavailable(UnavailableCause::NoSurvivors)
+    ));
+    assert_eq!(
+        *sink.rediscover_calls.borrow(),
+        2,
+        "one search that finds a holder, one that finds none"
+    );
 }
 
 /// ADR 003 § Funding recovery: a sole holder that refuses this node's

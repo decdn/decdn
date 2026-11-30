@@ -113,12 +113,11 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
     assert!(resp.was_present, "expected was_present=true");
     assert!(!resp.dry_run, "real evict must not set dry_run");
 
-    match cache.populate(hash).await {
-        Err(CacheError::NotFound { .. }) => Ok(()),
-        other => Err(anyhow::anyhow!(
-            "expected NotFound after admin evict, got {other:?}"
-        )),
-    }
+    anyhow::ensure!(
+        !cache.has(hash).await? && cache.refuses(hash),
+        "an admin-evicted blob must read absent and be refused"
+    );
+    Ok(())
 }
 
 #[tokio::test]

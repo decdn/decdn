@@ -214,7 +214,7 @@ pub struct ResolvedCache {
     /// absolute backstop. The node never bounds its own sell rate.
     pub max_rate_per_mb: u64,
     /// Resolved ordered list of origin backends (#437, #284). Empty
-    /// vec => no pull-through; cache misses return `NoOrigin`. A
+    /// vec => no origin; the node serves only cached content. A
     /// single-element vec is the single-origin case and is also the
     /// form produced from a `[cache.origin]` (singular) TOML table —
     /// both wire forms (singular and plural `[[cache.origins]]`)

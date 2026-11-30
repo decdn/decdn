@@ -1,61 +1,49 @@
-use std::future::Future;
-use std::pin::Pin;
-
 use super::*;
-use crate::origin::{OriginFetch, OriginKind};
 
-/// A whole-blob origin shaped like the node-to-node origin: `fetch` admits the
-/// blob into the engine's store itself and answers `AlreadyAdmitted`, so a
-/// `populate` runs its real fill path (admission, segment, recency).
-#[derive(Debug, Default)]
-struct AdmittingOrigin {
-    engine: std::sync::OnceLock<CacheEngine>,
+/// A cache that fills its blobs as a served miss does ([`Filler::fill`]).
+struct Filler {
+    cache: CacheEngine,
     blobs: std::collections::HashMap<Hash, bytes::Bytes>,
 }
 
-impl crate::Origin for AdmittingOrigin {
-    fn fetch(
-        &self,
-        hash: Hash,
-        _max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginFetch, crate::OriginPullError>> + Send + '_>>
-    {
-        Box::pin(async move {
-            let (Some(engine), Some(blob)) = (self.engine.get(), self.blobs.get(&hash)) else {
-                return Ok(OriginFetch::NotFound);
-            };
-            engine
-                .insert_blob(blob.clone())
-                .await
-                .map_err(|e| crate::OriginPullError::Permanent(anyhow::Error::from(e)))?;
-            Ok(OriginFetch::AlreadyAdmitted)
-        })
-    }
-
-    fn kind(&self) -> OriginKind {
-        OriginKind::Peer
+impl Filler {
+    /// Fill `hash` when the store lacks it: store the blob, then admit it
+    /// under the cache's admission policy (ADR 040), as a paid fill does. A
+    /// held blob is left as it is; the paired serve's `observe_hit` records
+    /// its recency.
+    async fn fill(&self, hash: Hash) -> anyhow::Result<()> {
+        if self.cache.has(hash).await? {
+            return Ok(());
+        }
+        let blob = self
+            .blobs
+            .get(&hash)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no blob for {hash}"))?;
+        let known_size = u64::try_from(blob.len()).ok();
+        self.cache.insert_blob(blob).await?;
+        let segment = self
+            .cache
+            .admission_segment_for_test(&crate::policy::AdmissionContext { hash, known_size });
+        self.cache.set_segment(hash, segment);
+        Ok(())
     }
 }
 
-/// A cache in `dir` whose one origin admits `payloads` on `populate`, and
-/// their hashes in order.
+/// A cache in `dir` that fills `payloads` on [`Filler::fill`], and their
+/// hashes in order.
 async fn admitting_cache(
     dir: &std::path::Path,
     payloads: &[Vec<u8>],
-) -> anyhow::Result<(CacheEngine, Vec<Hash>)> {
+) -> anyhow::Result<(Filler, Vec<Hash>)> {
     let hashes: Vec<Hash> = payloads.iter().map(Hash::new).collect();
-    let origin = Arc::new(AdmittingOrigin {
-        engine: std::sync::OnceLock::new(),
-        blobs: hashes
-            .iter()
-            .copied()
-            .zip(payloads.iter().map(|p| bytes::Bytes::from(p.clone())))
-            .collect(),
-    });
-    let cache =
-        CacheEngine::open(dir, vec![Arc::clone(&origin) as Arc<dyn crate::Origin>], 16).await?;
-    let _ = origin.engine.set(cache.clone());
-    Ok((cache, hashes))
+    let cache = CacheEngine::open(dir, Vec::new(), 16).await?;
+    let blobs = hashes
+        .iter()
+        .copied()
+        .zip(payloads.iter().map(|p| bytes::Bytes::from(p.clone())))
+        .collect();
+    Ok((Filler { cache, blobs }, hashes))
 }
 
 /// A cache in `dir` holding `payloads`, inserted in order, and their hashes.
@@ -414,8 +402,8 @@ async fn restarted_over_limit_cache_evicts_without_traffic() -> anyhow::Result<(
 /// [`crate::policy::TinyLfuEstimator`] feeding both a
 /// [`crate::policy::ProbationAdmission`] and the
 /// [`crate::policy::TinyLfuEviction`] sweep policy. Admits many
-/// distinct one-hit blobs (real `populate` misses through a real
-/// `CacheEngine` and a whole-blob origin), drives one real [`sweep`] under a
+/// distinct one-hit blobs (fills admitted under the real policy in a real
+/// `CacheEngine`), drives one real [`sweep`] under a
 /// small `probation_target_pct`, and asserts the probation footprint the
 /// sweep leaves behind is under the cap while a twice-requested blob has
 /// graduated to `Main` — the observable [`CacheEngine::segment_of`] exposes.
@@ -433,7 +421,8 @@ async fn probation_cap_bounds_one_hit_wonders() -> anyhow::Result<()> {
         .map(|i| format!("probation cap test: one-hit blob #{i}").into_bytes())
         .collect();
     payloads.push(b"probation cap test: hot blob".to_vec());
-    let (cache, mut cold_hashes) = admitting_cache(cache_dir.path(), &payloads).await?;
+    let (filler, mut cold_hashes) = admitting_cache(cache_dir.path(), &payloads).await?;
+    let cache = &filler.cache;
     let hot_hash = cold_hashes
         .pop()
         .ok_or_else(|| anyhow::anyhow!("hot hash"))?;
@@ -446,13 +435,13 @@ async fn probation_cap_bounds_one_hit_wonders() -> anyhow::Result<()> {
         promotion_threshold,
     }));
 
-    // Each cold blob is one served miss: `populate` fills (admission reads
+    // Each cold blob is one served miss: the fill admits it (admission reads
     // estimate 0 < threshold, so Probation) and the paired serve emits the one
     // sighting via `observe_hit` (estimate -> 1). ADR 040 splits the fill from
     // the hit signal, so the test drives both, mirroring the real
     // fill-then-serve path.
     for hash in &cold_hashes {
-        cache.populate(*hash).await?;
+        filler.fill(*hash).await?;
         cache.observe_hit(*hash);
     }
     // The hot blob is requested twice. First request: fill admits (estimate
@@ -460,9 +449,9 @@ async fn probation_cap_bounds_one_hit_wonders() -> anyhow::Result<()> {
     // request: fill is a hit (no re-admission), serve observes (estimate ->
     // 2), so the shared estimator now reads >= threshold for the sweep below
     // to promote.
-    cache.populate(hot_hash).await?;
+    filler.fill(hot_hash).await?;
     cache.observe_hit(hot_hash);
-    cache.populate(hot_hash).await?;
+    filler.fill(hot_hash).await?;
     cache.observe_hit(hot_hash);
 
     for hash in cold_hashes.iter().chain(std::iter::once(&hot_hash)) {
@@ -488,7 +477,7 @@ async fn probation_cap_bounds_one_hit_wonders() -> anyhow::Result<()> {
     // one sweep.
     let on_release = |_: Hash| {};
     sweep(
-        &cache,
+        cache,
         &metrics,
         effective,
         u64::MAX,
@@ -530,7 +519,8 @@ async fn hot_set_survives_cold_scan() -> anyhow::Result<()> {
     let cache_dir = tempfile::tempdir()?;
     let mut payloads = vec![b"cold scan test: hot blob".to_vec()];
     payloads.extend((0..10u32).map(|i| format!("cold scan test: cold blob #{i}").into_bytes()));
-    let (cache, mut cold_hashes) = admitting_cache(cache_dir.path(), &payloads).await?;
+    let (filler, mut cold_hashes) = admitting_cache(cache_dir.path(), &payloads).await?;
+    let cache = &filler.cache;
     let hot_hash = cold_hashes.remove(0);
 
     let freq: std::sync::Arc<dyn crate::FrequencyEstimator> =
@@ -544,11 +534,11 @@ async fn hot_set_survives_cold_scan() -> anyhow::Result<()> {
     // sighting via `observe_hit`, bumping the shared estimator each time (ADR
     // 040 splits fill from the hit signal).
     for _ in 0..20 {
-        cache.populate(hot_hash).await?;
+        filler.fill(hot_hash).await?;
         cache.observe_hit(hot_hash);
     }
     for hash in &cold_hashes {
-        cache.populate(*hash).await?;
+        filler.fill(*hash).await?;
         cache.observe_hit(*hash);
     }
 
@@ -564,7 +554,7 @@ async fn hot_set_survives_cold_scan() -> anyhow::Result<()> {
     // a budget spanning every candidate leaves no room for the sweep to
     // stop early for the wrong reason.
     sweep(
-        &cache,
+        cache,
         &metrics,
         effective,
         hot_size,
@@ -610,9 +600,9 @@ async fn lru_default_unchanged() -> anyhow::Result<()> {
         anyhow::bail!("four hashes");
     };
     let (a, b, c, d) = (*a, *b, *c, *d);
-    // Re-access B (a hit): the golden recency order is now oldest-first A,
-    // C, D, B.
-    cache.populate(b).await?;
+    // Re-access B (a served hit): the golden recency order is now
+    // oldest-first A, C, D, B.
+    cache.observe_hit(b);
 
     let sizes = cache.size_snapshot().await?;
     let metrics = CacheMetrics::default();

@@ -483,7 +483,7 @@ fn denylist_state(initial: &decdn_common::config::ResolvedConfig) -> RuntimeRelo
 ///
 /// Asserts through `CacheEngine::is_denied`, not the deny-set handle,
 /// because reaching the cache is the whole fix — that is what suppresses
-/// DHT republish and `populate` alongside the serve gate.
+/// DHT republish and the fill paths alongside the serve gate.
 #[tokio::test]
 async fn reload_applies_content_denylist_to_the_cache_lever() {
     let dir = tempfile::tempdir().unwrap();
@@ -509,7 +509,7 @@ async fn reload_applies_content_denylist_to_the_cache_lever() {
     assert!(engine.is_denied(hash), "hash denied after reload");
     assert!(
         engine.refuses(hash),
-        "and therefore refused by DHT/populate too"
+        "and therefore refused by DHT republish and the fill paths too"
     );
     assert!(
         deny.is_origin_denied(&origin.parse().unwrap()),

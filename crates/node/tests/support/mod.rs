@@ -98,6 +98,15 @@ pub(crate) fn register_payload(payload: impl AsRef<[u8]>) -> Hash {
     hash
 }
 
+/// The size of the payload [`register_payload`] recorded for `hash`, if any.
+#[allow(dead_code)] // not every test binary that links `support` seeds a candidate cache
+pub(crate) fn registered_size(hash: [u8; 32]) -> Option<u64> {
+    SIZE_PROOFS
+        .lock()
+        .ok()
+        .and_then(|proofs| proofs.get(&hash).map(|(size, _)| *size))
+}
+
 /// The size proof a scripted upstream sends when it states `total_bytes` for
 /// `hash`: the registered payload's proof when that is its size, else a proof
 /// with no bytes, as a node that cannot prove the size it states.
@@ -218,14 +227,12 @@ pub(crate) async fn empty_cache() -> anyhow::Result<(CacheEngine, tempfile::Temp
     Ok((cache, tmp))
 }
 
-/// Fill `hash` through the engine's origin chain when the store lacks it, then
-/// read the whole blob back. A held blob is read with no origin call.
+/// Read the whole blob `hash` back out of `engine`'s store.
 #[allow(dead_code)] // not every test binary that links `support` reads blobs back
 pub(crate) async fn fetch_blob(
     engine: &CacheEngine,
     hash: Hash,
 ) -> decdn_cache::CacheResult<bytes::Bytes> {
-    engine.populate(hash).await?;
     engine.read_blob(hash).await
 }
 

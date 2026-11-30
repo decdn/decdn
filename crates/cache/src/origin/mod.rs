@@ -39,19 +39,6 @@ pub use decdn_config_types::{
 
 use crate::error::OriginPullError;
 
-/// Result of an [`Origin::fetch`] call.
-#[derive(Debug)]
-pub enum OriginFetch {
-    /// The origin reported the object does not exist.
-    NotFound,
-    /// The origin streamed this blob into the store itself, verifying each chunk
-    /// group against the rooted hash via [`crate::CacheEngine::admit_bao_stream`], and it
-    /// is present. The engine does not re-ingest: it reports the fill as
-    /// committed. The node-to-node pull uses this so a whole blob never lands
-    /// in RAM.
-    AlreadyAdmitted,
-}
-
 /// Result of an [`Origin::fetch_range_data`] call ([ADR 037 §Origin-tier
 /// pull-through](https://github.com/decdn/decdn/blob/main/adr/037-regional-proxy-warming.md), #823).
 ///
@@ -163,21 +150,6 @@ impl std::fmt::Debug for OutboardFetch {
 /// missing key. On the `{H}.sizeproof` read, which is the presence answer, a
 /// 403 is a permanent fault.
 pub trait Origin: std::fmt::Debug + Send + Sync + 'static {
-    /// Pull the whole blob `hash` into the store. Only the node-to-node origin
-    /// pulls a whole blob: it admits the verified stream itself and answers
-    /// [`OriginFetch::AlreadyAdmitted`]. `max_bytes` caps the blob it admits.
-    ///
-    /// The default answers [`OriginFetch::NotFound`]: an fs, HTTP or S3 origin
-    /// serves its blobs through the ranged path ([`Self::fetch_size_proof`],
-    /// [`Self::fetch_outboard`] and [`Self::fetch_range_data`]) only.
-    fn fetch(
-        &self,
-        _hash: Hash,
-        _max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async { Ok(OriginFetch::NotFound) })
-    }
-
     /// Fetch the chunk-group-aligned byte span `req` of the blob `hash`, for a
     /// range-scoped pull
     /// ([ADR 037 §Origin-tier pull-through](https://github.com/decdn/decdn/blob/main/adr/037-regional-proxy-warming.md),

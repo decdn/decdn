@@ -601,28 +601,19 @@ async fn build_infra(
         }
     });
 
-    // Node-to-node pull-through origin (#831, ADR 001/022). Constructed empty up
-    // front so it can be appended to the cache's origin chain here; its
-    // dependencies (DHT, buyer pool, reputation handles) don't exist yet and
-    // are injected via `provision` once bring-up completes (below). When the
-    // feature is off it is never created and never enters the chain. The handle
-    // is retained to provision later.
+    // Node-to-node pull-through (#831, #856, ADR 037). Constructed empty up
+    // front; its dependencies (DHT, buyer pool, reputation handles) don't exist
+    // yet and are injected via `provision` once bring-up completes (below).
+    // When the feature is off it is never created. `NodeOrigin` is `Clone`
+    // over an `Arc<OnceLock<deps>>`, so the client handler's copy sees the
+    // dependencies `provision`ed on this one and drives the window-paced pull
+    // leg on a serve miss.
     let node_origin = cfg
         .cache
         .node_to_node_pull_through_enabled
         .then(crate::node_origin::NodeOrigin::new);
-    // A shared `Arc<NodeOrigin>` handle for the window-paced serve path (#856).
-    // `NodeOrigin` is `Clone` over an `Arc<OnceLock<deps>>`, so this clone sees
-    // the dependencies `provision`ed (below) on the chain's copy. Held so the
-    // client handler can drive progressive pulls directly, bypassing the buffered
-    // `populate` for the serve-miss pull-through path.
     let pull_through_origin = node_origin.clone().map(Arc::new);
-    let cache = build_cache(
-        cfg,
-        Arc::clone(&node_metrics),
-        node_origin.clone().map(|o| Arc::new(o) as Arc<dyn Origin>),
-    )
-    .await?;
+    let cache = build_cache(cfg, Arc::clone(&node_metrics)).await?;
     // Attach the cache to the reload state so SIGHUP handlers can swap
     // the pinned-hashes set atomically (#276). Done immediately after
     // `build_cache` succeeds so a SIGHUP delivered during the rest of
@@ -3238,9 +3229,8 @@ fn wire_cache_policies(
 /// filesystem, or S3 (#437, #284). The singular `[cache.origin]` TOML
 /// form is collapsed by the resolver into a single-element vec, so
 /// this function sees one canonical representation. An empty vec means
-/// no pull-through is configured; the engine then serves only
-/// already-cached content and cache misses surface as
-/// `CacheError::NoOrigin`.
+/// no origin is configured; the engine then serves only already-cached
+/// content.
 ///
 /// Init failure is fail-fast: if origin #i can't be constructed (bad
 /// path, S3 auth failure, etc.) the node refuses to start and the
@@ -3249,12 +3239,10 @@ fn wire_cache_policies(
 /// opposite of operator intent.
 ///
 /// `node_metrics` provides the shared `Arc<CacheMetrics>` that the
-/// engine bumps on origin fetches, retry exhaustions (#285), and
-/// chain-walk fallback advances (#284).
+/// engine bumps on origin reads and retry exhaustions (#285).
 async fn build_cache(
     cfg: &ResolvedConfig,
     node_metrics: Arc<metrics::Metrics>,
-    node_origin: Option<Arc<dyn Origin>>,
 ) -> anyhow::Result<CacheEngine> {
     // HTTP and S3 origins capture the runtime they are built on and run every
     // request send there, so their pooled connections outlive the pull-leg
@@ -3285,11 +3273,6 @@ async fn build_cache(
             ),
         };
         origins.push(backend);
-    }
-    // Append the node-to-node pull origin LAST so configured HTTP/FS/S3 origins
-    // are tried first and the paid network pull is the final fallback (#831).
-    if let Some(node_origin) = node_origin {
-        origins.push(node_origin);
     }
     let engine = CacheEngine::open_full(
         &cfg.cache.cache_dir,
