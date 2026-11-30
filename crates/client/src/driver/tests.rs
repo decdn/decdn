@@ -1532,11 +1532,7 @@ impl BlobSource for RefuseFirstOpenShortDeposit {
                     operator_sig: vec![0u8; 65],
                 };
                 let ext = StreamResponseExt::refused(StreamError::Unfunded, Coverage::empty());
-                return Err(UpstreamRefused::open(
-                    resp,
-                    &ext,
-                    &decdn_protocol::PoolAccount::eip155(1, [0; 20]),
-                ));
+                return Err(UpstreamRefused::open(resp, &ext));
             }
             self.inner.open(hash, range).await
         })

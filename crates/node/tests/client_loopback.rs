@@ -4567,12 +4567,13 @@ async fn spawn_multi_pool_server(
     Ok((target, server_ep, server_task, metrics))
 }
 
-/// A request on a pool the node does not accept is refused `Declined`, and the
-/// refusal lists the pools the node does accept (ADR 005 § Payment pool
-/// routing). The refusal comes before any pool read: the node's pool view is
-/// never consulted.
+/// The node answers the blob status whatever pool the request names (ADR 005
+/// § Payment pool routing): a request on a pool it does not accept gets the
+/// same answer as any other, with the accepted pools listed. Admission refuses
+/// that pool `Declined` at the first proof, before any pool read: the node's
+/// pool view is never consulted.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_on_an_unaccepted_pool_is_declined_with_the_accepted_pools() -> anyhow::Result<()>
+async fn a_request_on_an_unaccepted_pool_is_answered_and_refused_at_admission() -> anyhow::Result<()>
 {
     let (cache, hash, _cache_tmp) = cache_with_blob(&[0x42u8; 4_096]).await?;
     let view = Arc::new(RouteProbeView::default());
@@ -4582,39 +4583,34 @@ async fn a_request_on_an_unaccepted_pool_is_declined_with_the_accepted_pools() -
     let client_sk = fresh_key();
     let client_node_id = B256::from(*client_sk.public().as_bytes());
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let ext = binding_ext(&PrivateKeySigner::random(), client_node_id)?;
+    let client_signer = PrivateKeySigner::random();
+    let ext = binding_ext(&client_signer, client_node_id)?;
     let foreign = decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x99; 20]);
-    match raw_request(
-        &client_ep,
-        target,
-        &bound_request(*hash.as_bytes(), foreign),
-        Some(&ext),
-    )
-    .await?
-    {
+    let req = bound_request(*hash.as_bytes(), foreign);
+    match raw_request(&client_ep, target.clone(), &req, Some(&ext)).await? {
         (ClientMessage::StreamResponse(resp), resp_ext) => {
-            anyhow::ensure!(!resp.body.ok, "an unaccepted pool must be refused");
-            anyhow::ensure!(
-                matches!(
-                    resp_ext.error(),
-                    Some(decdn_protocol::client::StreamError::Declined)
-                ),
-                "expected Declined, got {:?}",
-                resp_ext.error()
-            );
+            anyhow::ensure!(resp.body.ok, "the held blob is answered on any pool");
             anyhow::ensure!(
                 resp_ext.payment_pools == Some(vec![loopback_deployment().pool_account()]),
-                "the refusal must list the accepted pools: {:?}",
+                "the answer must list the accepted pools: {:?}",
                 resp_ext.payment_pools
             );
         }
-        other => anyhow::bail!("expected a pre-serve StreamResponse refusal, got {other:?}"),
+        other => anyhow::bail!("expected a StreamResponse, got {other:?}"),
     }
+    let refusal =
+        raw_request_refused_at_first_proof(&client_ep, target, &req, Some(&ext), &client_signer)
+            .await?;
+    anyhow::ensure!(
+        refusal == StreamError::Declined,
+        "expected Declined at admission, got {refusal:?}"
+    );
     anyhow::ensure!(
         view.reads() == 0,
         "an unaccepted pool must cost no pool read"
     );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
+    // The first stream ends unpaid, the second at its refusal.
+    support::assert_inbound_failures_attributed(&metrics, 2).await?;
     anyhow::ensure!(
         metric_line_present(
             &metrics.encode()?,
@@ -4677,10 +4673,6 @@ async fn every_open_answer_names_the_accepted_payment_pools() -> anyhow::Result<
                     resp_ext.payment_pools.as_ref() == Some(&accepted),
                     "{what} must name the accepted pools: {:?}",
                     resp_ext.payment_pools
-                );
-                anyhow::ensure!(
-                    !resp_ext.declines_pool(&pool),
-                    "{what} does not refuse the pool it names"
                 );
             }
             other => anyhow::bail!("{what}: expected a StreamResponse, got {other:?}"),

@@ -942,7 +942,6 @@ impl decdn_client::OpenedStream
 pub const fn decdn_client::OpenedStream::answered_at(&self) -> tokio::time::instant::Instant
 pub fn decdn_client::OpenedStream::cancel(self)
 pub const fn decdn_client::OpenedStream::coverage(&self) -> &decdn_protocol::coverage::Coverage
-pub fn decdn_client::OpenedStream::declines_pool(&self) -> bool
 pub const fn decdn_client::OpenedStream::ext(&self) -> &decdn_protocol::client::StreamResponseExt
 pub fn decdn_client::OpenedStream::into_pull(self, &decdn_client::PoolContext, alloc::sync::Arc<decdn_client::PoolLedger>, u64, u64, decdn_client::PullDeadlines) -> anyhow::Result<(UpstreamPullHeader, UpstreamPull)>
 pub fn decdn_client::OpenedStream::paid_by(&self, &decdn_client::PoolContext) -> bool
@@ -1127,7 +1126,6 @@ impl core::fmt::Display for decdn_client::UnverifiedAnswer
 pub fn decdn_client::UnverifiedAnswer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::UpstreamRefused
 impl decdn_client::UpstreamRefused
-pub fn decdn_client::UpstreamRefused::accepted_pools(&self) -> core::option::Option<&[decdn_protocol::pool_account::PoolAccount]>
 pub const fn decdn_client::UpstreamRefused::at_admission(decdn_protocol::client::StreamError) -> Self
 pub const fn decdn_client::UpstreamRefused::before_delivery(&self) -> bool
 pub const fn decdn_client::UpstreamRefused::error(&self) -> &decdn_protocol::client::StreamError

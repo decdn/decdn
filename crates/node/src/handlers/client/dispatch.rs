@@ -429,24 +429,13 @@ impl ClientHandler {
 
         // Payment pool routing (ADR 005 § Payment pool routing). The request
         // names the pool it pays from; every pool read, voucher domain and lane
-        // below belongs to that pool's route. A pool this node does not accept
-        // is refused `Declined` with the accepted pools listed, before any pool
-        // read or chain call, so the requester can retry on one it holds.
-        let Some(deployment) = Deployment::from_pool_account(&req.payment_pool)
-            .filter(|deployment| self.pool_route(*deployment).is_some())
-        else {
-            return self
-                .respond_error(
-                    &mut send,
-                    &req,
-                    ServeRejectReason::UnacceptedPool,
-                    self.rate_per_mb,
-                )
-                .await;
-        };
-        let pool_view = self
-            .pool_route(deployment)
-            .and_then(|route| route.pool_view.clone());
+        // below belongs to that pool's route. The answer does not depend on the
+        // pool: the node answers the blob status whatever pool the request
+        // names, and every answer lists the pools it accepts. A pool this node
+        // does not accept (`None` here) is refused at admission, the first
+        // point that reads it.
+        let deployment = Deployment::from_pool_account(&req.payment_pool)
+            .filter(|deployment| self.pool_route(*deployment).is_some());
 
         // Verify an ephemeral client binding if present (ADR 005 §Client
         // identity binding) and remember the recovered address for the
@@ -570,14 +559,16 @@ impl ClientHandler {
         // `pull_authorized` refuses it before every fill tier, and admission
         // refuses it `OwnerMismatch`).
         let self_operator = self.eth_signer.address();
-        let lane_key = verified_client.map(|signer| LaneId {
-            deployment,
-            key: LaneKey {
-                pool_id: B256::from(req.pool_id),
-                signer,
-                provider: self_operator,
-            },
-        });
+        let lane_key = verified_client
+            .zip(deployment)
+            .map(|(signer, deployment)| LaneId {
+                deployment,
+                key: LaneKey {
+                    pool_id: B256::from(req.pool_id),
+                    signer,
+                    provider: self_operator,
+                },
+            });
 
         // Backend and chain work only for a request that names a lane. A
         // request with no verified binding can name none, so it can never be
@@ -589,8 +580,9 @@ impl ClientHandler {
         // an open that does no fill work, before the fill tiers for a miss that
         // pulls through. The per-request limiter and the admit-read cap bound
         // what bound requests can spend. With no pool-view wired (dev/test) the
-        // admission refuses it.
-        if pool_view.is_some() && lane_key.is_none() {
+        // admission refuses it. The check reads the binding alone, so a request
+        // that names a pool this node does not accept takes the same path.
+        if self.wires_pool_views() && verified_client.is_none() {
             self.warn_unbound_request(&peer);
             return self
                 .respond_error(
@@ -874,10 +866,20 @@ impl ClientHandler {
                     .await;
             }
 
-            // A miss that pulls through is admitted at open: the shed gate,
-            // then the funding gates, before any fill tier, so no tier fronts
-            // origin egress or upstream USDC for a request they refuse. The shed
-            // slot is held for the rest of the stream.
+            // A miss that pulls through is admitted at open: the pool, the
+            // shed gate, then the funding gates, before any fill tier, so no
+            // tier fronts origin egress or upstream USDC for a request they
+            // refuse. The shed slot is held for the rest of the stream.
+            let Some(deployment) = deployment else {
+                return self
+                    .respond_error(
+                        &mut send,
+                        &req,
+                        ServeRejectReason::UnacceptedPool,
+                        rate_per_mb,
+                    )
+                    .await;
+            };
             match self.shed.try_admit(request_class, client_node_id) {
                 Ok(slot) => shed_slot = Some(slot),
                 Err(reason) => {

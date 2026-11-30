@@ -75,14 +75,6 @@ fn a_hint_with_no_common_pool_routes_nowhere() {
     assert_eq!(route.choose(Some(&hint(&[dep(1, A.1)]))), None);
 }
 
-#[test]
-fn retry_skips_the_refused_pool() {
-    let route =
-        PoolRoute::new(&[a(), b(), c()], |_| false).unwrap_or_else(|| PoolRoute::single(a()));
-    assert_eq!(route.retry(a(), &hint(&[a(), c()])), Some(c()));
-    assert_eq!(route.retry(a(), &hint(&[a()])), None);
-}
-
 /// A discovery open names the route's most preferred contract: a held one
 /// ahead of the configured order.
 #[test]
@@ -134,59 +126,17 @@ fn a_rediscovered_node_stays_admitted_in_its_pass() {
 }
 
 #[test]
-fn a_declined_node_is_retried_once_on_a_listed_pool_then_dropped() {
+fn the_passes_end_after_every_routed_pool_ran_once() {
     let passes = passes(&[a(), b(), c()]);
-    passes.start(a());
-    assert!(passes.admits(a(), provider(1), None));
-    passes.declined(a(), provider(1), &hint(&[b(), c()]));
-    // Dropped from its pass, kept for the retry.
-    assert!(!passes.admits(a(), provider(1), None));
-    assert_eq!(passes.next(), Some(b()));
-    passes.start(b());
-    assert!(passes.admits(b(), provider(1), None));
-    // It refuses the retry too: no second retry, and no pass is left for it.
-    passes.declined(b(), provider(1), &hint(&[c()]));
-    assert!(!passes.admits(b(), provider(1), None));
-    assert_eq!(passes.next(), None);
-    assert!(!passes.admits(c(), provider(1), Some(&hint(&[c()]))));
-}
-
-#[test]
-fn a_decline_naming_no_pool_the_client_holds_drops_the_node() {
-    let passes = passes(&[a(), b()]);
-    passes.start(a());
-    assert!(passes.admits(a(), provider(1), None));
-    passes.declined(a(), provider(1), &hint(&[c()]));
-    assert_eq!(passes.next(), None);
-    passes.start(b());
-    assert!(!passes.admits(b(), provider(1), None));
-}
-
-#[test]
-fn a_decline_naming_only_a_started_pass_drops_the_node() {
-    let passes = passes(&[a(), b()]);
-    passes.start(a());
-    passes.start(b());
-    assert!(passes.admits(b(), provider(1), Some(&hint(&[b()]))));
-    passes.declined(b(), provider(1), &hint(&[a()]));
-    assert_eq!(passes.next(), None);
-}
-
-#[test]
-fn the_passes_end_after_every_pool_ran_once() {
-    let passes = passes(&[a(), b()]);
     let mut ran = Vec::new();
     let mut pass = Some(passes.first([Some(hint(&[a()]).as_slice())]));
     while let Some(deployment) = pass {
         assert!(!ran.contains(&deployment), "a pool ran twice");
         ran.push(deployment);
         passes.start(deployment);
-        // Every node refuses every pass and names every pool.
-        for node in 1..=3 {
-            if passes.admits(deployment, provider(node), Some(&hint(&[a(), b()]))) {
-                passes.declined(deployment, provider(node), &hint(&[a(), b()]));
-            }
-        }
+        // Node 1 takes `a`, node 2 `b`; no node takes `c`.
+        passes.admits(deployment, provider(1), Some(&hint(&[a()])));
+        passes.admits(deployment, provider(2), Some(&hint(&[b()])));
         pass = passes.next();
     }
     assert_eq!(ran, vec![a(), b()]);

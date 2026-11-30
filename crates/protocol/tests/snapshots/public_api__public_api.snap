@@ -126,9 +126,7 @@ pub decdn_protocol::client::StreamResponseExt::outcome: decdn_protocol::client::
 pub decdn_protocol::client::StreamResponseExt::payment_pools: core::option::Option<alloc::vec::Vec<decdn_protocol::pool_account::PoolAccount>>
 impl decdn_protocol::client::StreamResponseExt
 pub fn decdn_protocol::client::StreamResponseExt::consistent_with(&self, &decdn_protocol::client::StreamResponseBody, u64, u64) -> bool
-pub fn decdn_protocol::client::StreamResponseExt::declines_pool(&self, &decdn_protocol::pool_account::PoolAccount) -> bool
 pub const fn decdn_protocol::client::StreamResponseExt::error(&self) -> core::option::Option<&decdn_protocol::client::StreamError>
-pub fn decdn_protocol::client::StreamResponseExt::pool_declined(alloc::vec::Vec<decdn_protocol::pool_account::PoolAccount>) -> Self
 pub const fn decdn_protocol::client::StreamResponseExt::refused(decdn_protocol::client::StreamError, decdn_protocol::coverage::Coverage) -> Self
 pub const fn decdn_protocol::client::StreamResponseExt::served(decdn_protocol::size_proof::SizeProof, core::option::Option<decdn_protocol::dht::OriginAttestation>, decdn_protocol::coverage::Coverage) -> Self
 pub const fn decdn_protocol::client::StreamResponseExt::size_proof(&self) -> core::option::Option<&decdn_protocol::size_proof::SizeProof>
@@ -703,9 +701,7 @@ pub decdn_protocol::StreamResponseExt::outcome: decdn_protocol::client::StreamOu
 pub decdn_protocol::StreamResponseExt::payment_pools: core::option::Option<alloc::vec::Vec<decdn_protocol::pool_account::PoolAccount>>
 impl decdn_protocol::client::StreamResponseExt
 pub fn decdn_protocol::client::StreamResponseExt::consistent_with(&self, &decdn_protocol::client::StreamResponseBody, u64, u64) -> bool
-pub fn decdn_protocol::client::StreamResponseExt::declines_pool(&self, &decdn_protocol::pool_account::PoolAccount) -> bool
 pub const fn decdn_protocol::client::StreamResponseExt::error(&self) -> core::option::Option<&decdn_protocol::client::StreamError>
-pub fn decdn_protocol::client::StreamResponseExt::pool_declined(alloc::vec::Vec<decdn_protocol::pool_account::PoolAccount>) -> Self
 pub const fn decdn_protocol::client::StreamResponseExt::refused(decdn_protocol::client::StreamError, decdn_protocol::coverage::Coverage) -> Self
 pub const fn decdn_protocol::client::StreamResponseExt::served(decdn_protocol::size_proof::SizeProof, core::option::Option<decdn_protocol::dht::OriginAttestation>, decdn_protocol::coverage::Coverage) -> Self
 pub const fn decdn_protocol::client::StreamResponseExt::size_proof(&self) -> core::option::Option<&decdn_protocol::size_proof::SizeProof>

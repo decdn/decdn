@@ -59,9 +59,9 @@ pub(crate) enum Answer {
         /// The blob the node holds.
         blob: Vec<u8>,
     },
-    /// A signed `Declined` of the request's payment pool, naming the pools
-    /// the node accepts instead.
-    DeclinePool {
+    /// A signed `NotFound` that lists the pools the node accepts, whatever
+    /// pool the request names.
+    MissListing {
         /// The pools the node accepts.
         accepted: Vec<decdn_protocol::PoolAccount>,
         /// The per-MiB rate it signs.
@@ -257,9 +257,12 @@ async fn answer_stream(
             StreamResponseExt::refused(StreamError::NotFound, coverage),
         ),
         Answer::Inconsistent { blob } => (true, 10, served(&blob, false)?),
-        Answer::DeclinePool { accepted, rate } => {
-            (false, rate, StreamResponseExt::pool_declined(accepted))
-        }
+        Answer::MissListing { accepted, rate } => (
+            false,
+            rate,
+            StreamResponseExt::refused(StreamError::NotFound, Coverage::empty())
+                .with_payment_pools(accepted),
+        ),
     };
     let body = StreamResponseBody {
         hash: req.hash,

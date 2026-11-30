@@ -1108,15 +1108,6 @@ where
             at_secs: now_secs(),
         });
     }
-
-    /// The node refused this pass's pool and listed the pools it accepts: it
-    /// gets one retry, in the pass of a listed pool the buyer can pay through
-    /// ([`crate::pool_route::PoolPasses::declined`]).
-    fn on_pool_declined(&self, holder: &Holder, accepted: &[decdn_protocol::PoolAccount]) {
-        self.deps
-            .passes
-            .declined(self.deps.pool.deployment, holder.provider, accepted);
-    }
 }
 
 /// One peer-store record a fetch files about a node.

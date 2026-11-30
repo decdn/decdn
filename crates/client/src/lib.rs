@@ -1134,10 +1134,6 @@ enum Kind {
         // optional `WatermarkBundle`, which pushed the unboxed variant past
         // clippy's `large_enum_variant` threshold relative to `MidStream`.
         response: Box<StreamResponse>,
-        /// The payment pools the node accepts, kept only from a `Declined`
-        /// refusal of the request's `payment_pool` itself: one whose list
-        /// leaves that pool out (ADR 005 § Payment pool routing). Unsigned.
-        accepted_pools: Option<Vec<PoolAccount>>,
     },
     /// Mid-stream refusal: a bare [`ClientMessage::StreamError`] frame that
     /// arrived after the open stage. It carries no signature (#1042), so there
@@ -1172,11 +1168,7 @@ impl UpstreamRefused {
     /// The retention is an attributable, non-repudiable record of *why* a paid
     /// pull was declined, which the caller can log, surface, or present in a
     /// dispute without re-signing anything.
-    fn open(
-        response: StreamResponse,
-        ext: &StreamResponseExt,
-        requested: &PoolAccount,
-    ) -> anyhow::Error {
+    fn open(response: StreamResponse, ext: &StreamResponseExt) -> anyhow::Error {
         // `ok == true` is not a refusal at all — building an `Open` from it would
         // mint an evidence-carrying refusal with `ok == true`, violating invariant
         // 3. `validate` already rejects `(ok: true, error: Some)` as
@@ -1195,10 +1187,6 @@ impl UpstreamRefused {
                 kind: Kind::Open {
                     error,
                     response: Box::new(response),
-                    accepted_pools: ext
-                        .declines_pool(requested)
-                        .then(|| ext.payment_pools.clone())
-                        .flatten(),
                 },
             }),
             None => anyhow::anyhow!(
@@ -1249,7 +1237,6 @@ impl UpstreamRefused {
             kind: Kind::Open {
                 error,
                 response: Box::new(response),
-                accepted_pools: None,
             },
         }
     }
@@ -1309,22 +1296,6 @@ impl UpstreamRefused {
         match &self.kind {
             Kind::Open { response, .. } => Some(response.as_ref()),
             Kind::MidStream { .. } => None,
-        }
-    }
-
-    /// The payment pools the node accepts, when it refused the request's
-    /// `payment_pool` as `Declined` and listed them (ADR 005 § Payment pool
-    /// routing). `None` for any other refusal. The list is unsigned: a wrong
-    /// one costs the requester one more refusal.
-    #[must_use]
-    pub fn accepted_pools(&self) -> Option<&[PoolAccount]> {
-        match &self.kind {
-            Kind::Open {
-                error: StreamError::Declined,
-                accepted_pools: Some(pools),
-                ..
-            } => Some(pools),
-            Kind::Open { .. } | Kind::MidStream { .. } => None,
         }
     }
 }

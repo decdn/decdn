@@ -12,10 +12,9 @@
 //! A fetch pays through one contract at a time, because its acquire loop gates
 //! every lane on one pool deposit. [`PoolPasses`] runs one pass for each
 //! contract that at least one node is routed to, in the client's preference
-//! order. A node that refuses a contract as `Declined` names the contracts it
-//! accepts. The fetch tries that node once more, in the pass of the first
-//! listed contract the client can pay through. A node gets one such retry in a
-//! fetch, so a node that refuses every pass cannot keep the fetch running.
+//! order. A node answers its blob status whatever contract the open names, so
+//! its hint decides its pass, and a node that refuses at admission leaves the
+//! fetch as for any `Declined`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -113,18 +112,6 @@ impl PoolRoute {
         let listed = listed(hint);
         self.order.iter().copied().find(|d| listed.contains(d))
     }
-
-    /// The contract a node that refused `refused` as `Declined` is tried
-    /// again on: the first contract of the route, other than `refused`, that
-    /// the node's `accepted` list names. `None` when it names none.
-    #[must_use]
-    pub fn retry(&self, refused: Deployment, accepted: &[PoolAccount]) -> Option<Deployment> {
-        let listed = listed(accepted);
-        self.order
-            .iter()
-            .copied()
-            .find(|&d| d != refused && listed.contains(&d))
-    }
 }
 
 /// The EVM deployments `accounts` names. An account in another namespace, or
@@ -152,17 +139,6 @@ struct PassState {
     /// Each node seen in a pass of another contract, by provider, with the
     /// contract it is routed to.
     routed: HashMap<Address, Deployment>,
-    /// Each node that refused a contract and named one the client can pay
-    /// through, by provider, with that contract.
-    retry: HashMap<Address, Deployment>,
-    /// The nodes that already took their one retry, or refused with no
-    /// contract left to retry on.
-    retried: HashSet<Address>,
-    /// Each node a pass pays, by provider, with that pass's contract, until
-    /// the node refuses it.
-    admitted: HashMap<Address, Deployment>,
-    /// Each node, by provider, with each contract it refused.
-    refused: HashSet<(Address, Deployment)>,
 }
 
 impl PoolPasses {
@@ -208,85 +184,36 @@ impl PoolPasses {
     }
 
     /// Whether the pass on `pass` pays the node at `provider`, whose
-    /// discovery answer gave `hint`. It does when the node is routed to `pass`, or when
-    /// the node refused another contract and `pass` is its retry. A node
-    /// routed to another contract is kept for that contract's pass. A node
-    /// routed to no contract of the route, or that refused `pass`, is never
-    /// paid in it.
+    /// discovery answer gave `hint`: whether the node is routed to `pass`. A
+    /// node routed to another contract is kept for that contract's pass. A
+    /// node routed to no contract of the route is never paid.
     pub fn admits(
         &self,
         pass: Deployment,
         provider: Address,
         hint: Option<&[PoolAccount]>,
     ) -> bool {
-        let mut state = self.lock();
-        if state.refused.contains(&(provider, pass)) {
-            return false;
-        }
-        if state.admitted.get(&provider) == Some(&pass) {
-            return true;
-        }
-        if state.retry.get(&provider) == Some(&pass) {
-            state.retry.remove(&provider);
-            state.retried.insert(provider);
-            state.admitted.insert(provider, pass);
-            return true;
-        }
-        if state.retried.contains(&provider) {
-            return false;
-        }
         match self.route.choose(hint) {
-            Some(chosen) if chosen == pass => {
-                state.admitted.insert(provider, pass);
-                true
-            }
+            Some(chosen) if chosen == pass => true,
             Some(chosen) => {
-                state.routed.insert(provider, chosen);
+                self.lock().routed.insert(provider, chosen);
                 false
             }
             None => false,
         }
     }
 
-    /// Record that the node at `provider` refused the contract `refused` as
-    /// `Declined` and named `accepted`. The node gets one retry, in the pass
-    /// of the first contract of the route that `accepted` names and whose
-    /// pass has not started. A node that already took its retry gets none.
-    pub fn declined(&self, refused: Deployment, provider: Address, accepted: &[PoolAccount]) {
-        let mut state = self.lock();
-        state.admitted.remove(&provider);
-        state.refused.insert((provider, refused));
-        if state.retried.contains(&provider) {
-            return;
-        }
-        state.routed.remove(&provider);
-        let listed = listed(accepted);
-        let retry = self
-            .route
-            .order
-            .iter()
-            .copied()
-            .find(|d| *d != refused && listed.contains(d) && !state.started.contains(d));
-        match retry {
-            Some(deployment) => {
-                state.retry.insert(provider, deployment);
-            }
-            None => {
-                state.retried.insert(provider);
-            }
-        }
-    }
-
     /// The contract of the next pass: the first contract of the route whose
-    /// pass has not started and that a node is routed to or retried on.
-    /// `None` when no such contract is left.
+    /// pass has not started and that a node is routed to. `None` when no such
+    /// contract is left.
     #[must_use]
     pub fn next(&self) -> Option<Deployment> {
         let state = self.lock();
-        self.route.order.iter().copied().find(|d| {
-            !state.started.contains(d)
-                && (state.routed.values().any(|r| r == d) || state.retry.values().any(|r| r == d))
-        })
+        self.route
+            .order
+            .iter()
+            .copied()
+            .find(|d| !state.started.contains(d) && state.routed.values().any(|r| r == d))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PassState> {

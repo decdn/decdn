@@ -165,15 +165,6 @@ impl OpenedStream {
         self.answered_at
     }
 
-    /// Whether the node refused the request's `payment_pool` itself: a
-    /// `Declined` whose `payment_pools` hint leaves that pool out
-    /// ([`StreamResponseExt::declines_pool`]). Such an answer says nothing
-    /// about the blob.
-    #[must_use]
-    pub fn declines_pool(&self) -> bool {
-        !self.resp.body.ok && self.resp_ext.declines_pool(&self.payment_pool)
-    }
-
     /// Whether `ctx` can pay this stream: the request named `ctx`'s pool on
     /// `ctx`'s `PaymentPool` contract and bound `ctx`'s signer, and the node
     /// holds the stream for that lane alone.
@@ -264,11 +255,10 @@ impl OpenedStream {
             hash,
             byte_offset,
             byte_len,
-            payment_pool,
             ..
         } = self;
         let Some(proven) = proven_size.filter(|_| resp.body.ok) else {
-            return Err(UpstreamRefused::open(resp, &resp_ext, &payment_pool));
+            return Err(UpstreamRefused::open(resp, &resp_ext));
         };
         // A quote above the lane's ceiling is refused unpaid.
         rate_ceiling.admit(resp.body.rate_per_mb)?;

@@ -1161,16 +1161,15 @@ async fn a_declined_answer_is_named_in_the_terminal_error() -> anyhow::Result<()
     Ok(())
 }
 
-/// A node that refuses the open's payment pool says nothing about the blob:
-/// it is a serve target, not a decline, and the round keeps the pools it
-/// names as its `payment_pools` hint, so a later pass on one of them pays it
-/// (ADR 005 § Payment pool routing).
+/// A node answers whatever pool the open names, and lists the pools it
+/// accepts: the round keeps that list as the node's `payment_pools` hint, so
+/// the pass on one of them pays it (ADR 005 § Payment pool routing).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_node_that_refuses_the_pool_is_routed_by_its_hint() -> anyhow::Result<()> {
+async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
     use crate::opened::fake_node::{Answer, FakeNode};
     let accepted = vec![decdn_protocol::PoolAccount::eip155(8_453, [0xB1; 20])];
     let node = FakeNode::spawn(
-        Answer::DeclinePool {
+        Answer::MissListing {
             accepted: accepted.clone(),
             rate: 6,
         },
@@ -1195,7 +1194,7 @@ async fn a_node_that_refuses_the_pool_is_routed_by_its_hint() -> anyhow::Result<
         OpenOutcome::NonHolder(candidate, _) => {
             assert_eq!(candidate.payment_pools.as_ref(), Some(&accepted));
         }
-        _ => anyhow::bail!("a node that refuses the pool is a serve target"),
+        _ => anyhow::bail!("a node that misses is a serve target"),
     }
     assert!(stream.is_none());
     let targets = open_and_order(

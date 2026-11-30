@@ -2123,11 +2123,11 @@ async fn open_candidate(
             return Err(OpenDrop::Unreachable);
         }
     };
-    // The open names the buyer's pool. A peer that does not route to it
-    // refuses that pool as `Declined` and says nothing about the blob, so it
-    // is dropped before its answer reads as a miss (ADR 005 § Payment pool
-    // routing).
-    if opened.declines_pool() || !deps.buyer_pool.pays(opened.ext().payment_pools.as_deref()) {
+    // The peer answers whatever pool the open names, and lists the pools it
+    // accepts. A peer whose list does not route it to the buyer pool would
+    // refuse that pool at admission, so it is dropped here (ADR 005 § Payment
+    // pool routing).
+    if !deps.buyer_pool.pays(opened.ext().payment_pools.as_deref()) {
         opened.cancel();
         return Err(OpenDrop::PoolNotAccepted);
     }
