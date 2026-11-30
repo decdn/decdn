@@ -31,7 +31,7 @@
 # `FROM` line below, plus the codename in the `upgrade` comment under it and in
 # `.github/dependabot.yml`. This is the multi-arch index digest, so linux/amd64
 # and linux/arm64 both resolve from it.
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS base
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
 
 # `upgrade` applies the security fixes the pinned base predates. Debian
 # publishes them to trixie-security well before it rebuilds `trixie-slim`,
