@@ -31,7 +31,7 @@ use tokio::sync::{Semaphore, oneshot};
 use crate::load_shed::RequestClass;
 
 /// Bucket upper bounds of `decdn_open_collection_latency_seconds`, per the
-/// registry row in `adr/appendix-observability.md`. One open has a 2.5 s
+/// registry row in `adr/appendix-observability.md`. One open has a 2 s
 /// ceiling (`selection::OPEN_CEILING`), and a round that reaches it lands a
 /// little past it. So a 5 s bucket sits above the ceiling, and a round at
 /// the ceiling does not fall into `+Inf`.

@@ -5,13 +5,14 @@
 //! A discovery open is a `cdn/client/v1` stream that stops after its signed
 //! answer ([`crate::discovery_open`]): it carries the node's quote, its proven
 //! size of the blob, and its coverage, and costs the node nothing before the
-//! first voucher. Every answer is verified before it can influence the order
-//! (ADR 005 § Signer binding). A streamed round returns at the first verified holder and
-//! keeps its pending opens as a tail, so a holder that answers later joins the
-//! running fetch (`LateOpens`). The holders' streams stay open in
-//! [`ResolvedTargets`], so the fetch adopts the winner's stream with no second
-//! round trip and cancels the rest. The answers' samples are harvested into
-//! the peer store off the fetch's critical path (`spawn_harvest`).
+//! first voucher. Every answer is verified before it counts (ADR 005 § Signer
+//! binding), and the client decides each answer as it arrives. A round
+//! returns at the first verified holder that serves the span and keeps its
+//! pending opens as a tail, so a holder that answers later joins the running
+//! fetch (`LateOpens`). The served holders' streams stay open in
+//! [`ResolvedTargets`], so the fetch pays on the winner's stream with no second
+//! round trip and cancels the rest. The fetch files each answer's path RTT in
+//! the peer store once its lanes have run (`ResolvedTargets::answers`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -195,69 +196,39 @@ fn log_timestamp_rejected(cand: &NodeCandidate, err: &anyhow::Error) {
     }
 }
 
-/// How long a round keeps collecting answers after the first verified holder
-/// answers. A holder that answers later is about 125 ms farther away, still
-/// connecting, or still waiting for hole punching to select a direct path (an
-/// open waits up to 500 ms for one after its answer), and would not lead the
-/// order. One slow connect would otherwise hold the whole round for up to the
-/// open timeout.
-const SETTLE_AFTER_HOLDER: Duration = Duration::from_millis(250);
-
-/// Run `opens` concurrently and collect their outcomes until every open has
-/// answered or the round's deadline passes. The first outcome `is_holder`
-/// accepts sets the deadline `grace` later. With `cold_grace` set and no
-/// holder yet, the first outcome `is_answer` accepts sets it `cold_grace`
-/// later, and a holder inside that window still ends the round `grace` after
-/// it. Returns the collected outcomes, in answer order, and the opens still
-/// pending. A zero `grace` returns at the first holder with every outcome
-/// already ready: `timeout_at` polls the stream before it checks the deadline.
-/// With no holder and no `cold_grace`, the round waits for every open and the
-/// tail is empty.
-async fn settle_opens<T, F>(
+/// Run `opens` concurrently until the first outcome `is_lane` accepts: an
+/// answer the fetch pays on at once. Returns every outcome ready by then, in
+/// answer order, the opens that finished at the same instant included, and
+/// the opens still pending. With no such outcome, every open runs to its end
+/// and the tail is empty.
+async fn until_first_lane<T, F>(
     opens: impl IntoIterator<Item = F>,
-    grace: Duration,
-    cold_grace: Option<Duration>,
-    is_holder: impl Fn(&T) -> bool,
-    is_answer: impl Fn(&T) -> bool,
+    is_lane: impl Fn(&T) -> bool,
 ) -> (Vec<T>, futures_util::stream::FuturesUnordered<F>)
 where
     F: std::future::Future<Output = T>,
 {
+    use futures_util::FutureExt as _;
     use futures_util::StreamExt as _;
     let mut pending: futures_util::stream::FuturesUnordered<F> = opens.into_iter().collect();
-    let mut settled = Vec::with_capacity(pending.len());
-    let mut deadline: Option<tokio::time::Instant> = None;
-    let mut holder_seen = false;
-    loop {
-        let next = match deadline {
-            None => pending.next().await,
-            Some(at) => match tokio::time::timeout_at(at, pending.next()).await {
-                Ok(next) => next,
-                Err(_) => break,
-            },
-        };
-        let Some(outcome) = next else { break };
-        let now = tokio::time::Instant::now();
-        if !holder_seen && is_holder(&outcome) {
-            holder_seen = true;
-            let at = now + grace;
-            deadline = Some(deadline.map_or(at, |cold| cold.min(at)));
-        } else if deadline.is_none()
-            && let Some(cold) = cold_grace
-            && is_answer(&outcome)
-        {
-            deadline = Some(now + cold);
+    let mut answered = Vec::with_capacity(pending.len());
+    while let Some(outcome) = pending.next().await {
+        let lane = is_lane(&outcome);
+        answered.push(outcome);
+        if lane {
+            while let Some(Some(outcome)) = pending.next().now_or_never() {
+                answered.push(outcome);
+            }
+            break;
         }
-        settled.push(outcome);
     }
     if !pending.is_empty() {
         tracing::debug!(
             pending = pending.len(),
-            holder = holder_seen,
-            "discovery round settled; the rest continue as its tail"
+            "discovery round has its first lane; the rest continue as its tail"
         );
     }
-    (settled, pending)
+    (answered, pending)
 }
 
 /// Log one discovery open's raw result at `debug`, with the time since the
@@ -319,11 +290,6 @@ pub(crate) enum OpenOutcome {
 }
 
 impl OpenOutcome {
-    /// A verified answer, holder or not.
-    const fn is_answer(&self) -> bool {
-        matches!(self, Self::Holder(..) | Self::NonHolder(..))
-    }
-
     /// The peer-store sample of a verified answer.
     pub(crate) const fn sample(&self) -> Option<Sample> {
         match self {
@@ -339,46 +305,25 @@ impl OpenOutcome {
     }
 }
 
-/// How a discovery round ends once a verified holder answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenRound {
-    /// Return at the first verified holder and keep the pending opens as the
-    /// round's tail (`LateOpens`): the first round of a fetch, whose late
-    /// holders join the running fetch.
-    Stream,
-    /// Collect for `SETTLE_AFTER_HOLDER` after the first verified holder and
-    /// drop the rest: a rediscovery.
-    Settle,
-}
+/// One verified answer's peer-store sample and the connection it came on. The
+/// fetch reads the connection's path RTT again once its lanes have run, and
+/// files that RTT in the peer store ([`ResolvedTargets::answers`]).
+pub(crate) type Answer = (Sample, Option<iroh::endpoint::Connection>);
 
-impl OpenRound {
-    /// How long the round collects after the first verified holder.
-    const fn grace(self) -> Duration {
-        match self {
-            Self::Stream => Duration::ZERO,
-            Self::Settle => SETTLE_AFTER_HOLDER,
-        }
-    }
-
-    /// How long the round collects after its first verified answer while no
-    /// holder has answered. A streamed round then starts on the non-holders
-    /// in hand as pull-through targets (#1911), and a holder that answers
-    /// later joins the running fetch. A settled round waits for every open.
-    const fn cold_grace(self) -> Option<Duration> {
-        match self {
-            Self::Stream => Some(SETTLE_AFTER_HOLDER),
-            Self::Settle => None,
-        }
-    }
-}
-
-/// The opens a streamed round left pending, with what deciding a late answer
-/// needs. A late answer keeps its verified facts (coverage, quote, size), and
-/// its stream is cancelled as it arrives: the fetch has adopted its first
-/// stream by then, and a lane to a late holder opens its own with pull-through.
+/// The opens a round left pending, with what deciding a late answer needs.
+/// The fetch decides each late answer as it arrives: a late answer keeps its
+/// verified facts (coverage, quote, size), and its stream is cancelled at
+/// once. A discovery stream asks for the fetch's first leg, which the winner
+/// already serves, so a late holder's lane opens the range the fetch gives it.
 pub(crate) struct LateOpens {
-    /// The pending opens, each yielding its classified outcome.
-    pub(crate) tail: std::pin::Pin<Box<dyn futures_util::Stream<Item = OpenOutcome> + Send>>,
+    /// The pending opens, each yielding its classified outcome and the
+    /// connection it answered on.
+    pub(crate) tail: std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = (OpenOutcome, Option<iroh::endpoint::Connection>)>
+                + Send,
+        >,
+    >,
     /// The lowest RTT among the holders the round returned.
     pub(crate) best_holder_rtt_ms: f64,
     /// The fetch's proxy-warming knobs.
@@ -418,14 +363,12 @@ impl std::fmt::Debug for OpenSpec<'_> {
     }
 }
 
-/// How a resolve discovers: where it records its marks, how its round ends,
-/// the blob size the caller already knows, and what each open sends.
+/// How a resolve discovers: where it records its marks, the blob size the
+/// caller already knows, and what each open sends.
 #[derive(Clone, Copy)]
 pub struct OpenOpts<'a> {
     /// Where the round reports its start; `None` reports nothing.
     pub marks: Option<&'a dyn FetchMarks>,
-    /// How the round ends.
-    pub round: OpenRound,
     /// A size of the blob an earlier fetch proved or verified: the fetch's
     /// first size when no answer proves one. A pinned node is not opened for
     /// it. A declared size (a bundle manifest's) is never one.
@@ -438,14 +381,13 @@ impl std::fmt::Debug for OpenOpts<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenOpts")
             .field("marks", &self.marks.is_some())
-            .field("round", &self.round)
             .field("known_size", &self.known_size)
             .field("spec", &self.spec)
             .finish()
     }
 }
 
-/// A streamed round's [`LateOpens`], taken once by whoever adopts them.
+/// A round's [`LateOpens`], taken once by whoever adopts them.
 #[derive(Default)]
 pub(crate) struct LateSlot(std::sync::Mutex<Option<LateOpens>>);
 
@@ -529,10 +471,10 @@ struct OpenTally {
     /// via its own origin. Always collected, because the second role does not
     /// depend on warming being on.
     non_holders: Vec<discovery::WarmingCandidate>,
-    /// One sample for each verified responder, harvested into the peer store
-    /// off the critical path (`spawn_harvest`, called from
-    /// `discover_provider`).
-    samples: Vec<Sample>,
+    /// One sample for each verified responder, with the connection it
+    /// answered on: the fetch files it in the peer store once its lanes have
+    /// run.
+    answers: Vec<Answer>,
     /// The ways a candidate drops out, counted separately: the terminal error
     /// has to name the one that actually happened. A wrong
     /// `capacity_bond_address` or `chain_id` makes EVERY honest node fail
@@ -546,25 +488,25 @@ struct OpenTally {
 }
 
 impl OpenTally {
-    fn of(asked: usize, outcomes: Vec<OpenOutcome>) -> Self {
+    fn of(asked: usize, outcomes: Vec<(OpenOutcome, Option<iroh::endpoint::Connection>)>) -> Self {
         let mut tally = Self {
             holders: Vec::new(),
             non_holders: Vec::new(),
-            samples: Vec::new(),
+            answers: Vec::new(),
             dropouts: Dropouts {
                 asked,
                 ..Dropouts::default()
             },
         };
-        for outcome in outcomes {
+        for (outcome, conn) in outcomes {
             let d = &mut tally.dropouts;
             match outcome {
                 OpenOutcome::Holder(holder, sample) => {
-                    tally.samples.push(sample);
+                    tally.answers.push((sample, conn));
                     tally.holders.push(holder);
                 }
                 OpenOutcome::NonHolder(candidate, sample) => {
-                    tally.samples.push(sample);
+                    tally.answers.push((sample, conn));
                     tally.non_holders.push(candidate);
                 }
                 OpenOutcome::Unreachable => d.unreachable += 1,
@@ -791,14 +733,16 @@ pub(crate) fn classify_open(
 /// every provider (ADR 003), so there is no per-provider "already funded"
 /// distinction to prefer.
 ///
-/// The round ends `SETTLE_AFTER_HOLDER` after the first verified holder
-/// answers, or when every open has answered. A holder the cutoff drops stays
-/// reachable through the fetch's later discovery. The returned holders'
-/// streams stay open in [`ResolvedTargets`]; a streamed round's later answers
-/// cancel theirs (`LateOpens`).
+/// The client decides each answer as it arrives. The round returns at the
+/// first verified holder that serves the span: the fetch pays on that
+/// holder's stream at once. The answers ready by then come with it, and the
+/// opens still pending become the round's tail (`LateOpens`), whose answers
+/// join the running fetch as they arrive. With no holder that serves the span,
+/// every open runs to its end. The returned holders' streams stay open in
+/// [`ResolvedTargets`]; a late answer's stream is cancelled as it arrives.
 ///
 /// The order is `failover_order`'s: proxy-warming candidates first when
-/// warming engages, then the holders by `holder_rank`; or, when no candidate
+/// warming engages, then the holders in answer order; or, when no candidate
 /// holds the blob, the reachable non-holders nearest RTT first as
 /// pull-through serve targets.
 #[allow(clippy::too_many_arguments)]
@@ -809,12 +753,11 @@ pub async fn open_and_order(
     spec: OpenSpec<'_>,
     warming: ProxyWarmingParams,
     stream_domain: &alloy::sol_types::Eip712Domain,
-    round: OpenRound,
 ) -> anyhow::Result<ResolvedTargets> {
     // Open concurrently in one task. Each open is bounded by its own timeout
-    // and stamps its own timestamp, verifies and classifies its own answer,
-    // so the round ends only on a verified holder. Each open owns its
-    // inputs, so a streamed round's pending opens outlive this call.
+    // and stamps its own timestamp, verifies and classifies its own answer.
+    // Each open owns its inputs, so the round's pending opens outlive this
+    // call.
     let started = std::time::Instant::now();
     let opens = candidates.iter().cloned().map(|cand| {
         let relay = relay_hint.cloned();
@@ -833,36 +776,31 @@ pub async fn open_and_order(
             };
             let res = open_candidate(&cand, relay, spec, &stream_domain, hash, false).await;
             log_open_result(&cand, &res, started);
+            let conn = res.as_ref().ok().map(OpenedStream::connection);
             let (outcome, opened) = classify_open(&cand, res, max_rate_per_mb);
-            (cand.node_id, outcome, opened)
+            (cand.node_id, outcome, opened, conn)
         }
     });
-    // The round settles on a holder that serves the span, whose stream the
-    // fetch can adopt. A partial holder that does not cover the span is an
-    // answer: it opens the cold window, as a non-holder does.
-    let (answers, tail) = settle_opens(
-        opens,
-        round.grace(),
-        round.cold_grace(),
-        |(_, _, stream)| stream.is_some(),
-        |(_, outcome, _)| outcome.is_answer(),
-    )
-    .await;
+    // The round's first lane is a holder that serves the span: the fetch
+    // pays on its stream. A partial holder that does not cover the span is a
+    // holder with no stream, and a non-holder holds nothing, so neither ends
+    // the round.
+    let (answers, tail) = until_first_lane(opens, |(_, _, stream, _)| stream.is_some()).await;
 
     let mut opened = HashMap::new();
-    let outcomes: Vec<OpenOutcome> = answers
+    let outcomes: Vec<_> = answers
         .into_iter()
-        .map(|(node_id, outcome, stream)| {
+        .map(|(node_id, outcome, stream, conn)| {
             if let Some(stream) = stream {
                 opened.insert(node_id, stream);
             }
-            outcome
+            (outcome, conn)
         })
         .collect();
     let OpenTally {
         holders,
         non_holders,
-        samples,
+        answers,
         dropouts,
     } = OpenTally::of(candidates.len(), outcomes);
 
@@ -878,9 +816,9 @@ pub async fn open_and_order(
         // No cache holder, but reachable non-holders can serve via pull-through.
         // Log why the fetch is talking to nodes that answered `NotFound`.
         tracing::info!(
-            "no node that has answered holds the blob in cache; starting on {} reachable \
-             bonded non-holder(s) as pull-through serve targets — a node serves an authorized \
-             miss from its own origin (#1911), and a holder that answers later joins the fetch",
+            "no asked node holds the blob in cache; starting on {} reachable bonded \
+             non-holder(s) as pull-through serve targets: a node serves an authorized miss \
+             from its own origin (#1911)",
             non_holders.len()
         );
     }
@@ -896,8 +834,9 @@ pub async fn open_and_order(
         )
         .filter_map(|(node_id, hint)| hint.map(|hint| (node_id, hint.clone())))
         .collect();
-    let late = late_slot(round, tail, &holders, warming);
-    let ordered = failover_order(holders, &non_holders, warming);
+    let late = late_slot(tail, &holders, warming);
+    let samples = answers.iter().map(|(sample, _)| *sample).collect();
+    let ordered = failover_order(&holders, &non_holders, warming);
     if let Some((node_id, proxy_rtt, best_holder_rtt)) = ordered.warming_lead {
         tracing::info!(
             "proxy-warming: routing through nearer non-holder {node_id} ({proxy_rtt:.1}ms) \
@@ -909,6 +848,7 @@ pub async fn open_and_order(
         candidates: ordered.order,
         coverage_by_node: ordered.coverage_by_node,
         samples,
+        answers,
         pinned: false,
         size_hint,
         late,
@@ -917,51 +857,56 @@ pub async fn open_and_order(
     })
 }
 
-/// A streamed round's pending opens as its [`LateSlot`], with the best RTT
-/// among the `holders` it returned. Empty for a settled round or an empty
-/// tail. A late answer's stream is cancelled as it arrives, and its outcome
-/// keeps the verified facts.
+/// A round's pending opens as its [`LateSlot`], with the best RTT among the
+/// `holders` it returned. Empty for an empty tail. A late answer's stream is
+/// cancelled as it arrives, and its outcome keeps the verified facts.
 fn late_slot<F>(
-    round: OpenRound,
     tail: futures_util::stream::FuturesUnordered<F>,
     holders: &[discovery::DiscoveredHolder],
     warming: ProxyWarmingParams,
 ) -> LateSlot
 where
-    F: std::future::Future<Output = (PublicKey, OpenOutcome, Option<OpenedStream>)>
-        + Send
+    F: std::future::Future<
+            Output = (
+                PublicKey,
+                OpenOutcome,
+                Option<OpenedStream>,
+                Option<iroh::endpoint::Connection>,
+            ),
+        > + Send
         + 'static,
 {
     use futures_util::StreamExt as _;
     let empty = tail.is_empty();
-    let outcomes = tail.map(|(_, outcome, stream)| {
+    let outcomes = tail.map(|(_, outcome, stream, conn)| {
         if let Some(stream) = stream {
             stream.cancel();
         }
-        outcome
+        (outcome, conn)
     });
-    late_stream_slot(round, empty, outcomes, holders, warming)
+    late_stream_slot(empty, outcomes, holders, warming)
 }
 
-/// The [`LateSlot`] of a streamed round's pending `tail`; `empty` says the
-/// tail holds nothing.
+/// The [`LateSlot`] of a round's pending `tail`; `empty` says the tail holds
+/// nothing.
 ///
 /// A task drives the tail from here on, so its requests keep running and
 /// timing while the fetch builds its lanes before anything reads it. Their
 /// answers wait in a channel. The task stops when the tail stream is dropped,
 /// so no request outlives the fetch that adopted it.
 fn late_stream_slot<S>(
-    round: OpenRound,
     empty: bool,
     tail: S,
     holders: &[discovery::DiscoveredHolder],
     warming: ProxyWarmingParams,
 ) -> LateSlot
 where
-    S: futures_util::Stream<Item = OpenOutcome> + Send + 'static,
+    S: futures_util::Stream<Item = (OpenOutcome, Option<iroh::endpoint::Connection>)>
+        + Send
+        + 'static,
 {
     use futures_util::StreamExt as _;
-    if round != OpenRound::Stream || empty {
+    if empty {
         return LateSlot::default();
     }
     let best_holder_rtt_ms = holders
@@ -995,50 +940,14 @@ fn nearest_size_hint(holders: &[discovery::DiscoveredHolder]) -> Option<crate::P
         .and_then(|h| h.total_bytes)
 }
 
-/// The width of the RTT bands [`holder_rank`] compares holders in. Two holders
-/// in one band are near enough that the cheaper quote, then the wider
-/// coverage, decides between them.
-pub(crate) const RANK_RTT_BAND_MS: f64 = 20.0;
-
-/// The rank key of one holder; the lower key leads the failover order. The
-/// key compares, in turn:
-///
-/// 1. the holder's RTT band, its RTT in whole [`RANK_RTT_BAND_MS`] steps, so a
-///    holder in a nearer band always leads;
-/// 2. its signed quote (`rate_per_mb`), so within a band the cheaper holder
-///    leads;
-/// 3. its coverage, the number of discovery blocks it holds, wider first, so
-///    within a band and a quote the holder that can serve more of the blob
-///    leads;
-/// 4. its exact RTT.
-///
-/// A quote above the fetch's `--max-rate-per-mb` never reaches the order
-/// ([`OpenOutcome::OverCeiling`]).
-pub(crate) fn holder_rank(
-    holder: &discovery::DiscoveredHolder,
-) -> (u64, u64, std::cmp::Reverse<usize>, f64) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "an RTT is finite and non-negative, and an RTT band past u64 saturates"
-    )]
-    let band = (holder.rtt_ms / RANK_RTT_BAND_MS).floor() as u64;
-    (
-        band,
-        holder.rate_per_mb,
-        std::cmp::Reverse(holder.coverage.covered_blocks().count()),
-        holder.rtt_ms,
-    )
-}
-
 /// The ordered provider-failover list plus, when a proxy leads it, that proxy's
 /// identity for the operator log line. Split from [`open_and_order`] as a pure
 /// function so the ordering is unit-tested without live opens.
 pub(crate) struct FailoverOrder {
     /// The candidates to try in turn: proxy-warming non-holders first (nearest
-    /// RTT first) when warming engages, then the holders by [`holder_rank`] —
-    /// or, when no holder answered, the reachable non-holders nearest RTT
-    /// first as pull-through serve targets (#1911).
+    /// RTT first) when warming engages, then the holders in answer order, or,
+    /// when no holder answered, the reachable non-holders nearest RTT first as
+    /// pull-through serve targets (#1911).
     pub(crate) order: Vec<NodeCandidate>,
     /// `Some((proxy_node_id, proxy_rtt_ms, best_holder_rtt_ms))` when a warming
     /// proxy is prepended; `None` when the list is just the holders.
@@ -1056,8 +965,10 @@ pub(crate) struct FailoverOrder {
 /// the verified `holders` and the `non_holders` — asked bonded nodes that
 /// answered a signed `NotFound`.
 ///
-/// The holders form the backbone, ranked by [`holder_rank`] (RTT band, then
-/// quote, then coverage) — and, absent proxy warming, the whole list. When
+/// The holders form the backbone, in the order they answered, and, absent
+/// proxy warming, the whole list. Nothing ranks them here: the acquire loop
+/// gives a free lane to the nearest waiting holder, and a holder that answers
+/// first is already the nearer one in most cases. When
 /// warming is enabled and the best holder is distant, the non-holders that
 /// beat it by the margin are PREPENDED nearest first, so the request routes
 /// through the nearest one (it serves via window-paced pull-through and
@@ -1075,7 +986,7 @@ pub(crate) struct FailoverOrder {
 /// or off. `warming_lead` and `coverage_by_node` are both empty here, since no
 /// holder answered.
 pub(crate) fn failover_order(
-    mut holders: Vec<discovery::DiscoveredHolder>,
+    holders: &[discovery::DiscoveredHolder],
     non_holders: &[discovery::WarmingCandidate],
     warming: ProxyWarmingParams,
 ) -> FailoverOrder {
@@ -1101,15 +1012,7 @@ pub(crate) fn failover_order(
             coverage_by_node: HashMap::new(),
         };
     }
-    holders.sort_by(|a, b| {
-        let (a, b) = (holder_rank(a), holder_rank(b));
-        a.0.cmp(&b.0)
-            .then(a.1.cmp(&b.1))
-            .then(a.2.cmp(&b.2))
-            .then(a.3.total_cmp(&b.3))
-    });
-    // Captured before `holders` is consumed into `order` below — each
-    // holder's coverage, for the multi-source lane builder (#1506).
+    // Each holder's coverage, for the multi-source lane builder (#1506).
     let coverage_by_node: HashMap<PublicKey, decdn_protocol::Coverage> = holders
         .iter()
         .map(|h| (h.candidate.node_id, h.coverage.clone()))
@@ -1205,27 +1108,21 @@ async fn discover_provider(
             let stream_dom =
                 capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
             mark_round_start();
-            let targets = open_and_order(
+            // The fetch files the answers' stats once its lanes have run
+            // ([`ResolvedTargets::answers`]). It never files identity, which
+            // refreshes only on a real registry read: an `upsert_identity` here
+            // would "confirm" identity against the store itself, reset
+            // `identity_seen_at_secs`, and keep the 24h refresh horizon from
+            // ever expiring.
+            return open_and_order(
                 &selected,
                 relay_hint,
                 hash,
                 open.spec,
                 opts.proxy_warming,
                 &stream_dom,
-                open.round,
             )
-            .await?;
-            // Stats-only harvest, never identity — identity refreshes ONLY on a
-            // real registry read (same reasoning as the `Bootstrap::Cached`
-            // path): re-`upsert_identity` here would "confirm" identity against
-            // the store itself, reset `identity_seen_at_secs`, and keep the 24h
-            // refresh horizon from ever expiring.
-            drop(spawn_harvest(
-                &site.data_dir,
-                Vec::new(),
-                targets.samples.clone(),
-            ));
-            return Ok(targets);
+            .await;
         }
     }
     let bootstrap = discovery::bootstrap_nodes(
@@ -1261,20 +1158,11 @@ async fn discover_provider(
     let stream_dom =
         capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
     mark_round_start();
-    let targets = open_and_order(
-        &selected,
-        relay_hint,
-        hash,
-        open.spec,
-        opts.proxy_warming,
-        &stream_dom,
-        open.round,
-    )
-    .await?;
     // Identity is harvested ONLY against a live registry read, and
     // `resolve_bootstrap` already does that: on a `Bootstrap::Live` read it
-    // upserts+prunes identity for every returned node. So the harvest here
-    // writes stats only and never identity. Two reasons:
+    // upserts+prunes identity for every returned node. So the fetch files the
+    // answers' stats only, once its lanes have run
+    // ([`ResolvedTargets::answers`]), and never identity. Two reasons:
     //   - On the `Bootstrap::Cached` outage path the returned peer set (`all`) IS
     //     the store's own surviving identities; re-`upsert_identity`-ing them would
     //     "confirm" identity against the store itself and reset
@@ -1283,16 +1171,15 @@ async fn discover_provider(
     //     `identity_prunable` while outages recur.
     //   - On the live path it would be a redundant second identity write over
     //     what `resolve_bootstrap` already wrote.
-    // The answers' stats are harvested on both paths.
-    //
-    // Off the fetch's critical path: the handle is intentionally dropped,
-    // never awaited here (tests await it directly for determinism).
-    drop(spawn_harvest(
-        &site.data_dir,
-        Vec::new(),
-        targets.samples.clone(),
-    ));
-    Ok(targets)
+    open_and_order(
+        &selected,
+        relay_hint,
+        hash,
+        open.spec,
+        opts.proxy_warming,
+        &stream_dom,
+    )
+    .await
 }
 
 /// Build an open-less [`ResolvedTargets`] straight from the peer store: rank
@@ -1338,6 +1225,7 @@ fn store_fast_path(
         candidates,
         coverage_by_node: HashMap::new(),
         samples: Vec::new(),
+        answers: Vec::new(),
         pinned: false,
         size_hint: None,
         late: LateSlot::default(),
@@ -1529,6 +1417,7 @@ pub fn holders_or_none(
                 candidates: Vec::new(),
                 coverage_by_node: HashMap::new(),
                 samples: Vec::new(),
+                answers: Vec::new(),
                 pinned: false,
                 size_hint: None,
                 late: LateSlot::default(),
@@ -1551,8 +1440,13 @@ pub struct ResolvedTargets {
     /// holder.
     pub(crate) coverage_by_node: HashMap<PublicKey, decdn_protocol::Coverage>,
     /// `(node_id, rtt_ms, rate_per_mb)` for each node whose answer verified
-    /// this fetch — harvested into the peer store.
+    /// in this round, the RTT read as the answer arrived.
     pub(crate) samples: Vec<Sample>,
+    /// Each verified answer's sample with the connection it came on. The
+    /// fetch reads each connection's path RTT again once its lanes have run,
+    /// and files that RTT in the peer store, so a lane's traffic has had time
+    /// to select the direct path (`LaneSources::file_answers`).
+    pub(crate) answers: Vec<Answer>,
     /// The one candidate is the `--node-id` the user pinned. It counts as a
     /// holder, as a node that answers `ok` does.
     pub(crate) pinned: bool,
@@ -1563,12 +1457,11 @@ pub struct ResolvedTargets {
     /// rediscovery), when no holder stated it, or when a pinned `--node-id`'s
     /// open failed or was refused.
     pub(crate) size_hint: Option<crate::ProvenSize>,
-    /// The opens a streamed round left pending ([`OpenRound::Stream`]).
-    /// Empty on every other path.
+    /// The opens a discovery round left pending. Empty on every other path.
     pub(crate) late: LateSlot,
-    /// The holders' streams the round left open, keyed by node: the fetch
-    /// adopts the winner's and cancels the rest. Empty when no holder
-    /// answered, and on the fast path.
+    /// The streams of the holders that served the span, keyed by node: the
+    /// fetch pays on the winner's and cancels the rest. Empty when no holder
+    /// served the span, and on the fast path.
     pub(crate) opened: OpenedSlot,
     /// Each answering node's `payment_pools` hint, keyed by `node_id`: the
     /// `PaymentPool` contracts it accepts. A node with no entry gave no hint,
@@ -1657,6 +1550,7 @@ pub(crate) fn pinned_targets(node_id: PublicKey, provider: Address) -> ResolvedT
         coverage_by_node: HashMap::new(),
         // A pinned fetch harvests no peer-store sample.
         samples: Vec::new(),
+        answers: Vec::new(),
         pinned: true,
         size_hint: None,
         late: LateSlot::default(),
@@ -1671,8 +1565,8 @@ pub(crate) fn pinned_targets(node_id: PublicKey, provider: Address) -> ResolvedT
 /// its node's registry entry), in failover order. The acquire loop stripes
 /// across them; a set that goes stale is refreshed by a later discovery with
 /// [`DiscoveryOptions::rediscover`] forced, which reads the registry rather
-/// than the peer store. `open` says where the round's start is recorded, how
-/// the round ends, and what each open sends.
+/// than the peer store. `open` says where the round's start is recorded and
+/// what each open sends.
 ///
 /// # Errors
 ///
@@ -1785,8 +1679,7 @@ pub(crate) fn pinned_target(
 /// fetch's size, and its stream is the first leg's, which the fetch adopts.
 /// An open that fails, that does not verify, or that the node refuses leaves
 /// the size to the lane's own open: the node stays the fetch's only holder
-/// either way. The open waits for no direct path beyond the grace every
-/// discovery open takes.
+/// either way.
 pub(crate) async fn open_pinned(
     chain: &ChainConfig,
     relay: Option<RelayUrl>,

@@ -86,8 +86,8 @@ use crate::session::{ChainConfig, DepositPolicy, DiscoveryOptions, PaymentPoolCh
 use crate::stop::Halted;
 use crate::stream_cap::LaneStreamCap;
 use crate::targets::{
-    OpenOpts, OpenRound, OpenSpec, ResolvedTargets, holders_or_none, identity_fresh_candidates,
-    now_secs, open_and_order, open_pinned, pinned_targets,
+    OpenOpts, OpenSpec, ResolvedTargets, holders_or_none, identity_fresh_candidates, now_secs,
+    open_and_order, open_pinned, pinned_targets,
 };
 use crate::{
     Connections, CredentialSlot, DownloadTarget, Downloader, FundingNeeded, LaneLedgers,
@@ -1702,7 +1702,6 @@ impl<P: Provider + Clone> PullCtx<P> {
             Selection::Pinned(pinned) => {
                 let open = OpenOpts {
                     marks: None,
-                    round: OpenRound::Stream,
                     known_size: None,
                     spec,
                 };
@@ -1716,17 +1715,10 @@ impl<P: Provider + Clone> PullCtx<P> {
                 .await)
             }
             Selection::Registry(registry) => {
-                // With one pool, the entry's round streams: its fetch starts
-                // at the first verified holder, and the holders that answer
-                // later join it. With several pools, the round settles first,
-                // so an entry whose holders all take another pool sees each
-                // of them, and leaves the entry to that pool's pass
-                // ([`Self::acquire_entry`]).
-                let round = if self.passes.route().order().len() > 1 {
-                    OpenRound::Settle
-                } else {
-                    OpenRound::Stream
-                };
+                // The entry's fetch starts at the first verified holder that
+                // serves the entry, and the holders that answer later join it.
+                // An entry whose answered holders all take another pool is
+                // left to that pool's pass ([`Self::acquire_entry`]).
                 let candidates = registry.entry_candidates(&self.site);
                 let targets = open_and_order(
                     &candidates,
@@ -1735,7 +1727,6 @@ impl<P: Provider + Clone> PullCtx<P> {
                     spec,
                     self.discovery.proxy_warming,
                     &self.stream_dom,
-                    round,
                 )
                 .await?;
                 self.record_rates(&targets.samples);

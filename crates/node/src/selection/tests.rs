@@ -61,7 +61,7 @@ fn outer_pull_deadline_exceeds_what_every_candidate_can_actually_cost() {
 // `node_pull_stall_window_sec = 20` (both `DEFAULT_*` in decdn-common, which this
 // crate does not depend on — hence the literals). Pinned because the worst-case client
 // wait is a user-visible number RESTATED IN PROSE elsewhere. At defaults:
-// (5 + 20 + 20) × 3 + (2.5 + 4 × 8) = 169.5 s, where the slack is one `OPEN_CEILING` plus
+// (5 + 20 + 20) × 3 + (2 + 4 × 8) = 169 s, where the slack is one `OPEN_CEILING` plus
 // `MAX_LOOKUP_ROUNDS` rounds of `DEFAULT_ROUND_TIMEOUT` (#1145 review).
 //
 // The sites that restate it, so the next person to move it can find them all — this list
@@ -73,12 +73,12 @@ fn outer_pull_deadline_exceeds_what_every_candidate_can_actually_cost() {
 //   - `cli::commands::config` (the DEFAULT_CONFIG template)
 //   - `.config/nextest.toml` (the per-test cap's comment)
 #[test]
-fn outer_pull_deadline_at_defaults_is_169_5s() {
+fn outer_pull_deadline_at_defaults_is_169s() {
     let outer = outer_pull_deadline(Duration::from_secs(20), Duration::from_secs(20));
     assert_eq!(
         outer,
-        Duration::from_millis(169_500),
-        "(5s + 20s + 20s) × 3 + (2.5s + 4 × 8s)"
+        Duration::from_secs(169),
+        "(5s + 20s + 20s) × 3 + (2s + 4 × 8s)"
     );
 }
 

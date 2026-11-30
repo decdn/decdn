@@ -111,6 +111,11 @@ async fn only_the_answering_lane_keeps_its_permit() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No holder answered with a stream open.
+fn no_stream() -> std::collections::HashSet<iroh::PublicKey> {
+    std::collections::HashSet::new()
+}
+
 /// Two nodes of one operator yield one holder: the nearer one by rank.
 #[test]
 fn one_operator_yields_one_holder_the_nearer_by_rank() {
@@ -125,6 +130,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         candidates: vec![near.clone(), far],
         coverage_by_node: std::collections::HashMap::new(),
         samples: Vec::new(),
+        answers: Vec::new(),
         pinned: false,
         size_hint: None,
         late: crate::targets::LateSlot::default(),
@@ -132,7 +138,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         pool_hints: std::collections::HashMap::new(),
     };
     let mut nodes = std::collections::HashMap::new();
-    let holders = holders_from(&targets, &mut nodes);
+    let holders = holders_from(&targets, &no_stream(), &mut nodes);
     assert_eq!(holders.len(), 1, "one holder per operator");
     assert!(
         holders.iter().all(|h| !h.discovered_holder),
@@ -149,7 +155,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
 fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
     let (targets, a, b) = crate::targets::tests_support::two_holder_targets();
     let mut nodes = std::collections::HashMap::new();
-    let holders = holders_from(&targets, &mut nodes);
+    let holders = holders_from(&targets, &no_stream(), &mut nodes);
     assert_eq!(holders.len(), 2);
     assert!(
         holders
@@ -169,30 +175,69 @@ fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
     assert!(holders.iter().all(|h| h.discovered_holder));
 }
 
-/// A holder the order ranks ahead of a nearer one (a cheaper quote in the
-/// same RTT band) starts first: its RTT is the floor of every later holder's.
+/// Holders carry their measured RTT, with no upfront ranking. A discovered
+/// holder that answered with a stream open starts before every discovered
+/// holder with none, so the fetch pays first on the stream it holds; a node
+/// with no measured coverage (a warming proxy) keeps its RTT.
 #[test]
-fn holders_start_in_failover_order() {
+fn a_holder_with_a_stream_starts_first() {
     let node = |seed: u8| crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
         eth_address: Address::repeat_byte(seed),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
-    let (cheap, near) = (node(1), node(2));
+    let (served, partial, proxy) = (node(1), node(2), node(3));
+    let covered = decdn_protocol::Coverage::full(4);
     let targets = crate::targets::ResolvedTargets {
-        samples: vec![(cheap.node_id, 15.0, 1), (near.node_id, 5.0, 9)],
-        candidates: vec![cheap, near],
-        coverage_by_node: std::collections::HashMap::new(),
+        samples: vec![
+            (served.node_id, 15.0, 1),
+            (partial.node_id, 5.0, 9),
+            (proxy.node_id, 2.0, 9),
+        ],
+        candidates: vec![proxy.clone(), partial.clone(), served.clone()],
+        coverage_by_node: std::collections::HashMap::from([
+            (served.node_id, covered.clone()),
+            (partial.node_id, covered),
+        ]),
+        answers: Vec::new(),
         pinned: false,
         size_hint: None,
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
     };
-    let holders = holders_from(&targets, &mut std::collections::HashMap::new());
-    let rtts: Vec<f64> = holders.iter().map(|h| h.rtt_ms).collect();
-    assert_eq!(rtts, vec![15.0, 15.0]);
+    let rtt_of = |holders: &[crate::Holder], who: &crate::discovery::NodeCandidate| {
+        holders
+            .iter()
+            .find(|h| h.provider == who.eth_address)
+            .map(|h| h.rtt_ms)
+    };
+    let holders = holders_from(
+        &targets,
+        &no_stream(),
+        &mut std::collections::HashMap::new(),
+    );
+    assert_eq!(
+        rtt_of(&holders, &partial),
+        Some(5.0),
+        "measured RTT, no rank"
+    );
+    assert_eq!(rtt_of(&holders, &served), Some(15.0));
+
+    let with_stream = std::collections::HashSet::from([served.node_id]);
+    let holders = holders_from(
+        &targets,
+        &with_stream,
+        &mut std::collections::HashMap::new(),
+    );
+    let (served_rtt, partial_rtt) = (rtt_of(&holders, &served), rtt_of(&holders, &partial));
+    assert_eq!(served_rtt, Some(15.0));
+    assert!(
+        partial_rtt.zip(served_rtt).is_some_and(|(p, s)| p > s),
+        "the holder with no stream starts after the one with a stream"
+    );
+    assert_eq!(rtt_of(&holders, &proxy), Some(2.0), "a proxy keeps its RTT");
 }
 
 fn warming(enabled: bool) -> crate::session::ProxyWarmingParams {
@@ -324,6 +369,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
         samples: vec![(n.node_id, 1.0, 4)],
         candidates: vec![n],
         coverage_by_node: std::collections::HashMap::new(),
+        answers: Vec::new(),
         pinned: false,
         size_hint: None,
         late: crate::targets::LateSlot::default(),
@@ -331,8 +377,8 @@ fn a_rediscovery_refreshes_an_operators_node() {
         pool_hints: std::collections::HashMap::new(),
     };
     let mut nodes = std::collections::HashMap::new();
-    holders_from(&targets(node(1)), &mut nodes);
-    holders_from(&targets(node(2)), &mut nodes);
+    holders_from(&targets(node(1)), &no_stream(), &mut nodes);
+    holders_from(&targets(node(2)), &no_stream(), &mut nodes);
     assert_eq!(
         nodes.get(&Address::repeat_byte(0xAA)).map(|n| n.node_id),
         Some(node(2).node_id)
@@ -343,7 +389,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
 async fn claim_of(targets: &crate::targets::ResolvedTargets) -> anyhow::Result<(u64, usize)> {
     let opens = std::sync::atomic::AtomicUsize::new(0);
     let mut nodes = std::collections::HashMap::new();
-    let holders = holders_from(targets, &mut nodes);
+    let holders = holders_from(targets, &no_stream(), &mut nodes);
     let claim = super::first_claim_or_open(targets.size_hint, holders, |holders| {
         opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         async move {
@@ -393,13 +439,13 @@ fn a_pinned_node_is_a_discovered_holder() {
     targets.coverage_by_node.clear();
     let mut nodes = std::collections::HashMap::new();
     assert!(
-        holders_from(&targets, &mut nodes)
+        holders_from(&targets, &no_stream(), &mut nodes)
             .iter()
             .all(|h| !h.discovered_holder)
     );
     targets.pinned = true;
     assert!(
-        holders_from(&targets, &mut nodes)
+        holders_from(&targets, &no_stream(), &mut nodes)
             .iter()
             .all(|h| h.discovered_holder)
     );
@@ -805,6 +851,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
         candidates: vec![on_a.clone(), on_b.clone(), no_hint.clone()],
         coverage_by_node: HashMap::new(),
         samples: Vec::new(),
+        answers: Vec::new(),
         pinned: false,
         size_hint: None,
         late: crate::targets::LateSlot::default(),
@@ -1083,7 +1130,6 @@ async fn discover_on<'a>(
     fx: &'a LaneFixture,
     nodes: &[&crate::opened::fake_node::FakeNode],
     hash: [u8; 32],
-    round: crate::targets::OpenRound,
     first_leg: super::FirstLeg,
 ) -> anyhow::Result<crate::targets::ResolvedTargets> {
     let ctx = sources.discovery_ctx().await?;
@@ -1104,7 +1150,6 @@ async fn discover_on<'a>(
         },
         warming(false),
         &fx.stream_dom,
-        round,
     )
     .await
 }
@@ -1141,15 +1186,7 @@ async fn the_first_claim_adopts_the_winners_stream_with_no_second_open() -> anyh
         fx.stream_dom.clone(),
     )
     .await?;
-    let targets = discover_on(
-        &sources,
-        &fx,
-        &[&node],
-        hash,
-        crate::targets::OpenRound::Stream,
-        super::FirstLeg::Whole,
-    )
-    .await?;
+    let targets = discover_on(&sources, &fx, &[&node], hash, super::FirstLeg::Whole).await?;
     let holders = sources.holders_from(&targets);
     let health = std::sync::Arc::new(crate::PeerHealth::default());
     let claim = sources
@@ -1176,10 +1213,38 @@ async fn the_first_claim_adopts_the_winners_stream_with_no_second_open() -> anyh
     Ok(())
 }
 
-/// A streamed fetch's first claim adopts the winner's stream and cancels
-/// every other: the loser's node sees its stream reset, and its connection
-/// stays open in the command's map. Within one RTT band the cheaper quote
-/// wins.
+/// The two serving nodes, the one whose lane the first claim parked (the
+/// winner) first. Whichever answered first, or the nearer of two that
+/// answered together, wins; its quote plays no part.
+fn winner_first<'n, P>(
+    sources: &super::LaneSources<'_, P>,
+    a: &'n crate::opened::fake_node::FakeNode,
+    b: &'n crate::opened::fake_node::FakeNode,
+) -> anyhow::Result<(
+    &'n crate::opened::fake_node::FakeNode,
+    &'n crate::opened::fake_node::FakeNode,
+)>
+where
+    P: alloy::providers::Provider + Clone,
+{
+    let parked = |n: &crate::opened::fake_node::FakeNode| {
+        sources
+            .parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&n.operator_address())
+    };
+    match (parked(a), parked(b)) {
+        (true, false) => Ok((a, b)),
+        (false, true) => Ok((b, a)),
+        _ => anyhow::bail!("exactly one lane is parked"),
+    }
+}
+
+/// A streamed fetch's first claim pays on the stream of the holder that
+/// answered first, whatever it quotes, and cancels every other: the loser's
+/// node sees its stream reset, and its connection stays open in the
+/// command's map.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn losers_are_cancelled_with_their_connections_kept() -> anyhow::Result<()> {
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
@@ -1209,36 +1274,28 @@ async fn losers_are_cancelled_with_their_connections_kept() -> anyhow::Result<()
         fx.stream_dom.clone(),
     )
     .await?;
-    let targets = discover_on(
-        &sources,
-        &fx,
-        &[&dear, &cheap],
-        hash,
-        crate::targets::OpenRound::Settle,
-        leg,
-    )
-    .await?;
-    anyhow::ensure!(
-        targets.candidates.first().map(|c| c.eth_address) == Some(cheap.operator_address()),
-        "the cheaper holder in the same RTT band leads"
-    );
+    let targets = discover_on(&sources, &fx, &[&dear, &cheap], hash, leg).await?;
     let holders = sources.holders_from(&targets);
     let health = std::sync::Arc::new(crate::PeerHealth::default());
     sources
         .first_claim(hash, holders, leg, &health, &minute_stop())
         .await?;
-    anyhow::ensure!(Seen::count(&cheap.seen.opens) == 1, "no second open");
+    let (winner, loser) = winner_first(&sources, &cheap, &dear)?;
+    anyhow::ensure!(Seen::count(&winner.seen.opens) == 1, "no second open");
     anyhow::ensure!(
-        Seen::count(&cheap.seen.resets) == 0,
+        Seen::count(&winner.seen.resets) == 0,
         "the winner is adopted"
     );
     eventually("the loser's stream reset", || {
-        Seen::count(&dear.seen.resets) == 1
+        Seen::count(&loser.seen.resets) == 1
     })
     .await?;
-    anyhow::ensure!(dear.connections_open(), "the loser's connection stays open");
     anyhow::ensure!(
-        fx.connections.get_or_dial(&dear.addr).await?.is_pinned(),
+        loser.connections_open(),
+        "the loser's connection stays open"
+    );
+    anyhow::ensure!(
+        fx.connections.get_or_dial(&loser.addr).await?.is_pinned(),
         "the loser's connection stays pinned in the map"
     );
     drop(sources);
@@ -1246,10 +1303,10 @@ async fn losers_are_cancelled_with_their_connections_kept() -> anyhow::Result<()
     Ok(())
 }
 
-/// A download with two holders adopts the winner's whole-blob stream as its
-/// first leg, with no second open, and resets the other: the claim keeps
-/// both holders for the drive and parks the winner's lane with its primed
-/// pull.
+/// A download with two holders pays on the whole-blob stream of the holder
+/// that answered first as its first leg, with no second open, and resets the
+/// other: the claim keeps every holder it was given for the drive and parks
+/// the winner's lane with its primed pull.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multi_holder_download_adopts_the_winners_stream() -> anyhow::Result<()> {
     use crate::SourceProvider as _;
@@ -1271,11 +1328,11 @@ async fn a_multi_holder_download_adopts_the_winners_stream() -> anyhow::Result<(
         &fx,
         &[&dear, &cheap],
         hash,
-        crate::targets::OpenRound::Settle,
         super::FirstLeg::Whole,
     )
     .await?;
     let holders = sources.holders_from(&targets);
+    let given = holders.len();
     let health = std::sync::Arc::new(crate::PeerHealth::default());
     let claim = sources
         .first_claim(
@@ -1286,19 +1343,23 @@ async fn a_multi_holder_download_adopts_the_winners_stream() -> anyhow::Result<(
             &minute_stop(),
         )
         .await?;
+    let (winner, loser) = winner_first(&sources, &cheap, &dear)?;
     anyhow::ensure!(claim.total_bytes.get() == u64::try_from(blob.len())?);
-    anyhow::ensure!(claim.holders.len() == 2, "both holders stay for the drive");
-    anyhow::ensure!(Seen::count(&cheap.seen.opens) == 1, "no second open");
     anyhow::ensure!(
-        Seen::count(&cheap.seen.resets) == 0,
+        claim.holders.len() == given,
+        "every holder stays for the drive"
+    );
+    anyhow::ensure!(Seen::count(&winner.seen.opens) == 1, "no second open");
+    anyhow::ensure!(
+        Seen::count(&winner.seen.resets) == 0,
         "the winner is adopted"
     );
     eventually("the loser's stream reset", || {
-        Seen::count(&dear.seen.resets) == 1
+        Seen::count(&loser.seen.resets) == 1
     })
     .await?;
     anyhow::ensure!(
-        sources.built(cheap.operator_address()).is_some(),
+        sources.built(winner.operator_address()).is_some(),
         "the winner's lane is parked with the primed pull"
     );
     drop(sources);
@@ -1358,18 +1419,12 @@ async fn a_leg_quoted_above_the_first_quote_is_refused_unpaid_and_fails_over() -
         fx.stream_dom.clone(),
     )
     .await?;
-    let targets = discover_on(
-        &sources,
-        &fx,
-        &[&honest, &raiser],
-        hash,
-        crate::targets::OpenRound::Settle,
-        super::FirstLeg::Whole,
-    )
-    .await?;
+    // The raiser answers alone, so it wins; the honest node is the holder the
+    // fetch fails over to.
+    let targets = discover_on(&sources, &fx, &[&raiser], hash, super::FirstLeg::Whole).await?;
     let holders = sources.holders_from(&targets);
     let health = std::sync::Arc::new(crate::PeerHealth::default());
-    let claim = sources
+    let mut claim = sources
         .first_claim(
             hash,
             holders,
@@ -1380,7 +1435,10 @@ async fn a_leg_quoted_above_the_first_quote_is_refused_unpaid_and_fails_over() -
         .await?;
     let lane = sources
         .built(raiser.operator_address())
-        .ok_or_else(|| anyhow::anyhow!("the cheaper quote wins, and its lane is parked"))?;
+        .ok_or_else(|| anyhow::anyhow!("the first answer wins, and its lane is parked"))?;
+    let other = discover_on(&sources, &fx, &[&honest], hash, super::FirstLeg::Whole).await?;
+    crate::targets::cancel_all(other.opened.take());
+    claim.holders.extend(sources.holders_from(&other));
     anyhow::ensure!(lane.source.inner().rate_ceiling().bound() == Some(5));
 
     // The lane's next leg: the node now quotes 50.
@@ -1441,15 +1499,7 @@ async fn a_size_lookup_takes_the_answers_size_with_no_lane() -> anyhow::Result<(
         fx.stream_dom.clone(),
     )
     .await?;
-    let targets = discover_on(
-        &sources,
-        &fx,
-        &[&node],
-        hash,
-        crate::targets::OpenRound::Stream,
-        super::FirstLeg::Size,
-    )
-    .await?;
+    let targets = discover_on(&sources, &fx, &[&node], hash, super::FirstLeg::Size).await?;
     let holders = sources.holders_from(&targets);
     let health = std::sync::Arc::new(crate::PeerHealth::default());
     let claim = sources
@@ -1488,7 +1538,10 @@ async fn a_late_holder_joins_with_its_answered_coverage() -> anyhow::Result<()> 
         .late
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(crate::targets::LateOpens {
-        tail: Box::pin(futures_util::stream::iter(vec![late_holder(6, 100.0)])),
+        tail: Box::pin(futures_util::stream::iter(vec![(
+            late_holder(6, 100.0),
+            None,
+        )])),
         best_holder_rtt_ms: 200.0,
         warming: warming(true),
     });
@@ -1529,6 +1582,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
         candidates: vec![candidate.clone()],
         coverage_by_node: std::collections::HashMap::new(),
         samples: vec![(candidate.node_id, 10.0, 7)],
+        answers: Vec::new(),
         pinned: false,
         size_hint: None,
         late: crate::targets::LateSlot::default(),

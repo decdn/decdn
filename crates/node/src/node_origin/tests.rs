@@ -1200,6 +1200,42 @@ fn assigned_origins_take_the_providers_only_from_the_directory() {
     );
 }
 
+/// The first answer that served the span leads the pull, even when the score
+/// would rank it last; the score orders only the answers behind it. With no
+/// served answer, the score orders every answer.
+#[test]
+fn the_first_served_answer_leads_and_the_score_orders_the_rest() {
+    let ids = |order: &[Candidate]| order.iter().map(|c| c.node_id[0]).collect::<Vec<_>>();
+    // Answer order: 1, 2 (served, far), 3. Lower RTT scores better.
+    let answers = || {
+        vec![
+            candidate(1, 80, None),
+            candidate(2, 400, Some(4096)),
+            candidate(3, 10, Some(4096)),
+        ]
+    };
+    let by_score = ids(&super::rank(answers()));
+    assert_eq!(
+        by_score.last(),
+        Some(&2),
+        "the score ranks the far node last"
+    );
+
+    let order = super::lead_then_rank(answers(), |c| c.node_id == [2; 32]);
+    assert_eq!(order.first().map(|c| c.node_id[0]), Some(2));
+    let rest = ids(order.get(1..).unwrap_or_default());
+    assert_eq!(
+        rest,
+        by_score
+            .into_iter()
+            .filter(|&id| id != 2)
+            .collect::<Vec<_>>()
+    );
+
+    let order = super::lead_then_rank(answers(), |_| false);
+    assert_eq!(ids(&order), ids(&super::rank(answers())));
+}
+
 /// The cold tail joins only when no holder is usable, nearest first, and the
 /// ids it returns are the targets it appended.
 #[test]
