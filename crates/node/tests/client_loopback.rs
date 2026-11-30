@@ -8278,59 +8278,6 @@ async fn unseating_the_attesting_origin_mid_stream_terminates_the_delivery() -> 
     Ok(())
 }
 
-/// ADR 011 §On Blacklist Event. A pool funded by a blacklisted origin is
-/// refused `Declined` for `origin_denied`, including on a CACHE MISS, which is
-/// the path a late gate misses: every miss arm returns a plain `NotFound`
-/// before a gate placed after it runs.
-///
-/// `NotFound` is the one answer that must never be given here: it tells the
-/// client to retry elsewhere and pay again, when every node will refuse it.
-#[tokio::test(flavor = "multi_thread")]
-async fn blacklisted_funder_is_refused_on_a_cache_miss() -> anyhow::Result<()> {
-    let cache_dir = tempfile::tempdir()?;
-    let cache = CacheEngine::open(cache_dir.path(), vec![], 16).await?;
-    let (store, signer, deposit) = seeded_store()?;
-    let funder = signer.address();
-    let deny = Arc::new(decdn_node::content_deny::ContentDenylist::new(
-        &content_with_origins(&[funder]),
-    ));
-
-    let (target, server_eth, server_ep, server_task, metrics) =
-        spawn_handler_server_with_deny(cache, store, deny, funder).await?;
-
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let ctx = pool_context(&client_ep, signer, deposit);
-    let err = stream_fetch(
-        &client_ep,
-        target,
-        &ctx,
-        &stream_domain(),
-        server_eth.address(),
-        [0x5a; 32], // never cached — the miss path
-        0,
-        now_us(),
-        Duration::from_secs(10),
-    )
-    .await
-    .err()
-    .ok_or_else(|| anyhow::anyhow!("a blacklisted funder must be refused"))?;
-    anyhow::ensure!(
-        err.to_string().contains("Declined"),
-        "error should surface Declined, not NotFound: {err}"
-    );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    anyhow::ensure!(
-        metric_line_present(
-            &metrics.encode()?,
-            "decdn_serve_stream_rejected_origin_denied_total 1"
-        ),
-        "the compliance gauge must count a miss-path refusal too"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
 /// A blob the node withdrew (an operator evict) is refused `Declined` at the
 /// open (reason `Withdrawn`), distinct from a never-had-it `NotFound`.
 #[tokio::test(flavor = "multi_thread")]
@@ -8400,7 +8347,6 @@ async fn client_binding_address_mismatch_resets() -> anyhow::Result<()> {
             ethereum_address: claimed_addr,
             binding_signature: sign_binding_for(&attacker, client_node_id)?,
         }),
-        pull_through: true,
         ..Default::default()
     };
     let req = StreamRequest {
@@ -8557,7 +8503,6 @@ async fn the_timestamp_gate_precedes_every_signed_refusal() -> anyhow::Result<()
     let client_node_id = B256::from(*client_sk.public().as_bytes());
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
     let ext = StreamRequestExt {
-        pull_through: false,
         ..binding_ext(&PrivateKeySigner::random(), client_node_id)?
     };
     let request_at = |timestamp_us| StreamRequest {
@@ -8884,7 +8829,6 @@ async fn client_capability_signed_by_a_non_owner_registers_no_lane() -> anyhow::
             expiry: forged.capability.expiry,
             owner_signature: forged.signature.as_bytes().to_vec(),
         }),
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -8969,7 +8913,6 @@ fn binding_ext(
             ethereum_address: signer.address().into(),
             binding_signature: sign_binding_for(signer, client_node_id)?,
         }),
-        pull_through: true,
         ..Default::default()
     })
 }
@@ -9550,713 +9493,6 @@ async fn register_lane_is_idempotent_and_preserves_watermark() -> anyhow::Result
     Ok(())
 }
 
-// ===========================================================================
-// Node-to-node cache-miss pull-through authorization gate (#831)
-//
-// The miss-hook that triggers a *paid* upstream pull must fire only for a
-// request that PROVES it signs for a known lane on the named pool — pool ids are public
-// on-chain, so existence cannot authorize spend. A `CountingOrigin` (returns
-// NotFound but counts every fetch) stands in for the paid `NodeOrigin`, so a
-// test can distinguish "the gate blocked the pull" (0 fetches) from "the pull
-// was attempted" (>=1 fetch) even though both cases return NotFound to the
-// client.
-// ===========================================================================
-
-/// An origin that counts how many times it was asked and always reports the blob
-/// absent. As the last origin in the chain it models the paid network pull
-/// without spending: a nonzero count means the miss-hook reached the (paid)
-/// pull, which the authorization gate must prevent for unauthorized requests.
-#[derive(Debug)]
-struct CountingOrigin {
-    hits: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl decdn_cache::Origin for CountingOrigin {
-    fn fetch(
-        &self,
-        _hash: decdn_cache::Hash,
-        _max_bytes: u64,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<decdn_cache::origin::OriginFetch, decdn_cache::OriginPullError>,
-                > + Send
-                + '_,
-        >,
-    > {
-        self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { Ok(decdn_cache::origin::OriginFetch::NotFound) })
-    }
-
-    fn kind(&self) -> decdn_cache::OriginKind {
-        decdn_cache::OriginKind::Peer
-    }
-}
-
-/// The pull-through gate authorizes ONLY a request whose bound signer holds a
-/// known lane on the named pool: an unbound request and a validly-bound request
-/// from another signer must NOT reach the paid pull (the counting origin stays
-/// at 0), while the lane signer's bound request does. All three return `NotFound` to the
-/// client (the stand-in origin has nothing); the security property is whether
-/// the paid pull was attempted at all.
-#[tokio::test(flavor = "multi_thread")]
-async fn pull_through_gate_authorizes_only_lane_signer() -> anyhow::Result<()> {
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cache_tmp = tempfile::tempdir()?;
-    let cache = CacheEngine::open(
-        cache_tmp.path(),
-        vec![Arc::new(CountingOrigin {
-            hits: Arc::clone(&hits),
-        }) as Arc<dyn decdn_cache::Origin>],
-        16,
-    )
-    .await?;
-
-    // Pool owned by `owner`; this is the only identity authorized to pull.
-    let (store, owner, _deposit) = seeded_store()?;
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-    // Arm pull-through, as the runtime does when the feature is enabled.
-    let handler = build_handler_full_configured(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store,
-        RATE_PER_MB,
-        &loopback_domains(),
-        16,
-        |deps| deps.pull_through = Some(std::time::Duration::from_secs(10)),
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-
-    // A hash the node does not have → a miss that would trigger the pull.
-    let miss_hash = [0xEEu8; 32];
-    let req = StreamRequest {
-        hash: miss_hash,
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-
-    // 1) Unbound request: no binding → not authorized → pull NOT attempted.
-    let (c1, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let _ = raw_request(&c1, target.clone(), &req, None).await?;
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 0,
-        "an unbound request must NOT trigger a paid pull"
-    );
-    shutdown([], [&c1]).await?;
-
-    // 2) Bound to the WRONG owner: valid signature, but not the pool's owner
-    //    → not authorized → pull NOT attempted.
-    let intruder_sk = fresh_key();
-    let intruder_node_id = B256::from(*intruder_sk.public().as_bytes());
-    let (c2, _) = local_endpoint(intruder_sk, vec![]).await?;
-    let intruder = PrivateKeySigner::random();
-    let ext_intruder = StreamRequestExt {
-        binding: Some(ClientBinding {
-            ethereum_address: intruder.address().into(),
-            binding_signature: sign_binding_for(&intruder, intruder_node_id)?,
-        }),
-        pull_through: true,
-        ..Default::default()
-    };
-    let _ = raw_request(&c2, target.clone(), &req, Some(&ext_intruder)).await?;
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 0,
-        "a binding for a non-owner address must NOT trigger a paid pull"
-    );
-    shutdown([], [&c2]).await?;
-
-    // 3) Bound to the pool OWNER: authorized → the pull IS attempted (the
-    //    counting origin is reached exactly once).
-    let owner_sk = fresh_key();
-    let owner_node_id = B256::from(*owner_sk.public().as_bytes());
-    let (c3, _) = local_endpoint(owner_sk, vec![]).await?;
-    let ext_owner = StreamRequestExt {
-        binding: Some(ClientBinding {
-            ethereum_address: owner.address().into(),
-            binding_signature: sign_binding_for(&owner, owner_node_id)?,
-        }),
-        pull_through: true,
-        ..Default::default()
-    };
-    let _ = raw_request(&c3, target.clone(), &req, Some(&ext_owner)).await?;
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 1,
-        "the pool owner's bound request MUST trigger the pull exactly once, got {}",
-        hits.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    shutdown([], [&c3]).await?;
-
-    shutdown([server_task], [&server_ep]).await?;
-    Ok(())
-}
-
-/// Build a pull-through-armed handler over a `CountingOrigin` with an ADR 011
-/// origin deny-set wired in, and return the dialable target plus the hit
-/// counter. Shared by the two blacklist-subject tests below, which differ only
-/// in which address is on the deny-set.
-async fn spawn_counting_pull_server_with_deny(
-    store: Arc<dyn PoolStateStore>,
-    denied: &[alloy::primitives::Address],
-    remaining: U256,
-    owner: Address,
-) -> anyhow::Result<(
-    EndpointAddr,
-    Arc<std::sync::atomic::AtomicUsize>,
-    Endpoint,
-    tokio::task::JoinHandle<()>,
-    tempfile::TempDir,
-    Arc<Metrics>,
-)> {
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cache_tmp = tempfile::tempdir()?;
-    let cache = CacheEngine::open(
-        cache_tmp.path(),
-        vec![Arc::new(CountingOrigin {
-            hits: Arc::clone(&hits),
-        }) as Arc<dyn decdn_cache::Origin>],
-        16,
-    )
-    .await?;
-    let deny = Arc::new(decdn_node::content_deny::ContentDenylist::new(
-        &content_with_origins(denied),
-    ));
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-    let handler = build_handler_full_configured(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store,
-        RATE_PER_MB,
-        &loopback_domains(),
-        16,
-        |deps| {
-            deps.pull_through = Some(std::time::Duration::from_secs(10));
-            deps.content_deny = deny;
-            support::set_pool_view(deps, Arc::new(FixedRemainingPoolView { owner, remaining }));
-        },
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-    Ok((target, hits, server_ep, server_task, cache_tmp, metrics))
-}
-
-/// [`spawn_counting_pull_server_with_deny`] with an empty deny-set. `remaining`
-/// is the pool headroom the floor-`M` pull-path gate reads through the stub
-/// pool-view; `owner` is a benign, non-denied funder.
-async fn spawn_counting_pull_server(
-    store: Arc<dyn PoolStateStore>,
-    remaining: U256,
-    owner: Address,
-) -> anyhow::Result<(
-    EndpointAddr,
-    Arc<std::sync::atomic::AtomicUsize>,
-    Endpoint,
-    tokio::task::JoinHandle<()>,
-    tempfile::TempDir,
-    Arc<Metrics>,
-)> {
-    spawn_counting_pull_server_with_deny(store, &[], remaining, owner).await
-}
-
-/// #1519, the headline case: an underfunded pool must not make the node spend.
-///
-/// Every cache-miss fill tier is gated on LANE AUTHORITY (`pull_authorized`)
-/// and none was gated on solvency, so before the pre-spend floor a dust-deposit
-/// pool could name absent hashes, make the node pay its paid upstream for each,
-/// and be refused afterwards by the serve-path gate. The attacker gained nothing —
-/// #1516 closed the free-egress half — but the operator still paid.
-///
-/// `hits == 0` IS the acceptance criterion: the origin was never contacted. The
-/// second counter assertion is what makes the test specific rather than merely
-/// green — a refusal that came from the fill missing (rather than from the floor)
-/// would bump `cache_miss` instead, and `hits == 0` alone cannot tell them apart.
-#[tokio::test(flavor = "multi_thread")]
-async fn underfunded_pool_never_reaches_the_paid_pull() -> anyhow::Result<()> {
-    let window_cost = min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB);
-    let deposit = window_cost.saturating_sub(U256::from(1u64));
-    let signer = Arc::new(PrivateKeySigner::random());
-    let store = Arc::new(MemoryPoolStateStore::new());
-    store.record(&LaneState::hydrate(
-        pool_id(),
-        signer.address(),
-        operator_addr(),
-        deposit,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    let store_dyn: Arc<dyn PoolStateStore> = store.clone();
-    // Pool remaining sits one base unit under the window's cost.
-    let (target, hits, server_ep, server_task, _cache_tmp, metrics) =
-        spawn_counting_pull_server(store_dyn, deposit, signer.address()).await?;
-
-    let client_sk = fresh_key();
-    let client_node_id = B256::from(*client_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    // Bound, so `pull_authorized` would have said yes and the pull WOULD have run.
-    let ext = binding_ext(&signer, client_node_id)?;
-    let req = StreamRequest {
-        hash: [0x19u8; 32], // never cached — a miss that would trigger the pull
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    match raw_request(&client_ep, target, &req, Some(&ext)).await? {
-        (ClientMessage::StreamResponse(resp), resp_ext) => {
-            anyhow::ensure!(!resp.body.ok, "an underfunded miss must be refused");
-            // Bound + known lane → the pre-spend floor gate refuses a proven owner,
-            // so the wire code is `Unfunded`, not the prober-facing `NotFound`.
-            anyhow::ensure!(
-                matches!(
-                    resp_ext.error(),
-                    Some(decdn_protocol::client::StreamError::Unfunded)
-                ),
-                "expected the Unfunded wire code, got {:?}",
-                resp_ext.error()
-            );
-        }
-        other => anyhow::bail!("expected a signed refusal, got {other:?}"),
-    }
-
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 0,
-        "the origin must never be contacted for a pool that cannot pay: {} hits",
-        hits.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    let text = metrics.encode()?;
-    anyhow::ensure!(
-        metric_line_present(
-            &text,
-            "decdn_serve_stream_rejected_insufficient_deposit_total 1"
-        ),
-        "the refusal must be attributed to the deposit floor"
-    );
-    anyhow::ensure!(
-        metric_line_present(&text, "decdn_serve_stream_rejected_cache_miss_total 0"),
-        "the refusal must come from the floor, not from the fill missing"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// The boundary control for #1519, and the reason the floor cannot be quietly
-/// tightened. A pool funded to EXACTLY one credit window clears the floor
-/// (the check is `<`) and must still reach the pull.
-///
-/// Without this, raising the floor — or flipping `<` to `<=` — would break
-/// nothing: `underfunded_pool_never_reaches_the_paid_pull` above only pins
-/// that an *under*-funded pool is stopped. A floor that also stopped funded
-/// pools would turn a cold fetch into a permanent refusal on every node.
-#[tokio::test(flavor = "multi_thread")]
-async fn funded_pool_still_reaches_the_paid_pull() -> anyhow::Result<()> {
-    let window_cost = min_payment(HARNESS_INTERVAL_BYTES, RATE_PER_MB);
-    let signer = Arc::new(PrivateKeySigner::random());
-    let store = Arc::new(MemoryPoolStateStore::new());
-    store.record(&LaneState::hydrate(
-        pool_id(),
-        signer.address(),
-        operator_addr(),
-        window_cost,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    let store_dyn: Arc<dyn PoolStateStore> = store.clone();
-    // Pool remaining exactly equals the window's cost — the funded boundary.
-    let (target, hits, server_ep, server_task, _cache_tmp, metrics) =
-        spawn_counting_pull_server(store_dyn, window_cost, signer.address()).await?;
-
-    let client_sk = fresh_key();
-    let client_node_id = B256::from(*client_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let ext = binding_ext(&signer, client_node_id)?;
-    let req = StreamRequest {
-        hash: [0x1Au8; 32],
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    // `CountingOrigin` has nothing to serve, so the request still ends in a
-    // refusal — but a `cache_miss` one, AFTER the origin was asked. Asserted rather
-    // than discarded: `let _ =` would stay green on a malformed frame or an
-    // unexpected `ok: true`.
-    match raw_request(&client_ep, target, &req, Some(&ext)).await? {
-        (ClientMessage::StreamResponse(resp), _resp_ext) => anyhow::ensure!(
-            !resp.body.ok,
-            "CountingOrigin holds nothing, so this must still end in a refusal"
-        ),
-        other => anyhow::bail!("expected a signed StreamResponse, got {other:?}"),
-    }
-
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 1,
-        "a pool funded to exactly the floor must still reach the pull: {} hits",
-        hits.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    anyhow::ensure!(
-        metric_line_present(
-            &metrics.encode()?,
-            "decdn_serve_stream_rejected_insufficient_deposit_total 0"
-        ),
-        "an exactly-funded pool must not trip the deposit floor"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// The `last_amount` term of the #1519 floor, and the case that actually happens
-/// in production. The two tests above use a fresh lane, so
-/// `deposit.saturating_sub(last_amount)` is never exercised — a mutant that reads
-/// `let headroom = deposit;` passes the entire suite.
-///
-/// A *dust* pool is the adversarial shape; a *spent-out* pool is the common
-/// one. Here the gross deposit is 10 USDC — a million times the floor — while the
-/// remaining headroom is 5, one below it. Gating on the gross deposit would let
-/// this pool drive an origin pull for every absent hash it names, forever,
-/// which is the same drain #1519 closes against a dust pool.
-#[tokio::test(flavor = "multi_thread")]
-async fn spent_out_pool_never_reaches_the_paid_pull() -> anyhow::Result<()> {
-    let client = PrivateKeySigner::random();
-    let store = Arc::new(MemoryPoolStateStore::new());
-    // `last_*` are private (#751), so the spent-down watermark comes from `hydrate`.
-    store.record(&LaneState::hydrate(
-        pool_id(),
-        client.address(),
-        operator_addr(),
-        U256::from(10_000_000u64),
-        u64::MAX,
-        U256::from(9_999_995u64),
-        U256::from(1_048_575_488u64),
-        Some([0x33; 65]),
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    let store_dyn: Arc<dyn PoolStateStore> = store.clone();
-    // Gross deposit 10 USDC, but only 5 remaining after prior redeems — well
-    // below the window cost.
-    let (target, hits, server_ep, server_task, _cache_tmp, metrics) =
-        spawn_counting_pull_server(store_dyn, U256::from(5u64), client.address()).await?;
-
-    let client_sk = fresh_key();
-    let client_node_id = B256::from(*client_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let ext = binding_ext(&Arc::new(client), client_node_id)?;
-    let req = StreamRequest {
-        hash: [0x33u8; 32],
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    let _ = raw_request(&client_ep, target, &req, Some(&ext)).await?;
-
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 0,
-        "a spent-out pool must not reach the origin despite a large gross deposit: {} hits",
-        hits.load(std::sync::atomic::Ordering::SeqCst)
-    );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    anyhow::ensure!(
-        metric_line_present(
-            &metrics.encode()?,
-            "decdn_serve_stream_rejected_insufficient_deposit_total 1"
-        ),
-        "the refusal must be attributed to the deposit floor, not to the fill missing"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// ADR 011 keys compliance on the FUNDER, so a blacklisted funder must not make
-/// this node front upstream USDC even when a perfectly clean delegate key is
-/// doing the signing. The delegate's binding satisfies `pull_authorized` (spend
-/// authority); the serve gate's funder check is the only thing standing
-/// between a sanctioned address and this operator's egress bill.
-#[tokio::test(flavor = "multi_thread")]
-async fn pull_through_refuses_a_blacklisted_funder_behind_a_clean_delegate() -> anyhow::Result<()> {
-    let (store, funder, delegate) = delegate_signer_store()?;
-    let (target, hits, server_ep, server_task, _cache_tmp, _metrics) =
-        spawn_counting_pull_server_with_deny(
-            store,
-            &[funder.address()],
-            U256::MAX,
-            funder.address(),
-        )
-        .await?;
-
-    let delegate_sk = fresh_key();
-    let delegate_node_id = B256::from(*delegate_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(delegate_sk, vec![]).await?;
-    let ext = binding_ext(&delegate, delegate_node_id)?;
-    let req = StreamRequest {
-        hash: [0xB1u8; 32], // never cached — a miss that would trigger the pull
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    let _ = raw_request(&client_ep, target, &req, Some(&ext)).await?;
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 0,
-        "a blacklisted funder must NOT trigger a paid pull, clean delegate or not"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// The mirror image, and the deliberate behaviour change: a CLEAN funder whose
-/// pinned `voucher_signer` happens to be on the deny-set IS authorized to pull.
-/// A takedown sanctions the money, not whichever throwaway key signs the
-/// vouchers, so the signer's deny-set membership is not a compliance event here.
-///
-/// This test fails the moment anyone re-adds an `is_origin_denied` check on the
-/// bound (signer) address — the pre-split check that silently became a signer
-/// check when the funder/signer roles were split. It also pins the agreement
-/// with `dispatch.rs`, whose serve gate is funder-only: without this, the two
-/// paths could drift apart unnoticed, since with `voucher_signer == client` on
-/// every lane that exists today no other test can tell them apart.
-#[tokio::test(flavor = "multi_thread")]
-async fn pull_through_allows_a_clean_funder_with_a_blacklisted_delegate() -> anyhow::Result<()> {
-    let (store, funder, delegate) = delegate_signer_store()?;
-    // The funder (pool owner) is clean; only the delegate signer is on the
-    // deny-set, and the signer's membership is not a compliance event.
-    let (target, hits, server_ep, server_task, _cache_tmp, _metrics) =
-        spawn_counting_pull_server_with_deny(
-            store,
-            &[delegate.address()],
-            U256::MAX,
-            funder.address(),
-        )
-        .await?;
-
-    let delegate_sk = fresh_key();
-    let delegate_node_id = B256::from(*delegate_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(delegate_sk, vec![]).await?;
-    let ext = binding_ext(&delegate, delegate_node_id)?;
-    let req = StreamRequest {
-        hash: [0xB2u8; 32], // never cached — a miss that would trigger the pull
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    let _ = raw_request(&client_ep, target, &req, Some(&ext)).await?;
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 1,
-        "a clean funder's delegated request MUST trigger the pull exactly once, got {}",
-        hits.load(std::sync::atomic::Ordering::SeqCst)
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-// ===========================================================================
-// #859 — handler-level outer-deadline regression. `ClientHandler::try_pull_through`
-// wraps the whole pull in ONE `tokio::time::timeout`. Before #859 that outer
-// deadline was set EQUAL to the per-candidate budget (`node_pull_timeout_sec`),
-// so a pull needing more than one per-candidate budget's wall-clock (e.g.
-// candidate #1 stalls a full budget, then #2 delivers) was cancelled before it
-// could finish. The derived `outer_pull_deadline` (N × each candidate's three
-// sequential stages, + slack) must accommodate it. A single slow origin taking
-// longer than one per-candidate
-// budget models that scenario through the real handler — the layer the bug
-// actually lived in (the NodeOrigin-level fallthrough test cannot, since
-// `NodeOrigin::fetch` has no outer wrapper).
-// ===========================================================================
-
-/// An origin that admits the blob into the engine store after a fixed delay,
-/// as the node-to-node origin does — models a pull whose total wall-clock
-/// exceeds one per-candidate budget (stall-then-fallback).
-#[derive(Debug)]
-struct SlowOrigin {
-    payload: Vec<u8>,
-    delay: Duration,
-    /// The engine this origin fills, set right after the engine opens.
-    engine: Arc<std::sync::OnceLock<CacheEngine>>,
-}
-
-impl decdn_cache::Origin for SlowOrigin {
-    fn fetch(
-        &self,
-        _hash: decdn_cache::Hash,
-        _max_bytes: u64,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<decdn_cache::origin::OriginFetch, decdn_cache::OriginPullError>,
-                > + Send
-                + '_,
-        >,
-    > {
-        let payload = self.payload.clone();
-        let delay = self.delay;
-        Box::pin(async move {
-            tokio::time::sleep(delay).await;
-            let engine = self.engine.get().ok_or_else(|| {
-                decdn_cache::OriginPullError::Permanent(anyhow::anyhow!("engine not set"))
-            })?;
-            engine
-                .insert_blob(payload)
-                .await
-                .map_err(|e| decdn_cache::OriginPullError::Permanent(e.into()))?;
-            Ok(decdn_cache::origin::OriginFetch::AlreadyAdmitted)
-        })
-    }
-
-    fn kind(&self) -> decdn_cache::OriginKind {
-        decdn_cache::OriginKind::Peer
-    }
-}
-
-/// Drive one authorized owner request for a hash served only by a `SlowOrigin`
-/// taking `origin_delay`, with the handler's outer pull-through deadline set to
-/// `outer_deadline`. Returns whether the foreground pull completed and filled the
-/// store (probed via a cloned cache handle after the response settles). Only the
-/// foreground outer-deadline path can fill the store — there is no background warm
-/// (#1610) that could fill it after the fact and mask the broken case.
-async fn pull_through_fills_under_deadline(
-    outer_deadline: Duration,
-    origin_delay: Duration,
-) -> anyhow::Result<bool> {
-    let payload = vec![0x5Au8; 4096];
-    let want = support::register_payload(&payload);
-    let cache_tmp = tempfile::tempdir()?;
-    let engine_slot = Arc::new(std::sync::OnceLock::new());
-    let cache = CacheEngine::open(
-        cache_tmp.path(),
-        vec![Arc::new(SlowOrigin {
-            payload: payload.clone(),
-            delay: origin_delay,
-            engine: Arc::clone(&engine_slot),
-        }) as Arc<dyn decdn_cache::Origin>],
-        16,
-    )
-    .await?;
-    let _ = engine_slot.set(cache.clone());
-    let cache_probe = cache.clone();
-
-    let (store, owner, _deposit) = seeded_store()?;
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-    let handler = build_handler_full_configured(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store,
-        RATE_PER_MB,
-        &loopback_domains(),
-        16,
-        |deps| deps.pull_through = Some(outer_deadline),
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-
-    let req = StreamRequest {
-        hash: *want.as_bytes(),
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    let owner_sk = fresh_key();
-    let owner_node_id = B256::from(*owner_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(owner_sk, vec![]).await?;
-    let ext_owner = StreamRequestExt {
-        binding: Some(ClientBinding {
-            ethereum_address: owner.address().into(),
-            binding_signature: sign_binding_for(&owner, owner_node_id)?,
-        }),
-        pull_through: true,
-        ..Default::default()
-    };
-    // The handler answers only after `try_pull_through` resolves (populate
-    // completes or the outer deadline fires), so the store state is settled by
-    // the time this returns.
-    let _ = raw_request(&client_ep, target, &req, Some(&ext_owner)).await?;
-    shutdown([], [&client_ep]).await?;
-
-    let filled = cache_probe.has(want).await?;
-    shutdown([server_task], [&server_ep]).await?;
-    Ok(filled)
-}
-
-/// #859 regression: a slow pull (1.5s) exceeding one 1s per-candidate budget is
-/// abandoned by an outer deadline equal to that budget (the #859 bug), but
-/// completes under the derived `outer_pull_deadline`. This is the only test in
-/// the suite that fails if the `pull_through` deadline is re-wired to the per-candidate
-/// value (re-introducing #859).
-#[tokio::test(flavor = "multi_thread")]
-async fn pull_through_outer_deadline_accommodates_a_slow_pull() -> anyhow::Result<()> {
-    let per = Duration::from_secs(1);
-    let stall = Duration::from_secs(1);
-    let slow = Duration::from_millis(1500); // > per, well under outer_pull_deadline(per, stall)
-
-    // Buggy wiring (#859): outer == per_candidate cancels the slow pull → store empty.
-    anyhow::ensure!(
-        !pull_through_fills_under_deadline(per, slow).await?,
-        "an outer deadline equal to the per-candidate budget must abandon the slow pull (the #859 bug)"
-    );
-    // Fixed wiring: the derived outer deadline accommodates it → store filled.
-    anyhow::ensure!(
-        pull_through_fills_under_deadline(
-            decdn_node::selection::outer_pull_deadline(per, stall),
-            slow
-        )
-        .await?,
-        "the derived outer deadline must let a pull exceeding one per-candidate budget complete"
-    );
-    Ok(())
-}
-
 /// Build a cache whose local store is EMPTY but whose filesystem origin holds
 /// `payload` as `decdn origin import` publishes it, so a `cdn/client/v1` cache
 /// miss is served through the own-origin spine (`serve_via_backend_origin` and
@@ -10681,7 +9917,7 @@ async fn bound_client_fetch_triggers_reactive_origin_pull_through() -> anyhow::R
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     // `pool_context` signs the binding over the CLIENT's own node id with the
     // pool-owning key, under the handler's binding domain — exactly what
-    // `pull_authorized` checks.
+    // admission checks.
     let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
 
     let got = stream_fetch(
@@ -11147,12 +10383,12 @@ async fn own_origin_absence_is_clean_cache_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #2282: a request that may not make this node spend (here: no client
-/// binding) runs no fill tier and refuses on the `no_lane` path. A remote peer
+/// #2282: a miss on a node with no pull-through wired runs no fill tier and
+/// refuses on the `no_pull_through` path, before any admission. A remote peer
 /// reaches that path at will, so its refusal line is throttled: two misses
-/// from one unbound peer write one line.
+/// from one peer write one line.
 #[tokio::test(flavor = "multi_thread")]
-async fn unbound_miss_refuses_on_a_throttled_no_lane_line() -> anyhow::Result<()> {
+async fn a_miss_with_no_pull_through_refuses_on_a_throttled_line() -> anyhow::Result<()> {
     let spans = support::capture_spans();
     let payload = vec![0x5Au8; 64 * 1024];
     let hash = support::register_payload(&payload);
@@ -11208,7 +10444,7 @@ async fn unbound_miss_refuses_on_a_throttled_no_lane_line() -> anyhow::Result<()
     );
     support::assert_inbound_failures_attributed(&metrics, 2).await?;
     assert_reject_reason(&metrics, 0, 2)?;
-    let line = assert_one_miss_line(&spans, hash, "no_lane", "cache_miss")?;
+    let line = assert_one_miss_line(&spans, hash, "no_pull_through", "cache_miss")?;
     anyhow::ensure!(
         line.get("suppressed").map(String::as_str) == Some("0"),
         "the first line of a window suppresses nothing: {line:?}"
@@ -11218,36 +10454,18 @@ async fn unbound_miss_refuses_on_a_throttled_no_lane_line() -> anyhow::Result<()
     Ok(())
 }
 
-/// What the local fs origin holds for a #2315 mid-request-lane test.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OriginHolds {
-    /// Nothing: the own-origin spine does not serve, the node→node tiers run.
-    Nothing,
-    /// The blob as `decdn origin import` publishes it: the own-origin spine
-    /// serves.
-    Blob,
-}
-
 /// #2315: a sibling stream registers this request's lane after the request
-/// resolved it as unknown. The miss tiers keep the request's one answer: no
-/// fill tier runs, and the refusal is the `no_lane` `NotFound`. The window leg
-/// must not fall through to a false `InternalError` at the size gate, and no
-/// leg may spend origin egress on the request. The own-origin spine answers
-/// before admission, so there the admission's lane read is the one that misses:
-/// it refuses `unknown_lane` at the first proof, before the fill. The lane is
-/// live for the NEXT request: when the origin holds the blob, a second fetch
-/// on the same binding is served.
-async fn lane_registered_mid_request_refuses_on_no_lane(
-    tiers: FaultTiers,
-    holds: OriginHolds,
-) -> anyhow::Result<()> {
-    let spans = support::capture_spans();
+/// resolved it as unknown. The own-origin spine answers before admission, so
+/// the admission's lane read is the one that misses: it refuses `unknown_lane`
+/// at the first proof, before the fill, and no origin egress is spent on the
+/// request. The lane is live for the NEXT request: a second fetch on the same
+/// binding is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn lane_registered_mid_request_skips_the_own_origin_spine() -> anyhow::Result<()> {
     let payload = vec![0x6Du8; 64 * 1024];
     let hash = support::register_payload(&payload);
     let origin_dir = tempfile::tempdir()?;
-    if holds == OriginHolds::Blob {
-        support::seed_origin_object(origin_dir.path(), &payload)?;
-    }
+    support::seed_origin_object(origin_dir.path(), &payload)?;
     let cache_dir = tempfile::tempdir()?;
     let origin = Arc::new(decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?);
     let cache_metrics = Arc::new(CacheMetrics::default());
@@ -11267,7 +10485,7 @@ async fn lane_registered_mid_request_refuses_on_no_lane(
     let signer = Arc::new(PrivateKeySigner::random());
     let deposit = U256::from(10_000_000u64);
     let (target, server_eth_addr, server_ep, server_task, metrics, handler) =
-        spawn_fault_server_with_handler(cache, store, tiers).await?;
+        spawn_fault_server_with_handler(cache, store, FaultTiers::None).await?;
     handler.register_lane_after_next_resolution(
         loopback_deployment(),
         fresh_lane(signer.address(), deposit),
@@ -11290,12 +10508,10 @@ async fn lane_registered_mid_request_refuses_on_no_lane(
         )
     };
 
-    let spine = holds == OriginHolds::Blob;
     match fetch().await {
         Ok(_) => anyhow::bail!("a request whose lane was unknown at resolution must be refused"),
         Err(e) => anyhow::ensure!(
-            format!("{e:#}").contains("NotFound")
-                && (spine || e.to_string().contains("delivery refused")),
+            format!("{e:#}").contains("NotFound"),
             "expected a NotFound refusal, got: {e:#}"
         ),
     }
@@ -11309,51 +10525,24 @@ async fn lane_registered_mid_request_refuses_on_no_lane(
         cache_metrics.origin_fetches.get(),
         cache_metrics.pull_through_bytes.get()
     );
-    if spine {
-        anyhow::ensure!(
-            metric_line_present(
-                &metrics.encode()?,
-                "decdn_serve_stream_rejected_unknown_lane_total 1"
-            ),
-            "the spine's admission must refuse on the unknown-lane arm"
-        );
-    } else {
-        assert_reject_reason(&metrics, 0, 1)?;
-        assert_one_miss_line(&spans, hash, "no_lane", "cache_miss")?;
-    }
+    anyhow::ensure!(
+        metric_line_present(
+            &metrics.encode()?,
+            "decdn_serve_stream_rejected_unknown_lane_total 1"
+        ),
+        "the spine's admission must refuse on the unknown-lane arm"
+    );
 
     // The registered lane is this binding's own: the next request resolves it
     // and is served.
-    if holds != OriginHolds::Nothing {
-        let served = fetch().await?;
-        anyhow::ensure!(
-            served == payload,
-            "the next request must be served the blob"
-        );
-    }
+    let served = fetch().await?;
+    anyhow::ensure!(
+        served == payload,
+        "the next request must be served the blob"
+    );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
     Ok(())
-}
-
-/// #2315, own-origin spine leg: see
-/// [`lane_registered_mid_request_refuses_on_no_lane`].
-#[tokio::test(flavor = "multi_thread")]
-async fn lane_registered_mid_request_skips_the_own_origin_spine() -> anyhow::Result<()> {
-    lane_registered_mid_request_refuses_on_no_lane(FaultTiers::None, OriginHolds::Blob).await
-}
-
-/// #2315, buffered pull-through leg: see
-/// [`lane_registered_mid_request_refuses_on_no_lane`].
-#[tokio::test(flavor = "multi_thread")]
-async fn lane_registered_mid_request_skips_the_buffered_pull() -> anyhow::Result<()> {
-    lane_registered_mid_request_refuses_on_no_lane(FaultTiers::Buffered, OriginHolds::Nothing).await
-}
-
-/// #2315, window leg: see [`lane_registered_mid_request_refuses_on_no_lane`].
-#[tokio::test(flavor = "multi_thread")]
-async fn lane_registered_mid_request_is_not_an_internal_error() -> anyhow::Result<()> {
-    lane_registered_mid_request_refuses_on_no_lane(FaultTiers::Window, OriginHolds::Nothing).await
 }
 
 /// Which node→node fill tiers a fault-test server arms (#1129). The own-origin
@@ -11366,10 +10555,6 @@ enum FaultTiers {
     /// An UNPROVISIONED node→node window origin (a dead peer path that cleanly
     /// misses): exercises a fault surviving a fall-through.
     Window,
-    /// The buffered node→node tier only (`ClientHandlerDeps.pull_through`), no window origin.
-    /// This is the `try_pull_through` path — the one whose `HardFault` no other
-    /// test reaches.
-    Buffered,
 }
 
 /// Spawn a serve handler over `cache` with the given fill tiers armed, returning
@@ -11429,7 +10614,6 @@ async fn spawn_fault_server_with_handler(
                 deps.pull_through_origin =
                     Some(Arc::new(decdn_node::node_origin::NodeOrigin::new()));
             }
-            FaultTiers::Buffered => deps.pull_through = Some(Duration::from_secs(20)),
         },
     )?;
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
@@ -11737,67 +10921,6 @@ async fn own_origin_fault_survives_fallthrough_to_the_window_tier() -> anyhow::R
             && line.get("handshakes").map(String::as_str) == Some("0"),
         "pull-leg miss trail: {line:?}"
     );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// #1129 on the BUFFERED node→node tier (`try_pull_through`). Without this test,
-/// reverting that helper's `HardFault` arm to a clean miss breaks nothing: every
-/// other fault test faults the node's own origin.
-///
-/// This is the tier an unset window provider lands on, and its outcome also has
-/// to compose with the latch at the call site
-/// (`miss_reason(fault_seen || buffered.is_fault())`). The node's only origin is
-/// a peer origin that states no size proof, so the presence read answers
-/// `Absent` and latches nothing: the `buffered.is_fault()` side of that `||` is
-/// exercised nowhere else.
-#[tokio::test(flavor = "multi_thread")]
-async fn buffered_pull_through_hard_fault_is_internal_error() -> anyhow::Result<()> {
-    let spans = support::capture_spans();
-    let payload = vec![0x9Cu8; 64 * 1024];
-    let (cache, hash, origin_hits, _cache_tmp) =
-        empty_cache_with_failing_origin(&payload, decdn_cache::OriginKind::Peer).await?;
-    let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
-        spawn_fault_server(cache, Arc::clone(&store), FaultTiers::Buffered).await?;
-
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
-
-    match stream_fetch(
-        &client_ep,
-        target,
-        &ctx,
-        &stream_domain(),
-        server_eth_addr,
-        *hash.as_bytes(),
-        0,
-        now_us(),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        Ok(_) => anyhow::bail!("a hard origin fault must not deliver"),
-        Err(e) => {
-            let msg = e.to_string();
-            anyhow::ensure!(
-                msg.contains("Declined"),
-                "a buffered-tier hard fault must surface as InternalError, got: {e}"
-            );
-            anyhow::ensure!(
-                !msg.contains("NotFound"),
-                "a buffered-tier hard fault must not report the node as merely empty, got: {e}"
-            );
-        }
-    }
-    anyhow::ensure!(
-        origin_hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
-        "the failing origin should have been consulted by the buffered tier"
-    );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    assert_reject_reason(&metrics, 1, 0)?;
-    assert_one_miss_line(&spans, hash, "buffered_miss", "internal_error")?;
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;
     Ok(())
@@ -14984,7 +14107,6 @@ async fn an_open_on_a_hit_answers_its_quote_size_and_full_coverage() -> anyhow::
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = StreamRequestExt {
-        pull_through: false,
         ..binding_ext(&signer, client_node_id)?
     };
     let req = whole_blob_request(*hash.as_bytes());
@@ -15053,7 +14175,6 @@ async fn an_unpaid_open_leaves_eviction_recency_alone() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = StreamRequestExt {
-        pull_through: false,
         ..binding_ext(&signer, client_node_id)?
     };
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -15144,7 +14265,6 @@ async fn an_open_on_a_partial_answers_by_whether_it_covers_the_span() -> anyhow:
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = StreamRequestExt {
-        pull_through: false,
         ..binding_ext(&PrivateKeySigner::random(), client_node_id)?
     };
 
@@ -15224,7 +14344,6 @@ async fn an_open_on_an_origin_held_blob_answers_full_coverage_and_fills_nothing(
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
     let ext = StreamRequestExt {
-        pull_through: false,
         ..binding_ext(&signer, client_node_id)?
     };
     let req = whole_blob_request(*hash.as_bytes());
@@ -15322,21 +14441,12 @@ async fn a_discovery_open_past_the_end_asks_for_the_whole_blob() -> anyhow::Resu
     Ok(())
 }
 
-/// A miss whose request does not set `pull_through` answers `NotFound` at
-/// once: no pool or signer read and no paid pull. The same miss with the flag
-/// runs the pull-through path, which reads the pool and attempts the pull.
+/// A miss on a node that runs no network miss path answers `NotFound` at once,
+/// with no coverage: no pool or signer read, and no upstream work.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_miss_pulls_through_only_when_the_request_asks() -> anyhow::Result<()> {
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+async fn a_miss_with_no_miss_path_answers_not_found_with_no_pool_read() -> anyhow::Result<()> {
     let cache_tmp = tempfile::tempdir()?;
-    let cache = CacheEngine::open(
-        cache_tmp.path(),
-        vec![Arc::new(CountingOrigin {
-            hits: Arc::clone(&hits),
-        }) as Arc<dyn decdn_cache::Origin>],
-        16,
-    )
-    .await?;
+    let cache = CacheEngine::open(cache_tmp.path(), vec![], 16).await?;
     let (store, signer, _deposit) = seeded_store()?;
     let view = Arc::new(ReadCountingPoolView::new(operator_addr()));
     let server_sk = fresh_key();
@@ -15370,31 +14480,19 @@ async fn a_miss_pulls_through_only_when_the_request_asks() -> anyhow::Result<()>
         .connect(target, ALPN_CLIENT)
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-    let pulling = binding_ext(&signer, client_node_id)?;
-    let asking = StreamRequestExt {
-        pull_through: false,
-        ..pulling.clone()
-    };
+    let ext = binding_ext(&signer, client_node_id)?;
     let req = whole_blob_request([0xE7u8; 32]);
 
-    let (resp, resp_ext) = open_expecting_refusal_with(&conn, &req, Some(&asking)).await?;
+    let (resp, resp_ext) = open_expecting_refusal_with(&conn, &req, Some(&ext)).await?;
     anyhow::ensure!(!resp.body.ok);
     anyhow::ensure!(
         resp_ext.error() == Some(&StreamError::NotFound) && resp_ext.coverage.is_empty(),
-        "a miss without pull-through answers NotFound with no coverage"
+        "a miss with no miss path answers NotFound with no coverage"
     );
     anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) == 0 && view.reads() == 0,
-        "a miss without pull-through does no pool, chain or upstream work"
+        view.reads() == 0,
+        "a miss with no miss path does no pool or chain work"
     );
-
-    let (resp, _) = open_expecting_refusal_with(&conn, &req, Some(&pulling)).await?;
-    anyhow::ensure!(!resp.body.ok, "the stand-in origin holds nothing");
-    anyhow::ensure!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "a miss that pulls through attempts the paid pull"
-    );
-    anyhow::ensure!(view.reads() >= 1, "it reads the pool before the pull");
 
     conn.close(0u32.into(), b"done");
     shutdown([server_task], [&client_ep, &server_ep]).await?;

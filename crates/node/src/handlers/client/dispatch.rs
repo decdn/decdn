@@ -3,10 +3,10 @@
 
 use super::{
     APP_ERR_MALFORMED_MESSAGE, APP_ERR_NO_ERROR, APP_ERR_RATE_LIMITED, APP_IDLE_TIMEOUT, Address,
-    Arc, B256, CHUNK_BYTES, CHUNK_GROUP_BYTES, ClientHandler, Connection, Deployment, FillOutcome,
-    FirstMessage, Hash, LaneId, LaneKey, MissPath, MissRefusal, OwnedSemaphorePermit, PublicKey,
-    RecvStream, Semaphore, SendStream, ServeRejectReason, StreamReadError, StreamRequest, U256,
-    VarInt, read_first_message, reset_stream, verify_binding,
+    Arc, B256, CHUNK_GROUP_BYTES, ClientHandler, Connection, Deployment, FirstMessage, Hash,
+    LaneId, LaneKey, MissPath, MissRefusal, OwnedSemaphorePermit, PublicKey, RecvStream, Semaphore,
+    SendStream, ServeRejectReason, StreamReadError, StreamRequest, U256, VarInt,
+    read_first_message, reset_stream, verify_binding,
 };
 use arc_swap::ArcSwapOption;
 use std::panic::AssertUnwindSafe;
@@ -15,7 +15,7 @@ use tokio::task::{JoinError, JoinSet};
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
 
-use super::admission::{Admission, Admitted, DeferredAdmission, VoucherSeen};
+use super::admission::{DeferredAdmission, VoucherSeen};
 use super::outcome::{ErrEnd, ResetCause, ServeEnd};
 use crate::load_shed::RequestClass;
 use crate::metrics::FirstByteClock;
@@ -327,13 +327,13 @@ impl ClientHandler {
     /// deliver); splitting it would scatter the ADR-005 ordering invariants
     /// across helpers.
     ///
-    /// An open that does no fill work (a hit, a partial that covers the span,
-    /// or the node's own origin with a proven size) answers `ok: true` before
-    /// funding admission, which runs at the payer's first proof
-    /// ([`super::admission`]). A miss answers `NotFound` at once unless the
-    /// request sets `pull_through`; one that sets it runs the funding gates,
-    /// then the fill tiers. The stream holds its blob against capacity
-    /// eviction (`InUse`) from admission to its end.
+    /// Every open answers before funding admission, which runs at the payer's
+    /// first proof ([`super::admission`]): a hit, a partial that covers the
+    /// span, the node's own origin with a proven size, and a miss that answers
+    /// with its upstream's proven size. A miss runs the network miss path only
+    /// for a requester that is not an active staker; any other miss answers
+    /// `NotFound` at once. The stream holds its blob against capacity eviction
+    /// (`InUse`) from admission to its end.
     #[allow(
         clippy::cognitive_complexity,
         clippy::too_many_lines,
@@ -556,8 +556,7 @@ impl ClientHandler {
         // from this node's own Ethereum identity. An unbound request cannot name
         // a lane, so it resolves to `None` — which every downstream gate treats
         // as "not my business" (it cannot make this node spend, because
-        // `pull_authorized` refuses it before every fill tier, and admission
-        // refuses it `OwnerMismatch`).
+        // admission refuses it `OwnerMismatch` before any fill).
         let self_operator = self.eth_signer.address();
         let lane_key = verified_client
             .zip(deployment)
@@ -576,9 +575,8 @@ impl ClientHandler {
         // here instead, before an origin-only node's `{H}.sizeproof` read and before
         // an unseen pool costs it a `getPool`: a stream of unbound requests for
         // fresh hashes or random `pool_id`s would otherwise spend one of each.
-        // A bound request reads the chain at admission: at its first proof for
-        // an open that does no fill work, before the fill tiers for a miss that
-        // pulls through. The per-request limiter and the admit-read cap bound
+        // A bound request reads the chain once, at admission on its first
+        // voucher, before any fill work. The per-request limiter and the admit-read cap bound
         // what bound requests can spend. With no pool-view wired (dev/test) the
         // admission refuses it. The check reads the binding alone, so a request
         // that names a pool this node does not accept takes the same path.
@@ -682,23 +680,9 @@ impl ClientHandler {
         // A covering partial hit answers with the blocks it holds and the
         // span it serves, not the whole blob (`partial_hit_coverage`).
         let mut partial_hit = false;
-        // What the funding gates read for a miss that pulls through. Such a
-        // stream is admitted before its fill tiers; every other stream that
-        // reaches the response is admitted at its first proof.
-        let mut admitted_at_open: Option<super::admission::Funding> = None;
-        // The load-shed slot of a miss that pulls through, held at fn scope.
-        // An open that answers before admission takes its slot at admission
-        // (`super::admission`), so an unpaid open holds none.
-        let mut shed_slot: Option<crate::load_shed::ShedSlot> = None;
-        // The blob pin of a miss that pulls through, taken at its admission
-        // and held at fn scope. An open that answers before admission takes
-        // its pin at admission (`super::admission`), so an unpaid open holds
-        // none.
-        let mut pin: Option<decdn_cache::InUse> = None;
-        // The serve tier. The shed gate admits under it and the first-byte clock
-        // records under it. The class is fixed here, because a buffered fill below
-        // serves a miss through the cache-hit `deliver`, and that loop cannot tell.
-        // The tier pick ends the clock's admission phase.
+        // The serve tier. The shed gate at admission admits under it and the
+        // first-byte clock records under it. The tier pick ends the clock's
+        // admission phase.
         let request_class;
         let admitted_at = std::time::Instant::now();
         // A node serves a hash only while it holds a live origin attestation
@@ -742,9 +726,8 @@ impl ClientHandler {
         } else {
             // The miss sibling of the two hit counters above, on the same
             // pre-shed footing: the gate cannot satisfy this request from held
-            // bytes. It records that classification only — the pull-through
-            // flag, the shed gate, the funding gates and `pull_authorized` can
-            // each end the request before any fill tier runs.
+            // bytes. It records that classification only: the staker rule and
+            // admission can each end the request before any fill runs.
             self.metrics.serve_cache_miss();
             request_class = RequestClass::CacheMiss;
 
@@ -755,8 +738,9 @@ impl ClientHandler {
             // Own-origin serve-miss via the two decoupled legs. When the node's
             // OWN configured fs/http/s3 origin publishes a `{H}.sizeproof` that
             // verifies, the node holds the blob for the network's purposes: it
-            // answers `ok: true` with full coverage, whether or not the request
-            // sets `pull_through`, and admits at the first proof. Then the local
+            // answers `ok: true` with full coverage, for any requester (serving
+            // its own backend is not a miss path), and admits at the first
+            // proof. Then the local
             // pull leg fills the cache from origin beside the serve leg that
             // streams it to the paying client, with NO upstream, NO lane, and NO
             // payment on the ingest side. Time-to-first-byte does not wait for
@@ -846,279 +830,95 @@ impl ClientHandler {
                 }
             }
 
-            // A miss whose request does not ask for pull-through answers
-            // `NotFound` at once, with no pool, chain or upstream work: the
-            // requester asked what this node holds, not for a fill. The
-            // refusal advertises the blocks the store holds whole, so a
-            // partial holder that does not cover the span still reads as a
-            // holder of its blocks. An own-origin probe fault above is logged
-            // and metered there; it does not change this answer.
-            if !ext.pull_through {
-                let coverage = self.miss_coverage(hash, &req).await;
-                return self
-                    .respond_refusal(
-                        &mut send,
-                        &req,
-                        ServeRejectReason::CacheMiss,
-                        rate_per_mb,
-                        coverage,
-                    )
-                    .await;
-            }
-
-            // A miss that pulls through is admitted at open: the pool, the
-            // shed gate, then the funding gates, before any fill tier, so no
-            // tier fronts origin egress or upstream USDC for a request they
-            // refuse. The shed slot is held for the rest of the stream.
-            let Some(deployment) = deployment else {
-                return self
-                    .respond_error(
-                        &mut send,
-                        &req,
-                        ServeRejectReason::UnacceptedPool,
-                        rate_per_mb,
-                    )
-                    .await;
+            // The network miss path (ADR 005 § Discovery opens) runs only for a
+            // requester that is not an active staker: a node that pulls for
+            // another node would chain proxies and close pull loops among
+            // partial holders. A staker, a latency probe, and any requester of a
+            // node with no pull-through wired get a refusal at once, with no
+            // pool, chain or upstream work: `NotFound`, or `InternalError` when
+            // the own-origin probe above hit a fault (#1129). The refusal
+            // advertises the blocks the store holds whole, so a partial holder
+            // that does not cover the span still reads as a holder of its
+            // blocks.
+            let no_miss_path = match self.pull_through_origin.as_ref() {
+                None => Err(MissPath::NoPullThrough),
+                Some(_) if req.hash == decdn_protocol::LATENCY_PROBE_HASH => {
+                    Err(MissPath::LatencyProbe)
+                }
+                Some(origin) if origin.is_active_staker(client_node_id.0) => {
+                    Err(MissPath::StakerRequester)
+                }
+                Some(origin) => Ok(origin),
             };
-            match self.shed.try_admit(request_class, client_node_id) {
-                Ok(slot) => shed_slot = Some(slot),
-                Err(reason) => {
-                    self.metrics.load_shed_refused(reason);
-                    tracing::debug!(
-                        ?reason,
-                        %hash,
-                        class = "miss",
-                        "load-shed refusing new serve"
-                    );
+            let origin = match no_miss_path {
+                Ok(origin) => origin,
+                Err(path) => {
+                    let coverage = self.miss_coverage(hash, &req).await;
                     return self
-                        .respond_error(
+                        .respond_miss_with_coverage(
                             &mut send,
                             &req,
-                            ServeRejectReason::LoadShedMiss,
+                            MissRefusal::new(fault_seen, path),
                             rate_per_mb,
+                            coverage,
                         )
                         .await;
                 }
-            }
-            // Admitted at its funding gates. The connection's idle close treats
-            // it as a paid connection from here.
-            voucher_seen.mark();
-            let funding = match self
-                .funding_gates(
+            };
+
+            // Window-paced pull-through (#856, ADR 037). Before the first
+            // voucher the node looks upstream only: a DHT lookup and unpaid
+            // opens, for a verified size proof it answers with. The first
+            // voucher starts admission, the pin and the fill: the pull leg
+            // fills the cache from upstream beside the serve leg that streams
+            // it to the paying client, and draws only what the lane has paid
+            // for, plus the small `PULL_AHEAD_BYTES` bound. Any request shape
+            // routes here: `serve_leg` clamps delivery to `[offset, offset +
+            // len)`, and the pull leg pulls only `missing_ranges(offset, len)`.
+            let adm = DeferredAdmission::new(
+                req.clone(),
+                ext,
+                deployment,
+                verified_client,
+                lane_key,
+                peer,
+                rate_per_mb,
+                0,
+                request_class,
+                client_node_id,
+                voucher_seen,
+            );
+            // Boxed: the serve future is large; keep it off the `serve_stream`
+            // stack frame (clippy::large_futures).
+            return Box::pin(self.serve_via_window_pull_through(
+                &conn,
+                send,
+                recv,
+                &req,
+                hash,
+                client_node_id,
+                adm,
+                Arc::clone(origin),
+                fault_seen,
+                rate_per_mb,
+                FirstByteClock::new(request_decoded_at, admitted_at, request_class),
+            ))
+            .await;
+        }
+        // Size gate. A hit carries its size from the `serve_audit` above (#1789
+        // item 7 part B), so it skips an `inspect` store hop entirely, including
+        // a genuinely empty blob, which audits as serveable at size 0. Every
+        // miss returned above, so a hit with no size is a store fault.
+        let Some(total_bytes) = hit_size else {
+            tracing::warn!(%hash, "a serveable blob reports no size; treating as fault");
+            return self
+                .respond_error(
+                    &mut send,
                     &req,
-                    &ext,
-                    deployment,
-                    verified_client,
-                    lane_key,
+                    ServeRejectReason::InternalError,
                     rate_per_mb,
                 )
-                .await
-            {
-                Ok(funding) => funding,
-                Err(reason) => {
-                    return self
-                        .respond_error(&mut send, &req, reason, rate_per_mb)
-                        .await;
-                }
-            };
-            let pool_status = funding.pool_status;
-            // Admission takes the pin: the fill below lands into a held hash,
-            // and the stream holds it to its end.
-            pin = Some(self.cache.hold_in_use(hash));
-
-            // Node-to-node cache-miss pull-through (#831). Fronting upstream
-            // USDC egress is privileged: gate it on the request PROVING
-            // voucher authority in the named pool — a verified client
-            // binding (`verified_client`) whose address signs a known lane
-            // of that pool (`pull_authorized`). Pool *existence* cannot gate
-            // spend (pool ids are public on-chain via `PoolOpened`, so any
-            // leech could name one); only proven lane authority can. An
-            // unbound request, or one with no lane in that pool, gets a
-            // plain `NotFound` and cannot make this node spend — closing
-            // the proxy-abuse / griefing vector where an unpaid client
-            // drains the buyer deposit. (Multi-hop node→node pulls therefore require the
-            // downstream requester to send a binding; both the direct-client
-            // `decdn get` (#1115) and the node→node requester
-            // (`node_origin`, #1117) do, so chained pull-through works.)
-            // On a successful fill, fall through to the normal size-gate +
-            // delivery path; otherwise it stays a `NotFound`.
-            //
-            // Every request shape — whole blob, bounded, resumed — takes the same
-            // two-leg spine on its preferred tiers: the spine signs first and its
-            // pull leg fetches only the requested span's missing chunk groups
-            // (ADR 037 §Origin-tier pull-through). The buffered pull-through
-            // below it imports the whole blob before the size gate answers; it
-            // serves exactly the requested span at delivery.
-            // `authority` is this request's one answer to `pull_authorized`,
-            // taken from the lane the funding gates resolved. Every tier below
-            // reads it rather than the live registry, so the request sees one
-            // answer throughout: every tier runs on its lane, or none runs and the
-            // request refuses on the `no_lane` path. That holds in both
-            // directions. A lane a sibling stream registers after the
-            // resolution does not authorize this request. A lane `forget_lane`
-            // drops after it (a reclaimed pool) still does: the upstream spend
-            // stays bounded by the credit the lane holds.
-            //
-            // Every fill tier below fronts the operator's own origin egress or
-            // real upstream USDC. So the pre-spend deposit floor (#1519) runs
-            // HERE, before any tier: a pool whose `remaining − M` cannot cover
-            // one chunk (capped by the request's own aligned span when it bounds
-            // itself) is refused before the node spends, so a dust-deposit pool
-            // cannot make the node pay for absent hashes. `window.rs` keeps its
-            // own guard for the pull-through tier. A `None` view fails open (the
-            // on-chain `redeem` is the backstop). With no authority no tier
-            // spends, so the gate is skipped.
-            let authority = Self::pull_authorized(lane_key, funding.known_lane.as_ref());
-            if authority.is_some()
-                && let Some(status) = pool_status
-            {
-                let guard_bytes = if req.byte_len > 0 {
-                    aligned_span(req.byte_offset, req.byte_len, u64::MAX).min(CHUNK_BYTES)
-                } else {
-                    CHUNK_BYTES
-                };
-                if !self.pool_remaining_covers_window(status.remaining, guard_bytes, rate_per_mb) {
-                    self.log_deposit_refusal(
-                        B256::from(req.pool_id),
-                        hash,
-                        status
-                            .remaining
-                            .saturating_sub(self.pool_min_remaining_deposit),
-                        decdn_incentive::min_payment(guard_bytes, rate_per_mb),
-                    );
-                    return self
-                        .respond_error(
-                            &mut send,
-                            &req,
-                            ServeRejectReason::InsufficientDeposit,
-                            rate_per_mb,
-                        )
-                        .await;
-                }
-            }
-
-            // Window-paced pull-through (#856, ADR 037) is the preferred path
-            // when its provider is set: instead of buffering the whole
-            // blob via `populate` and only THEN serving (fronting 100% of the
-            // upstream cost before any downstream voucher), it runs the pull
-            // leg (fill the cache from upstream) beside the serve leg (stream
-            // the filling cache to the paying client), so the pull draws
-            // only what the downstream lane has paid for, plus the small
-            // `PULL_AHEAD_BYTES` bound.
-            //
-            // Any request shape routes here. `serve_leg` clamps delivery to
-            // `[offset, offset + len)` and bills only the wire it delivers; the
-            // pull leg pulls only `missing_ranges(offset, len)` upstream, so a
-            // bounded or resumed request fronts exactly its span.
-            if let Some(origin) = self.pull_through_origin.as_ref()
-                && let Some((lk, ln)) = authority
-            {
-                // Boxed: the serve future is large; keep it off the
-                // `serve_stream` stack frame (clippy::large_futures). The
-                // orchestration claims the fill (owner-or-attach) internally after
-                // signing the response, so two concurrent same-hash misses share one
-                // upstream pull (no double spend, #305) without a decision here.
-                return Box::pin(self.serve_via_window_pull_through(
-                    &conn,
-                    send,
-                    recv,
-                    &req,
-                    hash,
-                    client_node_id,
-                    lk,
-                    ln,
-                    Arc::clone(origin),
-                    pool_status,
-                    fault_seen,
-                    rate_per_mb,
-                    FirstByteClock::new(request_decoded_at, admitted_at, request_class),
-                ))
                 .await;
-            }
-            // Buffered pull-through (#831): reached when no window provider
-            // is set, or when the request has no spend authority. This arm
-            // is where every unauthorized miss refuses on the `no_lane` path.
-            // A request not authorized to make this node spend, or a node
-            // with no pull-through configured, attempts nothing here, so this
-            // tier contributes no new information. The two keep separate
-            // paths: only the first is a remote peer's to trigger.
-            let (buffered, path) = match self.pull_through {
-                _ if authority.is_none() => (FillOutcome::CleanMiss, MissPath::NoLane),
-                Some(timeout) => (
-                    self.try_pull_through(hash, timeout).await,
-                    MissPath::BufferedMiss,
-                ),
-                None => (FillOutcome::CleanMiss, MissPath::NoPullThrough),
-            };
-            if !buffered.is_filled() {
-                let refusal = MissRefusal::new(fault_seen || buffered.is_fault(), path);
-                return self
-                    .respond_miss(&mut send, &req, refusal, rate_per_mb)
-                    .await;
-            }
-            // The fill tiers land the blob, not an attestation for it. The
-            // serving rule binds the landed blob as it binds a hit, so a seated
-            // origin signs its own here, and a node that can neither sign nor
-            // holds a live one refuses (ADR 005 § Serving rule).
-            if !self.attested(hash).await {
-                return self
-                    .respond_error(&mut send, &req, ServeRejectReason::Unattested, rate_per_mb)
-                    .await;
-            }
-            admitted_at_open = Some(funding);
-        }
-        // Held at fn scope so the slot lives across `deliver` / `serve_via_*` and
-        // releases its admission counters on every exit, including the boxed
-        // miss-serve return paths below.
-        let _shed_slot = shed_slot;
-        let _pin = pin;
-
-        // Size gate. A plain cache hit carries its size from the `serve_audit`
-        // above (#1789 item 7 part B), so it skips the redundant `inspect`
-        // store hop entirely — including a genuinely empty blob, which audits
-        // as serveable at size 0.
-        //
-        // The remaining branch is a miss the fill legs above just completed, so
-        // the blob is on disk now: an `inspect` error — or a `None` size
-        // (`NotFound`, or a `Partial` whose last chunk has not validated) — means
-        // the fill did not land what it reported, which is a real store fault
-        // and NOT a zero-length blob.
-        // Advertising `total_bytes: 0` for a non-empty blob would sign a
-        // `StreamResponse` the delivery then contradicts, and the receiver
-        // (expecting 0 bytes) would abort on the first chunk. Surface the fault
-        // instead.
-        let total_bytes = if let Some(size) = hit_size {
-            size
-        } else {
-            let size = match self.cache.inspect(hash).await {
-                Ok(preview) => preview.size_bytes,
-                Err(e) => {
-                    tracing::warn!(%hash, error = %e.display_chain(), "cache `inspect` failed on delivery path");
-                    return self
-                        .respond_error(
-                            &mut send,
-                            &req,
-                            ServeRejectReason::InternalError,
-                            rate_per_mb,
-                        )
-                        .await;
-                }
-            };
-            let Some(total_bytes) = size else {
-                tracing::warn!(
-                    %hash,
-                    "just-filled blob reports no size to `inspect`; treating as fault"
-                );
-                return self
-                    .respond_error(
-                        &mut send,
-                        &req,
-                        ServeRejectReason::InternalError,
-                        rate_per_mb,
-                    )
-                    .await;
-            };
-            total_bytes
         };
         // Bounded-range bounds check (ADR 005 §Bounded byte ranges). Reject a
         // request whose START has no bytes to serve with a
@@ -1155,87 +955,21 @@ impl ClientHandler {
                 .await;
         }
 
-        let admission = match admitted_at_open {
-            // A miss the fill tiers above landed: its funding gates already ran.
-            // The fill tiers ran on a proven lane (`pull_authorized`), so the
-            // lane resolves here; the refusals below are defensive.
-            Some(funding) => {
-                let Some(lane_key) = lane_key else {
-                    self.warn_unbound_request(&peer);
-                    return self
-                        .respond_error(
-                            &mut send,
-                            &req,
-                            ServeRejectReason::OwnerMismatch,
-                            rate_per_mb,
-                        )
-                        .await;
-                };
-                let Some(lane) = funding.known_lane else {
-                    return self
-                        .respond_error(&mut send, &req, ServeRejectReason::UnknownLane, rate_per_mb)
-                        .await;
-                };
-                // Pool admission gate (ADR 003 § Pool solvency) on the landed
-                // blob's size: the pool's `remaining − M` must cover the
-                // request's chunk-group-aligned span at this node's rate, capped
-                // at one chunk. Admission runs the same gate for an open that
-                // answers before it.
-                let guard_bytes =
-                    aligned_span(req.byte_offset, req.byte_len, total_bytes).min(CHUNK_BYTES);
-                if let Some(status) = funding.pool_status
-                    && !self.pool_remaining_covers_window(
-                        status.remaining,
-                        guard_bytes,
-                        rate_per_mb,
-                    )
-                {
-                    self.log_deposit_refusal(
-                        B256::from(req.pool_id),
-                        hash,
-                        status
-                            .remaining
-                            .saturating_sub(self.pool_min_remaining_deposit),
-                        decdn_incentive::min_payment(guard_bytes, rate_per_mb),
-                    );
-                    return self
-                        .respond_error(
-                            &mut send,
-                            &req,
-                            ServeRejectReason::InsufficientDeposit,
-                            rate_per_mb,
-                        )
-                        .await;
-                }
-                let guards = self
-                    .send_guards(&lane, funding.pool_status.map(|s| s.owner))
-                    .await;
-                Admission::Admitted(Admitted {
-                    lane_key,
-                    lane,
-                    guards,
-                    // The fn-scope `_shed_slot` and `_pin` hold this stream's
-                    // slot and pin.
-                    shed: None,
-                    pin: None,
-                })
-            }
-            // An open that does no fill work answers before admission, which
-            // runs at the payer's first proof.
-            None => Admission::OnFirstProof(DeferredAdmission::new(
-                req.clone(),
-                ext,
-                deployment,
-                verified_client,
-                lane_key,
-                peer,
-                rate_per_mb,
-                total_bytes,
-                request_class,
-                client_node_id,
-                voucher_seen,
-            )),
-        };
+        // A hit answers before admission, which runs at the payer's first
+        // proof.
+        let admission = DeferredAdmission::new(
+            req.clone(),
+            ext,
+            deployment,
+            verified_client,
+            lane_key,
+            peer,
+            rate_per_mb,
+            total_bytes,
+            request_class,
+            client_node_id,
+            voucher_seen,
+        );
 
         // Build and sign the success response. A complete blob serves every
         // block; a covering partial serves its own.

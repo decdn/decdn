@@ -751,7 +751,6 @@ fn takedown_reject_reasons_are_declined() {
         ServeRejectReason::PoolUnconfirmed,
         ServeRejectReason::PoolClosing { proven: false },
         // "Not now" states of this node: a later request can be served.
-        ServeRejectReason::PullLoopGuard,
         ServeRejectReason::LoadShedHit,
         ServeRejectReason::LoadShedMiss,
         ServeRejectReason::ChainStale,

@@ -537,8 +537,8 @@ where
     /// ends it, and `stop` gives up. A lane whose node discovery opened adopts
     /// that stream ([`PeerSource`]'s `adopt`) when the stream asked for the
     /// first leg's span and the lane pays from the stream's pool under its key,
-    /// so the answer costs no second round trip; any other lane opens its own,
-    /// with pull-through. Every stream no lane adopted is cancelled once the
+    /// so the answer costs no second round trip; any other lane opens its own.
+    /// Every stream no lane adopted is cancelled once the
     /// claim ends.
     ///
     /// Otherwise every open stream is cancelled, and the size proven before

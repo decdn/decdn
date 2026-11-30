@@ -67,11 +67,11 @@ use super::ranged_pull::{AssembleOutcome, RecoveryEnd, RunOutcome, RunSink, asse
 use super::timed_source::{TimedReader, TimedSource, timed_open};
 use super::{
     Discovery, EconGate, HeldOpen, NodeOrigin, NodeOriginDeps, OpenGather, OpenSpec, OpenStreams,
-    OpenTally, PullMiss, PullOutcome, PullVerdict, SettleOnDrop, append_cold_tail,
-    assigned_origins, bind_upstream_ctx, cached_candidates, classify_pool_open_arm,
-    classify_pull_failure, count_u16, coverage_spans, discover, discovery_ctx, economic_ceiling,
-    heat_of, lane_ledger, mb_of, open_and_rank, record_backpressure_exhausted,
-    record_backpressure_refusal, record_outcome, record_pool_open_failure, usable_holder,
+    OpenTally, PullMiss, PullOutcome, PullVerdict, SettleOnDrop, bind_upstream_ctx,
+    cached_candidates, classify_pool_open_arm, classify_pull_failure, count_u16, coverage_spans,
+    discover, discovery_ctx, economic_ceiling, heat_of, lane_ledger, mb_of, open_and_rank,
+    record_backpressure_exhausted, record_backpressure_refusal, record_outcome,
+    record_pool_open_failure,
 };
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::NodeId as DhtNodeId;
@@ -740,9 +740,9 @@ impl NodeOrigin {
     ///
     /// `requester` is the node the serve answers. It is never a candidate: pulling
     /// from it would hand it back its own bytes, and two nodes that each lack part
-    /// of the blob would pull from each other in a loop. While this open runs, the
-    /// serve path refuses a whole-blob request for `hash` from an active staker
-    /// ([`NodeOrigin::refuses_whole_blob`]), which stops longer loops.
+    /// of the blob would pull from each other in a loop. An upstream runs no miss
+    /// path for this node, an active staker ([`NodeOrigin::is_active_staker`]),
+    /// so no longer loop forms either.
     ///
     /// Shares the buffered [`decdn_cache::Origin::fetch`] path's cached-first
     /// discover → open → rank pipeline and its open-time candidate fallback, but
@@ -769,7 +769,6 @@ impl NodeOrigin {
                 trail,
             });
         };
-        let _pending = self.enter_open(hash);
         let hash_bytes = *hash.as_bytes();
         let target = DhtHash::from_bytes(hash_bytes);
         let namespace_bytes = namespace_id.to_be_bytes::<32>();
@@ -833,7 +832,6 @@ impl NodeOrigin {
         let discovered = discover(deps, hash_bytes, namespace_id, requester_id).await;
         let attested = discovered.attested;
         let providers = discovered.providers;
-        let assigned = assigned_origins(&attested, discovered.source, &providers);
         // The trail now describes this list; the cached walk keeps only its
         // handshake count and fault.
         trail.source = discovered.source;
@@ -871,11 +869,10 @@ impl NodeOrigin {
         let Discovery {
             mut ranked,
             mut streams,
-            cold,
         } = open_and_rank(
             deps,
             providers,
-            (&attested, &assigned),
+            &attested,
             hash_bytes,
             OpenGather::CoverageUnion,
             namespace_id,
@@ -885,17 +882,6 @@ impl NodeOrigin {
         .await;
         tally.fold_into(&mut trail);
         ranked.retain(|candidate| candidate.node_id != requester);
-        // The cold tail joins when no holder the walk can use served the span:
-        // decided after the requester is gone and under the buy cap.
-        let heat = heat_of(deps, hash_bytes);
-        let cold = append_cold_tail(
-            &mut ranked,
-            cold.into_iter()
-                .filter(|candidate| candidate.node_id != requester)
-                .collect(),
-            |candidate| usable_holder(deps, heat, candidate),
-            hash_bytes,
-        );
         // The requester can answer the directory supplement's open as a
         // holder; the walk drops it, so the trail counts what the walk has.
         trail.holders = count_u16(ranked.len());
@@ -918,16 +904,13 @@ impl NodeOrigin {
             trail.last_fault = outcome.last_fault;
         }
         match outcome.payload {
-            Ok((total_bytes, size_proof, primed)) => {
-                cover_cold(&mut ranked, &cold, total_bytes);
-                Ok(PullLegTarget {
-                    total_bytes,
-                    size_proof,
-                    namespace_id: namespace_bytes,
-                    candidates: ranked,
-                    primed,
-                })
-            }
+            Ok((total_bytes, size_proof, primed)) => Ok(PullLegTarget {
+                total_bytes,
+                size_proof,
+                namespace_id: namespace_bytes,
+                candidates: ranked,
+                primed,
+            }),
             Err(failed) => Err(PullLegMiss {
                 miss: miss.or(failed),
                 trail,
@@ -1298,19 +1281,6 @@ impl NodeOrigin {
             return Err(HandshakeFault::clean("unattested"));
         }
         Ok((total_bytes, size_proof, None))
-    }
-}
-
-/// Give each `cold` target in `ranked` the coverage of every block of the
-/// `total_bytes` blob: it fills whatever it is asked for, so once the size is
-/// proven the ranged pull may plan any block on it.
-fn cover_cold(ranked: &mut [Candidate], cold: &[[u8; 32]], total_bytes: u64) {
-    if cold.is_empty() {
-        return;
-    }
-    let full = decdn_protocol::Coverage::full(decdn_protocol::num_blocks(total_bytes));
-    for candidate in ranked.iter_mut().filter(|c| cold.contains(&c.node_id)) {
-        candidate.coverage = full.clone();
     }
 }
 

@@ -71,7 +71,7 @@ pub const MAX_CHAIN_LENGTH: u8 = 255;
 /// The node reads a [`StreamRequest`] and every later payment proof against it.
 /// The largest legitimate message is a [`StreamRequest`] with a
 /// [`crate::MAX_POOL_ACCOUNT_LEN`]-byte pool account, a client binding and a
-/// capability: 474 bytes, since every signature on the wire is a 65-byte EOA
+/// capability: 473 bytes, since every signature on the wire is a 65-byte EOA
 /// signature. The ceiling leaves headroom for Tier-1 extension fields and
 /// refuses a larger frame before the reader buffers it. It is also the wire
 /// bound on `owner_signature`, which decode checks only for being non-empty.
@@ -301,11 +301,6 @@ pub struct StreamRequestExt {
     /// signer registered (or the client is relying on a capability it sent on
     /// an earlier stream to a different node this session).
     pub capability: Option<WireCapability>,
-    /// When true, a node that does not hold the requested span may run its
-    /// miss path (discovery, upstream handshake, origin fill) before it
-    /// answers. When false, a miss answers at once with a signed refusal and
-    /// no upstream work.
-    pub pull_through: bool,
 }
 
 /// Off-chain ephemeral client identity binding (ADR 003 §Off-Chain Ephemeral

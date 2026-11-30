@@ -136,7 +136,6 @@ async fn ranged_paid_pull(
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),

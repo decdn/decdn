@@ -4,22 +4,18 @@
 //! The funding gates read the pool, the signer's registration and the lane:
 //! pool status, signer authorization, the funder deny, capability intake, the
 //! lane, a closing pool, an expiring capability, and
-//! the pool deposit gate. Each runs once per stream, at one of two points.
+//! the pool deposit gate. Each runs once per stream, at one point: when the
+//! payer's first proof is on the stream
+//! ([`ClientHandler::admit_on_first_proof`]).
 //!
-//! - An open that does no fill work (a hit, a partial that covers the span, or
-//!   the node's own origin with a proven size) answers before admission. Its
-//!   gates run when the payer's first proof is on the stream
-//!   ([`ClientHandler::admit_on_first_proof`]). An open the payer does not take
-//!   costs no chain read, and a refusal rides in a `StreamError` frame before
-//!   any `ChunkData`.
-//! - A miss that pulls through runs the same gates
-//!   ([`ClientHandler::funding_gates`]) before any upstream work, and refuses
-//!   with a signed `ok: false`.
-//!
-//! An open that answers before admission holds no load-shed slot and no blob
-//! pin: it takes the node-wide and per-client slots and pins its blob
-//! (`InUse`) at admission, so unpaid opens cannot shed paid serves or hold
-//! blobs against capacity eviction. The empty blob sells no byte and skips
+//! Every open answers before admission: a hit, a partial that covers the
+//! span, the node's own origin with a proven size, and a miss that answers
+//! with its upstream's proven size. An open the payer does not take costs no
+//! chain read and starts no fill, and a refusal rides in a `StreamError` frame
+//! before any `ChunkData`. An open holds no load-shed slot and no blob pin
+//! before admission: it takes the node-wide and per-client slots and pins its
+//! blob (`InUse`) there, so unpaid opens cannot shed paid serves or hold blobs
+//! against capacity eviction. The empty blob sells no byte and skips
 //! admission.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +100,12 @@ impl DeferredAdmission {
             voucher_seen,
         }
     }
+
+    /// Set the blob size the answer states, for an open that learns it after
+    /// the admission is built: a miss learns it from its upstream.
+    pub(super) const fn set_total_bytes(&mut self, total_bytes: u64) {
+        self.total_bytes = total_bytes;
+    }
 }
 
 /// A stream that passed admission: the lane it pays on and the checks that run
@@ -121,14 +123,6 @@ pub(super) struct Admitted {
     /// The blob pin admission took for the rest of the stream, or `None` when
     /// the stream holds its pin elsewhere.
     pub(super) pin: Option<decdn_cache::InUse>,
-}
-
-/// Where a serve loop's stream stands on admission.
-pub(super) enum Admission {
-    /// Admitted before the response.
-    Admitted(Admitted),
-    /// Answered before admission. The serve loop admits at the first proof.
-    OnFirstProof(DeferredAdmission),
 }
 
 /// Whether a connection has carried a voucher: set when a stream on it

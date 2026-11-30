@@ -520,12 +520,11 @@ async fn a_census_opens_each_node_and_cancels_every_stream() -> anyhow::Result<(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let [(req, ext)] = requests.as_slice() else {
+    let [(req, _)] = requests.as_slice() else {
         panic!("one request, got {}", requests.len());
     };
     assert_eq!(req.pool_id, ctx.pool_id.0);
     assert_eq!((req.byte_offset, req.byte_len), (0, 0));
-    assert!(!ext.pull_through, "a census open asks no pull-through");
     for _ in 0..200 {
         if Seen::count(&node.seen.resets) == 1 {
             break;

@@ -223,7 +223,6 @@ impl Buyer {
                 hash,
                 decdn_protocol::client::NO_NAMESPACE,
                 (0, 0),
-                false,
                 OPEN_TIMEOUT,
             )
             .await

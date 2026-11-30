@@ -1562,12 +1562,6 @@ impl From<NodeCandidate> for LookupRow {
     }
 }
 
-/// The sentinel blob `--probe` asks about: no node holds it, so every node
-/// answers a signed `NotFound` at once.
-fn lookup_sentinel() -> [u8; 32] {
-    *blake3::hash(b"decdn-node-lookup-sentinel/v1").as_bytes()
-}
-
 /// Open each of `candidates` over `cdn/client/v1` for a fixed sentinel hash
 /// and sort ascending by the connection's path RTT ([`rank_by_open`]). The
 /// endpoint is discovery-enabled, as `decdn get`'s is. The answers verify
@@ -1602,19 +1596,16 @@ async fn open_and_rank(
     rows
 }
 
-/// Open each of `candidates` on `conns` for the sentinel hash and sort
-/// ascending by the connection's path RTT. No blob needs to exist at the
-/// sentinel hash: an open of an absent hash still returns a full signed
-/// `NotFound` answer, so any hash works for RTT. Each open is voucher-less,
-/// asks no pull-through and is cancelled once it has answered, so the node
-/// fetches nothing and nothing is paid.
+/// Open each of `candidates` on `conns` for [`decdn_protocol::LATENCY_PROBE_HASH`]
+/// and sort ascending by the connection's path RTT. A node answers that hash
+/// with a signed `NotFound` at once, with no lookup and no upstream work.
+/// Each open is voucher-less and is cancelled once it has answered, so the
+/// node fetches nothing and nothing is paid.
 ///
 /// The opens name a throwaway payer: a key made for this run, an in-memory
 /// buyer store, and a placeholder pool on a zero `PaymentPool` contract. A
-/// node checks the pool's contract against its own list and reads no chain
-/// for it: it refuses the placeholder `Declined` with the pools it accepts,
-/// or answers a miss that asks no pull-through before it checks the signer.
-/// Either answer is signed, so the lookup needs no keystore, no buyer store
+/// node reads no chain before its answer, whatever pool the request names.
+/// The answer is signed, so the lookup needs no keystore, no buyer store
 /// and no `PaymentPool`. The key still signs the identity binding under
 /// `governance`'s `CapacityBond`, as every open carries one. Each answer must
 /// verify against the candidate's registry address under the same
@@ -1658,7 +1649,9 @@ async fn rank_by_open(
     .await?;
     let stream_dom =
         decdn_incentive::capacity_bond_domain(governance.chain_id, governance.capacity_bond);
-    let hash = lookup_sentinel();
+    // No node holds the latency probe hash, and every node answers it with a
+    // signed `NotFound` at once.
+    let hash = decdn_protocol::LATENCY_PROBE_HASH;
     let mut rows = Vec::with_capacity(candidates.len());
     for c in candidates {
         let mut target = EndpointAddr::new(c.node_id);
@@ -1675,7 +1668,6 @@ async fn rank_by_open(
             hash,
             decdn_protocol::client::NO_NAMESPACE,
             (0, 0),
-            false,
             timeout,
         )
         .await;

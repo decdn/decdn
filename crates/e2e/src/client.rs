@@ -559,7 +559,6 @@ impl ClientFixture {
             *hash.as_bytes(),
             decdn_protocol::client::NO_NAMESPACE,
             (0, 0),
-            false,
             open,
         )
         .await

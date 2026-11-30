@@ -106,7 +106,6 @@ pub decdn_protocol::client::StreamRequest::timestamp_us: u64
 pub struct decdn_protocol::client::StreamRequestExt
 pub decdn_protocol::client::StreamRequestExt::binding: core::option::Option<decdn_protocol::client::ClientBinding>
 pub decdn_protocol::client::StreamRequestExt::capability: core::option::Option<decdn_protocol::client::WireCapability>
-pub decdn_protocol::client::StreamRequestExt::pull_through: bool
 impl decdn_protocol::client::StreamRequestExt
 pub const fn decdn_protocol::client::StreamRequestExt::validate(&self) -> core::result::Result<(), decdn_protocol::message::MessageValidationError>
 pub struct decdn_protocol::client::StreamResponse
@@ -340,6 +339,7 @@ pub decdn_protocol::message::MessageValidationError::RateTooLarge::rate: u64
 pub decdn_protocol::message::MessageValidationError::StreamErrorWithOk
 pub decdn_protocol::message::MessageValidationError::VoucherRejectedInResponse
 pub const decdn_protocol::message::EMPTY_ROOT: [u8; 32]
+pub const decdn_protocol::message::LATENCY_PROBE_HASH: [u8; 32]
 pub const decdn_protocol::message::MAX_RATE_PER_MB: u64
 pub const decdn_protocol::message::OPERATOR_SIG_LEN: usize
 pub mod decdn_protocol::pool_account
@@ -681,7 +681,6 @@ pub decdn_protocol::StreamRequest::timestamp_us: u64
 pub struct decdn_protocol::StreamRequestExt
 pub decdn_protocol::StreamRequestExt::binding: core::option::Option<decdn_protocol::client::ClientBinding>
 pub decdn_protocol::StreamRequestExt::capability: core::option::Option<decdn_protocol::client::WireCapability>
-pub decdn_protocol::StreamRequestExt::pull_through: bool
 impl decdn_protocol::client::StreamRequestExt
 pub const fn decdn_protocol::client::StreamRequestExt::validate(&self) -> core::result::Result<(), decdn_protocol::message::MessageValidationError>
 pub struct decdn_protocol::StreamResponse
@@ -729,6 +728,7 @@ pub const decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC: u32
 pub const decdn_protocol::DISCOVERY_BLOCK_BYTES: u64
 pub const decdn_protocol::EMPTY_ROOT: [u8; 32]
 pub const decdn_protocol::ID_LEN: usize
+pub const decdn_protocol::LATENCY_PROBE_HASH: [u8; 32]
 pub const decdn_protocol::MAX_ATTESTATION_FUTURE_SKEW_US: u64
 pub const decdn_protocol::MAX_ATTESTATION_TTL_SEC: u32
 pub const decdn_protocol::MAX_BATCH_STORE_HASHES: usize

@@ -1099,15 +1099,7 @@ async fn a_coverage_inconsistent_answer_is_unverifiable() -> anyhow::Result<()> 
     let conns = Connections::new(client.clone());
     let ctx = open_ctx();
     let cand = node.candidate()?;
-    let res = open_candidate(
-        &cand,
-        None,
-        spec(&conns, &ctx, 0),
-        &open_domain(),
-        hash,
-        false,
-    )
-    .await;
+    let res = open_candidate(&cand, None, spec(&conns, &ctx, 0), &open_domain(), hash).await;
     let (outcome, stream) = classify_open(&cand, res, 0);
     assert!(matches!(outcome, OpenOutcome::Unverifiable));
     assert!(stream.is_none());
@@ -1180,15 +1172,7 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
     let conns = Connections::new(client.clone());
     let ctx = open_ctx();
     let cand = node.candidate()?;
-    let res = open_candidate(
-        &cand,
-        None,
-        spec(&conns, &ctx, 0),
-        &open_domain(),
-        [7; 32],
-        false,
-    )
-    .await;
+    let res = open_candidate(&cand, None, spec(&conns, &ctx, 0), &open_domain(), [7; 32]).await;
     let (outcome, stream) = classify_open(&cand, res, 0);
     match outcome {
         OpenOutcome::NonHolder(candidate, _) => {
@@ -1274,15 +1258,7 @@ async fn a_late_answer_keeps_its_facts_and_cancels_its_stream() -> anyhow::Resul
     let conns = Connections::new(client.clone());
     let ctx = open_ctx();
     let cand = node.candidate()?;
-    let res = open_candidate(
-        &cand,
-        None,
-        spec(&conns, &ctx, 0),
-        &open_domain(),
-        hash,
-        false,
-    )
-    .await;
+    let res = open_candidate(&cand, None, spec(&conns, &ctx, 0), &open_domain(), hash).await;
     let conn = res.as_ref().ok().map(OpenedStream::connection);
     let (outcome, stream) = classify_open(&cand, res, 0);
     let tail: futures_util::stream::FuturesUnordered<_> =
@@ -1308,11 +1284,10 @@ async fn a_late_answer_keeps_its_facts_and_cancels_its_stream() -> anyhow::Resul
     Ok(())
 }
 
-/// A pinned `--node-id` opens once, with pull-through, for the fetch's first
-/// leg: its proven size is the fetch's first size, and its stream is kept for
-/// the fetch to adopt.
+/// A pinned `--node-id` opens once for the fetch's first leg: its proven size
+/// is the fetch's first size, and its stream is kept for the fetch to adopt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pinned_open_asks_pull_through_and_keeps_its_stream() -> anyhow::Result<()> {
+async fn a_pinned_open_keeps_its_stream() -> anyhow::Result<()> {
     use crate::opened::fake_node::{Answer, FakeNode, Seen};
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
@@ -1347,14 +1322,6 @@ async fn a_pinned_open_asks_pull_through_and_keeps_its_stream() -> anyhow::Resul
     );
     assert_eq!(targets.opened.len(), 1);
     assert_eq!(Seen::count(&node.seen.opens), 1);
-    let pull_through = node
-        .seen
-        .requests
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .first()
-        .map(|(_, ext)| ext.pull_through);
-    assert_eq!(pull_through, Some(true));
     drop(targets);
     client.close().await;
     Ok(())
@@ -1395,7 +1362,6 @@ async fn a_not_found_with_held_blocks_is_a_partial_holder() -> anyhow::Result<()
         spec(&conns, &ctx, 0),
         &open_domain(),
         hash,
-        false,
     )
     .await;
     match classify_open(&partial_cand, res, 0) {
