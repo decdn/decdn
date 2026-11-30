@@ -21,6 +21,13 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         - **Origins (hot).** A vetted publisher seats and unseats origins for
 ///           its OWN namespaces instantly, one operator at a time, choosing
 ///           freely among bonded operators.
+///         - **Suspension (emergency).** The emergency authority suspends one
+///           namespace for `SUSPENSION_TERM`, once per namespace. While a
+///           namespace is suspended its seats do not count: `getOrigins` is
+///           empty and `isAuthorizedOrigin` is false, so every origin
+///           attestation under it fails at the node's next seat read. The
+///           suspension lapses at the end of its term. Governance lifts it
+///           earlier with `liftSuspension`.
 ///         Namespace 0 (`namespaceId == 0`) has no publisher, so no operator is
 ///         ever seated for it — `getOrigins(0)` is empty and
 ///         `isAuthorizedOrigin(0, op)` is always false. Authorized sets are
@@ -44,9 +51,19 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
 
     bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
+    /// @notice The emergency authority (ADR 009 § Emergency Multisig). Holds
+    ///         `suspendNamespace` only. Its admin is `GOVERNANCE_ROLE`, so
+    ///         governance assigns and rotates the holder.
+    bytes32 public constant EMERGENCY_ROLE = keccak256("EMERGENCY_ROLE");
+
     // -----------------------------------------------------------------
     // Constants (ADR 009 § Governable parameters with safety bounds)
     // -----------------------------------------------------------------
+
+    /// @notice How long an emergency suspension lasts. It is longer than one
+    ///         governance vote, so governance can unseat or lift before it
+    ///         lapses.
+    uint64 public constant SUSPENSION_TERM = 14 days;
 
     uint256 internal constant MAX_ORIGINS_FLOOR = 1;
     uint256 internal constant MAX_ORIGINS_CEILING = 50;
@@ -90,6 +107,20 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     EnumerableSet.UintSet internal _assignedNamespaces;
 
     // -----------------------------------------------------------------
+    // Storage — suspensions
+    // -----------------------------------------------------------------
+
+    /// @notice The end of a namespace's suspension. The namespace is suspended
+    ///         while `block.timestamp < suspendedUntil[namespaceId]`.
+    mapping(uint256 namespaceId => uint64 until) public suspendedUntil;
+
+    /// @notice Whether the emergency authority has used its one suspension of
+    ///         this namespace. A lift does not reset it, so the emergency
+    ///         authority cannot keep a namespace suspended past one term
+    ///         without a governance vote.
+    mapping(uint256 namespaceId => bool used) public emergencySuspensionUsed;
+
+    // -----------------------------------------------------------------
     // Events (ADR 011 § Contract: OriginAssignment)
     // -----------------------------------------------------------------
 
@@ -98,6 +129,10 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
     event MaxOriginsPerNamespaceUpdated(uint256 oldValue, uint256 newValue);
     event VettingPolicyUpdated(address indexed oldPolicy, address indexed newPolicy);
+    /// @notice `noticeDigest` commits to the notice document that justifies the
+    ///         suspension, so each use is publicly attributable.
+    event NamespaceSuspended(uint256 indexed namespaceId, uint64 until, bytes32 noticeDigest, address indexed by);
+    event NamespaceSuspensionLifted(uint256 indexed namespaceId, address indexed by);
 
     // -----------------------------------------------------------------
     // Errors
@@ -116,6 +151,9 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     ///         on the `isVetted` ABI decode, bricking seating with an opaque
     ///         low-level failure — so the constructor and setter reject it loudly.
     error VettingPolicyNotAContract(address policy);
+    error EmergencySuspensionUsed(uint256 namespaceId);
+    error ZeroNoticeDigest();
+    error NotSuspended(uint256 namespaceId);
 
     // -----------------------------------------------------------------
     // Constructor (ADR 016 § Deployment Order, step 10)
@@ -151,6 +189,7 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GOVERNANCE_ROLE, admin);
+        _setRoleAdmin(EMERGENCY_ROLE, GOVERNANCE_ROLE);
     }
 
     // -----------------------------------------------------------------
@@ -241,6 +280,34 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     }
 
     // -----------------------------------------------------------------
+    // Suspension (emergency authority, bounded; governance lifts)
+    // -----------------------------------------------------------------
+
+    /// @notice The emergency authority suspends `namespaceId` for
+    ///         `SUSPENSION_TERM`. Its seats stop counting at once and count
+    ///         again when the term ends. The emergency authority suspends each
+    ///         namespace at most once; a later suspension needs governance,
+    ///         which unseats the namespace's origins with `removeOrigin`.
+    /// @param noticeDigest Commits to the notice document behind the
+    ///         suspension. Zero is rejected.
+    function suspendNamespace(uint256 namespaceId, bytes32 noticeDigest) external onlyRole(EMERGENCY_ROLE) {
+        if (noticeDigest == bytes32(0)) revert ZeroNoticeDigest();
+        if (emergencySuspensionUsed[namespaceId]) revert EmergencySuspensionUsed(namespaceId);
+        emergencySuspensionUsed[namespaceId] = true;
+        uint64 until = uint64(block.timestamp) + SUSPENSION_TERM;
+        suspendedUntil[namespaceId] = until;
+        emit NamespaceSuspended(namespaceId, until, noticeDigest, msg.sender);
+    }
+
+    /// @notice Governance ends a live suspension before its term. The
+    ///         namespace's seats count again at once.
+    function liftSuspension(uint256 namespaceId) external onlyRole(GOVERNANCE_ROLE) {
+        if (!isSuspended(namespaceId)) revert NotSuspended(namespaceId);
+        suspendedUntil[namespaceId] = 0;
+        emit NamespaceSuspensionLifted(namespaceId, msg.sender);
+    }
+
+    // -----------------------------------------------------------------
     // Governance setters
     // -----------------------------------------------------------------
 
@@ -272,15 +339,28 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     // Views
     // -----------------------------------------------------------------
 
-    /// @notice Strict set membership. `namespaceId == 0` has no set, so this is
-    ///         always false. Operator-level blacklist status is NOT consulted here —
+    /// @notice Strict set membership, false while the namespace is suspended.
+    ///         `namespaceId == 0` has no set, so this is always false.
+    ///         Operator-level blacklist status is NOT consulted here —
     ///         off-chain consumers filter against `ContentBlacklist`.
     function isAuthorizedOrigin(uint256 namespaceId, address operator) external view returns (bool) {
-        return _origins[namespaceId].contains(operator);
+        return !isSuspended(namespaceId) && _origins[namespaceId].contains(operator);
     }
 
+    /// @notice The namespace's seated origins, empty while it is suspended. A
+    ///         suspension keeps the seats in storage, so they count again when
+    ///         it ends.
     function getOrigins(uint256 namespaceId) external view returns (address[] memory) {
+        if (isSuspended(namespaceId)) return new address[](0);
         return _origins[namespaceId].values();
+    }
+
+    /// @notice Whether `namespaceId`'s seats are currently suspended.
+    function isSuspended(uint256 namespaceId) public view returns (bool) {
+        // A term is days long, so a validator's seconds of timestamp drift
+        // cannot matter.
+        // forge-lint: disable-next-line(block-timestamp)
+        return block.timestamp < suspendedUntil[namespaceId];
     }
 
     /// @notice How many namespaces currently have a non-empty authorized set.

@@ -62,7 +62,8 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         the bootstrap multisig when one is
 ///                                         configured (ADR 009).
 ///           4. `_wireCrossContractRoles` — peer role grants (blacklist ejector,
-///                                          emergency multisig, PAUSER_ROLE on every
+///                                          emergency multisig on the blacklist and
+///                                          OriginAssignment, PAUSER_ROLE on every
 ///                                          Pausable target), run here while the
 ///                                          deployer still holds the role admin so
 ///                                          they skip the Timelock delay they would
@@ -291,8 +292,9 @@ abstract contract BaseProtocolDeploy is Script {
         if (address(cfg.ed25519Verifier) == address(0)) revert ZeroAddress("ed25519Verifier");
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
         if (cfg.emergencyMultisig == address(0)) revert ZeroAddress("emergencyMultisig");
-        // On mainnet the emergency multisig holds every PAUSER_ROLE and the
-        // blacklist emergency role, so it must be a real multisig, never
+        // On mainnet the emergency multisig holds every PAUSER_ROLE, the
+        // blacklist emergency role and the namespace suspension, so it must be
+        // a real multisig, never
         // the deployer key. Testnet and e2e deploys seat the deployer on purpose.
         if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) {
             if (cfg.emergencyMultisig == cfg.deployer) revert EmergencyMultisigIsDeployer(cfg.deployer);
@@ -472,6 +474,10 @@ abstract contract BaseProtocolDeploy is Script {
         // so grant explicitly.
         d.blacklist.grantRole(d.blacklist.EMERGENCY_MULTISIG_ROLE(), cfg.emergencyMultisig);
 
+        // EMERGENCY_ROLE on OriginAssignment: the emergency authority's namespace
+        // suspension. Its admin is GOVERNANCE_ROLE, so governance rotates it.
+        d.originAssignment.grantRole(d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
+
         // PAUSER_ROLE → the emergency multisig on every Pausable target (ADR 016
         // § Role Inventory: `EMERGENCY_ROLE` holds `pause()` on fund-holding /
         // Pausable contracts, a 3-of-5 multisig). No constructor grants
@@ -611,6 +617,8 @@ abstract contract BaseProtocolDeploy is Script {
         _requireRole(d.bond, d.bond.BLACKLIST_ROLE(), address(d.blacklist));
         // EMERGENCY_MULTISIG_ROLE on the blacklist.
         _requireRole(d.blacklist, d.blacklist.EMERGENCY_MULTISIG_ROLE(), cfg.emergencyMultisig);
+        // EMERGENCY_ROLE on the origin seat set.
+        _requireRole(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
         // PAUSER_ROLE on every deployed Pausable target.
         _requireRole(d.bond, d.bond.PAUSER_ROLE(), cfg.emergencyMultisig);
         _requireRole(d.router, d.router.PAUSER_ROLE(), cfg.emergencyMultisig);
@@ -623,6 +631,7 @@ abstract contract BaseProtocolDeploy is Script {
         _requireRoleAdmin(d.bond, d.bond.PAUSER_ROLE(), GOVERNANCE_ROLE);
         _requireRoleAdmin(d.router, d.router.PAUSER_ROLE(), GOVERNANCE_ROLE);
         _requireRoleAdmin(d.blacklist, d.blacklist.EMERGENCY_MULTISIG_ROLE(), GOVERNANCE_ROLE);
+        _requireRoleAdmin(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), GOVERNANCE_ROLE);
 
         // Address bindings.
         // OriginAssignment.vettingPolicy is a constructor binding, but re-read it

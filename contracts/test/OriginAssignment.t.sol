@@ -557,4 +557,158 @@ contract OriginAssignmentTest is Test {
         assertTrue(second == 1 || second == 3, "only 1 and 3 remain");
         assertEq(oa.assignedNamespaces(2, 1).length, 0);
     }
+
+    // -----------------------------------------------------------------
+    // Namespace suspension
+    // -----------------------------------------------------------------
+
+    address internal emergency = address(0xE111);
+    bytes32 internal constant NOTICE = keccak256("notice");
+    bytes32 internal constant EMERGENCY_ROLE = keccak256("EMERGENCY_ROLE");
+
+    function _grantEmergency() internal {
+        vm.prank(admin);
+        oa.grantRole(EMERGENCY_ROLE, emergency);
+    }
+
+    function _suspend(uint256 ns) internal {
+        vm.prank(emergency);
+        oa.suspendNamespace(ns, NOTICE);
+    }
+
+    /// A suspension hides the seats from both reads the node uses, and keeps
+    /// them in storage and in the namespace enumeration.
+    function test_suspend_hidesSeatsForTheTerm() public {
+        _vetAndSeatBoth();
+        _grantEmergency();
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.NamespaceSuspended(NS, uint64(block.timestamp) + 14 days, NOTICE, emergency);
+        _suspend(NS);
+
+        assertTrue(oa.isSuspended(NS));
+        assertEq(oa.getOrigins(NS).length, 0, "suspended seats do not count");
+        assertFalse(oa.isAuthorizedOrigin(NS, opA));
+        assertEq(oa.assignedNamespaceCount(), 1, "the namespace stays enumerated");
+
+        vm.warp(block.timestamp + 14 days - 1);
+        assertEq(oa.getOrigins(NS).length, 0, "still suspended one second before the end");
+
+        vm.warp(block.timestamp + 1);
+        assertFalse(oa.isSuspended(NS));
+        assertEq(oa.getOrigins(NS).length, 2, "the seats count again when the term ends");
+        assertTrue(oa.isAuthorizedOrigin(NS, opA));
+    }
+
+    /// A suspension of one namespace leaves the others alone.
+    function test_suspend_scopesToOneNamespace() public {
+        _vet(publisher);
+        registry.setOwner(2, publisher);
+        _seat(opA);
+        vm.prank(publisher);
+        oa.addOrigin(2, opA);
+        _grantEmergency();
+
+        _suspend(NS);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opA));
+        assertTrue(oa.isAuthorizedOrigin(2, opA));
+        assertEq(oa.getOrigins(2).length, 1);
+    }
+
+    /// The emergency authority suspends a namespace once. Neither a lapse nor a
+    /// lift gives it a second use.
+    function test_suspend_oncePerNamespace() public {
+        _vetAndSeatBoth();
+        _grantEmergency();
+        _suspend(NS);
+        assertTrue(oa.emergencySuspensionUsed(NS));
+
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.EmergencySuspensionUsed.selector, NS));
+        oa.suspendNamespace(NS, NOTICE);
+
+        vm.prank(admin);
+        oa.liftSuspension(NS);
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.EmergencySuspensionUsed.selector, NS));
+        oa.suspendNamespace(NS, NOTICE);
+
+        vm.warp(block.timestamp + 30 days);
+        vm.prank(emergency);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.EmergencySuspensionUsed.selector, NS));
+        oa.suspendNamespace(NS, NOTICE);
+    }
+
+    function test_suspend_requiresNoticeDigest() public {
+        _grantEmergency();
+        vm.prank(emergency);
+        vm.expectRevert(OriginAssignment.ZeroNoticeDigest.selector);
+        oa.suspendNamespace(NS, bytes32(0));
+    }
+
+    /// Only the emergency role suspends. Governance does not hold it.
+    function test_suspend_onlyEmergencyRole() public {
+        vm.prank(admin);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, admin, EMERGENCY_ROLE)
+        );
+        oa.suspendNamespace(NS, NOTICE);
+    }
+
+    /// Governance lifts a live suspension and the seats count again at once.
+    function test_lift_restoresSeats() public {
+        _vetAndSeatBoth();
+        _grantEmergency();
+        _suspend(NS);
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.NamespaceSuspensionLifted(NS, admin);
+        vm.prank(admin);
+        oa.liftSuspension(NS);
+
+        assertFalse(oa.isSuspended(NS));
+        assertEq(oa.getOrigins(NS).length, 2);
+    }
+
+    function test_lift_revertsWhenNotSuspended() public {
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotSuspended.selector, NS));
+        oa.liftSuspension(NS);
+
+        _grantEmergency();
+        _suspend(NS);
+        vm.warp(block.timestamp + 14 days);
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotSuspended.selector, NS));
+        oa.liftSuspension(NS);
+    }
+
+    function test_lift_onlyGovernance() public {
+        _grantEmergency();
+        _suspend(NS);
+        vm.prank(emergency);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, emergency, GOVERNANCE_ROLE)
+        );
+        oa.liftSuspension(NS);
+    }
+
+    /// Governance assigns and rotates the emergency authority.
+    function test_emergencyRole_isGovernanceAdministered() public view {
+        assertEq(oa.getRoleAdmin(EMERGENCY_ROLE), GOVERNANCE_ROLE);
+    }
+
+    function test_suspensionEventTopics_frozen() public pure {
+        assertEq(
+            OriginAssignment.NamespaceSuspended.selector,
+            keccak256("NamespaceSuspended(uint256,uint64,bytes32,address)"),
+            "NamespaceSuspended"
+        );
+        assertEq(
+            OriginAssignment.NamespaceSuspensionLifted.selector,
+            keccak256("NamespaceSuspensionLifted(uint256,address)"),
+            "NamespaceSuspensionLifted"
+        );
+    }
 }
