@@ -472,7 +472,8 @@ graph LR
 | OriginAssignment | CapacityBond | `isActive(operator)` (`addOrigin` seating gate + `pruneInactiveOrigin` cleanup predicate) | Public (read-only) | No |
 | OriginAssignment | PublisherRegistry | `ownerOf(namespaceId)` | Public (read-only) | No |
 | OriginAssignment | vetting policy | `isVetted(publisher)` (the installed `IVettingPolicy`; `addOrigin` gate + `isVettedPublisher` passthrough) | Public (read-only) | No |
-| Governor | OriginAssignment | `setVettingPolicy(policy)`, `removeOrigin(namespaceId, operator)`, `setMaxOriginsPerNamespace(cap)` | `GOVERNANCE_ROLE` on OriginAssignment | Yes |
+| Governor | OriginAssignment | `setVettingPolicy(policy)`, `removeOrigin(namespaceId, operator)`, `setMaxOriginsPerNamespace(cap)`, `liftSuspension(namespaceId)` | `GOVERNANCE_ROLE` on OriginAssignment | Yes |
+| Emergency multisig | OriginAssignment | `suspendNamespace(namespaceId, noticeDigest)`, `liftSuspension(namespaceId)` | `EMERGENCY_ROLE` on OriginAssignment | Yes |
 | Governor | ManualVettingPolicy | `grantRole(VETTER_ROLE, account)` / `revokeRole(...)` — moves who may vet, no contract swap | `GOVERNANCE_ROLE` admins `VETTER_ROLE` | Yes |
 | VETTER_ROLE holder | ManualVettingPolicy | `setVetted(publisher, vetted)` — approve or un-vet a publisher; an un-vet increments `nonces[publisher]` | `VETTER_ROLE` | Yes |
 | Anyone (normally the publisher) | ManualVettingPolicy | `claimVetting(publisher, signature)` — vet `publisher` with a signed `Vetting(publisher, nonce)` approval | The EIP-712 signer holds `VETTER_ROLE` and `nonce == nonces[publisher]` | Yes |
@@ -584,7 +585,8 @@ New top-level contracts integrate with the launch-time set via standard `AccessC
 | --- | --- | --- | --- | --- |
 | `DEFAULT_ADMIN_ROLE` | All contracts | Admin of every other role (grant/revoke) | Deployer EOA (transient) | **Renounced — no holder** (role table frozen; migration = redeploy) |
 | `BLACKLIST_ROLE` | CapacityBond | `ejectNode()`, `unEjectNode()` | ContentBlacklist contract | ContentBlacklist contract |
-| `GOVERNANCE_ROLE` | OriginAssignment | `setVettingPolicy()`, `removeOrigin()`, `setMaxOriginsPerNamespace()` | Admin | Governor via timelock |
+| `GOVERNANCE_ROLE` | OriginAssignment | `setVettingPolicy()`, `removeOrigin()`, `setMaxOriginsPerNamespace()`, `liftSuspension()`; admin of `EMERGENCY_ROLE` | Admin | Governor via timelock |
+| `EMERGENCY_ROLE` | OriginAssignment | `suspendNamespace()` (14-day term, once per namespace), `liftSuspension()` | Emergency multisig | 3-of-5 multisig; permanent, no sunset ([ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)); admined by `GOVERNANCE_ROLE`, so rotatable via timelocked proposal after the admin renounce |
 | `GOVERNANCE_ROLE` | ManualVettingPolicy | admin of `VETTER_ROLE` (`grantRole` / `revokeRole` — decides who vets) | Admin | Governor via timelock |
 | `VETTER_ROLE` | ManualVettingPolicy | `setVetted(publisher, bool)`; signs the `Vetting` approvals `claimVetting` accepts (EOA holders only) | `initialVetter` (may be unset) | Operator EOA / sign-up service key / multisig / Safe / Governor, as governance appoints |
 | `GOVERNANCE_ROLE` | ContentBlacklist, FeeRouter, CapacityBond, PublisherRegistry | `addHash()`, `removeHash()`, `addOperator()`, `removeOperator()`, `registerRegionalBody()` (ContentBlacklist); `setSplit(...)`, `setTreasury(...)`, `setWindowEpochs(...)`, `setDeliveryFloor(...)` (FeeRouter); `setMinBond`, `setMinCapacityMbps`, `setMaxCapacityMbps`, `setK`, `setAlpha`, `setCurrentTermsHash` (CapacityBond); `setMaxNamespacesPerPublisher` (PublisherRegistry) | Admin | Governor via timelock |
@@ -675,7 +677,9 @@ No external calls; no funds held. The contract therefore inherits no `Reentrancy
 | `pruneInactiveOrigin(namespaceId, operator)` | `CapacityBond.isActive(operator)` (read — the guard) | Permissionless; reverts `OperatorStillActive` if the operator is still active |
 | `setVettingPolicy(policy)` | None (state change only) | `GOVERNANCE_ROLE`; rejects the zero address (a concrete policy is always installed) |
 | `setMaxOriginsPerNamespace(uint256)` | None (state change only) | `GOVERNANCE_ROLE`; safety bounds enforced ([ADR 009](009-governance.md#adr-009-governance-model)) |
-| `isAuthorizedOrigin()`, `getOrigins()`, `isVettedPublisher()` (passthrough to the policy), `vettingPolicy()`, `assignedNamespaceCount()`, `assignedNamespaces()` | `isVettedPublisher` reads `vettingPolicy.isVetted`; the rest are local reads | N/A |
+| `suspendNamespace(namespaceId, noticeDigest)` | None (state change only) | `EMERGENCY_ROLE`; non-zero `noticeDigest`; once per namespace. Fixed 14-day term ([ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)) |
+| `liftSuspension(namespaceId)` | None (state change only) | `GOVERNANCE_ROLE` or `EMERGENCY_ROLE`; reverts unless the namespace is suspended; leaves `emergencySuspensionUsed` set |
+| `isAuthorizedOrigin()`, `getOrigins()` (both empty / false while the namespace is suspended), `isSuspended()`, `suspendedUntil()`, `emergencySuspensionUsed()`, `isVettedPublisher()` (passthrough to the policy), `vettingPolicy()`, `assignedNamespaceCount()`, `assignedNamespaces()` | `isVettedPublisher` reads `vettingPolicy.isVetted`; the rest are local reads | N/A |
 
 The vetting decision is a property of the installed policy, not `OriginAssignment` — see [ADR 011 § Vetting policies](011-content-takedown.md#vetting-policies) for the `ManualVettingPolicy` surface and the extension seam for future policies.
 

@@ -358,13 +358,27 @@ interface IOriginAssignment {
     // accumulating dead entries against maxOriginsPerNamespace.
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
 
+    // ---- Suspension: emergency authority, bounded (see § Namespace suspension) ----
+
+    // EMERGENCY_ROLE only. Suspends the namespace for SUSPENSION_TERM (14 days).
+    // Reverts on a zero noticeDigest, and if the emergency authority already
+    // suspended this namespace once.
+    function suspendNamespace(uint256 namespaceId, bytes32 noticeDigest) external;
+    // GOVERNANCE_ROLE or EMERGENCY_ROLE. Ends a live suspension. Reverts if
+    // the namespace is not suspended. A lift leaves emergencySuspensionUsed set.
+    function liftSuspension(uint256 namespaceId) external;
+    function isSuspended(uint256 namespaceId) external view returns (bool);
+    function suspendedUntil(uint256 namespaceId) external view returns (uint64);
+    function emergencySuspensionUsed(uint256 namespaceId) external view returns (bool);
+
     // Governable parameter with safety bounds (see ADR 009). Emits its own
     // update event: MaxOriginsPerNamespaceUpdated. Vetting-related parameters, if
     // any, live on the installed policy, not here.
     function setMaxOriginsPerNamespace(uint256 cap) external;
 
     // Views. For namespaceId == 0 these return empty / false — namespace 0
-    // has no authorized origins.
+    // has no authorized origins. While a namespace is suspended these return
+    // empty / false too.
     function isAuthorizedOrigin(uint256 namespaceId, address operator) external view returns (bool);
     function getOrigins(uint256 namespaceId) external view returns (address[] memory);
     // Passthrough to vettingPolicy().isVetted(publisher), so a caller reading
@@ -382,6 +396,8 @@ interface IOriginAssignment {
     event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
+    event NamespaceSuspended(uint256 indexed namespaceId, uint64 until, bytes32 noticeDigest, address indexed by);
+    event NamespaceSuspensionLifted(uint256 indexed namespaceId, address indexed by);
 }
 ```
 
@@ -408,7 +424,20 @@ interface IOriginAssignment {
 
 The split between the two decisions is deliberate. Publishers know their content best, so they choose which operators serve it. The network decides whether a publisher may seat origins at all, through a policy governance can swap as compliance needs change. Only that second question needs protocol-wide policy.
 
-The backstops are reactive, not preventive. Governance removes a bad origin, un-vets a bad publisher, or blacklists a bad operator. Each of the three takes effect on its own, without waiting for the others. Content integrity does not depend on any of them. Clients verify bytes against the BLAKE3 address, whoever served them ([ADR 002](002-content-addressing.md#adr-002-content-addressing)).
+The backstops are reactive, not preventive. Governance removes a bad origin, un-vets a bad publisher, or blacklists a bad operator. The emergency authority suspends a namespace when a removal cannot wait for a governance vote (see [§ Namespace suspension](#namespace-suspension)). Each backstop takes effect on its own, without waiting for the others. Content integrity does not depend on any of them. Clients verify bytes against the BLAKE3 address, whoever served them ([ADR 002](002-content-addressing.md#adr-002-content-addressing)).
+
+### Namespace suspension
+
+A publisher withdraws its own content: it unseats its origins, or its origins stop attesting a hash (see [§ Unassigned namespaces](#unassigned-namespaces)). Governance unseats any origin, but a governance vote takes about 10 days ([ADR 009](009-governance.md#emergency-multisig)). Namespace suspension closes the gap when a publisher does not respond and the content must leave the network at once.
+
+- **Who.** Only the `EMERGENCY_ROLE` holder calls `suspendNamespace(namespaceId, noticeDigest)`. The default holder is the emergency multisig. `GOVERNANCE_ROLE` administers the role, so governance assigns and rotates the holder.
+- **Effect.** While a namespace is suspended, its seats do not count. `getOrigins` returns an empty list and `isAuthorizedOrigin` returns false. The seats stay in storage. Each node drops the namespace's seats at its next seat-set read, so every origin attestation under the namespace becomes invalid ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). A cache then stops serving a hash of the namespace, unless it holds a live attestation for the hash in another namespace. Other namespaces of the same publisher do not change.
+- **Term.** A suspension lasts `SUSPENSION_TERM`, 14 days. The term is a constant. It is longer than one governance vote, so governance can act before the suspension lapses. When the term ends, the seats count again with no transaction.
+- **One use per namespace.** The emergency authority suspends each namespace one time only. A lapse or a lift does not give it a second use. Thus the emergency authority cannot keep a namespace off the network past one term without a vote.
+- **Lift.** Governance or the emergency authority lifts a live suspension at any time with `liftSuspension`. The emergency authority lifts its own suspension when it was a mistake or when the publisher has already removed the content, so the namespace does not wait for a vote. A lift only reduces the suspension: it leaves the one use spent.
+- **Governance.** To keep a namespace off the network after the term, governance unseats its origins with `removeOrigin` and un-vets the publisher through the installed policy, so that the publisher cannot seat new origins.
+- **Notice.** Each suspension commits to a notice document through `noticeDigest`, a non-zero `bytes32`. The `NamespaceSuspended` event records it, so each use is publicly attributable to a document. The document itself stays off-chain.
+- **Publisher seating during a suspension.** The publisher can still call `addOrigin` and `removeOrigin`. A new seat does not count until the suspension ends.
 
 ### Namespace 0
 
