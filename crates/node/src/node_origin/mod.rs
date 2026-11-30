@@ -703,8 +703,8 @@ pub struct NodeOriginDeps {
     /// `CapacityBond` EIP-712 bind domain (ADR 005). Used to sign the client
     /// identity binding this node attaches — over its OWN iroh `NodeId` with
     /// the buyer key — to every node→node pull, so an upstream node can prove
-    /// this node signs for a known lane on the named pool and, on its own cache miss, chain a
-    /// further reactive origin pull (`pull_authorized`, #1117). Built from
+    /// this node signs for a known lane on the named pool at admission (#1117).
+    /// Built from
     /// `chain_id` + the `CapacityBond` address, identical to the domain the
     /// serving side verifies against.
     pub bind_domain: Eip712Domain,
@@ -821,70 +821,11 @@ fn prune_and_check_wedged(
     wedged.contains_key(peer)
 }
 
-/// The hashes this node has a pull-leg open ([`NodeOrigin::open_pull_leg`]) in
-/// progress for, each with the number of opens in flight. The buffered
-/// [`Origin::fetch`] path does not mark its pulls here. A whole-blob request
-/// from an active staker for one of these hashes would close a pull-through
-/// loop (#2224), so the serve path refuses it (see
-/// [`NodeOrigin::refuses_whole_blob`]).
-#[derive(Debug, Default)]
-struct PendingOpens(std::sync::Mutex<HashMap<[u8; 32], usize>>);
-
-impl PendingOpens {
-    fn contains(&self, hash: &[u8; 32]) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(hash)
-    }
-}
-
-/// Marks one upstream open for a hash as in progress until it drops. Bind it
-/// to a named local for the whole open: dropping it at once marks nothing.
-#[derive(Debug)]
-#[must_use = "an open is marked in progress only while its guard lives"]
-struct PendingOpen {
-    pending: Arc<PendingOpens>,
-    hash: [u8; 32],
-}
-
-impl PendingOpen {
-    fn enter(pending: &Arc<PendingOpens>, hash: [u8; 32]) -> Self {
-        let mut opens = pending
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = opens.entry(hash).or_insert(0);
-        *count = count.saturating_add(1);
-        Self {
-            pending: Arc::clone(pending),
-            hash,
-        }
-    }
-}
-
-impl Drop for PendingOpen {
-    fn drop(&mut self) {
-        let mut opens = self
-            .pending
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = opens.get_mut(&self.hash) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                opens.remove(&self.hash);
-            }
-        }
-    }
-}
-
 /// Node-to-node pull-through [`Origin`]. Cheap to clone via the shared inner
 /// [`Arc`]; the runtime holds one and injects its dependencies once.
 #[derive(Debug, Clone)]
 pub struct NodeOrigin {
     deps: Arc<OnceLock<NodeOriginDeps>>,
-    pending: Arc<PendingOpens>,
 }
 
 impl NodeOrigin {
@@ -894,7 +835,6 @@ impl NodeOrigin {
     pub fn new() -> Self {
         Self {
             deps: Arc::new(OnceLock::new()),
-            pending: Arc::new(PendingOpens::default()),
         }
     }
 
@@ -918,27 +858,17 @@ impl NodeOrigin {
         Arc::clone(&self.deps)
     }
 
-    /// Mark an upstream open for `hash` as in progress until the guard drops.
-    fn enter_open(&self, hash: Hash) -> PendingOpen {
-        PendingOpen::enter(&self.pending, *hash.as_bytes())
-    }
-
-    /// Whether the serve path refuses a whole-blob request for `hash` from
-    /// `requester` (#2224). It does while this node's own upstream open for
-    /// `hash` is in progress and `requester` is an active staker. A partial
-    /// holder that answers such a request opens its own whole-blob pull, and
-    /// three or more partial holders then pull the blob from each other in a
-    /// loop. The fill is claimed only after the open, so the open is the window
-    /// a loop closes through. A client is never an active staker, so a client's
-    /// whole-blob request is never refused for this reason, nor is a ranged
-    /// request: a loop of ranged handshakes asks each holder only for blocks it
-    /// advertises, so it starts no recursive whole-blob pull. `false` on an
-    /// unprovisioned origin.
-    pub(crate) fn refuses_whole_blob(&self, hash: Hash, requester: [u8; 32]) -> bool {
-        self.deps.get().is_some_and(|deps| {
-            self.pending.contains(hash.as_bytes())
-                && deps.staker_set.is_active(&DhtNodeId::from_bytes(requester))
-        })
+    /// Whether `requester` is an active staker: a node, not a client. The serve
+    /// path runs its network miss path only for a requester that is not one
+    /// (ADR 005 § Discovery opens). A node that pulled for another node would
+    /// chain proxies, and partial holders that pulled for each other would loop
+    /// (#2224). Serving from this node's own origin backend is not a miss
+    /// path, so an origin still answers a node. `false` on an unprovisioned
+    /// origin, which knows no staker set and whose pull leg finds no candidate.
+    pub(crate) fn is_active_staker(&self, requester: [u8; 32]) -> bool {
+        self.deps
+            .get()
+            .is_some_and(|deps| deps.staker_set.is_active(&DhtNodeId::from_bytes(requester)))
     }
 
     /// The buyer-side cap on bytes held for one blob
@@ -1122,16 +1052,13 @@ impl Origin for NodeOrigin {
                 // is enough, and each open asks for the whole blob: the stream a
                 // holder serves is the pull's first leg.
                 let spec = OpenSpec::new(ctx, NO_NAMESPACE, (0, 0));
-                let assigned =
-                    assigned_origins(&discovered.attested, discovered.source, &providers);
                 let Discovery {
-                    mut ranked,
+                    ranked,
                     mut streams,
-                    cold,
                 } = open_and_rank(
                     deps,
                     providers,
-                    (&discovered.attested, &assigned),
+                    &discovered.attested,
                     hash_bytes,
                     OpenGather::EarlyExit,
                     U256::ZERO,
@@ -1139,15 +1066,6 @@ impl Origin for NodeOrigin {
                     &mut OpenTally::default(),
                 )
                 .await;
-                // The cold tail joins when no holder the walk can buy from
-                // served the span.
-                let heat = heat_of(deps, hash_bytes);
-                append_cold_tail(
-                    &mut ranked,
-                    cold,
-                    |c| usable_holder(deps, heat, c),
-                    hash_bytes,
-                );
                 let outcome = try_pull(
                     &deps_lock,
                     deps,
@@ -1208,9 +1126,8 @@ impl Origin for NodeOrigin {
 /// cannot run, a signature the upstream cannot verify, a cache store that cannot
 /// take the bytes. Reported as a miss it
 /// becomes a signed wire `NotFound`, a false claim about content that a broken
-/// node must not make. So it surfaces as an origin error instead, and the serve
-/// path's `CacheError::OriginError` → `FillOutcome::HardFault` →
-/// `ServeRejectReason::InternalError` chain answers the client `Declined`.
+/// node must not make. So it surfaces as an origin error instead, which a
+/// cache caller reports as `CacheError::OriginError`, a fault, not an absence.
 ///
 /// [`OriginPullError::Permanent`] rather than `Transient`, on three counts: the
 /// retry loop must not re-run a pull whose signer or store is broken; `Permanent` records
@@ -1249,22 +1166,6 @@ struct Discovered {
     /// requester is dropped, [`CandidateSource::Directory`] for a non-empty
     /// directory fallback, [`CandidateSource::None`] when both are empty.
     source: CandidateSource,
-}
-
-/// The hash's assigned origins among what a discovery knows: the `attested`
-/// origins, and `providers` too when `source` says they are the origin
-/// directory's fallback. No extra directory read: a DHT answer's holders are
-/// not taken as origins, and the supplement round names its own.
-pub(super) fn assigned_origins(
-    attested: &[DhtNodeId],
-    source: CandidateSource,
-    providers: &[DhtNodeId],
-) -> Vec<DhtNodeId> {
-    let mut assigned = attested.to_vec();
-    if source == CandidateSource::Directory {
-        assigned.extend(providers.iter().filter(|p| !attested.contains(p)));
-    }
-    assigned
 }
 
 /// Discover candidate providers for `hash`: the DHT iterative lookup first,
@@ -1562,18 +1463,13 @@ async fn discovery_ctx(deps: &NodeOriginDeps) -> Result<PoolContext, (PullMiss, 
     })
 }
 
-/// What one miss's discovery found: the ranked holders, the streams of those
-/// that served the span, and the cold pull-through targets.
+/// What one miss's discovery found: the ranked holders and the streams of
+/// those that served the span.
 pub(super) struct Discovery {
     /// The ranked holders, partial holders included.
     pub(super) ranked: Vec<Candidate>,
     /// The served holders' streams ([`OpenStreams`]).
     pub(super) streams: OpenStreams,
-    /// Assigned origins that answered `NotFound` with no block. They hold
-    /// nothing yet, so they carry no coverage and no size until a pull-through
-    /// open proves the size. The caller appends them to `ranked`
-    /// ([`append_cold_tail`]) once it knows no usable holder remains.
-    pub(super) cold: Vec<Candidate>,
 }
 
 /// The answers one discovery's rounds collected.
@@ -1583,8 +1479,6 @@ struct Gathered {
     candidates: Vec<Candidate>,
     /// The streams of the holders that served the span.
     streams: OpenStreams,
-    /// Assigned origins that answered `NotFound` with no block.
-    cold: Vec<Candidate>,
 }
 
 /// Open up to `open_fanout` providers with voucher-less `cdn/client/v1`
@@ -1592,15 +1486,9 @@ struct Gathered {
 /// and order them as each answer arrived decides ([`lead_then_rank`]): the
 /// first holder that served the span leads, because the pull pays on its
 /// stream at once, and the combined reputation-weighted selection score orders
-/// the rest. `tally` receives what the rounds saw.
-///
-/// `assigned` names the peers known to be the hash's assigned origins: the
-/// attested origins and the origin directory's. An assigned origin that
-/// answers `NotFound` with no block holds nothing yet but serves the blob from
-/// its own backend once asked to fill it: it is a cold pull-through target,
-/// not an absent peer, so it is not negative-cached. It is returned apart from
-/// the holders, and joins their walk only when no usable holder remains
-/// ([`append_cold_tail`]); the pull opens it with the pull-through flag.
+/// the rest. `tally` receives what the rounds saw. An assigned origin serves
+/// the blob from its own backend for any requester, so it answers as a holder
+/// like any other.
 ///
 /// Under [`OpenGather::CoverageUnion`], a round whose holders cannot span the
 /// blob also opens the `attested` origins and the origin directory's
@@ -1614,7 +1502,7 @@ struct Gathered {
 async fn open_and_rank(
     deps: &NodeOriginDeps,
     providers: Vec<DhtNodeId>,
-    (attested, assigned): (&[DhtNodeId], &[DhtNodeId]),
+    attested: &[DhtNodeId],
     hash_bytes: [u8; 32],
     gather: OpenGather,
     namespace_id: U256,
@@ -1625,7 +1513,7 @@ async fn open_and_rank(
     let mut gathered = Gathered::default();
     let resolved = open_round(
         deps,
-        (&providers, assigned),
+        &providers,
         hash_bytes,
         gather,
         spec,
@@ -1656,10 +1544,9 @@ async fn open_and_rank(
                  adds no unopened candidate"
             );
         } else {
-            // Every supplement candidate is an assigned origin.
             open_round(
                 deps,
-                (&origins, &origins),
+                &origins,
                 hash_bytes,
                 gather,
                 spec,
@@ -1682,17 +1569,12 @@ async fn open_and_rank(
     let Gathered {
         candidates,
         streams,
-        cold,
     } = gathered;
     tally.holders = count_u16(candidates.len());
     tally.spans = coverage_spans(hash_bytes, &candidates);
     let ranked = lead_then_rank(candidates, |c| streams.holds(&c.node_id));
     cache_holders(deps, target, &ranked);
-    Discovery {
-        ranked,
-        streams,
-        cold,
-    }
+    Discovery { ranked, streams }
 }
 
 /// Write the ranked holders to the candidate cache (ADR 001 §Candidate cache).
@@ -1724,37 +1606,10 @@ fn cache_holders(deps: &NodeOriginDeps, target: DhtHash, ranked: &[Candidate]) {
     );
 }
 
-/// Append the `cold` targets to `ranked`, nearest first (the client's cold
-/// order, #1911), when no holder in `ranked` is `usable`, and return their
-/// node ids; else drop them. Call it after `ranked` has lost every candidate
-/// the walk never tries (the requester), so a holder the walk would skip does
-/// not hide the cold targets. The cold targets are never cached: they hold
-/// nothing.
-pub(super) fn append_cold_tail(
-    ranked: &mut Vec<Candidate>,
-    mut cold: Vec<Candidate>,
-    usable: impl Fn(&Candidate) -> bool,
-    hash_bytes: [u8; 32],
-) -> Vec<[u8; 32]> {
-    if cold.is_empty() || ranked.iter().any(usable) {
-        return Vec::new();
-    }
-    cold.sort_by_key(|c| c.rtt_ms);
-    let ids = cold.iter().map(|c| c.node_id).collect();
-    debug!(
-        hash = %Hash::from_bytes(hash_bytes),
-        cold = cold.len(),
-        "node-origin: no holder serves the blob; assigned origins that need a fill are \
-         cold pull-through targets"
-    );
-    ranked.extend(cold);
-    ids
-}
-
 /// One concurrent discovery round over `peers`, pushing each holder into
-/// `gathered.candidates`, the stream of each holder that served the span into
-/// `gathered.streams`, and each peer of `assigned` that needs a fill into
-/// `gathered.cold`, until `gather`'s stop condition holds or the round drains.
+/// `gathered.candidates` and the stream of each holder that served the span
+/// into `gathered.streams`, until `gather`'s stop condition holds or the round
+/// drains.
 /// Returns the peers the round resolved: those it opened, and those the
 /// negative-cache and wedged filters skipped. A peer past the `open_fanout`
 /// cut is in neither, so a later round can open it. `tally` counts the peers
@@ -1767,7 +1622,7 @@ pub(super) fn append_cold_tail(
 /// the union the first round left open.
 async fn open_round(
     deps: &NodeOriginDeps,
-    (peers, assigned): (&[DhtNodeId], &[DhtNodeId]),
+    peers: &[DhtNodeId],
     hash_bytes: [u8; 32],
     gather: OpenGather,
     spec: &OpenSpec,
@@ -1820,7 +1675,7 @@ async fn open_round(
     tally.opened = tally.opened.saturating_add(count_u16(selected.len()));
     let mut opens: futures_util::stream::FuturesUnordered<_> = selected
         .iter()
-        .map(|&peer| open_candidate(deps, peer, hash_bytes, spec, assigned.contains(&peer)))
+        .map(|&peer| open_candidate(deps, peer, hash_bytes, spec))
         .collect();
     // A round that sends no open has no collection window to record.
     let sent_any = !opens.is_empty();
@@ -1838,13 +1693,7 @@ async fn open_round(
     // short of the holders that cover the rest.
     while let Some(result) = opens.next().await {
         let (candidate, stream) = match result {
-            Ok(Opened::Holder(candidate, stream)) => (candidate, stream),
-            Ok(Opened::Cold(candidate)) => {
-                // It refused the open: counted as absent, kept as a cold target.
-                tally.record(OpenDrop::Absent);
-                gathered.cold.push(candidate);
-                continue;
-            }
+            Ok(opened) => opened,
             Err(drop) => {
                 tally.record(drop);
                 continue;
@@ -1972,9 +1821,8 @@ async fn discovery_answer(
             hash_bytes,
             spec.namespace_id,
             span,
-            // A miss answers at once: discovery asks who holds the blob, and
-            // starts no upstream work on any peer.
-            false,
+            // This node is an active staker, so a peer that misses answers at
+            // once and starts no upstream work for it.
             OPEN_TIMEOUT,
         )
     };
@@ -2000,20 +1848,18 @@ async fn discovery_answer(
     .ok()
 }
 
-/// What one discovery open admitted.
-enum Opened {
-    /// A holder, and its stream when it served the span.
-    Holder(Candidate, Option<Box<decdn_client::OpenedStream>>),
-    /// An assigned origin that holds nothing yet: a cold pull-through target.
-    Cold(Candidate),
-}
+/// What one discovery open admitted: a holder, and its stream when it served
+/// the span.
+type Opened = (Candidate, Option<Box<decdn_client::OpenedStream>>);
 
 /// Open one provider for discovery: a voucher-less `cdn/client/v1` stream of
-/// `spec` that asks no upstream work of it. Returns a ranked-ready
-/// [`Candidate`], with the open's stream when it served the span, iff the peer
-/// answers as a holder: a served answer, which proves the blob size, or a
-/// `NotFound` that names the blocks the peer holds (a partial holder, with no
-/// stream and no proven size). Otherwise the [`OpenDrop`] that says why not.
+/// `spec`. This node is an active staker, so the provider runs no miss path
+/// for it: it answers from its store or its own origin backend. Returns a
+/// ranked-ready [`Candidate`], with the open's stream when it served the span,
+/// iff the peer answers as a holder: a served answer, which proves the blob
+/// size, or a `NotFound` that names the blocks the peer holds (a partial
+/// holder, with no stream and no proven size). Otherwise the [`OpenDrop`] that
+/// says why not.
 ///
 /// The answer's signed `rate_per_mb` is the candidate's quote, and a quote
 /// above `max_rate_per_mb` excludes it. Its RTT is the connection's path RTT,
@@ -2028,10 +1874,8 @@ enum Opened {
 /// ceiling also covers this node's own wait for a discovery slot; a same-region
 /// claim answered slower than [`REGION_LATENCY_MAX_MS`] scores
 /// [`Outcome::RegionLatencyMismatch`] (ADR 030); a reachable peer that holds no
-/// block is recorded in the negative cache, unless it is an `assigned_origin`
-/// that answered `NotFound`: that answer means it needs a fill, not that the
-/// blob is absent, so it is returned as [`Opened::Cold`] instead. A peer whose
-/// `payment_pools` hint does not route it to the buyer pool is dropped as
+/// block is recorded in the negative cache. A peer whose `payment_pools` hint
+/// does not route it to the buyer pool is dropped as
 /// [`OpenDrop::PoolNotAccepted`].
 // Straight-line open → classify → build; the tracing macros and the sequential
 // drop conditions inflate the cognitive-complexity metric past the threshold
@@ -2043,7 +1887,6 @@ async fn open_candidate(
     peer: DhtNodeId,
     hash_bytes: [u8; 32],
     spec: &OpenSpec,
-    assigned_origin: bool,
 ) -> Result<Opened, OpenDrop> {
     let Ok(pk) = PublicKey::from_bytes(peer.as_bytes()) else {
         // A staker-filtered routing entry should always decode; a failure
@@ -2148,10 +1991,7 @@ async fn open_candidate(
     }
     let holds_nothing = !served && opened.coverage().is_empty();
     let error = opened.ext().error().cloned();
-    // An assigned origin's `NotFound` says it has not filled the blob yet: its
-    // backend holds it, and a pull-through open fills it. A cold target.
-    let cold = holds_nothing && assigned_origin && error == Some(StreamError::NotFound);
-    if holds_nothing && !cold {
+    if holds_nothing {
         // Reachable but holds no block. A `NotFound` is the peer having just
         // looked, so it suppresses the pair for the cache-wide TTL; so does a
         // `Declined`, which says "stop asking". Not a reputation event: no
@@ -2224,16 +2064,12 @@ async fn open_candidate(
         total_bytes_hint: opened.proven_size().map(decdn_client::ProvenSize::get),
     };
     if served {
-        Ok(Opened::Holder(candidate, Some(Box::new(opened))))
-    } else if cold {
-        // Not negative-cached: the next miss asks it again.
-        opened.cancel();
-        Ok(Opened::Cold(candidate))
+        Ok((candidate, Some(Box::new(opened))))
     } else {
-        // A partial holder: its blocks are in hand, and its pull opens its own
-        // ranges asking it to fill what it lacks.
+        // A partial holder: its blocks are in hand, and its pull asks it for
+        // ranges inside them.
         opened.cancel();
-        Ok(Opened::Holder(candidate, None))
+        Ok((candidate, None))
     }
 }
 
@@ -2526,27 +2362,6 @@ enum EconGate {
     },
 }
 
-/// Whether `candidate` is a holder the walk can use: its answer served the
-/// span (it proved the size), and its quote is within this node's buy cap for
-/// the hash's `heat` — the decision [`economic_ceiling`] makes, with none of its
-/// metrics or logs.
-pub(super) fn usable_holder(deps: &NodeOriginDeps, heat: u32, candidate: &Candidate) -> bool {
-    if candidate.total_bytes_hint.is_none() {
-        return false;
-    }
-    let source = crate::warming_allowance::SourceId::from(candidate.node_id);
-    let ctx = crate::serve_economics::ServeEconomicsCtx {
-        sell_rate_per_mb: deps.config.sell_rate_base,
-        operator_bps: deps.config.operator_shares.bps(),
-        heat_estimate: heat,
-        warming_available: deps.config.warming.available(source),
-    };
-    deps.config
-        .serve_economics
-        .max_buy_per_mb(&ctx)
-        .is_none_or(|max_buy| candidate.rate_per_mb <= max_buy)
-}
-
 /// The ADR 041 buy ceiling for one candidate: derive this node's sell rate and the
 /// policy's two-regime buy cap, fold the cap into the effective stream ceiling, and
 /// decide whether to buy at all.
@@ -2837,10 +2652,10 @@ const fn no_step_why(stepped: &Stepped) -> &'static str {
 /// Attach this node's ADR 005 client identity binding to an upstream pull's
 /// `PoolContext` (#1117). Signs over our OWN endpoint `NodeId` with the
 /// lane's buyer key (`ctx.client_signer`) under the `CapacityBond` bind
-/// domain, so the upstream can prove we sign for a known lane on the named pool and, on its own
-/// cache miss, chain a further reactive origin pull (`pull_authorized`). A
-/// signing failure drops the candidate rather than sending an unbound request
-/// the upstream would refuse to chain — try the next provider instead.
+/// domain, so the upstream can prove at admission that we sign for a known
+/// lane on the named pool. A signing failure drops the candidate rather than
+/// sending an unbound request the upstream would refuse: try the next provider
+/// instead.
 ///
 /// Returns the error rather than swallowing it, so the caller can hand it to
 /// [`classify_pull_failure`]. `sign_client_binding` marks it [`LocalPullFault`], and

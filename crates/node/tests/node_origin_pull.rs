@@ -1197,7 +1197,7 @@ async fn cache_with_fs_origin_only(
 /// #1117: node→node CHAINED reactive pull-through. Node B pulls a blob from
 /// upstream A via its `NodeOrigin`; A does NOT hold the blob in its store — only
 /// in its own filesystem origin — so A can serve only by REACTIVELY pulling its
-/// origin, which A's `pull_authorized` gate allows solely because B now attaches
+/// origin, which A's admission allows solely because B now attaches
 /// an ADR 005 client identity binding (over B's OWN node id, signed with the
 /// lane's buyer key). B receiving the bytes, and A reading the blob and its
 /// outboard from its origin once, proves the binding propagated across the hop
@@ -1238,7 +1238,7 @@ async fn node_origin_pull_chains_reactive_origin_via_client_binding() -> Result<
         binding: binding_dom(),
     };
     // A reactively serves its OWN origin on a miss (#1116) — the chained pull B
-    // triggers. `pull_authorized` still gates it on B proving lane ownership.
+    // triggers. Admission still gates it on B proving lane ownership.
     let handler_a = build_handler_full_configured(
         a_id,
         &a_eth,
@@ -1739,21 +1739,18 @@ async fn serve_gated_correct_bytes(
 ) -> Result<()> {
     // The DECOUPLED serve-miss (#1621) opens its upstream through a header
     // handshake. A discovery open of the pull leg's first span, served, is that
-    // handshake: the pull leg adopts it (#2063), one bi-stream. A handshake that
-    // pulls through and has no size is a whole-tail open (`byte_offset == 0 &&
-    // byte_len == 0`) the buyer ABORTS right after reading `total_bytes` (it pulls
-    // no chunk, pays no voucher, records NO watermark), and the real `PeerSource`
-    // range pull follows on a SECOND bi-stream of the same connection.
+    // handshake: the pull leg adopts it (#2063), one bi-stream. An open the pull
+    // leg does not adopt is dropped after its header (no chunk, no voucher, no
+    // watermark), and the real `PeerSource` range pull follows on another
+    // bi-stream of the same connection.
     //
     // So loop over the connection's bi-streams, and answer every request's header
-    // at once: B needs the primed handshake's header to sign its response and
-    // claim its fill, so gating the header would stall it before the claim. Gate
-    // ONLY the chunk data of a real pull, and never signal `received` for a
-    // whole-tail handshake, so the test's `received` wait resolves on the real
-    // owner pull (the in-flight tee) landing, and the single `release` reaches the
-    // pull that actually blocks on it. A whole-tail handshake records no watermark,
-    // and a primed handshake is the one real pull, so `upstream.len() == 1`
-    // (single SPEND) holds either way.
+    // at once: B needs the handshake's header to sign its response and claim its
+    // fill, so gating the header would stall it before the claim. Gate ONLY the
+    // chunk data of the paid pull, and signal `received` only once its first
+    // voucher lands, so the test's `received` wait resolves on the real owner
+    // pull and the single `release` reaches the pull that blocks on it. A dropped
+    // open records no watermark, so `upstream.len() == 1` (single SPEND) holds.
     loop {
         // No further stream on this connection (the buyer finished on the handshake
         // alone, or the pooled connection closed) surfaces as an `accept_bi` error —
@@ -1761,7 +1758,7 @@ async fn serve_gated_correct_bytes(
         let Ok((mut send, mut recv)) = conn.accept_bi().await else {
             return Ok(());
         };
-        let (req, pull_through) = read_open(&mut recv).await?;
+        let req = read_open(&mut recv).await?;
         let body = StreamResponseBody {
             hash: req.hash,
             ok: true,
@@ -1778,14 +1775,21 @@ async fn serve_gated_correct_bytes(
         write_frame(&mut send, &encode_stream_response(&resp, Some(&resp_ext))?)
             .await
             .map_err(|e| anyhow::anyhow!("write response: {e}"))?;
-        if pull_through && req.byte_offset == 0 && req.byte_len == 0 {
-            // Whole-tail header handshake: loop back to accept the real pull's
-            // bi-stream. The buyer aborts after the header, so there is no voucher
-            // exchange to await. A discovery open asks no pull-through: the pull
-            // adopts it, so it is the real pull.
+        // The buyer either drops an open it does not adopt, or pays its first
+        // voucher on the stream it pulls on. A sub-interval blob takes exactly
+        // one voucher, which is also the closing one. Fail fast on any other
+        // frame so a future protocol drift surfaces here, not as an opaque
+        // buyer-side stall.
+        let Ok(frame) = read_frame(&mut recv, decdn_protocol::MAX_CHUNK_FRAME).await else {
             let _ = send.finish();
             continue;
-        }
+        };
+        let voucher_msg = decode_message::<ClientMessage>(&frame)
+            .map_err(|e| anyhow::anyhow!("decode voucher: {e}"))?
+            .0;
+        let ClientMessage::Voucher(_) = voucher_msg else {
+            anyhow::bail!("gated upstream: expected a Voucher, got {voucher_msg:?}");
+        };
         // The real range pull landed (B's claim_fill Owner pull is in flight, cache still empty);
         // hold its bytes until the test has opened the coalescing second request.
         received.notify_one();
@@ -1798,21 +1802,6 @@ async fn serve_gated_correct_bytes(
             .await
             .map_err(|e| anyhow::anyhow!("write chunk: {e}"))?;
         }
-        // Ack the closing voucher so the buyer proceeds to the integrity check (a
-        // sub-interval blob produces exactly one closing voucher). Fail fast on
-        // anything else so a future protocol drift surfaces here, not as an opaque
-        // buyer-side stall.
-        let voucher_msg = {
-            let frame = read_frame(&mut recv, decdn_protocol::MAX_CHUNK_FRAME)
-                .await
-                .map_err(|e| anyhow::anyhow!("read voucher: {e}"))?;
-            decode_message::<ClientMessage>(&frame)
-                .map_err(|e| anyhow::anyhow!("decode voucher: {e}"))?
-                .0
-        };
-        let ClientMessage::Voucher(_) = voucher_msg else {
-            anyhow::bail!("gated upstream: expected a closing Voucher, got {voucher_msg:?}");
-        };
         write_frame(&mut send, &encode_message(&ClientMessage::StreamEnd)?)
             .await
             .map_err(|e| anyhow::anyhow!("write end: {e}"))?;
@@ -3478,13 +3467,12 @@ async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> 
 /// Read the buyer's opening `StreamRequest` off a freshly-accepted client
 /// stream — the first move every hand-rolled upstream below makes.
 async fn read_stream_request(recv: &mut iroh::endpoint::RecvStream) -> Result<StreamRequest> {
-    Ok(read_open(recv).await?.0)
+    read_open(recv).await
 }
 
-/// Read one `StreamRequest` and whether it asks the node to pull through on a
-/// miss. A request with the flag unset is a voucher-less discovery open: the
-/// node origin opens every candidate this way before it pays anyone.
-async fn read_open(recv: &mut iroh::endpoint::RecvStream) -> Result<(StreamRequest, bool)> {
+/// Read one `StreamRequest`. Every open is the same request: a discovery open
+/// differs from a pull only in whether a voucher follows.
+async fn read_open(recv: &mut iroh::endpoint::RecvStream) -> Result<StreamRequest> {
     let frame = read_frame(recv, decdn_protocol::MAX_CHUNK_FRAME)
         .await
         .map_err(|e| anyhow::anyhow!("read request: {e}"))?;
@@ -3493,9 +3481,9 @@ async fn read_open(recv: &mut iroh::endpoint::RecvStream) -> Result<(StreamReque
     let ClientMessage::StreamRequest(req) = msg else {
         anyhow::bail!("expected a StreamRequest");
     };
-    let ext = decdn_protocol::client::parse_stream_request_ext(remainder)
+    decdn_protocol::client::parse_stream_request_ext(remainder)
         .map_err(|e| anyhow::anyhow!("decode request ext: {e}"))?;
-    Ok((req, ext.pull_through))
+    Ok(req)
 }
 
 /// Answer the request `req` the way a holder of `coverage` of a `total_bytes`
@@ -4292,8 +4280,8 @@ async fn serve_refusal(
     error: StreamError,
     discovery: RefuseDiscovery,
 ) -> Result<()> {
-    let (req, pull_through) = read_open(&mut recv).await?;
-    if !pull_through && discovery == RefuseDiscovery::AtAdmission {
+    let req = read_open(&mut recv).await?;
+    if discovery == RefuseDiscovery::AtAdmission {
         let full = Coverage::full(decdn_protocol::num_blocks(total_bytes));
         answer_open(
             &mut send,
@@ -6536,7 +6524,6 @@ async fn leaf_ranged_paid_pull(
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -6728,7 +6715,7 @@ fn decode_bao_whole(hash: Hash, total: u64, wire: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A leaf client that drives B's window-paced serve: it sends a bound
-/// `StreamRequest` (so B's `pull_authorized` passes), then pays one cumulative
+/// `StreamRequest` (so B's admission passes), then pays one cumulative
 /// voucher per interval as bytes arrive. With `drop_after_acks = Some(n)` it
 /// closes the connection immediately after paying the n-th voucher — the #856
 /// abandon shape. The wire carries the bao verified-stream (content + proof,
@@ -6830,7 +6817,6 @@ async fn leaf_paced_pull_mode(
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -7632,8 +7618,8 @@ async fn window_pull_through_funder_blacklisted_mid_stream_cuts_off_a_delegated_
     let leaf_funder = Arc::new(PrivateKeySigner::random());
     let leaf_delegate = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x2F);
-    // Starts empty: the open-time gates (`dispatch.rs`, `pull_authorized`) must
-    // admit the request, so the cut-off can only come from the mid-stream check.
+    // Starts empty: the admission gates must admit the request, so the cut-off
+    // can only come from the mid-stream check.
     let deny = Arc::new(decdn_node::content_deny::ContentDenylist::empty());
     let (handler_b, b_target, ep_b, _recorded, _cache_b, b_metrics, _local_rep, b_operator) =
         build_node_b_with_leaves(
@@ -9495,7 +9481,6 @@ async fn leaf_opens_paid_stream(
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -10034,14 +10019,16 @@ async fn window_pull_through_store_record_failure_is_a_node_fault_not_an_abandon
     Ok(())
 }
 
-/// A leaf that drops while B waits for its first proof is a pull-through abandon
-/// (#2134) and an unclaimed serve stream (#2073). B sends nothing before the
-/// lane holds credit, so it waits on the proof read, which fails on a
-/// peer-attributable transport error, and B meters the pull-through abandon. The
-/// leaf sent nothing after its request, so the inbound stream counts as
-/// unclaimed. It is neither a node fault nor a spent proof budget.
+/// A leaf that drops while B waits for its first proof is an unclaimed serve
+/// stream (#2073), and B starts no pull for it. B sends nothing before the lane
+/// holds credit, so it waits on the proof read, which fails on a
+/// peer-attributable transport error. The fill starts only at the first
+/// voucher, so no upstream pull is abandoned. The leaf sent nothing after its
+/// request, so the inbound stream counts as unclaimed. It is neither a node
+/// fault nor a spent proof budget.
 #[tokio::test(flavor = "multi_thread")]
-async fn window_pull_through_leaf_drop_before_paying_is_an_abandon_and_unclaimed() -> Result<()> {
+async fn window_pull_through_leaf_drop_before_paying_is_unclaimed_and_pulls_nothing() -> Result<()>
+{
     let payload_len = usize::try_from(CHUNK_BYTES.saturating_mul(3)).unwrap_or(usize::MAX);
     let payload = vec![0x5Eu8; payload_len];
     let hash = support::register_payload(&payload);
@@ -10094,7 +10081,7 @@ async fn window_pull_through_leaf_drop_before_paying_is_an_abandon_and_unclaimed
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_counter(&b_metrics, "streams_failed_total{direction=\"inbound\"}", 1)?;
-    assert_counter(&b_metrics, "node_pull_through_client_abandoned_total", 1)?;
+    assert_counter(&b_metrics, "node_pull_through_client_abandoned_total", 0)?;
     assert_counter(&b_metrics, "serve_stream_proof_budget_exhausted_total", 0)?;
     assert_counter(&b_metrics, "serve_stream_node_fault_total", 0)?;
     // The leaf left before it sent a proof: an unclaimed serve stream.
@@ -10138,7 +10125,7 @@ async fn window_pull_through_leaf_gone_while_the_pull_owes_the_first_byte_ends_t
     let b_buyer = Arc::new(PrivateKeySigner::random());
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x3D);
-    let (handler_b, b_target, ep_b, _recorded, cache_b, b_metrics, _local_rep, _b_operator) =
+    let (handler_b, b_target, ep_b, _recorded, cache_b, b_metrics, _local_rep, b_operator) =
         build_node_b(
             a_id,
             a_addr,
@@ -10157,7 +10144,7 @@ async fn window_pull_through_leaf_gone_while_the_pull_owes_the_first_byte_ends_t
     let leaf_sk = fresh_key();
     let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
     let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
-    let leaf = leaf_opens_paid_stream(
+    let mut leaf = leaf_opens_paid_stream(
         &leaf_ep,
         b_target,
         leaf_node_id,
@@ -10166,11 +10153,23 @@ async fn window_pull_through_leaf_gone_while_the_pull_owes_the_first_byte_ends_t
         hash,
     )
     .await?;
-    // B's fill for the leaf is live: B claims it before it signs the response.
-    anyhow::ensure!(
-        cache_b.in_flight_total(hash).is_some(),
-        "B's serve waits on a live fill"
-    );
+    // The first voucher starts B's fill: B claims it at admission.
+    leaf_sends_voucher(
+        &mut leaf.send,
+        &leaf_eth,
+        b_operator,
+        leaf_pool_id,
+        CHUNK_BYTES,
+        min_payment(CHUNK_BYTES, RATE),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cache_b.in_flight_total(hash).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("B's serve waits on a live fill"))?;
     leaf.conn.close(0u32.into(), b"gone");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -10189,7 +10188,9 @@ async fn window_pull_through_leaf_gone_while_the_pull_owes_the_first_byte_ends_t
     );
     assert_counter(&b_metrics, "node_pull_through_client_abandoned_total", 1)?;
     assert_counter(&b_metrics, "serve_stream_node_fault_total", 0)?;
-    assert_counter(&b_metrics, "serve_stream_unclaimed_total", 1)?;
+    // The leaf paid before it left: an abandon, not an unclaimed stream.
+    assert_counter(&b_metrics, "serve_stream_client_abandoned_total", 1)?;
+    assert_counter(&b_metrics, "serve_stream_unclaimed_total", 0)?;
     assert_counter(&b_metrics, "node_pull_leg_no_progress_total", 0)?;
     support::assert_inbound_failures_attributed(&b_metrics, 1).await?;
 
@@ -14866,24 +14867,13 @@ async fn spawn_holder_on(
                             (Arc::clone(&eth), dom.clone(), coverage.clone());
                         let refused = Arc::clone(&refused);
                         tokio::spawn(async move {
-                            let Ok((req, pull_through)) = read_open(&mut recv).await else {
+                            let Ok(req) = read_open(&mut recv).await else {
                                 return;
                             };
-                            if pull_through {
-                                let _ = refuse_at_open(
-                                    send,
-                                    &req,
-                                    (&eth, &dom),
-                                    (total_bytes, RATE),
-                                    StreamError::NotFound,
-                                )
-                                .await;
-                                return;
-                            }
-                            // A discovery open of a span the holder does not
-                            // cover is answered `NotFound` with its blocks: an
-                            // honest answer, not a refusal, so it gives its
-                            // slot back.
+                            // An open of a span the holder does not cover is
+                            // answered `NotFound` with its blocks, as the real
+                            // handler answers a staker: an honest answer, not a
+                            // refusal, so it gives its slot back.
                             let served = answer_open(
                                 &mut send,
                                 &mut recv,
@@ -15550,14 +15540,14 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         );
         assert_counter(&s_metrics, "node_pull_unreachable_total", 1)?;
     } else if case == DiscoveryCase::NoCoveringCandidate {
-        // No candidate covers block 1, so S refuses with a signed miss before
-        // `ok: true` rather than committing and truncating.
+        // No candidate covers block 1, so S ends the admitted stream with a
+        // `NotFound` stream error before any chunk rather than truncating it.
         let Err(err) = pulled else {
             anyhow::bail!("S must refuse when no candidate covers block 1");
         };
         anyhow::ensure!(
-            format!("{err:#}").contains("delivery refused"),
-            "S must refuse before committing, not truncate after `ok: true`: {err:#}"
+            format!("{err:#}").contains("stream error: NotFound"),
+            "S must refuse before any chunk, not truncate: {err:#}"
         );
         // S logs the refusal on the coverage-gate path with its shortfall (#2282).
         // Filtered by path too: the cases share this blob, so a single-process
@@ -15675,7 +15665,7 @@ async fn a_directory_origin_past_the_open_fanout_is_opened() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_covering_candidate_refuses_before_commit() -> Result<()> {
+async fn no_covering_candidate_refuses_before_any_chunk() -> Result<()> {
     serve_miss_discovery_case(DiscoveryCase::NoCoveringCandidate, 0).await
 }
 
@@ -15786,16 +15776,16 @@ async fn a_negative_cached_only_candidate_is_skipped_once_per_walk() -> Result<(
     Ok(())
 }
 
-/// The end-past-the-blob twin of `no_covering_candidate_refuses_before_commit`:
+/// The end-past-the-blob twin of `no_covering_candidate_refuses_before_any_chunk`:
 /// the identical no-covering-candidate discovery (P covers block 0 only, D is
 /// unreachable, no origin), but the leaf's requested end runs past the blob.
-/// `pull_range_uncovered`'s coverage gate refuses before `ok: true` here too.
+/// `pull_range_uncovered`'s coverage gate refuses before any chunk here too.
 /// Its `missing_ranges` call clamps the end; an unclamped call errors on it,
 /// and a gate that read the error as "not uncovered" would let a genuinely
-/// uncovered range through into a signed `ok: true` that then truncates
-/// instead of a clean refusal.
+/// uncovered range through into a stream that then truncates instead of a
+/// clean refusal.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_covering_candidate_with_end_past_the_blob_refuses_before_commit() -> Result<()> {
+async fn no_covering_candidate_with_end_past_the_blob_refuses_before_any_chunk() -> Result<()> {
     // `two_block_blob`'s fixed 16 KiB discovery-block override always yields a
     // 32 KiB blob; `serve_miss_discovery_case` builds its own copy (and its own
     // guard) from the same override, so this only needs the byte count, not a
@@ -15810,32 +15800,15 @@ async fn no_covering_candidate_with_end_past_the_blob_refuses_before_commit() ->
 struct HolderPull {
     /// Blocks the first-ranked holder holds and advertises.
     first_blocks: &'static [u32],
-    /// The leaf pulls from the first-ranked holder's own endpoint, so it is the
-    /// requester S discovers.
-    leaf_is_first: bool,
     /// How many `cdn/client/v1` streams the full holder O answers with a
     /// signed `NotFound` before it serves.
     full_holder_refusals: usize,
-    /// How S discovers its holders.
-    discovery: HolderDiscovery,
-}
-
-/// How serving node S discovers the holders in a [`HolderPull`]. The directory
-/// lists the full holder O in both shapes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HolderDiscovery {
-    /// A candidate-cache entry lists the first-ranked holder F and O.
-    CachedBoth,
-    /// The candidate cache is empty and the DHT record for the hash names F alone.
-    DhtNamesFirst,
 }
 
 /// What [`holder_pull_case`] observed at the first-ranked holder.
 struct FirstHolderSeen {
     /// Requests it refused as a miss: bytes it was asked for and does not hold.
     refused_misses: u64,
-    /// Bytes S's lane paid it for.
-    paid_bytes: U256,
     /// `cdn/client/v1` streams it ended, completed or failed.
     inbound_streams: u64,
     /// `cdn/client/v1` streams the full holder ended, completed or failed.
@@ -15865,7 +15838,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     let total_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
     let ab_pool_id = B256::repeat_byte(0xA4);
     let s_buyer = Arc::new(PrivateKeySigner::random());
-    let (f_id, f_addr, f_eth, ep_f, task_f, store_f, metrics_f) =
+    let (f_id, f_addr, f_eth, ep_f, task_f, _store_f, metrics_f) =
         spawn_block_holder(&payload, ab_pool_id, s_buyer.address(), case.first_blocks).await?;
     let (cache_o, hash_o, tmp_o) = cache_with_blob(&payload).await?;
     anyhow::ensure!(hash_o == hash, "full holder fixture hash mismatch");
@@ -15890,29 +15863,20 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
         total_bytes_hint: Some(total_bytes),
     };
     let candidate_cache = CandidateCache::new();
-    let mut discovery = FixtureDiscovery {
+    let discovery = FixtureDiscovery {
         stakers: HashSet::from([f_dht, o_dht]),
         directory: HashMap::from([(U256::ZERO, vec![o_dht])]),
         dht_peers: Vec::new(),
         open_fanout: 5,
         max_rate_per_mb: 0,
     };
-    let mut dht_server = None;
-    match case.discovery {
-        HolderDiscovery::CachedBoth => candidate_cache.insert(
-            ContentHash::from_bytes(*hash.as_bytes()),
-            vec![
-                opened(f_dht, first_coverage, 1),
-                opened(o_dht, Coverage::full(2), 500),
-            ],
-        ),
-        HolderDiscovery::DhtNamesFirst => {
-            let (dht_id, dht_addr, dht_ep, dht_task) =
-                spawn_dht_record_server(hash, f_dht, first_coverage).await?;
-            discovery.dht_peers.push((dht_id, dht_addr));
-            dht_server = Some((dht_ep, dht_task));
-        }
-    }
+    candidate_cache.insert(
+        ContentHash::from_bytes(*hash.as_bytes()),
+        vec![
+            opened(f_dht, first_coverage, 1),
+            opened(o_dht, Coverage::full(2), 500),
+        ],
+    );
     let addr_map = HashMap::from([(f_dht, f_eth), (o_dht, o_eth)]);
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -15931,14 +15895,9 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
         .await?;
     let task_s = spawn_server(ep_s.clone(), handler_s);
 
-    let (leaf_ep, leaf_node_id, own_leaf) = if case.leaf_is_first {
-        (ep_f.clone(), B256::from(*f_id.as_bytes()), false)
-    } else {
-        let leaf_sk = fresh_key();
-        let id = B256::from(*leaf_sk.public().as_bytes());
-        let (ep, _) = local_endpoint(leaf_sk, vec![]).await?;
-        (ep, id, true)
-    };
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
     let outcome = leaf_paced_pull(
         &leaf_ep,
         s_target,
@@ -15973,32 +15932,10 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     );
     let seen = FirstHolderSeen {
         refused_misses: counter_value(&metrics_f, "serve_stream_rejected_cache_miss_total")?,
-        paid_bytes: paid(&store_f, f_eth)?,
         inbound_streams: inbound_streams_ended(&metrics_f)?,
         full_holder_streams: inbound_streams_ended(&metrics_o)?,
     };
-    match (own_leaf, dht_server) {
-        (true, Some((dht_ep, dht_task))) => {
-            shutdown(
-                [task_s, task_f, task_o, dht_task],
-                [&leaf_ep, &ep_s, &ep_f, &ep_o, &dht_ep],
-            )
-            .await?;
-        }
-        (true, None) => {
-            shutdown([task_s, task_f, task_o], [&leaf_ep, &ep_s, &ep_f, &ep_o]).await?;
-        }
-        (false, Some((dht_ep, dht_task))) => {
-            shutdown(
-                [task_s, task_f, task_o, dht_task],
-                [&ep_s, &ep_f, &ep_o, &dht_ep],
-            )
-            .await?;
-        }
-        (false, None) => {
-            shutdown([task_s, task_f, task_o], [&ep_s, &ep_f, &ep_o]).await?;
-        }
-    }
+    shutdown([task_s, task_f, task_o], [&leaf_ep, &ep_s, &ep_f, &ep_o]).await?;
     Ok(seen)
 }
 
@@ -16011,9 +15948,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
 async fn a_serve_miss_asks_a_partial_holder_only_for_blocks_it_holds() -> Result<()> {
     let seen = holder_pull_case(HolderPull {
         first_blocks: &[1],
-        leaf_is_first: false,
         full_holder_refusals: 0,
-        discovery: HolderDiscovery::CachedBoth,
     })
     .await?;
     anyhow::ensure!(
@@ -16024,27 +15959,18 @@ async fn a_serve_miss_asks_a_partial_holder_only_for_blocks_it_holds() -> Result
     Ok(())
 }
 
-/// When the first run's holder refuses the header handshake, the walk moves on
-/// to the first-ranked partial holder, which lacks block 0, where the pull
-/// starts. Learning the blob's size from it asks only for a block it holds, so
-/// it refuses nothing as a miss.
+/// When the first run's holder answers the header handshake and then refuses
+/// the paid pull at admission, the pull asks it again: it is the sole coverer
+/// of block 0, where the pull starts. The first-ranked partial holder lacks
+/// block 0, so it is never asked for bytes it does not hold.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_first_run_handshake_asks_the_partial_holder_only_for_blocks_it_holds()
--> Result<()> {
-    // The full holder refuses two streams: a signed `NotFound` on the
-    // primed open reads as a range past the blob's end, so the handshake asks
-    // the full holder again for the whole blob, and that refusal fails it.
+async fn a_refused_first_run_asks_the_partial_holder_only_for_blocks_it_holds() -> Result<()> {
+    // The full holder refuses its first two paid streams at admission.
     let seen = holder_pull_case(HolderPull {
         first_blocks: &[1],
-        leaf_is_first: false,
         full_holder_refusals: 2,
-        discovery: HolderDiscovery::CachedBoth,
     })
     .await?;
-    anyhow::ensure!(
-        seen.inbound_streams > 0,
-        "the handshake never reached the partial holder after the full holder refused"
-    );
     anyhow::ensure!(
         seen.refused_misses == 0,
         "the partial holder was asked for bytes it does not hold ({} refused misses)",
@@ -16062,9 +15988,7 @@ async fn a_refused_first_run_handshake_asks_the_partial_holder_only_for_blocks_i
 async fn a_serve_miss_handshakes_with_the_first_runs_holder() -> Result<()> {
     let seen = holder_pull_case(HolderPull {
         first_blocks: &[1],
-        leaf_is_first: false,
         full_holder_refusals: 0,
-        discovery: HolderDiscovery::CachedBoth,
     })
     .await?;
     anyhow::ensure!(
@@ -16082,69 +16006,15 @@ async fn a_serve_miss_handshakes_with_the_first_runs_holder() -> Result<()> {
     Ok(())
 }
 
-/// A serve-miss never pulls from the node that asked for the blob: when the
-/// requester is itself a discovered holder, pulling from it would hand it back
-/// its own bytes, and between two nodes that each lack part of the blob it
-/// forms a loop.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_serve_miss_never_pulls_from_its_requester() -> Result<()> {
-    let seen = holder_pull_case(HolderPull {
-        first_blocks: &[0, 1],
-        leaf_is_first: true,
-        full_holder_refusals: 0,
-        discovery: HolderDiscovery::CachedBoth,
-    })
-    .await?;
-    anyhow::ensure!(
-        seen.paid_bytes == U256::ZERO,
-        "S pulled {} bytes from the node that asked it",
-        seen.paid_bytes
-    );
-    anyhow::ensure!(
-        seen.refused_misses == 0,
-        "the requester was sent a request it had to refuse"
-    );
-    Ok(())
-}
-
-/// A DHT answer that names only the requester takes the origin-directory
-/// fallback (#2534). A partial holder asks S for the blob while the DHT record
-/// for the hash names that holder alone. S drops the requester, so the DHT
-/// answer is empty, and S reads the directory, which lists the origin O. O
-/// fills the serve. A node that judged the fallback before the drop refused the
-/// request with no provider and never asked the directory.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dht_answer_naming_only_the_requester_falls_back_to_the_directory() -> Result<()> {
-    let seen = holder_pull_case(HolderPull {
-        first_blocks: &[1],
-        leaf_is_first: true,
-        full_holder_refusals: 0,
-        discovery: HolderDiscovery::DhtNamesFirst,
-    })
-    .await?;
-    anyhow::ensure!(
-        seen.paid_bytes == U256::ZERO,
-        "S pulled {} bytes from the node that asked it",
-        seen.paid_bytes
-    );
-    anyhow::ensure!(
-        seen.refused_misses == 0,
-        "the requester was sent a request it had to refuse"
-    );
-    Ok(())
-}
-
-/// #2224: while S's own upstream open for a blob is in progress, S refuses a
-/// whole-blob request for that blob from another node (an active staker) at
-/// once, without opening a second upstream leg. A loop of partial holders closes
-/// through exactly that window, because the fill is claimed only after the open.
-/// A staker's request with no open in progress, a client's whole-blob request
-/// and a staker's ranged request are not refused for this reason.
+/// S runs its network miss path only for a requester that is not an active
+/// staker (ADR 005 § Discovery opens). A staker's request for a blob S lacks
+/// gets a signed `NotFound` at once and opens no upstream leg, so proxies never
+/// chain and partial holders never pull for each other (#2224). A client's
+/// request for the same blob opens S's upstream leg.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn a_whole_blob_request_from_a_node_is_refused_while_its_upstream_open_runs() -> Result<()> {
-    let (_block_guard, payload, hash) = two_block_blob()?;
-    let total_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()> {
+    let (_block_guard, _payload, hash) = two_block_blob()?;
     let ab_pool_id = B256::repeat_byte(0xA5);
     let s_buyer = Arc::new(PrivateKeySigner::random());
 
@@ -16158,29 +16028,22 @@ async fn a_whole_blob_request_from_a_node_is_refused_while_its_upstream_open_run
     let task_u = spawn_a_counting_stalling_server(ep_u.clone(), Arc::clone(&u_streams));
     let u_dht = DhtNodeId::from_bytes(*u_id.as_bytes());
 
-    // Four leaves, each on its own lane at S. Leaves 1, 2 and 4 are active
-    // stakers (nodes); leaf 3 is a client.
-    let leaves: Vec<(iroh::SecretKey, Arc<PrivateKeySigner>, B256)> = (0u8..4)
-        .map(|i| {
-            (
-                fresh_key(),
-                Arc::new(PrivateKeySigner::random()),
-                B256::repeat_byte(0x60 + i),
-            )
-        })
-        .collect();
-    let [
-        (sk1, eth1, ch1),
-        (sk2, eth2, ch2),
-        (sk3, eth3, ch3),
-        (sk4, eth4, ch4),
-    ] = <[_; 4]>::try_from(leaves).map_err(|_| anyhow::anyhow!("four leaves"))?;
+    // Two leaves, each on its own lane at S: the staker is an active staker (a
+    // node), the client is not.
+    let (staker_sk, staker_eth, staker_ch) = (
+        fresh_key(),
+        Arc::new(PrivateKeySigner::random()),
+        B256::repeat_byte(0x60),
+    );
+    let (client_sk, client_eth, client_ch) = (
+        fresh_key(),
+        Arc::new(PrivateKeySigner::random()),
+        B256::repeat_byte(0x61),
+    );
     let mut discovery = FixtureDiscovery::directory_only(vec![u_dht], U256::ZERO);
-    for sk in [&sk1, &sk2, &sk4] {
-        discovery
-            .stakers
-            .insert(DhtNodeId::from_bytes(*sk.public().as_bytes()));
-    }
+    discovery
+        .stakers
+        .insert(DhtNodeId::from_bytes(*staker_sk.public().as_bytes()));
 
     let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, s_metrics, _) =
         build_serving_node(
@@ -16191,113 +16054,73 @@ async fn a_whole_blob_request_from_a_node_is_refused_while_its_upstream_open_run
             HashMap::from([(u_dht, u_eth.address())]),
             &[(u_id, addr_u)],
             &[
-                (ch1, eth1.address()),
-                (ch2, eth2.address()),
-                (ch3, eth3.address()),
-                (ch4, eth4.address()),
+                (staker_ch, staker_eth.address()),
+                (client_ch, client_eth.address()),
             ],
             U256::from(DEPOSIT_MICRO_USDC),
         )
         .await?;
     let task_s = spawn_server_concurrent(ep_s.clone(), handler_s);
 
-    let (ep1, _) = local_endpoint(sk1.clone(), vec![]).await?;
-    let (ep2, _) = local_endpoint(sk2.clone(), vec![]).await?;
-    let (ep3, _) = local_endpoint(sk3.clone(), vec![]).await?;
-    let (ep4, _) = local_endpoint(sk4.clone(), vec![]).await?;
-    let wait_for_opens = |n: usize, what: &'static str| {
-        let u_streams = Arc::clone(&u_streams);
-        async move {
-            tokio::time::timeout(Duration::from_secs(20), async {
-                while u_streams.load(Ordering::SeqCst) < n {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("{what}"))
-        }
-    };
+    let (ep_staker, _) = local_endpoint(staker_sk.clone(), vec![]).await?;
+    let (ep_client, _) = local_endpoint(client_sk.clone(), vec![]).await?;
 
-    // Leaf 1 (a staker) asks for the whole blob with no open in progress: not
-    // refused, so S starts its upstream open for the blob.
-    let first = {
-        let (ep, target, eth) = (ep1.clone(), s_target.clone(), Arc::clone(&eth1));
-        let id = B256::from(*sk1.public().as_bytes());
-        tokio::spawn(async move {
-            leaf_paced_pull(&ep, target, id, &eth, s_operator, ch1, hash, RATE, None).await
-        })
-    };
-    wait_for_opens(1, "a staker with no open in progress was refused").await?;
-
-    // Leaf 2 (a staker) asks for the whole blob while that open runs: refused at
-    // once.
+    // The staker asks for the whole blob: refused at once, with no upstream
+    // open.
     let refused = tokio::time::timeout(
         Duration::from_secs(5),
         leaf_paced_pull(
-            &ep2,
+            &ep_staker,
             s_target.clone(),
-            B256::from(*sk2.public().as_bytes()),
-            &eth2,
+            B256::from(*staker_sk.public().as_bytes()),
+            &staker_eth,
             s_operator,
-            ch2,
+            staker_ch,
             hash,
             RATE,
             None,
         ),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("the node's whole-blob request was not answered at once"))?;
+    .map_err(|_| anyhow::anyhow!("the staker's request was not answered at once"))?;
     let err = refused
         .err()
-        .ok_or_else(|| anyhow::anyhow!("the node's whole-blob request was served"))?;
+        .ok_or_else(|| anyhow::anyhow!("the staker's request was served"))?;
     anyhow::ensure!(
         format!("{err:#}").contains("NotFound"),
         "the refusal is a miss on the wire: {err:#}"
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
     anyhow::ensure!(
-        u_streams.load(Ordering::SeqCst) == 1,
-        "the refused request opened a second upstream leg"
+        u_streams.load(Ordering::SeqCst) == 0,
+        "the staker's request opened an upstream leg"
     );
     anyhow::ensure!(
-        counter_value(&s_metrics, "serve_stream_rejected_pull_loop_guard_total")? == 1,
-        "the refusal counts on its own reason"
-    );
-    anyhow::ensure!(
-        counter_value(&s_metrics, "serve_stream_rejected_cache_miss_total")? == 0,
-        "the refusal is not counted as a cache miss"
+        counter_value(&s_metrics, "serve_stream_rejected_cache_miss_total")? == 1,
+        "the refusal counts as a cache miss"
     );
 
-    // Leaf 3 (a client) asks for the whole blob too: not refused, so S opens a
-    // second upstream leg for it.
-    let third = {
-        let (ep, target, eth) = (ep3.clone(), s_target.clone(), Arc::clone(&eth3));
-        let id = B256::from(*sk3.public().as_bytes());
+    // The client asks for the same blob: S opens its upstream leg.
+    let client = {
+        let (ep, target, eth) = (ep_client.clone(), s_target.clone(), Arc::clone(&client_eth));
+        let id = B256::from(*client_sk.public().as_bytes());
         tokio::spawn(async move {
-            leaf_paced_pull(&ep, target, id, &eth, s_operator, ch3, hash, RATE, None).await
+            leaf_paced_pull(
+                &ep, target, id, &eth, s_operator, client_ch, hash, RATE, None,
+            )
+            .await
         })
     };
-    wait_for_opens(2, "the client's whole-blob request was refused").await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while u_streams.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the client's request opened no upstream leg"))?;
 
-    // Leaf 4 (a staker) asks for a range: not refused, so S opens a third leg.
-    let fourth = {
-        let (ep, target, eth) = (ep4.clone(), s_target.clone(), Arc::clone(&eth4));
-        let id = B256::from(*sk4.public().as_bytes());
-        let len = total_bytes / 2;
-        tokio::spawn(async move {
-            leaf_paced_pull_ranged(&ep, target, id, &eth, s_operator, ch4, hash, RATE, len).await
-        })
-    };
-    wait_for_opens(3, "the staker's ranged request was refused").await?;
-    anyhow::ensure!(
-        counter_value(&s_metrics, "serve_stream_rejected_pull_loop_guard_total")? == 1,
-        "only the one whole-blob request from a staker mid-open was refused"
-    );
-
-    first.abort();
-    third.abort();
-    fourth.abort();
-    shutdown([task_s, task_u], [&ep1, &ep2, &ep3, &ep4, &ep_s, &ep_u]).await?;
+    client.abort();
+    shutdown([task_s, task_u], [&ep_staker, &ep_client, &ep_s, &ep_u]).await?;
     Ok(())
 }
 
@@ -16687,82 +16510,10 @@ async fn a_serve_miss_pulls_from_a_directory_origin_with_an_empty_store() -> Res
     let discovery = spans
         .matching("discovery_open", "hash", &hash.to_string())
         .into_iter()
-        .filter(|s| {
-            s.fields.get("peer") == Some(&o)
-                && s.fields.get("pull_through").map(String::as_str) == Some("false")
-        })
+        .filter(|s| s.fields.get("peer") == Some(&o))
         .count();
-    anyhow::ensure!(
-        discovery == 1,
-        "S asks O once without pull-through, got {discovery}"
-    );
+    anyhow::ensure!(discovery == 1, "S asks O once, got {discovery}");
     shutdown([task_s, task_o], [&leaf_ep, &ep_s, &ep_o]).await?;
-    Ok(())
-}
-
-/// A holder that the walk drops does not hide the other origins. The leaf L is
-/// itself a full holder and S's directory lists it beside the origin O, whose
-/// store is empty. S never pulls from its requester, so it drops L, and O
-/// serves the leaf from its own origin.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_requester_holder_does_not_hide_the_directory_origin() -> Result<()> {
-    let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 241) as u8).collect();
-    let hash = support::register_payload(&payload);
-    let total_bytes = u64::try_from(payload.len())?;
-    let ab_pool_id = B256::repeat_byte(0xA8);
-    let s_buyer = Arc::new(PrivateKeySigner::random());
-    let (l_id, l_addr, l_eth, ep_l, task_l, _store_l) = spawn_partial_holder(
-        &payload,
-        ab_pool_id,
-        s_buyer.address(),
-        Coverage::full(decdn_protocol::num_blocks(total_bytes)),
-        0,
-    )
-    .await?;
-    let (o_id, o_addr, o_eth, ep_o, task_o, o_cache_metrics) =
-        spawn_fs_origin_node(&payload, ab_pool_id, s_buyer.address()).await?;
-    let l_dht = DhtNodeId::from_bytes(*l_id.as_bytes());
-    let o_dht = DhtNodeId::from_bytes(*o_id.as_bytes());
-
-    let leaf_eth = Arc::new(PrivateKeySigner::random());
-    let leaf_pool_id = B256::repeat_byte(0x8A);
-    let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, _s_metrics, _) =
-        build_serving_node(
-            ab_pool_id,
-            &s_buyer,
-            FixtureDiscovery::directory_only(vec![l_dht, o_dht], U256::ZERO),
-            CandidateCache::new(),
-            HashMap::from([(l_dht, l_eth), (o_dht, o_eth)]),
-            &[(l_id, l_addr), (o_id, o_addr)],
-            &[(leaf_pool_id, leaf_eth.address())],
-            U256::from(DEPOSIT_MICRO_USDC),
-        )
-        .await?;
-    let task_s = spawn_server(ep_s.clone(), handler_s);
-
-    // The leaf is L: S's requester, so never S's candidate.
-    let outcome = leaf_paced_pull(
-        &ep_l,
-        s_target,
-        B256::from(*l_id.as_bytes()),
-        &leaf_eth,
-        s_operator,
-        leaf_pool_id,
-        hash,
-        RATE,
-        None,
-    )
-    .await?;
-    anyhow::ensure!(
-        outcome.completed && outcome.hash_ok && outcome.received == total_bytes,
-        "the requester's delivery must complete through the directory origin"
-    );
-    anyhow::ensure!(
-        o_cache_metrics.pull_through_bytes.get() == support::own_origin_egress(&payload)?,
-        "O must read the blob and its outboard from its origin once, got {} bytes",
-        o_cache_metrics.pull_through_bytes.get()
-    );
-    shutdown([task_s, task_l, task_o], [&ep_s, &ep_l, &ep_o]).await?;
     Ok(())
 }
 

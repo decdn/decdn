@@ -255,11 +255,12 @@ pub async fn census_nodes(
 
 /// Open each of `nodes` for each of `hashes`, and keep every verified answer.
 ///
-/// Each open is a voucher-less `cdn/client/v1` open of the whole blob that
-/// asks no pull-through ([`crate::discovery_open`]), on `conns`, and names
+/// Each open is a voucher-less `cdn/client/v1` open of the whole blob
+/// ([`crate::discovery_open`]) on `conns`, and names
 /// `ctx`'s pool, signer, binding and capability like a pull's discovery: a
 /// holder answers its signed quote, its proven size and its coverage, and a
-/// node that misses answers a signed `NotFound` at once. The census cancels
+/// node that misses answers with its upstream's proven size, or a signed
+/// `NotFound` when it finds none. The census cancels
 /// every stream once it has answered, so it pays nothing. `namespace_id` is
 /// the routing hint each open carries. Every answer is verified against its
 /// operator's address under `chain`'s `CapacityBond` domain before it counts
@@ -306,7 +307,7 @@ pub async fn census(
                 // node's permit: a node refuses one more than 30 s from its
                 // clock, and a census can run longer. The open bounds its own
                 // dial and exchange.
-                let res = open_at(target, cand, spec, stream_dom, hash, false).await;
+                let res = open_at(target, cand, spec, stream_dom, hash).await;
                 let (outcome, stream) = classify_open(cand, res, 0);
                 if let Some(stream) = stream {
                     stream.cancel();

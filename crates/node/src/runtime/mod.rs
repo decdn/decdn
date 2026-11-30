@@ -1175,26 +1175,23 @@ async fn build_chain_and_handlers(
     let mut pull_through = None;
     let mut pull_through_origin = None;
     if cfg.cache.node_to_node_pull_through_enabled {
-        // The outer deadline bounds how long a miss blocks the delivery path before
-        // falling back to `NotFound`. It is *derived* from the per-candidate budget
-        // (`node_pull_timeout_sec`) rather than equal to it: the handler wraps the
-        // whole `discover → open → rank → pull` fetch in one `tokio::time::timeout`,
-        // so an outer deadline equal to the per-candidate timeout would cancel the
-        // fetch the instant candidate #1 stalls, before the `MAX_PROVIDER_ATTEMPTS`
-        // fallback loop ever reaches candidates #2..N (#859). `outer_pull_deadline`
-        // budgets all three of each candidate's sequential stages — pool open,
-        // stream open, and one silent-streaming window — plus one-time discovery
-        // slack. Whether the pull can actually succeed additionally depends on the
-        // `NodeOrigin` being provisioned; an unprovisioned origin just makes the
-        // `get` a fast miss.
+        // The outer deadline bounds how long the pull leg's open holds a miss's
+        // answer. It is *derived* from the per-candidate budget
+        // (`node_pull_timeout_sec`) rather than equal to it: one deadline covers
+        // the whole `discover → open → rank` walk, so a deadline equal to the
+        // per-candidate timeout would cancel the walk the instant candidate #1
+        // stalls, before it reaches candidates #2..N (#859). `outer_pull_deadline`
+        // budgets all three of each candidate's sequential stages (pool open,
+        // stream open, and one silent-streaming window) plus one-time discovery
+        // slack. An unprovisioned `NodeOrigin` finds no candidate, so its open is
+        // a fast miss.
         let per_candidate = Duration::from_secs(cfg.cache.node_pull_timeout_sec);
         let stall = Duration::from_secs(cfg.cache.node_pull_stall_window_sec);
         let outer_deadline = crate::selection::outer_pull_deadline(per_candidate, stall);
         pull_through = Some(outer_deadline);
-        // Credit-paced pull-through (#856, ADR 037): when the `NodeOrigin` is
-        // available, serve cache misses by fusing the upstream pull with downstream
-        // delivery, paced by the downstream lane's credit (ADR 003 § Credit
-        // Window) instead of the buffered `populate`.
+        // Credit-paced pull-through (#856, ADR 037): the `NodeOrigin` serves a
+        // cache miss by fusing the upstream pull with downstream delivery, paced
+        // by the downstream lane's credit (ADR 003 § Credit Window).
         if let Some(origin) = &infra.pull_through_origin {
             pull_through_origin = Some(Arc::clone(origin));
         }

@@ -2,33 +2,11 @@ use super::*;
 use decdn_protocol::{Coverage, VoucherRejectReason};
 use std::assert_matches;
 
-/// A hash stays pending while any open for it is in flight, and clears when
-/// the last guard drops. Another hash is never pending (#2224).
+/// An unprovisioned origin knows no staker set, so it holds no requester to be
+/// an active staker; its pull leg finds no candidate and misses cleanly.
 #[test]
-fn an_open_stays_pending_until_its_last_guard_drops() {
-    let pending = Arc::new(PendingOpens::default());
-    let (hash, other) = ([1u8; 32], [2u8; 32]);
-    let first = PendingOpen::enter(&pending, hash);
-    let second = PendingOpen::enter(&pending, hash);
-    assert!(pending.contains(&hash));
-    assert!(!pending.contains(&other));
-    drop(first);
-    assert!(pending.contains(&hash), "one open is still in flight");
-    drop(second);
-    assert!(!pending.contains(&hash), "the last guard clears the hash");
-    assert!(
-        pending.0.lock().unwrap().is_empty(),
-        "a cleared hash leaves no entry behind"
-    );
-}
-
-/// An unprovisioned origin refuses nothing, even with an open marked.
-#[test]
-fn an_unprovisioned_origin_refuses_no_whole_blob_request() {
-    let origin = NodeOrigin::new();
-    let hash = Hash::from_bytes([3u8; 32]);
-    let _open = origin.enter_open(hash);
-    assert!(!origin.refuses_whole_blob(hash, [4u8; 32]));
+fn an_unprovisioned_origin_knows_no_staker() {
+    assert!(!NodeOrigin::new().is_active_staker([4u8; 32]));
 }
 
 /// The wedge is a FIXED [`WEDGED_PROVIDER_SUPPRESSION_SECS`] window measured from the
@@ -1177,29 +1155,6 @@ fn candidate(id: u8, rtt_ms: u32, total_bytes_hint: Option<u64>) -> Candidate {
     }
 }
 
-/// The assigned origins are the attested ones, plus the providers only when
-/// they are the origin directory's fallback: a DHT answer's holders are not
-/// origins.
-#[test]
-fn assigned_origins_take_the_providers_only_from_the_directory() {
-    let node = |b: u8| DhtNodeId::from_bytes([b; 32]);
-    let attested = [node(1)];
-    let providers = [node(1), node(2)];
-    assert_eq!(
-        assigned_origins(&attested, CandidateSource::Dht, &providers),
-        vec![node(1)]
-    );
-    assert_eq!(
-        assigned_origins(&attested, CandidateSource::Directory, &providers),
-        vec![node(1), node(2)],
-        "a provider already attested is listed once"
-    );
-    assert_eq!(
-        assigned_origins(&[], CandidateSource::None, &[]),
-        Vec::<DhtNodeId>::new()
-    );
-}
-
 /// The first answer that served the span leads the pull, even when the score
 /// would rank it last; the score orders only the answers behind it. With no
 /// served answer, the score orders every answer.
@@ -1234,36 +1189,4 @@ fn the_first_served_answer_leads_and_the_score_orders_the_rest() {
 
     let order = super::lead_then_rank(answers(), |_| false);
     assert_eq!(ids(&order), ids(&super::rank(answers())));
-}
-
-/// The cold tail joins only when no holder is usable, nearest first, and the
-/// ids it returns are the targets it appended.
-#[test]
-fn the_cold_tail_joins_only_without_a_usable_holder_nearest_first() {
-    let hash = [5u8; 32];
-    let cold = || vec![candidate(7, 300, None), candidate(8, 20, None)];
-
-    // A usable holder keeps the cold targets out.
-    let mut ranked = vec![candidate(1, 10, Some(4096))];
-    let ids = append_cold_tail(&mut ranked, cold(), |c| c.total_bytes_hint.is_some(), hash);
-    assert!(ids.is_empty());
-    assert_eq!(ranked.len(), 1);
-
-    // A holder the walk cannot use (here: above the buy cap) does not.
-    let mut ranked = vec![candidate(1, 10, Some(4096))];
-    let ids = append_cold_tail(&mut ranked, cold(), |_| false, hash);
-    assert_eq!(ids, vec![[8; 32], [7; 32]], "nearest first");
-    let order: Vec<[u8; 32]> = ranked.iter().map(|c| c.node_id).collect();
-    assert_eq!(order, vec![[1; 32], [8; 32], [7; 32]], "after the holders");
-
-    // A partial holder serves no span, so the cold targets join after it.
-    let mut ranked = vec![candidate(2, 10, None)];
-    let ids = append_cold_tail(&mut ranked, cold(), |c| c.total_bytes_hint.is_some(), hash);
-    assert_eq!(ids.len(), 2);
-    assert_eq!(ranked.len(), 3);
-
-    // No cold target: nothing joins.
-    let mut ranked = Vec::new();
-    assert!(append_cold_tail(&mut ranked, Vec::new(), |_| false, hash).is_empty());
-    assert!(ranked.is_empty());
 }

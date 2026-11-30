@@ -1164,6 +1164,6 @@ pub trait decdn_client::Funder: core::marker::Send + core::marker::Sync
 pub fn decdn_client::Funder::pool_spent(&self) -> core::option::Option<alloy_primitives::aliases::U256>
 pub fn decdn_client::Funder::recover(&self, alloy_primitives::aliases::U256) -> decdn_bao_range::ingest::SourceFuture<'_, decdn_client::source::Recovery>
 pub fn decdn_client::check_size_proof([u8; 32], &decdn_protocol::size_proof::SizeProof) -> core::result::Result<decdn_bao_range::size_proof::ProvenSize, decdn_client::UnprovenSize>
-pub async fn decdn_client::discovery_open(&decdn_client::connection::Connections, &iroh_base::endpoint_addr::EndpointAddr, alloy_primitives::bits::address::Address, &decdn_client::PoolContext, &alloy_sol_types::eip712::Eip712Domain, [u8; 32], [u8; 32], (u64, u64), bool, core::time::Duration) -> anyhow::Result<decdn_client::OpenedStream>
+pub async fn decdn_client::discovery_open(&decdn_client::connection::Connections, &iroh_base::endpoint_addr::EndpointAddr, alloy_primitives::bits::address::Address, &decdn_client::PoolContext, &alloy_sol_types::eip712::Eip712Domain, [u8; 32], [u8; 32], (u64, u64), core::time::Duration) -> anyhow::Result<decdn_client::OpenedStream>
 pub type decdn_client::ProgressCallback = (dyn core::ops::function::Fn(u64, u64) + core::marker::Send + core::marker::Sync)
 pub type decdn_client::SinkFuture<'a, T> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = anyhow::Result<T>> + core::marker::Send + 'a)>>

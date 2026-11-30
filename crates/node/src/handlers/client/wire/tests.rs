@@ -61,9 +61,6 @@ fn a_miss_refusal_carries_the_fault_reason_and_a_stable_path_name() {
             "pull_leg_miss",
         ),
         (MissPath::PullLegTimeout, "pull_leg_timeout"),
-        (MissPath::BufferedMiss, "buffered_miss"),
-        (MissPath::NoPullThrough, "no_pull_through"),
-        (MissPath::NoLane, "no_lane"),
         (MissPath::UnprovenSize, "unproven_size"),
     ];
     for (path, name) in paths {
@@ -239,14 +236,6 @@ fn a_coverage_gate_refusal_logs_its_shortfall() {
     assert!(!line.contains("cause="), "{line}");
     assert!(!line.contains("source="), "{line}");
     assert!(!line.contains("opened="), "{line}");
-}
-
-/// A throttled no-lane line counts the lines it stands for.
-#[test]
-fn a_throttled_no_lane_refusal_logs_its_suppressed_count() {
-    let line = refusal_line(MissRefusal::new(false, MissPath::NoLane), Some(7));
-    assert!(line.contains("path=\"no_lane\""), "{line}");
-    assert!(line.contains("suppressed=7"), "{line}");
 }
 
 /// The whole classification rests on a marker staying recoverable under the

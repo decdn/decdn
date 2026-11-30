@@ -59,7 +59,6 @@ async fn open_on(
         hash,
         decdn_protocol::client::NO_NAMESPACE,
         (0, 0),
-        false,
         OPEN,
     )
     .await
@@ -108,11 +107,10 @@ async fn a_discovery_open_returns_the_verified_answer() -> anyhow::Result<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let [(req, ext)] = requests.as_slice() else {
+    let [(req, _)] = requests.as_slice() else {
         anyhow::bail!("one request, got {}", requests.len());
     };
     anyhow::ensure!(req.pool_id == ctx.pool_id.0);
-    anyhow::ensure!(!ext.pull_through, "a discovery open asks no pull-through");
     opened.cancel();
     ep.close().await;
     Ok(())

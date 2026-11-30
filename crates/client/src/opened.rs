@@ -373,8 +373,6 @@ pub(crate) struct OpenArgs<'a> {
     pub(crate) timestamp_us: u64,
     /// The wall-clock bound on the connect and the exchange.
     pub(crate) open: Duration,
-    /// Whether a node that misses the blob fills it before it answers.
-    pub(crate) pull_through: bool,
 }
 
 /// `conn`'s path RTT in milliseconds now ([`path_rtt`]); `None` for a
@@ -529,9 +527,9 @@ async fn open_on_warm(
 ///
 /// The request carries `ctx`'s pool, binding and capability like any open,
 /// and asks for `span` (`(byte_offset, byte_len)`, a `byte_len` of `0` to the
-/// end). With `pull_through` unset, a node that misses the blob answers a
-/// signed `NotFound` at once and does no upstream work; with it set, the node
-/// runs its miss path and admits the payer before it fills.
+/// end). It is the same request a pull sends. A node that misses the blob runs
+/// its miss path before it answers only for a requester that is not an active
+/// staker, and fills only after the first voucher.
 ///
 /// The RTT is the estimate of the path the connection sends on as the answer
 /// arrives, direct or relayed: the answer counts at once. It is the
@@ -560,7 +558,6 @@ async fn open_on_warm(
         pool_id = %ctx.pool_id,
         byte_offset = span.0,
         byte_len = span.1,
-        pull_through = pull_through,
     )
 )]
 pub async fn discovery_open(
@@ -572,7 +569,6 @@ pub async fn discovery_open(
     hash: [u8; 32],
     namespace_id: [u8; 32],
     span: (u64, u64),
-    pull_through: bool,
     open: Duration,
 ) -> anyhow::Result<OpenedStream> {
     let args = OpenArgs {
@@ -585,7 +581,6 @@ pub async fn discovery_open(
         byte_len: span.1,
         timestamp_us: crate::targets::micros_now(),
         open,
-        pull_through,
     };
     open_shared(conns, target, args, true, true).await
 }

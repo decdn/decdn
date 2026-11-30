@@ -454,10 +454,9 @@ pub struct PoolContext {
     /// signature over the requester's own iroh `NodeId`, see
     /// [`sign_client_binding`]). Attached to every `cdn/client/v1` request's
     /// `ext` so the serving node can recover the signing address, tie the
-    /// request to the `(pool, signer, provider)` lane its vouchers pay on
-    /// (`pull_authorized`), and reactively populate from its configured origin
-    /// (#1115). `None` ⇒ no binding is sent (an on-chain/registered
-    /// requester).
+    /// request to the `(pool, signer, provider)` lane its vouchers pay on, and
+    /// admit the stream at its first voucher. `None` ⇒ no binding is sent (an
+    /// on-chain/registered requester).
     pub client_binding: Option<ClientBinding>,
     /// Optional pool owner capability delegating spend to `client_signer`
     /// (ADR 003 §Capability delegation, `buyer_pool::self_owned_lane_ctx` /
@@ -606,11 +605,11 @@ impl PoolContext {
 /// `BindNodeId(nodeId)` attestation over the requester's OWN iroh
 /// `NodeId`, signed with the lane's voucher signer key
 /// ([`PoolContext::client_signer`]). The serving node recovers the signer via
-/// `ecrecover` (`verify_binding`) and checks it signs for a known lane on the named pool before
-/// honoring a cache-miss origin pull (`pull_authorized`, ADR 003 §Off-Chain
+/// `ecrecover` (`verify_binding`) and, at admission on the first voucher,
+/// checks it signs for a known lane on the named pool (ADR 003 §Off-Chain
 /// Ephemeral Binding). Used by the CLI client fetch (#1115) and by node-to-node
 /// pulls, where `node_origin` binds its upstream requests so an upstream can
-/// chain a further reactive origin pull (#1117).
+/// serve them from its own origin (#1117).
 ///
 /// `own_node_id` MUST be the requester's own endpoint `NodeId` — what the peer
 /// authenticates as `conn.remote_id()` — NOT the target node's. `bind_domain` is
@@ -638,14 +637,11 @@ pub fn sign_client_binding(
 }
 
 /// Build the trailing [`StreamRequestExt`]: the context's client identity
-/// binding and owner capability, when it carries them, and `pull_through`.
-/// Applied by [`exchange`], the single request site, so the capability rides
-/// the same session-start request as the binding.
-///
-/// A pull asks for `pull_through`: it expects the node to fill a span it does
-/// not hold before it answers. A discovery open does not: a node that misses
-/// answers at once ([`discovery_open`]).
-fn request_ext(ctx: &PoolContext, pull_through: bool) -> StreamRequestExt {
+/// binding and owner capability, when it carries them. Applied by
+/// [`exchange`], the single request site, so the capability rides the same
+/// session-start request as the binding. Every open sends the same request:
+/// a discovery open and a pull differ only in whether a voucher follows.
+fn request_ext(ctx: &PoolContext) -> StreamRequestExt {
     StreamRequestExt {
         binding: ctx.client_binding.clone(),
         capability: ctx.capability.as_ref().map(|signed| WireCapability {
@@ -653,7 +649,6 @@ fn request_ext(ctx: &PoolContext, pull_through: bool) -> StreamRequestExt {
             expiry: signed.capability.expiry,
             owner_signature: signed.signature.as_bytes().to_vec(),
         }),
-        pull_through,
     }
 }
 
@@ -2080,9 +2075,8 @@ async fn exchange(
         };
         // Two-phase encode (ADR 005): attach the client identity binding when the
         // context carries one, so the serving node can prove lane authority and
-        // authorize a cache-miss origin pull (#1115), and say whether a miss
-        // fills before the answer.
-        let ext = request_ext(args.ctx, args.pull_through);
+        // authorize a cache-miss origin pull (#1115).
+        let ext = request_ext(args.ctx);
         let payload = decdn_protocol::encode_stream_request(&req, Some(&ext))
             .map_err(|e| anyhow::anyhow!("encode stream request: {e}").context(LocalPullFault))?;
         write_frame(&mut send, &payload)
@@ -3346,8 +3340,6 @@ async fn open_progressive_pull_impl(
             byte_len,
             timestamp_us,
             open: deadlines.open,
-            // A pull expects the node to fill a span it misses before it answers.
-            pull_through: true,
         };
         opened::open_answer(source, owner, args, false, false)
             .await?

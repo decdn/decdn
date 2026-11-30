@@ -6,7 +6,7 @@ use bytes::Bytes;
 use decdn_cache::CacheResult;
 use futures_util::{Stream, StreamExt};
 
-use super::admission::{Admission, Admitted};
+use super::admission::{Admitted, DeferredAdmission};
 use super::credit::Acquired;
 use super::outcome::ServeEnd;
 use super::serve_waits::{ServeWaits, Wait};
@@ -179,10 +179,10 @@ impl ClientHandler {
     /// takedown, a spent proof budget), or `Refused` when the stream answered
     /// before admission and its admission refused at the payer's first proof.
     ///
-    /// `admission` is [`Admission::OnFirstProof`] for an open that answered
-    /// before admission: the loop waits for the payer's first proof while the
-    /// store sets up its export, then admits ([`Self::admit_on_first_proof`]).
-    /// A refusal goes out as a `StreamError` before any `ChunkData`.
+    /// Every stream answers before admission: the loop waits for the payer's
+    /// first proof while the store sets up its export, then runs `admission`
+    /// ([`Self::admit_on_first_proof`]). A refusal goes out as a `StreamError`
+    /// before any `ChunkData`.
     ///
     /// # Errors
     ///
@@ -207,7 +207,7 @@ impl ClientHandler {
         byte_offset: u64,
         byte_len: u64,
         total_bytes: u64,
-        admission: Admission,
+        admission: DeferredAdmission,
         rate_per_mb: u64,
         first_byte: FirstByteClock,
     ) -> anyhow::Result<ServeEnd> {
@@ -252,7 +252,7 @@ impl ClientHandler {
         byte_offset: u64,
         byte_len: u64,
         total_bytes: u64,
-        admission: Admission,
+        admission: DeferredAdmission,
         reader: &mut BufferedProofReader,
         rate_per_mb: u64,
         mut first_byte: FirstByteClock,
@@ -308,28 +308,23 @@ impl ClientHandler {
                 .await
                 .map_err(|e| anyhow::Error::from(e).context("cache export_bao_range_stream failed"))
         };
-        let (data, admitted) = match admission {
-            Admission::Admitted(admitted) => (export.await?, admitted),
-            Admission::OnFirstProof(_) if total_bytes == 0 => {
-                drop(export);
-                return self
-                    .complete_delivery(send, recv, &mut waits, hash, 0, None)
-                    .await;
-            }
-            Admission::OnFirstProof(adm) => {
-                // The wait for the proof is the payer's: the first-byte clock
-                // leaves it out. The export's setup that outlasts it stays in.
-                let proof = async {
-                    self.await_first_proof(conn, recv, reader).await?;
-                    anyhow::Ok(std::time::Instant::now())
-                };
-                let (data, proof_at) = tokio::try_join!(export, proof)?;
-                first_byte.mark_first_proof_at(proof_at);
-                match self.admit_on_first_proof(adm).await {
-                    Ok(admitted) => (data, admitted),
-                    Err(reason) => return self.refuse_admission(send, reason).await,
-                }
-            }
+        if total_bytes == 0 {
+            drop(export);
+            return self
+                .complete_delivery(send, recv, &mut waits, hash, 0, None)
+                .await;
+        }
+        // The wait for the proof is the payer's: the first-byte clock leaves it
+        // out. The export's setup that outlasts it stays in.
+        let proof = async {
+            self.await_first_proof(conn, recv, reader).await?;
+            anyhow::Ok(std::time::Instant::now())
+        };
+        let (data, proof_at) = tokio::try_join!(export, proof)?;
+        first_byte.mark_first_proof_at(proof_at);
+        let admitted = match self.admit_on_first_proof(admission).await {
+            Ok(admitted) => admitted,
+            Err(reason) => return self.refuse_admission(send, reason).await,
         };
         // Refresh recency once the stream is admitted and before the first
         // byte goes out, so a blob still carrying the open-time seed does not

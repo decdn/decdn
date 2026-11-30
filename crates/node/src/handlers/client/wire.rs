@@ -265,8 +265,7 @@ impl ClientHandler {
     }
 
     /// [`Self::respond_error`] advertising `coverage` in the refusal: the
-    /// blocks a partial holder holds, on a miss that asks for no
-    /// pull-through.
+    /// blocks a partial holder holds whole.
     pub(super) async fn respond_refusal(
         &self,
         send: &mut SendStream,
@@ -290,9 +289,9 @@ impl ClientHandler {
     /// log it once at info. The log line names the exit that refused (`path`),
     /// which the wire answer and the per-reason metric do not carry, so an
     /// operator can see why this node answered a request `NotFound` or
-    /// `Declined`. A [`MissPath::NoLane`] line passes the
-    /// `no_lane_miss_log` throttle first, because a remote peer reaches that
-    /// path at will.
+    /// `Declined`. A line on a path that runs no network miss path passes the
+    /// `no_miss_path_log` throttle first ([`MissPath::is_peer_reachable`]),
+    /// because a remote peer reaches those paths at will.
     ///
     /// The line follows the send, so it appears only when the stream ends as
     /// this refusal. A signing or encoding fault, or a write that fails on this
@@ -307,18 +306,53 @@ impl ClientHandler {
         refusal: MissRefusal,
         rate_per_mb: u64,
     ) -> anyhow::Result<super::outcome::ServeEnd> {
+        self.respond_miss_with_coverage(send, req, refusal, rate_per_mb, Coverage::empty())
+            .await
+    }
+
+    /// [`Self::respond_miss`] advertising `coverage` in the refusal: the blocks
+    /// a partial holder holds whole.
+    pub(super) async fn respond_miss_with_coverage(
+        &self,
+        send: &mut SendStream,
+        req: &StreamRequest,
+        refusal: MissRefusal,
+        rate_per_mb: u64,
+        coverage: Coverage,
+    ) -> anyhow::Result<super::outcome::ServeEnd> {
         let end = self
-            .respond_error(send, req, refusal.reason, rate_per_mb)
+            .respond_refusal(send, req, refusal.reason, rate_per_mb, coverage)
             .await
             .with_context(|| format!("send the {} serve-miss refusal", refusal.path.as_str()))?;
-        match refusal.path {
-            MissPath::NoLane => {
-                if let Some(suppressed) = self.no_lane_miss_log.admit() {
-                    log_miss_refusal(req, refusal, Some(suppressed));
-                }
+        if refusal.path.is_peer_reachable() {
+            if let Some(suppressed) = self.no_miss_path_log.admit() {
+                log_miss_refusal(req, refusal, Some(suppressed));
             }
-            _ => log_miss_refusal(req, refusal, None),
+        } else {
+            log_miss_refusal(req, refusal, None);
         }
+        Ok(end)
+    }
+
+    /// End an admitted serve-miss stream whose fill cannot run, after its
+    /// signed answer: write `refusal`'s wire class as a `StreamError` before
+    /// any `ChunkData`, log it as [`Self::respond_miss`] does, and finish the
+    /// stream cleanly.
+    ///
+    /// # Errors
+    ///
+    /// An encoding fault or a write to a stream this node already closed.
+    pub(super) async fn refuse_after_answer(
+        &self,
+        send: &mut SendStream,
+        req: &StreamRequest,
+        refusal: MissRefusal,
+    ) -> anyhow::Result<super::outcome::ServeEnd> {
+        let end = self
+            .refuse_admission(send, refusal.reason)
+            .await
+            .with_context(|| format!("send the {} serve-miss refusal", refusal.path.as_str()))?;
+        log_miss_refusal(req, refusal, None);
         Ok(end)
     }
 

@@ -52,7 +52,6 @@ fn sample_ext() -> StreamRequestExt {
     StreamRequestExt {
         binding: Some(sample_binding()),
         capability: Some(sample_capability()),
-        pull_through: true,
     }
 }
 
@@ -190,7 +189,6 @@ fn stream_request_ext_validate_rejects_empty_capability_signature() {
             expiry: 0,
             owner_signature: Vec::new(),
         }),
-        pull_through: false,
     };
     assert_eq!(
         ext.validate(),
@@ -905,7 +903,6 @@ fn stream_request_ext_validate_rejects_wrong_len_binding_sig() {
             binding_signature: vec![0x01; BINDING_SIG_LEN - 1],
         }),
         capability: None,
-        pull_through: false,
     };
     assert_eq!(
         ext.validate(),
@@ -1112,26 +1109,6 @@ fn stream_response_ext_tolerates_future_trailing_bytes() -> Result<(), postcard:
     let mut bytes = postcard::to_allocvec(&ext)?;
     bytes.extend_from_slice(&[0xAAu8, 0xBB, 0xCC]);
     assert_eq!(parse_stream_response_ext(&bytes)?, ext);
-    Ok(())
-}
-
-/// `pull_through` rides at the end of the request extension and round-trips
-/// both ways.
-#[test]
-fn stream_request_ext_pull_through_roundtrip() -> Result<(), postcard::Error> {
-    for pull_through in [false, true] {
-        let ext = StreamRequestExt {
-            pull_through,
-            ..sample_ext()
-        };
-        let buf = encode_stream_request(&sample_request(), Some(&ext))?;
-        let (_, remainder) = postcard::take_from_bytes::<ClientMessage>(&buf)?;
-        assert_eq!(parse_stream_request_ext(remainder)?, ext);
-    }
-    assert!(
-        !StreamRequestExt::default().pull_through,
-        "an open runs no miss path unless it asks"
-    );
     Ok(())
 }
 
@@ -1565,10 +1542,9 @@ fn client_control_frame_ceiling_holds_the_largest_message() -> Result<(), Box<dy
             expiry: u64::MAX,
             owner_signature: vec![0x06; VOUCHER_SIG_LEN],
         }),
-        pull_through: true,
     };
     let request_len = encode_stream_request(&request, Some(&ext))?.len();
-    assert_eq!(request_len, 474, "StreamRequest + ext at full width");
+    assert_eq!(request_len, 473, "StreamRequest + ext at full width");
 
     let rejected = StreamError::VoucherRejected {
         reason: VoucherRejectReason::BytesRegression,

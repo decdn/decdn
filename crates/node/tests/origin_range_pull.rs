@@ -190,7 +190,7 @@ fn counter_value(metrics: &Arc<Metrics>, name: &str) -> anyhow::Result<u64> {
 
 /// A manual `cdn/client/v1` client that requests the bounded range
 /// `[byte_offset, byte_offset + byte_len)` with an ownership binding (so the
-/// server's `pull_authorized` gate passes), pays the vouchers the server
+/// server's admission passes), pays the vouchers the server
 /// collects ahead of delivery, and returns the assembled range bytes. Modeled on
 /// `node_origin_pull::leaf_paced_pull`, but the last voucher keys on the
 /// requested `byte_len` — the server proves the *whole-blob* size, yet only the
@@ -228,7 +228,6 @@ async fn ranged_paid_pull(
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -431,7 +430,6 @@ async fn idle_open(
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -691,7 +689,6 @@ async fn unauthorized_range_request_triggers_no_origin_fetch() -> anyhow::Result
     let ext = StreamRequestExt {
         binding: None,
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -2544,7 +2541,6 @@ async fn own_origin_size_proof_fault_refuses_internal_error_not_cache_miss() -> 
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -2651,7 +2647,6 @@ async fn cold_out_of_bounds_range_is_refused_before_signing() -> anyhow::Result<
             binding_signature,
         }),
         capability: None,
-        pull_through: true,
     };
     let req = StreamRequest {
         hash: *hash.as_bytes(),
@@ -3831,12 +3826,10 @@ async fn two_concurrent_disjoint_own_origin_misses_two_fetches_no_wedge() -> any
     Ok(())
 }
 
-/// A bound ext for `client_eth` on the connection of `client_node_id`, with
-/// `pull_through` as given.
+/// A bound ext for `client_eth` on the connection of `client_node_id`.
 fn bound_ext(
     client_eth: &PrivateKeySigner,
     client_node_id: B256,
-    pull_through: bool,
 ) -> anyhow::Result<StreamRequestExt> {
     let binding_hash = binding_signing_hash(client_node_id, &binding_dom());
     Ok(StreamRequestExt {
@@ -3848,7 +3841,6 @@ fn bound_ext(
                 .to_vec(),
         }),
         capability: None,
-        pull_through,
     })
 }
 
@@ -3890,7 +3882,7 @@ async fn repeat_opens_for_an_absent_hash_read_the_origin_once() -> anyhow::Resul
         )
         .await
         .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
-    let ext = bound_ext(&client_eth, client_node_id, false)?;
+    let ext = bound_ext(&client_eth, client_node_id)?;
 
     for _ in 0..2 {
         let (mut send, mut recv) = conn
@@ -4017,7 +4009,7 @@ async fn an_underfunded_own_origin_open_is_refused_at_admission_and_reads_no_ran
         byte_len: 0,
         timestamp_us: now_us(),
     };
-    let ext = bound_ext(&client_eth, client_node_id, true)?;
+    let ext = bound_ext(&client_eth, client_node_id)?;
     write_frame_to(&mut send, &encode_stream_request(&req, Some(&ext))?).await?;
     let (resp, _resp_ext) = read_stream_response(&mut recv).await?;
     anyhow::ensure!(resp.body.ok, "the own-origin open answers before admission");

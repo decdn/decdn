@@ -539,7 +539,7 @@ fn warming_candidate(
 }
 
 /// Open `hash` on `cand` for discovery ([`crate::discovery_open`]) as `spec`
-/// says, with no pull-through unless `pull_through` is set. A span the node
+/// says. A span the node
 /// cannot serve as asked (one that starts past the blob's end, which a node
 /// refuses `Declined` with no size, or that the answer proves past the end)
 /// is opened once more for the whole blob: the answer still proves the size
@@ -550,10 +550,9 @@ pub(crate) async fn open_candidate(
     spec: OpenSpec<'_>,
     stream_domain: &alloy::sol_types::Eip712Domain,
     hash: [u8; 32],
-    pull_through: bool,
 ) -> anyhow::Result<OpenedStream> {
     let target = candidate_target(cand, relay);
-    open_at(&target, cand, spec, stream_domain, hash, pull_through).await
+    open_at(&target, cand, spec, stream_domain, hash).await
 }
 
 /// [`open_candidate`] at a dial `target` the caller built, such as a pinned
@@ -564,7 +563,6 @@ pub(crate) async fn open_at(
     spec: OpenSpec<'_>,
     stream_domain: &alloy::sol_types::Eip712Domain,
     hash: [u8; 32],
-    pull_through: bool,
 ) -> anyhow::Result<OpenedStream> {
     let open = |span| {
         crate::discovery_open(
@@ -576,7 +574,6 @@ pub(crate) async fn open_at(
             hash,
             spec.namespace_id,
             span,
-            pull_through,
             Duration::from_millis(SELECT_OPEN_TIMEOUT_MS),
         )
     };
@@ -649,7 +646,7 @@ pub(crate) fn classify_open(
         return match error {
             // A partial holder that does not cover the span refuses it with
             // the blocks it holds: a holder of those blocks, with no stream.
-            // Its lane opens its own ranges with pull-through.
+            // Its lane opens its own ranges.
             Some(decdn_protocol::client::StreamError::NotFound) if !coverage.is_empty() => {
                 if over_ceiling {
                     return (OpenOutcome::OverCeiling, None);
@@ -708,9 +705,10 @@ pub(crate) fn classify_open(
 /// serve at all — a cache holder OR a bonded non-holder that can pull through
 /// (#1911).
 ///
-/// Every open is voucher-less and asks no pull-through (`open_candidate`):
+/// Every open is voucher-less (`open_candidate`):
 /// a holder answers its signed quote, its proven size and its coverage, and a
-/// node that misses answers a signed `NotFound` at once. Every answer is
+/// node that misses answers with its upstream's proven size, or a signed
+/// `NotFound` when it finds none. Every answer is
 /// verified before it can influence the order: value invariants, echoed-field
 /// correlation, `operator_sig` recovery to the candidate's on-chain operator
 /// address (ADR 005 § Signer binding), and the coverage against the signed `ok`. A
@@ -764,7 +762,7 @@ pub async fn open_and_order(
                 span,
                 max_rate_per_mb,
             };
-            let res = open_candidate(&cand, relay, spec, &stream_domain, hash, false).await;
+            let res = open_candidate(&cand, relay, spec, &stream_domain, hash).await;
             log_open_result(&cand, &res, started);
             let conn = res.as_ref().ok().map(OpenedStream::connection);
             let (outcome, opened) = classify_open(&cand, res, max_rate_per_mb);
@@ -1180,7 +1178,7 @@ async fn discover_provider(
 /// `cfg.min_fresh_candidates` records are selectable, or when admission still
 /// leaves the set below that floor — either way the caller falls back to a
 /// discovery round. Takes no connection, so it structurally opens nothing:
-/// each lane opens its own stream, with pull-through.
+/// each lane opens its own stream.
 fn store_fast_path(
     store: &crate::PeerStore,
     cfg: &crate::StoreConfig,
@@ -1664,8 +1662,8 @@ pub(crate) fn pinned_target(
     (cand, target)
 }
 
-/// The pinned node as its own only holder, opened with pull-through for the
-/// fetch's first leg (`open.spec.span`): the size its answer proves is the
+/// The pinned node as its own only holder, opened for the fetch's first leg
+/// (`open.spec.span`): the size its answer proves is the
 /// fetch's size, and its stream is the first leg's, which the fetch adopts.
 /// An open that fails, that does not verify, or that the node refuses leaves
 /// the size to the lane's own open: the node stays the fetch's only holder
@@ -1693,7 +1691,6 @@ pub(crate) async fn open_pinned(
         hash,
         open.spec.namespace_id,
         open.spec.span,
-        true,
         Duration::from_millis(SELECT_OPEN_TIMEOUT_MS),
     )
     .await;
@@ -1702,8 +1699,7 @@ pub(crate) async fn open_pinned(
     if matches!(outcome, OpenOutcome::NonHolder(..)) {
         tracing::info!(
             node = %pinned.node_id,
-            "the pinned node did not serve this blob at its open; the lane asks it \
-             again once it pays from its pool"
+            "the pinned node did not serve this blob at its open; the lane asks it again"
         );
     }
     let mut targets = pinned_targets(pinned.node_id, pinned.provider);

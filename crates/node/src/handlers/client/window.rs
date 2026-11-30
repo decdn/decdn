@@ -4,18 +4,17 @@ use alloy::primitives::U256;
 use bao_tree::ChunkRanges;
 
 use super::admission::{Admitted, DeferredAdmission};
-use super::dispatch::{aligned_span, range_out_of_bounds};
+use super::dispatch::range_out_of_bounds;
 use super::serve_encoder::{encoded_ranges, serve_end};
 
 use crate::metrics::FirstByteClock;
 use crate::node_origin::{PrimeLeg, PullLegTarget};
 
 use super::{
-    Arc, B256, BufferedProofReader, CHUNK_BYTES, ClientHandler, Connection, CoverageShortfall,
-    Hash, LaneDeliveryState, LaneId, MissPath, MissRefusal, Mutex, NodeOrigin, RecvStream,
-    SendStream, ServeRejectReason, StreamRequest, WINDOW_PULL_FALLBACK_DEADLINE,
+    Arc, B256, BufferedProofReader, ClientHandler, Connection, CoverageShortfall, Hash, MissPath,
+    MissRefusal, NodeOrigin, RecvStream, SendStream, ServeRejectReason, StreamRequest,
+    WINDOW_PULL_FALLBACK_DEADLINE,
 };
-use crate::pool_view::PoolStatus;
 
 /// The held chunk ranges whose proof a serve-miss for `[offset, +len)` seeds:
 /// `present` clipped to the chunk-group-aligned ranges the serve leg encodes.
@@ -67,23 +66,26 @@ impl ClientHandler {
     /// 037): the pull leg fills the cache from upstream for only the missing ranges
     /// while the serve leg streams the filling cache to the paying client, pacing the
     /// upstream spend by the credit the downstream lane holds, so the node pays its
-    /// upstream only for bytes the lane has paid for. The caller has already proven
-    /// lane authority. The request may
+    /// upstream only for bytes the lane has paid for. The request may
     /// be whole-blob, bounded, or resumed: the serve leg clamps delivery to
     /// `[byte_offset, end)` and the pull leg fills only that span's missing chunk
     /// groups.
-    /// This path claims
-    /// the fill itself (`CacheEngine::claim_fill`) after signing the response, so
-    /// two concurrent same-hash misses share ONE upstream pull (the owner drives
-    /// it; the second attaches as an observer). Terminal: consumes `send`/`recv`.
     ///
-    /// `fault_seen` carries whether an EARLIER tier (the reactive local-origin
-    /// populate) hit a backend fault for this request (#1129). This path
+    /// Before the payer's first proof the node only looks upstream: discovery
+    /// and unpaid opens, for the size proof the answer carries. The first proof
+    /// starts admission (`adm`, [`Self::admit_on_first_proof`]), the pin and the
+    /// fill, so an open the payer does not take fills nothing. This path claims
+    /// the fill itself (`CacheEngine::claim_fill`) after admission, so two
+    /// concurrent same-hash misses share ONE upstream pull (the owner drives it;
+    /// the second attaches as an observer). A refusal after the answer rides in a
+    /// `StreamError` before any `ChunkData`. Terminal: consumes `send`/`recv`.
+    ///
+    /// `fault_seen` carries whether the own-origin probe hit a backend fault
+    /// for this request (#1129). This path
     /// is the last tier, so its MISS exits — no openable provider, the open
-    /// deadline, and the coverage gate — refuse via [`Self::respond_miss`] with
-    /// the [`miss_reason`](super::FillOutcome::miss_reason), reporting
-    /// `InternalError` when this node is degraded rather than merely empty. The
-    /// pull-loop guard is not a miss and ignores `fault_seen`.
+    /// deadline, and the coverage gate — refuse with a [`MissRefusal`],
+    /// reporting `InternalError` when this node is degraded rather than merely
+    /// empty.
     ///
     /// The no-openable-provider exit adds a SECOND source of that fault: the pull's
     /// own [`PullMiss`](crate::node_origin::PullMiss), which says whether the
@@ -94,18 +96,18 @@ impl ClientHandler {
     ///
     /// The open-deadline exit is the one hole left. `tokio::time::timeout` DROPS the
     /// walk, so any miss it had latched dies with the cancelled future and that
-    /// arm can only report `fault_seen`. Left as-is deliberately: a deadline expiry is
-    /// not a fault on its own ([`ClientHandler::on_pull_through_timeout`] treats the
-    /// buffered twin the same way), and closing it needs a latch the caller owns rather
-    /// than one living inside the future.
+    /// arm can only report `fault_seen`. A deadline expiry is not a fault on its
+    /// own, and closing the hole needs a latch the caller owns rather than one
+    /// living inside the future.
     ///
     /// The lane- and pool-class refusals (`UnknownLane`, `InsufficientDeposit`) keep
     /// their own reasons: they are client-attributable and would have refused
     /// regardless of origin health. `UnknownLane` collapses to `NotFound` so a
     /// prober cannot map out lanes, and `InsufficientDeposit` reaches only a
     /// proven requester as `Unfunded` ([`ServeRejectReason::wire_error`]).
-    // The numbered steps (1)–(7) are one ordered sequence whose refusals must all
-    // land before the signed `ok: true`; splitting a step out would hide that order.
+    // The numbered steps are one ordered sequence: the refusals before the
+    // answer, the answer, admission, then the fill. Splitting a step out would
+    // hide that order.
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -119,65 +121,23 @@ impl ClientHandler {
         req: &StreamRequest,
         hash: Hash,
         client_node_id: B256,
-        lane_key: LaneId,
-        lane: &Arc<Mutex<LaneDeliveryState>>,
+        mut adm: DeferredAdmission,
         origin: Arc<NodeOrigin>,
-        pool_status: Option<PoolStatus>,
         fault_seen: bool,
         rate_per_mb: u64,
         mut first_byte: FirstByteClock,
     ) -> anyhow::Result<super::outcome::ServeEnd> {
-        // The ADR 011 OPEN-TIME deny gates are already discharged on the only
-        // path that reaches here: `serve_stream` refuses a denylisted hash
-        // before the availability check, and refuses a blacklisted funder at
-        // its funding gates (the funder check), which precede every fill tier.
-        // Keep it that way — if this function ever gains a second caller, that
-        // caller owes both checks, because this is a spend-and-serve path.
+        // The ADR 011 OPEN-TIME deny gates are discharged on the only path
+        // that reaches here: `serve_stream` refuses a denylisted hash before the
+        // availability check, and admission refuses a blacklisted funder (the
+        // funder check) before the fill is claimed. Keep it that way: if this
+        // function ever gains a second caller, that caller owes both checks,
+        // because this is a spend-and-serve path.
         //
         // They cover the request, not the stream: a takedown landing after this
         // point is caught before each frame inside the serve leg (`serve_leg`, ADR
         // 011 §On Blacklist Event, in-flight termination), which matters most here
         // because this path is simultaneously *acquiring* the blob upstream.
-        //
-        // The owning lane is resolved and its ownership proven by the caller
-        // (`pull_authorized` + the serve gate), and threaded in as `lane` /
-        // `lane_key` for the downstream proof collection.
-        let chunk_bytes = CHUNK_BYTES;
-
-        // Pre-flight pool admission guard — the pull-through twin of the
-        // `dispatch.rs` direct-serve gate. Refuse the pull when the pool's
-        // on-chain remaining (`getPool.deposit − totalRedeemed`) minus the
-        // refundable floor `M` cannot cover one chunk (ADR 003 § Pool solvency).
-        // The price is CAPPED BY THE REQUEST'S ALIGNED SPAN when the request
-        // bounds itself — the same pricing `dispatch.rs` uses, so a request
-        // accepted there is never refused here for a sub-chunk span.
-        // `pool_status` is the `getPool` view the funding gates read; `None`
-        // (no pool-view wired) fails open — the on-chain `redeem` is the
-        // backstop.
-        let guard_bytes = if req.byte_len > 0 {
-            aligned_span(req.byte_offset, req.byte_len, u64::MAX).min(chunk_bytes)
-        } else {
-            chunk_bytes
-        };
-        if let Some(remaining) = pool_status.map(|s| s.remaining)
-            && !self.pool_remaining_covers_window(remaining, guard_bytes, rate_per_mb)
-        {
-            let headroom = remaining.saturating_sub(self.pool_min_remaining_deposit);
-            self.log_deposit_refusal(
-                B256::from(req.pool_id),
-                hash,
-                headroom,
-                decdn_incentive::min_payment(guard_bytes, rate_per_mb),
-            );
-            return self
-                .respond_error(
-                    &mut send,
-                    req,
-                    ServeRejectReason::InsufficientDeposit,
-                    rate_per_mb,
-                )
-                .await;
-        }
 
         // Held-bytes gate (ADR 005 §`max_blob_size` enforcement). The cap bounds
         // the bytes this node holds for one blob, not the offsets it serves. This
@@ -228,32 +188,6 @@ impl ClientHandler {
         let prime_for = PrimeLeg::new;
         let mut target: Option<PullLegTarget> = None;
         let in_flight = self.cache.in_flight_total(hash);
-        // A whole-blob request from an active staker, with no live fill to
-        // coalesce onto, while this node's own upstream open for the hash runs,
-        // would close a pull-through loop among partial holders (#2224). Refuse
-        // it as `PullLoopGuard` (wire `NotFound`), so the requester tries its
-        // next candidate. A live fill opens nothing upstream, so it never trips
-        // the guard.
-        if in_flight.is_none()
-            && req.byte_offset == 0
-            && req.byte_len == 0
-            && origin.refuses_whole_blob(hash, client_node_id.0)
-        {
-            tracing::debug!(
-                %hash,
-                requester = %client_node_id,
-                "refusing a whole-blob request from a node while this node's own \
-                 upstream open for the blob is in progress"
-            );
-            return self
-                .respond_error(
-                    &mut send,
-                    req,
-                    ServeRejectReason::PullLoopGuard,
-                    rate_per_mb,
-                )
-                .await;
-        }
         let total_bytes = match in_flight {
             Some(total) => total,
             None => {
@@ -358,10 +292,46 @@ impl ClientHandler {
         // commits: the serve leg delivers what the pull lands, then stops the
         // stream with a `Declined` refusal once the pull ends at the cap.
 
-        // (5) The signed `StreamResponse` commits to `total_bytes` (now known). It is
-        // deferred to step (7), AFTER the fill is claimed — so a peeked geometry that
-        // raced to `Owner` opens its pull leg (and can still cleanly refuse) before we
-        // promise `ok: true`.
+        // (5) Sign + send the response: it states `total_bytes` by its proof,
+        // known from the peek or the header handshake.
+        let super::wire::Served::Signed(resp, resp_ext) = self
+            .sign_served(
+                req,
+                rate_per_mb,
+                total_bytes,
+                super::fill::full_coverage(total_bytes),
+            )
+            .await?
+        else {
+            return self
+                .respond_error(&mut send, req, ServeRejectReason::Unattested, rate_per_mb)
+                .await;
+        };
+        self.write_stream_response(&mut send, &resp, &resp_ext)
+            .await?;
+        first_byte.mark_responded();
+
+        // (5a) Admission at the payer's first proof (`super::admission`): the
+        // load-shed gate, the funding gates and the deposit gate, priced on the
+        // proven total. An open the payer does not take claims no fill and pulls
+        // nothing; the upstream open the handshake kept ends unpaid with it.
+        adm.set_total_bytes(total_bytes);
+        let mut reader = BufferedProofReader::default();
+        if let Err(e) = self.await_first_proof(conn, &mut recv, &mut reader).await {
+            return Err(super::wire::tag_frame_seen(e, &reader));
+        }
+        first_byte.mark_first_proof();
+        let Admitted {
+            lane_key,
+            lane,
+            guards,
+            shed: _shed,
+            pin: _pin,
+        } = match self.admit_on_first_proof(adm).await {
+            Ok(admitted) => admitted,
+            Err(reason) => return self.refuse_admission(&mut send, reason).await,
+        };
+        let lane = &lane;
 
         // (6) The two decoupled legs (ADR 037). The SERVE
         // leg runs HERE on the accept task — it MUST be `Send` (the iroh
@@ -371,9 +341,9 @@ impl ClientHandler {
         // `FillSession`: the shared PAID content frontier the pull's `CreditPacer` reads,
         // the captured-outboard the serve leg's coherent encoder reads, and the pull's
         // terminal signal the serve leg races so a pull that cannot fill a gap fails the
-        // serve (no hang). `Notify` wakers + atomics are runtime-agnostic. The
-        // floor-M guard above already priced one chunk against the pool's
-        // remaining deposit before any leg spends.
+        // serve (no hang). `Notify` wakers + atomics are runtime-agnostic.
+        // Admission already priced one chunk against the pool's remaining
+        // deposit before any leg spends.
 
         // (6a) Atomically claim the fill (ADR 038): under one registry lock,
         // decide whether this miss OWNS a fresh pull for `hash` or ATTACHES as an
@@ -413,8 +383,8 @@ impl ClientHandler {
         // (6b) Owning-race repair: the advisory step-3 peek planned to ATTACH and
         // secured no `target`, but the peeked session retired before this claim, so the
         // atomic decision drives a fresh pull (`Owner`, or a `Mixed` remainder). Open the
-        // pull leg now, BEFORE signing `ok: true` (step 7), so a no-provider / deadline
-        // miss still refuses cleanly rather than committing to a stream it can't fill.
+        // pull leg now. A no-provider or deadline miss refuses in a `StreamError`
+        // before any `ChunkData`, so the requester fails over.
         if pull_range.is_some() && target.is_none() {
             let prime = pull_range
                 .filter(|_| owns)
@@ -432,17 +402,13 @@ impl ClientHandler {
                 .await
             {
                 Ok(opened) => target = Some(opened),
-                Err(refusal) => {
-                    return self
-                        .respond_miss(&mut send, req, refusal, rate_per_mb)
-                        .await;
-                }
+                Err(refusal) => return self.refuse_after_answer(&mut send, req, refusal).await,
             }
         }
 
-        // (6c) Coverage gate (#2195): refuse with a signed miss the client can fail over
-        // on, instead of `ok: true` and a truncated stream, when the ranked candidates
-        // cannot cover the part of the pull range this node does not hold.
+        // (6c) Coverage gate (#2195): refuse in a `StreamError` the client can fail
+        // over on, instead of a truncated stream, when the ranked candidates cannot
+        // cover the part of the pull range this node does not hold.
         if let Some(shortfall) = self
             .pull_range_uncovered(
                 hash,
@@ -453,36 +419,9 @@ impl ClientHandler {
             )
             .await
         {
-            return self
-                .respond_miss(
-                    &mut send,
-                    req,
-                    MissRefusal::new(fault_seen, MissPath::CoverageGate(shortfall)),
-                    rate_per_mb,
-                )
-                .await;
+            let refusal = MissRefusal::new(fault_seen, MissPath::CoverageGate(shortfall));
+            return self.refuse_after_answer(&mut send, req, refusal).await;
         }
-
-        // (7) Sign + send the response now that the fill mechanism is secured for every
-        // branch (attach: the owner fills; own/mixed: `target` is set by step 3 or 6b).
-        // It states `total_bytes` by its proof, known from the peek or the
-        // header handshake.
-        let super::wire::Served::Signed(resp, resp_ext) = self
-            .sign_served(
-                req,
-                rate_per_mb,
-                total_bytes,
-                super::fill::full_coverage(total_bytes),
-            )
-            .await?
-        else {
-            return self
-                .respond_error(&mut send, req, ServeRejectReason::Unattested, rate_per_mb)
-                .await;
-        };
-        self.write_stream_response(&mut send, &resp, &resp_ext)
-            .await?;
-        first_byte.mark_responded();
 
         // Seed the shared per-hash outboard with proof for the held ranges inside
         // this serve's range, which no pull admits (`seed_held_outboard`;
@@ -577,7 +516,6 @@ impl ClientHandler {
         // It mints its outboard reader from the shared per-hash outboard and reads the
         // registry-wide fill liveness for the no-hang guarantee, pacing every pull it
         // draws from (its own plus any attached sibling).
-        let guards = self.send_guards(lane, pool_status.map(|s| s.owner)).await;
         let serve_result = self
             .serve_leg(
                 conn,
@@ -593,7 +531,7 @@ impl ClientHandler {
                 req.byte_offset,
                 req.byte_len,
                 total_bytes,
-                BufferedProofReader::default(),
+                reader,
                 guards,
                 first_byte,
             )
@@ -954,12 +892,11 @@ impl ClientHandler {
     /// length). `Err(refusal)` is:
     /// - a clean miss on THIS tier, or a latched earlier-tier / local fault honored
     ///   per #1129 / #1560 (a walk that failed on our own broken buyer key is not
-    ///   evidence the blob is absent) — [`MissPath::PullLegMiss`] carrying the miss, with the
-    ///   [`miss_reason`](super::FillOutcome::miss_reason) of
-    ///   `fault_seen || miss.is_local_fault()`;
+    ///   evidence the blob is absent) — [`MissPath::PullLegMiss`] carrying the miss,
+    ///   its [`MissRefusal`] built from `fault_seen || miss.is_local_fault()`;
     /// - the open deadline elapsing (a slow/absent upstream must not pin the
     ///   stream) — the timeout metric fires and the refusal is
-    ///   [`MissPath::PullLegTimeout`] with reason `miss_reason(fault_seen)`.
+    ///   [`MissPath::PullLegTimeout`], built from `fault_seen`.
     ///
     /// `prime` is the pull this miss expects to own, when it can say: the handshake
     /// then opens that pull's first leg for the pull leg to adopt (#2063).

@@ -63,8 +63,9 @@ impl ProbeAnswer {
 /// blob `--hash` names, print its answer, and cancel the stream.
 ///
 /// The open is a pull's discovery open ([`decdn_client::discovery_open`]): it
-/// names the payer's pool, lane key, binding and capability, asks for the
-/// whole blob, and asks no pull-through. The keystore unlocks and the pool is
+/// names the payer's pool, lane key, binding and capability, and asks for the
+/// whole blob. A node that misses the blob answers as it would answer a fetch:
+/// it may look upstream first. The keystore unlocks and the pool is
 /// named as for `decdn get` (`Payer::discovery_ctx`); no voucher is sent and
 /// no transaction. The answer is verified before it prints: its `operator_sig`
 /// must recover to `--provider-address` (ADR 005 § Signer binding), its echoed hash and
@@ -110,7 +111,6 @@ pub async fn probe(
             hash,
             decdn_protocol::client::NO_NAMESPACE,
             (0, 0),
-            false,
             Duration::from_millis(args.timeout_ms),
         )
         .await?;

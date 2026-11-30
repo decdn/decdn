@@ -93,7 +93,6 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_owner_mismatch_total",
     "decdn_serve_stream_rejected_pool_closing_total",
     "decdn_serve_stream_rejected_pool_unconfirmed_total",
-    "decdn_serve_stream_rejected_pull_loop_guard_total",
     "decdn_serve_stream_rejected_range_not_satisfiable_total",
     "decdn_serve_stream_rejected_signer_cap_exhausted_total",
     "decdn_serve_stream_rejected_stream_cap_full_total",
@@ -1464,10 +1463,10 @@ pub struct DecdnMetrics {
     /// `decdn_serve_cache_miss_total`: paid serves the gate could not satisfy
     /// from locally-held bytes. Counts the ADMISSION decision and nothing
     /// downstream of it — a fill tier may never run at all, because the bump
-    /// precedes the load-shed gate, the pre-spend deposit gate, and the
-    /// `pull_authorized` check that every tier is gated on. A shed refusal, a
-    /// deposit refusal and an unbound request therefore all count here having
-    /// asked no origin and no peer. Where a tier does run and satisfies the
+    /// precedes the staker rule and admission (the load-shed gate, the funding
+    /// gates and the deposit gate) that every fill is gated on. A staker
+    /// requester, a shed refusal, a deposit refusal and an unbound request
+    /// therefore all count here having filled nothing. Where a tier does run and satisfies the
     /// blob, the request still counts here; the refusal siblings
     /// (`serve_stream_rejected_*`) say whether it ended in a refusal.
     ///
@@ -1727,14 +1726,6 @@ pub struct DecdnMetrics {
     /// passed through. The origin egress itself is in
     /// `decdn_cache_pull_through_bytes_total`.
     pub serve_origin_passthrough_bytes: Counter,
-    /// Whole-blob requests from an active staker refused while this node's own
-    /// upstream open for the blob was in progress (#2224): the guard that stops
-    /// partial holders pulling a blob from each other in a loop. Signed as
-    /// `NotFound`, so this counter is the only place the reason lives. A rate
-    /// that tracks node-to-node pulls of one blob shows the guard breaking loops;
-    /// the debug line `refusing a whole-blob request from a node` names the
-    /// requester. Visible name: `decdn_serve_stream_rejected_pull_loop_guard_total`.
-    pub serve_stream_rejected_pull_loop_guard: Counter,
     /// Delivery refused because the requested bounded range starts at or past
     /// the blob's proven size (ADR 005 §Bounded byte ranges). Signed as
     /// `Declined`. A rising value flags clients issuing ranges past the end.
@@ -2929,10 +2920,6 @@ recorders! {
 
     /// Record `n` leaf bytes an own-origin serve passed through from the origin.
     serve_origin_passthrough_bytes_by(n: u64) => serve_origin_passthrough_bytes.inc_by(n);
-
-    /// Record a whole-blob request from an active staker refused while this
-    /// node's own upstream open for the blob was in progress (#2224).
-    serve_stream_rejected_pull_loop_guard => serve_stream_rejected_pull_loop_guard.inc();
 
     /// Record a `serve_stream` delivery refused because the requested bounded
     /// range is out of bounds for the blob (ADR 005 §Bounded byte ranges).

@@ -487,9 +487,6 @@ impl<'a> PeerSource<'a> {
             byte_len,
             timestamp_us: micros_now(),
             open: self.deadlines.open,
-            // Every lane, gap and retry open asks the node to fill what it
-            // misses.
-            pull_through: true,
         };
         let opened =
             crate::opened::open_shared(connections, &self.target, args, false, false).await?;

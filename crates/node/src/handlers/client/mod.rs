@@ -39,7 +39,7 @@ use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use dashmap::DashMap;
-use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, CacheError, Hash};
+use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, Hash};
 use decdn_incentive::rate::{RateError, min_payment, verify_rate};
 use decdn_incentive::store::{PoolStateStore, StoreError};
 use decdn_incentive::{
@@ -471,9 +471,8 @@ enum ServeRejectReason {
     Withdrawn,
     CacheMiss,
     /// The request names a `payment_pool` this node does not accept (ADR 005
-    /// § Payment pool routing). Refused `Declined` at admission, before any
-    /// pool read or chain call: at the first proof of an open that answered,
-    /// or at open for a miss that pulls through. The open's answer already
+    /// § Payment pool routing). Refused `Declined` at admission, the first
+    /// proof, before any pool read or chain call. The open's answer already
     /// listed the pools the node accepts.
     UnacceptedPool,
     /// A fault in this node: a local store fault, or a fill that faulted on
@@ -528,14 +527,6 @@ enum ServeRejectReason {
     /// on a verified binding for a registered signer or a lane, so the
     /// requester is proven.
     CapabilityExpired,
-    /// A whole-blob request from an active staker, refused while this node's own
-    /// upstream open for the blob is in progress and no live fill exists to
-    /// coalesce onto (#2224). Answering it would let partial holders pull the
-    /// blob from each other in a loop. Collapses to `NotFound` on the wire (see
-    /// [`Self::wire_error`]) so the requester tries its next candidate and scores
-    /// no fault: the refusal is a loop guard, never a sign of a degraded node,
-    /// whatever an earlier tier of the request saw.
-    PullLoopGuard,
     /// A cache-HIT serve shed under node overload — egress saturation, or this
     /// client's fair-share cap while the node is pressured. Distinct from
     /// [`Self::LoadShedMiss`] for the per-reason metric ONLY — both collapse to
@@ -623,7 +614,6 @@ impl ServeRejectReason {
             | Self::OwnerMismatch
             | Self::PoolUnconfirmed
             | Self::PoolClosing { proven: false }
-            | Self::PullLoopGuard
             | Self::LoadShedHit
             | Self::LoadShedMiss
             | Self::ChainStale => StreamError::NotFound,
@@ -646,115 +636,18 @@ impl ServeRejectReason {
     }
 }
 
-/// The result of a reactive cache-miss fill attempt (#1129).
-///
-/// Separates a genuine absence from a transient backend fault, which a bare
-/// `bool` cannot. The cache engine already draws this distinction (it
-/// deliberately prefers `OriginError` over `NotFound` when an origin faulted);
-/// preserving it here keeps the handler from collapsing both to "not filled" and
-/// refusing with `CacheMiss` — wire [`StreamError::NotFound`] — when the
-/// real cause is the operator's own S3/fs origin being down.
-///
-/// Why the reason code matters, stated precisely (the wire codes' own docs in
-/// `decdn_protocol::client` are the authority here):
-///
-/// - `CacheMiss` answers `NotFound` = "not now: try other nodes". It is the code
-///   a healthy-but-empty node returns, and this node can serve later.
-/// - `InternalError` answers `Declined` = "this node will not serve this hash
-///   during this fetch": the client drops this node for the hash, because this
-///   node is broken.
-///
-/// Both steer a client to another node, so this is not the difference between
-/// "retry" and "give up". What it buys is (a) an honest signal that the node is
-/// degraded rather than merely empty, and (b) the per-reason reject metric — the
-/// ONLY server-side place the true cause is observable, since the wire carries
-/// only the reason's class ([`ServeRejectReason::wire_error`]). An operator whose origin is 5xx-ing must
-/// not see that reported as a cache miss.
-///
-/// Note the reason code is NOT covered by the response's EIP-712 `operator_sig`,
-/// which signs only [`StreamResponseBody`] (`ok: false`); `StreamResponse::error`
-/// is explicitly "unsigned and informational". So a misclassification is a
-/// correctness and observability bug, not a false attestation.
-///
-/// A deadline expiry is deliberately NOT a `HardFault` — see
-/// [`ClientHandler::on_pull_through_timeout`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FillOutcome {
-    /// The blob is now present locally; fall through to the size gate + delivery.
-    Filled,
-    /// The tier produced no blob and no evidence of a fault. Covers BOTH a genuine
-    /// clean miss (a source was asked and did not have it) and a tier that was
-    /// never attempted at all (pull-through unconfigured, or the request not
-    /// authorized to make this node spend). The two are deliberately one variant:
-    /// neither is evidence of a fault, so both leave the terminal classification to
-    /// whatever the other tiers found. Terminal (when no tier fills and none
-    /// faulted): `NotFound`.
-    CleanMiss,
-    /// A backend/store fault, or a fault in this node's own buyer leg — the node is
-    /// degraded, not empty. Terminal: `InternalError`, which answers `Declined`, so a
-    /// client routes around it and the operator's reject metric names the real cause.
-    ///
-    /// Two different lifetimes arrive here, and the variant deliberately does not
-    /// distinguish them, because the client's answer is the same either way:
-    ///
-    /// - TRANSIENT: the operator's origin is 5xx-ing or its store is briefly unhappy.
-    ///   Passes on its own.
-    /// - PERMANENT: this node's buyer side cannot pay at all — a broken signer, an
-    ///   unusable deadline config, a pool store it cannot read (#1560). The node-origin
-    ///   surfaces these as `OriginPullError::Permanent`, which the engine collapses into
-    ///   `CacheError::OriginError` like any other origin failure. It recurs on every
-    ///   request for EVERY hash until an operator intervenes.
-    ///
-    /// Deliberately narrow: ONLY `CacheError::OriginError` and `CacheError::Store`
-    /// qualify. A `BlobTooLarge` / `HashMismatch` / `VerifyFailed` is deterministic
-    /// and will recur on every request for that hash — reporting those as "this
-    /// node is broken" would steer clients off a perfectly healthy node forever
-    /// over one oversized blob.
-    HardFault,
-}
-
-impl FillOutcome {
-    /// The `outcome` value a `pull_through` span records.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Filled => "filled",
-            Self::CleanMiss => "clean_miss",
-            Self::HardFault => "hard_fault",
-        }
-    }
-}
-
-impl FillOutcome {
-    /// The reject reason a *terminal* miss carries, given whether any tier
-    /// attempted for this request hit a hard fault. Falling THROUGH to a further
-    /// tier after a fault is legitimate (a different source may still serve) — so
-    /// a fault seen on an earlier tier must be remembered here rather than
-    /// overwritten by a later clean miss, which would report a degraded node as a
-    /// merely-empty one.
-    const fn miss_reason(fault_seen: bool) -> ServeRejectReason {
-        if fault_seen {
-            ServeRejectReason::InternalError
-        } else {
-            ServeRejectReason::CacheMiss
-        }
-    }
-
-    /// Whether this outcome is a hard backend fault.
-    const fn is_fault(self) -> bool {
-        matches!(self, Self::HardFault)
-    }
-
-    /// Whether the blob is now present locally.
-    const fn is_filled(self) -> bool {
-        matches!(self, Self::Filled)
-    }
-}
-
 /// The serve-miss exit that refused a request. It names the cause in the
 /// refusal's log line only: the wire answer depends on the refusal's reason,
 /// never on its path ([`ServeRejectReason::wire_error`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MissPath {
+    /// This node runs no network miss path: no pull-through is wired.
+    NoPullThrough,
+    /// The requester is an active staker, so this node runs no network miss
+    /// path for it (ADR 005 § Discovery opens).
+    StakerRequester,
+    /// The request names [`decdn_protocol::LATENCY_PROBE_HASH`].
+    LatencyProbe,
     /// The pull leg opened, but its ranked candidates do not cover part of the
     /// range this node does not hold (#2195).
     CoverageGate(CoverageShortfall),
@@ -771,16 +664,6 @@ enum MissPath {
     /// The pull leg open ran past its deadline: the configured pull-through
     /// timeout, or [`WINDOW_PULL_FALLBACK_DEADLINE`] when none is set.
     PullLegTimeout,
-    /// The buffered pull-through ran and did not fill the blob. A deadline
-    /// expiry lands here too: this tier has no separate timeout path.
-    BufferedMiss,
-    /// The request may make this node spend, but no node-to-node pull-through
-    /// is configured. The local-origin tiers may have run and missed first.
-    NoPullThrough,
-    /// The request may not make this node spend: it carries no verified
-    /// binding, or this node holds no lane for its signer. No fill tier ran.
-    /// A remote peer reaches this path at will, so its line is throttled.
-    NoLane,
     /// The pull leg opened, but no proof of the blob size is at hand: the
     /// upstream's proof could not be kept, or the live fill this request
     /// coalesces onto kept none. The response would state a size it cannot
@@ -789,16 +672,25 @@ enum MissPath {
 }
 
 impl MissPath {
+    /// Whether the exit runs no network miss path, so any remote peer reaches
+    /// it at will with a free discovery open, and its log line is throttled.
+    const fn is_peer_reachable(self) -> bool {
+        matches!(
+            self,
+            Self::NoPullThrough | Self::StakerRequester | Self::LatencyProbe
+        )
+    }
+
     /// The `path` value the refusal's log line records.
     const fn as_str(self) -> &'static str {
         match self {
+            Self::NoPullThrough => "no_pull_through",
+            Self::StakerRequester => "staker_requester",
+            Self::LatencyProbe => "latency_probe",
             Self::UnprovenSize => "unproven_size",
             Self::CoverageGate(_) => "coverage_gate",
             Self::PullLegMiss(_) => "pull_leg_miss",
             Self::PullLegTimeout => "pull_leg_timeout",
-            Self::BufferedMiss => "buffered_miss",
-            Self::NoPullThrough => "no_pull_through",
-            Self::NoLane => "no_lane",
         }
     }
 }
@@ -818,8 +710,8 @@ struct CoverageShortfall {
     first_uncovered_chunk: Option<u64>,
 }
 
-/// A terminal serve-miss refusal: the reject reason
-/// ([`FillOutcome::miss_reason`]) and the exit that refused.
+/// A terminal serve-miss refusal: the reject reason and the exit that
+/// refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MissRefusal {
     /// The reason the refusal carries: `CacheMiss`, or `InternalError` when a
@@ -831,10 +723,18 @@ struct MissRefusal {
 
 impl MissRefusal {
     /// The refusal `path` sends, given whether any tier attempted for this
-    /// request hit a hard fault.
+    /// request hit a hard fault (#1129). A fault seen on an earlier tier is
+    /// kept rather than overwritten by a later clean miss: `InternalError`
+    /// (wire `Declined`) says this node is degraded, where `CacheMiss` (wire
+    /// `NotFound`) would say it is merely empty, and the per-reason metric is
+    /// the only server-side place the true cause shows.
     const fn new(fault_seen: bool, path: MissPath) -> Self {
         Self {
-            reason: FillOutcome::miss_reason(fault_seen),
+            reason: if fault_seen {
+                ServeRejectReason::InternalError
+            } else {
+                ServeRejectReason::CacheMiss
+            },
             path,
         }
     }
@@ -914,13 +814,13 @@ pub struct ClientHandlerDeps {
     /// gate and forwards none.
     pub attestations: Option<Arc<crate::attestations::Attestations>>,
     // Optional wiring — `None` unless the deployment enables the feature.
-    /// Deadline for the node-to-node cache-miss pull, so a slow upstream
-    /// cannot pin the delivery path. `None` disables the buffered
-    /// node-to-node leg.
+    /// Deadline for the node-to-node cache-miss pull leg's open, so a slow
+    /// upstream cannot pin the answer. `None` uses
+    /// `WINDOW_PULL_FALLBACK_DEADLINE`.
     pub pull_through: Option<Duration>,
-    /// Selects the credit-paced node-to-node pull leg, which draws upstream only
-    /// what the downstream stream has paid for. `None` falls back to the
-    /// buffered `populate` path when [`Self::pull_through`] is set.
+    /// The credit-paced node-to-node pull leg, which draws upstream only what
+    /// the downstream stream has paid for. `None` runs no network miss path:
+    /// a miss answers `NotFound`.
     pub pull_through_origin: Option<Arc<NodeOrigin>>,
     /// Target wire-frame size in bytes for the serve path (ADR 005
     /// §`cdn/client/v1`). Node-local policy, never negotiated: the payer accepts
@@ -1201,25 +1101,19 @@ pub struct ClientHandler {
     /// capability on every request skips the per-request `ecrecover` in
     /// [`ClientHandler::verify_capability`].
     capability_verify_cache: std::sync::Mutex<CapabilityVerifyCache>,
-    /// Node-to-node cache-miss pull-through deadline (#831), set at construction
-    /// via [`ClientHandlerDeps`]. `None` (the default — feature off, and in
-    /// tests) disables pull-through: a cache miss returns `NotFound`. When
-    /// `Some`, a miss *from a request that proves it signs for a known lane on the named pool*
-    /// (see [`Self::pull_authorized`]) triggers `cache.populate` (the engine's
-    /// `NodeOrigin` discovers, pays, pulls, and fills the store), bounded by this
-    /// deadline so a slow upstream can't pin the delivery path. Proven lane
-    /// authority — not mere pool existence, which is public — is the
-    /// anti-proxy-abuse gate: a client without authority over a lane cannot make this
-    /// node front upstream egress.
+    /// Deadline for the node-to-node pull leg's open (#831), set at
+    /// construction via [`ClientHandlerDeps`], so a slow upstream can't pin the
+    /// answer. `None` uses `WINDOW_PULL_FALLBACK_DEADLINE`.
     pull_through: Option<Duration>,
     /// Window-paced node→node pull-through provider (#856), set at construction
-    /// via [`ClientHandlerDeps`]. When `Some` (alongside `pull_through`), a cache
-    /// miss for an offset-0 request that proves lane authority is served by
-    /// fusing a progressive upstream pull with downstream delivery — forwarding
-    /// each chunk to the paying client and teeing it into the cache — so
-    /// per-request upstream spend is bounded to the credit the downstream stream
-    /// holds instead of the whole blob. `None` keeps the buffered `populate`
-    /// path (`pull_through`) or a plain `NotFound`.
+    /// via [`ClientHandlerDeps`]. When `Some`, a cache miss from a requester that
+    /// is not an active staker looks upstream before it answers, and after the
+    /// first voucher fuses a progressive upstream pull with downstream delivery,
+    /// forwarding each chunk to the paying client and teeing it into the cache,
+    /// so per-request upstream spend is bounded to the credit the downstream
+    /// stream holds. Admission proves lane authority before any upstream
+    /// spend: a client without authority over a lane cannot make this node
+    /// front upstream egress. `None` answers every miss `NotFound`.
     pull_through_origin: Option<Arc<NodeOrigin>>,
     /// Target wire-frame size in bytes, set at construction via
     /// [`ClientHandlerDeps`]. Read through [`Self::frame_target`], which clamps it
@@ -1268,9 +1162,11 @@ pub struct ClientHandler {
     /// Each event also counts on the `wrong_owner` reason of
     /// `decdn_capability_intake_dropped_total`.
     wrong_owner_warn: WarnThrottle,
-    /// Throttle for the serve-miss refusal line on a request with no lane here
-    /// ([`MissPath::NoLane`]). A remote peer triggers it at will.
-    no_lane_miss_log: WarnThrottle,
+    /// Throttle for the serve-miss refusal line on a miss this node runs no
+    /// network miss path for ([`MissPath::NoPullThrough`],
+    /// [`MissPath::StakerRequester`], [`MissPath::LatencyProbe`]). A remote
+    /// peer triggers it at will, with a free discovery open.
+    no_miss_path_log: WarnThrottle,
     /// Throttle for the `warn!` on a mid-stream pool re-check that reads the
     /// pool view while [`Self::chain_freshness`] is stale: the node cannot reach
     /// the chain, so the projection may be frozen. Each event also counts into
@@ -1394,7 +1290,7 @@ impl ClientHandler {
             unbound_request_warn: WarnThrottle::new(Self::PEER_FAULT_WARN_INTERVAL),
             unknown_lane_warn: WarnThrottle::new(Self::PEER_FAULT_WARN_INTERVAL),
             wrong_owner_warn: WarnThrottle::new(Self::PEER_FAULT_WARN_INTERVAL),
-            no_lane_miss_log: WarnThrottle::new(Self::PEER_FAULT_WARN_INTERVAL),
+            no_miss_path_log: WarnThrottle::new(Self::PEER_FAULT_WARN_INTERVAL),
             pool_recheck_stale_warn: WarnThrottle::new(Self::POOL_RECHECK_STALE_WARN_INTERVAL),
             idle_timeout: deps.idle_timeout,
             pool_recheck_interval: deps.pool_recheck_interval,
