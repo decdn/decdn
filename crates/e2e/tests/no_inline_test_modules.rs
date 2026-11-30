@@ -10,8 +10,7 @@
 //! `feature = "test-support"`, an `all(…)` with one of those, or an `any(…)`
 //! made only of them. `test-support` is the workspace's name for a test-only
 //! feature: `decdn-protocol`'s overridable discovery-block size (and
-//! `decdn-node`'s pass-through to it) and the fakes in the sponsord crates'
-//! `test_support.rs`. Only tests and dev-dependencies enable it; no release
+//! `decdn-node`'s pass-through to it). Only tests and dev-dependencies enable it; no release
 //! build does, and a third test below holds that. Any other
 //! `cfg(any(test, …))` also compiles outside tests, so that module is not
 //! test code and stays inline.

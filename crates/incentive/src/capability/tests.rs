@@ -108,6 +108,48 @@ fn high_s_capability_signature_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A signer that answers with the high-`s` twin of a local key's signature,
+/// as a remote signer may.
+struct HighSSigner(PrivateKeySigner);
+
+#[async_trait::async_trait]
+impl Signer for HighSSigner {
+    async fn sign_hash(&self, hash: &B256) -> alloy::signers::Result<Signature> {
+        Ok(crate::sig_canon::high_s_twin(&self.0.sign_hash_sync(hash)?))
+    }
+
+    fn address(&self) -> Address {
+        self.0.address()
+    }
+
+    fn chain_id(&self) -> Option<u64> {
+        None
+    }
+
+    fn set_chain_id(&mut self, _chain_id: Option<u64>) {}
+}
+
+#[tokio::test]
+async fn async_sign_matches_sync_sign() -> anyhow::Result<()> {
+    let owner = PrivateKeySigner::random();
+    let domain = sample_domain();
+    let signed = sample_capability().sign_async(&owner, &domain).await?;
+    anyhow::ensure!(
+        signed == sample_capability().sign(&owner, &domain)?,
+        "a local key signs deterministically"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn async_sign_normalizes_high_s() -> anyhow::Result<()> {
+    let owner = HighSSigner(PrivateKeySigner::random());
+    let domain = sample_domain();
+    let signed = sample_capability().sign_async(&owner, &domain).await?;
+    signed.verify_owner(owner.address(), &domain)?;
+    Ok(())
+}
+
 #[test]
 fn different_chain_id_rejected() -> anyhow::Result<()> {
     let owner = PrivateKeySigner::random();

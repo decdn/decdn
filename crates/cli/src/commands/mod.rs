@@ -38,6 +38,7 @@ pub mod register;
 pub mod rotate_key;
 pub mod self_update;
 pub mod setup;
+pub mod sponsor;
 pub mod sweep;
 pub(crate) mod tab_progress;
 pub mod terms;

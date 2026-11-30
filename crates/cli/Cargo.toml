@@ -155,6 +155,9 @@ reqwest = { workspace = true }
 # `decdn-incentive` (a normal dep), so this exposes the existing crate to CLI
 # source without new bloat.
 alloy = { workspace = true }
+# `decdn sponsor`'s `PoolChain`, a trait object so tests drive the keeper
+# against a fake pool.
+async-trait = { workspace = true }
 # `decdn get` auto-discovery (#936) probes its `SELECT_K` sample concurrently
 # via `join_all`, which borrows one shared `&endpoint` instead of cloning it
 # per probe. Combinators only — no iroh-blobs, so the #578 invariant holds.

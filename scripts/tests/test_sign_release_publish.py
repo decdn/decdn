@@ -59,13 +59,11 @@ case "$1 $2" in
       echo "signed-with:keyA" > "$dir/decdn-$version-aarch64-apple-darwin.tar.gz.minisig"
     fi
     zeros=$(printf '0%.0s' $(seq 64))
-    # The images live under the owner of $DECDN_REPO, as release.yml pushes them.
-    owner="${DECDN_REPO:-decdn/decdn}"; owner="${owner%%/*}"
-    echo "ghcr.io/$owner/decdn-node@sha256:$zeros" > "$dir/decdn-node-image-digest.txt"
-    echo "ghcr.io/$owner/decdn@sha256:$zeros" > "$dir/decdn-image-digest.txt"
-    echo "ghcr.io/$owner/sponsord@sha256:$zeros" > "$dir/sponsord-image-digest.txt"
-    echo "ghcr.io/$owner/sponsord-onramp@sha256:$zeros" > "$dir/sponsord-onramp-image-digest.txt"
-    for img in decdn-node decdn sponsord sponsord-onramp; do
+    # The images are named after $DECDN_REPO, as release.yml pushes them.
+    repo="${DECDN_REPO:-decdn/decdn}"
+    echo "ghcr.io/$repo-node@sha256:$zeros" > "$dir/decdn-node-image-digest.txt"
+    echo "ghcr.io/$repo@sha256:$zeros" > "$dir/decdn-image-digest.txt"
+    for img in decdn-node decdn; do
       echo '{}' > "$dir/$img-$version-sbom.spdx.json"
     done
     case "${GH_SOURCE_COMMIT-tag}" in

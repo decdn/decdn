@@ -156,7 +156,7 @@ def test_no_download_at_all_is_refused(tmp_path: Path) -> None:
 
 
 def test_an_empty_artifact_is_refused(tmp_path: Path) -> None:
-    # With an extra, correctly targeted archive elsewhere, the count of 15
+    # With an extra, correctly targeted archive elsewhere, the count of 11
     # would still hold without the Windows ARM64 CLI.
     layout = real_layout()
     layout["binaries-aarch64-pc-windows-msvc"] = []

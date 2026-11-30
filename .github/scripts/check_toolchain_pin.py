@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail if the sites that hold the Rust version disagree.
 
-The version is written in four kinds of place, each read by a different tool
+The version is written in three kinds of place, each read by a different tool
 and none derivable from another:
 
     rust-toolchain.toml   [toolchain] channel        what rustup installs locally
@@ -10,19 +10,12 @@ and none derivable from another:
     .github/workflows/*   dtolnay/rust-toolchain     what CI actually compiles on
     .github/actions/*/    `with: toolchain:` input
       action.y*ml         (or the @X ref, without one)
-    deploy/sponsord/      FROM rust:X.Y.Z-…          what a source build of the
-      Dockerfile                                     sponsord images compiles on
 
 Without this check nothing compares them. The workflows pin
 `dtolnay/rust-toolchain` by commit SHA and name the version in its
-`toolchain:` input, which Dependabot does not read, so a Rust release arrives
-only as the docker ecosystem's bump of the sponsord Dockerfile's `rust:` tag,
-which touches no other site. The image still compiles on the pinned version
-after that bump alone: `COPY . .` brings `rust-toolchain.toml` in, and the
-image's rustup proxy installs that channel. The bump instead leaves the base
-image's toolchain unused and the Dockerfile's "The toolchain tag is the
-workspace's pinned toolchain" false. This check turns that PR red until the
-other sites move in the same change.
+`toolchain:` input, which Dependabot does not read, so a toolchain bump is a
+hand edit of every site, and this check turns that PR red until all of them
+move in the same change.
 
 All sites must carry the identical `X.Y.Z` string. A two-part `rust-version`
 ("X.Y") satisfies cargo but is not the string the other sites carry, and
@@ -36,15 +29,8 @@ floor. A `with: toolchain:` input under a `dtolnay/rust-toolchain` step is
 the version that step installs, whatever the `@ref` says, so it replaces the
 ref as that site's value; an expression there (`${{ … }}`) cannot be read and
 is refused rather than skipped. Out of scope: a `RUSTUP_TOOLCHAIN` env var,
-which no workflow here sets.
-
-The release images copy prebuilt binaries, so the root Dockerfile names no
-`rust:` tag. `deploy/sponsord/Dockerfile` builds from source and does: its
-`FROM rust:<version>-…` tag is a site too, read as the full `X.Y.Z` so that a
-`1.99` tag, which floats to the newest patch, is refused like a floating
-channel. A `--platform` flag or a `docker.io/library/` prefix on that line is
-read through; a missing file, or one with no `FROM rust:` line, is an error
-rather than one site fewer, so moving the file moves the constant with it.
+which no workflow here sets. The release images copy prebuilt binaries, so
+the Dockerfile names no `rust:` tag.
 
 Run: .github/scripts/check-toolchain-pin.sh
 """
@@ -113,27 +99,6 @@ def action_sites(path: Path, label: str) -> list[tuple[str, str]]:
     return sites
 
 
-# The one Dockerfile that compiles Rust. `FROM rust:<tag>`, where the tag's
-# version prefix is the toolchain the image carries.
-SOURCE_BUILD_DOCKERFILE = "deploy/sponsord/Dockerfile"
-# `FROM [--flag…] [docker.io/library/]rust:<tag>`; the tag stops at `-` (the
-# Debian suffix) or `@` (a digest). Case-insensitive, as Dockerfile keywords are.
-RUST_IMAGE = re.compile(
-    r"^\s*FROM(?:\s+--\S+)*\s+(?:docker\.io/library/)?rust:([^\s@-]+)", re.IGNORECASE
-)
-
-
-def dockerfile_sites(path: Path, label: str) -> list[tuple[str, str]]:
-    """Every `FROM rust:<version>…` line in one Dockerfile, as (label:line, version)."""
-    sites: list[tuple[str, str]] = []
-    for n, raw in enumerate(path.read_text().splitlines(), start=1):
-        line = COMMENT.sub("", raw)
-        m = RUST_IMAGE.match(line)
-        if m:
-            sites.append((f"{label}:{n}", m.group(1)))
-    return sites
-
-
 def collect_sites(repo_root: Path) -> tuple[list[tuple[str, str]], list[str]]:
     """Every (label, value) pair, plus the errors met while reading them."""
     sites: list[tuple[str, str]] = []
@@ -173,21 +138,6 @@ def collect_sites(repo_root: Path) -> tuple[list[tuple[str, str]], list[str]]:
             "no dtolnay/rust-toolchain@… step found under .github/workflows or "
             ".github/actions — this check inspected no CI site"
         )
-
-    dockerfile = repo_root / SOURCE_BUILD_DOCKERFILE
-    if not dockerfile.is_file():
-        errors.append(
-            f"{SOURCE_BUILD_DOCKERFILE}: not found — SOURCE_BUILD_DOCKERFILE in "
-            "check_toolchain_pin.py names the source-build Dockerfile; move it with the file"
-        )
-    else:
-        found = dockerfile_sites(dockerfile, SOURCE_BUILD_DOCKERFILE)
-        if not found:
-            errors.append(
-                f"{SOURCE_BUILD_DOCKERFILE}: no `FROM rust:<version>` line — this check "
-                "inspected no Dockerfile site"
-            )
-        sites.extend(found)
 
     return sites, errors
 
@@ -241,9 +191,8 @@ def main() -> int:
         for e in errors:
             print(f"  {e}", file=sys.stderr)
         print(
-            "\nrust-toolchain.toml, Cargo.toml's rust-version, the `toolchain:` input of\n"
-            "every dtolnay/rust-toolchain step under .github/ and the `rust:` tag in\n"
-            "deploy/sponsord/Dockerfile must carry the same X.Y.Z.\n"
+            "\nrust-toolchain.toml, Cargo.toml's rust-version and the `toolchain:` input of\n"
+            "every dtolnay/rust-toolchain step under .github/ must carry the same X.Y.Z.\n"
             "Move them together in one change (see CONTRIBUTING.md § Rust Toolchain).",
             file=sys.stderr,
         )

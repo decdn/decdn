@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts/dockerhub-description.py"
 # The fixture's own stages. The committed overviews are found by glob in the
 # last test, so a new image's file is checked without an edit here.
-STAGES = ["decdn-node", "decdn", "sponsord", "sponsord-onramp"]
+STAGES = ["decdn-node", "decdn"]
 USER = "hubuser"
 SECRET = "dckr_pat_secret"
 TOKEN = "access-token-1"

@@ -105,7 +105,7 @@ jobs:
             exit 1
           fi
       # A feature that no dev-dependency turns on is invisible to the
-      # `--workspace --all-targets` run above: `anvil-e2e` (all 15
+      # `--workspace --all-targets` run above: `anvil-e2e` (every
       # `crates/e2e/tests/*` + the two gated `decdn-node` tests),
       # `decdn-protocol/public-api-test`, and `decdn-client/public-api-test`. No
       # anvil job ever invokes clippy — settlement builds only the two `--test`
@@ -310,11 +310,6 @@ jobs:
               # *.snap would have rust=false and skip the `public-api` job that
               # validates it — letting a stale/incorrect baseline merge.
               - '**/*.snap'
-              # The onramp builds its installers and gate page in with
-              # `include_str!`, and sponsord-api's snapshot test reads the
-              # committed OpenAPI documents; neither is a .rs file.
-              - 'crates/**/assets/**'
-              - 'crates/sponsord-api/openapi/**'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -710,89 +705,6 @@ jobs:
   # All jobs gate on `needs.changes.outputs.solidity` and are accepted
   # via ci-success allowed-skips when no contracts/ paths changed.
   # Foundry is pinned to a concrete release tag (v1.7.1) for reproducibility.
-
-  anvil-e2e-sponsord:
-    name: anvil e2e (sponsord)
-    runs-on: ubuntu-latest
-    # The sponsord pool client (`chain_pool`) deploys the protocol on anvil and
-    # drives a PaymentPool; `binary_anvil` runs the `sponsord` binary against
-    # it. Both are bounded per test by `.config/nextest.toml`; this is the
-    # job-level backstop above the cold compile and the hoisted `forge build`.
-    timeout-minutes: 30
-    needs: changes
-    if: >-
-      needs.changes.outputs.rust == 'true' ||
-      needs.changes.outputs.solidity == 'true' ||
-      github.event_name != 'pull_request'
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C debuginfo=line-tables-only -C split-debuginfo=unpacked"
-    steps:
-      # submodules: recursive — `forge build` needs the forge-std +
-      # openzeppelin-contracts submodules under contracts/lib/.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: ./.github/actions/free-disk-space
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.99.1
-      - name: Install mold linker
-        uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
-        with:
-          make-default: false
-      - uses: ./.github/actions/foundry-setup
-        with:
-          cache-profile: none
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: anvil-e2e-sponsord
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          fallback: none
-          tool: cargo-nextest@0.9.149
-      # Hoisted out of the fixtures, as the journeys job does: a cold contracts
-      # compile inside `ChainFixture::launch` eats the deploy timeout.
-      - name: Build contracts once
-        working-directory: contracts
-        run: forge build
-      - name: Run the pool client and the daemon binary against anvil
-        run: >
-          cargo nextest run --features sponsord-core/anvil-e2e,sponsord/anvil-e2e
-          -p sponsord-core -p sponsord --test chain_pool --test binary_anvil
-
-  # The installers the onramp serves run on users' machines: `decdn.sh` under
-  # macOS's /bin/sh here (Linux's is covered by `test`), `decdn.ps1` under
-  # Windows PowerShell. Each runs as the onramp serves it, against that onramp
-  # over HTTP, with a stub `decdn`.
-  installers:
-    name: installers (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' || github.event_name != 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: macos-latest, test: installer_sh }
-          - { runner: windows-latest, test: installer_ps1 }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.99.1
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: installers-${{ matrix.runner }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p sponsord-onramp --test ${{ matrix.test }}
-        env:
-          CARGO_BUILD_WARNINGS: deny
-      - run: cargo test -p sponsord-onramp --test ${{ matrix.test }}
 
   solidity-fmt:
     name: solidity fmt
@@ -1316,11 +1228,10 @@ jobs:
         run: .github/scripts/check-image-name.sh
 
       # The Rust version is written in rust-toolchain.toml, Cargo.toml's
-      # rust-version, the `toolchain:` input of every dtolnay/rust-toolchain
-      # step in the workflows and local actions, and deploy/sponsord/Dockerfile's
-      # `rust:` tag; each is read by a different tool. A Rust release arrives as
-      # Dependabot's bump of that `rust:` tag alone, so this is what turns that
-      # PR red until the other sites move with it. Runs before the toolchain
+      # rust-version and the `toolchain:` input of every dtolnay/rust-toolchain
+      # step in the workflows and local actions; each is read by a different
+      # tool, so this is what turns a bump red until every site moves with
+      # it. Runs before the toolchain
       # install on purpose: it needs no cargo, and a drifted pin is the one
       # thing that should fail first.
       - name: Rust version agrees across toolchain, manifest and workflows
@@ -1392,7 +1303,7 @@ jobs:
   # Nothing validated the Dockerfile until a release tag was cut, which is how
   # `EXPOSE 4433 9090  # comment` — a hard parse error, since Dockerfile `#`
   # only starts a comment at the beginning of a line — survived in the tree.
-  # The release workflow assembles all four images from prebuilt archives; here
+  # The release workflow assembles both images from prebuilt archives; here
   # placeholders stand in for the binaries so the build stays cheap.
   docker-build:
     name: docker build
@@ -1407,7 +1318,7 @@ jobs:
       - name: Lint Dockerfile
         run: |
           set -euo pipefail
-          for t in decdn decdn-node sponsord sponsord-onramp; do
+          for t in decdn decdn-node; do
             docker buildx build --check --target "$t" .
           done
 
@@ -1417,14 +1328,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/amd64
-          for b in decdn decdn-node sponsord sponsord-onramp; do
+          for b in decdn decdn-node; do
             printf '#!/bin/sh\necho %s "$@"\n' "$b" > "dist/amd64/$b"
             chmod +x "dist/amd64/$b"
           done
           docker build --platform linux/amd64 --target decdn -t decdn:ci .
           docker build --platform linux/amd64 -t decdn-node:ci .
-          docker build --platform linux/amd64 --target sponsord -t sponsord:ci .
-          docker build --platform linux/amd64 --target sponsord-onramp -t sponsord-onramp:ci .
 
       # Guards the contract the release workflow depends on: each binary must
       # land on PATH at the expected name, each image's ENTRYPOINT must run its
@@ -1445,15 +1354,6 @@ jobs:
           check "decdn --help" decdn:ci
           check "decdn-node run" decdn-node:ci
           check decdn --entrypoint decdn decdn-node:ci
-          # The servers take no default CMD: their configuration is environment.
-          check sponsord sponsord:ci
-          check sponsord-onramp sponsord-onramp:ci
-          # No server image declares a volume: they keep nothing on disk, and a
-          # declared volume would make every `docker run` provision one for nothing.
-          for img in sponsord sponsord-onramp; do
-            vols=$(docker image inspect "$img:ci" --format '{{json .Config.Volumes}}')
-            [ "$vols" = "null" ] || { echo "::error::$img declares volumes: $vols"; exit 1; }
-          done
 
   windows:
     # The walletless on-ramp ships `decdn.exe` for Windows x64 and ARM64. The
@@ -1515,7 +1415,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     needs: [fmt, clippy, windows, changes, test, doctest, deny, doc, public-api, markdownlint, adr-book-list,
-            pr-title, anvil-e2e-settlement, anvil-e2e-journeys, anvil-e2e-sponsord, installers,
+            pr-title, anvil-e2e-settlement, anvil-e2e-journeys,
             solidity-fmt, solidity-build-test, solidity-coverage,
             solidity-solhint, solidity-slither, ed25519-vectors,
             docker-build, packaging, dashboard]
@@ -1535,7 +1435,7 @@ jobs:
           # should fail the gate.
           allowed-skips: fmt, clippy, windows, test, doctest, deny, doc, public-api, adr-book-list,
                          pr-title, markdownlint,
-                         anvil-e2e-settlement, anvil-e2e-journeys, anvil-e2e-sponsord, installers,
+                         anvil-e2e-settlement, anvil-e2e-journeys,
                          solidity-fmt, solidity-build-test, solidity-coverage,
                          solidity-solhint, solidity-slither, ed25519-vectors,
                          docker-build, dashboard

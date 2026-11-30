@@ -54,37 +54,37 @@ def test_the_untouched_copy_passes(repo: Path) -> None:
     assert "every image has an overview file" in result.stdout
 
 
-def test_swapped_sponsord_images_in_the_release_matrix_are_an_error(repo: Path) -> None:
+def test_swapped_images_in_the_release_matrix_are_an_error(repo: Path) -> None:
     rewrite(
         repo,
         ".github/workflows/release.yml",
-        "            image: ${{ github.repository_owner }}/sponsord\n",
-        "            image: ${{ github.repository_owner }}/sponsord-SWAP\n",
+        "            image: ${{ github.repository }}-node\n",
+        "            image: SWAP\n",
     )
     rewrite(
         repo,
         ".github/workflows/release.yml",
-        "            image: ${{ github.repository_owner }}/sponsord-onramp\n",
-        "            image: ${{ github.repository_owner }}/sponsord\n",
+        "            image: ${{ github.repository }}\n",
+        "            image: ${{ github.repository }}-node\n",
     )
     rewrite(
         repo,
         ".github/workflows/release.yml",
-        "            image: ${{ github.repository_owner }}/sponsord-SWAP\n",
-        "            image: ${{ github.repository_owner }}/sponsord-onramp\n",
+        "            image: SWAP\n",
+        "            image: ${{ github.repository }}\n",
     )
     result = run(repo)
     assert result.returncode == 1
-    assert "target sponsord pushes to" in result.stderr, result.stderr
-    assert "target sponsord-onramp pushes to" in result.stderr, result.stderr
+    assert "target decdn-node pushes to" in result.stderr, result.stderr
+    assert "target decdn pushes to" in result.stderr, result.stderr
 
 
 def test_an_image_missing_from_the_signing_list_is_an_error(repo: Path) -> None:
     rewrite(
         repo,
         "scripts/sign-release.sh",
-        'IMAGES=( "decdn-node" "decdn" "sponsord" "sponsord-onramp" )',
-        'IMAGES=( "decdn-node" "decdn" "sponsord" )',
+        'IMAGES=( "decdn-node" "decdn" )',
+        'IMAGES=( "decdn-node" )',
     )
     result = run(repo)
     assert result.returncode == 1
@@ -95,8 +95,8 @@ def test_an_image_missing_from_the_sbom_matrix_is_an_error(repo: Path) -> None:
     rewrite(
         repo,
         ".github/workflows/release.yml",
-        "target: [decdn-node, decdn, sponsord, sponsord-onramp]",
-        "target: [decdn-node, decdn, sponsord]",
+        "target: [decdn-node, decdn]",
+        "target: [decdn-node]",
     )
     result = run(repo)
     assert result.returncode == 1
@@ -107,8 +107,8 @@ def test_an_image_missing_from_the_attach_loop_is_an_error(repo: Path) -> None:
     rewrite(
         repo,
         ".github/workflows/release.yml",
-        "for t in decdn-node decdn sponsord sponsord-onramp; do",
-        "for t in decdn-node decdn sponsord; do",
+        "for t in decdn-node decdn; do",
+        "for t in decdn-node; do",
     )
     result = run(repo)
     assert result.returncode == 1
@@ -116,22 +116,22 @@ def test_an_image_missing_from_the_attach_loop_is_an_error(repo: Path) -> None:
 
 
 def test_a_missing_overview_file_is_an_error(repo: Path) -> None:
-    (repo / "docker/README.sponsord-onramp.md").unlink()
+    (repo / "docker/README.decdn-node.md").unlink()
     result = run(repo)
     assert result.returncode == 1
-    assert "stage sponsord-onramp has no Docker Hub overview" in result.stderr, result.stderr
+    assert "stage decdn-node has no Docker Hub overview" in result.stderr, result.stderr
 
 
 def test_an_image_missing_from_the_scan_matrix_is_an_error(repo: Path) -> None:
     rewrite(
         repo,
         ".github/workflows/security.yml",
-        "          - ghcr.io/${{ github.repository_owner }}/sponsord\n",
+        "          - ghcr.io/${{ github.repository }}-node\n",
         "",
     )
     result = run(repo)
     assert result.returncode == 1
-    assert "security.yml has no line: - ghcr.io/${{ github.repository_owner }}/sponsord" in result.stderr, result.stderr
+    assert "security.yml has no line: - ghcr.io/${{ github.repository }}-node" in result.stderr, result.stderr
 
 
 def test_a_missing_workflow_file_is_named(repo: Path) -> None:
