@@ -99,10 +99,7 @@ pub async fn sponsor(args: &SponsorArgs, config_path: Option<&Path>) -> anyhow::
         _ => None,
     };
 
-    println!(
-        "decdn sponsor: signing for pool {pool_id} on {}",
-        chain.deployment().pool_account()
-    );
+    println!("decdn sponsor: signing for pool {pool_id}");
     println!("listening on http://{}", args.listen);
     println!("bearer token in {}", token_path.display());
     if keeper.is_none() {
