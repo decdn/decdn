@@ -2408,10 +2408,10 @@ pub(crate) async fn resolve_delegation(
     let pool = super::capability_pool::capability_pool(
         &grant,
         &chain.config.payment_pools,
-        |pool, pool_id| {
+        |pool, pool_id, key| {
             let pool = pool.clone();
             async move {
-                super::capability_pool::read_pool_owner(&pool, pool_id)
+                super::capability_pool::read_pool_signer(&pool, pool_id, key)
                     .await
                     .map_err(|e| format!("{e:#}"))
             }
@@ -2421,7 +2421,7 @@ pub(crate) async fn resolve_delegation(
     .map_err(|e| {
         anyhow::anyhow!(
             "the --capability pool is on no configured payment pool: {e}. Configure the \
-             payment pool the capability's owner signed it for (--pool, or \
+             payment pool the capability was signed for (--pool, or \
              blockchain.payment_chains)"
         )
     })?;

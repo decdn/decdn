@@ -1,8 +1,9 @@
 # `decdn sponsor`
 
-`decdn sponsor` lets a publisher pay for its users' downloads. It holds the key
-that owns a `PaymentPool` and signs *capabilities* for the users' download keys
-over a small HTTP API. Your backend decides who gets one; `decdn sponsor` signs.
+`decdn sponsor` lets a publisher pay for its users' downloads. It holds a key
+that owns a `PaymentPool` or is an *issuer* of one, and signs *capabilities* for
+the users' download keys over a small HTTP API. Your backend decides who gets
+one; `decdn sponsor` signs.
 
 ```text
  user's app or installer           your backend                    decdn sponsor          chain
@@ -15,7 +16,7 @@ over a small HTTP API. Your backend decides who gets one; `decdn sponsor` signs.
       deCDN nodes
 ```
 
-A capability is an EIP-712 grant the pool owner signs: "key `S` may spend up to
+A capability is an EIP-712 grant the pool owner or an issuer signs: "key `S` may spend up to
 `cap` from pool `P` until `expiry`", serialized as a `dcap1:` token. Signing one
 costs no transaction and locks no deposit. A node registers it on-chain the
 first time it redeems a voucher from `S`; a later capability for the same key
@@ -38,9 +39,19 @@ installers, and the hand-off to `decdn sponsor`.
    ```
 
    It checks that the RPC serves the pool's chain and that the keystore owns
-   the pool, then listens on `127.0.0.1:8090`. The chain flags are the ones
-   every `decdn pool` command takes (`--pool`, `--pool-rpc-url`, …, or the
-   config file); without them it uses the built-in testnet.
+   the pool or is an issuer of it, then listens on `127.0.0.1:8090`. The chain
+   flags are the ones every `decdn pool` command takes (`--pool`,
+   `--pool-rpc-url`, …, or the config file); without them it uses the built-in
+   testnet.
+
+To keep the owner key cold (a hardware wallet or a Safe), give `decdn sponsor`
+its own hot key and make it an issuer once from the owner:
+`decdn pool set-issuer --pool-id 0x… --issuer 0x<sponsor key address>`. An
+issuer signs capabilities and nothing else; closing and reclaiming the pool stay
+with the owner. Anyone can top up an open pool, so the keeper tops it up from
+the sponsor key's own USDC. To rotate the sponsor key, `set-issuer` the new key,
+then `decdn pool revoke-issuer` the old one: capabilities the old key signed
+stay redeemable for the pool's dispute window.
 3. Read the bearer token from `<data-dir>/sponsor/token` (created on first
    start, owner-only), or pass `--token-file` with your own 64-hex-character
    token. Give it to your backend.

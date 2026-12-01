@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alloy::contract::Error as ContractError;
-use alloy::primitives::{Address, B256, Bytes, Signature, TxHash, U256};
+use alloy::primitives::{Address, B256, Signature, TxHash, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::TransactionReceipt;
 use anyhow::{Context, Result};
@@ -168,17 +168,19 @@ const ADMIT_CHAIN_READ_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// endpoint would otherwise log once per batch.
 const ADMIT_READ_FAULT_WARN_INTERVAL: Duration = Duration::from_mins(1);
 
-/// One signer authorization read held in the signer-auth cache.
+/// One `(pool, address)` read held in an admit-path cache: a signer's
+/// authorization in the signer-auth cache, or an issuer's `issuerValidUntil`
+/// in the issuer cache.
 ///
 /// A registered signer's `cap`, `expiry` and `spent` grow as providers land
-/// capabilities and redemptions, and an unregistered signer may
-/// register on any provider's next redemption. So a read answers admission for
-/// [`POOL_REFRESH_INTERVAL`] only; the settlement service re-reads every live
-/// signer at that cadence.
+/// capabilities and redemptions, an unregistered signer may register on any
+/// provider's next redemption, and an owner may set or revoke an issuer at
+/// any time. So a read answers admission for [`POOL_REFRESH_INTERVAL`] only;
+/// the settlement service re-reads every live signer at that cadence.
 #[derive(Clone, Copy, Debug)]
-struct AuthRead {
+struct AuthRead<T = SignerAuthorization> {
     /// What the chain answered.
-    auth: SignerAuthorization,
+    auth: T,
     /// When the read landed.
     at: Instant,
 }
@@ -207,10 +209,10 @@ fn cached_auth(read: Option<&AuthRead>) -> CachedAuth {
 /// Store `read` for `key`. At [`AUTH_CACHE_MAX`], prune lapsed reads first; if
 /// the cache is still full, evict the oldest read. Pure, so the bound is
 /// unit-testable.
-fn remember_auth(
-    cache: &mut HashMap<(B256, Address), AuthRead>,
+fn remember_auth<T>(
+    cache: &mut HashMap<(B256, Address), AuthRead<T>>,
     key: (B256, Address),
-    read: AuthRead,
+    read: AuthRead<T>,
 ) {
     if cache.len() >= AUTH_CACHE_MAX && !cache.contains_key(&key) {
         cache.retain(|_, r| r.at.elapsed() < POOL_REFRESH_INTERVAL);
@@ -697,11 +699,11 @@ impl<P: Provider + Clone + 'static> Drop for PoolSettlementService<P> {
     }
 }
 
-/// Fold a stored voucher signature (`r‖s‖v`, 65 bytes) into the EIP-2098
-/// compact pair `(r, vs)` the contract's `LaneVoucher` carries: `vs` is `s`
-/// with the recovery bit in its top bit. Halving the signature is what makes
-/// the voucher a static ABI struct, and so what makes a lane 160 calldata
-/// bytes instead of 288.
+/// Fold a stored voucher or capability signature (`r‖s‖v`, 65 bytes) into the
+/// EIP-2098 compact pair `(r, vs)` the contract's `LaneVoucher` and
+/// `CapabilityReg` carry: `vs` is `s` with the recovery bit in its top bit.
+/// Halving the signature is what makes both static ABI structs, with no
+/// offset, length or padding words in their calldata.
 ///
 /// # Errors
 ///
@@ -712,18 +714,19 @@ impl<P: Provider + Clone + 'static> Drop for PoolSettlementService<P> {
 /// Those are not the same test: `secp256k1n / 2` sits below `2^255`, so about
 /// `2^128` values have a clear top bit and are still high-`s`. Compaction would
 /// happily fold the recovery bit into such a signature and the contract's
-/// `ECDSA.tryRecover` would then reject it as `InvalidVoucherSignature`, so
-/// the lane would spend gas on every sweep and never pay. The node's
-/// voucher-accept path already refuses high-`s` (#836), so this is the second
-/// gate on a value that should never have been stored; a lane it rejects is
-/// dropped from the batch before it spends gas.
-fn compact_voucher_signature(sig: &[u8]) -> Result<(B256, B256)> {
+/// `ECDSA.tryRecover` would then reject it as `InvalidVoucherSignature` or
+/// `InvalidCapabilitySignature`, so the lane would spend gas on every sweep
+/// and never pay. The node's voucher-accept path and the capability intake
+/// already refuse high-`s` (#836), so this is the second gate on a value that
+/// should never have been stored; a lane it rejects is dropped from the batch
+/// before it spends gas.
+fn compact_signature(sig: &[u8]) -> Result<(B256, B256)> {
     let raw: [u8; 65] = sig
         .try_into()
-        .map_err(|_| anyhow::anyhow!("voucher signature is not 65 bytes (r‖s‖v)"))?;
-    let parsed = Signature::from_raw(&raw).context("voucher signature is malformed")?;
+        .map_err(|_| anyhow::anyhow!("signature is not 65 bytes (r‖s‖v)"))?;
+    let parsed = Signature::from_raw(&raw).context("signature is malformed")?;
     if is_high_s(&parsed) {
-        anyhow::bail!("voucher signature is non-canonical (high `s`) and the pool would reject it");
+        anyhow::bail!("signature is non-canonical (high `s`) and the pool would reject it");
     }
 
     let r = B256::from(parsed.r().to_be_bytes::<32>());
@@ -732,7 +735,7 @@ fn compact_voucher_signature(sig: &[u8]) -> Result<(B256, B256)> {
     // is free for the recovery bit. The `is_high_s` gate above is what
     // guarantees that.
     let Some(top) = vs.first_mut() else {
-        anyhow::bail!("voucher signature `s` is empty");
+        anyhow::bail!("signature `s` is empty");
     };
     *top |= u8::from(parsed.v()) << 7;
 
@@ -847,6 +850,11 @@ pub struct ResolvingPoolView<P: Provider + Clone> {
     /// still answers. The guard is held only to read/insert one entry, never
     /// across a chain read.
     auth_cache: Mutex<HashMap<(B256, Address), AuthRead>>,
+    /// `(pool_id, issuer)` → the last `issuerValidUntil` read of that pair,
+    /// for capability intake. Bounded like `auth_cache`, so a flood of
+    /// capabilities signed by random keys costs one batched read per batch
+    /// and a bounded map.
+    issuer_cache: Mutex<HashMap<(B256, Address), AuthRead<u64>>>,
     /// Counts each signer confirm by what the cache held for it.
     metrics: Arc<Metrics>,
 }
@@ -878,6 +886,7 @@ impl<P: Provider + Clone + 'static> ResolvingPoolView<P> {
             projection,
             negative: Mutex::new(HashMap::new()),
             auth_cache: Mutex::new(HashMap::new()),
+            issuer_cache: Mutex::new(HashMap::new()),
             metrics,
         }
     }
@@ -1108,6 +1117,39 @@ impl<P: Provider + Clone + 'static> crate::pool_view::PoolView for ResolvingPool
             AdmitAnswer::Fault | AdmitAnswer::Busy => None,
         }
     }
+
+    async fn issuer_valid_until(&self, pool_id: B256, issuer: Address) -> Option<u64> {
+        let key = (pool_id, issuer);
+        let held = self
+            .issuer_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .filter(|read| read.at.elapsed() < POOL_REFRESH_INTERVAL)
+            .map(|read| read.auth);
+        if held.is_some() {
+            return held;
+        }
+        // A fault or a busy refusal caches nothing and answers `None`, which
+        // drops the capability.
+        match self.admit_read(key, AdmitRead::Issuer).await {
+            AdmitAnswer::Read(valid_until) => {
+                remember_auth(
+                    &mut self
+                        .issuer_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    key,
+                    AuthRead {
+                        auth: valid_until,
+                        at: Instant::now(),
+                    },
+                );
+                Some(valid_until)
+            }
+            AdmitAnswer::Fault | AdmitAnswer::Busy => None,
+        }
+    }
 }
 
 /// Why `pool_id` is suppressed, when its negative-cache entry is still inside its
@@ -1158,6 +1200,8 @@ enum AdmitRead {
     Pool(AdmitRequest<B256, PaymentPool::Pool>),
     /// A signer, read with `getAuthorizations`.
     Signer(AdmitRequest<(B256, Address), SignerAuthorization>),
+    /// A capability issuer, read with `getIssuers`.
+    Issuer(AdmitRequest<(B256, Address), u64>),
 }
 
 /// What an admit read answers its waiter.
@@ -1191,9 +1235,9 @@ fn answer_waiters<K: Eq + Hash, V: Clone>(waiters: &mut Waiters<K, V>, key: &K, 
 
 /// Serve the admit reads of one `PaymentPool` deployment, one batch at a time.
 /// A batch takes every request queued so far; the requests that arrive while
-/// it runs wait for the next batch. Pools go out in `getPoolsByIds` calls and
-/// signers in `getAuthorizations` calls, at most [`WATERMARK_READ_BATCH_MAX`]
-/// keys per call. The first fault of a kind ends that kind's reads for the
+/// it runs wait for the next batch. Pools go out in `getPoolsByIds` calls,
+/// signers in `getAuthorizations` calls and issuers in `getIssuers` calls, at
+/// most [`WATERMARK_READ_BATCH_MAX`] keys per call. The first fault of a kind ends that kind's reads for the
 /// batch, so an RPC outage costs one timeout per batch. Its unanswered waiters
 /// take the fault path. Ends when the view drops its queue.
 async fn admit_read_worker<P: Provider + Clone>(
@@ -1206,16 +1250,52 @@ async fn admit_read_worker<P: Provider + Clone>(
     while let Some(first) = queue.recv().await {
         let mut pools: Waiters<B256, PaymentPool::Pool> = HashMap::new();
         let mut signers: Waiters<(B256, Address), SignerAuthorization> = HashMap::new();
+        let mut issuers: Waiters<(B256, Address), u64> = HashMap::new();
         let mut next = Some(first);
         while let Some(read) = next {
             match read {
                 AdmitRead::Pool(request) => take_request(&mut pools, request),
                 AdmitRead::Signer(request) => take_request(&mut signers, request),
+                AdmitRead::Issuer(request) => take_request(&mut issuers, request),
             }
             next = queue.try_recv().ok();
         }
         read_admit_pools(&contract, pools, &fault_warn).await;
         read_admit_signers(&contract, signers, &fault_warn).await;
+        read_admit_issuers(&contract, issuers, &fault_warn).await;
+    }
+}
+
+/// Read the issuers of one admit batch and answer their waiters.
+async fn read_admit_issuers<P: Provider + Clone>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    mut issuers: Waiters<(B256, Address), u64>,
+    fault_warn: &WarnThrottle,
+) {
+    let pairs: Vec<(B256, Address)> = issuers.keys().copied().collect();
+    for chunk in pairs.chunks(WATERMARK_READ_BATCH_MAX) {
+        let pool_ids = chunk.iter().map(|(pool, _)| *pool).collect();
+        let addrs = chunk.iter().map(|(_, issuer)| *issuer).collect();
+        let call = contract.getIssuers(pool_ids, addrs);
+        match timed(None, "admit getIssuers", call.call()).await {
+            Ok(valid_until) => {
+                for (pair, until) in chunk.iter().zip(&valid_until) {
+                    answer_waiters(&mut issuers, pair, until);
+                }
+            }
+            Err(err) => {
+                if let Some(suppressed) = fault_warn.admit() {
+                    warn!(
+                        error = %sanitize_err_chain(&err),
+                        issuers = pairs.len(),
+                        suppressed,
+                        interval = ?fault_warn.interval(),
+                        "admit issuer read failed; dropping these capabilities"
+                    );
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -1961,22 +2041,18 @@ fn plan_lane(
             // `cap` recovers the `u64` spending cap the intake path zero-extended
             // into the lane's `U256`.
             //
-            // The signature goes on-chain in the canonical form (v = 27 +
-            // parity): `ecrecover` returns `address(0)` for any other recovery
-            // byte, so a durable row holding a raw-parity (0/1) or EIP-155
-            // form would be rejected as `InvalidCapabilitySignature` in every
-            // `redeemMany` it joins, on every sweep, until the capability
-            // expired. Intake stores the canonical form, and this
-            // re-canonicalizes whatever the row holds — `register_lane`
-            // records only into a vacant lane slot, so intake never rewrites
-            // an existing row. A row `from_raw` cannot parse is the same
-            // class of durability fault as a missing one: skip it and surface
-            // the break rather than spend gas on a claim the contract refuses.
-            let Ok(parsed) = Signature::from_raw(&owner_sig) else {
+            // The signature goes on-chain as the EIP-2098 compact pair, folded
+            // from whatever recovery-byte form the row holds (canonical 27/28,
+            // raw parity 0/1, or EIP-155), so every form recovers the same key.
+            // A row that does not parse, or holds a high-`s` signature the
+            // contract's `tryRecover` refuses, is the same class of durability
+            // fault as a missing one: skip it and surface the break rather
+            // than spend gas on a claim the contract rejects.
+            let Ok((r, vs)) = compact_signature(&owner_sig) else {
                 error!(
                     pool_id = %key.pool_id,
                     signer = %key.signer,
-                    "BUG: redeemable lane holds an unparseable owner_sig, so its signer cannot \
+                    "BUG: redeemable lane holds an unusable owner_sig, so its signer cannot \
                      be registered; skipping (node durability fault, not a client re-send)"
                 );
                 return Ok(None);
@@ -1985,13 +2061,14 @@ fn plan_lane(
                 signer: key.signer,
                 spendingCap: to_pool_u64(st.cap, "capability spending cap")?,
                 expiry: st.expiry,
-                ownerSig: Bytes::from(parsed.as_bytes().to_vec()),
+                r,
+                vs,
             })
         }
     };
 
-    let (r, vs) = compact_voucher_signature(&claim.signature)
-        .context("compact the lane's voucher signature")?;
+    let (r, vs) =
+        compact_signature(&claim.signature).context("compact the lane's voucher signature")?;
     let voucher = PaymentPool::LaneVoucher {
         signer: key.signer,
         // The claim's SIGNED anchor, not its extended value: the contract

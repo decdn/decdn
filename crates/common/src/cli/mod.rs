@@ -44,8 +44,8 @@ pub use node::{
 };
 pub use origin::{OriginArgs, OriginCommand, OriginImportArgs};
 pub use pool::{
-    PoolArgs, PoolAssignArgs, PoolChainArgs, PoolCloseArgs, PoolCommand, PoolListArgs,
-    PoolOpenArgs, PoolReclaimArgs, PoolTopUpArgs,
+    PoolArgs, PoolAssignArgs, PoolChainArgs, PoolCloseArgs, PoolCommand, PoolIssuerArgs,
+    PoolListArgs, PoolOpenArgs, PoolReclaimArgs, PoolTopUpArgs,
 };
 pub use probe::ProbeArgs;
 pub use publish::{

@@ -1845,7 +1845,7 @@ fn assert_replaced_without_a_top_up(
 
 /// #2665: the stored row names a pool the chain holds no record of, as a row
 /// from another deployment does. `getPool` reads a zero owner and the status
-/// `Open`, and a `topUp` would revert `NotPoolOwner`. No run of the command
+/// `Open`, and a `topUp` would revert `PoolNotOpen`. No run of the command
 /// saw the pool live, so the step opens a replacement, as it does for a closed
 /// pool. Here the run sees the pool short, so it would otherwise top up.
 #[tokio::test]

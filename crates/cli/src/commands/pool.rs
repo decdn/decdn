@@ -53,6 +53,8 @@ pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> 
         cli::PoolCommand::List(a) => list(a, config_path).await,
         cli::PoolCommand::Open(a) => open(a, config_path).await,
         cli::PoolCommand::TopUp(a) => top_up_cmd(a, config_path).await,
+        cli::PoolCommand::SetIssuer(a) => issuer_cmd(a, IssuerAction::Set, config_path).await,
+        cli::PoolCommand::RevokeIssuer(a) => issuer_cmd(a, IssuerAction::Revoke, config_path).await,
         cli::PoolCommand::Close(a) => close(a, config_path).await,
         cli::PoolCommand::Reclaim(a) => reclaim(a, config_path).await,
         cli::PoolCommand::Assign(a) => assign(a, config_path).await,
@@ -379,6 +381,84 @@ async fn top_up_cmd(args: &cli::PoolTopUpArgs, config_path: Option<&Path>) -> an
     };
     let (credited, new_deposit) = name_held_escrows(result, &escrows)?;
     println!("topped up pool {pool_id} by {credited} µUSDC; deposit now {new_deposit} µUSDC");
+    Ok(())
+}
+
+/// Which issuer write `decdn pool set-issuer` / `revoke-issuer` sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssuerAction {
+    /// `setIssuer`: the key may sign capabilities for the pool.
+    Set,
+    /// `revokeIssuer`: the key's capabilities stay registrable for the
+    /// dispute window, then stop.
+    Revoke,
+}
+
+/// `decdn pool set-issuer` / `revoke-issuer`: name or revoke a key that may
+/// sign capabilities for a pool the caller owns.
+async fn issuer_cmd(
+    args: &cli::PoolIssuerArgs,
+    action: IssuerAction,
+    config_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    let file = load_file_config(config_path)?;
+    let pool_id = parse_pool_id(&args.pool_id)?;
+    let issuer = super::chain_ctx::parse_nonzero_address(&args.issuer, "--issuer")?;
+    let chain = resolve_verified_chain(&args.chain, &file).await?;
+    let signer = Arc::new(load_buyer_signer(&chain)?);
+    let owner = signer.address();
+    let rpc = provider::build_provider(&chain.rpc_url, chain.chain_id, &signer)?;
+    let contract = PaymentPool::new(chain.payment_pool, rpc);
+
+    let pool = contract
+        .getPool(pool_id)
+        .call()
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("getPool failed"))?;
+    ensure_owned(pool.owner, owner, pool_id)?;
+
+    let pending = match action {
+        IssuerAction::Set => contract.setIssuer(pool_id, issuer).send().await,
+        IssuerAction::Revoke => {
+            let valid_until = contract
+                .issuerValidUntil(pool_id, issuer)
+                .call()
+                .await
+                .map_err(|e| anyhow::Error::new(e).context("issuerValidUntil failed"))?;
+            anyhow::ensure!(
+                valid_until == u64::MAX,
+                "{issuer} is not an active issuer of pool {pool_id}; nothing to revoke"
+            );
+            contract.revokeIssuer(pool_id, issuer).send().await
+        }
+    }
+    .map_err(|e| anyhow::Error::new(e).context("send the issuer transaction"))?;
+    let tx = *pending.tx_hash();
+    let receipt = await_receipt(pending, Some(RECEIPT_TIMEOUT))
+        .await
+        .map_err(|e| e.context(format!("issuer transaction {tx} was not confirmed")))?;
+    anyhow::ensure!(receipt.status(), "issuer transaction {tx} reverted");
+
+    match action {
+        IssuerAction::Set => {
+            println!("{issuer} is now an issuer of pool {pool_id} (tx {tx})");
+        }
+        IssuerAction::Revoke => {
+            let valid_until = receipt
+                .inner
+                .logs()
+                .iter()
+                .find_map(|log| log.log_decode::<PaymentPool::IssuerRevoked>().ok())
+                .map(|log| log.inner.data.validUntil);
+            match valid_until {
+                Some(t) => println!(
+                    "revoked issuer {issuer} of pool {pool_id} (tx {tx}); capabilities it signed \
+                     stay registrable until {t} (unix seconds)"
+                ),
+                None => println!("revoked issuer {issuer} of pool {pool_id} (tx {tx})"),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1754,7 +1834,21 @@ where
     P: alloy::providers::Provider + Clone,
 {
     match contract.getPool(pool_id).call().await {
-        Ok(pool) => grade_on_chain_owner(pool.owner, expected).into_result(pool_id, expected),
+        // An issuer key signs capabilities for a pool it does not own. An
+        // issuer read that fails proves nothing either way, so it falls back
+        // to the owner verdict.
+        Ok(pool) => match grade_on_chain_owner(pool.owner, expected) {
+            OwnerVerdict::OwnedByOther(_)
+                if contract
+                    .isIssuer(pool_id, expected)
+                    .call()
+                    .await
+                    .unwrap_or(false) =>
+            {
+                Ok(())
+            }
+            verdict => verdict.into_result(pool_id, expected),
+        },
         Err(e) => {
             eprintln!(
                 "warning: could not read pool {pool_id} on-chain to confirm ownership ({}); \
@@ -1813,8 +1907,9 @@ impl OwnerVerdict {
             ),
             Self::OwnedByOther(on_chain) => anyhow::bail!(
                 "pool {pool_id} on-chain owner {on_chain} is not this keystore's address \
-                 {expected}; a capability signed by a non-owner is rejected at redemption, so no \
-                 token was issued — sign with the owner keystore, or check --pool-id"
+                 {expected}, and {expected} is not an issuer of the pool; a capability signed by \
+                 neither is rejected at redemption, so no token was issued — sign with the owner \
+                 or an issuer keystore, or check --pool-id"
             ),
         }
     }

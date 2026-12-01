@@ -1,4 +1,5 @@
 use super::*;
+use alloy::primitives::Bytes;
 use decdn_incentive::StoreError;
 
 fn boot_retries(metrics: &Metrics) -> u64 {
@@ -1671,7 +1672,8 @@ fn planned(pool: u8, signer: u8, unredeemed: u64, register: bool) -> PlannedLane
         signer: signer_addr,
         spendingCap: 1_000_000,
         expiry: 0,
-        ownerSig: Bytes::from(vec![9u8; 65]),
+        r: B256::repeat_byte(9),
+        vs: B256::repeat_byte(9),
     });
     PlannedLane {
         pool_id: PoolId::from([pool; 32]),
@@ -4292,7 +4294,7 @@ fn sig_with_v(v: u8) -> [u8; 65] {
 fn compaction_folds_raw_y_parity_into_the_top_bit_of_s() -> Result<()> {
     // `s` here is 0x0707…07, so its top bit is free: parity 0 leaves it
     // clear, parity 1 sets it, and the rest of `s` is untouched.
-    let (r, vs) = compact_voucher_signature(&sig_with_v(0))?;
+    let (r, vs) = compact_signature(&sig_with_v(0))?;
     assert_eq!(r, B256::repeat_byte(7), "r passes through unchanged");
     assert_eq!(
         vs,
@@ -4300,7 +4302,7 @@ fn compaction_folds_raw_y_parity_into_the_top_bit_of_s() -> Result<()> {
         "parity 0 leaves the top bit clear"
     );
 
-    let (_, vs_odd) = compact_voucher_signature(&sig_with_v(1))?;
+    let (_, vs_odd) = compact_signature(&sig_with_v(1))?;
     assert_eq!(
         vs_odd.0.first(),
         Some(&0x87),
@@ -4313,13 +4315,13 @@ fn compaction_folds_raw_y_parity_into_the_top_bit_of_s() -> Result<()> {
 #[test]
 fn compaction_accepts_the_eth_v_convention_identically() -> Result<()> {
     assert_eq!(
-        compact_voucher_signature(&sig_with_v(27))?,
-        compact_voucher_signature(&sig_with_v(0))?,
+        compact_signature(&sig_with_v(27))?,
+        compact_signature(&sig_with_v(0))?,
         "27 and 0 are the same parity"
     );
     assert_eq!(
-        compact_voucher_signature(&sig_with_v(28))?,
-        compact_voucher_signature(&sig_with_v(1))?,
+        compact_signature(&sig_with_v(28))?,
+        compact_signature(&sig_with_v(1))?,
         "28 and 1 are the same parity"
     );
     Ok(())
@@ -4328,17 +4330,17 @@ fn compaction_accepts_the_eth_v_convention_identically() -> Result<()> {
 #[test]
 fn compaction_rejects_a_signature_it_cannot_represent() {
     // Not 65 bytes: there is no `r‖s‖v` to split.
-    assert!(compact_voucher_signature(&[1u8, 2, 3]).is_err());
+    assert!(compact_signature(&[1u8, 2, 3]).is_err());
 
     // An unusable recovery id.
-    assert!(compact_voucher_signature(&sig_with_v(4)).is_err());
+    assert!(compact_signature(&sig_with_v(4)).is_err());
 
     // High `s` with the top bit obviously set.
     let mut high_s = sig_with_v(27);
     if let Some(top) = high_s.get_mut(32) {
         *top = 0xFF;
     }
-    assert!(compact_voucher_signature(&high_s).is_err());
+    assert!(compact_signature(&high_s).is_err());
 }
 
 /// The band a "is the top bit free?" test would wave through: `n / 2` sits
@@ -4371,7 +4373,7 @@ fn compaction_rejects_high_s_whose_top_bit_is_clear() {
     }
 
     assert!(
-        compact_voucher_signature(&raw).is_err(),
+        compact_signature(&raw).is_err(),
         "a clear top bit does not make `s` canonical"
     );
 }
@@ -4599,20 +4601,19 @@ fn plan_lane_unregistered_with_material_attaches_registration() -> Result<()> {
     assert_eq!(reg.signer, st.signer, "reg names the lane's signer");
     assert_eq!(reg.expiry, st.expiry, "reg carries the lane's expiry");
     assert_eq!(
-        reg.ownerSig.as_ref(),
-        sig_with_v(28).as_slice(),
-        "reg carries the lane's own owner signature, canonicalized to v = 27 + parity"
+        (reg.r, reg.vs),
+        compact_signature(&sig_with_v(28))?,
+        "reg carries the lane's own owner signature as the compact pair"
     );
     assert_eq!(plan.key, st.key());
     Ok(())
 }
 
-/// #2835: on-chain `ecrecover` accepts only v ∈ {27, 28}, so the planner
-/// re-canonicalizes the stored owner signature — a durable row holding a
-/// raw-parity (0/1) or EIP-155 recovery byte would revert every `redeemMany`
-/// it joins.
+/// #2835: the planner folds every recovery-byte form a durable row may hold
+/// (raw parity 0/1, canonical 27/28, EIP-155) into the same compact pair, so
+/// no stored form reverts the `redeemMany` it joins.
 #[test]
-fn plan_lane_sends_the_stored_owner_sig_canonicalized() -> Result<()> {
+fn plan_lane_sends_the_stored_owner_sig_compacted() -> Result<()> {
     for (stored, sent) in [
         (0u8, 27u8), // raw parity 0
         (1, 28),     // raw parity 1
@@ -4634,9 +4635,9 @@ fn plan_lane_sends_the_stored_owner_sig_canonicalized() -> Result<()> {
             .register
             .ok_or_else(|| anyhow::anyhow!("an unregistered signer attaches a CapabilityReg"))?;
         assert_eq!(
-            reg.ownerSig.as_ref(),
-            sig_with_v(sent).as_slice(),
-            "a stored recovery byte {stored} goes on-chain as {sent}"
+            (reg.r, reg.vs),
+            compact_signature(&sig_with_v(sent))?,
+            "a stored recovery byte {stored} goes on-chain as the pair of {sent}"
         );
     }
     Ok(())

@@ -171,10 +171,9 @@ pub const DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC: u64 = 10_000;
 /// first-time and its capability registers in the same call
 /// (`test_redeemMany_gas_firstTime_N…`). A high-fan-out node serving one-time
 /// payers hits the first-time case on every lane, so ~64.6k is the sizing
-/// figure. Registration cost is bounded: the node only redeems capabilities
-/// whose owner signature it verified off-chain against an EOA pool owner
-/// (`ClientHandler::intake_capability` rejects contract/ERC-1271 owners), so no
-/// unbounded owner-signature verification enters a `redeemMany`. Against
+/// figure. Registration cost is bounded: the contract verifies a capability
+/// with one `ecrecover` over a static compact pair and at most one issuer
+/// read, so no unbounded signature verification enters a `redeemMany`. Against
 /// Arbitrum One's block gas limit (~32M gas, an external reference — confirm
 /// live via `eth_getBlockByNumber` before a deploy decision), 300 first-time
 /// lanes cost ~19M gas: they fit a full block (the first-time ceiling is ~495

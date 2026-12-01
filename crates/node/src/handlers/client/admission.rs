@@ -182,13 +182,14 @@ impl ClientHandler {
         }
 
         // Capability intake (ADR 003 § Capability delegation): a capability
-        // whose owner signature verifies against the pool owner authorizes a
-        // lane. It runs only with a confirmed pool, so the owner is known. The
-        // grant registers its lane only after the closing and expiry gates
-        // below, so a refused request leaves no lane behind.
+        // signed by the pool owner or one of its issuers authorizes a lane. It
+        // runs only with a confirmed pool, so the owner is known. The grant
+        // registers its lane only after the closing and expiry gates below, so
+        // a refused request leaves no lane behind.
         let grant = match (verified_client, ext.capability.as_ref(), pool_status) {
             (Some(signer), Some(capability), Some(status)) => {
                 self.verify_capability(deployment, pool_id, signer, status.owner, capability)
+                    .await
             }
             _ => None,
         };

@@ -137,7 +137,11 @@ contract PaymentPoolSweepTest is Test {
             bytes32 capHash = keccak256(abi.encode(CAPABILITY_TYPEHASH, signer, uint64(500e6), poolId, expiry));
             (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(OWNER_PK, _digest(capHash));
             caps[0] = PaymentPoolBase.CapabilityReg({
-                signer: signer, spendingCap: 500e6, expiry: expiry, ownerSig: abi.encodePacked(cr, cs, cv)
+                signer: signer,
+                spendingCap: 500e6,
+                expiry: expiry,
+                r: cr,
+                vs: bytes32(uint256(cs) | (uint256(cv - 27) << 255))
             });
         }
         PaymentPoolBase.LaneVoucher[] memory v = new PaymentPoolBase.LaneVoucher[](1);
