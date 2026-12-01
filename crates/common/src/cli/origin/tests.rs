@@ -4,31 +4,25 @@ use clap::Parser;
 #[derive(Parser)]
 struct Wrap {
     #[command(flatten)]
-    args: OriginImportArgs,
+    args: OriginBundleArgs,
 }
 
 #[test]
-fn dry_run_is_off_by_default() {
-    let w = Wrap::try_parse_from(["x", "-i", "d", "--to", "/o"]).unwrap();
-    assert!(!w.args.dry_run);
+fn bundle_takes_a_root_and_a_folder() {
+    let w = Wrap::try_parse_from(["x", "s3://bucket/pre", "releases/v1"]).unwrap();
+    assert_eq!(w.args.root, "s3://bucket/pre");
+    assert_eq!(w.args.folder, "releases/v1");
+    assert!(!w.args.json);
+    assert!(!w.args.s3_path_style);
 }
 
 #[test]
-fn to_is_optional() {
-    let w = Wrap::try_parse_from(["x", "-i", "d", "--dry-run"]).unwrap();
-    assert!(w.args.to.is_none());
-    assert!(w.args.dry_run);
+fn bundle_needs_a_folder() {
+    assert!(Wrap::try_parse_from(["x", "/srv/origin"]).is_err());
 }
 
 #[test]
-fn subfolder_is_none_by_default() {
-    let w = Wrap::try_parse_from(["x", "-i", "d", "--to", "/o"]).unwrap();
-    assert_eq!(w.args.subfolder, None);
-}
-
-#[test]
-fn parses_subfolder() {
-    let w =
-        Wrap::try_parse_from(["x", "-i", "d", "--to", "/o", "--subfolder", "assets/v1"]).unwrap();
-    assert_eq!(w.args.subfolder.as_deref(), Some("assets/v1"));
+fn bundle_parses_its_flags() {
+    let w = Wrap::try_parse_from(["x", "/o", "f", "--json", "--s3-path-style"]).unwrap();
+    assert!(w.args.json && w.args.s3_path_style);
 }

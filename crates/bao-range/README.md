@@ -6,7 +6,8 @@ Part of [deCDN](https://github.com/decdn/decdn) — a decentralized CDN where no
 
 Bao verified-range helpers, built on [`bao-tree`](https://docs.rs/bao-tree): align a byte
 range to bao chunk groups, encode a verified range for the wire, and size that encoding. An
-origin range verifies against an untrusted `{hash}.obao4` pre-order outboard.
+origin range verifies against an untrusted pre-order outboard, which an origin keeps in the blob's
+`.decdn/{hh}/{hash}.meta` object.
 
 Deliberately free of `iroh-blobs`. That is what lets the client SDK and the `decdn` CLI request
 and verify byte ranges without linking a blob store. See

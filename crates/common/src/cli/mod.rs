@@ -42,7 +42,7 @@ pub use node::{
     ReceiveSweepsArgs, RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs,
     SweepArgs, TopArgs, UnbondArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
 };
-pub use origin::{OriginArgs, OriginCommand, OriginImportArgs, OriginIndexArgs};
+pub use origin::{OriginArgs, OriginBundleArgs, OriginCommand, OriginIndexArgs};
 pub use pool::{
     PoolArgs, PoolAssignArgs, PoolChainArgs, PoolCloseArgs, PoolCommand, PoolListArgs,
     PoolOpenArgs, PoolReclaimArgs, PoolTopUpArgs,
@@ -75,7 +75,7 @@ use clap::{Parser, Subcommand};
     long_about = "User-facing deCDN CLI. Pairs with the `decdn-node` daemon: \
                   this binary carries every command a human types in a \
                   terminal (probe, get, payment pools, publishing, \
-                  origin import, node admin, key-gen, config). The \
+                  origin index and bundle, node admin, key-gen, config). The \
                   `node` subcommand group talks to a running daemon over \
                   the loopback admin RPC surface \
                   (`appendix-local-admin-http.md`) and fails cleanly on a \
@@ -147,9 +147,9 @@ pub enum Command {
     /// Operator-local admin commands that query a running node
     /// over its loopback HTTP surface (`appendix-local-admin-http.md`).
     Node(NodeArgs),
-    /// Seed a cache origin store from local content (`import`) — offline,
-    /// config-free filesystem work that writes each blob's sharded data object
-    /// and its `{hex}.obao4` outboard in the layout the daemon reads (ADR 037).
+    /// Index an origin root in place (`index`) and write the manifest of one
+    /// of its folders (`bundle`) — offline, config-free work on a directory or
+    /// S3 bucket the daemon serves blobs from (ADR 037).
     Origin(OriginArgs),
     /// Client-side payment-pool lifecycle (`list`/`status`, `open`, `top-up`,
     /// `close`, `reclaim`, `assign`).

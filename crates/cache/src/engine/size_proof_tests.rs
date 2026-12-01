@@ -91,7 +91,7 @@ impl Origin for ProofReads {
 }
 
 /// The `.meta` object `decdn origin index` writes for `data`.
-fn size_proof_object(data: &[u8]) -> anyhow::Result<Bytes> {
+fn size_proof_answer(data: &[u8]) -> anyhow::Result<Bytes> {
     Ok(meta_object(data, &["blob"])?.bytes)
 }
 
@@ -109,7 +109,7 @@ async fn a_verifying_size_proof_is_present_and_kept() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     anyhow::ensure!(
         engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
@@ -189,7 +189,7 @@ async fn a_size_proof_outage_falls_through_to_the_next_origin() -> anyhow::Resul
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
     let down = ProofReads::new(ProofAnswer::Down);
-    let good = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let good = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let tmp = tempfile::tempdir()?;
     let engine = CacheEngine::open(
         tmp.path(),
@@ -269,7 +269,7 @@ async fn a_later_origin_cut_off_by_the_walk_ceiling_is_not_charged() -> anyhow::
     let hash = Hash::new(&data);
     let slow_down = ProofReads::slow(ProofAnswer::Down, Duration::from_millis(60));
     let slow_good = ProofReads::slow(
-        ProofAnswer::Object(size_proof_object(&data)?),
+        ProofAnswer::Object(size_proof_answer(&data)?),
         Duration::from_millis(400),
     );
     let (engine, _tmp) = one_strike_engine(vec![
@@ -305,7 +305,7 @@ async fn a_size_proof_that_does_not_verify_is_a_permanent_fault() -> anyhow::Res
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let good = size_proof_object(&data)?;
+    let good = size_proof_answer(&data)?;
     // The proof starts after the 8-byte size and the 2-byte proof length.
     let mut corrupt = good.to_vec();
     if let Some(first_proof_byte) = corrupt.get_mut(10) {
@@ -344,7 +344,7 @@ async fn a_verifying_proof_wins_over_a_fault() -> anyhow::Result<()> {
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
     let down = ProofReads::new(ProofAnswer::Down);
-    let good = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let good = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let tmp = tempfile::tempdir()?;
     let engine = CacheEngine::open(
         tmp.path(),
@@ -364,7 +364,7 @@ async fn a_present_answer_is_memoised() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     for _ in 0..3 {
         anyhow::ensure!(
@@ -382,7 +382,7 @@ async fn concurrent_cold_calls_read_the_origin_once() -> anyhow::Result<()> {
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
     let origin = ProofReads::slow(
-        ProofAnswer::Object(size_proof_object(&data)?),
+        ProofAnswer::Object(size_proof_answer(&data)?),
         Duration::from_millis(100),
     );
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
@@ -403,7 +403,7 @@ async fn concurrent_cold_calls_read_the_origin_once() -> anyhow::Result<()> {
 async fn a_refused_hash_reads_no_origin() -> anyhow::Result<()> {
     let data = blob();
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     engine.set_chain_denied_one(hash, true);
     anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Absent);
@@ -417,7 +417,7 @@ async fn a_walk_past_the_ceiling_is_a_fault() -> anyhow::Result<()> {
     let data = blob();
     let hash = Hash::new(&data);
     let origin = ProofReads::slow(
-        ProofAnswer::Object(size_proof_object(&data)?),
+        ProofAnswer::Object(size_proof_answer(&data)?),
         Duration::from_millis(400),
     );
     let (engine, _tmp) = one_strike_engine(vec![Arc::clone(&origin) as Arc<dyn Origin>]).await?;
@@ -443,7 +443,7 @@ async fn a_dropped_proof_is_read_again() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     anyhow::ensure!(
         engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)

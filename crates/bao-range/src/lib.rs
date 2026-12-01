@@ -16,13 +16,13 @@
 //! | Know how many wire bytes a range costs, proof included | [`bao_encoded_size`], [`AlignedRange::wire_len`] |
 //! | Implement a range-aware blob backend | [`RangedStore`] |
 //! | Let a paid pull fill that backend, or read it back as it fills | [`IngestStore`], [`StreamStore`] ([`ingest`]) |
-//! | Write or find a blob's outboard in a filesystem origin | [`encode_outboard`], [`OBAO4_SUFFIX`], [`shard_prefix`] |
+//! | Encode a blob's outboard and size proof for its origin `.meta` | [`encode_outboard`], [`encode_meta`], [`meta_key`] |
 //!
 //! # Verifying an origin range
 //!
 //! An origin backend (S3, R2, B2, HTTP, or a filesystem) serves raw bytes by
 //! hash, with no bao tree. When the origin also stores the blob's pre-order
-//! bao outboard at the sibling key `{H}.obao4`, a node fetches only the range
+//! bao outboard in its `.decdn/{hh}/{H}.meta` object, a node fetches only the range
 //! `[a, b)` it wants and verifies it against the root `H` with that outboard
 //! ([ADR 037 § Origin-tier pull-through]). The result is the bao interleaved
 //! encoding, which the node imports as a verified partial blob.
@@ -57,10 +57,7 @@ pub use origin_meta::{
     META_DIR, META_SUFFIX, MetaError, MetaHeader, Source, SourcePath, Version, encode_meta,
     hash_from_meta_name, meta_key,
 };
-pub use origin_seed::{
-    EncodedOutboard, MAX_SIZE_PROOF_OBJECT_BYTES, OBAO4_SUFFIX, SIZE_PROOF_SUFFIX, encode_outboard,
-    parse_size_proof_object, shard_prefix, size_proof_object,
-};
+pub use origin_seed::{EncodedOutboard, encode_outboard, shard_prefix};
 pub use ranged_store::{RangedFuture, RangedStore, RangedStoreError};
 pub use size_proof::{
     MAX_SIZE_PROOF_BYTES, ProvenSize, SizeProofError, encode_size_proof, size_proof_from_tail_wire,
@@ -235,7 +232,7 @@ pub enum RangeVerifyError {
         blob_size: u64,
     },
     /// The supplied outboard is not the length a `blob_size`-byte blob's
-    /// pre-order outboard must be — the origin served a malformed `{H}.obao4`.
+    /// pre-order outboard must be — the origin served a malformed outboard.
     #[error("outboard is {got} bytes, expected {expected} for a {blob_size}-byte blob")]
     OutboardSize {
         /// Length a correct pre-order outboard would have.

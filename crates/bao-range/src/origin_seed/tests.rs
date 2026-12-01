@@ -3,7 +3,7 @@ use bao_tree::io::outboard::PreOrderMemOutboard;
 
 /// The streaming encoder must produce byte-identical root and outboard to
 /// the in-memory `PreOrderMemOutboard::create` the cache tests seed with, so
-/// a blob written by `origin import` is one `origin::fs` reads back verbatim.
+/// a `.meta` written by `origin index` is one `origin::fs` reads back verbatim.
 #[test]
 fn encode_outboard_matches_in_memory_encoder() {
     let payload = (0..200u32)
@@ -20,7 +20,7 @@ fn encode_outboard_matches_in_memory_encoder() {
 
 /// The root hash equals the plain BLAKE3 hash of the content — the bao tree
 /// root is the content address, so the data object's file name matches what
-/// `origin import --dry-run` records for the same file.
+/// `origin index` reports for the same file.
 #[test]
 fn encode_outboard_root_is_content_blake3() {
     let payload = vec![7u8; 40 * 1024];
@@ -45,22 +45,6 @@ fn shard_prefix_takes_first_two_hex_chars() {
     assert_eq!(shard_prefix("abcdef"), "ab");
     assert_eq!(shard_prefix("a"), "");
     assert_eq!(shard_prefix(""), "");
-}
-
-#[test]
-fn obao4_name_appends_suffix() {
-    let ob = EncodedOutboard {
-        hash_hex: "ab".repeat(32),
-        outboard: Vec::new(),
-        size: 0,
-        size_proof: Bytes::new(),
-    };
-    assert_eq!(ob.shard(), "ab");
-    assert_eq!(ob.obao4_name(), format!("{}{OBAO4_SUFFIX}", ob.hash_hex));
-    assert_eq!(
-        ob.size_proof_name(),
-        format!("{}{SIZE_PROOF_SUFFIX}", ob.hash_hex)
-    );
 }
 
 /// The single-pass encoder emits a size proof that verifies the true size,
@@ -88,24 +72,8 @@ fn encode_outboard_proves_the_size() {
             !crate::verify_size_proof(root, size + 1, &got.size_proof),
             "size {size} + 1"
         );
-        // The `{H}.sizeproof` object carries the size beside the proof.
-        let object = got.size_proof_object();
-        assert_eq!(
-            crate::parse_size_proof_object(&object),
-            Some((size, got.size_proof.as_ref())),
-            "size {size}"
-        );
+        assert_eq!(got.size, size);
     }
-}
-
-/// An object shorter than its size field is no size proof object.
-#[test]
-fn a_short_size_proof_object_parses_to_nothing() {
-    assert_eq!(crate::parse_size_proof_object(&[1, 2, 3]), None);
-    assert_eq!(
-        crate::parse_size_proof_object(&7u64.to_le_bytes()),
-        Some((7, &[][..]))
-    );
 }
 
 /// A reader shorter than the stated size fails rather than proving a size.

@@ -108,10 +108,6 @@ struct Scan {
 /// # Errors
 ///
 /// The listing or a header read fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "decdn origin bundle reads the index through this")
-)]
 pub(crate) async fn scan_meta(
     store: &OriginStore,
 ) -> anyhow::Result<HashMap<SourcePath, ([u8; 32], Fingerprint)>> {
@@ -458,7 +454,7 @@ fn hex(hash: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*hash).to_hex().to_string()
 }
 
-fn uri(hash: &[u8; 32]) -> String {
+pub(super) fn uri(hash: &[u8; 32]) -> String {
     DecdnUri::new(*hash, UriTarget::Blob, None).to_string()
 }
 
