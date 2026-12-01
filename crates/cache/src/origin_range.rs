@@ -272,6 +272,23 @@ impl OriginRangeCursor {
         matches!(self.pending, Some(WindowFetch::WrongLength { .. }))
     }
 
+    /// Whether the first chunk group of the first window verifies against
+    /// `H` through the cursor's outboard, for a `blob_size`-byte blob. One
+    /// chunk-group verify, CPU only: a source rewritten since it was indexed
+    /// fails here, so the caller tries the next source before it commits.
+    pub(crate) fn first_window_verifies(&self, blob_size: u64) -> bool {
+        match &self.pending {
+            Some(WindowFetch::Window(w)) => decdn_bao_range::first_group_verifies(
+                *self.hash.as_bytes(),
+                blob_size,
+                self.outboard.clone(),
+                w.start,
+                &w.data,
+            ),
+            _ => false,
+        }
+    }
+
     /// The next window of the span, in order. `Ok(None)` once every window has
     /// been handed out.
     ///

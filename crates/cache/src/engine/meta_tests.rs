@@ -239,6 +239,47 @@ async fn range_falls_to_second_source_when_first_missing() -> anyhow::Result<()>
     Ok(())
 }
 
+/// A source rewritten with other bytes of the same length is skipped for an
+/// intact source the same `.meta` names, and the root is not held `Fault`.
+#[tokio::test]
+async fn range_skips_stale_source_for_intact_sibling() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = multi_group_blob(5);
+    let object = meta_object(&data, &["releases/latest/app.iso", "releases/v2/app.iso"])?;
+    seed(
+        dir.path(),
+        &object,
+        &object.bytes,
+        &data,
+        &["releases/latest/app.iso", "releases/v2/app.iso"],
+    );
+    let stale: Vec<u8> = data.iter().map(|b| b.wrapping_add(1)).collect();
+    std::fs::write(dir.path().join("releases/latest/app.iso"), &stale)?;
+    let origin = Arc::new(FilesystemOrigin::new(dir.path()).await?) as Arc<dyn Origin>;
+    let (engine, _tmp) = engine_over(vec![root(origin, vec![namespace(1)])]).await?;
+
+    let aligned = whole(object.size);
+    let wire = engine
+        .origin_range_wire(object.hash, ANY_NAMESPACE, &aligned)
+        .await?;
+    let (bytes, fault) = drain(wire).await;
+    anyhow::ensure!(fault.is_none(), "clean wire, got {fault:?}");
+    let read = admit_and_read(&engine, &object, &aligned, bytes).await?;
+    anyhow::ensure!(read.as_ref() == data.as_slice());
+    anyhow::ensure!(
+        !matches!(
+            engine.memoised_root(object.hash, 0),
+            Some(RootRead::Fault { .. })
+        ),
+        "the root with an intact source is not held Fault"
+    );
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ANY_NAMESPACE).await
+            == OriginPresence::Present(object.size)
+    );
+    Ok(())
+}
+
 /// A source rewritten with other bytes of the same length fails
 /// verification instead of serving, and the presence answer turns `Fault`.
 #[tokio::test]
@@ -279,8 +320,9 @@ async fn stale_source_faults_not_serves() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A root whose source went stale does not keep failing draws: once its range
-/// faults, the next draw opens on a healthy later root in the namespace.
+/// A root whose source went stale does not fail the draw: its first chunk
+/// group fails verification at open, the root is held `Fault`, and the draw
+/// opens on a healthy later root in the namespace.
 #[tokio::test]
 async fn a_stale_first_root_yields_to_a_healthy_second_root() -> anyhow::Result<()> {
     let stale_dir = tempfile::tempdir()?;
@@ -309,23 +351,6 @@ async fn a_stale_first_root_yields_to_a_healthy_second_root() -> anyhow::Result<
         engine_over(vec![root(first, vec![ns]), root(second.clone(), vec![ns])]).await?;
 
     let aligned = whole(object.size);
-    let fault = match engine.origin_range_wire(object.hash, ns, &aligned).await {
-        Ok(wire) => drain(wire).await.1,
-        Err(e) => Some(e),
-    };
-    anyhow::ensure!(
-        fault.is_some(),
-        "the stale first root faults the first draw"
-    );
-    anyhow::ensure!(
-        second.range_reads().is_empty(),
-        "the first draw opened on the first root"
-    );
-    anyhow::ensure!(
-        engine.origin_presence(object.hash, ns).await == OriginPresence::Present(object.size),
-        "the healthy root still answers present"
-    );
-
     let wire = engine.origin_range_wire(object.hash, ns, &aligned).await?;
     let (bytes, fault) = drain(wire).await;
     anyhow::ensure!(fault.is_none(), "the healthy root serves, got {fault:?}");
@@ -333,7 +358,18 @@ async fn a_stale_first_root_yields_to_a_healthy_second_root() -> anyhow::Result<
     anyhow::ensure!(read.as_ref() == data.as_slice());
     anyhow::ensure!(
         second.range_reads().iter().any(|key| key == "blob.bin"),
-        "the second draw read the healthy root's source"
+        "the draw read the healthy root's source"
+    );
+    anyhow::ensure!(
+        matches!(
+            engine.memoised_root(object.hash, 0),
+            Some(RootRead::Fault { .. })
+        ),
+        "the stale root is held Fault"
+    );
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ns).await == OriginPresence::Present(object.size),
+        "the healthy root still answers present"
     );
     Ok(())
 }

@@ -1504,16 +1504,32 @@ enum GatedOutboard {
 
 /// One root's answer to a range open over the sources of its `.meta`.
 enum SourceOpen {
-    /// A source served the first window at the right length.
+    /// A source served the first window at the right length, and its first
+    /// chunk group verifies against `H`.
     Opened(OriginRangeCursor),
     /// No source opened the range.
     Failed {
         /// The last source fault, or that no source exists. `None` when every
-        /// source that answered served a wrong-length first window.
+        /// source that answered served a first window that cannot verify.
         err: Option<CacheError>,
-        /// Whether a source served a wrong-length first window.
+        /// Whether a source served a first window of the wrong length or one
+        /// whose first chunk group fails verification against `H`.
         wrong: bool,
     },
+}
+
+/// Why the first window of `cursor` cannot verify against `H` for a
+/// `blob_size`-byte blob, or `None` when its first chunk group verifies.
+fn first_window_fault(cursor: &OriginRangeCursor, blob_size: u64) -> Option<&'static str> {
+    if cursor.first_is_wrong_length() {
+        Some("the source served a wrong-length first window")
+    } else if !cursor.first_window_verifies(blob_size) {
+        Some(
+            "the first chunk group fails bao verification: the source changed since it was indexed",
+        )
+    } else {
+        None
+    }
 }
 
 /// The origin fault for a range of `hash` no root could open, saying `why`.
@@ -4021,7 +4037,8 @@ impl CacheEngine {
     /// # Errors
     ///
     /// - [`CacheError::VerifyFailed`]: no root opened the range, and a root
-    ///   served a wrong-length outboard or a wrong-length first window, or its
+    ///   served a wrong-length outboard, a wrong-length first window or a
+    ///   first window whose first chunk group fails verification, or its
     ///   header states another size; none can verify against `H`.
     /// - [`CacheError::OriginError`]: no root opened the range: at least one
     ///   failed with a transport fault or a timeout, or its `.meta` does not
@@ -4345,8 +4362,9 @@ impl CacheEngine {
     }
 
     /// Open a cursor on the first root routing `ns` that serves both the
-    /// outboard and a first window of `aligned` of the right length from one
-    /// of its sources, with that root's index. The root whose outboard is
+    /// outboard and a first window of `aligned` of the right length, whose
+    /// first chunk group verifies, from one of its sources, with that root's
+    /// index. The root whose outboard is
     /// cached goes first and reuses the cached copy. Every other routed root,
     /// in order, reads its own outboard through the exact-length gate. A
     /// per-root miss, transport fault, `.meta` that does not parse or verify,
@@ -4434,14 +4452,19 @@ impl CacheEngine {
                 },
             };
             match self
-                .open_source_cursor(ix, origin, hash, &meta, aligned, outboard)
+                .open_source_cursor(ix, origin, hash, &meta, aligned, outboard.clone())
                 .await
             {
                 SourceOpen::Opened(cursor) => return Ok((ix, cursor)),
                 SourceOpen::Failed { err, wrong } => {
+                    if wrong {
+                        // No source verified, so the outboard may be the bad
+                        // half: the next draw reads it from the origin again.
+                        self.inner.outboards.evict_if_same(hash, &outboard);
+                    }
                     wrong_length |= wrong;
                     let cause = err.as_ref().map_or_else(
-                        || "every source served a wrong-length first window".to_owned(),
+                        || "every source served a first window that cannot verify".to_owned(),
                         |e| e.display_chain().to_string(),
                     );
                     self.mark_root_fault(hash, ix, cause);
@@ -4462,9 +4485,11 @@ impl CacheEngine {
     }
 
     /// Open a cursor on the first source of `meta` whose first window the
-    /// root at `ix` serves at the right length. A missing source, a source
-    /// that faults and a wrong-length first window each advance to the next
-    /// source.
+    /// root at `ix` serves at the right length and whose first chunk group
+    /// verifies against `H` through `outboard`. A missing source, a source
+    /// that faults, a wrong-length first window and a first chunk group that
+    /// fails verification each advance to the next source, so one source
+    /// rewritten since it was indexed never shadows an intact sibling.
     async fn open_source_cursor(
         &self,
         ix: usize,
@@ -4490,17 +4515,20 @@ impl CacheEngine {
             )
             .await;
             match opened {
-                Ok(Some(cursor)) if cursor.first_is_wrong_length() => {
-                    tracing::warn!(
-                        %hash,
-                        kind = ?origin.kind(),
-                        source = %source.path,
-                        "own origin source served a wrong-length first range window; it \
-                         cannot verify against H, trying next source",
-                    );
-                    wrong = true;
-                }
-                Ok(Some(cursor)) => return SourceOpen::Opened(cursor),
+                Ok(Some(cursor)) => match first_window_fault(&cursor, aligned.blob_size()) {
+                    None => return SourceOpen::Opened(cursor),
+                    Some(why) => {
+                        tracing::warn!(
+                            %hash,
+                            kind = ?origin.kind(),
+                            source = %source.path,
+                            why,
+                            "own origin source's first range window cannot verify against \
+                             H; trying next source",
+                        );
+                        wrong = true;
+                    }
+                },
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(

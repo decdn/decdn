@@ -547,6 +547,49 @@ pub fn encode_verified_range(
     Ok(Bytes::from(encoded))
 }
 
+/// Whether the first chunk group of `window` verifies against `root` through
+/// the untrusted pre-order `outboard` of a `blob_size`-byte blob. `window`
+/// holds the blob bytes from `start`, a chunk-group boundary. This is one
+/// chunk-group verify and reads no other data, so a caller checks that a
+/// source still holds the blob before it commits to the source. An empty
+/// `window` verifies: it holds no bytes to check.
+///
+/// It is `false` when `outboard` has the wrong length for `blob_size`, or the
+/// group or its path to `root` does not hash to `root`.
+pub fn first_group_verifies(
+    root: [u8; 32],
+    blob_size: u64,
+    outboard: Bytes,
+    start: u64,
+    window: &[u8],
+) -> bool {
+    if window.is_empty() {
+        return true;
+    }
+    let tree = BaoTree::new(blob_size, IROH_BLOCK_SIZE);
+    if u64::try_from(outboard.len()).ok() != Some(tree.outboard_size()) {
+        return false;
+    }
+    let held = u64::try_from(window.len()).unwrap_or(u64::MAX);
+    let end = start
+        .saturating_add(held.min(CHUNK_GROUP_BYTES))
+        .min(blob_size);
+    if end <= start {
+        return false;
+    }
+    let ranges = ChunkRanges::from(ChunkNum::full_chunks(start)..ChunkNum::chunks(end));
+    let ob = PreOrderMemOutboard {
+        root: bao_tree::blake3::Hash::from(root),
+        tree,
+        data: outboard,
+    };
+    let reader = OffsetReadAt {
+        base: start,
+        data: window,
+    };
+    encode_ranges_validated(&reader, &ob, ranges.as_ref(), std::io::sink()).is_ok()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests
 mod tests;
