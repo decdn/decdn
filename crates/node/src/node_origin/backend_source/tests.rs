@@ -6,9 +6,10 @@ use alloy::primitives::U256;
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use bytes::Bytes;
 use decdn_bao_range::{IROH_BLOCK_SIZE, RangedStore, align_range};
+use decdn_cache::test_util::{MetaObject, meta_object, object_prefix, object_range, root};
 use decdn_cache::{
-    CacheEngine, Hash, Origin, OriginKind, OriginPullError, OriginRangeFetch, OriginRangeRequest,
-    OutboardFetch,
+    ANY_NAMESPACE, CacheEngine, Hash, Origin, OriginKind, OriginPullError, OriginRangeFetch,
+    OriginRangeRequest,
 };
 use decdn_client::{BlobSource, Cumulative, IngestStore, PoolLedger, VoucherProgress};
 use iroh_io::AsyncStreamReader;
@@ -17,22 +18,25 @@ use super::{BackendReader, BackendSource, WireChunks};
 use crate::node_origin::CacheStore;
 use std::assert_matches;
 
-/// A minimal own-origin double: serves one blob's aligned ranges plus its
-/// `{H}.obao4` outboard. `data` is held separately from `hash` so a test can
-/// serve bytes that do NOT hash to `H` (a corrupt/misconfigured own origin).
+/// The one source path a [`FakeOrigin`]'s `.meta` names.
+const SOURCE: &str = "blob";
+
+/// A minimal own-origin double: serves the `.meta` of one genuine blob (one
+/// source, [`SOURCE`]) and `data` at that source. `data` is held separately
+/// from the `.meta` so a test can serve bytes that do NOT hash to `H` (a
+/// corrupt/misconfigured own origin).
 #[derive(Debug)]
 struct FakeOrigin {
-    hash: Hash,
+    meta: MetaObject,
     data: Bytes,
-    outboard: Bytes,
 }
 
 impl FakeOrigin {
-    fn new(hash: Hash, data: &[u8], outboard: Bytes) -> Self {
+    /// An origin that indexes `genuine` and serves `data` at its source.
+    fn new(genuine: &[u8], data: &[u8]) -> Self {
         Self {
-            hash,
+            meta: meta_object(genuine, &[SOURCE]).expect("index the blob"),
             data: Bytes::from(data.to_vec()),
-            outboard,
         }
     }
 }
@@ -42,37 +46,28 @@ impl Origin for FakeOrigin {
         OriginKind::Http
     }
 
-    fn fetch_outboard(
+    fn read_prefix(
         &self,
-        hash: Hash,
-        _outboard_max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OutboardFetch, OriginPullError>> + Send + '_>> {
-        let result = if hash == self.hash {
-            OutboardFetch::Found(self.outboard.clone())
-        } else {
-            OutboardFetch::NotFound
-        };
-        Box::pin(async move { Ok(result) })
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let object = (key == self.meta.key).then(|| object_prefix(&self.meta.bytes, max));
+        Box::pin(async move { Ok(object) })
     }
 
-    fn fetch_range_data(
+    fn read_range(
         &self,
-        hash: Hash,
+        key: &str,
         req: OriginRangeRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
-        let result = if hash == self.hash {
-            let s = req.fetch_start as usize;
-            let e = req.fetch_end as usize;
-            match self.data.get(s..e) {
-                Some(span) => OriginRangeFetch::Ranged {
-                    data: Bytes::copy_from_slice(span),
-                },
-                None => OriginRangeFetch::NotFound,
-            }
+        let result = if key == self.meta.key {
+            object_range(&self.meta.bytes, req)
+        } else if key == SOURCE {
+            object_range(&self.data, req)
         } else {
-            OriginRangeFetch::NotFound
+            Ok(OriginRangeFetch::NotFound)
         };
-        Box::pin(async move { Ok(result) })
+        Box::pin(async move { result })
     }
 }
 
@@ -93,19 +88,17 @@ fn fresh_ledger() -> Arc<PoolLedger> {
 async fn backend_source_full_miss_admits_complete_blob() -> anyhow::Result<()> {
     let data = test_blob();
     let ob = PreOrderMemOutboard::create(&data, IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
-    let outboard = Bytes::from(ob.data.clone());
-    let hash = Hash::from(root);
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
+    let hash = Hash::from(root_hash);
     let total = data.len() as u64;
 
-    let origin = FakeOrigin::new(hash, &data, outboard);
+    let origin = FakeOrigin::new(&data, &data);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
 
-    let source = BackendSource::new(engine, root, total, fresh_ledger());
+    let source = BackendSource::new(engine, root_hash, total, ANY_NAMESPACE, fresh_ledger());
     let aligned = align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
-    let (header, reader) = source.open(root, aligned.clone()).await?;
+    let (header, reader) = source.open(root_hash, aligned.clone()).await?;
     assert_eq!(header.total_bytes, total);
     assert_eq!(header.rate_per_mb, 0, "unpaid source quotes rate 0");
     assert_eq!(header.interval_bytes, 0, "unpaid source quotes interval 0");
@@ -147,9 +140,8 @@ async fn backend_source_mismatch_is_local_verify_fault() -> anyhow::Result<()> {
         .map(|i| (i % 251) as u8)
         .collect();
     let ob = PreOrderMemOutboard::create(&genuine, IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
-    let outboard = Bytes::from(ob.data.clone());
-    let hash = Hash::from(root);
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
+    let hash = Hash::from(root_hash);
     let total = genuine.len() as u64;
 
     // Same length; the second window's bytes differ, so it will not verify
@@ -159,14 +151,13 @@ async fn backend_source_mismatch_is_local_verify_fault() -> anyhow::Result<()> {
         *b ^= 0xFF;
     }
     assert_ne!(Hash::new(&corrupt), hash, "fixtures must differ");
-    let origin = FakeOrigin::new(hash, &corrupt, outboard);
+    let origin = FakeOrigin::new(&genuine, &corrupt);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
 
-    let source = BackendSource::new(engine, root, total, fresh_ledger());
+    let source = BackendSource::new(engine, root_hash, total, ANY_NAMESPACE, fresh_ledger());
     let aligned = align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
-    let (_header, reader) = source.open(root, aligned.clone()).await?;
+    let (_header, reader) = source.open(root_hash, aligned.clone()).await?;
 
     let tmp2 = tempfile::tempdir()?;
     let engine2 = CacheEngine::open(tmp2.path(), vec![], 64).await?;
@@ -196,20 +187,17 @@ async fn backend_source_mismatch_is_local_verify_fault() -> anyhow::Result<()> {
 async fn backend_source_finish_advances_completion_counter() -> anyhow::Result<()> {
     let data = test_blob();
     let ob = PreOrderMemOutboard::create(&data, IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
-    let outboard = Bytes::from(ob.data.clone());
-    let hash = Hash::from(root);
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
     let total = data.len() as u64;
 
-    let origin = FakeOrigin::new(hash, &data, outboard);
+    let origin = FakeOrigin::new(&data, &data);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
 
     let ledger = fresh_ledger();
-    let source = BackendSource::new(engine, root, total, Arc::clone(&ledger));
+    let source = BackendSource::new(engine, root_hash, total, ANY_NAMESPACE, Arc::clone(&ledger));
     let aligned = align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
-    let (_header, reader) = source.open(root, aligned).await?;
+    let (_header, reader) = source.open(root_hash, aligned).await?;
     let expected_wire = reader.expected_wire_len;
     assert!(expected_wire > 0, "a non-empty blob has non-zero wire");
 

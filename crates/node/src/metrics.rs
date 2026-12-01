@@ -1422,7 +1422,7 @@ pub struct DecdnMetrics {
     /// cache miss by streaming straight from its own configured origin
     /// (http/s3/fs) into the paying client while filling the local cache store
     /// beside it — the stream-while-store path, entered when the origin
-    /// publishes a `{H}.sizeproof` that verifies. Incremented once per entry
+    /// publishes a `.meta` that verifies. Incremented once per entry
     /// into `serve_via_backend_origin`, before any admission guard, so it also
     /// counts requests this tier later rejects (deposit/leech/size) — it marks
     /// which SERVE TIER fired, not whether the fill ultimately succeeded.

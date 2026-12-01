@@ -783,13 +783,12 @@ async fn sweep_scheduled_count(relay_foreign_namespaces: bool) -> anyhow::Result
 }
 
 /// [`stub_origin`]'s enumerable twin: also answers `enumerate` and serves the
-/// blob's `{H}.sizeproof`, which is what puts the hash in the cache's
+/// blob's `.meta` header, which is what puts the hash in the cache's
 /// origin-held index.
-fn enumerable_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin> {
+fn enumerable_stub_origin(payload: &'static [u8]) -> decdn_cache::OriginRoot {
     #[derive(Debug)]
     struct EnumerableStub {
-        size_proof: bytes::Bytes,
-        hash: decdn_cache::Hash,
+        meta: decdn_cache::test_util::MetaObject,
     }
 
     impl decdn_cache::Origin for EnumerableStub {
@@ -797,9 +796,10 @@ fn enumerable_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin
             decdn_cache::OriginKind::Filesystem
         }
 
-        fn fetch_size_proof(
+        fn read_prefix(
             &self,
-            hash: decdn_cache::Hash,
+            key: &str,
+            max: u64,
         ) -> std::pin::Pin<
             Box<
                 dyn Future<Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>>
@@ -807,8 +807,27 @@ fn enumerable_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin
                     + '_,
             >,
         > {
-            let object = (hash == self.hash).then(|| self.size_proof.clone());
+            let object = (key == self.meta.key)
+                .then(|| decdn_cache::test_util::object_prefix(&self.meta.bytes, max));
             Box::pin(async move { Ok(object) })
+        }
+
+        fn read_range(
+            &self,
+            _key: &str,
+            _req: decdn_cache::OriginRangeRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            decdn_cache::OriginRangeFetch,
+                            decdn_cache::OriginPullError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(decdn_cache::OriginRangeFetch::NotFound) })
         }
 
         fn enumerate(
@@ -820,23 +839,19 @@ fn enumerable_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin
                     + '_,
             >,
         > {
-            let out = vec![self.hash];
+            let out = vec![self.meta.hash];
             Box::pin(async move { Ok(out) })
         }
     }
 
-    let size = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    let encoded = decdn_bao_range::encode_outboard(payload, size).expect("encode the outboard");
-    Arc::new(EnumerableStub {
-        size_proof: bytes::Bytes::from(encoded.size_proof_object()),
-        hash: decdn_cache::Hash::new(payload),
-    })
+    let meta = decdn_cache::test_util::meta_object(payload, &["blob"]).expect("index the blob");
+    decdn_cache::test_util::root(Arc::new(EnumerableStub { meta }))
 }
 
 /// An origin that holds nothing: tests put a blob in the store with
 /// `CacheEngine::insert_blob`, so content reached through it is foreign relay
 /// traffic, not this node's own.
-fn stub_origin() -> Arc<dyn decdn_cache::Origin> {
+fn stub_origin() -> decdn_cache::OriginRoot {
     #[derive(Debug)]
     struct StubOrigin;
 
@@ -844,9 +859,41 @@ fn stub_origin() -> Arc<dyn decdn_cache::Origin> {
         fn kind(&self) -> decdn_cache::OriginKind {
             decdn_cache::OriginKind::Http
         }
+
+        fn read_prefix(
+            &self,
+            _key: &str,
+            _max: u64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn read_range(
+            &self,
+            _key: &str,
+            _req: decdn_cache::OriginRangeRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            decdn_cache::OriginRangeFetch,
+                            decdn_cache::OriginPullError,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(decdn_cache::OriginRangeFetch::NotFound) })
+        }
     }
 
-    Arc::new(StubOrigin)
+    decdn_cache::test_util::root(Arc::new(StubOrigin))
 }
 
 /// A deterministic `len`-byte blob and its pre-order outboard, keyed by root.

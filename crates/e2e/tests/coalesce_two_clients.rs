@@ -146,8 +146,8 @@ async fn run_two_clients_coalesce() -> anyhow::Result<()> {
     let warm = make_blob(3 * CHUNK_GROUP + 7);
     let warm_hash = node.seed_origin_blob_with_outboard(&warm)?;
 
-    // The multi-MB blob under test: seeded into the fs origin (with its `{H}.obao4`
-    // outboard) but NOT the cache, so the first fetch is a real own-origin miss and
+    // The multi-MB blob under test: seeded into the fs origin (with its `.meta`)
+    // but NOT the cache, so the first fetch is a real own-origin miss and
     // the streaming/coalescing path is exercised over many chunks.
     let blob = make_blob(256 * CHUNK_GROUP + 123);
     let hash = node.seed_origin_blob_with_outboard(&blob)?;
@@ -241,15 +241,9 @@ async fn run_two_clients_coalesce() -> anyhow::Result<()> {
     // succeed if the coalesced fill committed the blob to the node's cache. This
     // proves the entry is non-torn and complete, not that only one fill ran —
     // that count is the node-level test cited above.
-    let hex = hash.to_hex();
-    let shard = hex.as_str().get(..2).context("blob hex too short")?;
-    let data_path = node.origin_root().join(shard).join(hex.as_str());
-    let outboard_path = node
-        .origin_root()
-        .join(shard)
-        .join(format!("{}.obao4", hex.as_str()));
-    std::fs::remove_file(&data_path).context("remove seeded origin data object")?;
-    std::fs::remove_file(&outboard_path).context("remove seeded origin outboard")?;
+    std::fs::remove_file(node.origin_source_path(&hash))
+        .context("remove seeded origin data object")?;
+    std::fs::remove_file(node.origin_meta_path(&hash)).context("remove seeded origin `.meta`")?;
 
     let client_c = ClientFixture::new(&chain).await?;
     let out_c = client_c.fetch(&chain, &node, hash, U256::ZERO).await?;

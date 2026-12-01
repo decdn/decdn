@@ -30,6 +30,7 @@ fn render_config_emits_parseable_toml() {
         keystore: std::path::Path::new("/var/lib/decdn/keystore.json"),
         cache_dir: std::path::Path::new("/var/lib/decdn/cache"),
         origin_dir: std::path::Path::new("/var/lib/decdn/origin"),
+        namespace: alloy::primitives::U256::from(7u64),
         chain_id: 31_337,
         addrs,
         node_to_node_pull_through: true,
@@ -51,6 +52,11 @@ fn render_config_emits_parseable_toml() {
     );
     assert_eq!(doc["cache"]["origin"]["kind"].as_str(), Some("fs"));
     assert!(doc["cache"]["origin"].get("path").is_some());
+    assert_eq!(
+        doc["cache"]["origin"]["namespaces"].as_array(),
+        Some(&vec![toml::Value::Integer(7)]),
+        "the origin root lists the namespace the operator is seated in"
+    );
     assert_eq!(
         doc["cache"]["node_to_node_pull_through_enabled"].as_bool(),
         Some(true)
@@ -94,6 +100,7 @@ fn sample_rendered_config() -> String {
         keystore: std::path::Path::new("/var/lib/decdn/keystore.json"),
         cache_dir: std::path::Path::new("/var/lib/decdn/cache"),
         origin_dir: std::path::Path::new("/var/lib/decdn/origin"),
+        namespace: alloy::primitives::U256::from(7u64),
         chain_id: 31_337,
         addrs,
         node_to_node_pull_through: true,

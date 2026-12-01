@@ -11,26 +11,21 @@ fn make_cfg() -> S3OriginConfig {
     }
 }
 
-#[test]
-fn key_for_no_prefix_uses_two_char_shard() {
-    let hash = Hash::new(b"marker");
-    let hex = hash.to_hex();
-    let shard = hex.get(..2).unwrap_or("");
-    let want = format!("{shard}/{}", hex.as_str());
-    assert_eq!(key_for("", hash), want, "key shape regressed");
+#[tokio::test]
+async fn object_key_is_the_key_verbatim_with_no_prefix() {
+    let origin = S3Origin::new(&make_cfg()).await.expect("builds");
+    assert_eq!(origin.object_key(".decdn/ab/x.meta"), ".decdn/ab/x.meta");
+    assert_eq!(origin.object_key("/media/a.bin"), "media/a.bin");
 }
 
-#[test]
-fn key_for_applies_prefix_with_trailing_slash() {
-    // The resolver guarantees a trailing slash on non-empty prefixes;
-    // mirror that here. A prefix without trailing slash would produce
-    // `blobsAB/hex` which is wrong, so the resolver invariant is
-    // load-bearing — pin the expected shape.
-    let hash = Hash::new(b"marker");
-    let hex = hash.to_hex();
-    let shard = hex.get(..2).unwrap_or("");
-    let want = format!("blobs/{shard}/{}", hex.as_str());
-    assert_eq!(key_for("blobs/", hash), want);
+#[tokio::test]
+async fn object_key_applies_prefix_with_trailing_slash() {
+    // The resolver guarantees a trailing slash on a non-empty prefix; mirror
+    // that here, since `blobsmedia/a.bin` would name another key.
+    let mut cfg = make_cfg();
+    cfg.prefix = "blobs/".to_string();
+    let origin = S3Origin::new(&cfg).await.expect("builds");
+    assert_eq!(origin.object_key("media/a.bin"), "blobs/media/a.bin");
 }
 
 #[test]

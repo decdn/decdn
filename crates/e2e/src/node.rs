@@ -381,29 +381,65 @@ impl NodeFixture {
         Ok(node)
     }
 
-    /// Write `blob` and its `{H}.sizeproof` into the node's opaque origin
-    /// backend **without** touching its cache store or writing the `{H}.obao4`
-    /// outboard, and return its BLAKE3 [`struct@Hash`]. The `fs` origin adapter
-    /// reads per request, so a post-launch write is visible to the running daemon.
+    /// Write `blob` at `blobs/{hex}` in the node's opaque origin backend with a
+    /// `.meta` whose outboard is cut short, **without** touching its cache
+    /// store, and return its BLAKE3 [`struct@Hash`]. The `fs` origin adapter
+    /// reads per request, so a post-launch write is visible to the running
+    /// daemon.
     ///
-    /// Models an origin that misses one of the three objects ADR 037 requires:
-    /// the node admits the open on the size proof, then the range read faults
-    /// before any `ChunkData`. Seed with
-    /// [`Self::seed_origin_blob_with_outboard`] for a servable blob.
+    /// Models a broken publish: the header proves the size, so the node admits
+    /// the open, then the outboard read faults before any `ChunkData`. A blob
+    /// of one chunk group has an empty outboard, so `blob` must be larger.
+    /// Seed with [`Self::seed_origin_blob_with_outboard`] for a servable blob.
     pub fn seed_origin_blob(&self, blob: &[u8]) -> anyhow::Result<Hash> {
-        let hash = Hash::new(blob);
-        write_fs_origin_blob(self.origin_dir.path(), &hash, blob)?;
-        Ok(hash)
+        write_fs_origin_blob(self.origin_dir.path(), blob, OutboardCut::Short)
     }
 
-    /// Write `blob` into the node's origin with all three objects
-    /// `decdn origin import` writes: `{H}`, `{H}.obao4` and `{H}.sizeproof`.
-    /// The node serves it through the **own-origin streaming spine**.
+    /// Write `blob` at `blobs/{hex}` in the node's origin with the `.meta`
+    /// `decdn origin index` writes: one source, an mtime fingerprint, the size
+    /// proof and the whole outboard. The node serves it through the
+    /// **own-origin streaming spine**.
     pub fn seed_origin_blob_with_outboard(&self, blob: &[u8]) -> anyhow::Result<Hash> {
-        let hash = Hash::new(blob);
-        write_fs_origin_blob(self.origin_dir.path(), &hash, blob)?;
-        write_fs_origin_outboard(self.origin_dir.path(), &hash, blob)?;
-        Ok(hash)
+        write_fs_origin_blob(self.origin_dir.path(), blob, OutboardCut::Whole)
+    }
+
+    /// Path of the `.meta` object of `hash` in the node's origin backend.
+    #[must_use]
+    pub fn origin_meta_path(&self, hash: &Hash) -> PathBuf {
+        origin_key_path(
+            self.origin_dir.path(),
+            &decdn_bao_range::meta_key(hash.to_hex().as_str()),
+        )
+    }
+
+    /// Path of the one source the seed functions write for `hash`.
+    #[must_use]
+    pub fn origin_source_path(&self, hash: &Hash) -> PathBuf {
+        origin_key_path(self.origin_dir.path(), &origin_source_key(hash))
+    }
+
+    /// Flip one byte in the middle of the outboard behind the `.meta` header
+    /// of `hash`, so the object's length is unchanged and only bao
+    /// verification catches the tamper.
+    ///
+    /// # Errors
+    ///
+    /// The `.meta` cannot be read, parsed or written, or its outboard is
+    /// empty.
+    pub fn corrupt_origin_outboard(&self, hash: &Hash) -> anyhow::Result<()> {
+        let path = self.origin_meta_path(hash);
+        let mut bytes = std::fs::read(&path).context("read the seeded `.meta`")?;
+        let (_, header_len) =
+            decdn_bao_range::MetaHeader::parse(&bytes).context("parse the seeded `.meta`")?;
+        let outboard_len = bytes.len().saturating_sub(header_len);
+        anyhow::ensure!(
+            outboard_len > 0,
+            "the seeded outboard must be non-empty to corrupt its middle byte"
+        );
+        let mid = header_len + outboard_len / 2;
+        let byte = bytes.get_mut(mid).context("outboard middle byte")?;
+        *byte ^= 0xFF;
+        std::fs::write(&path, &bytes).context("write the corrupted `.meta`")
     }
 
     /// Filesystem path of the node's opaque origin backend. Journeys assert this
@@ -538,24 +574,20 @@ impl NodeFixture {
         let node_secret = identity::load_or_generate(data_dir.path()).context("node iroh key")?;
         let node_id = node_secret.public();
 
-        // Seed each blob into a filesystem origin with the three objects
-        // `decdn origin import` writes. The daemon serves them from its own
+        // Seed each blob into a filesystem origin with the `.meta`
+        // `decdn origin index` writes. The daemon serves them from its own
         // origin and fills its cache store as it serves.
         let origin_dir = tempfile::tempdir().context("create origin dir")?;
         let hashes: Vec<Hash> = serve_blobs
             .iter()
-            .map(|blob| {
-                let hash = Hash::new(blob);
-                write_fs_origin_blob(origin_dir.path(), &hash, blob)?;
-                write_fs_origin_outboard(origin_dir.path(), &hash, blob)?;
-                Ok(hash)
-            })
+            .map(|blob| write_fs_origin_blob(origin_dir.path(), blob, OutboardCut::Whole))
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         let ports = NodePorts::new()?;
         let multiaddr = format!("/ip4/127.0.0.1/udp/{}/quic-v1", ports.quic.port());
 
-        provision_on_chain(chain, &operator, &node_secret, region, &multiaddr, onboard).await?;
+        let namespace =
+            provision_on_chain(chain, &operator, &node_secret, region, &multiaddr, onboard).await?;
 
         let cache_dir = data_dir.path().join("cache");
         // Bind to a local so the `&str` field borrows a value that clearly
@@ -575,6 +607,7 @@ impl NodeFixture {
             keystore: &keystore,
             cache_dir: &cache_dir,
             origin_dir: origin_dir.path(),
+            namespace,
             chain_id: chain.chain_id(),
             addrs: ContractAddrs {
                 payment_pool,
@@ -1015,6 +1048,9 @@ struct RenderConfig<'a> {
     keystore: &'a std::path::Path,
     cache_dir: &'a std::path::Path,
     origin_dir: &'a std::path::Path,
+    /// The namespace the origin root serves: the one the operator is seated
+    /// in.
+    namespace: alloy::primitives::U256,
     chain_id: u64,
     addrs: ContractAddrs,
     node_to_node_pull_through: bool,
@@ -1069,7 +1105,7 @@ relay_foreign_namespaces = {relay_foreign_namespaces}
 [cache.origin]
 kind = "fs"
 path = '{origin_dir}'
-namespaces = [1]
+namespaces = [{namespace}]
 
 [payment]
 rate_per_mb = 10
@@ -1100,6 +1136,7 @@ metrics_bind = "127.0.0.1"
         // rely on the resolver's role-derived default (#1759).
         relay_foreign_namespaces = c.node_to_node_pull_through,
         origin_dir = c.origin_dir.display(),
+        namespace = c.namespace,
         admin_port = c.admin_port,
         metrics_port = c.metrics_port,
     );
@@ -1345,46 +1382,77 @@ fn line_with_all<'a>(log: &'a str, needles: &[&str]) -> Option<&'a str> {
         .find(|line| needles.iter().all(|needle| line.contains(needle)))
 }
 
-/// Write `blob` into a filesystem-origin shard layout (`{root}/{hex[..2]}/{hex}`)
-/// with its `{hex}.sizeproof` sibling, as `decdn origin import` writes it.
-fn write_fs_origin_blob(root: &std::path::Path, hash: &Hash, blob: &[u8]) -> anyhow::Result<()> {
-    let hex = hash.to_hex();
-    let shard = hex.as_str().get(..2).context("blob hex too short")?;
-    let dir = root.join(shard);
-    std::fs::create_dir_all(&dir).context("create origin shard dir")?;
-    std::fs::write(dir.join(hex.as_str()), blob).context("write origin blob")?;
-    let size = u64::try_from(blob.len()).context("blob length")?;
-    let encoded =
-        decdn_bao_range::encode_outboard(blob, size).context("encode origin size proof")?;
-    std::fs::write(
-        dir.join(encoded.size_proof_name()),
-        encoded.size_proof_object(),
-    )
-    .context("write origin size proof")?;
-    Ok(())
+/// How much of the outboard a seeded `.meta` carries.
+#[derive(Debug, Clone, Copy)]
+enum OutboardCut {
+    /// The whole outboard: a servable publish.
+    Whole,
+    /// All but its last byte: a broken publish whose outboard read faults.
+    Short,
 }
 
-/// Sibling suffix of a filesystem origin's pre-order outboard. Mirrors the
-/// `pub(super)` `OBAO4_SUFFIX` in `decdn_cache::origin::fs`, kept in sync by the
-/// `FilesystemOrigin::fetch_outboard` range-tier assertions the e2e journeys run.
-const OBAO4_SUFFIX: &str = ".obao4";
+/// The key of the one source the seed functions write for `hash`.
+fn origin_source_key(hash: &Hash) -> String {
+    format!("blobs/{}", hash.to_hex())
+}
 
-/// Write the sibling `{hex}.obao4` pre-order outboard next to the data object.
-/// Mirrors `decdn_cache`'s test-only `seed_blob_with_outboard`.
-fn write_fs_origin_outboard(
+/// The path of the `/`-separated `key` under `root`.
+fn origin_key_path(root: &std::path::Path, key: &str) -> PathBuf {
+    key.split('/')
+        .fold(root.to_path_buf(), |p, seg| p.join(seg))
+}
+
+/// Write `blob` at `blobs/{hex}` under the filesystem origin `root` with its
+/// `.decdn/{hh}/{hex}.meta`, as `decdn origin index` writes it: one source,
+/// fingerprinted by its size and mtime, the size proof and the outboard as
+/// `cut` says. Returns the blob's hash.
+fn write_fs_origin_blob(
     root: &std::path::Path,
-    hash: &Hash,
     blob: &[u8],
-) -> anyhow::Result<()> {
-    use bao_tree::io::outboard::PreOrderMemOutboard;
-    let ob = PreOrderMemOutboard::create(blob, decdn_bao_range::IROH_BLOCK_SIZE);
-    let hex = hash.to_hex();
-    let shard = hex.as_str().get(..2).context("blob hex too short")?;
-    let dir = root.join(shard);
-    std::fs::create_dir_all(&dir).context("create origin shard dir")?;
-    std::fs::write(dir.join(format!("{}{OBAO4_SUFFIX}", hex.as_str())), ob.data)
-        .context("write origin outboard")?;
-    Ok(())
+    cut: OutboardCut,
+) -> anyhow::Result<Hash> {
+    let hash = Hash::new(blob);
+    let source_key = origin_source_key(&hash);
+    let source = origin_key_path(root, &source_key);
+    std::fs::create_dir_all(source.parent().context("source has a parent")?)
+        .context("create origin source dir")?;
+    std::fs::write(&source, blob).context("write origin blob")?;
+    let mtime_ns = std::fs::metadata(&source)
+        .and_then(|m| m.modified())
+        .context("stat origin blob")?
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("origin blob mtime before the epoch")?
+        .as_nanos();
+    let size = u64::try_from(blob.len()).context("blob length")?;
+    let encoded = decdn_bao_range::encode_outboard(blob, size).context("encode origin blob")?;
+    let header = decdn_bao_range::MetaHeader {
+        size,
+        size_proof: encoded.size_proof.clone(),
+        sources: vec![decdn_bao_range::Source {
+            path: decdn_bao_range::SourcePath::new(&source_key)?,
+            fingerprint: decdn_bao_range::Fingerprint {
+                size,
+                version: decdn_bao_range::Version::MtimeNs(
+                    u64::try_from(mtime_ns).context("mtime overflows u64")?,
+                ),
+            },
+        }],
+    };
+    let outboard = match cut {
+        OutboardCut::Whole => encoded.outboard.as_slice(),
+        OutboardCut::Short => {
+            let short = encoded.outboard.len().checked_sub(1).context(
+                "a blob of one chunk group has an empty outboard, which cannot be cut short",
+            )?;
+            encoded.outboard.get(..short).context("outboard prefix")?
+        }
+    };
+    let meta = decdn_bao_range::encode_meta(&header, outboard).context("encode origin `.meta`")?;
+    let meta_path = origin_key_path(root, &decdn_bao_range::meta_key(&encoded.hash_hex));
+    std::fs::create_dir_all(meta_path.parent().context("`.meta` has a parent")?)
+        .context("create origin `.meta` dir")?;
+    std::fs::write(&meta_path, meta).context("write origin `.meta`")?;
+    Ok(hash)
 }
 
 /// Locate the built `decdn-node` binary relative to the current test executable
@@ -1493,18 +1561,28 @@ fn write_password_decoy(home: &std::path::Path) -> anyhow::Result<PathBuf> {
 }
 
 /// Seat `operator` as an origin of a fresh namespace owned by a new vetted
-/// publisher. A node serves a hash only while it holds a live origin
-/// attestation for it (ADR 022 § Origin Attestation), so a fixture node needs
-/// a seat to attest the content its own fs backend holds.
-async fn seat_in_fresh_namespace(chain: &ChainFixture, operator: Address) -> anyhow::Result<()> {
+/// publisher, and return the namespace. A node serves a hash only while it
+/// holds a live origin attestation for it (ADR 022 § Origin Attestation), so a
+/// fixture node needs a seat to attest the content its own fs backend holds.
+async fn seat_in_fresh_namespace(
+    chain: &ChainFixture,
+    operator: Address,
+) -> anyhow::Result<alloy::primitives::U256> {
     let publisher = PrivateKeySigner::random();
     chain.vet_publisher(publisher.address()).await?;
     let namespace = chain.create_namespace(&publisher).await?;
-    chain.add_origin(&publisher, namespace, operator).await
+    chain.add_origin(&publisher, namespace, operator).await?;
+    Ok(namespace)
 }
+
+/// The namespace a fixture origin root lists when its operator holds no seat:
+/// config needs a positive id, and no request names it.
+const UNSEATED_NAMESPACE: u64 = 1;
 
 /// Put the operator in the on-chain state a launch asks for: fully onboarded
 /// and seated as an origin of a fresh namespace, or bare with gas only.
+/// Returns the namespace the operator is seated in, or
+/// [`UNSEATED_NAMESPACE`] for a bare operator.
 ///
 /// A free function rather than inline in `launch_configured` so that method
 /// stays inside the workspace's 100-line clippy ceiling.
@@ -1521,7 +1599,7 @@ async fn provision_on_chain(
     region: &str,
     multiaddr: &str,
     onboard: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<alloy::primitives::U256> {
     if onboard {
         chain
             .onboard_operator(operator, node_secret, region, multiaddr)
@@ -1534,7 +1612,8 @@ async fn provision_on_chain(
         chain
             .fund_eth(operator.address(), 100)
             .await
-            .context("fund a bare operator's gas")
+            .context("fund a bare operator's gas")?;
+        Ok(alloy::primitives::U256::from(UNSEATED_NAMESPACE))
     }
 }
 

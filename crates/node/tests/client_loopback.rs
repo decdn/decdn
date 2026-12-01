@@ -9476,7 +9476,7 @@ async fn register_lane_is_idempotent_and_preserves_watermark() -> anyhow::Result
 }
 
 /// Build a cache whose local store is EMPTY but whose filesystem origin holds
-/// `payload` as `decdn origin import` publishes it, so a `cdn/client/v1` cache
+/// `payload` as `decdn origin index` publishes it, so a `cdn/client/v1` cache
 /// miss is served through the own-origin spine (`serve_via_backend_origin` and
 /// its `serve_leg` loop). Both temp dirs are returned so the caller keeps the
 /// origin alive across the fetch (unlike [`cache_with_two_blobs`], which
@@ -9502,7 +9502,7 @@ async fn empty_cache_with_fs_origin(
     let cache_metrics = Arc::new(CacheMetrics::default());
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -9609,7 +9609,7 @@ async fn spawn_origin_only_server_with_metrics(
 }
 
 /// #1766: an origin-only node whose own backend FAULTS on the presence read (a
-/// connection-refused `{H}.sizeproof` GET against an unreachable http origin) must refuse
+/// connection-refused `.meta` GET against an unreachable http origin) must refuse
 /// with `InternalError`, NOT a signed `NotFound` — a fault is not an
 /// absence, and signing an authoritative negative during a backend outage
 /// would tell a paying client this node's own content is gone.
@@ -9627,7 +9627,7 @@ async fn origin_only_node_fault_is_internal_error_not_signed_not_found() -> anyh
     let origin = Arc::new(decdn_cache::HttpOrigin::new(unreachable)?);
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -9720,7 +9720,7 @@ async fn cache_with_foreign_blob_imported(
     let origin = Arc::new(decdn_cache::FilesystemOrigin::new(origin_dir.path()).await?);
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -10268,7 +10268,7 @@ async fn own_origin_preferred_over_peer_window_path() -> anyhow::Result<()> {
 }
 
 /// #1116: with node→node OFF, a bound fetch for a blob ABSENT from the node's
-/// own origin (no `{H}.sizeproof`) cleanly terminates as a signed `NotFound`
+/// own origin (no `.meta`) cleanly terminates as a signed `NotFound`
 /// (not a hang or a masked error): the presence read answers `Absent`, the spine
 /// does not serve, and the miss falls through to a `CacheMiss`, since node→node
 /// is the only further tier and it is off.
@@ -10285,7 +10285,7 @@ async fn own_origin_absence_is_clean_cache_miss() -> anyhow::Result<()> {
     let cache_metrics = Arc::new(CacheMetrics::default());
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -10380,7 +10380,7 @@ async fn a_miss_with_no_pull_through_refuses_on_a_throttled_line() -> anyhow::Re
     let cache_metrics = Arc::new(CacheMetrics::default());
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -10453,7 +10453,7 @@ async fn lane_registered_mid_request_skips_the_own_origin_spine() -> anyhow::Res
     let cache_metrics = Arc::new(CacheMetrics::default());
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -10672,8 +10672,8 @@ fn assert_one_miss_line(
 /// fault. A fault is NOT an absence: the blob may well exist and be servable
 /// once the origin recovers (#1129).
 ///
-/// It is the operator's own HTTP backend, and its `{H}.sizeproof` read fails,
-/// so `CacheEngine::origin_presence` answers `Fault`. `hits` counts the failed
+/// It is the operator's own HTTP backend, and its `.meta` read fails, so
+/// `CacheEngine::origin_presence` answers `Fault`. `hits` counts the failed
 /// reads.
 #[derive(Debug)]
 struct FailingOrigin {
@@ -10691,13 +10691,30 @@ impl FailingOrigin {
 }
 
 impl decdn_cache::Origin for FailingOrigin {
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        _hash: decdn_cache::Hash,
+        _key: &str,
+        _max: u64,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
                     Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        let result = Err(self.outage());
+        Box::pin(async move { result })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: decdn_cache::OriginRangeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<decdn_cache::OriginRangeFetch, decdn_cache::OriginPullError>,
                 > + Send
                 + '_,
         >,
@@ -10729,7 +10746,7 @@ async fn empty_cache_with_failing_origin(
     });
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn decdn_cache::Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -10743,7 +10760,7 @@ async fn empty_cache_with_failing_origin(
 }
 
 /// #1129: a cache-only operator (node→node OFF) whose OWN origin faults on the
-/// `{H}.sizeproof` read must refuse `Declined` (reason `InternalError`), NOT a
+/// `.meta` read must refuse `Declined` (reason `InternalError`), NOT a
 /// signed `NotFound`.
 ///
 /// The refusal is EIP-712 signed, so `NotFound` is an authoritative, attributable

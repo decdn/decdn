@@ -133,7 +133,7 @@ where
 
 /// What every read of one origin's ranged objects runs under: that origin's
 /// circuit breaker (#963) and the retry policy (`cache.origin_retry`). The
-/// `{H}.sizeproof`, `{H}.obao4` and range window reads all go through
+/// `.meta` header, outboard and range window reads all go through
 /// [`Self::run`], so one transport blip does not refuse a paid stream, and
 /// a down origin trips its breaker and stops costing backoff.
 #[derive(Debug, Clone)]

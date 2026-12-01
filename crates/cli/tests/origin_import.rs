@@ -1,10 +1,10 @@
 //! Integration tests for `decdn origin import` (issue #1904).
 //!
-//! The strongest check runs the real cache reader against what the command
-//! wrote: a `decdn-cache` `FilesystemOrigin` must read the blob back and, using the
-//! sibling `{hex}.obao4`, serve a verified byte range. That proves the outboard
-//! is the daemon-compatible `IROH_BLOCK_SIZE` encoding — the whole point of the
-//! command — not just that a file with the right name exists.
+//! The strongest check reads what the command wrote back through a
+//! `decdn-cache` `FilesystemOrigin` by key and, using the sibling
+//! `{hex}.obao4`, verifies a byte range. That proves the outboard is the
+//! `IROH_BLOCK_SIZE` encoding, not just that a file with the right name
+//! exists.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 use decdn_cache::range_pull::{align_range, encode_verified_range};
 use decdn_cache::{
     CHUNK_GROUP_BYTES, FilesystemOrigin, Hash, Origin, OriginRangeFetch, OriginRangeRequest,
-    OutboardFetch,
 };
 use decdn_cli::commands::origin::origin_import;
 use decdn_common::cli::OriginImportArgs;
@@ -59,6 +58,16 @@ fn data_object_path(origin: &Path, hex: &str) -> PathBuf {
     origin.join(&hex[..2]).join(hex)
 }
 
+/// The origin key of `hex`'s data object, with `suffix` appended.
+fn object_key(hex: &str, suffix: &str) -> String {
+    format!("{}/{hex}{suffix}", &hex[..2])
+}
+
+/// The whole object at `key`, read through the cache reader.
+async fn read_whole(reader: &FilesystemOrigin, key: &str) -> Option<bytes::Bytes> {
+    reader.read_prefix(key, 1 << 30).await.unwrap()
+}
+
 fn hash_of(payload: &[u8]) -> (Hash, String) {
     let h = blake3::hash(payload);
     (Hash::from_bytes(*h.as_bytes()), h.to_hex().to_string())
@@ -88,10 +97,8 @@ fn single_file_import_is_readable_and_range_serves() {
         let reader = FilesystemOrigin::new(origin.path()).await.unwrap();
 
         // The size proof sibling proves the true size and no other.
-        let object = reader
-            .fetch_size_proof(hash)
+        let object = read_whole(&reader, &object_key(&hex, ".sizeproof"))
             .await
-            .unwrap()
             .expect("import writes the size proof");
         let (stated, proof) = decdn_bao_range::parse_size_proof_object(&object)
             .expect("the size proof object holds its size");
@@ -113,7 +120,8 @@ fn single_file_import_is_readable_and_range_serves() {
             fetch_start: 0,
             fetch_end: size,
         };
-        match reader.fetch_range_data(hash, whole).await.unwrap() {
+        let data_key = object_key(&hex, "");
+        match reader.read_range(&data_key, whole).await.unwrap() {
             OriginRangeFetch::Ranged { data } => assert_eq!(data.as_ref(), payload.as_slice()),
             OriginRangeFetch::NotFound => panic!("expected the whole span, got NotFound"),
         }
@@ -126,25 +134,19 @@ fn single_file_import_is_readable_and_range_serves() {
         };
         let start = usize::try_from(CHUNK_GROUP_BYTES).unwrap();
         let end = usize::try_from(3 * CHUNK_GROUP_BYTES).unwrap();
-        let outboard = match reader.fetch_outboard(hash, 1 << 30).await.unwrap() {
-            OutboardFetch::Found(outboard) => outboard,
-            OutboardFetch::NotFound => panic!("expected the outboard, got NotFound"),
-        };
-        match reader.fetch_range_data(hash, req).await.unwrap() {
+        let outboard = read_whole(&reader, &object_key(&hex, ".obao4"))
+            .await
+            .expect("expected the outboard, got NotFound");
+        match reader.read_range(&data_key, req).await.unwrap() {
             OriginRangeFetch::Ranged { data } => {
                 assert_eq!(data.as_ref(), &payload[start..end]);
                 let total = u64::try_from(payload.len()).unwrap();
                 let aligned = align_range(CHUNK_GROUP_BYTES, 2 * CHUNK_GROUP_BYTES, total).unwrap();
+                assert!(!outboard.is_empty(), "outboard must be served for a range");
                 encode_verified_range(*hash.as_bytes(), &aligned, &data, outboard)
                     .expect("the range must verify against the written outboard");
             }
             OriginRangeFetch::NotFound => panic!("expected Ranged, got NotFound"),
-        }
-        match reader.fetch_outboard(hash, 1 << 30).await.unwrap() {
-            OutboardFetch::Found(outboard) => {
-                assert!(!outboard.is_empty(), "outboard must be served for a range");
-            }
-            OutboardFetch::NotFound => panic!("expected Found, got NotFound"),
         }
     });
 }
@@ -348,20 +350,21 @@ fn directory_import_matches_dry_run_and_imports_manifest() {
         let reader = FilesystemOrigin::new(origin.path()).await.unwrap();
         for e in entries {
             let hex = e["hash"].as_str().unwrap().strip_prefix("b3:").unwrap();
-            let (hash, _) = hash_from_hex(hex);
             // Each blob's size proof is readable, and a range of its whole
             // stated size serves.
-            let object = reader
-                .fetch_size_proof(hash)
+            let object = read_whole(&reader, &object_key(hex, ".sizeproof"))
                 .await
-                .unwrap()
                 .unwrap_or_else(|| panic!("blob {hex} has no size proof"));
             let (size, _) = decdn_bao_range::parse_size_proof_object(&object).unwrap();
             let whole = OriginRangeRequest {
                 fetch_start: 0,
                 fetch_end: size,
             };
-            match reader.fetch_range_data(hash, whole).await.unwrap() {
+            match reader
+                .read_range(&object_key(hex, ""), whole)
+                .await
+                .unwrap()
+            {
                 OriginRangeFetch::Ranged { data } => {
                     assert_eq!(u64::try_from(data.len()).unwrap(), size);
                 }
@@ -522,14 +525,6 @@ fn directory_import_refuses_an_unportable_name() {
         assert_eq!(files_under(origin.path()), Vec::<PathBuf>::new(), "{case}");
         assert!(!out_bundle.exists(), "{case}: no manifest is written");
     }
-}
-
-fn hash_from_hex(hex: &str) -> (Hash, String) {
-    let mut raw = [0u8; 32];
-    for (i, slot) in raw.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-    }
-    (Hash::from_bytes(raw), hex.to_string())
 }
 
 // --- `--dry-run` wiring ------------------------------------------------------

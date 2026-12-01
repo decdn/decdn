@@ -249,10 +249,11 @@ async fn origin_range_request_len_and_empty() {
     assert_eq!(z.len(), 0);
 }
 
-/// An origin that serves a fixed `{H}.obao4` via `fetch_outboard` and the
-/// blob's bytes via `fetch_range_data`.
+/// An origin that serves the blob's `.meta` header, a fixed outboard behind
+/// it whatever span is asked, and the blob's bytes at every other key.
 #[derive(Debug)]
 struct RangeServingOrigin {
+    meta: decdn_cache::test_util::MetaObject,
     outboard: bytes::Bytes,
     data: bytes::Bytes,
 }
@@ -262,26 +263,31 @@ impl Origin for RangeServingOrigin {
         OriginKind::Http
     }
 
-    fn fetch_outboard(
+    fn read_prefix(
         &self,
-        _hash: Hash,
-        _outboard_max_bytes: u64,
-    ) -> Pin<
-        Box<dyn Future<Output = Result<decdn_cache::OutboardFetch, OriginPullError>> + Send + '_>,
-    > {
-        let ob = self.outboard.clone();
-        Box::pin(async move { Ok(decdn_cache::OutboardFetch::Found(ob)) })
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bytes::Bytes>, OriginPullError>> + Send + '_>>
+    {
+        let header = (key == self.meta.key).then(|| {
+            decdn_cache::test_util::object_prefix(&self.meta.cut(self.meta.header_len), max)
+        });
+        Box::pin(async move { Ok(header) })
     }
 
-    fn fetch_range_data(
+    fn read_range(
         &self,
-        _hash: Hash,
+        key: &str,
         req: OriginRangeRequest,
     ) -> Pin<
         Box<
             dyn Future<Output = Result<decdn_cache::OriginRangeFetch, OriginPullError>> + Send + '_,
         >,
     > {
+        if key == self.meta.key {
+            let data = self.outboard.clone();
+            return Box::pin(async move { Ok(decdn_cache::OriginRangeFetch::Ranged { data }) });
+        }
         let span = usize::try_from(req.fetch_start)
             .ok()
             .zip(usize::try_from(req.fetch_end).ok())
@@ -299,34 +305,37 @@ impl Origin for RangeServingOrigin {
 
 #[tokio::test]
 async fn range_draw_rejects_a_wrong_length_outboard_and_advances_the_chain() -> anyhow::Result<()> {
-    // A truncated `{H}.obao4` (an HTML error body under the cap, a half-written
-    // upload) can never verify against `H`, and a broken origin 1 must not
-    // shadow a healthy origin 2. The draw treats a wrong length as a decline
-    // that advances the origin chain.
-    use bao_tree::io::outboard::PreOrderMemOutboard;
+    // A wrong-length outboard (an origin that ignores `Range`) can never
+    // verify against `H`, and a broken origin 1 must not shadow a healthy
+    // origin 2. The draw treats a wrong length as a decline that advances the
+    // origin chain.
     use decdn_cache::range_pull::align_range;
+    use decdn_cache::test_util::{meta_object, roots};
     let payload: Vec<u8> = (0..200 * 1024u32)
         .map(|i| u8::try_from(i % 251).unwrap_or(0))
         .collect();
-    let ob = PreOrderMemOutboard::create(&payload, decdn_cache::range_pull::IROH_BLOCK_SIZE);
-    let hash = Hash::from_bytes(*ob.root.as_bytes());
+    let meta = meta_object(&payload, &["blob"])?;
+    let hash = meta.hash;
     let total = u64::try_from(payload.len())?;
     let aligned = align_range(0, 0, total)?;
     let data = bytes::Bytes::from(payload);
-    let correct = bytes::Bytes::from(ob.data);
+    let correct = meta.outboard.clone();
     anyhow::ensure!(correct.len() > 8, "test premise: non-trivial outboard");
     let short = correct.slice(..correct.len() - 7);
     let origin = |outboard: &bytes::Bytes| {
         Arc::new(RangeServingOrigin {
+            meta: meta.clone(),
             outboard: outboard.clone(),
             data: data.clone(),
         }) as Arc<dyn Origin>
     };
+    let any = decdn_cache::ANY_NAMESPACE;
 
     // Chain: broken origin first, healthy origin second → the healthy one serves.
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin(&short), origin(&correct)], 16).await?;
-    let mut wire = engine.origin_range_wire(hash, &aligned).await?;
+    let engine =
+        CacheEngine::open(tmp.path(), roots([origin(&short), origin(&correct)]), 16).await?;
+    let mut wire = engine.origin_range_wire(hash, any, &aligned).await?;
     let mut drawn = 0usize;
     while let Some(chunk) = wire.next_chunk().await {
         drawn += chunk?.len();
@@ -335,8 +344,8 @@ async fn range_draw_rejects_a_wrong_length_outboard_and_advances_the_chain() -> 
 
     // Only the broken origin configured → a hard verify fault, never a wire.
     let tmp2 = tempfile::tempdir()?;
-    let engine2 = CacheEngine::open(tmp2.path(), vec![origin(&short)], 16).await?;
-    let err = err_of(engine2.origin_range_wire(hash, &aligned).await)?;
+    let engine2 = CacheEngine::open(tmp2.path(), roots([origin(&short)]), 16).await?;
+    let err = err_of(engine2.origin_range_wire(hash, any, &aligned).await)?;
     anyhow::ensure!(
         matches!(err, CacheError::VerifyFailed { expected } if expected == hash),
         "a wrong-length outboard must fail the draw, got {err:?}"

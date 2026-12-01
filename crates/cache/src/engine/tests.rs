@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::origin::{Origin, OriginKind};
+use crate::test_util::{meta_object, object_prefix, root, roots};
 use std::assert_matches;
 
 /// An origin that holds nothing, standing in for a configured HTTP origin.
@@ -12,6 +13,29 @@ use std::assert_matches;
 struct StubOrigin;
 
 impl Origin for StubOrigin {
+    fn read_prefix(
+        &self,
+        _key: &str,
+        _max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, crate::OriginPullError>> + Send + '_>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: crate::OriginRangeRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::OriginRangeFetch, crate::OriginPullError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(crate::OriginRangeFetch::NotFound) })
+    }
+
     fn kind(&self) -> OriginKind {
         // Stand in for an HTTP origin in tests so callers reasoning
         // about preview-side `origin_kinds` behaviour see a
@@ -87,12 +111,14 @@ async fn rescan_origins_indexes_fs_and_present_pins() -> anyhow::Result<()> {
 
     async fn seed(base: &Path, payload: Vec<u8>) -> anyhow::Result<(Hash, u64)> {
         let len = u64::try_from(payload.len())?;
-        let eo = decdn_bao_range::encode_outboard(payload.as_slice(), len)?;
-        let dir = base.join(eo.shard());
-        tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(dir.join(&eo.hash_hex), &payload).await?;
-        tokio::fs::write(dir.join(eo.obao4_name()), &eo.outboard).await?;
-        tokio::fs::write(dir.join(eo.size_proof_name()), eo.size_proof_object()).await?;
+        let source = format!("blobs/{len}.bin");
+        let object = meta_object(&payload, &[source.as_str()])?;
+        let meta = base.join(&object.key);
+        tokio::fs::create_dir_all(meta.parent().ok_or_else(|| anyhow::anyhow!("no parent"))?)
+            .await?;
+        tokio::fs::write(&meta, &object.bytes).await?;
+        tokio::fs::create_dir_all(base.join("blobs")).await?;
+        tokio::fs::write(base.join(&source), &payload).await?;
         Ok((Hash::new(&payload), len))
     }
 
@@ -103,7 +129,7 @@ async fn rescan_origins_indexes_fs_and_present_pins() -> anyhow::Result<()> {
 
     let cache_dir = tempfile::tempdir()?;
     let origin = Arc::new(FilesystemOrigin::new(&base).await?) as Arc<dyn Origin>;
-    let engine = CacheEngine::open(cache_dir.path(), vec![origin], 10).await?;
+    let engine = CacheEngine::open(cache_dir.path(), vec![root(origin)], 10).await?;
 
     // Pin one present hash and one absent hash; only the present one is held.
     let absent = Hash::new(b"never-on-disk");
@@ -159,16 +185,15 @@ async fn rescan_origins_indexes_fs_and_present_pins() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A blob of `len` bytes derived from `seed`, and its `{H}.sizeproof` object.
+/// A blob of `len` bytes derived from `seed`, and its `.meta` object.
 fn held_blob(seed: &[u8], len: usize) -> anyhow::Result<(Hash, Bytes)> {
     let data: Vec<u8> = seed.iter().copied().cycle().take(len).collect();
-    let size = u64::try_from(len)?;
-    let object = decdn_bao_range::encode_outboard(data.as_slice(), size)?.size_proof_object();
-    Ok((Hash::new(&data), Bytes::from(object)))
+    let object = meta_object(&data, &["blob"])?;
+    Ok((object.hash, object.bytes))
 }
 
-/// Origin that enumerates a fixed set and whose `{H}.sizeproof` reads can
-/// be switched from answering to faulting, standing in for a throttle window
+/// Origin that enumerates a fixed set and whose `.meta` reads can be
+/// switched from answering to faulting, standing in for a throttle window
 /// that opens between two rescans.
 #[derive(Debug)]
 struct ThrottlableOrigin {
@@ -178,10 +203,10 @@ struct ThrottlableOrigin {
     /// symlink escape, which no later rescan resolves.
     permanent: Arc<AtomicBool>,
     enumerate_fails: Arc<AtomicBool>,
-    /// The origin still *lists* `held` but no longer serves it, so the size
-    /// proof read answers an authoritative `Ok(None)`.
+    /// The origin still *lists* `held` but no longer serves it, so the
+    /// `.meta` read answers an authoritative `Ok(None)`.
     holds: Arc<AtomicBool>,
-    /// Milliseconds each size proof read takes, so a test can keep a pass in
+    /// Milliseconds each `.meta` read takes, so a test can keep a pass in
     /// flight while other triggers arrive.
     slow_ms: Arc<AtomicU64>,
     size_calls: Arc<AtomicUsize>,
@@ -227,11 +252,13 @@ impl Origin for ThrottlableOrigin {
         OriginKind::S3
     }
 
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        hash: Hash,
+        key: &str,
+        max: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, crate::OriginPullError>> + Send + '_>>
     {
+        let key = key.to_owned();
         Box::pin(async move {
             self.size_calls.fetch_add(1, Ordering::SeqCst);
             let slow = self.slow_ms.load(Ordering::SeqCst);
@@ -241,11 +268,11 @@ impl Origin for ThrottlableOrigin {
             if self.faulting.load(Ordering::SeqCst) {
                 return Err(if self.permanent.load(Ordering::SeqCst) {
                     crate::OriginPullError::Permanent(anyhow::anyhow!(
-                        "synthetic size proof read: access denied"
+                        "synthetic `.meta` read: access denied"
                     ))
                 } else {
                     crate::OriginPullError::Transient(anyhow::anyhow!(
-                        "synthetic size proof read: 503 SlowDown"
+                        "synthetic `.meta` read: 503 SlowDown"
                     ))
                 });
             }
@@ -255,9 +282,23 @@ impl Origin for ThrottlableOrigin {
             Ok(self
                 .held
                 .iter()
-                .find(|(h, _)| *h == hash)
-                .map(|(_, object)| object.clone()))
+                .find(|(h, _)| decdn_bao_range::meta_key(&h.to_hex()) == key)
+                .map(|(_, object)| object_prefix(object, max)))
         })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: crate::OriginRangeRequest,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::OriginRangeFetch, crate::OriginPullError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(crate::OriginRangeFetch::NotFound) })
     }
 
     fn enumerate(
@@ -292,7 +333,7 @@ async fn rescan_origins_carries_a_faulted_probe_forward() -> anyhow::Result<()> 
     let cm = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![origin],
+        vec![root(origin)],
         10,
         // `fresh` is also pinned, so it reaches the probe loop twice — once
         // from the listing and once from the pin set. It must be probed once.
@@ -397,7 +438,7 @@ async fn rescan_origins_evicts_a_hash_the_origin_no_longer_holds() -> anyhow::Re
     let origin = Arc::new(origin) as Arc<dyn Origin>;
 
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(origin)], 10).await?;
 
     engine.rescan_origins().await;
     anyhow::ensure!(
@@ -436,7 +477,7 @@ async fn concurrent_rescans_collapse_into_one_rerun() -> anyhow::Result<()> {
     let origin = Arc::new(origin) as Arc<dyn Origin>;
 
     let tmp = tempfile::tempdir()?;
-    let engine = Arc::new(CacheEngine::open(tmp.path(), vec![origin], 10).await?);
+    let engine = Arc::new(CacheEngine::open(tmp.path(), vec![root(origin)], 10).await?);
 
     // Slow enough that the later triggers land while the first pass is
     // still probing.
@@ -492,7 +533,7 @@ async fn rescan_origins_does_not_carry_a_permanent_fault() -> anyhow::Result<()>
     let cm = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![origin],
+        vec![root(origin)],
         10,
         crate::PinnedHashes::empty(),
         crate::RetryPolicy::default(),
@@ -543,7 +584,7 @@ async fn rescan_origins_reports_an_origin_it_could_not_list() -> anyhow::Result<
     let cm = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![origin],
+        vec![root(origin)],
         10,
         crate::PinnedHashes::empty(),
         crate::RetryPolicy::default(),
@@ -592,12 +633,7 @@ async fn release_for_eviction_refuses_pinned_hash() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let payload = b"pinned payload";
     let hash = Hash::new(payload);
-    let engine = CacheEngine::open(
-        tmp.path(),
-        vec![Arc::new(StubOrigin) as Arc<dyn Origin>],
-        10,
-    )
-    .await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(StubOrigin))], 10).await?;
     let _ = engine.insert_blob(payload.to_vec()).await?;
 
     engine.set_pinned(&PinnedHashes::new(
@@ -623,12 +659,7 @@ async fn release_for_eviction_reclaims_a_deny_listed_pinned_hash() -> anyhow::Re
     let tmp = tempfile::tempdir()?;
     let payload = b"pinned then denied";
     let hash = Hash::new(payload);
-    let engine = CacheEngine::open(
-        tmp.path(),
-        vec![Arc::new(StubOrigin) as Arc<dyn Origin>],
-        10,
-    )
-    .await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(StubOrigin))], 10).await?;
     let _ = engine.insert_blob(payload.to_vec()).await?;
     engine.set_pinned(&PinnedHashes::new(
         [from_store_hash(hash)].into_iter().collect(),
@@ -721,8 +752,7 @@ async fn default_admission_is_main_segment() -> anyhow::Result<()> {
     let hash = Hash::new(payload);
     let origin = StubOrigin;
 
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
 
     let ctx = crate::policy::AdmissionContext {
         hash,
@@ -742,8 +772,7 @@ async fn access_times_snapshot_contains_accessed_hash() -> anyhow::Result<()> {
     let hash = Hash::new(payload);
     let origin = StubOrigin;
 
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
 
     let _ = engine.insert_blob(payload.to_vec()).await?;
 
@@ -1219,8 +1248,7 @@ async fn evict_blocks_subsequent_serve() -> anyhow::Result<()> {
     let hash = Hash::new(payload);
     let origin = StubOrigin;
 
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
 
     // Prime the cache so we evict a real, served blob — covers the
     // hot path the operator would actually be evicting.
@@ -1256,7 +1284,7 @@ async fn evict_persists_across_open() -> anyhow::Result<()> {
     // First open: prime + evict.
     {
         let origin = Arc::new(StubOrigin);
-        let engine = CacheEngine::open(tmp.path(), vec![origin as Arc<dyn Origin>], 10).await?;
+        let engine = CacheEngine::open(tmp.path(), vec![root(origin)], 10).await?;
         let _ = engine.insert_blob(payload.to_vec()).await?;
         engine.evict(hash).await?;
         engine.shutdown().await?;
@@ -1579,8 +1607,7 @@ async fn serve_audit_reports_presence_size_and_eviction() -> anyhow::Result<()> 
     let tmp = tempfile::tempdir()?;
     let payload = b"a served blob";
     let origin = StubOrigin;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
     let hash = Hash::new(payload);
     let unseen = Hash::new(b"never cached");
 
@@ -1616,8 +1643,7 @@ async fn serve_audit_withholds_the_size_of_a_denied_blob() -> anyhow::Result<()>
     let tmp = tempfile::tempdir()?;
     let payload = b"denied but on disk";
     let origin = StubOrigin;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
     let hash = Hash::new(payload);
     let _ = engine.insert_blob(payload.to_vec()).await?;
 
@@ -1871,8 +1897,7 @@ async fn inspect_after_insert_reports_size_and_served() -> anyhow::Result<()> {
     let hash = Hash::new(payload);
     let origin = StubOrigin;
 
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
     let _ = engine.insert_blob(payload.to_vec()).await?;
 
     let preview = engine.inspect(hash).await?;
@@ -1905,8 +1930,7 @@ async fn inspect_after_evict_keeps_size_but_flips_served() -> anyhow::Result<()>
     let hash = Hash::new(payload);
     let origin = StubOrigin;
 
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
     let _ = engine.insert_blob(payload.to_vec()).await?;
     engine.evict(hash).await?;
 
@@ -1963,8 +1987,7 @@ async fn inspect_reports_pinned_flag() -> anyhow::Result<()> {
 async fn inspect_reports_origin_kinds_when_origin_configured() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let origin = StubOrigin;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 10).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 10).await?;
     let preview = engine.inspect(Hash::new(b"never-fetched")).await?;
     anyhow::ensure!(
         preview.origin_kinds == vec![OriginKind::Http],
@@ -2109,12 +2132,7 @@ async fn operator_evict_wins_over_an_in_use_hold() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let payload = b"dmca target";
     let hash = Hash::new(payload);
-    let engine = CacheEngine::open(
-        tmp.path(),
-        vec![Arc::new(StubOrigin) as Arc<dyn Origin>],
-        10,
-    )
-    .await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(StubOrigin))], 10).await?;
     let _ = engine.insert_blob(payload.to_vec()).await?;
     let hold = engine.hold_in_use(hash);
     anyhow::ensure!(engine.has(hash).await?, "held before evict");
@@ -2139,18 +2157,24 @@ fn local_outboard_pull_test_blob() -> Vec<u8> {
 
 // -- origin_range_wire --
 
-/// A test origin that serves chunk-group-aligned ranges plus a configurable
-/// `{H}.obao4` outboard, so the raw origin fetch+encode surface can be
-/// exercised without an HTTP/S3/fs backend. `data`/`outboard`/`size` are held
-/// independently so a test can serve bytes that do NOT hash to `hash` (a
-/// corrupt / misconfigured OWN origin, the local-origin-fault case).
-/// `support_range == false` models an origin that does not honor `Range`,
-/// which an adapter reports as a permanent fault. `max_req` records the
-/// largest data span any single range fetch asked for.
+/// A test origin that serves the `.meta` header of a blob (one source,
+/// [`STUB_SOURCE`]), a configurable outboard behind it, and chunk-group-aligned
+/// ranges of the source, so the raw origin fetch+encode surface can be
+/// exercised without an HTTP/S3/fs backend. `data`/`outboard` are held
+/// independently of the header so a test can serve bytes that do NOT hash to
+/// the blob (a corrupt / misconfigured OWN origin, the local-origin-fault case).
+/// `support_range == false` models an origin that does not honor `Range` on
+/// the source, which an adapter reports as a permanent fault. `max_req`
+/// records the largest data span any single source read asked for.
 #[derive(Debug)]
 struct RangeStubOrigin {
-    hash: Hash,
+    /// The `.meta` object's key for the blob.
+    meta_key: String,
+    /// The encoded `.meta` header of the genuine blob.
+    header: Bytes,
     data: Bytes,
+    /// The outboard a read behind the header serves, whatever span it asks
+    /// for; `None` models a `.meta` cut short of its outboard.
     outboard: Option<Bytes>,
     support_range: bool,
     max_req: AtomicU64,
@@ -2166,20 +2190,17 @@ struct RangeStubOrigin {
     /// Windows starting at or past this offset wait on `gate`.
     gate_from: u64,
     gate: Arc<tokio::sync::Semaphore>,
-    /// When true, [`Origin::fetch_outboard`] returns a transport
-    /// [`OriginPullError`] instead of a clean decline — the degraded-origin
-    /// case a read must surface as a fault (#1129), not as a clean absence.
+    /// When true, the outboard read returns a transport [`OriginPullError`]
+    /// instead of the outboard: the degraded-origin case a read must surface
+    /// as a fault (#1129), not as a clean absence.
     fault_outboard: bool,
-    /// Calls to [`Origin::fetch_outboard`] so far.
+    /// Outboard reads so far.
     outboard_fetches: AtomicUsize,
-    /// When true, [`Origin::fetch_outboard`] waits on `gate`.
+    /// When true, the outboard read waits on `gate`.
     gate_outboard: bool,
-    /// Calls to [`Origin::fetch_range_data`] so far, shared so a test can
-    /// read it after the engine takes the origin.
+    /// Source reads so far, shared so a test can read it after the engine
+    /// takes the origin.
     range_fetches: Arc<AtomicUsize>,
-    /// The `{H}.sizeproof` object [`Origin::fetch_size_proof`] serves for
-    /// `hash`; `None` answers no object.
-    size_proof: Option<Bytes>,
     /// The window starting at this offset fails once with a transport error,
     /// then serves.
     fail_once_at: u64,
@@ -2187,12 +2208,17 @@ struct RangeStubOrigin {
     failed_once: std::sync::atomic::AtomicBool,
 }
 
+/// The one source path a [`RangeStubOrigin`]'s `.meta` names.
+const STUB_SOURCE: &str = "blob";
+
 impl RangeStubOrigin {
-    /// An origin that serves `payload` and its genuine outboard for `hash`.
-    fn serving(hash: Hash, payload: &[u8], outboard: Bytes) -> Self {
+    /// An origin that indexes `genuine` and serves it with `outboard`.
+    fn serving(genuine: &[u8], outboard: Bytes) -> Self {
+        let object = meta_object(genuine, &[STUB_SOURCE]).expect("indexes");
         Self {
-            hash,
-            data: Bytes::from(payload.to_vec()),
+            meta_key: object.key.clone(),
+            header: object.cut(object.header_len),
+            data: Bytes::from(genuine.to_vec()),
             outboard: Some(outboard),
             support_range: true,
             max_req: AtomicU64::new(0),
@@ -2206,35 +2232,53 @@ impl RangeStubOrigin {
             outboard_fetches: AtomicUsize::new(0),
             gate_outboard: false,
             range_fetches: Arc::new(AtomicUsize::new(0)),
-            size_proof: None,
             fail_once_at: u64::MAX,
             failed_once: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// An origin that FAULTS its outboard fetch of `hash` with a transport
-    /// error — a degraded own origin, distinct from a clean absence.
-    fn outboard_faulting(hash: Hash) -> Self {
-        Self {
-            hash,
-            data: Bytes::new(),
-            outboard: None,
-            support_range: false,
-            max_req: AtomicU64::new(0),
-            short_from: u64::MAX,
-            decline_from: u64::MAX,
-            fail_from: u64::MAX,
-            panic_from: u64::MAX,
-            gate_from: u64::MAX,
-            gate: Arc::new(tokio::sync::Semaphore::new(0)),
-            fault_outboard: true,
-            outboard_fetches: AtomicUsize::new(0),
-            gate_outboard: false,
-            range_fetches: Arc::new(AtomicUsize::new(0)),
-            size_proof: None,
-            fail_once_at: u64::MAX,
-            failed_once: std::sync::atomic::AtomicBool::new(false),
+    /// An origin that indexes `genuine` but FAULTS its outboard read with a
+    /// transport error: a degraded own origin, distinct from a clean absence.
+    fn outboard_faulting(genuine: &[u8]) -> Self {
+        let mut origin = Self::serving(genuine, Bytes::new());
+        origin.data = Bytes::new();
+        origin.outboard = None;
+        origin.support_range = false;
+        origin.fault_outboard = true;
+        origin
+    }
+
+    /// The outboard read behind the header.
+    fn outboard_read(
+        &self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<crate::OriginRangeFetch, crate::OriginPullError>>
+                + Send
+                + '_,
+        >,
+    > {
+        self.outboard_fetches.fetch_add(1, Ordering::SeqCst);
+        if self.fault_outboard {
+            return Box::pin(async move {
+                Err(crate::OriginPullError::Transient(anyhow::anyhow!(
+                    "stub outboard transport fault"
+                )))
+            });
         }
+        let result = match &self.outboard {
+            Some(ob) => Ok(crate::OriginRangeFetch::Ranged { data: ob.clone() }),
+            None => Err(crate::OriginPullError::Permanent(anyhow::anyhow!(
+                "stub `.meta` is shorter than the range"
+            ))),
+        };
+        let gated = self.gate_outboard;
+        Box::pin(async move {
+            if gated {
+                let _held = self.gate.acquire().await;
+            }
+            result
+        })
     }
 }
 
@@ -2243,49 +2287,19 @@ impl Origin for RangeStubOrigin {
         OriginKind::Http
     }
 
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        hash: Hash,
+        key: &str,
+        max: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, crate::OriginPullError>> + Send + '_>>
     {
-        let object = if hash == self.hash {
-            self.size_proof.clone()
-        } else {
-            None
-        };
+        let object = (key == self.meta_key).then(|| object_prefix(&self.header, max));
         Box::pin(async move { Ok(object) })
     }
 
-    fn fetch_outboard(
+    fn read_range(
         &self,
-        hash: Hash,
-        _outboard_max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OutboardFetch, crate::OriginPullError>> + Send + '_>>
-    {
-        self.outboard_fetches.fetch_add(1, Ordering::SeqCst);
-        if self.fault_outboard && hash == self.hash {
-            return Box::pin(async move {
-                Err(crate::OriginPullError::Transient(anyhow::anyhow!(
-                    "stub outboard transport fault"
-                )))
-            });
-        }
-        let result = match (&self.outboard, hash == self.hash) {
-            (Some(ob), true) => OutboardFetch::Found(ob.clone()),
-            _ => OutboardFetch::NotFound,
-        };
-        let gated = self.gate_outboard;
-        Box::pin(async move {
-            if gated {
-                let _held = self.gate.acquire().await;
-            }
-            Ok(result)
-        })
-    }
-
-    fn fetch_range_data(
-        &self,
-        hash: Hash,
+        key: &str,
         req: crate::OriginRangeRequest,
     ) -> Pin<
         Box<
@@ -2294,6 +2308,12 @@ impl Origin for RangeStubOrigin {
                 + '_,
         >,
     > {
+        if key == self.meta_key {
+            return self.outboard_read();
+        }
+        if key != STUB_SOURCE {
+            return Box::pin(async { Ok(crate::OriginRangeFetch::NotFound) });
+        }
         self.max_req.fetch_max(req.len(), Ordering::SeqCst);
         self.range_fetches.fetch_add(1, Ordering::SeqCst);
         assert!(
@@ -2324,7 +2344,7 @@ impl Origin for RangeStubOrigin {
         let gated = req.fetch_start >= self.gate_from;
         let result = if req.fetch_start >= self.decline_from {
             crate::OriginRangeFetch::NotFound
-        } else if hash == self.hash {
+        } else {
             let s = usize::try_from(req.fetch_start).unwrap_or(usize::MAX);
             let mut e = usize::try_from(req.fetch_end).unwrap_or(usize::MAX);
             if req.fetch_start >= self.short_from {
@@ -2336,8 +2356,6 @@ impl Origin for RangeStubOrigin {
                 },
                 None => crate::OriginRangeFetch::NotFound,
             }
-        } else {
-            crate::OriginRangeFetch::NotFound
         };
         Box::pin(async move {
             if gated {
@@ -2379,7 +2397,7 @@ fn multi_window_stub() -> (Vec<u8>, Hash, RangeStubOrigin, AlignedRange) {
     let ob = PreOrderMemOutboard::create(&data, crate::range_pull::IROH_BLOCK_SIZE);
     let hash = Hash::from(*ob.root.as_bytes());
     let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let origin = RangeStubOrigin::serving(hash, &data, Bytes::from(ob.data));
+    let origin = RangeStubOrigin::serving(&data, Bytes::from(ob.data));
     let aligned = crate::range_pull::align_range(0, 0, total).expect("aligns");
     (data, hash, origin, aligned)
 }
@@ -2408,10 +2426,7 @@ async fn guarded_stub_engine(
     metrics: Option<Arc<CacheMetrics>>,
 ) -> anyhow::Result<(CacheEngine, tempfile::TempDir)> {
     let tmp = tempfile::tempdir()?;
-    let origins = origins
-        .into_iter()
-        .map(|o| Arc::new(o) as Arc<dyn Origin>)
-        .collect();
+    let origins = origins.into_iter().map(|o| root(Arc::new(o))).collect();
     let engine = CacheEngine::open_full(
         tmp.path(),
         origins,
@@ -2450,7 +2465,9 @@ async fn a_draw_walks_past_a_range_declining_origin() -> anyhow::Result<()> {
     let (_, _, serving, _) = multi_window_stub();
     let served = Arc::clone(&serving.range_fetches);
     let (engine, _tmp) = stub_engine(vec![declining, serving]).await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         fault.is_none(),
@@ -2470,7 +2487,9 @@ async fn a_draw_without_range_support_is_an_origin_error() -> anyhow::Result<()>
     let (_, hash, mut origin, aligned) = multi_window_stub();
     origin.support_range = false;
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
-    let opened = engine.origin_range_wire(hash, &aligned).await;
+    let opened = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await;
     anyhow::ensure!(
         matches!(opened, Err(CacheError::OriginError { .. })),
         "got {opened:?}"
@@ -2486,7 +2505,9 @@ async fn a_short_first_window_advances_to_a_healthy_origin() -> anyhow::Result<(
     short.short_from = 0;
     let (_, _, healthy, _) = multi_window_stub();
     let (engine, _tmp) = stub_engine(vec![short, healthy]).await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         fault.is_none(),
@@ -2506,12 +2527,14 @@ async fn a_permit_wait_past_the_warning_keeps_waiting() -> anyhow::Result<()> {
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
     let mut wires = Vec::new();
     for _ in 0..crate::MAX_CONCURRENT_RANGE_PULLS {
-        let mut wire = engine.origin_range_wire(hash, &aligned).await?;
+        let mut wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
         anyhow::ensure!(matches!(wire.next_chunk().await, Some(Ok(_))));
         wires.push(wire);
     }
     tokio::time::pause();
-    let waiting = engine.origin_range_wire(hash, &aligned);
+    let waiting = engine.origin_range_wire(hash, ANY_NAMESPACE, &aligned);
     tokio::pin!(waiting);
     anyhow::ensure!(
         tokio::time::timeout(RANGE_PULL_PERMIT_WARN_AFTER * 2, &mut waiting)
@@ -2533,7 +2556,9 @@ async fn origin_range_wire_mid_stream_decline_is_origin_error() -> anyhow::Resul
     let (_, hash, mut origin, aligned) = multi_window_stub();
     origin.decline_from = crate::RANGE_PULL_WINDOW_BYTES;
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         matches!(fault, Some(CacheError::OriginError { .. })),
@@ -2548,7 +2573,9 @@ async fn origin_range_wire_mid_stream_transport_fault_is_origin_error() -> anyho
     let (_, hash, mut origin, aligned) = multi_window_stub();
     origin.fail_from = crate::RANGE_PULL_WINDOW_BYTES;
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         matches!(fault, Some(CacheError::OriginError { .. })),
@@ -2570,7 +2597,7 @@ async fn origin_range_wire_panicking_encode_ends_on_an_internal_fault() -> anyho
     for _ in 0..=crate::MAX_CONCURRENT_RANGE_PULLS {
         let wire = tokio::time::timeout(
             Duration::from_secs(10),
-            engine.origin_range_wire(hash, &aligned),
+            engine.origin_range_wire(hash, ANY_NAMESPACE, &aligned),
         )
         .await
         .map_err(|_| anyhow::anyhow!("a panicked encode must release its permit"))??;
@@ -2601,7 +2628,7 @@ async fn origin_range_wire_releases_its_permit_on_drop() -> anyhow::Result<()> {
     let cm = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![Arc::new(origin) as Arc<dyn Origin>],
+        vec![root(Arc::new(origin))],
         64,
         PinnedHashes::empty(),
         crate::RetryPolicy::default(),
@@ -2613,14 +2640,16 @@ async fn origin_range_wire_releases_its_permit_on_drop() -> anyhow::Result<()> {
 
     let mut wires = Vec::new();
     for _ in 0..crate::MAX_CONCURRENT_RANGE_PULLS {
-        let mut wire = engine.origin_range_wire(hash, &aligned).await?;
+        let mut wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
         anyhow::ensure!(matches!(wire.next_chunk().await, Some(Ok(_))));
         wires.push(wire);
     }
     anyhow::ensure!(
         tokio::time::timeout(
             Duration::from_millis(200),
-            engine.origin_range_wire(hash, &aligned)
+            engine.origin_range_wire(hash, ANY_NAMESPACE, &aligned)
         )
         .await
         .is_err(),
@@ -2635,7 +2664,7 @@ async fn origin_range_wire_releases_its_permit_on_drop() -> anyhow::Result<()> {
     // Dropped wires must release their permits.
     let _reopened = tokio::time::timeout(
         Duration::from_secs(10),
-        engine.origin_range_wire(hash, &aligned),
+        engine.origin_range_wire(hash, ANY_NAMESPACE, &aligned),
     )
     .await??;
     Ok(())
@@ -2652,7 +2681,9 @@ async fn dropping_a_wire_parked_in_an_origin_fetch_frees_its_permit() -> anyhow:
     origin.gate_from = crate::RANGE_PULL_WINDOW_BYTES;
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
     let pool = Arc::clone(&engine.inner.own_origin_range_pulls);
-    let mut wire = engine.origin_range_wire(hash, &aligned).await?;
+    let mut wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     // Drain the first window until the encode parks on the gated second fetch.
     while tokio::time::timeout(Duration::from_millis(200), wire.next_chunk())
         .await
@@ -2679,16 +2710,18 @@ async fn origin_range_wire_empty_blob_ends_cleanly() -> anyhow::Result<()> {
     use bao_tree::io::outboard::PreOrderMemOutboard;
 
     let ob = PreOrderMemOutboard::create([], crate::range_pull::IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
-    let hash = Hash::from(root);
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
+    let hash = Hash::from(root_hash);
     let outboard = Bytes::from(ob.data.clone());
-    let origin = RangeStubOrigin::serving(hash, &[], outboard.clone());
+    let origin = RangeStubOrigin::serving(&[], outboard.clone());
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
     let aligned = crate::range_pull::align_range(0, 0, 0)?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (wire, fault) = drain_wire(wire).await;
     anyhow::ensure!(fault.is_none(), "the empty blob must not fault: {fault:?}");
-    let reference = encode_verified_range(root, &aligned, &[], outboard)?;
+    let reference = encode_verified_range(root_hash, &aligned, &[], outboard)?;
     anyhow::ensure!(wire.as_slice() == &reference[8..]);
     Ok(())
 }
@@ -2700,21 +2733,23 @@ async fn origin_range_wire_falls_back_to_a_serving_origin() -> anyhow::Result<()
     let (data, hash, serving, aligned) = multi_window_stub();
     let (_, _, mut declining, _) = multi_window_stub();
     declining.support_range = false;
-    let faulting = RangeStubOrigin::outboard_faulting(hash);
+    let faulting = RangeStubOrigin::outboard_faulting(&data);
     let (engine, _tmp) = stub_engine(vec![faulting, declining, serving]).await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (wire, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         fault.is_none(),
         "the serving origin must not fault: {fault:?}"
     );
 
-    let root = *hash.as_bytes();
+    let root_hash = *hash.as_bytes();
     let ob = bao_tree::io::outboard::PreOrderMemOutboard::create(
         &data,
         crate::range_pull::IROH_BLOCK_SIZE,
     );
-    let reference = encode_verified_range(root, &aligned, &data, Bytes::from(ob.data))?;
+    let reference = encode_verified_range(root_hash, &aligned, &data, Bytes::from(ob.data))?;
     anyhow::ensure!(wire.as_slice() == &reference[8..], "the wire is byte-exact");
     Ok(())
 }
@@ -2722,11 +2757,11 @@ async fn origin_range_wire_falls_back_to_a_serving_origin() -> anyhow::Result<()
 /// Only transport faults and no serving origin: the last fault is the error.
 #[tokio::test]
 async fn origin_range_wire_reports_a_transport_fault_when_no_origin_serves() -> anyhow::Result<()> {
-    let (_, hash, _, aligned) = multi_window_stub();
-    let faulting = RangeStubOrigin::outboard_faulting(hash);
+    let (data, hash, _, aligned) = multi_window_stub();
+    let faulting = RangeStubOrigin::outboard_faulting(&data);
     let (engine, _tmp) = stub_engine(vec![faulting]).await?;
     let err = engine
-        .origin_range_wire(hash, &aligned)
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected an OriginError"))?;
@@ -2743,20 +2778,26 @@ async fn origin_range_wire_streams_admittable_wire_in_windows() -> anyhow::Resul
 
     let data = multi_window_test_blob();
     let ob = PreOrderMemOutboard::create(&data, crate::range_pull::IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
     let outboard = Bytes::from(ob.data.clone());
-    let hash = Hash::from(root);
+    let hash = Hash::from(root_hash);
     let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
-    let origin = Arc::new(RangeStubOrigin::serving(hash, &data, outboard.clone()));
+    let origin = Arc::new(RangeStubOrigin::serving(&data, outboard.clone()));
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::clone(&origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(
+        tmp.path(),
+        vec![root(Arc::clone(&origin) as Arc<dyn Origin>)],
+        64,
+    )
+    .await?;
 
     // Start mid-blob so the range is not window-aligned to the blob start.
     let aligned = crate::range_pull::align_range(3 * crate::CHUNK_GROUP_BYTES, 0, total)
         .map_err(|e| anyhow::anyhow!("align: {e}"))?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (wire, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         fault.is_none(),
@@ -2764,7 +2805,7 @@ async fn origin_range_wire_streams_admittable_wire_in_windows() -> anyhow::Resul
     );
 
     let start = usize::try_from(aligned.fetch_start())?;
-    let reference = encode_verified_range(root, &aligned, &data[start..], outboard)?;
+    let reference = encode_verified_range(root_hash, &aligned, &data[start..], outboard)?;
     anyhow::ensure!(
         wire.as_slice() == &reference[8..],
         "the streamed wire must equal the header-less whole-span encode"
@@ -2801,9 +2842,9 @@ async fn origin_range_wire_hard_faults_on_mismatch() -> anyhow::Result<()> {
 
     let genuine = multi_window_test_blob();
     let ob = PreOrderMemOutboard::create(&genuine, crate::range_pull::IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
     let outboard = Bytes::from(ob.data.clone());
-    let hash = Hash::from(root);
+    let hash = Hash::from(root_hash);
     let total = u64::try_from(genuine.len()).unwrap_or(u64::MAX);
 
     // Same length; the second window's bytes differ, so it will not verify.
@@ -2812,15 +2853,16 @@ async fn origin_range_wire_hard_faults_on_mismatch() -> anyhow::Result<()> {
     for b in &mut corrupt[window..window + 1024] {
         *b ^= 0xFF;
     }
-    let mut origin = RangeStubOrigin::serving(hash, &genuine, outboard);
+    let mut origin = RangeStubOrigin::serving(&genuine, outboard);
     origin.data = Bytes::from(corrupt);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
 
     let aligned =
         crate::range_pull::align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         matches!(fault, Some(CacheError::VerifyFailed { expected }) if expected == hash),
@@ -2842,12 +2884,13 @@ async fn origin_range_wire_hard_faults_on_short_later_window() -> anyhow::Result
     let aligned =
         crate::range_pull::align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
 
-    let mut origin = RangeStubOrigin::serving(hash, &data, Bytes::from(ob.data.clone()));
+    let mut origin = RangeStubOrigin::serving(&data, Bytes::from(ob.data.clone()));
     origin.short_from = crate::RANGE_PULL_WINDOW_BYTES;
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         matches!(fault, Some(CacheError::VerifyFailed { expected }) if expected == hash),
@@ -2869,13 +2912,12 @@ async fn origin_range_wire_hard_faults_on_short_first_window() -> anyhow::Result
     let aligned =
         crate::range_pull::align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
 
-    let mut origin = RangeStubOrigin::serving(hash, &data, Bytes::from(ob.data.clone()));
+    let mut origin = RangeStubOrigin::serving(&data, Bytes::from(ob.data.clone()));
     origin.short_from = 0;
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
     let err = engine
-        .origin_range_wire(hash, &aligned)
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected VerifyFailed, got Ok"))?;
@@ -2894,15 +2936,14 @@ async fn origin_range_wire_hard_faults_on_wrong_length_outboard() -> anyhow::Res
     let data = local_outboard_pull_test_blob();
     let hash = Hash::new(&data);
     let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let origin = RangeStubOrigin::serving(hash, &data, Bytes::from_static(&[0u8; 64]));
+    let origin = RangeStubOrigin::serving(&data, Bytes::from_static(&[0u8; 64]));
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
 
     let aligned =
         crate::range_pull::align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
     let err = engine
-        .origin_range_wire(hash, &aligned)
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected VerifyFailed, got Ok"))?;
@@ -2918,16 +2959,22 @@ async fn origin_range_wire_hard_faults_on_wrong_length_outboard() -> anyhow::Res
 }
 
 /// Every draw of one hash reuses the outboard the first draw read: the origin
-/// serves `{H}.obao4` once, however many draws follow.
+/// serves the outboard once, however many draws follow.
 #[tokio::test]
 async fn origin_range_wire_reads_the_outboard_once_per_hash() -> anyhow::Result<()> {
     let (_, hash, origin, aligned) = multi_window_stub();
     let origin = Arc::new(origin);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::clone(&origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(
+        tmp.path(),
+        vec![root(Arc::clone(&origin) as Arc<dyn Origin>)],
+        64,
+    )
+    .await?;
     for _ in 0..3 {
-        let wire = engine.origin_range_wire(hash, &aligned).await?;
+        let wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
         let (_, fault) = drain_wire(wire).await;
         anyhow::ensure!(fault.is_none(), "a genuine origin ends cleanly: {fault:?}");
     }
@@ -2948,8 +2995,12 @@ async fn concurrent_cold_draws_read_the_outboard_once() -> anyhow::Result<()> {
     let origin = Arc::new(origin);
     let gate = Arc::clone(&origin.gate);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::clone(&origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(
+        tmp.path(),
+        vec![root(Arc::clone(&origin) as Arc<dyn Origin>)],
+        64,
+    )
+    .await?;
     // One draw per range-pull permit, so every draw reaches the outboard read
     // at once.
     let draws: Vec<_> = (0..crate::MAX_CONCURRENT_RANGE_PULLS)
@@ -2957,7 +3008,9 @@ async fn concurrent_cold_draws_read_the_outboard_once() -> anyhow::Result<()> {
             let engine = engine.clone();
             let aligned = aligned.clone();
             tokio::spawn(async move {
-                let wire = engine.origin_range_wire(hash, &aligned).await?;
+                let wire = engine
+                    .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+                    .await?;
                 let (_, fault) = drain_wire(wire).await;
                 fault.map_or(Ok(()), Err)
             })
@@ -2990,7 +3043,7 @@ async fn pull_through_bytes_counts_the_outboard_once() -> anyhow::Result<()> {
     let cm = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![Arc::new(origin) as Arc<dyn Origin>],
+        vec![root(Arc::new(origin))],
         64,
         crate::PinnedHashes::default(),
         crate::RetryPolicy::default(),
@@ -3001,7 +3054,9 @@ async fn pull_through_bytes_counts_the_outboard_once() -> anyhow::Result<()> {
     .await?;
     let draws = 2u64;
     for _ in 0..draws {
-        let wire = engine.origin_range_wire(hash, &aligned).await?;
+        let wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
         let (_, fault) = drain_wire(wire).await;
         anyhow::ensure!(fault.is_none(), "clean drain: {fault:?}");
     }
@@ -3027,10 +3082,16 @@ async fn a_verify_fault_evicts_the_cached_outboard() -> anyhow::Result<()> {
     origin.data = Bytes::from(corrupt);
     let origin = Arc::new(origin);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::clone(&origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(
+        tmp.path(),
+        vec![root(Arc::clone(&origin) as Arc<dyn Origin>)],
+        64,
+    )
+    .await?;
     for round in 1..=2 {
-        let wire = engine.origin_range_wire(hash, &aligned).await?;
+        let wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
         let (_, fault) = drain_wire(wire).await;
         anyhow::ensure!(
             matches!(fault, Some(CacheError::VerifyFailed { .. })),
@@ -3049,25 +3110,29 @@ async fn a_verify_fault_evicts_the_cached_outboard() -> anyhow::Result<()> {
 /// a fault (the #1129 latch), not as a clean absence.
 #[tokio::test]
 async fn a_stuck_outboard_fetch_times_out_and_advances_the_chain() -> anyhow::Result<()> {
-    let (_, hash, serving, aligned) = multi_window_stub();
-    let mut stuck =
-        RangeStubOrigin::serving(hash, &[], serving.outboard.clone().unwrap_or_default());
+    let (data, hash, serving, aligned) = multi_window_stub();
+    let mut stuck = RangeStubOrigin::serving(&data, serving.outboard.clone().unwrap_or_default());
     stuck.gate_outboard = true;
     let (engine, _tmp) = stub_engine(vec![stuck, serving]).await?;
     engine.set_origin_read_budget(Duration::from_millis(50), u64::MAX);
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         fault.is_none(),
         "the second origin serves after the first times out: {fault:?}"
     );
 
-    let (_, hash, serving, _) = multi_window_stub();
-    let mut stuck = RangeStubOrigin::serving(hash, &[], serving.outboard.unwrap_or_default());
+    let (data, hash, serving, _) = multi_window_stub();
+    let mut stuck = RangeStubOrigin::serving(&data, serving.outboard.unwrap_or_default());
     stuck.gate_outboard = true;
     let (engine, _tmp) = stub_engine(vec![stuck]).await?;
     engine.set_origin_read_budget(Duration::from_millis(50), u64::MAX);
-    let err = engine.origin_range_wire(hash, &aligned).await.err();
+    let err = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await
+        .err();
     anyhow::ensure!(
         matches!(&err, Some(CacheError::OriginError { source, .. })
             if source.to_string().contains("budget")),
@@ -3081,12 +3146,13 @@ async fn a_stuck_outboard_fetch_times_out_and_advances_the_chain() -> anyhow::Re
 #[tokio::test]
 async fn a_stuck_first_window_advances_the_chain() -> anyhow::Result<()> {
     let (data, hash, serving, aligned) = multi_window_stub();
-    let mut stuck =
-        RangeStubOrigin::serving(hash, &data, serving.outboard.clone().unwrap_or_default());
+    let mut stuck = RangeStubOrigin::serving(&data, serving.outboard.clone().unwrap_or_default());
     stuck.gate_from = 0;
     let (engine, _tmp) = stub_engine(vec![stuck, serving]).await?;
     engine.set_origin_read_budget(Duration::from_millis(50), u64::MAX);
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(
         fault.is_none(),
@@ -3101,18 +3167,20 @@ async fn a_stuck_first_window_advances_the_chain() -> anyhow::Result<()> {
 /// draw.
 #[tokio::test]
 async fn an_origin_without_data_does_not_lend_its_outboard() -> anyhow::Result<()> {
-    let (_, hash, serving, aligned) = multi_window_stub();
+    let (data, hash, serving, aligned) = multi_window_stub();
     let total = aligned.blob_size();
     let genuine = serving.outboard.clone().unwrap_or_default();
     // Same length, wrong bytes: passes the length gate, fails verification.
     let corrupt = Bytes::from(vec![0u8; genuine.len()]);
-    let mut orphan = RangeStubOrigin::serving(hash, &[], corrupt.clone());
+    let mut orphan = RangeStubOrigin::serving(&data, corrupt.clone());
     orphan.support_range = false;
     let (engine, _tmp) = stub_engine(vec![orphan, serving]).await?;
     // The orphan's copy is cached, so the first draw tries the orphan first.
     anyhow::ensure!(engine.inner.outboards.insert(hash, corrupt, 0));
     for _ in 0..2 {
-        let wire = engine.origin_range_wire(hash, &aligned).await?;
+        let wire = engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await?;
         let (_, fault) = drain_wire(wire).await;
         anyhow::ensure!(
             fault.is_none(),
@@ -3135,7 +3203,9 @@ async fn a_stuck_window_fetch_times_out() -> anyhow::Result<()> {
     origin.gate_from = crate::RANGE_PULL_WINDOW_BYTES;
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
     engine.set_origin_read_budget(Duration::from_millis(50), u64::MAX);
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = tokio::time::timeout(Duration::from_secs(10), drain_wire(wire)).await?;
     anyhow::ensure!(
         matches!(&fault, Some(CacheError::OriginError { source, .. })
@@ -3150,8 +3220,8 @@ async fn a_stuck_window_fetch_times_out() -> anyhow::Result<()> {
 /// breaker, so the next draw reads no origin at all.
 #[tokio::test]
 async fn a_stuck_outboard_read_trips_the_breaker() -> anyhow::Result<()> {
-    let (_, hash, serving, aligned) = multi_window_stub();
-    let mut stuck = RangeStubOrigin::serving(hash, &[], serving.outboard.unwrap_or_default());
+    let (data, hash, serving, aligned) = multi_window_stub();
+    let mut stuck = RangeStubOrigin::serving(&data, serving.outboard.unwrap_or_default());
     stuck.gate_outboard = true;
     let metrics = Arc::new(CacheMetrics::default());
     let (engine, _tmp) = guarded_stub_engine(
@@ -3162,7 +3232,9 @@ async fn a_stuck_outboard_read_trips_the_breaker() -> anyhow::Result<()> {
     .await?;
     engine.set_origin_read_budget(Duration::from_millis(50), u64::MAX);
 
-    let first = engine.origin_range_wire(hash, &aligned).await;
+    let first = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await;
     anyhow::ensure!(
         matches!(&first, Err(CacheError::OriginError { source, .. })
             if source.to_string().contains("budget")),
@@ -3175,7 +3247,9 @@ async fn a_stuck_outboard_read_trips_the_breaker() -> anyhow::Result<()> {
         "a stalled read counts against the breaker"
     );
 
-    let second = engine.origin_range_wire(hash, &aligned).await;
+    let second = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await;
     anyhow::ensure!(
         matches!(&second, Err(CacheError::OriginError { source, .. })
             if source.to_string().contains("circuit breaker")),
@@ -3202,7 +3276,9 @@ async fn a_window_that_fails_once_is_retried() -> anyhow::Result<()> {
         Some(Arc::clone(&metrics)),
     )
     .await?;
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
     let (_, fault) = drain_wire(wire).await;
     anyhow::ensure!(fault.is_none(), "the retried window serves: {fault:?}");
     anyhow::ensure!(metrics.origin_range_faults.get() == 0);
@@ -3222,18 +3298,19 @@ async fn origin_range_wire_faults_when_no_origin_has_the_outboard() -> anyhow::R
     let data = local_outboard_pull_test_blob();
     let hash = Hash::new(&data);
     let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let mut origin = RangeStubOrigin::serving(hash, &data, Bytes::new());
+    let mut origin = RangeStubOrigin::serving(&data, Bytes::new());
     origin.outboard = None;
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
 
     let aligned =
         crate::range_pull::align_range(0, 0, total).map_err(|e| anyhow::anyhow!("align: {e}"))?;
-    let opened = engine.origin_range_wire(hash, &aligned).await;
+    let opened = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await;
     anyhow::ensure!(
         matches!(&opened, Err(CacheError::OriginError { source, .. })
-            if format!("{source:#}").contains("decdn origin import")),
+            if format!("{source:#}").contains("shorter than the range")),
         "a missing outboard must be an OriginError, got {opened:?}"
     );
     Ok(())
@@ -3246,7 +3323,9 @@ async fn origin_range_wire_faults_when_no_origin_has_the_data() -> anyhow::Resul
     let (_, hash, mut origin, aligned) = multi_window_stub();
     origin.decline_from = 0;
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
-    let opened = engine.origin_range_wire(hash, &aligned).await;
+    let opened = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await;
     anyhow::ensure!(
         matches!(opened, Err(CacheError::OriginError { .. })),
         "a missing data object must be an OriginError, got {opened:?}"
@@ -3254,28 +3333,26 @@ async fn origin_range_wire_faults_when_no_origin_has_the_data() -> anyhow::Resul
     Ok(())
 }
 
-/// The `{H}.sizeproof` object `decdn origin import` writes for `data`.
-fn size_proof_object_of(data: &[u8]) -> anyhow::Result<Bytes> {
-    let size = u64::try_from(data.len())?;
-    Ok(Bytes::from(
-        decdn_bao_range::encode_outboard(data, size)?.size_proof_object(),
-    ))
-}
-
-/// A range read that finds a missing outboard after a present size proof
+/// A range read that finds a missing outboard after a present `.meta`
 /// memoises an origin fault, so the next open refuses at open instead of
 /// answering present and refusing after the first proof.
 #[tokio::test]
 async fn a_range_open_fault_memoises_an_origin_fault() -> anyhow::Result<()> {
     let (data, hash, mut origin, aligned) = multi_window_stub();
     origin.outboard = None;
-    origin.size_proof = Some(size_proof_object_of(&data)?);
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
     let size = u64::try_from(data.len())?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
-    anyhow::ensure!(engine.origin_range_wire(hash, &aligned).await.is_err());
     anyhow::ensure!(
-        engine.origin_presence(hash).await == OriginPresence::Fault,
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
+    anyhow::ensure!(
+        engine
+            .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+            .await
+            .is_err()
+    );
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Fault,
         "the range fault replaces the memoised presence"
     );
     Ok(())
@@ -3286,13 +3363,16 @@ async fn a_range_open_fault_memoises_an_origin_fault() -> anyhow::Result<()> {
 async fn a_mid_stream_range_fault_memoises_an_origin_fault() -> anyhow::Result<()> {
     let (data, hash, mut origin, aligned) = multi_window_stub();
     origin.decline_from = crate::RANGE_PULL_WINDOW_BYTES;
-    origin.size_proof = Some(size_proof_object_of(&data)?);
     let (engine, _tmp) = stub_engine(vec![origin]).await?;
     let size = u64::try_from(data.len())?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
-    let wire = engine.origin_range_wire(hash, &aligned).await?;
     anyhow::ensure!(
-        engine.origin_presence(hash).await == OriginPresence::Present(size),
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
+    let wire = engine
+        .origin_range_wire(hash, ANY_NAMESPACE, &aligned)
+        .await?;
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size),
         "the open served its first window"
     );
     let (_, fault) = drain_wire(wire).await;
@@ -3300,7 +3380,7 @@ async fn a_mid_stream_range_fault_memoises_an_origin_fault() -> anyhow::Result<(
         matches!(fault, Some(CacheError::OriginError { .. })),
         "{fault:?}"
     );
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Fault);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Fault);
     Ok(())
 }
 
@@ -4816,7 +4896,7 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     let hash = Hash::new(b"cause-threading");
     let engine_with = |origins: Vec<Arc<dyn Origin>>| async {
         let tmp = tempfile::tempdir()?;
-        let engine = CacheEngine::open(tmp.path(), origins, 10).await?;
+        let engine = CacheEngine::open(tmp.path(), roots(origins), 10).await?;
         anyhow::Ok((engine, tmp))
     };
     let faulting = |permanent: bool| {
@@ -4832,7 +4912,7 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     let (transient, _c2) = faulting(false);
     let (engine, _tmp) = engine_with(vec![permanent, transient]).await?;
     let probe = engine
-        .probe_origin_chain(hash, Duration::from_secs(5))
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), false)
         .await;
     anyhow::ensure!(matches!(probe.presence, OriginPresence::Fault));
     anyhow::ensure!(probe.transient, "one origin's fault is retry-eligible");
@@ -4848,7 +4928,7 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     let (transient, _c3) = faulting(false);
     let (engine, _tmp) = engine_with(vec![transient]).await?;
     let probe = engine
-        .probe_origin_chain(hash, Duration::from_secs(5))
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), false)
         .await;
     let cause = probe
         .cause
@@ -4863,7 +4943,7 @@ async fn probe_origin_chain_cause_prefers_the_permanent_error() -> anyhow::Resul
     controls.slow_ms.store(5_000, Ordering::SeqCst);
     let (engine, _tmp) = engine_with(vec![Arc::new(slow) as Arc<dyn Origin>]).await?;
     let probe = engine
-        .probe_origin_chain(hash, Duration::from_millis(50))
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_millis(50), false)
         .await;
     anyhow::ensure!(matches!(probe.presence, OriginPresence::Fault));
     anyhow::ensure!(probe.transient, "a ceiling overrun is worth waiting out");

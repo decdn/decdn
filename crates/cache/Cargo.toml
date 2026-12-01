@@ -25,7 +25,7 @@ iroh-metrics = { workspace = true }
 # any `decdn-client` type so `cache` stays leaf w.r.t. `decdn-client` (#578).
 iroh-io = { workspace = true }
 # bao verified-range codec for origin range-pull verification (#823): turn a
-# raw origin range `[a, b)` + the published `{H}.obao4` outboard into a
+# raw origin range `[a, b)` + the outboard behind the blob's `.meta` header into a
 # bao-encoded stream verified against the root `H`, ready for `import_bao_bytes`.
 bao-tree = { workspace = true }
 positioned-io = { workspace = true }

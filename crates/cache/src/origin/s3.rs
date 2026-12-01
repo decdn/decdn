@@ -1,9 +1,10 @@
 //! S3-compatible origin backend (#437).
 //!
-//! Fetches blobs from `{prefix?}{hex[0..2]}/{hex}` keys in an S3 bucket via
-//! the official AWS SDK. The sharded key layout mirrors
-//! [`super::FilesystemOrigin`] so operators can `aws s3 sync` between a
-//! filesystem origin and an S3 origin without rewriting object names.
+//! Reads the objects under `{prefix?}` in an S3 bucket via the official AWS
+//! SDK: each blob's `.decdn/{hh}/{H}.meta` and the source keys it names. The
+//! keys mirror the paths under a [`super::FilesystemOrigin`] root, so
+//! operators can `aws s3 sync` between a filesystem origin and an S3 origin
+//! without rewriting object names.
 //!
 //! Supports plain AWS S3, Cloudflare R2, Backblaze B2, `MinIO`, and any other
 //! S3-compatible service via the `endpoint_url` + `path_style` knobs on
@@ -36,11 +37,9 @@ use aws_smithy_http_client::{Builder as HttpBuilder, tls};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::retry::RetryConfig;
 use bytes::{Bytes, BytesMut};
-use iroh_blobs::Hash;
 
-use super::fs::OBAO4_SUFFIX;
 use super::io_runtime::IoRuntime;
-use super::{Origin, OriginKind, OriginRangeFetch, OriginRangeRequest, OriginUrl, OutboardFetch};
+use super::{Origin, OriginKind, OriginRangeFetch, OriginRangeRequest, OriginUrl};
 use crate::error::OriginPullError;
 
 /// Validated, runtime-ready configuration for an [`S3Origin`].
@@ -160,21 +159,6 @@ impl std::fmt::Debug for S3OriginConfig {
             .field("credentials", &self.credentials)
             .finish()
     }
-}
-
-/// Compute the S3 object key for `hash`: `{prefix}{hex[0..2]}/{hex}`.
-///
-/// The two-char shard mirrors `FilesystemOrigin::path_for` so operators
-/// can copy blobs between filesystem and S3 origins without renaming.
-/// Free function (not a method) so tests don't need a real `Client` to
-/// exercise the layout — the integration suite at `tests/s3_origin.rs`
-/// covers the SDK end-to-end separately.
-fn key_for(prefix: &str, hash: Hash) -> String {
-    let hex = hash.to_hex();
-    // Defensive against an unexpected `iroh_blobs::Hash` format change;
-    // the workspace `indexing_slicing = "deny"` lint forbids `&hex[..2]`.
-    let shard = hex.get(..2).unwrap_or("");
-    format!("{prefix}{shard}/{}", hex.as_str())
 }
 
 /// Origin backed by an S3-compatible object store.
@@ -375,7 +359,8 @@ impl S3Origin {
         object_key: &str,
         req: OriginRangeRequest,
     ) -> Result<OriginRangeFetch, OriginPullError> {
-        // Empty span only for a zero-length blob.
+        // An empty span (a zero-length blob, or an empty outboard) has
+        // nothing to range.
         if req.is_empty() {
             return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
         }
@@ -610,29 +595,9 @@ fn classify_get_object_error(
     }
 }
 
-/// The permanent fault for an object at `log_target` that ran past its
-/// `cap`.
-fn oversize(log_target: &str, cap: u64) -> OriginPullError {
-    OriginPullError::Permanent(anyhow::anyhow!(
-        "{log_target}: object is over its {cap}-byte cap; re-run `decdn origin import` for \
-         the object"
-    ))
-}
-
 impl Origin for S3Origin {
     fn kind(&self) -> OriginKind {
         OriginKind::S3
-    }
-
-    fn fetch_range_data(
-        &self,
-        hash: Hash,
-        req: OriginRangeRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let data_key = key_for(&self.prefix, hash);
-            self.range_at(&data_key, req).await
-        })
     }
 
     fn read_prefix(
@@ -685,63 +650,13 @@ impl Origin for S3Origin {
         let object_key = self.object_key(key);
         Box::pin(async move { self.range_at(&object_key, req).await })
     }
-
-    fn fetch_outboard(
-        &self,
-        hash: Hash,
-        outboard_max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OutboardFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let data_key = key_for(&self.prefix, hash);
-            let obao4_key = format!("{data_key}{OBAO4_SUFFIX}");
-            let log_target = format!("s3://{}/{}", self.bucket, obao4_key);
-            let Some(resp) = self.get_object(&obao4_key, None, &log_target).await? else {
-                return Ok(OutboardFetch::NotFound);
-            };
-            // An outboard over the cap is malformed or foreign, for example a
-            // chunk-level outboard from another tool.
-            if let Some(len) = resp.content_length()
-                && (len < 0 || u64::try_from(len).unwrap_or(u64::MAX) > outboard_max_bytes)
-            {
-                return Err(oversize(&log_target, outboard_max_bytes));
-            }
-            let cap = usize::try_from(outboard_max_bytes).unwrap_or(usize::MAX);
-            let Some(bytes) = collect_bounded(resp.body, cap).await? else {
-                return Err(oversize(&log_target, outboard_max_bytes));
-            };
-            Ok(OutboardFetch::Found(bytes))
-        })
-    }
-
-    fn fetch_size_proof(
-        &self,
-        hash: Hash,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let key = format!(
-                "{}{}",
-                key_for(&self.prefix, hash),
-                decdn_bao_range::SIZE_PROOF_SUFFIX
-            );
-            let log_target = format!("s3://{}/{}", self.bucket, key);
-            let Some(resp) = self.get_object(&key, None, &log_target).await? else {
-                return Ok(None);
-            };
-            let cap = decdn_bao_range::MAX_SIZE_PROOF_OBJECT_BYTES;
-            match collect_bounded(resp.body, cap).await? {
-                Some(object) => Ok(Some(object)),
-                None => Err(oversize(&log_target, cap as u64)),
-            }
-        })
-    }
 }
 
 /// Drain an S3 `ByteStream` into `Bytes`, returning `Ok(None)` the moment the
 /// cumulative body exceeds `cap`. Streams chunk-by-chunk (via
 /// `ByteStream::try_next`) and aborts on the first over-cap chunk WITHOUT
-/// buffering the rest — a misbehaving origin that ignores `Range` and streams a
-/// huge object (or serves an oversized `.obao4`) can't force a whole-body
-/// allocation. This mirrors the bounded streaming reader in
+/// buffering the rest: a misbehaving origin that ignores `Range` and streams a
+/// huge object can't force a whole-body allocation. This mirrors the bounded streaming reader in
 /// [`crate::origin::http`] (`collect_capped`); `ByteStream::collect()` is
 /// deliberately NOT used because it buffers the entire body before any cap
 /// check. Transport errors mid-body surface as `Transient`.

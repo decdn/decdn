@@ -1,9 +1,9 @@
 //! HTTP origin backend.
 //!
-//! Reads blobs from `{base_url}/{blake3_hex}` and their `{hex}.obao4` and
-//! `{hex}.sizeproof` siblings. The base URL is opaque per-node config; it is
-//! never put on the wire (see ADR 012 — "no external origin URLs are ever
-//! exposed").
+//! Reads the objects under `{base_url}`: each blob's
+//! `.decdn/{hh}/{H}.meta` and the source paths it names. The base URL is
+//! opaque per-node config; it is never put on the wire (see ADR 012: "no
+//! external origin URLs are ever exposed").
 
 use std::future::Future;
 use std::pin::Pin;
@@ -13,15 +13,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
-use iroh_blobs::Hash;
 use reqwest::StatusCode;
 use reqwest::header::RANGE;
 
-use super::fs::OBAO4_SUFFIX;
 use super::io_runtime::IoRuntime;
 use super::{
     DEFAULT_USER_AGENT, Origin, OriginKind, OriginRangeFetch, OriginRangeRequest, OriginUrl,
-    OutboardFetch, parse_origin_url, redact_for_log,
+    parse_origin_url, redact_for_log,
 };
 use crate::error::OriginPullError;
 
@@ -175,17 +173,6 @@ impl HttpOrigin {
         self.chunk_idle_timeout = chunk_idle_timeout;
         self
     }
-
-    /// The URL of `name` under the base URL.
-    fn url_for(&self, name: &str, hash: Hash) -> Result<reqwest::Url, OriginPullError> {
-        // URL build can only fail on a malformed hash or a pathological base
-        // URL — both are caller-side bugs, never transient.
-        self.base_url
-            .as_url()
-            .join(name)
-            .with_context(|| format!("failed to build URL for {hash}"))
-            .map_err(OriginPullError::Permanent)
-    }
 }
 
 /// Classify a `reqwest::Error` raised by `.send()` or `.chunk()`. The
@@ -239,11 +226,11 @@ fn is_transient_status(status: StatusCode) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Forbidden {
     /// A missing object. An origin in front of a bucket without list
-    /// permission answers 403 for a missing key. The outboard and data
-    /// reads run only after a presence answer, so a missing object there is
-    /// a fault either way.
+    /// permission answers 403 for a missing key. The ranged reads run only
+    /// after a presence answer, so a missing object there is a fault either
+    /// way.
     Missing,
-    /// A fault. The `{H}.sizeproof` read is the presence answer, and an
+    /// A fault. The `.meta` prefix read is the presence answer, and an
     /// absence there is memoised and signed, so a refusal must not read as
     /// one.
     Fault,
@@ -252,17 +239,6 @@ enum Forbidden {
 impl Origin for HttpOrigin {
     fn kind(&self) -> OriginKind {
         OriginKind::Http
-    }
-
-    fn fetch_range_data(
-        &self,
-        hash: Hash,
-        req: OriginRangeRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let data_url = self.url_for(&hash.to_hex(), hash)?;
-            self.range_at(&data_url, req).await
-        })
     }
 
     fn read_prefix(
@@ -307,41 +283,6 @@ impl Origin for HttpOrigin {
         let url = self.url_for_key(key);
         Box::pin(async move { self.range_at(&url?, req).await })
     }
-
-    fn fetch_outboard(
-        &self,
-        hash: Hash,
-        outboard_max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OutboardFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let url = self.url_for(&format!("{}{OBAO4_SUFFIX}", hash.to_hex()), hash)?;
-            Ok(
-                match self
-                    .get_bounded(&url, outboard_max_bytes, Forbidden::Missing)
-                    .await?
-                {
-                    Some(bytes) => OutboardFetch::Found(bytes),
-                    None => OutboardFetch::NotFound,
-                },
-            )
-        })
-    }
-
-    fn fetch_size_proof(
-        &self,
-        hash: Hash,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let url = self.url_for(
-                &format!("{}{}", hash.to_hex(), decdn_bao_range::SIZE_PROOF_SUFFIX),
-                hash,
-            )?;
-            let max = decdn_bao_range::MAX_SIZE_PROOF_OBJECT_BYTES as u64;
-            // A 403 here is a fault, not an absence: the size proof is the
-            // presence answer, and an absence is memoised and signed as one.
-            self.get_bounded(&url, max, Forbidden::Fault).await
-        })
-    }
 }
 
 impl HttpOrigin {
@@ -375,7 +316,8 @@ impl HttpOrigin {
         url: &reqwest::Url,
         req: OriginRangeRequest,
     ) -> Result<OriginRangeFetch, OriginPullError> {
-        // Empty span only for a zero-length blob — nothing to range.
+        // An empty span (a zero-length blob, or an empty outboard) has
+        // nothing to range.
         if req.is_empty() {
             return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
         }
@@ -500,45 +442,6 @@ impl HttpOrigin {
         })
     }
 
-    /// GET `url` and buffer the whole body, capped at `max_bytes`. `Ok(None)`
-    /// when the object is missing ([`Self::missing_or_fault`] under
-    /// `forbidden`). A body over the cap is malformed or foreign (for example
-    /// a chunk-level outboard from another tool) and is an
-    /// [`OriginPullError::Permanent`]. A transport fault on the send or the
-    /// body read is an [`OriginPullError`] too.
-    async fn get_bounded(
-        &self,
-        url: &reqwest::Url,
-        max_bytes: u64,
-        forbidden: Forbidden,
-    ) -> Result<Option<Bytes>, OriginPullError> {
-        let url_log = redact_for_log(url);
-        let resp = self
-            .send(self.client.get(url.clone()), &format!("GET {url_log}"))
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            self.missing_or_fault(status, &url_log, "GET", forbidden)?;
-            return Ok(None);
-        }
-        let oversize = || {
-            OriginPullError::Permanent(anyhow::anyhow!(
-                "origin GET {url_log} body is over its {max_bytes}-byte cap; re-run `decdn \
-                 origin import` for the object"
-            ))
-        };
-        if resp.content_length().is_some_and(|len| len > max_bytes) {
-            return Err(oversize());
-        }
-        match self
-            .collect_capped(resp, max_bytes, url_log.clone())
-            .await?
-        {
-            Some(bytes) => Ok(Some(bytes)),
-            None => Err(oversize()),
-        }
-    }
-
     /// GET `url` with a `Range` header and buffer the partial body. `Ok(None)`
     /// when the object is missing ([`Self::missing_or_fault`]). Any other
     /// answer that is not a `206` of exactly `want` bytes — a `200` whole-blob
@@ -602,8 +505,8 @@ impl HttpOrigin {
     /// Drain `resp`'s body into `Bytes`, aborting (returning `Ok(None)`) the
     /// moment the cumulative size exceeds `max_bytes`. Per-chunk idle timeout
     /// bounds a slow-trickle origin. Transport errors mid-body surface as
-    /// `Transient`. Every read buffers: the outboard is `O(blob/256)`, the
-    /// size proof is a few KiB and a data window is at most one
+    /// `Transient`. Every read buffers: the outboard span of a `.meta` is
+    /// `O(blob/256)` and a data window is at most one
     /// [`crate::RANGE_PULL_WINDOW_BYTES`].
     async fn collect_capped(
         &self,

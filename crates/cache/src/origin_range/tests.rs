@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::error::OriginPullError;
-use crate::origin::OutboardFetch;
 use crate::range_pull::align_range;
 use std::assert_matches;
 
@@ -28,7 +27,7 @@ fn window_spans_of_the_empty_blob_is_one_empty_span() {
     assert_eq!(WindowSpans::new(&aligned).collect::<Vec<_>>(), vec![(0, 0)]);
 }
 
-/// Serves `data` by range and an empty outboard, counting data reads.
+/// Serves `data` by range at every key, counting reads.
 #[derive(Debug)]
 struct MemOrigin {
     data: Bytes,
@@ -40,17 +39,17 @@ impl Origin for MemOrigin {
         OriginKind::Http
     }
 
-    fn fetch_outboard(
+    fn read_prefix(
         &self,
-        _hash: Hash,
-        _outboard_max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OutboardFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async { Ok(OutboardFetch::Found(Bytes::new())) })
+        _key: &str,
+        _max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
     }
 
-    fn fetch_range_data(
+    fn read_range(
         &self,
-        _hash: Hash,
+        _key: &str,
         req: OriginRangeRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
@@ -77,6 +76,7 @@ async fn window_reader_reads_across_windows_and_fetches_each_once() {
     let cursor = OriginRangeCursor::open(
         Arc::clone(&origin) as Arc<dyn Origin>,
         hash,
+        "blob".to_owned(),
         &aligned,
         Bytes::new(),
         None,

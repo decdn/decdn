@@ -3,7 +3,7 @@ use std::pin::Pin;
 
 use alloy::signers::local::PrivateKeySigner;
 use bytes::Bytes;
-use decdn_cache::{Origin, OriginKind, OriginPullError};
+use decdn_cache::{Origin, OriginKind, OriginPullError, OriginRangeFetch, OriginRangeRequest};
 use decdn_protocol::MIN_ATTESTATION_TTL_SEC;
 
 use super::*;
@@ -25,24 +25,28 @@ fn blob_hash() -> [u8; 32] {
 }
 
 /// An origin backend that holds exactly its payload: it enumerates its hash and
-/// serves its verifying `{H}.sizeproof`.
+/// serves its verifying `.meta`.
 #[derive(Debug)]
 struct Holds(&'static [u8]);
 
 impl Origin for Holds {
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        hash: Hash,
+        key: &str,
+        max: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
-        let object = (hash == Hash::new(self.0)).then(|| {
-            let size = u64::try_from(self.0.len()).unwrap();
-            Bytes::from(
-                decdn_bao_range::encode_outboard(self.0, size)
-                    .unwrap()
-                    .size_proof_object(),
-            )
-        });
+        let meta = decdn_cache::test_util::meta_object(self.0, &["blob"]).unwrap();
+        let object =
+            (key == meta.key).then(|| decdn_cache::test_util::object_prefix(&meta.bytes, max));
         Box::pin(async move { Ok(object) })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(OriginRangeFetch::NotFound) })
     }
 
     fn enumerate(
@@ -62,9 +66,10 @@ async fn refresher(
     backend: Vec<Arc<dyn Origin>>,
 ) -> (Refresher, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let cache = decdn_cache::CacheEngine::open(dir.path(), backend, 1)
-        .await
-        .unwrap();
+    let cache =
+        decdn_cache::CacheEngine::open(dir.path(), decdn_cache::test_util::roots(backend), 1)
+            .await
+            .unwrap();
     (
         Refresher {
             attestations: Arc::new(Attestations::in_memory(verifier(), origin)),

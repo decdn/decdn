@@ -1,5 +1,5 @@
 //! Live-origin presence memo (#1130 pt3): a bounded, TTL'd cache of origin
-//! existence answers, each read from an origin's `{H}.sizeproof`, so a
+//! existence answers, each read from an origin root's `.meta` header, so a
 //! per-request origin existence check does not hammer the backend.
 //!
 //! `rescan_origins` (#1130) builds the zero-I/O `origin_held` index from
@@ -9,9 +9,13 @@
 //! directly (`CacheEngine::origin_presence`): it caches BOTH a positive answer
 //! (`Present(size)`) under a long positive TTL and a negative one (`Absent`)
 //! under a short negative TTL, so a flood of random-hash probes turns into at
-//! most one origin read per hash per TTL window rather than one per probe,
+//! most one origin read per key per TTL window rather than one per probe,
 //! while a stale `Absent` cannot hide newly-available own content for more
 //! than the short negative window.
+//!
+//! The memo is generic over its key and its answer: the engine keys presence
+//! answers by `(hash, namespace)` and each root's parsed `.meta` header by
+//! `(hash, root)`, both under the same policy.
 //!
 //! The memo is deliberately a plain data structure with an injected clock
 //! (`now: Instant`) so its expiry and capacity behaviour are unit-testable
@@ -60,11 +64,11 @@ pub enum Presence {
     /// The origin holds the blob; carries the total byte size for the probe's
     /// `total_bytes`.
     Present(u64),
-    /// No configured origin holds the blob (a `{H}.sizeproof` 404, or no
-    /// origin — an authoritative "don't advertise").
+    /// No configured origin holds the blob (a `.meta` 404, or no origin: an
+    /// authoritative "don't advertise").
     Absent,
     /// The probe could not get an authoritative answer: a transport error or
-    /// a timeout, or a size proof that does not verify. Distinct from `Absent` on purpose — a
+    /// a timeout, or a `.meta` that does not parse or verify. Distinct from `Absent` on purpose: a
     /// caller that would otherwise sign an authoritative `NotFound` must not
     /// do so on a fault, and a fault is worth memoising under its own TTL so
     /// a failing origin is not re-probed on every request for its namespace.
@@ -82,10 +86,24 @@ impl Presence {
     }
 }
 
-/// Bounded, lazily-expiring memo of origin-probe answers.
+/// An answer an [`OriginProbeMemo`] holds. Its class picks the TTL it stands
+/// for.
+pub trait MemoAnswer: Clone {
+    /// The presence class of this answer. Only the variant counts: a
+    /// `Present` answer of any size takes the positive TTL.
+    fn class(&self) -> Presence;
+}
+
+impl MemoAnswer for Presence {
+    fn class(&self) -> Presence {
+        *self
+    }
+}
+
+/// Bounded, lazily-expiring memo of origin-probe answers, keyed by `K`.
 #[derive(Debug)]
-pub struct OriginProbeMemo {
-    entries: HashMap<Hash, Entry>,
+pub struct OriginProbeMemo<K = Hash, V = Presence> {
+    entries: HashMap<K, Entry<V>>,
     positive_ttl: Duration,
     negative_ttl: Duration,
     fault_ttl: Duration,
@@ -93,9 +111,9 @@ pub struct OriginProbeMemo {
     capacity: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Entry {
-    presence: Presence,
+#[derive(Debug, Clone)]
+struct Entry<V> {
+    answer: V,
     /// Instant at which this entry stops being valid.
     expires_at: Instant,
 }
@@ -138,7 +156,11 @@ impl Default for OriginProbePolicy {
     }
 }
 
-impl OriginProbeMemo {
+impl<K, V> OriginProbeMemo<K, V>
+where
+    K: Eq + std::hash::Hash + Copy,
+    V: MemoAnswer,
+{
     /// A memo under `policy`. A `capacity` of 0 is treated as 1 so the map can
     /// always hold the entry it just resolved.
     #[must_use]
@@ -165,38 +187,34 @@ impl OriginProbeMemo {
         self.timeout
     }
 
-    /// A live (non-expired) memoised answer for `hash`, or `None` on a miss.
+    /// A live (non-expired) memoised answer for `key`, or `None` on a miss.
     /// Expired entries are swept in passing so a stale answer is never returned
     /// and the map does not accrete dead entries on the read path.
-    pub fn get(&mut self, hash: Hash, now: Instant) -> Option<Presence> {
-        match self.entries.get(&hash) {
-            Some(entry) if entry.expires_at > now => Some(entry.presence),
+    pub fn get(&mut self, key: K, now: Instant) -> Option<V> {
+        match self.entries.get(&key) {
+            Some(entry) if entry.expires_at > now => Some(entry.answer.clone()),
             Some(_) => {
-                self.entries.remove(&hash);
+                self.entries.remove(&key);
                 None
             }
             None => None,
         }
     }
 
-    /// Record `presence` for `hash`, valid for one TTL from `now`. Enforces the
+    /// Record `answer` for `key`, valid for one TTL from `now`. Enforces the
     /// capacity bound: expired entries are swept first, and if the map is still
     /// at capacity one arbitrary live entry is dropped to make room, so the memo
-    /// can never exceed `capacity` distinct hashes regardless of probe volume.
-    pub fn insert(&mut self, hash: Hash, presence: Presence, now: Instant) {
-        let ttl = match presence {
+    /// can never exceed `capacity` distinct keys regardless of probe volume.
+    pub fn insert(&mut self, key: K, answer: V, now: Instant) {
+        let ttl = match answer.class() {
             Presence::Present(_) => self.positive_ttl,
             Presence::Absent => self.negative_ttl,
             Presence::Fault => self.fault_ttl,
         };
         let expires_at = now + ttl;
         // Refreshing an existing key never grows the map.
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(hash)
-        {
-            occupied.insert(Entry {
-                presence,
-                expires_at,
-            });
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(key) {
+            occupied.insert(Entry { answer, expires_at });
             return;
         }
         if self.entries.len() >= self.capacity {
@@ -210,13 +228,12 @@ impl OriginProbeMemo {
                 self.entries.remove(&victim);
             }
         }
-        self.entries.insert(
-            hash,
-            Entry {
-                presence,
-                expires_at,
-            },
-        );
+        self.entries.insert(key, Entry { answer, expires_at });
+    }
+
+    /// Drop every entry whose key matches `pred`.
+    pub fn forget(&mut self, pred: impl Fn(&K) -> bool) {
+        self.entries.retain(|k, _| !pred(k));
     }
 
     /// Drop every entry whose TTL has passed.
@@ -237,7 +254,11 @@ impl OriginProbeMemo {
     }
 }
 
-impl Default for OriginProbeMemo {
+impl<K, V> Default for OriginProbeMemo<K, V>
+where
+    K: Eq + std::hash::Hash + Copy,
+    V: MemoAnswer,
+{
     fn default() -> Self {
         Self::new(OriginProbePolicy::default())
     }

@@ -579,7 +579,10 @@ pub(crate) async fn holder_snapshot(
                     hashes.insert(hash);
                     continue;
                 }
-                match cache.origin_presence(hash).await {
+                match cache
+                    .origin_presence(hash, decdn_cache::ANY_NAMESPACE)
+                    .await
+                {
                     decdn_cache::OriginPresence::Present(_) => {
                         hashes.insert(hash);
                     }
@@ -1331,7 +1334,10 @@ async fn attestation_for(
         && attestations.can_attest_own()
         && matches!(
             cache
-                .origin_presence(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
+                .origin_presence(
+                    iroh_blobs::Hash::from_bytes(*hash.as_bytes()),
+                    decdn_cache::ANY_NAMESPACE,
+                )
                 .await,
             decdn_cache::OriginPresence::Present(_)
         )
