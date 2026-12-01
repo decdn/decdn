@@ -827,7 +827,7 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
             "[cache.origin]\n\
              kind = \"http\"\n\
              url = \"{url}\"\n\
-             namespaces = [1]                         # MUST-EDIT: the namespace ids this origin serves\n"
+             namespaces = []                          # MUST-EDIT: list the namespace ids this root serves\n"
         ),
         OriginSpec::Fs(path) => {
             let path = path
@@ -837,7 +837,7 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
                 "[cache.origin]\n\
                  kind = \"fs\"\n\
                  path = {}\n\
-                 namespaces = [1]                         # MUST-EDIT: the namespace ids this origin serves\n",
+                 namespaces = []                          # MUST-EDIT: list the namespace ids this root serves\n",
                 toml_basic_string(path)?
             )
         }
@@ -858,7 +858,7 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
                  kind = \"s3\"\n\
                  {bucket_line}\n\
                  region = \"us-east-1\"                      # required even with a custom endpoint_url (SigV4 signing)\n\
-                 namespaces = [1]                           # MUST-EDIT: the namespace ids this origin serves\n\
+                 namespaces = []                            # MUST-EDIT: list the namespace ids this root serves\n\
                  # endpoint_url = \"https://<accountid>.r2.cloudflarestorage.com\"  # for R2/B2/MinIO; omit for AWS\n\
                  # path_style = true                         # required true for MinIO\n\
                  # prefix = \"blobs/\"                         # optional key prefix; keys are {{prefix}}<path> and {{prefix}}.decdn/<hh>/<hash>.meta\n\
@@ -1027,7 +1027,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # kind = "http"
 # url = "https://origin.example/"
 # namespaces = [1]                         # REQUIRED on every origin: the namespace ids this origin serves (positive integers)
-# — or a local filesystem origin rooted at {path}:
+# Or a local filesystem origin rooted at {path}:
 # [cache.origin]
 # kind = "fs"
 # path = "/var/lib/decdn/origin"

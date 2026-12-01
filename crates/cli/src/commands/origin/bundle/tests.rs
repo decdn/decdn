@@ -274,3 +274,11 @@ async fn bundle_errors_when_a_subdirectory_cannot_be_read() {
     assert!(!root.join("rel/.decdn-bundle").exists());
     assert_eq!(sibling.unwrap().entries, 1);
 }
+
+#[test]
+fn serve_hint_names_the_index_command_for_the_root() {
+    assert_eq!(
+        serve_hint("s3://bkt/site"),
+        "run `decdn origin index s3://bkt/site` to serve it"
+    );
+}

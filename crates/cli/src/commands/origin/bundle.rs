@@ -61,8 +61,15 @@ pub(crate) async fn origin_bundle(args: &OriginBundleArgs) -> anyhow::Result<()>
         );
     } else {
         println!("{}", outcome.uri);
+        eprintln!("{}", serve_hint(&args.root));
     }
     Ok(())
+}
+
+/// The stderr line after a human-mode bundle: nodes serve the manifest once
+/// the root is indexed.
+pub(crate) fn serve_hint(root: &str) -> String {
+    format!("run `decdn origin index {root}` to serve it")
 }
 
 /// Writes the manifest of `folder` under `store`.

@@ -442,6 +442,35 @@ fn render_s3_origin_config_places_bucket() {
     }
 }
 
+/// Every `--origin` block writes an empty `namespaces` list with a MUST-EDIT
+/// note, so `config check` refuses the file until the operator lists the
+/// namespace ids the root serves.
+#[test]
+fn render_origin_config_leaves_namespaces_for_the_operator() {
+    for flag in ["https://origin.example/", "file:///var/lib/decdn", "s3"] {
+        let spec = parse_origin_spec(flag).expect("valid origin");
+        let rendered = render_config(None, &Role::Origin(spec)).expect("render");
+        assert!(
+            rendered.contains(
+                "namespaces = []                          # MUST-EDIT: list the namespace ids this root serves"
+            ) || rendered.contains(
+                "namespaces = []                            # MUST-EDIT: list the namespace ids this root serves"
+            ),
+            "--origin {flag}:\n{rendered}"
+        );
+        let cfg: config::FileConfig = toml::from_str(&rendered).expect("must parse as FileConfig");
+        let namespaces = match cfg.cache.expect("[cache] present").origin {
+            Some(
+                config::types::OriginConfig::Http { namespaces, .. }
+                | config::types::OriginConfig::Fs { namespaces, .. },
+            ) => namespaces,
+            Some(config::types::OriginConfig::S3(s3)) => s3.namespaces,
+            None => panic!("--origin {flag} wrote no origin"),
+        };
+        assert!(namespaces.is_empty(), "--origin {flag}: {namespaces:?}");
+    }
+}
+
 /// The `--origin` spellings the parser must refuse, each with the reason
 /// the error names: a remote-host file URL, an s3 URL with a key prefix
 /// (the commented `prefix` key owns that), a bucket failing the shared
