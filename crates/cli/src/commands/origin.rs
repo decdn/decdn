@@ -29,10 +29,15 @@ use decdn_client::bundle::BundleManifest;
 use decdn_common::cli::{OriginArgs, OriginCommand, OriginImportArgs};
 use serde::Serialize;
 
+mod index;
+#[cfg(test)]
 #[allow(
-    dead_code,
-    reason = "the origin index and bundle commands call this client"
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
 )]
+mod s3_stub;
 mod store;
 
 use super::manifest::{
@@ -45,6 +50,7 @@ use super::manifest::{
 pub async fn origin_dispatch(args: &OriginArgs) -> anyhow::Result<()> {
     match &args.cmd {
         OriginCommand::Import(import_args) => origin_import(import_args).await,
+        OriginCommand::Index(index_args) => index::origin_index(index_args).await,
     }
 }
 

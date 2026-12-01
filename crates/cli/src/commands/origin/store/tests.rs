@@ -1,17 +1,12 @@
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
 use decdn_bao_range::{Version, meta_key};
-use http_body_util::{BodyExt as _, Full};
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use rusty_s3::Credentials;
 
 use super::*;
+use crate::commands::origin::s3_stub::{
+    Handler, list_xml, percent_decode, respond, s3_store, serve,
+};
 
 const HASH_HEX: &str = "ab00000000000000000000000000000000000000000000000000000000000001";
 
@@ -212,113 +207,6 @@ async fn fs_reader_streams_the_file() {
     assert_eq!(out, b"hello");
 }
 
-/// One request the stub server saw.
-#[derive(Debug, Clone)]
-struct Seen {
-    method: String,
-    path: String,
-    query: String,
-    range: Option<String>,
-    body: Vec<u8>,
-}
-
-type Handler = Arc<dyn Fn(&Seen) -> Response<Full<Bytes>> + Send + Sync>;
-
-/// Serve `handler` on a loopback port. Returns the endpoint and the requests seen.
-async fn serve(handler: Handler) -> (url::Url, Arc<Mutex<Vec<Seen>>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let log: Arc<Mutex<Vec<Seen>>> = Arc::default();
-    let seen_log = Arc::clone(&log);
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let handler = Arc::clone(&handler);
-            let log = Arc::clone(&seen_log);
-            tokio::spawn(async move {
-                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let handler = Arc::clone(&handler);
-                    let log = Arc::clone(&log);
-                    async move {
-                        let (parts, body) = req.into_parts();
-                        let body = body
-                            .collect()
-                            .await
-                            .map(http_body_util::Collected::to_bytes)
-                            .unwrap_or_default();
-                        let seen = Seen {
-                            method: parts.method.to_string(),
-                            path: parts.uri.path().to_owned(),
-                            query: parts.uri.query().unwrap_or_default().to_owned(),
-                            range: parts
-                                .headers
-                                .get("range")
-                                .and_then(|v| v.to_str().ok())
-                                .map(str::to_owned),
-                            body: body.to_vec(),
-                        };
-                        let response = handler(&seen);
-                        log.lock().unwrap().push(seen);
-                        Ok::<_, Infallible>(response)
-                    }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-    (url::Url::parse(&format!("http://{addr}")).unwrap(), log)
-}
-
-fn respond(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(StatusCode::from_u16(status).unwrap())
-        .body(Full::new(body.into()))
-        .unwrap()
-}
-
-fn s3_store(endpoint: url::Url, prefix: &str, token: Option<&str>) -> OriginStore {
-    let opts = S3Opts {
-        region: "us-east-1".into(),
-        endpoint: Some(endpoint),
-        path_style: true,
-    };
-    let creds = match token {
-        Some(t) => Credentials::new_with_token("test-key", "test-secret", t),
-        None => Credentials::new("test-key", "test-secret"),
-    };
-    OriginStore::S3(S3Store::new("bkt", prefix, &opts, creds).unwrap())
-}
-
-fn list_xml(token: Option<&str>, entries: &[(&str, &str, u64)]) -> String {
-    let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-         <Name>bkt</Name><Prefix>pre/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>",
-    );
-    xml.push_str(if token.is_some() {
-        "<IsTruncated>true</IsTruncated>"
-    } else {
-        "<IsTruncated>false</IsTruncated>"
-    });
-    if let Some(t) = token {
-        write!(xml, "<NextContinuationToken>{t}</NextContinuationToken>").unwrap();
-    }
-    for (key, etag, size) in entries {
-        write!(
-            xml,
-            "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>\
-             <ETag>{etag}</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
-        )
-        .unwrap();
-    }
-    xml.push_str("</ListBucketResult>");
-    xml
-}
-
 #[tokio::test]
 async fn s3_list_pages_and_strips_etag_quotes() {
     let handler: Handler = Arc::new(|seen| {
@@ -498,23 +386,6 @@ async fn fs_put_writes_world_readable_files() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o644);
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3).unwrap()).unwrap();
-            out.push(u8::from_str_radix(hex, 16).unwrap());
-            i += 3;
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap()
 }
 
 #[tokio::test]

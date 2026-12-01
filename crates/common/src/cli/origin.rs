@@ -35,6 +35,36 @@ pub enum OriginCommand {
     /// instead) and itself imported, so the whole tree is retrievable by one
     /// bundle hash.
     Import(OriginImportArgs),
+    /// Index the files under an origin root in place: write one
+    /// `.decdn/{hh}/{H}.meta` per distinct content, naming every path that
+    /// holds it. A rerun hashes only added and modified files and writes
+    /// nothing when the tree is unchanged.
+    Index(OriginIndexArgs),
+}
+
+/// `decdn origin index`: write the `.decdn/` index of a directory or S3 bucket.
+#[derive(Args, Debug)]
+pub struct OriginIndexArgs {
+    /// The origin root: a local directory or `s3://bucket[/prefix]`. S3
+    /// credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+    /// `AWS_SESSION_TOKEN`; `AWS_REGION` and `AWS_ENDPOINT_URL` pick the endpoint.
+    #[arg(value_name = "ROOT")]
+    pub root: String,
+
+    /// Print one JSON object instead of the human report. Shape:
+    /// `{"root":"<root>","added":[{"path":"<p>","uri":"decdn:<hex>"}],"modified":[{"path":"<p>","uri":"decdn:<hex>"}],"removed":["<p>"],"unchanged":<n>}`.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Hash added and modified files and report the result, but write and
+    /// delete nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Address an S3 bucket in the URL path instead of the host name, as
+    /// most self-hosted S3 servers need.
+    #[arg(long)]
+    pub s3_path_style: bool,
 }
 
 /// `decdn origin import` — seed a cache origin store from a local file or tree.

@@ -42,7 +42,7 @@ pub use node::{
     ReceiveSweepsArgs, RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs,
     SweepArgs, TopArgs, UnbondArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
 };
-pub use origin::{OriginArgs, OriginCommand, OriginImportArgs};
+pub use origin::{OriginArgs, OriginCommand, OriginImportArgs, OriginIndexArgs};
 pub use pool::{
     PoolArgs, PoolAssignArgs, PoolChainArgs, PoolCloseArgs, PoolCommand, PoolListArgs,
     PoolOpenArgs, PoolReclaimArgs, PoolTopUpArgs,

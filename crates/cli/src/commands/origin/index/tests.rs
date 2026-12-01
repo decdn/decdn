@@ -1,0 +1,407 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use decdn_bao_range::{MetaHeader, encode_outboard, meta_key};
+
+use super::*;
+use crate::commands::origin::s3_stub::{Objects, bucket_handler, s3_store, serve};
+use crate::commands::origin::store::FsStore;
+
+fn fs_store(dir: &Path) -> OriginStore {
+    OriginStore::Fs(FsStore::new(dir.to_path_buf()))
+}
+
+fn write(root: &Path, rel: &str, data: &[u8]) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, data).unwrap();
+}
+
+/// Rewrites `rel` and moves its mtime forward, so the fingerprint changes even
+/// on a coarse clock.
+fn rewrite(root: &Path, rel: &str, data: &[u8]) {
+    write(root, rel, data);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(rel))
+        .unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+}
+
+fn hex_of(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+fn uri_of(data: &[u8]) -> String {
+    format!("decdn:{}", hex_of(data))
+}
+
+/// Every `.meta` file under `root`, sorted.
+fn meta_files(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join(".decdn");
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_type().is_file())
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    out.sort();
+    out
+}
+
+/// The parsed header of `data`'s `.meta` and the bytes behind it.
+fn read_meta(root: &Path, data: &[u8]) -> (MetaHeader, Vec<u8>) {
+    let bytes = std::fs::read(root.join(meta_key(&hex_of(data)))).unwrap();
+    let (header, len) = MetaHeader::parse(&bytes).unwrap();
+    (header, bytes.get(len..).unwrap().to_vec())
+}
+
+fn source_paths(header: &MetaHeader) -> Vec<&str> {
+    header.sources.iter().map(|s| s.path.as_str()).collect()
+}
+
+fn outboard_of(data: &[u8]) -> Vec<u8> {
+    encode_outboard(data, data.len() as u64).unwrap().outboard
+}
+
+fn paths(entries: &[Indexed]) -> Vec<&str> {
+    entries.iter().map(|e| e.path.as_str()).collect()
+}
+
+#[tokio::test]
+async fn index_writes_meta_for_each_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    write(root, "sub/b.bin", b"beta");
+
+    let report = run_index(&fs_store(root), false).await.unwrap();
+    assert_eq!(paths(&report.added), ["a.bin", "sub/b.bin"]);
+    assert_eq!(report.added.first().unwrap().uri, uri_of(b"alpha"));
+    assert_eq!(meta_files(root).len(), 2);
+
+    for (rel, data) in [("a.bin", &b"alpha"[..]), ("sub/b.bin", &b"beta"[..])] {
+        let (header, outboard) = read_meta(root, data);
+        assert_eq!(source_paths(&header), [rel]);
+        assert_eq!(header.size, data.len() as u64);
+        assert_eq!(outboard, outboard_of(data));
+        assert!(decdn_bao_range::verify_size_proof(
+            *blake3::hash(data).as_bytes(),
+            header.size,
+            &header.size_proof
+        ));
+    }
+}
+
+#[tokio::test]
+async fn duplicates_share_one_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a/x", b"same bytes");
+    write(root, "b/x", b"same bytes");
+
+    let report = run_index(&fs_store(root), false).await.unwrap();
+    assert_eq!(paths(&report.added), ["a/x", "b/x"]);
+    assert_eq!(meta_files(root).len(), 1);
+    let (header, _) = read_meta(root, b"same bytes");
+    assert_eq!(source_paths(&header), ["a/x", "b/x"]);
+}
+
+#[tokio::test]
+async fn rerun_writes_nothing_on_fs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    write(root, "b/x", b"dup");
+    write(root, "c/x", b"dup");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    // Push every `.meta` mtime into the past: any rewrite moves it to now.
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let metas = meta_files(root);
+    for m in &metas {
+        let f = std::fs::OpenOptions::new().write(true).open(m).unwrap();
+        f.set_modified(past).unwrap();
+    }
+
+    let report = run_index(&store, false).await.unwrap();
+    assert!(report.added.is_empty(), "{:?}", report.added);
+    assert!(report.modified.is_empty());
+    assert!(report.removed.is_empty());
+    assert_eq!(report.unchanged, 3);
+    assert_eq!(meta_files(root), metas);
+    for m in &metas {
+        assert_eq!(std::fs::metadata(m).unwrap().modified().unwrap(), past);
+    }
+}
+
+#[tokio::test]
+async fn rerun_writes_nothing_on_s3() {
+    let objects: Objects = Arc::default();
+    {
+        let mut map = objects.lock().unwrap();
+        for (key, data) in [
+            ("pre/a.bin", &b"alpha"[..]),
+            ("pre/d/x", b"dup"),
+            ("pre/e/x", b"dup"),
+        ] {
+            map.insert(key.into(), (format!("seed-{key}"), data.to_vec()));
+        }
+    }
+    let (endpoint, log) = serve(bucket_handler(Arc::clone(&objects))).await;
+    let store = s3_store(endpoint, "pre/", None);
+
+    let first = run_index(&store, false).await.unwrap();
+    assert_eq!(paths(&first.added), ["a.bin", "d/x", "e/x"]);
+    let metas: Vec<String> = objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("pre/.decdn/"))
+        .cloned()
+        .collect();
+    assert_eq!(metas.len(), 2);
+
+    let before = log.lock().unwrap().len();
+    let second = run_index(&store, false).await.unwrap();
+    assert_eq!(second.unchanged, 3);
+    assert!(second.added.is_empty() && second.modified.is_empty() && second.removed.is_empty());
+    let writes: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before)
+        .filter(|s| s.method == "PUT" || s.method == "DELETE")
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
+#[tokio::test]
+async fn modified_moves_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a/x", b"old bytes");
+    write(root, "b/y", b"other");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    rewrite(root, "a/x", b"new bytes");
+    let report = run_index(&store, false).await.unwrap();
+    assert!(report.added.is_empty());
+    assert_eq!(paths(&report.modified), ["a/x"]);
+    assert_eq!(report.modified.first().unwrap().uri, uri_of(b"new bytes"));
+    assert_eq!(report.unchanged, 1);
+
+    let (header, outboard) = read_meta(root, b"new bytes");
+    assert_eq!(source_paths(&header), ["a/x"]);
+    assert_eq!(outboard, outboard_of(b"new bytes"));
+    assert!(!root.join(meta_key(&hex_of(b"old bytes"))).exists());
+    assert_eq!(meta_files(root).len(), 2);
+}
+
+#[tokio::test]
+async fn touched_file_keeps_its_meta_with_a_new_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"stable");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+    let (before, _) = read_meta(root, b"stable");
+
+    rewrite(root, "a.bin", b"stable");
+    let report = run_index(&store, false).await.unwrap();
+    assert_eq!(paths(&report.modified), ["a.bin"]);
+    let (after, outboard) = read_meta(root, b"stable");
+    assert_eq!(source_paths(&after), ["a.bin"]);
+    assert_ne!(before.sources, after.sources);
+    assert_eq!(outboard, outboard_of(b"stable"));
+}
+
+#[tokio::test]
+async fn removed_drops_meta_when_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    write(root, "b.bin", b"beta");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    std::fs::remove_file(root.join("a.bin")).unwrap();
+    let report = run_index(&store, false).await.unwrap();
+    assert_eq!(report.removed, [SourcePath::new("a.bin").unwrap()]);
+    assert_eq!(report.unchanged, 1);
+    assert!(!root.join(meta_key(&hex_of(b"alpha"))).exists());
+    assert_eq!(meta_files(root).len(), 1);
+}
+
+#[tokio::test]
+async fn removed_keeps_meta_with_other_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data = vec![7u8; 40_000];
+    write(root, "a/x", &data);
+    write(root, "b/x", &data);
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    std::fs::remove_file(root.join("b/x")).unwrap();
+    let report = run_index(&store, false).await.unwrap();
+    assert_eq!(report.removed, [SourcePath::new("b/x").unwrap()]);
+    let (header, outboard) = read_meta(root, &data);
+    assert_eq!(source_paths(&header), ["a/x"]);
+    assert_eq!(outboard, outboard_of(&data));
+}
+
+#[tokio::test]
+async fn dry_run_writes_nothing_and_prints_uris() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    write(root, "sub/b.bin", b"beta");
+
+    let report = run_index(&fs_store(root), true).await.unwrap();
+    assert!(!root.join(".decdn").exists());
+    let text = render_human(&report, true);
+    assert!(
+        text.contains(&format!("{}  a.bin", uri_of(b"alpha"))),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{}  sub/b.bin", uri_of(b"beta"))),
+        "{text}"
+    );
+    assert!(text.contains("added 2"), "{text}");
+
+    // A dry run over an indexed tree deletes nothing either.
+    run_index(&fs_store(root), false).await.unwrap();
+    std::fs::remove_file(root.join("a.bin")).unwrap();
+    let report = run_index(&fs_store(root), true).await.unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(root.join(meta_key(&hex_of(b"alpha"))).exists());
+}
+
+#[tokio::test]
+async fn json_report_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "keep.bin", b"keep");
+    write(root, "mod.bin", b"v1");
+    write(root, "gone.bin", b"gone");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    rewrite(root, "mod.bin", b"v2");
+    std::fs::remove_file(root.join("gone.bin")).unwrap();
+    write(root, "new.bin", b"new");
+    let report = run_index(&store, false).await.unwrap();
+    let json = render_json("ROOT", &report);
+
+    let obj = json.as_object().unwrap();
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["added", "modified", "removed", "root", "unchanged"]);
+    assert_eq!(json["root"], "ROOT");
+    assert_eq!(
+        json["added"],
+        serde_json::json!([{"path": "new.bin", "uri": uri_of(b"new")}])
+    );
+    assert_eq!(
+        json["modified"],
+        serde_json::json!([{"path": "mod.bin", "uri": uri_of(b"v2")}])
+    );
+    assert_eq!(json["removed"], serde_json::json!(["gone.bin"]));
+    assert_eq!(json["unchanged"], 1);
+}
+
+#[tokio::test]
+async fn unparseable_meta_is_rewritten_or_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    // A broken `.meta` for a file that exists, and one for content that does not.
+    write(root, &meta_key(&hex_of(b"alpha")), b"garbage");
+    write(root, &meta_key(&hex_of(b"orphan")), b"garbage");
+
+    let report = run_index(&fs_store(root), false).await.unwrap();
+    assert_eq!(paths(&report.added), ["a.bin"]);
+    assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+    let (header, _) = read_meta(root, b"alpha");
+    assert_eq!(source_paths(&header), ["a.bin"]);
+    assert!(!root.join(meta_key(&hex_of(b"orphan"))).exists());
+}
+
+#[tokio::test]
+async fn sources_beyond_sixteen_are_left_out_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for i in 0..17 {
+        write(root, &format!("copy{i:02}.bin"), b"popular");
+    }
+    let store = fs_store(root);
+    let report = run_index(&store, false).await.unwrap();
+    let (header, _) = read_meta(root, b"popular");
+    assert_eq!(header.sources.len(), 16);
+    assert!(!source_paths(&header).contains(&"copy16.bin"));
+    assert!(
+        report.warnings.iter().any(|w| w.contains("copy16.bin")),
+        "{:?}",
+        report.warnings
+    );
+
+    let meta = root.join(meta_key(&hex_of(b"popular")));
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&meta)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    run_index(&store, false).await.unwrap();
+    assert_eq!(std::fs::metadata(&meta).unwrap().modified().unwrap(), past);
+}
+
+#[tokio::test]
+async fn scan_meta_maps_each_source_to_its_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a/x", b"dup");
+    write(root, "b/x", b"dup");
+    write(root, "c.bin", b"single");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    let listed = store.list_objects().await.unwrap().objects;
+    let map = scan_meta(&store).await.unwrap();
+    assert_eq!(map.len(), 3);
+    for object in listed {
+        let (hash, fp) = map.get(&object.path).unwrap();
+        let data = std::fs::read(root.join(object.path.as_str())).unwrap();
+        assert_eq!(hash, blake3::hash(&data).as_bytes());
+        assert_eq!(*fp, object.fingerprint);
+    }
+}
+
+#[test]
+fn human_report_ends_with_a_summary() {
+    let report = IndexReport {
+        added: vec![Indexed {
+            path: SourcePath::new("a.bin").unwrap(),
+            uri: "decdn:00".into(),
+        }],
+        removed: vec![SourcePath::new("gone").unwrap()],
+        unchanged: 4,
+        ..IndexReport::default()
+    };
+    let text = render_human(&report, false);
+    assert_eq!(
+        text,
+        "decdn:00  a.bin\nadded 1, modified 0, removed 1, unchanged 4\n"
+    );
+}
