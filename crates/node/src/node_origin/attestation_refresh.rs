@@ -5,15 +5,19 @@
 //! for it, and an attestation expires. From half its lifetime on, plus a
 //! per-hash jitter of up to a quarter of the lifetime
 //! ([`crate::attestations::Attestations::refresh_due`]), the node replaces it
-//! with a fresher one in the same namespace, trying each source in turn:
+//! with a fresher one, trying each source in turn:
 //!
 //! 1. **Self.** Its operator may attest in the namespace and an origin root
-//!    listing the namespace holds the hash: it signs a fresh one. A namespace
-//!    no root lists any more is not re-signed, so its attestation expires.
+//!    listing the namespace holds the hash: it signs a fresh one in every
+//!    namespace whose roots hold the hash. A seated origin thus keeps one
+//!    attestation per namespace. A namespace no root lists any more is not
+//!    re-signed, so its attestation expires.
 //! 2. **DHT.** The freshest valid attestation in the DHT records for the hash,
-//!    when it is in the namespace and still short of its own half-life. Every
-//!    holder of a popular hash refreshes from the others this way, so the
-//!    origin signs about once per hash per half-life, not once per holder.
+//!    in any namespace, when it is still short of its own half-life. One in
+//!    another namespace replaces the due entry, so a relay converges on the
+//!    one attestation its peers publish. Every holder of a popular hash
+//!    refreshes from the others this way, so the origin signs about once per
+//!    hash per half-life, not once per holder.
 //! 3. **Origin.** A voucher-less discovery open to a seated origin of the
 //!    attestation's namespace: the attesting origin first, then the
 //!    namespace's origin directory. The node keeps the attestation the served
@@ -200,18 +204,19 @@ impl Refresher {
             || !matches!(self.cache.coverage(hash).await, Ok(coverage) if coverage.is_empty())
     }
 
-    /// Find and keep an attestation in `due`'s namespace that expires after
-    /// `due`'s, and say where it came from.
+    /// Find and keep an attestation that expires after `due`'s, and say where
+    /// it came from. The self source signs in every namespace whose roots
+    /// hold the hash and judges `due` by its own namespace's entry.
     async fn fresher(&self, due: &RefreshDue) -> Option<Source> {
+        let hash = Hash::from_bytes(due.hash);
         if self.attestations.may_attest_own_in(due.namespace)
             && matches!(
-                self.cache
-                    .origin_presence(Hash::from_bytes(due.hash), due.namespace)
-                    .await,
+                self.cache.origin_presence(hash, due.namespace).await,
                 decdn_cache::OriginPresence::Present(_)
             )
         {
-            self.attestations.attest_own(due.hash, &[due.namespace]);
+            let holding = self.cache.origin_namespaces_holding(hash).await;
+            self.attestations.attest_own(due.hash, &holding);
             if expires_after(
                 self.attestations.held(&due.hash, due.namespace).as_ref(),
                 due,
@@ -256,17 +261,34 @@ fn expires_after(fresh: Option<&decdn_protocol::OriginAttestation>, due: &Refres
     })
 }
 
-/// Keep the freshest valid attestation the DHT records for `due.hash` carry,
-/// when it is in `due`'s namespace, expires after `due`'s, and is still short
-/// of its own half-life.
+/// Refresh `due` from the freshest valid attestation the DHT records for
+/// `due.hash` carry ([`adopt_from_dht`]).
 async fn from_dht(deps: &NodeOriginDeps, due: &RefreshDue) -> bool {
-    freshest_in_dht(deps, due.hash)
-        .await
-        .is_some_and(|attestation| {
-            expires_after(Some(&attestation), due)
-                && now_us() < attestation.half_life_at_us()
-                && deps.attestations.keep(due.hash, attestation)
-        })
+    let freshest = freshest_in_dht(deps, due.hash).await;
+    adopt_from_dht(&deps.attestations, due, freshest)
+}
+
+/// Keep `freshest`, the freshest valid attestation the DHT records carry for
+/// `due.hash`, in whatever namespace, when it expires after `due`'s and is
+/// still short of its own half-life, and say whether it refreshed `due`. One
+/// in another namespace replaces `due`'s entry: the store keeps it and drops
+/// `due`'s, so a relay converges on the attestation its peers publish.
+pub(super) fn adopt_from_dht(
+    attestations: &Attestations,
+    due: &RefreshDue,
+    freshest: Option<decdn_protocol::OriginAttestation>,
+) -> bool {
+    let Some(attestation) = freshest else {
+        return false;
+    };
+    let other_namespace = attestation.namespace_id != due.namespace;
+    let kept = attestation.expires_at_us() > due.attestation.expires_at_us()
+        && now_us() < attestation.half_life_at_us()
+        && attestations.keep(due.hash, attestation);
+    if kept && other_namespace {
+        attestations.forget_if_held(&due.hash, &due.attestation);
+    }
+    kept
 }
 
 /// Ask a seated origin of `due`'s namespace for a fresh attestation over a

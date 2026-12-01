@@ -161,6 +161,110 @@ async fn a_seated_origin_re_signs_only_namespaces_its_roots_list() {
     );
 }
 
+/// A verifier that admits [`ORIGIN`] in namespaces 7 and 9.
+fn seated_in_7_and_9() -> crate::dht::AttestationVerifier {
+    use crate::content_deny::ContentDenylist;
+    use crate::dht::attestation::test_support::registered;
+    use crate::dht::seated_origins::SeatedOriginSet;
+
+    crate::dht::AttestationVerifier::new(
+        Arc::new(SeatedOriginSet::from_seats([
+            (alloy::primitives::U256::from(7), ORIGIN.address()),
+            (alloy::primitives::U256::from(9), ORIGIN.address()),
+        ])),
+        registered([ORIGIN.address()]),
+        Arc::new(ContentDenylist::empty()),
+        crate::dht::attestation::test_support::domain(),
+    )
+}
+
+/// [`ORIGIN`]'s attestation for `hash` in namespace `n`, stamped `at`.
+fn attest_in(hash: [u8; 32], n: u64, at: u64) -> decdn_protocol::OriginAttestation {
+    crate::dht::attestation::sign_attestation(
+        &*ORIGIN,
+        &crate::dht::attestation::test_support::domain(),
+        hash,
+        alloy::primitives::U256::from(n),
+        at,
+        decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC,
+    )
+    .unwrap()
+}
+
+/// A self refresh signs in every namespace whose roots hold the hash, so a
+/// namespace listed after the first attestation is signed at the next due
+/// refresh.
+#[tokio::test]
+async fn a_self_refresh_signs_every_listed_namespace() {
+    let hash = blob_hash();
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let root = decdn_cache::OriginRoot {
+        origin: backend,
+        namespaces: vec![
+            decdn_cache::test_util::namespace(7),
+            decdn_cache::test_util::namespace(9),
+        ],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cache = decdn_cache::CacheEngine::open(dir.path(), vec![root], 1)
+        .await
+        .unwrap();
+    let r = Refresher {
+        attestations: Arc::new(Attestations::in_memory(seated_in_7_and_9(), Some(seated()))),
+        cache,
+        metrics: Arc::new(Metrics::new()),
+        pull: None,
+    };
+    r.cache.rescan_origins().await;
+    let ns = decdn_cache::test_util::namespace;
+    assert!(
+        r.attestations
+            .keep(hash, attest_in(hash, 9, now_us() - AGED_US))
+    );
+    r.refresh_due().await;
+    assert!(r.attestations.held(&hash, ns(9)).is_some());
+    assert!(
+        r.attestations.held(&hash, ns(7)).is_some(),
+        "signed in 7 too"
+    );
+}
+
+/// A relay refreshing its ns 7 entry adopts the DHT's fresher ns 9
+/// attestation and drops the ns 7 entry, so it opens no origin.
+#[test]
+fn a_dht_attestation_in_another_namespace_collapses_the_relay() {
+    let hash = [8; 32];
+    let store = Attestations::in_memory(seated_in_7_and_9(), None);
+    let ns = decdn_cache::test_util::namespace;
+    let now = now_us();
+    let in7 = attest_in(hash, 7, now - AGED_US);
+    let in9 = attest_in(hash, 9, now - AGED_US - HOUR_US);
+    assert!(store.keep(hash, in7.clone()));
+    assert!(store.keep(hash, in9));
+    let due = RefreshDue {
+        hash,
+        namespace: ns(7),
+        attestation: in7,
+    };
+    let fresher9 = attest_in(hash, 9, now);
+    assert!(
+        adopt_from_dht(&store, &due, Some(fresher9.clone())),
+        "counts as refreshed: no origin open follows"
+    );
+    assert_eq!(store.held(&hash, ns(7)), None, "ns 7 forgotten");
+    assert_eq!(store.held(&hash, ns(9)), Some(fresher9));
+
+    // One no fresher than the due entry is not adopted.
+    let stale = attest_in([9; 32], 9, now - 2 * AGED_US);
+    let due9 = RefreshDue {
+        hash: [9; 32],
+        namespace: ns(7),
+        attestation: attest_in([9; 32], 7, now - AGED_US),
+    };
+    assert!(!adopt_from_dht(&store, &due9, Some(stale)));
+    assert!(!adopt_from_dht(&store, &due9, None));
+}
+
 #[tokio::test]
 async fn a_seated_origin_does_not_attest_what_its_backend_lacks() {
     let hash = [5; 32];

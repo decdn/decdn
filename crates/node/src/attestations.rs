@@ -30,7 +30,10 @@
 //! attests each publisher's content in that publisher's namespace, and an
 //! origin suspended in one namespace leaves the hash's attestations in the
 //! others serving. A namespace is a routing hint, so any live attestation of
-//! a hash serves it ([`Attestations::live`]). The store decides and replaces
+//! a hash serves it ([`Attestations::live`]). Only a seated origin's own
+//! signatures keep one entry per namespace: a relay that refreshes from the
+//! DHT adopts the freshest attestation in any namespace and drops the entry
+//! it replaces, so it converges on one. The store decides and replaces
 //! under one lock, so a concurrent offer of an older attestation never
 //! displaces a newer one. Held attestations persist under
 //! `<data_dir>/attestations/`, one file per hash and namespace, so a
