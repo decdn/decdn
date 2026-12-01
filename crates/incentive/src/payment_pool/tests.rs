@@ -84,6 +84,61 @@ fn pool_redeemed_indexed_layout_matches_contract() {
     assert_eq!(decoded.lanes[1].newPaidCumulative, 7_000);
 }
 
+/// Pins the `ClaimsRejected` signature to `contracts/src/PaymentPoolBase.sol`:
+/// the reason enum encodes as `uint8`.
+#[test]
+fn claims_rejected_signature_matches_contract() {
+    assert_eq!(
+        PaymentPool::ClaimsRejected::SIGNATURE,
+        "ClaimsRejected(address,(bytes32,address,uint8)[])"
+    );
+}
+
+/// Pins the `ClaimsRejected` layout: `provider` is the one indexed param,
+/// the items ride in the data, and each reason decodes to the variant the
+/// contract's enum order gives it.
+#[test]
+fn claims_rejected_layout_round_trips() {
+    let provider = Address::repeat_byte(0x33);
+    let pool_id = B256::repeat_byte(0x11);
+    let signer = Address::repeat_byte(0x22);
+    let event = PaymentPool::ClaimsRejected {
+        provider,
+        items: vec![
+            PaymentPool::Rejected {
+                poolId: pool_id,
+                signer: Address::ZERO,
+                reason: PaymentPool::RejectReason::PoolClosed,
+            },
+            PaymentPool::Rejected {
+                poolId: pool_id,
+                signer,
+                reason: PaymentPool::RejectReason::ClaimOverflow,
+            },
+        ],
+    };
+    let log = event.encode_log_data();
+    assert_eq!(log.topics().len(), 2);
+    assert_eq!(log.topics().get(1), Some(&provider.into_word()));
+    // Offset and length words, then three words per item.
+    assert_eq!(log.data.len(), 32 * (2 + 3 * 2));
+    // The last item's reason word carries `ClaimOverflow`, the sixth variant.
+    assert_eq!(log.data.last(), Some(&5));
+
+    let decoded = PaymentPool::ClaimsRejected::decode_log_data(&log).unwrap();
+    assert_eq!(decoded.provider, provider);
+    assert_eq!(decoded.items.len(), 2);
+    assert!(matches!(
+        decoded.items[0].reason,
+        PaymentPool::RejectReason::PoolClosed
+    ));
+    assert_eq!(decoded.items[1].signer, signer);
+    assert!(matches!(
+        decoded.items[1].reason,
+        PaymentPool::RejectReason::ClaimOverflow
+    ));
+}
+
 /// A `PaymentPool` whose `eth_call`s are answered in order from `calls`: the
 /// first answers `getPools`, each later one a `getPool`. `None` faults the
 /// call, as a transient RPC error does.
