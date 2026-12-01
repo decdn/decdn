@@ -59,8 +59,9 @@ function _reg(address signer, uint64 spendingCap, uint64 expiry, bytes memory ow
     return PaymentPoolBase.CapabilityReg(signer, spendingCap, expiry, r, vs);
 }
 
-/// @dev The EIP-2098 compact pair of a 65-byte `r ‖ s ‖ v` signature, or a zero
-///      pair for any other length.
+/// @dev The EIP-2098 compact pair of a 65-byte `r ‖ s ‖ v` signature with
+///      `v` of 27 or 28, or a zero pair for any other input (another length or
+///      another `v`).
 function _compact(bytes memory sig) pure returns (bytes32 r, bytes32 vs) {
     if (sig.length != 65) return (bytes32(0), bytes32(0));
     bytes32 s;
@@ -71,6 +72,7 @@ function _compact(bytes memory sig) pure returns (bytes32 r, bytes32 vs) {
         s := mload(add(sig, 0x40))
         v := byte(0, mload(add(sig, 0x60)))
     }
+    if (v != 27 && v != 28) return (bytes32(0), bytes32(0));
     vs = bytes32(uint256(s) | (uint256(v - 27) << 255));
 }
 
