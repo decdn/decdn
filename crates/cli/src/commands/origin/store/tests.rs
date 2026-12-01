@@ -485,3 +485,61 @@ async fn s3_errors_never_carry_the_signed_url() {
     assert!(!text.contains("X-Amz"), "{text}");
     assert!(!text.contains("test-key"), "{text}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_put_writes_world_readable_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let store = fs_store(dir.path());
+    store.put("d/x.bin", b"x".to_vec()).await.unwrap();
+    let mode = std::fs::metadata(dir.path().join("d/x.bin"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3).unwrap()).unwrap();
+            out.push(u8::from_str_radix(hex, 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[tokio::test]
+async fn s3_keys_with_special_characters_round_trip_in_the_path() {
+    for (prefix, expect) in [("pre/", "/bkt/pre/a b#c.bin"), ("", "/bkt/a b#c.bin")] {
+        let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
+        let shared = Arc::clone(&objects);
+        let handler: Handler = Arc::new(move |seen| {
+            let mut map = shared.lock().unwrap();
+            if seen.method == "PUT" {
+                map.insert(seen.path.clone(), seen.body.clone());
+                return respond(200, "");
+            }
+            match map.get(&seen.path) {
+                Some(data) => respond(206, data.clone()),
+                None => respond(404, ""),
+            }
+        });
+        let (endpoint, log) = serve(handler).await;
+        let store = s3_store(endpoint, prefix, None);
+        store.put("a b#c.bin", b"data".to_vec()).await.unwrap();
+        let got = store.read_prefix("a b#c.bin", 4).await.unwrap().unwrap();
+        assert_eq!(got.as_ref(), b"data");
+        for seen in log.lock().unwrap().iter() {
+            assert_eq!(percent_decode(&seen.path), expect);
+        }
+    }
+}

@@ -326,6 +326,14 @@ impl FsStore {
             tmp.as_file()
                 .sync_all()
                 .with_context(|| format!("sync {}", dest.display()))?;
+            // A temp file is 0600; the node daemon may run as another user.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                tmp.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .with_context(|| format!("set permissions on {}", dest.display()))?;
+            }
             tmp.persist(&dest)
                 .map_err(|e| e.error)
                 .with_context(|| format!("rename into {}", dest.display()))?;
@@ -478,20 +486,21 @@ fn parse_s3_root(root: &str) -> anyhow::Result<(String, String)> {
 
 /// Builds credentials from `get` (the environment in production).
 fn credentials_from(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Credentials> {
-    let key = get("AWS_ACCESS_KEY_ID");
-    let secret = get("AWS_SECRET_ACCESS_KEY");
-    let (Some(key), Some(secret)) = (key.clone(), secret.clone()) else {
-        let mut missing = Vec::new();
-        if key.is_none() {
-            missing.push("AWS_ACCESS_KEY_ID");
+    let (key, secret) = match (get("AWS_ACCESS_KEY_ID"), get("AWS_SECRET_ACCESS_KEY")) {
+        (Some(key), Some(secret)) => (key, secret),
+        (key, secret) => {
+            let mut missing = Vec::new();
+            if key.is_none() {
+                missing.push("AWS_ACCESS_KEY_ID");
+            }
+            if secret.is_none() {
+                missing.push("AWS_SECRET_ACCESS_KEY");
+            }
+            bail!(
+                "S3 credentials are missing: set {} (and optionally AWS_SESSION_TOKEN)",
+                missing.join(" and ")
+            );
         }
-        if secret.is_none() {
-            missing.push("AWS_SECRET_ACCESS_KEY");
-        }
-        bail!(
-            "S3 credentials are missing: set {} (and optionally AWS_SESSION_TOKEN)",
-            missing.join(" and ")
-        );
     };
     Ok(match get("AWS_SESSION_TOKEN") {
         Some(token) => Credentials::new_with_token(key, secret, token),
