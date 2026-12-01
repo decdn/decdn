@@ -855,13 +855,14 @@ async fn scoped_run_on_s3_touches_only_its_prefix_and_hashes() {
             );
         }
         map.insert("pre/new/a.bin".into(), ("seed-a".into(), b"alpha".to_vec()));
+        map.insert("pre/new/b.bin".into(), ("seed-b".into(), b"alpha".to_vec()));
         map.insert("pre/newer.bin".into(), ("seed-n".into(), b"other".to_vec()));
     }
     let (endpoint, log) = serve(bucket_handler(Arc::clone(&objects))).await;
     let store = s3_store(endpoint, "pre/", None);
 
     let report = run_scoped(&store, &scopes(&["new"]), false).await.unwrap();
-    assert_eq!(paths(&report.added), ["new/a.bin"]);
+    assert_eq!(paths(&report.added), ["new/a.bin", "new/b.bin"]);
 
     let seen = log.lock().unwrap().clone();
     let lists: Vec<&str> = seen
@@ -880,7 +881,16 @@ async fn scoped_run_on_s3_touches_only_its_prefix_and_hashes() {
         .filter(|s| s.path.contains(".decdn"))
         .map(|s| format!("{} {}", s.method, s.path))
         .collect();
-    assert_eq!(touched, [format!("GET {meta}"), format!("PUT {meta}")]);
+    // Two files share the hash: its `.meta` is read once, then written as
+    // each file joins it.
+    assert_eq!(
+        touched,
+        [
+            format!("GET {meta}"),
+            format!("PUT {meta}"),
+            format!("PUT {meta}")
+        ]
+    );
     let metas = objects
         .lock()
         .unwrap()

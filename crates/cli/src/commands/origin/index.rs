@@ -466,28 +466,17 @@ pub(crate) async fn run_scoped(
     }
 
     let max = u64::try_from(MAX_META_HEADER_BYTES).unwrap_or(u64::MAX);
-    // Each file's hash and the stored header of that hash, read together.
     let mut results = futures_util::stream::iter(listed)
         .map(|(path, fp)| async move {
-            let read = match hash_source(store, &path, fp.size).await {
-                Ok(encoded) => {
-                    let key = meta_key(&encoded.hash_hex);
-                    let stored = store
-                        .read_prefix(&key, max)
-                        .await
-                        .with_context(|| format!("read {key}"));
-                    Ok((encoded, stored))
-                }
-                Err(e) => Err(e),
-            };
-            (path, fp, read)
+            let encoded = hash_source(store, &path, fp.size).await;
+            (path, fp, encoded)
         })
         .buffer_unordered(HASHES_IN_FLIGHT);
     // Results are applied one at a time, so a hash's entry has one writer.
     let mut entries: HashMap<[u8; 32], Entry> = HashMap::new();
-    while let Some((path, fp, read)) = results.next().await {
-        let (encoded, stored) = match read {
-            Ok(r) => r,
+    while let Some((path, fp, encoded)) = results.next().await {
+        let encoded = match encoded {
+            Ok(e) => e,
             Err(e) => {
                 let error = format!("{e:#}");
                 report.warnings.push(format!("cannot hash {path}: {error}"));
@@ -498,12 +487,17 @@ pub(crate) async fn run_scoped(
         let hash: [u8; 32] = blake3::Hash::from_hex(&encoded.hash_hex)
             .map_err(|e| anyhow!("encoder returned a bad hash: {e}"))?
             .into();
-        // The first file of a hash loads its stored header; a later one finds
-        // the entry this run already holds.
+        // The first file of a hash reads its stored header, once; a later one
+        // finds the entry this run already holds.
         let entry = match entries.entry(hash) {
             std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(scoped_entry(hash, stored?, &mut report.warnings))
+                let key = meta_key(&encoded.hash_hex);
+                let stored = store
+                    .read_prefix(&key, max)
+                    .await
+                    .with_context(|| format!("read {key}"))?;
+                slot.insert(scoped_entry(hash, stored, &mut report.warnings))
             }
         };
         entry.size = encoded.size;
