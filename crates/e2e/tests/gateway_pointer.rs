@@ -99,9 +99,6 @@ async fn run() -> anyhow::Result<()> {
     })
     .to_string()
     .into_bytes();
-    let (node, hashes) =
-        NodeFixture::launch_with_blobs(&chain, "US", &[a.as_slice(), &manifest]).await?;
-    let hash_manifest = hashes[1].to_hex();
 
     // ---- PUBLISHER: a funded keystore that creates a namespace ----
     let publisher_dir = private_tempdir("publisher")?;
@@ -143,6 +140,18 @@ async fn run() -> anyhow::Result<()> {
     let namespace = created["namespace_id"]
         .as_u64()
         .with_context(|| format!("namespace_id in {created}"))?;
+
+    // ---- NODE: its origin root lists the publisher's namespace, because a
+    // miss in a non-zero namespace reads only the roots that list it (#3038).
+    // It launches after the namespace exists for that reason.
+    let (node, hashes) = NodeFixture::launch_with_blobs_serving(
+        &chain,
+        "US",
+        &[a.as_slice(), &manifest],
+        &[alloy::primitives::U256::from(namespace)],
+    )
+    .await?;
+    let hash_manifest = hashes[1].to_hex();
 
     // ---- STRANGER: a keystore that owns no namespace ----
     let stranger_dir = private_tempdir("stranger")?;

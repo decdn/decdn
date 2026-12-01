@@ -292,6 +292,19 @@ impl NodeFixture {
         region: &str,
         serve_blobs: &[&[u8]],
     ) -> anyhow::Result<(Self, Vec<Hash>)> {
+        Self::launch_with_blobs_serving(chain, region, serve_blobs, &[]).await
+    }
+
+    /// Like [`Self::launch_with_blobs`], but the origin root also lists
+    /// `extra_namespaces`. A miss in a non-zero namespace reads only the roots
+    /// that list it (#3038), so a journey that creates a namespace and requests
+    /// the node's content in it creates the namespace first and passes it here.
+    pub async fn launch_with_blobs_serving(
+        chain: &ChainFixture,
+        region: &str,
+        serve_blobs: &[&[u8]],
+        extra_namespaces: &[alloy::primitives::U256],
+    ) -> anyhow::Result<(Self, Vec<Hash>)> {
         Self::launch_configured(
             chain,
             region,
@@ -299,7 +312,10 @@ impl NodeFixture {
             false,
             &[],
             true,
-            chain.addrs().payment_pool,
+            Serving {
+                payment_pool: chain.addrs().payment_pool,
+                extra_namespaces,
+            },
         )
         .await
     }
@@ -314,7 +330,19 @@ impl NodeFixture {
         region: &str,
         serve_blobs: &[&[u8]],
     ) -> anyhow::Result<(Self, Vec<Hash>)> {
-        Self::launch_configured(chain, region, serve_blobs, false, &[], true, payment_pool).await
+        Self::launch_configured(
+            chain,
+            region,
+            serve_blobs,
+            false,
+            &[],
+            true,
+            Serving {
+                payment_pool,
+                extra_namespaces: &[],
+            },
+        )
+        .await
     }
 
     /// Provision and launch a node that is **not** onboarded on-chain: no bond,
@@ -348,7 +376,10 @@ impl NodeFixture {
             false,
             &[],
             false,
-            chain.addrs().payment_pool,
+            Serving {
+                payment_pool: chain.addrs().payment_pool,
+                extra_namespaces: &[],
+            },
         )
         .await?;
         let hash = hashes
@@ -371,7 +402,10 @@ impl NodeFixture {
             true,
             discovery_peers,
             true,
-            chain.addrs().payment_pool,
+            Serving {
+                payment_pool: chain.addrs().payment_pool,
+                extra_namespaces: &[],
+            },
         )
         .await?;
         anyhow::ensure!(
@@ -544,7 +578,7 @@ impl NodeFixture {
         node_to_node_pull_through: bool,
         discovery_peers: &[&NodeFixture],
         onboard: bool,
-        payment_pool: Address,
+        serving: Serving<'_>,
     ) -> anyhow::Result<(Self, Vec<Hash>)> {
         let data_dir = tempfile::tempdir().context("create node data dir")?;
         // `identity::ensure_data_dir` (and the keystore/identity writers) require
@@ -608,9 +642,10 @@ impl NodeFixture {
             cache_dir: &cache_dir,
             origin_dir: origin_dir.path(),
             namespace,
+            extra_namespaces: serving.extra_namespaces,
             chain_id: chain.chain_id(),
             addrs: ContractAddrs {
-                payment_pool,
+                payment_pool: serving.payment_pool,
                 ..chain.addrs()
             },
             node_to_node_pull_through,
@@ -1035,6 +1070,15 @@ impl NodePorts {
     }
 }
 
+/// What a launched node serves against: the `PaymentPool` it binds to, and the
+/// namespaces its origin root lists beside the one its operator is seated in.
+struct Serving<'a> {
+    /// The `PaymentPool` deployment the node serves, meters and redeems on.
+    payment_pool: Address,
+    /// Further namespaces the origin root lists.
+    extra_namespaces: &'a [alloy::primitives::U256],
+}
+
 /// Inputs for [`render_config`]. Holds only the chain coordinates the template
 /// needs (`chain_id` + contract `addrs`) rather than the whole
 /// [`ChainFixture`], so the renderer is unit-testable without a live chain.
@@ -1051,6 +1095,9 @@ struct RenderConfig<'a> {
     /// The namespace the origin root serves: the one the operator is seated
     /// in.
     namespace: alloy::primitives::U256,
+    /// Further namespaces the origin root serves, for a journey that requests
+    /// its content in a namespace it creates itself.
+    extra_namespaces: &'a [alloy::primitives::U256],
     chain_id: u64,
     addrs: ContractAddrs,
     node_to_node_pull_through: bool,
@@ -1105,7 +1152,7 @@ relay_foreign_namespaces = {relay_foreign_namespaces}
 [cache.origin]
 kind = "fs"
 path = '{origin_dir}'
-namespaces = [{namespace}]
+namespaces = [{namespaces}]
 
 [payment]
 rate_per_mb = 10
@@ -1136,7 +1183,11 @@ metrics_bind = "127.0.0.1"
         // rely on the resolver's role-derived default (#1759).
         relay_foreign_namespaces = c.node_to_node_pull_through,
         origin_dir = c.origin_dir.display(),
-        namespace = c.namespace,
+        namespaces = std::iter::once(c.namespace)
+            .chain(c.extra_namespaces.iter().copied())
+            .map(|ns| ns.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         admin_port = c.admin_port,
         metrics_port = c.metrics_port,
     );
