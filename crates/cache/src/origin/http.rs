@@ -431,7 +431,7 @@ impl HttpOrigin {
         if status.is_redirection() {
             return Err(OriginPullError::Permanent(anyhow::anyhow!(
                 "origin {what} {url_log} returned {status}; redirects are disabled to prevent \
-                 SSRF — origin must serve {{base}}/{{key}} directly"
+                 SSRF; the origin must serve {{base}}/{{key}} directly"
             )));
         }
         let err = anyhow::anyhow!("origin {what} {url_log} answered {status}");

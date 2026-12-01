@@ -123,7 +123,7 @@ rand = { workspace = true }
 # `decdn-config-types` leaf crate. Verify with
 # `cargo tree -p decdn-cli -e normal -i aws-config` (must be empty).
 # `tempfile` is also a runtime dep here because atomic writes go through
-# `NamedTempFile::persist` — a unique O_CREAT|O_EXCL temp avoids the
+# `NamedTempFile::persist`: a unique O_CREAT|O_EXCL temp avoids the
 # symlink-clobber risk of a predictable `<output>.partial` filename on a shared
 # workspace.
 walkdir = { workspace = true }

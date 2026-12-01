@@ -107,7 +107,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Setup(args) => commands::setup::run(&args, config_path.as_deref()).await,
         Command::Node(args) => commands::node::node_dispatch(&args, config_path.as_deref()).await,
-        // `origin` is offline, config-free work on an origin root — it never
+        // `origin` is offline, config-free work on an origin root. It never
         // reads the node config, so `config_path` is intentionally not passed.
         Command::Origin(args) => commands::origin::origin_dispatch(&args).await,
         Command::Pool(args) => commands::pool::pool_dispatch(&args, config_path.as_deref()).await,

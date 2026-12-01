@@ -7,7 +7,7 @@
 > mechanisms (tarballs and the like) remain valid for their own use
 > cases.
 
-**Date:** 2026-05-07 — **Status:** Accepted (`decdn origin bundle`
+**Date:** 2026-05-07. **Status:** Accepted (`decdn origin bundle`
 generates manifests and `decdn get` consumes them; both ship).
 **Touches:** `decdn` CLI, `decdn-client` bundle API, content publishing
 workflow.

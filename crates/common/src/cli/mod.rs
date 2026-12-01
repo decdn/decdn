@@ -148,7 +148,7 @@ pub enum Command {
     /// over its loopback HTTP surface (`appendix-local-admin-http.md`).
     Node(NodeArgs),
     /// Index an origin root in place (`index`) and write the manifest of one
-    /// of its folders (`bundle`) — offline, config-free work on a directory or
+    /// of its folders (`bundle`): offline, config-free work on a directory or
     /// S3 bucket the daemon serves blobs from (ADR 037).
     Origin(OriginArgs),
     /// Client-side payment-pool lifecycle (`list`/`status`, `open`, `top-up`,

@@ -619,9 +619,9 @@ what is missing was never announced.
 `rescan_origins: origin size probes faulted` or `rescan_origins: enumerate
 failed` at `WARN`.
 
-**What it means:** a rescan resolves each candidate against the origin — one
+**What it means:** a rescan resolves each candidate against the origin (one
 bounded read of the header of its `.decdn/{hh}/{H}.meta` object per deduped
-candidate — to decide what this node advertises. A candidate with no `.meta` is
+candidate) to decide what this node advertises. A candidate with no `.meta` is
 not advertised; one whose header does not parse or whose size proof does not
 verify is a permanent fault. Run `decdn origin index` on the origin root to
 write the index again. A throttle window or
@@ -675,7 +675,9 @@ attestation per namespace that a root holding the hash lists and that it holds
 a seat in, so a root whose list misses the namespace neither serves nor attests
 there. The node serves from the publisher's own files, which the root's
 `.decdn/{hh}/{H}.meta` objects name. A file changed or removed after the index
-ran fails bao verification and counts as an origin range fault.
+ran is skipped for another path the same `.meta` names. When no named path
+still holds the content, the read fails bao verification and counts as an
+origin range fault.
 
 **Remediate:** check that `namespaces` names the namespaces the operator is
 seated in, then `decdn node reload`. Run `decdn origin index <root>` after every
