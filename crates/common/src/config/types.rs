@@ -832,7 +832,8 @@ pub struct S3OriginConfig {
     /// Absent => fall back to the SDK default (virtual-hosted-style).
     pub path_style: Option<bool>,
     /// Optional key prefix prepended to every fetched object. Final
-    /// key is `{prefix}{hex[0..2]}/{hex}`. Validation rejects
+    /// key is `{prefix}{key}`, where `key` is the `/`-separated object key
+    /// (a `.meta` key or a source path). Validation rejects
     /// `prefix` starting with `/`, containing `..`, containing
     /// backslash, or containing ASCII control / whitespace
     /// characters; auto-appends a trailing `/` if the prefix is

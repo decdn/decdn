@@ -4353,7 +4353,8 @@ impl CacheEngine {
     /// wrong-length outboard or wrong-length first window advances to the
     /// next root, so a broken root never shadows a healthy later one. A root
     /// whose `.meta` is present but serves no range is held `Fault` in the
-    /// per-root header memo. Errors as [`Self::origin_range_wire`].
+    /// per-root header memo, and roots held `Fault` are tried after every
+    /// other routed root. Errors as [`Self::origin_range_wire`].
     async fn open_range_cursor(
         &self,
         hash: Hash,
@@ -4367,9 +4368,14 @@ impl CacheEngine {
             .get(hash, expected_len)
             .map(|c| (c.origin_ix, c.bytes));
         let first = cached.as_ref().map(|(ix, _)| *ix);
-        let order = first
+        // Roots whose header memo holds a range fault go last: a stale root
+        // must not keep failing draws a healthy later root would serve. They
+        // stay as a last resort, read live, so a lone root still gets retried.
+        let (healthy, faulted): (Vec<usize>, Vec<usize>) = first
             .into_iter()
-            .chain((0..self.inner.origins.len()).filter(|ix| Some(*ix) != first));
+            .chain((0..self.inner.origins.len()).filter(|ix| Some(*ix) != first))
+            .partition(|ix| !matches!(self.memoised_root(hash, *ix), Some(RootRead::Fault { .. })));
+        let order = healthy.into_iter().chain(faulted);
         let mut last_err: Option<CacheError> = None;
         let mut wrong_length = false;
         for ix in order {
@@ -4388,6 +4394,9 @@ impl CacheEngine {
                     continue;
                 }
             };
+            // A verified size proof binds the size to `H`, so a header that
+            // reaches here states the size `aligned` was built from; this arm
+            // only guards a caller that aligned against some other size.
             if meta.header.size != aligned.blob_size() {
                 tracing::warn!(
                     %hash,
