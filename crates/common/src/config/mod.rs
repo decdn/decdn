@@ -2356,21 +2356,22 @@ fn resolve_origin(cfg: &types::OriginConfig) -> anyhow::Result<crate::config::Re
 
 /// Validate an origin entry's `namespaces`: non-empty, every id positive,
 /// no id repeated. Namespace `0` is the any-namespace wildcard on a request
-/// and never names an origin root.
+/// and never names an origin root. The caller's context names the entry
+/// (`cache.origin` or `cache.origins[i]`), so the messages name only the field.
 fn resolve_origin_namespaces(raw: &[u64]) -> anyhow::Result<Vec<alloy::primitives::U256>> {
     anyhow::ensure!(
         !raw.is_empty(),
-        "cache.origin.namespaces is required and must list at least one namespace id"
+        "namespaces is required and must list at least one namespace id"
     );
     let mut seen = std::collections::HashSet::with_capacity(raw.len());
     for &ns in raw {
         anyhow::ensure!(
             ns != 0,
-            "cache.origin.namespaces must not contain 0 (namespace ids are positive)"
+            "namespaces must not contain 0 (namespace ids are positive)"
         );
         anyhow::ensure!(
             seen.insert(ns),
-            "cache.origin.namespaces lists namespace {ns} twice (duplicate id)"
+            "namespaces lists namespace {ns} twice (duplicate id)"
         );
     }
     Ok(raw
