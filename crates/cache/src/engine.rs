@@ -4368,7 +4368,7 @@ impl CacheEngine {
     /// cached goes first and reuses the cached copy. Every other routed root,
     /// in order, reads its own outboard through the exact-length gate. A
     /// per-root miss, transport fault, `.meta` that does not parse or verify,
-    /// wrong-length outboard or wrong-length first window advances to the
+    /// wrong-length outboard, or first window that cannot verify advances to the
     /// next root, so a broken root never shadows a healthy later one. A root
     /// whose `.meta` is present but serves no range is held `Fault` in the
     /// per-root header memo, and roots held `Fault` are tried after every
@@ -4488,8 +4488,9 @@ impl CacheEngine {
     /// root at `ix` serves at the right length and whose first chunk group
     /// verifies against `H` through `outboard`. A missing source, a source
     /// that faults, a wrong-length first window and a first chunk group that
-    /// fails verification each advance to the next source, so one source
-    /// rewritten since it was indexed never shadows an intact sibling.
+    /// fails verification each advance to the next source. A source that
+    /// changed only past its first chunk group opens here, and its draw
+    /// faults mid-stream.
     async fn open_source_cursor(
         &self,
         ix: usize,

@@ -675,9 +675,11 @@ attestation per namespace that a root holding the hash lists and that it holds
 a seat in, so a root whose list misses the namespace neither serves nor attests
 there. The node serves from the publisher's own files, which the root's
 `.decdn/{hh}/{H}.meta` objects name. A file changed or removed after the index
-ran is skipped for another path the same `.meta` names. When no named path
-still holds the content, the read fails bao verification and counts as an
-origin range fault.
+ran is skipped for another path the same `.meta` names when it is missing or
+its first chunk group no longer verifies. A change past the first chunk group
+fails the draw: the read fails bao verification, counts as an origin range
+fault, and the root is tried last until the fault memo expires. When no named
+path still holds the content, every draw from that root faults.
 
 **Remediate:** check that `namespaces` names the namespaces the operator is
 seated in, then `decdn node reload`. Run `decdn origin index <root>` after every

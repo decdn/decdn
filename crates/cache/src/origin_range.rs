@@ -274,8 +274,10 @@ impl OriginRangeCursor {
 
     /// Whether the first chunk group of the first window verifies against
     /// `H` through the cursor's outboard, for a `blob_size`-byte blob. One
-    /// chunk-group verify, CPU only: a source rewritten since it was indexed
-    /// fails here, so the caller tries the next source before it commits.
+    /// chunk-group verify, CPU only: a source whose first chunk group changed
+    /// since it was indexed fails here, so the caller tries the next source
+    /// before it commits. A change past the first chunk group passes here and
+    /// faults the draw.
     pub(crate) fn first_window_verifies(&self, blob_size: u64) -> bool {
         match &self.pending {
             Some(WindowFetch::Window(w)) => decdn_bao_range::first_group_verifies(

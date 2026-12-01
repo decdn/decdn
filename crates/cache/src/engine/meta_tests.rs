@@ -374,6 +374,79 @@ async fn a_stale_first_root_yields_to_a_healthy_second_root() -> anyhow::Result<
     Ok(())
 }
 
+/// A root whose source changed past its first chunk group opens, so the draw
+/// faults mid-stream. The root is then held `Fault` and tried last, so the
+/// next draw opens on a healthy later root in the namespace.
+#[tokio::test]
+async fn a_root_stale_past_its_first_group_yields_on_the_next_draw() -> anyhow::Result<()> {
+    let stale_dir = tempfile::tempdir()?;
+    let healthy_dir = tempfile::tempdir()?;
+    let data = multi_group_blob(11);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let mut stale = data.clone();
+    let at = usize::try_from(2 * CHUNK_GROUP_BYTES + 5)?;
+    anyhow::ensure!(
+        at < stale.len(),
+        "the blob holds a byte past its first groups"
+    );
+    stale[at] = stale[at].wrapping_add(1);
+    seed(
+        stale_dir.path(),
+        &object,
+        &object.bytes,
+        &stale,
+        &["blob.bin"],
+    );
+    seed(
+        healthy_dir.path(),
+        &object,
+        &object.bytes,
+        &data,
+        &["blob.bin"],
+    );
+    let first = Arc::new(FilesystemOrigin::new(stale_dir.path()).await?) as Arc<dyn Origin>;
+    let second = Counting::over(healthy_dir.path()).await?;
+    let ns = namespace(1);
+    let (engine, _tmp) =
+        engine_over(vec![root(first, vec![ns]), root(second.clone(), vec![ns])]).await?;
+
+    let aligned = whole(object.size);
+    let fault = match engine.origin_range_wire(object.hash, ns, &aligned).await {
+        Ok(wire) => drain(wire).await.1,
+        Err(e) => Some(e),
+    };
+    anyhow::ensure!(
+        fault.is_some(),
+        "the stale first root faults the first draw"
+    );
+    anyhow::ensure!(
+        second.range_reads().is_empty(),
+        "the first draw opened on the first root"
+    );
+    anyhow::ensure!(
+        matches!(
+            engine.memoised_root(object.hash, 0),
+            Some(RootRead::Fault { .. })
+        ),
+        "the stale root is held Fault"
+    );
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ns).await == OriginPresence::Present(object.size),
+        "the healthy root still answers present"
+    );
+
+    let wire = engine.origin_range_wire(object.hash, ns, &aligned).await?;
+    let (bytes, fault) = drain(wire).await;
+    anyhow::ensure!(fault.is_none(), "the healthy root serves, got {fault:?}");
+    let read = admit_and_read(&engine, &object, &aligned, bytes).await?;
+    anyhow::ensure!(read.as_ref() == data.as_slice());
+    anyhow::ensure!(
+        second.range_reads().iter().any(|key| key == "blob.bin"),
+        "the second draw read the healthy root's source"
+    );
+    Ok(())
+}
+
 /// A `.meta` cut short of its outboard fails the range and turns presence
 /// to `Fault`; one cut inside its header is a `Fault` at once.
 #[tokio::test]

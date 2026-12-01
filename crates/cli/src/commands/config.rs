@@ -1032,7 +1032,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # kind = "fs"
 # path = "/var/lib/decdn/origin"
 # namespaces = [1]
-# — or an S3-compatible origin (AWS S3 / Cloudflare R2 / Backblaze B2 / MinIO):
+# Or an S3-compatible origin (AWS S3 / Cloudflare R2 / Backblaze B2 / MinIO):
 # [cache.origin]
 # kind = "s3"
 # bucket = "decdn-blobs"
