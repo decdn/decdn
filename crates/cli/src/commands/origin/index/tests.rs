@@ -510,8 +510,6 @@ fn human_report_ends_with_a_summary() {
 #[cfg(unix)]
 #[tokio::test]
 async fn index_writes_nothing_when_a_subdirectory_cannot_be_read() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(root, "a.bin", b"alpha");
@@ -522,7 +520,7 @@ async fn index_writes_nothing_when_a_subdirectory_cannot_be_read() {
     assert_eq!(before.len(), 2);
 
     let locked = root.join("locked");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = crate::commands::origin::test_support::RestoreMode::lock(&locked);
     let results = if std::fs::read_dir(&locked).is_err() {
         Some((
             run_index(&store, false).await,
@@ -531,7 +529,6 @@ async fn index_writes_nothing_when_a_subdirectory_cannot_be_read() {
     } else {
         None
     };
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let Some((real, dry)) = results else {
         return; // permissions are not enforced (running as root)

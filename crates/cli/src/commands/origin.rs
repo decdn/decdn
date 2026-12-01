@@ -23,6 +23,14 @@ mod index;
 )]
 mod s3_stub;
 mod store;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod test_support;
 
 pub use bundle::BUNDLE_FILE_NAME;
 

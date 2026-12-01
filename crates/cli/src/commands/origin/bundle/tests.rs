@@ -248,8 +248,6 @@ async fn bundle_rehashes_a_file_whose_fingerprint_changed() {
 #[cfg(unix)]
 #[tokio::test]
 async fn bundle_errors_when_a_subdirectory_cannot_be_read() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(root, "rel/a.bin", b"one");
@@ -257,7 +255,7 @@ async fn bundle_errors_when_a_subdirectory_cannot_be_read() {
     write(root, "sibling/c.bin", b"three");
     let store = fs_store(root);
     let locked = root.join("rel/locked");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = crate::commands::origin::test_support::RestoreMode::lock(&locked);
     let unreadable = std::fs::read_dir(&locked).is_err();
     let results = if unreadable {
         Some((
@@ -267,7 +265,6 @@ async fn bundle_errors_when_a_subdirectory_cannot_be_read() {
     } else {
         None
     };
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let Some((blocked, sibling)) = results else {
         return; // permissions are not enforced (running as root)
