@@ -4299,7 +4299,7 @@ async fn a_scope_is_checked_before_the_chain_is_read() {
     let (status, body) = put_scoped(&gateway, &grant, serde_json::json!(foreign)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(
-        body.contains("not signed by the capability's pool owner"),
+        body.contains("not signed by the key that signed the capability"),
         "{body}"
     );
 

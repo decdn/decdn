@@ -1,6 +1,7 @@
-//! `decdn sponsor`: sign capabilities on a pool this keystore owns, over
-//! HTTP, for callers holding a bearer token, and optionally keep the pool
-//! topped up.
+//! `decdn sponsor`: sign capabilities on a pool this keystore owns or is an
+//! issuer of, over HTTP, for callers holding a bearer token, and optionally
+//! keep the pool topped up from this keystore's wallet (`topUp` is open to
+//! any caller).
 //!
 //! It is an internal service. The caller is a backend that decides who gets
 //! a capability; the proxy in front of that backend owns rate limits, TLS and
@@ -44,7 +45,8 @@ use super::pool::{ensure_owned, load_buyer_signer, parse_pool_id, resolve_verifi
 /// # Errors
 ///
 /// The chain coordinates do not resolve, the RPC serves another chain, the
-/// keystore does not unlock, it does not own the pool, the token file is
+/// keystore does not unlock, it neither owns the pool nor is an issuer of it,
+/// the token file is
 /// unusable, or the listen address cannot be bound.
 pub async fn sponsor(args: &SponsorArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
@@ -67,7 +69,17 @@ pub async fn sponsor(args: &SponsorArgs, config_path: Option<&Path>) -> anyhow::
         .pool_owner(pool_id)
         .await
         .context("read the pool's owner")?;
-    ensure_owned(owner, signer.address(), pool_id)?;
+    if owner != signer.address() {
+        let issuer = pool
+            .is_issuer(pool_id, signer.address())
+            .await
+            .context("read whether this keystore is an issuer of the pool")?;
+        if !issuer {
+            // Names the owner and the keystore, as for any non-owner.
+            ensure_owned(owner, signer.address(), pool_id)
+                .context("this keystore is not an issuer of the pool either")?;
+        }
+    }
 
     let sponsor = Arc::new(Sponsor::new(
         signer,

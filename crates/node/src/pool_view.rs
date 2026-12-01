@@ -163,6 +163,26 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
         let _ = (pool_id, signer);
         None
     }
+
+    /// The capability-intake issuer confirm: `issuerValidUntil(pool_id,
+    /// issuer)`, the last Unix second `issuer` may sign capabilities for the
+    /// pool (ADR 003 §Capability delegation). Intake calls it only for a
+    /// capability that recovers to a key other than the pool owner.
+    ///
+    /// - `Some(0)` — the key was never an issuer, or no chain is wired.
+    /// - `Some(u64::MAX)` — an active issuer.
+    /// - `Some(t)` — a revoked issuer, valid through `t`.
+    /// - `None` — the read faulted; intake drops the capability.
+    ///
+    /// The default answers `Some(0)`: the bare [`PoolProjection`] and test
+    /// doubles hold no chain. The production wrapper
+    /// ([`crate::payment_settlement::ResolvingPoolView`]) reads a
+    /// `(pool, issuer)` once in a batched admit read and keeps the answer for
+    /// [`POOL_REFRESH_INTERVAL`].
+    async fn issuer_valid_until(&self, pool_id: B256, issuer: Address) -> Option<u64> {
+        let _ = (pool_id, issuer);
+        Some(0)
+    }
 }
 
 /// One held `getPool` read.
