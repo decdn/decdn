@@ -20,7 +20,7 @@
 //!
 //! `active` takes the per-entry `active[i]` that `getRegisteredNodes` computes
 //! on-chain (`isActive(operator)`: registered AND active bond ≥ the operator's
-//! floor AND not ejected). `bindings`, `regions`, the reverse map, and the
+//! floor). `bindings`, `regions`, the reverse map, and the
 //! dial-address directory are unfiltered: an operator below its bond floor is
 //! inactive but still payable, and liveness is applied at read time via the
 //! shared `StakerSet`.

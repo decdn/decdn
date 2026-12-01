@@ -259,7 +259,7 @@ Our own local fault, such as a signing failure, books no loss. `loss_weight` mak
 
 **Payer-local policy, floored at one chunk plus one chunk group.** `pay_ahead_cap`, `pay_ahead_divisor` and `loss_weight` are payer configuration. They are not wire or governance parameters, they have no on-chain counterpart, and the two sides do not negotiate them. `pay_ahead_cap` bounds the credit that the payer holds at one node across all of its streams. A stream that holds less than one chunk group may always take one chunk past the cap, because the node sends no smaller frame, so the credit of other streams cannot starve it. A node has no parameter that lets it extend credit. A preimage pays for a whole chunk, and the last byte of a chunk is inside a bao leaf of up to one chunk group (16 KiB) that can extend past the chunk boundary. So the window is floored at one chunk plus one chunk group, and a stream can always make progress. A window at the floor gives the stop-and-wait cadence. A payer raises its cap as its confidence in the network grows, and it lowers the cap for a node that it has cause to doubt. Trust moves in one direction only: no rule lets a node extend more credit to a payer over time.
 
-**Takedown latency.** The node runs the in-flight takedown check ([ADR 011 § On Blacklist Event](011-content-takedown.md#on-blacklist-event)) before each send. A takedown that lands mid-stream stops delivery at the next frame. The stream's unused credit is stranded, which bounds the payer's loss to one window.
+**Takedown latency.** The node runs the in-flight takedown check ([ADR 011 § Enforcement](011-content-takedown.md#enforcement)) before each send. A takedown that lands mid-stream stops delivery at the next frame. The stream's unused credit is stranded, which bounds the payer's loss to one window.
 
 **Defaults.** `pay_ahead_cap` defaults to the price of 64 MiB at the default node rate, `pay_ahead_divisor` to 2, and `loss_weight` to 20. A drop can strand a stream's window, up to 17 MiB at 100 MiB/s and a 150 ms round trip. At the market rate, 17 MiB costs about $0.00017. A payer that wants to lose less keeps a smaller window. `chunk_bytes` is a fixed 1 MiB constant. The window's floor is `chunk_bytes` plus one 16 KiB chunk group. To keep a stream link-bound, the window covers the bytes in flight, `rate × RTT`, plus one chunk: a stream at 100 MiB/s needs about 7 MiB at a 50 ms round trip and about 17 MiB at 150 ms. Accepting a preimage costs the node one keccak and one advance of the lane's in-memory index, so a 1 MiB quantum carries neither a signature nor a disk commit of its own. The cap is small in USDC on purpose. The sum of the windows that all payers hold at one node is what that node takes if it leaves the network, and a small cap keeps that sum small against the revenue that the node gives up when it leaves.
 
@@ -690,7 +690,7 @@ Both register mappings are written lazily on first touch, so an inactive `(signe
 
 **Roles.**
 
-- **`owner` — the funder.** Transfers the deposit in, receives the `deposit − totalRedeemed` reclaim, owns the `poolNonce` sequence the `poolId` derives from, is the only address that may `topUp` and `closePool`, signs capabilities, and is the address the [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-hash-blacklisting) takedown and blacklist gates evaluate.
+- **`owner` — the funder.** Transfers the deposit in, receives the `deposit − totalRedeemed` reclaim, owns the `poolNonce` sequence the `poolId` derives from, is the only address that may `topUp` and `closePool`, and signs capabilities.
 - **`signer` — a delegated voucher authority.** Authorized by an owner-signed capability up to `cap` until `expiry`. Node-agnostic: one capability spends at every node. The owner can sign vouchers itself, as a node does on its upstream pulls. A client authorizes a key that it derives for each data dir ([ADR 012 § Ethereum Key](012-client.md#ethereum-key-secp256k1)). An owner can also delegate many capped signers.
 - **`provider` — a delivering node.** The payee named in the voucher's signed payload, the only address that can redeem it (the contract rebuilds the hash with `msg.sender`), and the recipient of the operator share.
 
@@ -964,7 +964,7 @@ The on-chain registry of bonded nodes is part of the `CapacityBond` contract, no
 struct NodeInfo {
     bytes32 nodeId;              // iroh NodeId (ed25519 public key, 32 bytes)
     address ethAddress;          // Ethereum address for payment pools (20 bytes)
-    bool    active;              // false after deregistration or ejection (1 byte)
+    bool    active;              // false after deregistration or reclaim displacement (1 byte)
     uint64  lastMultiaddrUpdate; // block.timestamp of last multiaddr change (8 bytes)
                                  // ↑ ethAddress + active + lastMultiaddrUpdate pack into one slot
     bytes   multiaddrs;          // packed QUIC multiaddrs (length-prefixed entries)
@@ -995,6 +995,9 @@ function updateMultiaddrs(bytes calldata multiaddrs) external;
 
 function deregisterNode() external;
 
+// Region self-attestation (ADR 030 § Region update): length-checked, no cooldown
+function updateRegion(string calldata newRegion) external;
+
 // NodeId reclaim (production — legitimate owner reclaims a squatted NodeId)
 function reclaimNodeId(
     bytes32 nodeId,
@@ -1022,7 +1025,7 @@ event NodeRegistered(
 );
 event NodeMultiaddrUpdated(bytes32 indexed nodeId, bytes multiaddrs);
 event NodeDeregistered(bytes32 indexed nodeId);
-event NodeAutoEjected(bytes32 indexed nodeId, uint256 remainingBond);
+event RegionUpdated(bytes32 indexed nodeId, string oldRegion, string newRegion);
 event NodeIdReclaimed(bytes32 indexed nodeId, address indexed previousOwner);
 ```
 
@@ -1032,9 +1035,8 @@ event NodeIdReclaimed(bytes32 indexed nodeId, address indexed previousOwner);
 
 - **One-to-one mapping.** Each `nodeId` maps to exactly one `ethAddress` and vice versa. Enforced with `require(nodeByAddress[msg.sender].nodeId == bytes32(0))` and `require(nodes[nodeId].ethAddress == address(0))`, where `bytes32(0)` is the sentinel for "unregistered". This enforces a one-bond-position-per-node invariant.
 - **`registerNode` rejects `nodeId == bytes32(0)`** (reserved as the unregistered sentinel). It binds `msg.sender` to `nodeId` — the caller's Ethereum address becomes `ethAddress`. This binding is on-chain and distinct from the ephemeral per-session `NodeId`-to-address binding in [§ Off-Chain (Ephemeral) Binding for Clients](#off-chain-ephemeral-binding-for-clients). `deregisterNode` does not clear `nodeIdToAddress`; only a rebind through `bindNodeId` or a `reclaimNodeId` clears it. The function performs one signature verification: the `ed25519Signature` parameter proves ownership of the NodeId's ed25519 private key — see [§ NodeId Ownership Verification](#nodeid-ownership-verification) below. `msg.sender` authenticates the Ethereum key, and the transaction carries `termsHash`, which records the operator's terms acceptance ([ADR 019 § Step 2.3 — Register node](019-node-onboarding.md#step-23--register-node)). `registerNode` then atomically writes the `nodeIdToAddress`/`addressToNodeId` mappings. There is no window in which a node is active in the mesh without a verifiable binding. The separate `CapacityBond.bindNodeId()` function in [§ On-Chain Registration](#on-chain-registration) remains available for rebinding (key rotation) after initial registration.
-- **`deregisterNode` deactivates without touching the bond.** Sets `active = false`, removes the operator from the active set, increments `registrationNonce[nodeId]` to invalidate any previously issued ed25519 registration signatures for this NodeId, and clears `declaredMbps` (emitting `MbpsDeclared(operator, old, 0)`). It does **not** return the bond — deactivation and bond exit are separate operations. An operator who changes their mind can re-register without re-funding — the retained bond clears `minBond` and, with the tier back at 0, the capacity curve as well; only the `declareMbps` call has to be repeated. Clearing the tier makes a full exit possible: the floor of `unbond` is `bond_required(declaredMbps)`, so an operator who left a tier standing would retain that much bond indefinitely. `deregisterNode` is the route to 0 for a *registered* node; an inactive operator (never registered, ejected, or displaced by `reclaimNodeId`) uses `declareMbps(0)`, which the contract accepts only from them ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). To withdraw, the operator calls `unbond(amount)`, which returns the TOKEN in the same transaction. Separating the two lets an operator pause node duties (stop serving, leave the active set) and keep its bond, while a full exit is `deregisterNode` followed by `unbond(activeBond)`.
-- **Ejection.** Governance ejection through `ejectNode` ([ADR 011 § Hash Evasion and Origin Blacklisting](011-content-takedown.md#hash-evasion-and-origin-blacklisting)) always sets the `blacklistEjected` latch. On an operator that is not already ejected, it also sets `ejected` and emits `EjectedByBlacklist`. If that operator has a registered node, it sets `active = false` and emits `NodeAutoEjected`. Ejection does not move the bond.
-- **`firstBondedAt` tracks continuous bonding.** An entry stamps `firstBondedAt = block.timestamp` when no tenure runs. An `unbond` that leaves the active bond below `bondFloorAtActivation` ends the tenure. It clears `firstBondedAt` and `bondFloorAtActivation` to 0, and the next entry stamps a new value. `deregisterNode` and ejection do not move the bond, so they keep `firstBondedAt`. The value anchors the operator's `age_ramp` governance weight ([ADR 026 § Governance](026-tokenomics.md#governance)). [ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula) defines an entry and the end of a tenure, and gives the reason for the reset.
+- **`deregisterNode` deactivates without touching the bond.** Sets `active = false`, removes the operator from the active set, increments `registrationNonce[nodeId]` to invalidate any previously issued ed25519 registration signatures for this NodeId, and clears `declaredMbps` (emitting `MbpsDeclared(operator, old, 0)`). It does **not** return the bond — deactivation and bond exit are separate operations. An operator who changes their mind can re-register without re-funding — the retained bond clears `minBond` and, with the tier back at 0, the capacity curve as well; only the `declareMbps` call has to be repeated. Clearing the tier makes a full exit possible: the floor of `unbond` is `bond_required(declaredMbps)`, so an operator who left a tier standing would retain that much bond indefinitely. `deregisterNode` is the route to 0 for a *registered* node; an inactive operator (never registered, or displaced by `reclaimNodeId`) uses `declareMbps(0)`, which the contract accepts only from them ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). To withdraw, the operator calls `unbond(amount)`, which returns the TOKEN in the same transaction. Separating the two lets an operator pause node duties (stop serving, leave the active set) and keep its bond, while a full exit is `deregisterNode` followed by `unbond(activeBond)`.
+- **`firstBondedAt` tracks continuous bonding.** An entry stamps `firstBondedAt = block.timestamp` when no tenure runs. An `unbond` that leaves the active bond below `bondFloorAtActivation` ends the tenure. It clears `firstBondedAt` and `bondFloorAtActivation` to 0, and the next entry stamps a new value. `deregisterNode` does not move the bond, so it keeps `firstBondedAt`. The value anchors the operator's `age_ramp` governance weight ([ADR 026 § Governance](026-tokenomics.md#governance)). [ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula) defines an entry and the end of a tenure, and gives the reason for the reset.
 
 #### Multiaddr Update Policy
 
@@ -1059,7 +1061,7 @@ Three tiers, from simplest to most scalable:
 
 1. **View functions.** `getRegisteredNodes(offset, limit)` with pagination. For tens of nodes, a single call with `limit = 100` returns the full node set. Clients call this on first startup to bootstrap their peer list, then track the registry active set for ongoing discovery (see [ADR 001 § Node Discovery](001-network.md#node-discovery-registry)).
 
-2. **Event logs.** Clients index `NodeRegistered`, `NodeMultiaddrUpdated`, `NodeDeregistered`, and `NodeAutoEjected` events (indexed by `nodeId`) to maintain a local cache. More efficient than repeated view calls for larger node sets.
+2. **Event logs.** Clients index `NodeRegistered`, `NodeMultiaddrUpdated`, `NodeDeregistered`, and `RegionUpdated` events (indexed by `nodeId`) to maintain a local cache. More efficient than repeated view calls for larger node sets.
 
 3. **Subgraph (future production).** A Graph Protocol subgraph indexing registry events for complex queries (nodes by region, active node count over time, churn analysis).
 
@@ -1130,21 +1132,15 @@ mapping(address => bytes32) public addressToNodeId;
 // Bundled per-operator binding + activity view (off-chain origin discovery;
 // ADR 016 § Off-Chain Read API, ADR 022 § Origin discovery). `nodeId` is
 // `bytes32(0)` if the operator never registered or cleared their binding via
-// rebinding; `active` is `false` if the operator is unbound, ejected,
+// rebinding; `active` is `false` if the operator is unbound
 // or holds an active bond below its floor.
 function nodeIdOf(address operator) external view returns (bytes32 nodeId, bool active);
 
 // Single-purpose per-operator activity check. Returns `true` iff `operator` is
 // currently registered with an active bond at or above its floor; `false`
-// for unregistered addresses, an active bond below the floor, and
-// ejected operators. A partial unbond keeps the operator active while the
-// retained bond covers the floor.
-// SECURITY: operator-level blacklist status (ADR 011) is intentionally NOT
-// consulted — this is a pure single-contract storage read; callers needing the
-// combined "authorized origin" predicate filter against
-// `ContentBlacklist.isOriginBlacklisted` themselves
-// (per [ADR 011 § Interaction with ContentBlacklist](011-content-takedown.md#interaction-with-contentblacklist)).
-// Equivalent to `(_, active) = nodeIdOf(operator)` without reading the binding
+// for unregistered addresses and an active bond below the floor. A partial
+// unbond keeps the operator active while the retained bond covers the floor.
+// A pure single-contract storage read. Equivalent to `(_, active) = nodeIdOf(operator)` without reading the binding
 // slot. Consumed by `OriginAssignment.addOrigin`
 // per [ADR 011 § Origin Assignment
 // Authority](011-content-takedown.md#origin-assignment-authority).
@@ -1241,7 +1237,7 @@ No contract validates `bytesDelivered` against any oracle of physical delivery �
 
 The bond and the pools are independent by design. The bond is TOKEN in `CapacityBond` on the governance chain. Pool funds are owner deposits in `PaymentPool` on a payment chain. This follows from the functional separation in [Consequences](#consequences): `PaymentPool` never holds or moves TOKEN bond, and never reads `CapacityBond`, so bond status never affects a redemption.
 
-**Ejection and exit do not block redemption.** A node that is ejected, deregistered or unbonded keeps the revenue it already earned:
+**Exit does not block redemption.** A node that is deregistered or unbonded keeps the revenue it already earned:
 
 - Outstanding vouchers redeem normally. Owner funds are never trapped.
 - `redeemMany` remains callable on any pool a node holds vouchers against. It checks pool and register state, not registry status. `closePool` / `reclaim` are unaffected on the owner side.

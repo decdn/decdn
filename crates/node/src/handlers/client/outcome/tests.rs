@@ -175,7 +175,6 @@ const fn refusal_is_listed(reason: ServeRejectReason) {
         | ServeRejectReason::BlobTooLarge
         | ServeRejectReason::HashDenied
         | ServeRejectReason::ChainHashDenied
-        | ServeRejectReason::OriginDenied
         | ServeRejectReason::ForeignNamespaceDeclined
         | ServeRejectReason::Unattested
         | ServeRejectReason::ChainStale
@@ -188,10 +187,6 @@ const fn refusal_is_listed(reason: ServeRejectReason) {
 /// together they reach every name in `INBOUND_FAILURE_REASONS`. A completed
 /// end counts on none.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table of every failed end and its reason"
-)]
 fn every_failed_end_counts_on_exactly_one_listed_reason() {
     let refusals = [
         ServeRejectReason::Withdrawn,
@@ -210,7 +205,6 @@ fn every_failed_end_counts_on_exactly_one_listed_reason() {
         ServeRejectReason::BlobTooLarge,
         ServeRejectReason::HashDenied,
         ServeRejectReason::ChainHashDenied,
-        ServeRejectReason::OriginDenied,
         ServeRejectReason::ForeignNamespaceDeclined,
         ServeRejectReason::Unattested,
         ServeRejectReason::ChainStale,

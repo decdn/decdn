@@ -81,7 +81,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             minBond: MIN_BOND,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
-            regionStabilityWindow: 7 days,
             currentTermsHash: keccak256("decdn operator terms v1"),
             feeRouterEpochLength: 7 days,
             feeRouterWindowEpochs: 13,

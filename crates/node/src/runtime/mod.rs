@@ -1055,7 +1055,6 @@ async fn build_chain_and_handlers(
                 Arc::clone(&seated_origins) as Arc<dyn crate::dht::SeatedOrigins>,
                 Arc::clone(&operator_to_node),
                 Arc::clone(&staker_set),
-                reload_state.content_denylist(),
             ))
         } else {
             tracing::warn!(
@@ -1070,7 +1069,6 @@ async fn build_chain_and_handlers(
             Arc::clone(&operator_to_node),
             Arc::clone(&staker_set),
         ),
-        reload_state.content_denylist(),
         stream_domain.clone(),
     );
     let attestations = Arc::new(crate::attestations::Attestations::open(
@@ -1188,14 +1186,6 @@ async fn build_chain_and_handlers(
         }
     }
 
-    // ADR 011 deny-set. Taken from the reload state rather than built here, so
-    // the handler and the SIGHUP / `decdn node reload` path hold the SAME `Arc`
-    // — a denylist entry added to the config file takes effect on reload with no
-    // handler rebuild and no restart, which is what makes it usable against a
-    // one-hour statutory clock. It is a compliance gate, so the deps literal
-    // below names it like every other field: a wiring site that drops it fails
-    // to compile rather than silently degrading to "deny nothing".
-    let content_denylist = reload_state.content_denylist();
     // Overload-protection gate (load-shed): sheds new serves under resource
     // pressure so in-flight streams stay fast. Bound to a named local, not
     // inlined into the deps literal, so the reload section (`[load_shed]`,
@@ -1328,7 +1318,6 @@ async fn build_chain_and_handlers(
         ),
         rate_per_mb: cfg.payment.rate_per_mb,
         max_concurrent_streams: MAX_CLIENT_STREAMS,
-        content_deny: Arc::clone(&content_denylist),
         chain_freshness: Some(chain_freshness.clone()),
         attestations: Some(Arc::clone(&attestations)),
         pull_through,
@@ -1393,24 +1382,25 @@ async fn build_chain_and_handlers(
         payment_services.push(payment_service);
     }
 
-    // Blacklist sync (ADR 011 § Node Behavior). Its boot pass reads the
-    // deny-set from the enumeration views at the `safe` block, then follows the
-    // `ContentBlacklist` mutation ledger by `eth_call`. It evicts held blobs
-    // whose hash is blacklisted in scope for this operator, which cascades to
-    // DHT-announce suppression (the republisher's `is_evicted` gate), open
-    // refusal, and delivery refusal — the node's only local
-    // protection against serving blacklisted content.
+    // Regional notice-list sync (ADR 011 § Node behavior). Its boot pass pages
+    // the tag sets of the regions this node follows at the `safe` block, then
+    // follows the `ContentBlacklist` mutation ledger by `eth_call`. It publishes
+    // the tags to the cache, whose `refuses` gate covers serve, DHT announce and
+    // fill, and evicts every held blob whose tag is listed.
     // `blacklist_ready_rx` gates the ALPN router below on that first snapshot.
     let (blacklist_ready_tx, blacklist_ready_rx) = oneshot::channel();
     let blacklist_sync = crate::blacklist_watcher::bootstrap(
         providers.read_only(receipt_poll_interval),
-        content_blacklist_addr,
-        infra.eth_signer.address(),
+        crate::blacklist_watcher::SyncTarget {
+            content_blacklist: content_blacklist_addr,
+            capacity_bond: capacity_bond_addr,
+            operator: infra.eth_signer.address(),
+            extra_regions: cfg.content.regions.clone(),
+        },
         infra.cache.clone(),
         Arc::clone(&warming),
         blacklist_ready_tx,
         &infra.node_metrics,
-        Arc::clone(&content_denylist),
         chain_freshness,
         &boot,
     )
@@ -2240,12 +2230,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // gate reads, so `decdn node health` cannot report a node as servable
         // while `serve_stream` is refusing it — and an operator who has just run
         // `decdn setup` sees `registry_active` flip without a restart.
-        .with_staker_set(Arc::clone(&ch.staker_set))
-        // Live content denylist for `admin_v1_status`'s
-        // `chain_denied_origins` (ADR 011). The SAME `Arc` the client
-        // handler and blacklist watcher hold, so the reported on-chain
-        // origin deny-set size is always current.
-        .with_denylist(reload_state.content_denylist());
+        .with_staker_set(Arc::clone(&ch.staker_set));
         tasks.spawn(async move {
             if let Err(err) = admin::serve(listener, state, rx).await {
                 tracing::error!(error = %err, "admin server exited with error");

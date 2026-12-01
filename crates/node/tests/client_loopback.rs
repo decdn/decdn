@@ -7894,63 +7894,6 @@ fn denied_hashes(hashes: &[Hash]) -> decdn_cache::DeniedHashes {
     )
 }
 
-fn content_with_origins(
-    origins: &[alloy::primitives::Address],
-) -> decdn_common::config::ResolvedContent {
-    decdn_common::config::ResolvedContent {
-        denied_origins: origins.iter().copied().collect(),
-        ..Default::default()
-    }
-}
-
-/// [`spawn_handler_server_with_metrics`] with an ADR 011 origin deny-set wired in.
-/// `owner` is the pool's funder as the serve gate reads it from `getPool.owner`
-/// (via a stub pool-view); the origin-blacklist gate refuses a pool whose owner
-/// is on the deny-set. Pool `remaining` is unbounded so only the deny-set — not
-/// the floor-`M` gate — can refuse.
-async fn spawn_handler_server_with_deny(
-    cache: CacheEngine,
-    store: Arc<dyn PoolStateStore>,
-    deny: Arc<decdn_node::content_deny::ContentDenylist>,
-    owner: Address,
-) -> anyhow::Result<(
-    EndpointAddr,
-    Arc<PrivateKeySigner>,
-    Endpoint,
-    tokio::task::JoinHandle<()>,
-    Arc<Metrics>,
-)> {
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-    let handler = build_handler_limited_configured(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store,
-        RATE_PER_MB,
-        16,
-        |deps| {
-            deps.content_deny = deny;
-            support::set_pool_view(
-                deps,
-                Arc::new(FixedRemainingPoolView {
-                    owner,
-                    remaining: U256::MAX,
-                }),
-            );
-        },
-    )?;
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-    Ok((target, server_eth, server_ep, server_task, metrics))
-}
-
 /// ADR 011 §Local Denylist / §On Blacklist Event step 2: a denied hash is
 /// refused even though the node still physically holds the bytes.
 ///
@@ -8014,24 +7957,24 @@ async fn denylisted_hash_is_refused_even_when_held() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// ADR 011 §`StreamRequest` Response: a GOVERNANCE takedown must answer the
-/// same wire code as the operator's own denylist entry above.
+/// ADR 011 §`StreamRequest` Response: a regional notice must answer the same
+/// wire code as the operator's own denylist entry above.
 ///
 /// A distinct code for either list would tell a client which list a hash is
-/// on, and since the governance list is public on-chain, the local code would
+/// on, and since the regional lists are public on-chain, the local code would
 /// be a unique fingerprint for "this operator denied it privately". Precisely
 /// the map of an operator's legal exposure the ADR forecloses.
 ///
 /// The metric split is the part that MAY differ, and does: it is the operator's
 /// own gauge and no client can read it.
 #[tokio::test(flavor = "multi_thread")]
-async fn governance_denied_hash_is_refused_as_hash_blacklisted() -> anyhow::Result<()> {
-    let payload = b"content under a governance takedown".to_vec();
+async fn regionally_listed_hash_is_refused_as_declined() -> anyhow::Result<()> {
+    let payload = b"content under a regional notice".to_vec();
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
 
-    // The watcher denies *and* evicts; deny only, so the test proves the deny
-    // gate is what produced the code rather than the eviction arm below it.
-    cache.set_chain_denied_one(hash, true);
+    // The watcher lists the tag *and* evicts; list only, so the test proves the
+    // deny gate is what produced the code rather than the eviction arm below it.
+    cache.set_chain_deny_tags([decdn_protocol::deny_tag(hash.as_bytes())].into());
     anyhow::ensure!(!cache.is_denied(hash), "not on the LOCAL list");
 
     let (store, signer, deposit) = seeded_store()?;
@@ -8053,10 +7996,10 @@ async fn governance_denied_hash_is_refused_as_hash_blacklisted() -> anyhow::Resu
     )
     .await
     .err()
-    .ok_or_else(|| anyhow::anyhow!("a governance-blacklisted blob must be refused"))?;
+    .ok_or_else(|| anyhow::anyhow!("a regionally listed blob must be refused"))?;
     anyhow::ensure!(
         err.to_string().contains("Declined"),
-        "a governance takedown must sign Declined: {err}"
+        "a regional notice must sign Declined: {err}"
     );
     support::assert_inbound_failures_attributed(&metrics, 1).await?;
     let encoded = metrics.encode()?;
@@ -8065,7 +8008,7 @@ async fn governance_denied_hash_is_refused_as_hash_blacklisted() -> anyhow::Resu
             &encoded,
             "decdn_serve_stream_rejected_chain_hash_denied_total 1"
         ),
-        "the governance refusal has its own operator-side counter"
+        "the regional refusal has its own operator-side counter"
     );
     anyhow::ensure!(
         metric_line_present(&encoded, "decdn_serve_stream_rejected_hash_denied_total 0"),
@@ -8143,7 +8086,7 @@ async fn takedown_mid_stream_terminates_the_delivery() -> anyhow::Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    deny_cache.set_chain_denied_one(hash, true);
+    deny_cache.set_chain_deny_tags([decdn_protocol::deny_tag(hash.as_bytes())].into());
 
     let err = fetch
         .await?
@@ -8183,7 +8126,6 @@ async fn unseating_the_attesting_origin_mid_stream_terminates_the_delivery() -> 
         decdn_node::dht::AttestationVerifier::new(
             Arc::clone(&seats) as Arc<dyn SeatedOrigins>,
             decdn_node::dht::attestation::test_support::registered([ORIGIN.address()]),
-            Arc::new(decdn_node::content_deny::ContentDenylist::empty()),
             domain(),
         ),
         None,
@@ -8852,37 +8794,6 @@ async fn client_capability_signed_by_a_non_owner_registers_no_lane() -> anyhow::
     Ok(())
 }
 
-/// What [`delegate_signer_store`] hands back: the seeded store, the funder
-/// signer, and the delegate voucher signer.
-type DelegateSignerFixture = (
-    Arc<dyn PoolStateStore>,
-    Arc<PrivateKeySigner>,
-    Arc<PrivateKeySigner>,
-);
-
-/// A pool-state store seeded with one lane whose pool FUNDER and pinned
-/// `voucher_signer` are distinct addresses — the publisher-pays delegate shape,
-/// where the funder put up the deposit and a throwaway hot key signs vouchers.
-/// Returns the store, the funder signer, and the delegate signer.
-fn delegate_signer_store() -> anyhow::Result<DelegateSignerFixture> {
-    let funder = Arc::new(PrivateKeySigner::random());
-    let delegate = Arc::new(PrivateKeySigner::random());
-    let deposit = U256::from(10_000_000u64);
-    let store = Arc::new(MemoryPoolStateStore::new());
-    store.record(&LaneState::hydrate(
-        pool_id(),
-        delegate.address(),
-        operator_addr(),
-        deposit,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-    Ok((store, funder, delegate))
-}
-
 /// Build the `StreamRequestExt` carrying a valid client binding for `signer`
 /// over `client_node_id` — the honest requester never sends one, so the binding
 /// tests construct it by hand.
@@ -8897,147 +8808,6 @@ fn binding_ext(
         }),
         ..Default::default()
     })
-}
-
-/// COMPLIANCE REGRESSION GUARD (ADR 011 §On Blacklist Event). The takedown gate
-/// keys on the pool's FUNDER, never on the lane's voucher signer. A blacklisted
-/// funder that delegates signing to a clean throwaway key must still be refused
-/// for `origin_denied`, at admission, before any `ChunkData`.
-///
-/// This test fails the moment any blacklist / `content_deny` check is re-keyed
-/// onto `voucher_signer` — which is exactly the silent compliance break a
-/// blanket `state.client` → `voucher_signer` rename would cause.
-#[tokio::test(flavor = "multi_thread")]
-async fn blacklisted_funder_is_refused_even_behind_a_clean_delegate() -> anyhow::Result<()> {
-    let payload = b"a clean delegate does not launder a blacklisted funder".to_vec();
-    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
-    let (store, funder, delegate) = delegate_signer_store()?;
-    // Only the funder is on the deny-set; the delegate signer is clean.
-    let deny = Arc::new(decdn_node::content_deny::ContentDenylist::new(
-        &content_with_origins(&[funder.address()]),
-    ));
-    let (target, _server_eth, server_ep, server_task, metrics) =
-        spawn_handler_server_with_deny(cache, store, deny, funder.address()).await?;
-
-    let client_sk = fresh_key();
-    let client_node_id = B256::from(*client_sk.public().as_bytes());
-    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-
-    let ext = binding_ext(&delegate, client_node_id)?;
-    let req = StreamRequest {
-        hash: *hash.as_bytes(),
-        namespace_id: decdn_protocol::client::NO_NAMESPACE,
-        payment_pool: decdn_protocol::PoolAccount::eip155(CHAIN_ID, [0x34; 20]),
-        pool_id: pool_id().into(),
-        byte_offset: 0,
-        byte_len: 0,
-        timestamp_us: now_us(),
-    };
-    let refusal =
-        raw_request_refused_at_first_proof(&client_ep, target, &req, Some(&ext), &delegate).await?;
-    anyhow::ensure!(
-        refusal == StreamError::Declined,
-        "a blacklisted funder must be refused behind a clean delegate, got {refusal:?}"
-    );
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    anyhow::ensure!(
-        metric_line_present(
-            &metrics.encode()?,
-            "decdn_serve_stream_rejected_origin_denied_total 1"
-        ),
-        "the compliance gauge must count the delegated-lane refusal"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// COMPLIANCE REGRESSION GUARD (ADR 011 §On Blacklist Event), mid-stream half.
-///
-/// The per-MB in-flight takedown re-checks in `window.rs` / `delivery.rs` are
-/// keyed on the FUNDER. Only a comment stops them being re-keyed onto
-/// `voucher_signer`, and the open-time delegated-funder test passes either way
-/// because it never reaches a voucher boundary. This one blacklists the funder
-/// AFTER delivery is under way on a lane whose signer is a clean, never-
-/// blacklisted delegate: if the re-check moved to the signer, the stream would
-/// run to completion and this test fails.
-#[tokio::test(flavor = "multi_thread")]
-async fn blacklisting_the_funder_mid_stream_cuts_off_a_delegated_delivery() -> anyhow::Result<()> {
-    // 4 voucher accounting intervals at the fixed `CHUNK_BYTES`, so
-    // plenty of boundaries remain after the deny-set flip.
-    let payload = vec![0x6Bu8; 16 * 1024 * 1024];
-    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
-    let (store, funder, delegate) = delegate_signer_store()?;
-    // Starts empty — nothing is denied at open time, so the request is admitted
-    // and the cut-off can only come from the mid-stream re-check.
-    let deny = Arc::new(decdn_node::content_deny::ContentDenylist::empty());
-    let (target, server_eth, server_ep, server_task, metrics) = spawn_handler_server_with_deny(
-        cache,
-        Arc::clone(&store),
-        Arc::clone(&deny),
-        funder.address(),
-    )
-    .await?;
-
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let ctx = pool_context(&client_ep, Arc::clone(&delegate), U256::from(10_000_000u64));
-    let fetch_ep = client_ep.clone();
-    let server_addr = server_eth.address();
-    let hash_bytes = *hash.as_bytes();
-    let fetch = tokio::spawn(async move {
-        stream_fetch(
-            &fetch_ep,
-            target,
-            &ctx,
-            &stream_domain(),
-            server_addr,
-            hash_bytes,
-            0,
-            now_us(),
-            Duration::from_secs(30),
-        )
-        .await
-    });
-
-    // Wait for the first accepted (delegate-signed) voucher: proof the request
-    // was admitted and bytes are flowing, so the flip lands mid-stream rather
-    // than racing the open-time gate.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !store
-        .load_all()?
-        .iter()
-        .any(|state| state.owed() > U256::ZERO)
-    {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "no delegate-signed voucher was ever accepted; the test never reached the \
-             mid-stream path"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    // Only the FUNDER goes on the deny-set; the delegate signer stays clean.
-    deny.set_chain_origins(std::collections::HashSet::from([funder.address()]));
-
-    let err = fetch.await?.err().ok_or_else(|| {
-        anyhow::anyhow!(
-            "delivery must not complete once the funder is blacklisted — the mid-stream \
-             re-check has been re-keyed onto the voucher signer"
-        )
-    })?;
-    // The dispatch sink counts the stop once the serve task returns, which can
-    // trail the client seeing the reset.
-    support::assert_inbound_failures_attributed(&metrics, 1).await?;
-    anyhow::ensure!(
-        metric_line_present(
-            &metrics.encode()?,
-            "decdn_serve_stream_terminated_takedown_total 1"
-        ),
-        "the cut-off must be metered as an in-flight termination, not a completed \
-         delivery ({err})"
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
 }
 
 /// Open a cache pre-seeded with TWO distinct blobs (via a shared filesystem

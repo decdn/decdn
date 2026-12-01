@@ -251,7 +251,7 @@ fn node_up() -> NodeSection {
             republish: RepublishHealth {
                 scheduled_records: 1_204,
             },
-            chain_denied_origins: 0,
+            chain_deny_tags: 0,
             operator_address: Some(OPERATOR.to_owned()),
             pull_through: Some(decdn_common::admin::PullThroughStatus {
                 enabled: true,

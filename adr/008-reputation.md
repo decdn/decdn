@@ -116,4 +116,4 @@ flowchart TD
 
 - A node learns a peer is unreliable only by interacting with it — there is no early warning from other nodes' experience. This cost is bounded: mandatory progressive BLAKE3 verification plus no-payment-on-failed-delivery cap a bad interaction at roughly one unpaid window of wasted ingress, and the peer earns nothing for shipping garbage (see [ADR 003 § Corrupted delivery](003-payments.md#corrupted-delivery)).
 - A node's view is inherently biased toward its own usage pattern. This is intended — local observation is the signal.
-- Network-wide avoidance of a persistently bad actor is not automatic. Each client that encounters a bad or mediocre node down-weights it independently. Governance ejection of an operator that keeps serving blacklisted content is the one network-wide removal ([ADR 011 § Hash Evasion and Origin Blacklisting](011-content-takedown.md#hash-evasion-and-origin-blacklisting)).
+- Network-wide avoidance of a persistently bad actor is not automatic. Each client that encounters a bad or mediocre node down-weights it independently. The protocol has no network-wide removal of an operator.

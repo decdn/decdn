@@ -76,7 +76,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             minBond: 50_000e18,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
-            regionStabilityWindow: 7 days,
             currentTermsHash: keccak256("decdn operator terms v1"),
             feeRouterEpochLength: 7 days,
             feeRouterWindowEpochs: 13,
@@ -122,9 +121,9 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(d.bond.getRoleAdmin(d.bond.PAUSER_ROLE()), GOVERNANCE_ROLE, "bond pauser admin");
         assertEq(d.router.getRoleAdmin(d.router.PAUSER_ROLE()), GOVERNANCE_ROLE, "router pauser admin");
         assertEq(
-            d.blacklist.getRoleAdmin(d.blacklist.EMERGENCY_MULTISIG_ROLE()),
+            d.originAssignment.getRoleAdmin(d.originAssignment.EMERGENCY_ROLE()),
             GOVERNANCE_ROLE,
-            "blacklist emergency admin"
+            "originAssignment emergency admin"
         );
         // GOVERNANCE_ROLE is frozen: its admin is the renounced DEFAULT_ADMIN_ROLE.
         assertEq(d.router.getRoleAdmin(GOVERNANCE_ROLE), DEFAULT_ADMIN_ROLE, "governance role frozen");
@@ -178,7 +177,10 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     function test_roleMatrix_emergencyMultisigGrants() public view {
-        assertTrue(d.blacklist.hasRole(d.blacklist.EMERGENCY_MULTISIG_ROLE(), emergencyMultisig), "blacklist emergency");
+        assertTrue(
+            d.originAssignment.hasRole(d.originAssignment.EMERGENCY_ROLE(), emergencyMultisig),
+            "originAssignment emergency"
+        );
     }
 
     // The emergency multisig must hold PAUSER_ROLE on every deployed Pausable
@@ -211,10 +213,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     // -----------------------------------------------------------------
     // Cross-contract wiring (ADR 016 § Post-Deployment Initialization)
     // -----------------------------------------------------------------
-
-    function test_crossContractWiring_capacityBondPeerRoles() public view {
-        assertTrue(d.bond.hasRole(d.bond.BLACKLIST_ROLE(), address(d.blacklist)), "blacklist to bond eject");
-    }
 
     // Peer wiring for the three contracts added in #452. Lives in the canonical
     // role-matrix test (not only the E2E lifecycle test) so a wiring regression
@@ -319,24 +317,27 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     // no-op. Routed through an external wrapper because `vm.expectRevert` only
     // catches reverts at external-call boundaries.
     //
-    // Every other peer role is granted; only the blacklist's BLACKLIST_ROLE on
-    // CapacityBond is skipped, which is the exact gap the guard exists to catch.
-    function test_assertPeerRolesWired_revertsWhenBlacklistEjectorUnwired() public {
+    // Every other peer role is granted; only the emergency multisig's
+    // EMERGENCY_ROLE on OriginAssignment is skipped, which is the exact gap the
+    // guard exists to catch.
+    function test_assertPeerRolesWired_revertsWhenNamespaceSuspensionUnwired() public {
         DeployConfig memory cfg2 = _testConfig();
         Deployment memory d2 = _deployTargets(cfg2, _deployTimelock(cfg2));
         _deployGovernor(cfg2, d2);
         // Deployer still holds the admin roles (handoff skipped).
+        bytes32 bondPauser = d2.bond.PAUSER_ROLE();
+        bytes32 routerPauser = d2.router.PAUSER_ROLE();
+        bytes32 emergencyRole = d2.originAssignment.EMERGENCY_ROLE();
         vm.startPrank(cfg2.deployer);
-        d2.blacklist.grantRole(d2.blacklist.EMERGENCY_MULTISIG_ROLE(), cfg2.emergencyMultisig);
-        d2.bond.grantRole(d2.bond.PAUSER_ROLE(), cfg2.emergencyMultisig);
-        d2.router.grantRole(d2.router.PAUSER_ROLE(), cfg2.emergencyMultisig);
+        d2.bond.grantRole(bondPauser, cfg2.emergencyMultisig);
+        d2.router.grantRole(routerPauser, cfg2.emergencyMultisig);
         vm.stopPrank();
         vm.expectRevert(
             abi.encodeWithSelector(
                 BaseProtocolDeploy.PeerRoleNotWired.selector,
-                address(d2.bond),
-                d2.bond.BLACKLIST_ROLE(),
-                address(d2.blacklist)
+                address(d2.originAssignment),
+                emergencyRole,
+                cfg2.emergencyMultisig
             )
         );
         this.externalAssertPeerRolesWired(cfg2, d2);
@@ -845,8 +846,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     // ZeroAddress fail-fast checks in `_deployTargets`. One test per validated
-    // field — these guard against silent misconfiguration (e.g. ContentBlacklist
-    // granting EMERGENCY_MULTISIG_ROLE to `address(0)` when the multisig is zero).
+    // field — these guard against silent misconfiguration (e.g. OriginAssignment
+    // granting EMERGENCY_ROLE to `address(0)` when the multisig is zero).
 
     function externalDeployTargets(DeployConfig calldata cfgIn) external returns (Deployment memory) {
         return _deployTargets(cfgIn, _deployTimelock(cfgIn));

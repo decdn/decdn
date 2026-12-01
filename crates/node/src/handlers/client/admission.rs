@@ -211,17 +211,6 @@ impl ClientHandler {
             }
         }
 
-        // ADR 011 § On Blacklist Event: refuse a pool whose funder
-        // (`getPool.owner`) is on the local `denied_origins` or the on-chain
-        // origin blacklist. Spend authority is a signer question and compliance
-        // a funder question, so a clean delegate signer does not launder a
-        // blacklisted funder.
-        if let Some(status) = pool_status
-            && self.content_deny.is_origin_denied(&status.owner)
-        {
-            return Err(ServeRejectReason::OriginDenied);
-        }
-
         // A `Closing` pool takes no top-up, and its redemption ends at the
         // dispute deadline, so this node does not serve on it. A requester that
         // holds a lane, or presents a verified grant for one, hears `Unfunded`;
@@ -361,9 +350,7 @@ impl ClientHandler {
             );
             return Err(ServeRejectReason::InsufficientDeposit);
         }
-        let guards = self
-            .send_guards(&lane, funding.pool_status.map(|s| s.owner))
-            .await;
+        let guards = self.send_guards(&lane).await;
         Ok(Admitted {
             lane_key,
             lane,

@@ -10,8 +10,8 @@
 //!     new quota, swapping it in under an `RwLock`. Token-bucket state
 //!     is *not* preserved across the rebuild. `0` in any `security.*`
 //!     field disables that layer.
-//!   - the `[content]` denylist (`content.denied_hashes`,
-//!     `content.denied_origins`) — hot reload here is load-bearing, not a
+//!   - the `[content]` denylist (`content.denied_hashes`) — hot reload here
+//!     is load-bearing, not a
 //!     convenience: ADR 011 sizes this mechanism to the one-hour removal
 //!     clock, so a takedown must never wait on a daemon restart.
 //!   - all of `[load_shed]` — the live `LoadShedController` swaps its
@@ -539,19 +539,15 @@ impl ReloadableSection for PinnedHashesSection {
 /// restart-only denylist would put a daemon bounce (dropping every in-flight
 /// paid stream) on the critical path of discharging a legal order.
 ///
-/// Unlike the other sections there is no `attach_*` handle to be missing: the
-/// deny-set is constructed before the handler is, and both hold the same `Arc`.
-/// A swap is therefore always effective.
+/// `content.regions` is restart-only: the blacklist sync reads it at boot.
 struct ContentSection {
-    deny: Arc<crate::content_deny::ContentDenylist>,
-    /// Live cache engine, for the hash half of the denylist. Same lifecycle as
+    /// Live cache engine, which holds the denylist. Same lifecycle as
     /// [`PinnedHashesSection::engine`] — attached via
     /// [`RuntimeReloadState::attach_cache`] before the reload loop runs.
     ///
-    /// Hashes go to the engine rather than to `deny` because "will this node
-    /// serve/announce/acquire this hash" has four consumers and ADR 011 needs
-    /// one answer for all of them; see `CacheEngine::refuses`. `deny` keeps the
-    /// origin half, which the cache knows nothing about.
+    /// Hashes go to the engine because "will this node serve/announce/acquire
+    /// this hash" has four consumers and ADR 011 needs one answer for all of
+    /// them; see `CacheEngine::refuses`.
     engine: std::sync::Mutex<Option<decdn_cache::CacheEngine>>,
     buf: std::sync::Mutex<Option<decdn_common::config::ResolvedContent>>,
 }
@@ -582,21 +578,10 @@ impl ReloadableSection for ContentSection {
                 .context("invalid content.denied_hashes"),
             )
             .unwrap_or_default();
-        let denied_origins = bag
-            .try_with(
-                "content.denied_origins",
-                decdn_common::config::parse_denied_origins(
-                    file.content
-                        .as_ref()
-                        .and_then(|c| c.denied_origins.as_deref()),
-                )
-                .context("invalid content.denied_origins"),
-            )
-            .unwrap_or_default();
         if let Ok(mut g) = self.buf.lock() {
             *g = Some(decdn_common::config::ResolvedContent {
                 denied_hashes,
-                denied_origins,
+                regions: Vec::new(),
             });
         }
     }
@@ -604,7 +589,7 @@ impl ReloadableSection for ContentSection {
         let Some(resolved) = drain_or_log(&self.buf, self.name()) else {
             return;
         };
-        let denied_origins = self.deny.set_local_origins(&resolved);
+        let denied_hashes = resolved.denied_hashes;
         let Ok(engine_guard) = self.engine.lock() else {
             // Same poison handling as `PinnedHashesSection`: forfeit the swap
             // rather than panic. Unlike pinning, a forfeited swap here leaves a
@@ -618,14 +603,13 @@ impl ReloadableSection for ContentSection {
         };
         let hash_diff = engine_guard
             .as_ref()
-            .map(|engine| engine.set_denied(&resolved.denied_hashes));
+            .map(|engine| engine.set_denied(&denied_hashes));
         tracing::info!(
             section = self.name(),
-            denied_hashes = resolved.denied_hashes.len(),
+            denied_hashes = denied_hashes.len(),
             denied_hashes_added = hash_diff.map(|d| d.added),
             denied_hashes_removed = hash_diff.map(|d| d.removed),
             denied_hashes_skipped_no_cache_attached = hash_diff.is_none(),
-            denied_origins,
             "config reload section applied"
         );
     }
@@ -838,7 +822,6 @@ impl RuntimeReloadState {
             buf: std::sync::Mutex::new(None),
         });
         let content = Arc::new(ContentSection {
-            deny: Arc::new(crate::content_deny::ContentDenylist::new(&initial.content)),
             engine: std::sync::Mutex::new(None),
             buf: std::sync::Mutex::new(None),
         });
@@ -895,16 +878,6 @@ impl RuntimeReloadState {
     pub fn attach_cache(&self, engine: Option<decdn_cache::CacheEngine>) {
         attach_engine_to_section(&self.content.engine, engine.clone(), "content");
         attach_engine_to_section(&self.pinned.engine, engine, "pinned_hashes");
-    }
-
-    /// The live ADR 011 deny-set, for wiring into the client handler.
-    ///
-    /// Deliberately a getter rather than an `attach_*`: the deny-set is owned
-    /// here and shared out, so there is no window in which the handler holds a
-    /// deny-set the reload path cannot reach. The `attach_*` pattern exists for
-    /// handles built *after* this state; this one is built *with* it.
-    pub fn content_denylist(&self) -> Arc<crate::content_deny::ContentDenylist> {
-        Arc::clone(&self.content.deny)
     }
 
     /// Attach the live `ConnectionLimiter` after it's been built. Same

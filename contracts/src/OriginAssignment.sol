@@ -35,12 +35,10 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 /// @dev    OZ bases per ADR 016 § Contract Inventory: `AccessControl` (governance
 ///         gating) + `ReentrancyGuard` (all cross-contract reads are views, but
 ///         the guard matches the inventory and the repo's external-call-then-write
-///         convention). Holds no funds. Blacklist filtering is not a concern of
-///         this contract: the seat set is a routing hint, and consumers of
-///         `getOrigins` filter each operator against `ContentBlacklist` and
-///         `CapacityBond.isActive` themselves (ADR 011 § Interaction with
-///         ContentBlacklist). `pruneInactiveOrigin` keeps the set from
-///         accumulating operators that have left the active set.
+///         convention). Holds no funds. The seat set is a routing hint, and
+///         consumers of `getOrigins` filter each operator against
+///         `CapacityBond.isActive` themselves. `pruneInactiveOrigin` keeps the
+///         set from accumulating operators that have left the active set.
 contract OriginAssignment is AccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.AddressSet;
     using EnumerableSet for EnumerableSet.UintSet;
@@ -203,12 +201,7 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     ///      never re-checked, so a transient failure on a live origin cannot
     ///      block seating a new one (issue #1107). External `ownerOf` /
     ///      `isActive` reads precede the set write; safe under `nonReentrant`
-    ///      (the reads are views). Blacklist status is deliberately NOT checked
-    ///      here — the seat set is a routing hint and consumers of `getOrigins`
-    ///      filter against `ContentBlacklist` themselves (ADR 011 § Interaction
-    ///      with ContentBlacklist); an operator blacklisted at the operator
-    ///      level is already ejected from `CapacityBond`, so `isActive` above
-    ///      rejects it regardless.
+    ///      (the reads are views).
     // slither-disable-next-line reentrancy-no-eth
     function addOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // Vetting first: it is the blocking prerequisite an unvetted caller must
@@ -262,15 +255,12 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
     }
 
     /// @notice Permissionless: remove an operator that has left the active set
-    ///         (unbonded, deregistered, or blacklist-ejected —
-    ///         every operator blacklisted at the operator level is ejected from
-    ///         `CapacityBond`, so this reaches them too) from a namespace's set.
-    ///         The contract checks `CapacityBond.isActive` itself, so a caller
-    ///         cannot grief by naming a still-active operator. Storage hygiene,
-    ///         not enforcement: consumers already skip an inactive or blacklisted
-    ///         operator at routing time (ADR 011 § Interaction with
-    ///         ContentBlacklist), so this only keeps the on-chain set from
-    ///         accumulating dead entries against the per-namespace cap.
+    ///         (unbonded or deregistered) from a namespace's set. The contract
+    ///         checks `CapacityBond.isActive` itself, so a caller cannot grief by
+    ///         naming a still-active operator. Storage hygiene, not enforcement:
+    ///         consumers already skip an inactive operator at routing time, so
+    ///         this only keeps the on-chain set from accumulating dead entries
+    ///         against the per-namespace cap.
     // slither-disable-next-line reentrancy-no-eth
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // aderyn-ignore-next-line(reentrancy-state-change)
@@ -347,8 +337,6 @@ contract OriginAssignment is AccessControl, ReentrancyGuard {
 
     /// @notice Strict set membership, false while the namespace is suspended.
     ///         `namespaceId == 0` has no set, so this is always false.
-    ///         Operator-level blacklist status is NOT consulted here —
-    ///         off-chain consumers filter against `ContentBlacklist`.
     function isAuthorizedOrigin(uint256 namespaceId, address operator) external view returns (bool) {
         return !isSuspended(namespaceId) && _origins[namespaceId].contains(operator);
     }

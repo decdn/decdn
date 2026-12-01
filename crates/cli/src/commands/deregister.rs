@@ -24,16 +24,11 @@
 //!
 //! There is no phase to select from chain state — this is one transaction
 //! that either applies or reverts. There is still a pre-flight
-//! read, of registry state (`getNodeByAddress` + `ejected`, NOT the composite
-//! `isActive` — see `build_plan`), so the two states the operator can be in
-//! are named up front instead of surfacing as a bare `NodeNotActive` revert:
-//! already deregistered, or ejected.
-//!
-//! Both exit the same way — `decdn node unbond --all`, which releases the tier
-//! via `declareMbps(0)` for any inactive operator (#1361) — but they need
-//! different advice about RE-ENTRY, which is why the states are distinguished:
-//! a blacklist-ejected operator's `registerNode` reverts until governance calls
-//! `unEjectNode`, so pointing them at `decdn node register` would be wrong.
+//! read, of registry state (`getNodeByAddress`, NOT the composite `isActive` —
+//! see `build_plan`), so an operator that is not registered hears so up front
+//! instead of a bare `NodeNotActive` revert, with both routes named:
+//! `decdn node register` re-enters, and `decdn node unbond --all` exits by
+//! releasing the tier via `declareMbps(0)` for any inactive operator (#1361).
 
 use std::io;
 use std::path::Path;
@@ -101,10 +96,6 @@ pub(crate) struct Plan {
     /// Whether the node is currently in the active set — the gate
     /// `deregisterNode` itself enforces.
     pub(crate) active: bool,
-    /// Set when the operator was removed by the contract rather than by
-    /// choice. Distinguishes the two `!active` states, which need different
-    /// advice: an ejected operator has no `deregisterNode` to make.
-    pub(crate) ejected: bool,
     /// The tier this call will clear, and therefore the `bondRequired` floor it
     /// releases. `0` when none was ever declared.
     pub(crate) declared_mbps: u64,
@@ -115,7 +106,7 @@ pub(crate) struct Plan {
 /// Read the operator's registry state.
 ///
 /// `isActive` is the contract's own composite predicate (registered, active
-/// bond over the operator's floor, not ejected), so it is NOT what
+/// bond over the operator's floor), so it is NOT what
 /// `deregisterNode` gates on — that reads `_nodes[operator].active` alone. An
 /// operator below its floor is `isActive == false` yet still deregisterable. The
 /// registered-set membership read below is the precise signal; `isActive` is
@@ -132,11 +123,6 @@ async fn build_plan<P: alloy::providers::Provider + Clone>(
         .call()
         .await
         .with_context(|| ctx("getNodeByAddress"))?;
-    let ejected = bond
-        .ejected(operator)
-        .call()
-        .await
-        .with_context(|| ctx("ejected"))?;
     let declared = bond
         .declaredMbps(operator)
         .call()
@@ -151,7 +137,6 @@ async fn build_plan<P: alloy::providers::Provider + Clone>(
     Ok(Plan {
         capacity_bond,
         active: info.active,
-        ejected,
         // Saturating rather than `try_into`: the tier is bounded by the
         // contract's own capacity band, so a value past `u64` is unreachable —
         // and failing the whole command on an unreachable read would be worse
@@ -167,13 +152,6 @@ fn ensure_active(plan: &Plan) -> anyhow::Result<()> {
     if plan.active {
         return Ok(());
     }
-    anyhow::ensure!(
-        !plan.ejected,
-        "this operator was ejected by the contract, so there is no registration to \
-         deregister — `deregisterNode` would revert NodeNotActive. Exit directly with \
-         `decdn node unbond --all`, which releases the declared tier for an inactive \
-         operator and returns the bond."
-    );
     anyhow::bail!(
         "this operator is not in the active node set — either it never registered, or it \
          has already been deregistered. `decdn node register` re-enters; \
@@ -232,7 +210,6 @@ pub(crate) fn write_plan(
             "dry_run": dry_run,
             "capacity_bond": format!("{:#x}", p.capacity_bond),
             "active": p.active,
-            "ejected": p.ejected,
             "declared_mbps": p.declared_mbps,
             "retained_bond_base": p.retained_bond.to_string(),
             "deregister_tx": tx_hex,
@@ -242,7 +219,6 @@ pub(crate) fn write_plan(
     // Base units: 1 TOKEN = 1e18 base units.
     writeln!(w, "capacity_bond={:#x}", p.capacity_bond)?;
     writeln!(w, "active={}", p.active)?;
-    writeln!(w, "ejected={}", p.ejected)?;
     writeln!(w, "declared_mbps={}", p.declared_mbps)?;
     writeln!(w, "retained_bond_base={}", p.retained_bond)?;
     match tx_hex {

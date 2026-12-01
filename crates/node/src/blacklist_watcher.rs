@@ -1,45 +1,40 @@
-//! Blacklist sync (ADR 011 § Node Behavior).
+//! Regional notice-list sync (ADR 011 § Node behavior).
 //!
-//! Every paid-delivery node keeps a local deny index that mirrors
-//! `ContentBlacklist` and enforces it: it refuses and evicts every hash that is
-//! live in a region in scope for this operator (global ∪ current region ∪
-//! ripening previous region), and it refuses every pool funded by a blacklisted
-//! origin or operator. The node reads the contract only by `eth_call`; it reads
-//! no event log.
+//! `ContentBlacklist` holds one regional notice list per region. Each entry is
+//! a one-way deny tag ([`decdn_protocol::deny_tag()`]), never a content hash.
+//! Every paid-delivery node follows the lists of its own region (the
+//! canonical code of its on-chain `regionHint`) and of every region in
+//! `[content] regions`. It refuses every hash whose tag is listed and evicts
+//! every held blob whose tag is listed. The node reads the contract only by
+//! `eth_call` and never sends a content hash to its RPC provider.
 //!
 //! **Boot snapshot.** At the governance chain's `safe` block the node reads
-//! `mutationCount` as its ledger cursor, pages the address union and each
-//! in-scope region's hash set from the enumeration views, gives every live
-//! emergency entry its local `expiresAt` from `getHashEntry` /
-//! `getEmergencyOrigin`, and reads the regional-body state of each region in
-//! scope and both compliance windows. Both enumeration sets remove by
-//! swap-and-pop, so every page and its count come from the one pinned block,
-//! and a `seen != count` mismatch aborts the snapshot rather than seat a
-//! partial set. A fail-closed readiness gate keeps every ALPN listener shut
-//! until the first snapshot is enforced.
+//! `mutationCount` as its ledger cursor, reads its own `regionHint` from
+//! `CapacityBond`, and pages the tag set of each followed region. A tag set
+//! removes by swap-and-pop, so every page and its count come from the one
+//! pinned block, and a `seen != count` mismatch aborts the snapshot rather
+//! than seat a partial set. A fail-closed readiness gate keeps every ALPN
+//! listener shut until the first snapshot is enforced.
 //!
 //! **Ledger poll.** Every `content_blacklist_poll_interval_sec` (at most five
 //! minutes) the node pins the `safe` block again and:
 //!
 //! 1. reads `mutationCount`; a count below the cursor means the chain
 //!    reorganised past the `safe` block, so the node takes a new snapshot;
-//! 2. reads `getScopeRegions(operator)` and pages each region that entered the
-//!    scope for the first time since the snapshot, replacing what the index
-//!    holds for it;
-//! 3. reads `getMutations(cursor, …)` up to the count and applies the records
-//!    in ledger order (`DenyIndex::apply`), then moves the cursor.
+//! 2. re-reads its `regionHint`, pages each region it now follows for the
+//!    first time, and drops each region it no longer follows;
+//! 3. reads `getMutations(cursor, …)` up to the count and applies the tag
+//!    records of followed regions in ledger order, then moves the cursor. Body
+//!    records change no tag.
 //!
-//! Each record overwrites the whole state of its key. Body and compliance-window
-//! records change the per-region body state and the windows, never the hash
-//! index. The node expires an entry locally once its clock passes the entry's
-//! `expiresAt`. A successful poll stamps the chain-freshness clock whether or
-//! not the count moved.
+//! A successful poll stamps the chain-freshness clock whether or not the count
+//! moved.
 //!
-//! **Enforcement** runs after every snapshot and poll: deny every live in-scope
-//! hash and evict it (the eviction is durable and sticky, and cascades to DHT
-//! announce suppression and delivery refusal, opens included), lift the
-//! governance deny on a hash that is no longer live in scope, and publish the
-//! live address union to the delivery path's origin deny-set.
+//! **Enforcement** runs after every snapshot and poll: publish the tag set to
+//! the cache, whose `refuses` predicate tests the tag of every hash it is
+//! asked about (serve, DHT announce, fill, in-flight re-check), then evict
+//! every held blob whose tag is listed. The eviction is durable and sticky. A
+//! tag that leaves the lists lifts only the refusal.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -52,8 +47,10 @@ use alloy::providers::Provider;
 use anyhow::{Context as _, Result};
 use decdn_cache::{CacheEngine, Hash};
 use decdn_common::redact::sanitize_err_chain;
+use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::content_blacklist::ContentBlacklist;
 use decdn_incentive::content_blacklist::ContentBlacklist::MutationKind;
+use decdn_protocol::Region;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -61,102 +58,40 @@ use tracing::{debug, info, warn};
 use crate::chain_events::boot_retry::{BootFault, BootRetry};
 use crate::chain_events::timed;
 use crate::chain_freshness::ChainFreshness;
-use crate::content_deny::ContentDenylist;
 use crate::metrics::Metrics;
 use crate::warming_allowance::WarmingAllowance;
 
-/// Page size for the enumeration views and the ledger. Bounded so one large
-/// set cannot ask for an unbounded array in a single `eth_call`.
+/// Page size for the tag sets and the ledger. Bounded so one large set cannot
+/// ask for an unbounded array in a single `eth_call`.
 const PAGE_SIZE: u64 = 100;
-
-/// The contract's global region key: `bytes32("GLOBAL")`. A ledger record
-/// writes the global scope as region `0`; the index files it under this key.
-pub(crate) const GLOBAL_REGION: B256 =
-    B256::new(*b"GLOBAL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
-
-/// Emergency auto-expiry term of a `GENERAL` entry, mirroring the contract's
-/// `EMERGENCY_EXPIRY_GENERAL`.
-const EMERGENCY_EXPIRY_GENERAL_SECS: u64 = 14 * 24 * 60 * 60;
-
-/// Emergency auto-expiry term of a `CSAM` or `TERRORIST` entry, mirroring the
-/// contract's `EMERGENCY_EXPIRY_SEVERE`. The contract maps every category but
-/// `GENERAL` to it.
-const EMERGENCY_EXPIRY_SEVERE_SECS: u64 = 90 * 24 * 60 * 60;
 
 /// Result reported exactly once when the first snapshot either establishes
 /// compliance or proves startup cannot safely continue.
 pub(crate) type InitialSyncResult = std::result::Result<(), String>;
 
-/// The `expiresAt` of an emergency entry added at `added_at` in `category`,
-/// as the contract computes it.
-const fn emergency_expires_at(added_at: u64, category: u8) -> u64 {
-    let term = if category == 0 {
-        EMERGENCY_EXPIRY_GENERAL_SECS
-    } else {
-        EMERGENCY_EXPIRY_SEVERE_SECS
-    };
-    added_at.saturating_add(term)
-}
-
-/// Whether state with `expires_at` holds at `now`: `0` never lapses, else the
-/// state holds while `now <= expires_at`, the contract's own deadline.
-const fn is_live(expires_at: u64, now: u64) -> bool {
-    expires_at == 0 || now <= expires_at
-}
-
-/// A regional body's suspension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Suspension {
-    /// An unratified suspension that lapses after this Unix second.
-    Until(u64),
-    /// A ratified suspension that stands until an unsuspend.
-    Ratified,
-}
-
-/// One region's body state: the body address and its suspension, if any.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BodyState {
-    /// The registered body.
-    pub(crate) body: Address,
-    /// The body's suspension, if one stands.
-    pub(crate) suspension: Option<Suspension>,
-}
+/// A deny tag, as the lists carry it.
+pub(crate) type Tag = [u8; 32];
 
 /// One ledger record, decoded from `ContentBlacklist.Mutation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Record {
     /// What the record does.
     pub(crate) kind: RecordKind,
-    /// `0` when nothing lapses, else the moment the set state lapses.
-    pub(crate) expires_at: u64,
-    /// The region of a regional hash or body record, `0` otherwise.
+    /// The region key.
     pub(crate) region: B256,
-    /// The hash, the address left-padded, or the window in seconds.
+    /// The tag, or the body address left-padded.
     pub(crate) key: B256,
 }
 
 /// The ledger's record kinds (ADR 011 § Following the mutation ledger).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub(crate) enum RecordKind {
-    HashAdd,
-    HashEmergencyAdd,
-    HashRatify,
-    HashRemove,
-    HashExpire,
-    OriginSet,
-    OriginClear,
-    OriginEmergencyAdd,
-    OriginExpire,
-    OperatorAdd,
-    OperatorRemove,
-    BodyRegister,
-    BodyDeregister,
-    BodySuspend,
-    BodySuspensionRatify,
-    BodyUnsuspend,
-    ComplianceWindowSet,
-    EmergencyComplianceWindowSet,
+    /// `addTag`.
+    TagAdd,
+    /// `removeTag`.
+    TagRemove,
+    /// `registerRegionalBody` or `deregisterRegionalBody`. Changes no tag.
+    Body,
 }
 
 impl TryFrom<&ContentBlacklist::Mutation> for Record {
@@ -164,26 +99,9 @@ impl TryFrom<&ContentBlacklist::Mutation> for Record {
 
     fn try_from(m: &ContentBlacklist::Mutation) -> Result<Self> {
         let kind = match m.kind {
-            MutationKind::HASH_ADD => RecordKind::HashAdd,
-            MutationKind::HASH_EMERGENCY_ADD => RecordKind::HashEmergencyAdd,
-            MutationKind::HASH_RATIFY => RecordKind::HashRatify,
-            MutationKind::HASH_REMOVE => RecordKind::HashRemove,
-            MutationKind::HASH_EXPIRE => RecordKind::HashExpire,
-            MutationKind::ORIGIN_SET => RecordKind::OriginSet,
-            MutationKind::ORIGIN_CLEAR => RecordKind::OriginClear,
-            MutationKind::ORIGIN_EMERGENCY_ADD => RecordKind::OriginEmergencyAdd,
-            MutationKind::ORIGIN_EXPIRE => RecordKind::OriginExpire,
-            MutationKind::OPERATOR_ADD => RecordKind::OperatorAdd,
-            MutationKind::OPERATOR_REMOVE => RecordKind::OperatorRemove,
-            MutationKind::BODY_REGISTER => RecordKind::BodyRegister,
-            MutationKind::BODY_DEREGISTER => RecordKind::BodyDeregister,
-            MutationKind::BODY_SUSPEND => RecordKind::BodySuspend,
-            MutationKind::BODY_SUSPENSION_RATIFY => RecordKind::BodySuspensionRatify,
-            MutationKind::BODY_UNSUSPEND => RecordKind::BodyUnsuspend,
-            MutationKind::COMPLIANCE_WINDOW_SET => RecordKind::ComplianceWindowSet,
-            MutationKind::EMERGENCY_COMPLIANCE_WINDOW_SET => {
-                RecordKind::EmergencyComplianceWindowSet
-            }
+            MutationKind::TAG_ADD => RecordKind::TagAdd,
+            MutationKind::TAG_REMOVE => RecordKind::TagRemove,
+            MutationKind::BODY_REGISTER | MutationKind::BODY_DEREGISTER => RecordKind::Body,
             // A kind this binary does not know is an ABI drift. Applying around
             // it would leave the index short a change, so the poll fails and
             // the node goes stale rather than serve on a partial index.
@@ -191,141 +109,57 @@ impl TryFrom<&ContentBlacklist::Mutation> for Record {
         };
         Ok(Self {
             kind,
-            expires_at: m.expiresAt,
             region: m.region,
             key: m.key,
         })
     }
 }
 
-/// The local deny index (ADR 011 § Enumerating the deny-set). It holds raw
-/// state with each entry's `expiresAt`; scope and liveness are evaluated at
-/// lookup.
+/// The local tag index: the tag set of each followed region.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DenyIndex {
-    /// Region key → hash → `expiresAt`. The global scope is [`GLOBAL_REGION`].
-    pub(crate) hashes: HashMap<B256, HashMap<Hash, u64>>,
-    /// Address → `expiresAt` of its origin leg.
-    pub(crate) origin_leg: HashMap<Address, u64>,
-    /// Addresses whose operator leg is set. The operator leg never lapses.
-    pub(crate) operator_leg: HashSet<Address>,
-    /// Region key → its regional body.
-    pub(crate) bodies: HashMap<B256, BodyState>,
-    /// `complianceWindow`, seconds.
-    pub(crate) compliance_window: u64,
-    /// `emergencyComplianceWindow`, seconds.
-    pub(crate) emergency_compliance_window: u64,
-}
-
-/// The address a ledger `key` carries, left-padded to 32 bytes.
-fn key_address(key: B256) -> Address {
-    Address::from_word(key)
-}
-
-/// A ledger window record carries its seconds in `key`.
-fn key_seconds(key: B256) -> u64 {
-    u64::try_from(U256::from_be_bytes(key.0)).unwrap_or(u64::MAX)
+    /// Region key → its listed tags.
+    pub(crate) tags: HashMap<B256, HashSet<Tag>>,
 }
 
 impl DenyIndex {
-    /// Apply one ledger record. Each record overwrites the whole state of its
-    /// key, so a record a snapshot already reflects leaves the index correct.
-    /// Body and window records change only the body state and the windows,
-    /// never the hash index or the address legs.
+    /// Apply one ledger record. A record for a region the index does not
+    /// follow, and every body record, changes nothing. Each tag record sets
+    /// the whole state of its tag, so a record a snapshot already reflects
+    /// leaves the index correct.
     pub(crate) fn apply(&mut self, record: &Record) {
-        let region = if record.region == B256::ZERO {
-            GLOBAL_REGION
-        } else {
-            record.region
+        let Some(set) = self.tags.get_mut(&record.region) else {
+            return;
         };
         match record.kind {
-            RecordKind::HashAdd | RecordKind::HashEmergencyAdd | RecordKind::HashRatify => {
-                self.hashes
-                    .entry(region)
-                    .or_default()
-                    .insert(Hash::from_bytes(record.key.0), record.expires_at);
+            RecordKind::TagAdd => {
+                set.insert(record.key.0);
             }
-            RecordKind::HashRemove | RecordKind::HashExpire => {
-                if let Some(set) = self.hashes.get_mut(&region) {
-                    set.remove(&Hash::from_bytes(record.key.0));
-                }
+            RecordKind::TagRemove => {
+                set.remove(&record.key.0);
             }
-            RecordKind::OriginSet | RecordKind::OriginEmergencyAdd => {
-                self.origin_leg
-                    .insert(key_address(record.key), record.expires_at);
-            }
-            RecordKind::OriginClear | RecordKind::OriginExpire => {
-                self.origin_leg.remove(&key_address(record.key));
-            }
-            RecordKind::OperatorAdd => {
-                self.operator_leg.insert(key_address(record.key));
-            }
-            RecordKind::OperatorRemove => {
-                self.operator_leg.remove(&key_address(record.key));
-            }
-            RecordKind::BodyRegister => {
-                self.bodies.insert(
-                    region,
-                    BodyState {
-                        body: key_address(record.key),
-                        suspension: None,
-                    },
-                );
-            }
-            RecordKind::BodyDeregister => {
-                self.bodies.remove(&region);
-            }
-            RecordKind::BodySuspend => {
-                self.set_suspension(
-                    region,
-                    record.key,
-                    Some(Suspension::Until(record.expires_at)),
-                );
-            }
-            RecordKind::BodySuspensionRatify => {
-                self.set_suspension(region, record.key, Some(Suspension::Ratified));
-            }
-            RecordKind::BodyUnsuspend => self.set_suspension(region, record.key, None),
-            RecordKind::ComplianceWindowSet => self.compliance_window = key_seconds(record.key),
-            RecordKind::EmergencyComplianceWindowSet => {
-                self.emergency_compliance_window = key_seconds(record.key);
-            }
+            RecordKind::Body => {}
         }
     }
 
-    /// Overwrite `region`'s body state with `suspension`, naming the body the
-    /// record carries.
-    fn set_suspension(&mut self, region: B256, key: B256, suspension: Option<Suspension>) {
-        self.bodies.insert(
-            region,
-            BodyState {
-                body: key_address(key),
-                suspension,
-            },
-        );
+    /// The union of every followed region's tags.
+    pub(crate) fn live_tags(&self) -> HashSet<Tag> {
+        self.tags.values().flatten().copied().collect()
     }
+}
 
-    /// Every hash live at `now` in a region of `scope`.
-    pub(crate) fn denied_hashes(&self, scope: &[B256], now: u64) -> HashSet<Hash> {
-        scope
-            .iter()
-            .filter_map(|region| self.hashes.get(region))
-            .flat_map(|set| set.iter())
-            .filter(|(_, expires_at)| is_live(**expires_at, now))
-            .map(|(hash, _)| *hash)
-            .collect()
-    }
-
-    /// Every address whose origin leg is live at `now` or whose operator leg
-    /// is set: the union the delivery path refuses on.
-    pub(crate) fn denied_addresses(&self, now: u64) -> HashSet<Address> {
-        self.origin_leg
-            .iter()
-            .filter(|(_, expires_at)| is_live(**expires_at, now))
-            .map(|(addr, _)| *addr)
-            .chain(self.operator_leg.iter().copied())
-            .collect()
-    }
+/// The regions a node follows: the canonical region of its on-chain
+/// `regionHint` and every region in `[content] regions`, as list keys, sorted
+/// and without duplicates. An empty or unrecognised `regionHint` adds no key.
+pub(crate) fn followed_regions(region_hint: &str, extra: &[Region]) -> Vec<B256> {
+    let mut keys: Vec<B256> = Region::parse(region_hint)
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|r| B256::new(decdn_protocol::region_key(r)))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 /// The chain reads the sync makes, behind a trait so the snapshot, poll and
@@ -345,61 +179,29 @@ pub(crate) trait BlacklistReads: Send + Sync {
         limit: u64,
         at: u64,
     ) -> impl Future<Output = Result<Vec<Record>>> + Send;
-    /// `getScopeRegions(operator)`: `GLOBAL` first, one to three keys.
-    fn scope_regions(
+    /// `tagCount(region)`.
+    fn tag_count(&self, region: B256, at: u64) -> impl Future<Output = Result<u64>> + Send;
+    /// A page of `tags(region, offset, limit)`.
+    fn tag_page(
+        &self,
+        region: B256,
+        offset: u64,
+        limit: u64,
+        at: u64,
+    ) -> impl Future<Output = Result<Vec<B256>>> + Send;
+    /// The operator's `regionHint` from `CapacityBond.getNodeByAddress`.
+    fn region_hint(
         &self,
         operator: Address,
         at: u64,
-    ) -> impl Future<Output = Result<Vec<B256>>> + Send;
-    /// `blacklistedHashCount(region)`.
-    fn hash_count(&self, region: B256, at: u64) -> impl Future<Output = Result<u64>> + Send;
-    /// A page of `blacklistedHashes(region, offset, limit)`.
-    fn hash_page(
-        &self,
-        region: B256,
-        offset: u64,
-        limit: u64,
-        at: u64,
-    ) -> impl Future<Output = Result<Vec<B256>>> + Send;
-    /// The live `expiresAt` of `(region, hash)` from `getHashEntry`: `None` for
-    /// an absent entry, `Some(0)` for a non-emergency entry.
-    fn hash_expiry(
-        &self,
-        region: B256,
-        hash: B256,
-        at: u64,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send;
-    /// `blacklistedAddressCount`.
-    fn address_count(&self, at: u64) -> impl Future<Output = Result<u64>> + Send;
-    /// A page of `blacklistedAddresses(offset, limit)`.
-    fn address_page(
-        &self,
-        offset: u64,
-        limit: u64,
-        at: u64,
-    ) -> impl Future<Output = Result<Vec<Address>>> + Send;
-    /// The two legs of `addr`: the origin leg's `expiresAt` when
-    /// `isOriginBlacklisted` holds (from `getEmergencyOrigin`), and
-    /// `isOperatorBlacklisted`.
-    fn address_legs(
-        &self,
-        addr: Address,
-        at: u64,
-    ) -> impl Future<Output = Result<(Option<u64>, bool)>> + Send;
-    /// `getRegionalBody(region)`, or `None` when no body is registered.
-    fn regional_body(
-        &self,
-        region: B256,
-        at: u64,
-    ) -> impl Future<Output = Result<Option<BodyState>>> + Send;
-    /// `complianceWindow` and `emergencyComplianceWindow`.
-    fn compliance_windows(&self, at: u64) -> impl Future<Output = Result<(u64, u64)>> + Send;
+    ) -> impl Future<Output = Result<String>> + Send;
 }
 
-/// Production [`BlacklistReads`] over the live contract. Every read is bounded
-/// by the shared [`timed`] per-call timeout.
+/// Production [`BlacklistReads`] over the live contracts. Every read is
+/// bounded by the shared [`timed`] per-call timeout.
 pub(crate) struct ContractReads<P: Provider + Clone> {
     contract: ContentBlacklist::ContentBlacklistInstance<P>,
+    bond: CapacityBond::CapacityBondInstance<P>,
 }
 
 impl<P: Provider + Clone> BlacklistReads for ContractReads<P> {
@@ -442,219 +244,75 @@ impl<P: Provider + Clone> BlacklistReads for ContractReads<P> {
         page.iter().map(Record::try_from).collect()
     }
 
-    async fn scope_regions(&self, operator: Address, at: u64) -> Result<Vec<B256>> {
-        timed(
-            None,
-            "getScopeRegions",
-            self.contract
-                .getScopeRegions(operator)
-                .block(BlockId::number(at))
-                .call(),
-        )
-        .await
-    }
-
-    async fn hash_count(&self, region: B256, at: u64) -> Result<u64> {
+    async fn tag_count(&self, region: B256, at: u64) -> Result<u64> {
         let count = timed(
             None,
-            "blacklistedHashCount",
+            "tagCount",
             self.contract
-                .blacklistedHashCount(region)
+                .tagCount(region)
                 .block(BlockId::number(at))
                 .call(),
         )
         .await?;
-        u64::try_from(count).context("blacklistedHashCount exceeds u64")
+        u64::try_from(count).context("tagCount exceeds u64")
     }
 
-    async fn hash_page(&self, region: B256, offset: u64, limit: u64, at: u64) -> Result<Vec<B256>> {
+    async fn tag_page(&self, region: B256, offset: u64, limit: u64, at: u64) -> Result<Vec<B256>> {
         timed(
             None,
-            "blacklistedHashes",
+            "tags",
             self.contract
-                .blacklistedHashes(region, U256::from(offset), U256::from(limit))
+                .tags(region, U256::from(offset), U256::from(limit))
                 .block(BlockId::number(at))
                 .call(),
         )
         .await
     }
 
-    async fn hash_expiry(&self, region: B256, hash: B256, at: u64) -> Result<Option<u64>> {
-        let entry = timed(
+    async fn region_hint(&self, operator: Address, at: u64) -> Result<String> {
+        let node = timed(
             None,
-            "getHashEntry",
-            self.contract
-                .getHashEntry(region, hash)
+            "getNodeByAddress",
+            self.bond
+                .getNodeByAddress(operator)
                 .block(BlockId::number(at))
                 .call(),
         )
         .await?;
-        Ok(match (entry.addedAt, entry.emergency) {
-            (0, _) => None,
-            (_, false) => Some(0),
-            (added_at, true) => Some(emergency_expires_at(added_at, entry.category)),
-        })
-    }
-
-    async fn address_count(&self, at: u64) -> Result<u64> {
-        let count = timed(
-            None,
-            "blacklistedAddressCount",
-            self.contract
-                .blacklistedAddressCount()
-                .block(BlockId::number(at))
-                .call(),
-        )
-        .await?;
-        u64::try_from(count).context("blacklistedAddressCount exceeds u64")
-    }
-
-    async fn address_page(&self, offset: u64, limit: u64, at: u64) -> Result<Vec<Address>> {
-        timed(
-            None,
-            "blacklistedAddresses",
-            self.contract
-                .blacklistedAddresses(U256::from(offset), U256::from(limit))
-                .block(BlockId::number(at))
-                .call(),
-        )
-        .await
-    }
-
-    async fn address_legs(&self, addr: Address, at: u64) -> Result<(Option<u64>, bool)> {
-        let block = BlockId::number(at);
-        let origin = timed(
-            None,
-            "isOriginBlacklisted",
-            self.contract.isOriginBlacklisted(addr).block(block).call(),
-        )
-        .await?;
-        let origin = if origin {
-            let emergency = timed(
-                None,
-                "getEmergencyOrigin",
-                self.contract.getEmergencyOrigin(addr).block(block).call(),
-            )
-            .await?;
-            Some(if emergency.addedAt == 0 {
-                0
-            } else {
-                emergency_expires_at(emergency.addedAt, emergency.category)
-            })
-        } else {
-            None
-        };
-        let operator = timed(
-            None,
-            "isOperatorBlacklisted",
-            self.contract
-                .isOperatorBlacklisted(addr)
-                .block(block)
-                .call(),
-        )
-        .await?;
-        Ok((origin, operator))
-    }
-
-    async fn regional_body(&self, region: B256, at: u64) -> Result<Option<BodyState>> {
-        let rb = timed(
-            None,
-            "getRegionalBody",
-            self.contract
-                .getRegionalBody(region)
-                .block(BlockId::number(at))
-                .call(),
-        )
-        .await?;
-        if rb.body == Address::ZERO {
-            return Ok(None);
-        }
-        let suspension = match (rb.suspendedAt, rb.suspensionRatified) {
-            (0, _) => None,
-            (_, true) => Some(Suspension::Ratified),
-            (suspended_at, false) => Some(Suspension::Until(
-                suspended_at.saturating_add(BODY_SUSPENSION_RATIFICATION_WINDOW_SECS),
-            )),
-        };
-        Ok(Some(BodyState {
-            body: rb.body,
-            suspension,
-        }))
-    }
-
-    async fn compliance_windows(&self, at: u64) -> Result<(u64, u64)> {
-        let block = BlockId::number(at);
-        let window = timed(
-            None,
-            "complianceWindow",
-            self.contract.complianceWindow().block(block).call(),
-        )
-        .await?;
-        let emergency = timed(
-            None,
-            "emergencyComplianceWindow",
-            self.contract
-                .emergencyComplianceWindow()
-                .block(block)
-                .call(),
-        )
-        .await?;
-        Ok((window, emergency))
+        Ok(node.regionHint)
     }
 }
 
-/// How long an unratified body suspension stands, mirroring the contract's
-/// `BODY_SUSPENSION_RATIFICATION_WINDOW`. A `BODY_SUSPEND` record carries the
-/// lapse moment itself; only the boot read of `getRegionalBody` needs this.
-const BODY_SUSPENSION_RATIFICATION_WINDOW_SECS: u64 = 14 * 24 * 60 * 60;
-
-/// Page `region`'s hash set at `at`, count-checked, and keep each hash whose
-/// entry is live at `now` with its `expiresAt`.
-async fn read_region<R: BlacklistReads>(
-    reads: &R,
-    region: B256,
-    at: u64,
-    now: u64,
-) -> Result<HashMap<Hash, u64>> {
+/// Page `region`'s tag set at `at`, count-checked.
+async fn read_region<R: BlacklistReads>(reads: &R, region: B256, at: u64) -> Result<HashSet<Tag>> {
     let count = reads
-        .hash_count(region, at)
+        .tag_count(region, at)
         .await
-        .with_context(|| format!("blacklistedHashCount({region})"))?;
-    let mut raw: HashSet<B256> = HashSet::new();
+        .with_context(|| format!("tagCount({region})"))?;
+    let mut tags: HashSet<Tag> = HashSet::new();
     let mut offset = 0u64;
     while offset < count {
         let page = reads
-            .hash_page(region, offset, PAGE_SIZE, at)
+            .tag_page(region, offset, PAGE_SIZE, at)
             .await
-            .with_context(|| format!("blacklistedHashes(region={region}, offset={offset})"))?;
+            .with_context(|| format!("tags(region={region}, offset={offset})"))?;
         if page.is_empty() {
             break;
         }
         offset = offset.saturating_add(page.len() as u64);
-        raw.extend(page);
+        tags.extend(page.into_iter().map(|t| t.0));
     }
     anyhow::ensure!(
-        raw.len() as u64 == count,
-        "region {region} hash enumeration read {} of {count} entries at block {at}; the pinned \
-         set was read inconsistently, so the snapshot would miss a hash — aborting rather than \
+        tags.len() as u64 == count,
+        "region {region} tag enumeration read {} of {count} entries at block {at}; the pinned \
+         set was read inconsistently, so the snapshot would miss a tag — aborting rather than \
          seating a partial set",
-        raw.len()
+        tags.len()
     );
-    let mut live = HashMap::with_capacity(raw.len());
-    for hash in raw {
-        if let Some(expires_at) = reads
-            .hash_expiry(region, hash, at)
-            .await
-            .with_context(|| format!("getHashEntry({region}, {hash})"))?
-            && is_live(expires_at, now)
-        {
-            live.insert(Hash::from_bytes(hash.0), expires_at);
-        }
-    }
-    Ok(live)
+    Ok(tags)
 }
 
-/// A full snapshot: the index, the ledger cursor and the scope it was read
+/// A full snapshot: the index, the ledger cursor and the regions it was read
 /// for, all at one `safe` block.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
@@ -662,86 +320,31 @@ pub(crate) struct Snapshot {
     pub(crate) block: u64,
     /// `mutationCount` at the block.
     pub(crate) cursor: u64,
-    /// The scope regions at the block; every one of them is paged.
-    pub(crate) scope: Vec<B256>,
-    /// The index the snapshot read.
+    /// The index the snapshot read; its keys are the followed regions.
     pub(crate) index: DenyIndex,
 }
 
-/// Read a full snapshot at the `safe` block (ADR 011 § Enumerating the
-/// deny-set).
+/// Read a full snapshot at the `safe` block (ADR 011 § Node behavior).
 pub(crate) async fn read_snapshot<R: BlacklistReads>(
     reads: &R,
     operator: Address,
-    now: u64,
+    extra: &[Region],
 ) -> Result<Snapshot> {
     let at = reads.safe_block().await.context("read the safe block")?;
     let cursor = reads.mutation_count(at).await.context("mutationCount")?;
+    let hint = reads
+        .region_hint(operator, at)
+        .await
+        .with_context(|| format!("regionHint of {operator}"))?;
     let mut index = DenyIndex::default();
-
-    let count = reads
-        .address_count(at)
-        .await
-        .context("blacklistedAddressCount")?;
-    let mut raw: HashSet<Address> = HashSet::new();
-    let mut offset = 0u64;
-    while offset < count {
-        let page = reads
-            .address_page(offset, PAGE_SIZE, at)
-            .await
-            .with_context(|| format!("blacklistedAddresses(offset={offset})"))?;
-        if page.is_empty() {
-            break;
-        }
-        offset = offset.saturating_add(page.len() as u64);
-        raw.extend(page);
-    }
-    anyhow::ensure!(
-        raw.len() as u64 == count,
-        "address enumeration read {} of {count} entries at block {at}; the pinned set was read \
-         inconsistently, so the snapshot would miss an address — aborting rather than seating a \
-         partial set",
-        raw.len()
-    );
-    for addr in raw {
-        let (origin, operator_leg) = reads
-            .address_legs(addr, at)
-            .await
-            .with_context(|| format!("address legs of {addr}"))?;
-        if let Some(expires_at) = origin.filter(|e| is_live(*e, now)) {
-            index.origin_leg.insert(addr, expires_at);
-        }
-        if operator_leg {
-            index.operator_leg.insert(addr);
-        }
-    }
-
-    let scope = reads
-        .scope_regions(operator, at)
-        .await
-        .with_context(|| format!("getScopeRegions({operator})"))?;
-    for region in &scope {
+    for region in followed_regions(&hint, extra) {
         index
-            .hashes
-            .insert(*region, read_region(reads, *region, at, now).await?);
-        if let Some(body) = reads
-            .regional_body(*region, at)
-            .await
-            .with_context(|| format!("getRegionalBody({region})"))?
-        {
-            index.bodies.insert(*region, body);
-        }
+            .tags
+            .insert(region, read_region(reads, region, at).await?);
     }
-    let (window, emergency_window) = reads
-        .compliance_windows(at)
-        .await
-        .context("compliance windows")?;
-    index.compliance_window = window;
-    index.emergency_compliance_window = emergency_window;
     Ok(Snapshot {
         block: at,
         cursor,
-        scope,
         index,
     })
 }
@@ -751,33 +354,27 @@ pub(crate) async fn read_snapshot<R: BlacklistReads>(
 pub(crate) struct PollOutcome {
     /// The count fell below the cursor, so the poll took a new snapshot.
     pub(crate) resnapshot: bool,
-    /// Records applied.
+    /// Records read.
     pub(crate) applied: u64,
-    /// Regions paged because they entered the scope.
+    /// Regions paged because the node started following them.
     pub(crate) paged_regions: usize,
 }
 
-/// The deny index, its ledger cursor and the scope it enforces.
+/// The tag index and its ledger cursor.
 #[derive(Debug)]
 pub(crate) struct LedgerState {
-    /// The index.
+    /// The index; its keys are the followed regions.
     pub(crate) index: DenyIndex,
     /// Records applied so far: the next ledger index to read.
     pub(crate) cursor: u64,
-    /// The operator's scope at the last poll.
-    pub(crate) scope: Vec<B256>,
-    /// The regions paged since the last snapshot.
-    pub(crate) paged: HashSet<B256>,
 }
 
 impl LedgerState {
     /// The state a snapshot seats.
     pub(crate) fn from_snapshot(snapshot: Snapshot) -> Self {
         Self {
-            paged: snapshot.scope.iter().copied().collect(),
             index: snapshot.index,
             cursor: snapshot.cursor,
-            scope: snapshot.scope,
         }
     }
 
@@ -788,7 +385,7 @@ impl LedgerState {
         &mut self,
         reads: &R,
         operator: Address,
-        now: u64,
+        extra: &[Region],
     ) -> Result<PollOutcome> {
         let at = reads.safe_block().await.context("read the safe block")?;
         let count = reads.mutation_count(at).await.context("mutationCount")?;
@@ -799,24 +396,24 @@ impl LedgerState {
                 cursor = self.cursor,
                 "blacklist ledger count fell below the cursor; taking a new snapshot"
             );
-            *self = Self::from_snapshot(read_snapshot(reads, operator, now).await?);
+            *self = Self::from_snapshot(read_snapshot(reads, operator, extra).await?);
             return Ok(PollOutcome {
                 resnapshot: true,
                 ..PollOutcome::default()
             });
         }
-        let scope = reads
-            .scope_regions(operator, at)
+        let hint = reads
+            .region_hint(operator, at)
             .await
-            .with_context(|| format!("getScopeRegions({operator})"))?;
+            .with_context(|| format!("regionHint of {operator}"))?;
+        let followed = followed_regions(&hint, extra);
         let mut paged_regions = 0usize;
-        for region in &scope {
-            if self.paged.contains(region) {
+        for region in &followed {
+            if self.index.tags.contains_key(region) {
                 continue;
             }
-            let hashes = read_region(reads, *region, at, now).await?;
-            self.index.hashes.insert(*region, hashes);
-            self.paged.insert(*region);
+            let tags = read_region(reads, *region, at).await?;
+            self.index.tags.insert(*region, tags);
             paged_regions += 1;
         }
         // Read every record before applying any, so a failed page leaves the
@@ -834,11 +431,15 @@ impl LedgerState {
             from = from.saturating_add(page.len() as u64);
             records.extend(page);
         }
+        // A region the node stops following leaves the index before the
+        // records apply, so none of its records lands.
+        self.index
+            .tags
+            .retain(|region, _| followed.contains(region));
         for record in &records {
             self.index.apply(record);
         }
         self.cursor = count;
-        self.scope = scope;
         Ok(PollOutcome {
             resnapshot: false,
             applied: records.len() as u64,
@@ -847,75 +448,55 @@ impl LedgerState {
     }
 }
 
-/// The cache and deny-set side of the sync: what it enforces and where.
+/// The cache side of the sync: what it enforces and where.
 pub(crate) struct Enforcer {
     cache: CacheEngine,
     warming: Arc<WarmingAllowance>,
-    denylist: Arc<ContentDenylist>,
-    /// The hashes the last pass denied, so a pass can lift the deny on a hash
-    /// that left the live in-scope set.
-    denied: HashSet<Hash>,
 }
 
 impl Enforcer {
-    /// An enforcer that has denied nothing yet.
-    pub(crate) fn new(
-        cache: CacheEngine,
-        warming: Arc<WarmingAllowance>,
-        denylist: Arc<ContentDenylist>,
-    ) -> Self {
-        Self {
-            cache,
-            warming,
-            denylist,
-            denied: HashSet::new(),
-        }
+    /// An enforcer over `cache`.
+    pub(crate) const fn new(cache: CacheEngine, warming: Arc<WarmingAllowance>) -> Self {
+        Self { cache, warming }
     }
 
-    /// Deny and evict every live in-scope hash of `state` at `now`, lift the
-    /// deny on a hash no longer in that set (its eviction stays sticky), and
-    /// publish the live address union. Returns the hashes whose eviction
-    /// failed; the next pass retries them, and they stay refused through the
-    /// deny meanwhile.
-    pub(crate) async fn enforce(&mut self, state: &LedgerState, now: u64) -> Vec<(Hash, String)> {
-        let denied = state.index.denied_hashes(&state.scope, now);
+    /// Publish the live tag set of `state` to the cache, then evict every held
+    /// blob whose tag is listed. Runs the store walk on every pass while a tag
+    /// is listed, so a blob that landed between two passes is evicted on the
+    /// next one. Returns the failures; the next pass retries them, and the
+    /// hashes stay refused through the tag set meanwhile.
+    pub(crate) async fn enforce(&mut self, state: &LedgerState) -> Vec<(Option<Hash>, String)> {
+        self.cache.set_chain_deny_tags(state.index.live_tags());
+        let held = match self.cache.chain_denied_held().await {
+            Ok(held) => held,
+            Err(err) => {
+                let err = anyhow::Error::new(err).context("list the store for denied blobs");
+                warn!(error = %sanitize_err_chain(&err), "blacklist sync: store walk failed; will retry");
+                return vec![(None, format!("{err:#}"))];
+            }
+        };
         let mut failed = Vec::new();
         let mut evicted = 0usize;
-        for hash in &denied {
-            match self.deny_and_evict(*hash).await {
-                Ok(true) => evicted += 1,
-                Ok(false) => {}
-                Err(err) => failed.push((*hash, err)),
+        for hash in held {
+            match self.evict(hash).await {
+                Ok(()) => evicted += 1,
+                Err(cause) => failed.push((Some(hash), cause)),
             }
         }
-        for hash in self.denied.difference(&denied) {
-            self.cache.set_chain_denied_one(*hash, false);
-        }
-        self.denied = denied;
-        self.denylist
-            .set_chain_origins(state.index.denied_addresses(now));
         if evicted > 0 {
-            info!(evicted, "blacklist sync evicted blacklisted blobs");
+            info!(evicted, "blacklist sync evicted listed blobs");
         }
         failed
     }
 
-    /// Deny `hash`, then evict it unless it is already evicted. Returns
-    /// whether this call evicted it, or the eviction error.
-    async fn deny_and_evict(&self, hash: Hash) -> Result<bool, String> {
-        // Deny before evicting: the deny alone stops the serving, so an
-        // eviction that fails on a disk error does not leave the hash servable.
-        self.cache.set_chain_denied_one(hash, true);
-        if self.cache.is_evicted(hash) {
-            return Ok(false);
-        }
+    /// Evict one listed blob and drop its warming tag (ADR 041), so a later
+    /// reuse of the slot never credits a stale source's allowance.
+    async fn evict(&self, hash: Hash) -> Result<(), String> {
         match self.cache.evict(hash).await {
             Ok(()) => {
-                info!(%hash, "evicted blacklisted blob (ADR 011 compliance)");
-                // ADR 041: drop the warming tag, so a later reuse of the slot
-                // never credits a stale source's allowance.
+                info!(%hash, "evicted a blob a regional notice list names (ADR 011)");
                 self.warming.forget(hash);
-                Ok(true)
+                Ok(())
             }
             Err(err) => {
                 let err = anyhow::Error::new(err).context(format!("evict {hash}"));
@@ -926,19 +507,11 @@ impl Enforcer {
     }
 }
 
-/// Current wall-clock Unix seconds, the clock local expiry runs on. A
-/// pre-epoch clock reads `0`, under which nothing has expired: the safe
-/// direction for a compliance gate.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// The running sync: the state, its reads and its enforcement.
 pub(crate) struct BlacklistSync<R: BlacklistReads> {
     reads: R,
     operator: Address,
+    extra: Vec<Region>,
     state: LedgerState,
     enforcer: Enforcer,
     freshness: ChainFreshness,
@@ -947,10 +520,13 @@ pub(crate) struct BlacklistSync<R: BlacklistReads> {
 
 impl<R: BlacklistReads> BlacklistSync<R> {
     /// One poll and one enforcement pass. A failed poll keeps the current index
-    /// and still enforces it, so a local expiry takes effect during an outage.
+    /// and still enforces it.
     pub(crate) async fn tick(&mut self) {
-        let now = unix_now();
-        match self.state.poll(&self.reads, self.operator, now).await {
+        match self
+            .state
+            .poll(&self.reads, self.operator, &self.extra)
+            .await
+        {
             Ok(outcome) => {
                 self.freshness.stamp();
                 self.metrics.blacklist_watcher_tick();
@@ -959,9 +535,7 @@ impl<R: BlacklistReads> BlacklistSync<R> {
                     applied = outcome.applied,
                     paged_regions = outcome.paged_regions,
                     resnapshot = outcome.resnapshot,
-                    bodies = self.state.index.bodies.len(),
-                    compliance_window = self.state.index.compliance_window,
-                    emergency_compliance_window = self.state.index.emergency_compliance_window,
+                    regions = self.state.index.tags.len(),
                     "blacklist ledger poll"
                 );
             }
@@ -969,11 +543,11 @@ impl<R: BlacklistReads> BlacklistSync<R> {
                 self.metrics.blacklist_ledger_poll_failure();
                 warn!(
                     error = %sanitize_err_chain(&err),
-                    "blacklist ledger poll failed; keeping the current deny index"
+                    "blacklist ledger poll failed; keeping the current tag index"
                 );
             }
         }
-        let failed = self.enforcer.enforce(&self.state, now).await;
+        let failed = self.enforcer.enforce(&self.state).await;
         if !failed.is_empty() {
             self.metrics
                 .blacklist_enforcement_failure(failed.len() as u64);
@@ -981,24 +555,34 @@ impl<R: BlacklistReads> BlacklistSync<R> {
     }
 }
 
+/// The contracts and identity the sync reads with.
+pub(crate) struct SyncTarget {
+    /// The `ContentBlacklist` deployment.
+    pub(crate) content_blacklist: Address,
+    /// The `CapacityBond` deployment, for the operator's `regionHint`.
+    pub(crate) capacity_bond: Address,
+    /// This node's operator address.
+    pub(crate) operator: Address,
+    /// `[content] regions`: regions followed beyond the node's own.
+    pub(crate) extra_regions: Vec<Region>,
+}
+
 /// Take the boot snapshot at the `safe` block and enforce it, then return the
 /// running sync. `initial_sync_tx` fires once: `Ok` after a clean pass, so the
 /// runtime can gate the ALPN router on blacklist enforcement being live, or
 /// `Err` on a deterministic fault or an exhausted boot budget. That failure also
-/// returns `Err`, so the router never opens on an un-vetted deny-set.
+/// returns `Err`, so the router never opens on an un-vetted tag set.
 ///
 /// The snapshot read retries on `boot`'s budget. A failed eviction is a local
 /// disk fault, which a retry does not repair, so it fails boot at once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn bootstrap<P>(
     provider: P,
-    contract_addr: Address,
-    operator: Address,
+    target: SyncTarget,
     cache: CacheEngine,
     warming: Arc<WarmingAllowance>,
     initial_sync_tx: oneshot::Sender<InitialSyncResult>,
     metrics: &Arc<Metrics>,
-    denylist: Arc<ContentDenylist>,
     chain_freshness: ChainFreshness,
     boot: &BootRetry,
 ) -> Result<BlacklistSync<ContractReads<P>>>
@@ -1006,12 +590,14 @@ where
     P: Provider + Clone + 'static,
 {
     let reads = ContractReads {
-        contract: ContentBlacklist::new(contract_addr, provider),
+        contract: ContentBlacklist::new(target.content_blacklist, provider.clone()),
+        bond: CapacityBond::new(target.capacity_bond, provider),
     };
     let result = boot_sync(
         reads,
-        operator,
-        Enforcer::new(cache, warming, denylist),
+        target.operator,
+        target.extra_regions,
+        Enforcer::new(cache, warming),
         chain_freshness,
         Arc::clone(metrics),
         boot,
@@ -1021,12 +607,10 @@ where
         Ok(sync) => {
             let _ = initial_sync_tx.send(Ok(()));
             info!(
-                %contract_addr,
-                %operator,
+                contract_addr = %target.content_blacklist,
+                operator = %target.operator,
                 cursor = sync.state.cursor,
-                regions = sync.state.scope.len(),
-                origins = sync.state.index.origin_leg.len(),
-                operators = sync.state.index.operator_leg.len(),
+                regions = sync.state.index.tags.len(),
                 "blacklist sync seated its boot snapshot"
             );
             Ok(sync)
@@ -1048,6 +632,7 @@ where
 pub(crate) async fn boot_sync<R: BlacklistReads>(
     reads: R,
     operator: Address,
+    extra: Vec<Region>,
     mut enforcer: Enforcer,
     freshness: ChainFreshness,
     metrics: Arc<Metrics>,
@@ -1055,7 +640,7 @@ pub(crate) async fn boot_sync<R: BlacklistReads>(
 ) -> Result<BlacklistSync<R>> {
     let snapshot = boot
         .run("ContentBlacklist boot snapshot", || {
-            read_snapshot(&reads, operator, unix_now())
+            read_snapshot(&reads, operator, &extra)
         })
         .await
         .context("read the ContentBlacklist boot snapshot")?;
@@ -1065,20 +650,20 @@ pub(crate) async fn boot_sync<R: BlacklistReads>(
         "blacklist boot snapshot read"
     );
     let state = LedgerState::from_snapshot(snapshot);
-    let failed = enforcer.enforce(&state, unix_now()).await;
+    let failed = enforcer.enforce(&state).await;
     if let Some((hash, cause)) = failed.first() {
         metrics.blacklist_enforcement_failure(failed.len() as u64);
-        return Err(
-            anyhow::Error::from(BootFault(format!("evict {hash}: {cause}")))
-                .context("initial ContentBlacklist enforcement could not evict every entry"),
-        );
+        let what = hash.map_or_else(|| "store walk".to_owned(), |h| format!("evict {h}"));
+        return Err(anyhow::Error::from(BootFault(format!("{what}: {cause}")))
+            .context("initial ContentBlacklist enforcement could not evict every listed blob"));
     }
-    // A node that has just vetted its deny-set is never treated as stale.
+    // A node that has just vetted its tag set is never treated as stale.
     freshness.stamp();
     metrics.blacklist_watcher_tick();
     Ok(BlacklistSync {
         reads,
         operator,
+        extra,
         state,
         enforcer,
         freshness,
@@ -1087,8 +672,7 @@ pub(crate) async fn boot_sync<R: BlacklistReads>(
 }
 
 /// Run the ledger poll every `interval` until `shutdown` is cancelled. The
-/// loop exists because the deny index must follow every takedown within the
-/// compliance window.
+/// loop exists because the tag index must follow every regional notice.
 pub(crate) async fn run<R: BlacklistReads + 'static>(
     sync: BlacklistSync<R>,
     interval: Duration,

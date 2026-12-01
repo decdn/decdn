@@ -549,14 +549,12 @@ enum ServeRejectReason {
     BlobTooLarge,
     /// The blob is on this operator's local denylist (ADR 011 §Local Denylist).
     HashDenied,
-    /// The blob is on the governance blacklist (ADR 011 §On Blacklist Event).
+    /// The blob's deny tag is on a regional notice list this node follows
+    /// (ADR 011 § Regional notice lists).
     /// Separate from [`Self::HashDenied`] for the operator's metrics ONLY — the
     /// two are deliberately one and the same on the wire, see
     /// [`Self::wire_error`].
     ChainHashDenied,
-    /// The pool's funding address is on the origin blacklist — the operator's
-    /// local `denied_origins` or the on-chain one (ADR 011 §On Blacklist Event).
-    OriginDenied,
     /// The origin-only policy (#1759, `cache.relay_foreign_namespaces = false`)
     /// declined a hash this node's own backend genuinely does not hold. Ships
     /// [`StreamError::Declined`] (see [`Self::wire_error`]): this node will not
@@ -629,7 +627,6 @@ impl ServeRejectReason {
             | Self::BlobTooLarge
             | Self::HashDenied
             | Self::ChainHashDenied
-            | Self::OriginDenied
             | Self::ForeignNamespaceDeclined
             | Self::Unattested => StreamError::Declined,
         }
@@ -790,17 +787,6 @@ pub struct ClientHandlerDeps {
     /// Cap on concurrently served streams within one connection — the
     /// semaphore is built per accepted connection, not per node.
     pub max_concurrent_streams: usize,
-    /// Live content deny-set (ADR 011): the operator's local denylist unioned
-    /// with the on-chain origin blacklist. NOT an `Option`, unlike the wiring
-    /// hooks below — an empty deny-set is a correct steady state (most operators
-    /// deny nothing), so there is no "unwired" case to represent, and an
-    /// `Option` would only add a way to fail open on a takedown gate. It is a
-    /// required [`ClientHandlerDeps::new`] parameter: seeding it empty and
-    /// relying on the runtime to overwrite it was itself a silent fail-open — a
-    /// construction site that forgot the wiring was indistinguishable from an
-    /// operator who denies nothing. Callers with no deny-set (tests) pass
-    /// `ContentDenylist::empty()` explicitly.
-    pub content_deny: Arc<crate::content_deny::ContentDenylist>,
     /// Liveness of the node's chain reads (ADR 011 § Serving while chain-stale).
     /// `Some` only when the blacklist watcher is wired; the admit path refuses a
     /// serve once this reads stale. `None` (dev/test, no chain) disables the
@@ -894,7 +880,6 @@ impl ClientHandlerDeps {
         pool: PoolRoute,
         rate_per_mb: u64,
         max_concurrent_streams: usize,
-        content_deny: Arc<crate::content_deny::ContentDenylist>,
         pool_min_remaining_deposit: U256,
         shed: Arc<crate::load_shed::LoadShedController>,
     ) -> Self {
@@ -912,7 +897,6 @@ impl ClientHandlerDeps {
             pool_min_remaining_deposit,
             rate_per_mb,
             max_concurrent_streams,
-            content_deny,
             chain_freshness: None,
             attestations: None,
             pull_through: None,
@@ -1119,16 +1103,6 @@ pub struct ClientHandler {
     /// [`ClientHandlerDeps`]. Read through [`Self::frame_target`], which clamps it
     /// to the stream's credit.
     frame_target_bytes: u64,
-    /// Live content deny-set (ADR 011), keyed on the pool FUNDER. Consulted at
-    /// two points, both of which must gate or the check is bypassable: the
-    /// funder gate of the stream's admission (`funding_gates`), right after the
-    /// pool status resolves, and [`Self::takedown_landed`], the per-interval
-    /// in-flight re-check every serve leg runs. The admission precedes every
-    /// fill tier and the first frame, so omitting it would have this node front
-    /// upstream USDC or origin egress on a blacklisted funder's behalf. The
-    /// hash half of ADR 011 is the cache's own deny state
-    /// (`CacheEngine::is_denied` / `refuses`).
-    pub(crate) content_deny: Arc<crate::content_deny::ContentDenylist>,
     /// Served per-MB price, fixed at startup (see
     /// [`ClientHandlerDeps::rate_per_mb`]).
     rate_per_mb: u64,
@@ -1281,7 +1255,6 @@ impl ClientHandler {
             pull_through: deps.pull_through,
             pull_through_origin: deps.pull_through_origin,
             frame_target_bytes: deps.frame_target_bytes,
-            content_deny: deps.content_deny,
             rate_per_mb: deps.rate_per_mb,
             max_concurrent_streams: deps.max_concurrent_streams,
             deposit_refusal_warn: WarnThrottle::new(Self::DEPOSIT_REFUSAL_WARN_INTERVAL),
@@ -2117,23 +2090,19 @@ impl ClientHandler {
         remaining > self.pool_min_remaining_deposit
     }
 
-    /// Has a takedown landed on this stream since it opened (ADR 011 §On
-    /// Blacklist Event: "In-flight streams for a blacklisted hash are terminated
-    /// at the next MB boundary")?
+    /// Has a takedown landed on this stream since it opened (ADR 011: an
+    /// in-flight stream for a refused hash ends at the next frame)?
     ///
-    /// The open-time and admission gates are not enough on their own: a
-    /// multi-GB blob can still be streaming minutes after a one-hour removal
-    /// order took effect, and the compliance window binds traffic already in
-    /// flight too. Both halves are re-checked because both can
-    /// land mid-stream — a hash via the local denylist reload, the governance
-    /// blacklist, or an eviction; a funder via either origin list.
+    /// The open-time gate is not enough on its own: a multi-GB blob can still
+    /// be streaming minutes after a one-hour removal order took effect. A
+    /// refusal can land mid-stream through the local denylist reload, a
+    /// regional notice list, or an eviction.
     ///
-    /// Cheap enough for a per-MB call: three atomic loads and a hash-set probe
-    /// each, against a boundary that already takes a lane lock and a network
-    /// round trip to collect a voucher.
-    pub(super) fn takedown_landed(&self, hash: Hash, funder: Option<Address>) -> bool {
+    /// Cheap enough for a per-frame call: a few atomic loads, hash-set probes
+    /// and one 32-byte BLAKE3 `derive_key`, against a boundary that already
+    /// takes a lane lock and a network round trip to collect a voucher.
+    pub(super) fn takedown_landed(&self, hash: Hash) -> bool {
         self.cache.refuses(hash)
-            || funder.is_some_and(|addr| self.content_deny.is_origin_denied(&addr))
     }
 
     /// Cut off an in-flight delivery whose hash or funder was taken down
@@ -2615,7 +2584,6 @@ pub(super) async fn handler_over_store(
         PoolRoute::new(TEST_DEPLOYMENT, store),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         U256::ZERO,
         always_admit_shed(),
     );

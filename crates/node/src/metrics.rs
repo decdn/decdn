@@ -89,7 +89,6 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_internal_error_total",
     "decdn_serve_stream_rejected_load_shed_hit_total",
     "decdn_serve_stream_rejected_load_shed_miss_total",
-    "decdn_serve_stream_rejected_origin_denied_total",
     "decdn_serve_stream_rejected_owner_mismatch_total",
     "decdn_serve_stream_rejected_pool_closing_total",
     "decdn_serve_stream_rejected_pool_unconfirmed_total",
@@ -1756,13 +1755,6 @@ pub struct DecdnMetrics {
     /// which sees only evictions with no blacklist entry behind them (corruption
     /// recovery, a manual `decdn node evict`).
     pub serve_stream_rejected_chain_hash_denied: Counter,
-    /// Delivery refused because the pool's funding address is blacklisted as
-    /// an origin — local `denied_origins` or the on-chain `ContentBlacklist`
-    /// (ADR 011 §On Blacklist Event). Wire class `Declined`. Visible
-    /// name: `decdn_serve_stream_rejected_origin_denied_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
-    /// `StreamError` after the signed answer, not as a signed `ok: false`.
-    pub serve_stream_rejected_origin_denied: Counter,
     /// Delivery declined by the origin-only policy (#1759,
     /// `cache.relay_foreign_namespaces = false`): a memoized live probe of this
     /// node's own backend genuinely does not hold the hash. Signed as
@@ -2933,10 +2925,6 @@ recorders! {
     /// Record a `serve_stream` delivery refused because the blob is on the
     /// governance blacklist (ADR 011 §On Blacklist Event).
     serve_stream_rejected_chain_hash_denied => serve_stream_rejected_chain_hash_denied.inc();
-
-    /// Record a `serve_stream` delivery refused because the pool's funding
-    /// address is a blacklisted origin (ADR 011 §On Blacklist Event).
-    serve_stream_rejected_origin_denied => serve_stream_rejected_origin_denied.inc();
 
     /// Record a `serve_stream` delivery declined by the origin-only policy
     /// (#1759, #1766): a live probe of this node's own backend genuinely does

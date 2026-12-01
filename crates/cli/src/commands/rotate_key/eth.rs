@@ -25,8 +25,8 @@
 //! and the re-onboarding phase requires `--mbps` when the chain no longer knows
 //! it.
 //!
-//! An operator that left the active set without deregistering (ejected, or
-//! displaced by `reclaimNodeId`) still has its tier, and `deregisterNode`
+//! An operator that left the active set without deregistering (displaced by
+//! `reclaimNodeId`) still has its tier, and `deregisterNode`
 //! reverts `NodeNotActive` for it. The unbond phase therefore clears that tier
 //! with `declareMbps(0)` before it withdraws, as `decdn node unbond --all` does
 //! for an inactive operator. It names that tier in its confirmation, in its
@@ -209,8 +209,8 @@ pub(crate) enum Phase {
         amount: U256,
         /// The declared tier `declareMbps(0)` clears before the withdrawal, or
         /// `None` when the tier is already 0. `Some` only for an operator that
-        /// left the active set without `deregisterNode` (ejected, or displaced
-        /// by `reclaimNodeId`): `unbond` reverts `BondBelowCurve` against a
+        /// left the active set without `deregisterNode` (displaced by
+        /// `reclaimNodeId`): `unbond` reverts `BondBelowCurve` against a
         /// standing tier, and `deregisterNode` cannot clear it for them.
         clear_tier: Option<u64>,
     },

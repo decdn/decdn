@@ -67,7 +67,7 @@ Startup sequence from first launch to ready state:
 4. If the registry read fails (retries exhausted, or a deterministic failure):
      On stored peer identity present: fall back to the peer store, and tell
        the user the identity is cached and how old it is — those nodes may
-       have been deactivated or ejected since it was last seen
+       have deregistered or unbonded since it was last seen
      On no stored identity: exit with error —
        "Cannot reach bootstrap sources. Check network connectivity
         and RPC endpoint configuration."

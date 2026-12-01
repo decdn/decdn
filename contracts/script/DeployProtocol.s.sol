@@ -75,7 +75,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///           - `MIN_BOND`                   (default 50_000e18)
 ///           - `MULTIADDR_UPDATE_COOLDOWN`  (default 0)
 ///           - `MAX_MULTIADDR_SIZE`         (default 1024)
-///           - `REGION_STABILITY_WINDOW`    (default 7 days)
 ///           - `FEE_ROUTER_WINDOW_EPOCHS`   (default 13; bounded [4, 26] per ADR 036)
 contract DeployProtocol is BaseProtocolDeploy {
     // Defaults — ADR 026 / 009 values.
@@ -88,7 +87,6 @@ contract DeployProtocol is BaseProtocolDeploy {
     uint256 internal constant DEFAULT_MIN_BOND = 50_000e18;
     uint256 internal constant DEFAULT_MULTIADDR_UPDATE_COOLDOWN = 0;
     uint256 internal constant DEFAULT_MAX_MULTIADDR_SIZE = 1024;
-    uint256 internal constant DEFAULT_REGION_STABILITY_WINDOW = 7 days;
     // Fixed, NOT env-tunable: must equal `CapacityBond.EPOCH_LENGTH` (also 7 days).
     // The FeeRouter constructor reverts `EpochLengthMismatch` if they ever drift,
     // so this constant + that cross-check is the single enforced source of truth.
@@ -191,7 +189,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         cfg.minBond = vm.envOr("MIN_BOND", DEFAULT_MIN_BOND);
         cfg.multiaddrUpdateCooldown = vm.envOr("MULTIADDR_UPDATE_COOLDOWN", DEFAULT_MULTIADDR_UPDATE_COOLDOWN);
         cfg.maxMultiaddrSize = vm.envOr("MAX_MULTIADDR_SIZE", DEFAULT_MAX_MULTIADDR_SIZE);
-        cfg.regionStabilityWindow = vm.envOr("REGION_STABILITY_WINDOW", DEFAULT_REGION_STABILITY_WINDOW);
         // ADR 019 § Terms Acceptance — genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). REQUIRED, no default: genesis
         // must commit to a real (possibly draft) terms version, and

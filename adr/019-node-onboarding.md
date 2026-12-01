@@ -5,9 +5,9 @@
 
 ## Context
 
-Existing ADRs specify individual node-lifecycle components in isolation — staking in [ADR 026](026-tokenomics.md#adr-026-tokenomics), on-chain registration in [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), NodeId bindings and payment pools in [ADR 003](003-payments.md#adr-003-payment-model), blacklist sync in [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-hash-blacklisting), contract deployment order in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model). No single document describes the complete ordered procedure from "operator has a server" to "actively accepting paid delivery requests."
+Existing ADRs specify individual node-lifecycle components in isolation — staking in [ADR 026](026-tokenomics.md#adr-026-tokenomics), on-chain registration in [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), NodeId bindings and payment pools in [ADR 003](003-payments.md#adr-003-payment-model), notice-list sync in [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), contract deployment order in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model). No single document describes the complete ordered procedure from "operator has a server" to "actively accepting paid delivery requests."
 
-This blocks PoC testnet participation: operators have no canonical reference, and missing or mis-ordered steps produce silent protocol failures (stream timestamps rejected because the clock is unsynchronized; connections refused because the blacklist was not fetched). This ADR defines the authoritative onboarding flow.
+This blocks PoC testnet participation: operators have no canonical reference, and missing or mis-ordered steps produce silent protocol failures (stream timestamps rejected because the clock is unsynchronized; connections refused because the notice lists were not fetched). This ADR defines the authoritative onboarding flow.
 
 ## Decision
 
@@ -43,7 +43,7 @@ Before any on-chain or protocol activity:
 
    - **Wallet.** A plain EOA keystore is the documented default, and it is the only wallet that can sign `operator_sig` — a paying client verifies the `StreamResponse` signature off-chain by recovering the signer against the node's registered address, so a Safe-addressed operator cannot complete a paid delivery. A Safe is supported on the cold paths (bond, register, pool open/close, unbond) because every contract verifies through `SignatureChecker`, but a node cannot serve traffic from a Safe: separating a hot serving key from Safe-custodied funds is unimplemented ([ADR 024 § Unimplemented — Operator Custody While Serving](024-account-abstraction.md#unimplemented--operator-custody-while-serving)). Operators hold the native gas token for gas, the same assumption as the fees above. See [ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support) for the full design and the [Operator Key-Rotation Runbook](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook) for the optional EOA → Safe migration and its constraints.
 
-5. **Choose region.** Determine the ISO 3166-1 alpha-2 country code best representing the node's physical location. Self-reported, accepted at face value as the production posture ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-hash-blacklisting), [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). Submitted on-chain as `regionHint` — it determines which regional blacklists the node must enforce.
+5. **Choose region.** Determine the ISO 3166-1 alpha-2 country code best representing the node's physical location. Self-reported, accepted at face value as the production posture ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). Submitted on-chain as `regionHint`. The node follows the notice list of this region, plus any regions in `[content] regions` ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
 
 6. **Configure origin backend (optional).** If the node will act as an origin-backed
    node (serving specific content from S3/R2/B2/NFS/local disk), configure backend
@@ -121,13 +121,13 @@ The `decdn` CLI builds it (`decdn node register` prints the required parameters,
 
 The node process MUST complete all of the following steps before opening any QUIC listener or accepting incoming connections.
 
-#### Step 3.1 — Sync content blacklist
+#### Step 3.1 — Sync regional notice lists
 
-Enumerate the full current deny-set from the `ContentBlacklist` contract at the governance chain's `safe` block — the ledger cursor (`mutationCount`), the blacklisted address union (`blacklistedAddresses`, kept to the live members of `isOriginBlacklisted || isOperatorBlacklisted`) and the node's in-scope hashes (`getScopeRegions` then `blacklistedHashes` per region, liveness-filtered by `isHashBlacklistedForOperator`). The node MUST NOT accept connections until this enumeration completes successfully ([ADR 011](011-content-takedown.md#enumerating-the-deny-set)).
+Snapshot the followed regional lists from the `ContentBlacklist` contract at the governance chain's `safe` block. The node reads the ledger cursor (`mutationCount`) and its own `regionHint` from `CapacityBond`. It then pages `tags(region, …)` for each followed region, checked against `tagCount(region)`. The node MUST NOT accept connections until it enforces this snapshot ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
 
-The enumeration and its enforcement pass retry on a transient RPC failure. See [Boot-time chain reads](#boot-time-chain-reads) below.
+The snapshot and its enforcement pass retry on a transient RPC failure. See [Boot-time chain reads](#boot-time-chain-reads) below.
 
-After the initial enumeration, the node polls the contract's mutation ledger at the `safe` block and applies the new records in order ([ADR 011 § Following the mutation ledger](011-content-takedown.md#following-the-mutation-ledger)). The node keeps its cursor in memory only: every boot rebuilds the complete deny-set, so a node returning from any downtime is immediately current.
+After the snapshot, the node polls the contract's mutation ledger at the `safe` block and applies the new records in order ([ADR 011 § Following the mutation ledger](011-content-takedown.md#following-the-mutation-ledger)). The node keeps its cursor in memory only: every boot builds a complete new snapshot, so a node returning from any downtime is immediately current.
 
 #### Step 3.2 — Build initial node view from on-chain registry
 
@@ -144,18 +144,18 @@ Four boot reads must succeed before the node serves. When `blockchain.origin_ass
 1. The registry snapshot (Step 3.2).
 2. The origin-seat snapshot of `OriginAssignment`, only when `blockchain.origin_assignment_address` is set.
 3. The `PaymentPool.usdc()` self-check.
-4. The blacklist enumeration with its enforcement pass (Step 3.1).
+4. The notice-list snapshot with its enforcement pass (Step 3.1).
 
-The registry, origin-seat and blacklist reads target the governance chain. The `PaymentPool.usdc()` read targets the payment chain.
+The registry, origin-seat and notice-list reads target the governance chain. The `PaymentPool.usdc()` read targets the payment chain.
 
 - A transient RPC failure does not stop the node. The node retries the read with exponential backoff. The backoff starts at 1 s and doubles on each retry. It does not increase above 60 s.
 - One boot deadline applies to all of these reads. The deadline is 10 minutes from the start of the reads. When the next retry cannot start before the deadline, the node exits.
 - A deterministic failure stops the node at once. Examples are no contract at the configured address, an ABI mismatch, a revert, a JSON-RPC invalid request, method or params error, and an HTTP 4xx other than 408 and 429 that has no `Retry-After` header.
 - A retry delays readiness. It does not open the node to connections: Step 3.1 still gates them.
 - The registry and origin-seat snapshots read at one snapshot block. The snapshot block is 256 blocks below the head that the RPC reports. A load-balanced RPC reports the head of its newest upstream. An upstream that is behind that head cannot serve it, but all upstreams can serve an older block. If the contract has no code at the snapshot block, the contract is newer than the margin, and the node reads at the head.
-- The blacklist enumeration reads at the `safe` block ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
+- The notice-list snapshot reads at the `safe` block ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
 
-The operator-share read (the payment chain pool's immutable `operatorBps`) uses the same retry. It retries for 1 minute at most, inside the same deadline. It runs after the registry and origin-seat snapshots. This limit keeps time for the `usdc()` and blacklist reads that come after it. When it fails, the node does not stop. It holds no operator share and makes no upstream purchase until a later read of `operatorBps` succeeds ([ADR 041](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)).
+The operator-share read (the payment chain pool's immutable `operatorBps`) uses the same retry. It retries for 1 minute at most, inside the same deadline. It runs after the registry and origin-seat snapshots. This limit keeps time for the `usdc()` and notice-list reads that come after it. When it fails, the node does not stop. It holds no operator share and makes no upstream purchase until a later read of `operatorBps` succeeds ([ADR 041](041-refuse-to-serve.md#adr-041-refuse-to-serve-economics)).
 
 #### Chain state reads
 
@@ -165,7 +165,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 |-------|----------|------|-------|
 | Registry: active set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes | `getRegisteredNodes`, paged | Snapshot block |
 | Seated origins | 10 minutes | The full seat set | Snapshot block |
-| `ContentBlacklist` deny index | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, then `getMutations` for new records | `safe` |
+| `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
 | Payment pools with a live lane | 30 seconds | `getPool` and `getAuthorizations` | Head |
 
 - A peer `NodeId` that the registry view does not hold triggers a registry read before the interval ends. A seat lookup that misses triggers a seat read in the same way. Each trigger runs at most once a minute.
@@ -188,7 +188,7 @@ After Phase 3, the node can accept connections immediately, even before every pe
 |---|-------|---------------|
 | 1 | Node is active in the on-chain registry | `CapacityBond.isActiveNode(nodeId)` returns `true` |
 | 2 | Rate floor loaded | Node has `deliveryFloor` in memory |
-| 3 | Blacklist synced | The initial deny-set enumeration and its enforcement pass completed |
+| 3 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
 | 4 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
 | 5 | Reachability known | The bring-up reachability log line reports the public address as registered, or reports the node as behind NAT. `decdn_node_public_address` carries the same result. |
 
@@ -255,15 +255,15 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 **Multiaddr encoding:** `multiaddrs` is a packed `bytes` field: a sequence of `(uint16 length, bytes data)` entries. Each entry is a QUIC multiaddr string (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1`). A dual-stack node registers one entry per family on the same port (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1` and `/ip6/2001:db8::10/udp/4433/quic-v1`). Maximum total size: 1,024 bytes (governable).
 
-### Re-Onboarding after Deregistration or Ejection
+### Re-Onboarding after Deregistration
 
-A node that voluntarily deregistered or was ejected by governance ([ADR 011 § Hash Evasion and Origin Blacklisting](011-content-takedown.md#hash-evasion-and-origin-blacklisting)) must re-onboard. The flow is identical to initial onboarding with three differences:
+A node that deregistered must re-onboard. The flow is identical to initial onboarding with three differences:
 
-1. **`firstBondedAt` is preserved while the bond stays.** Deregistration and ejection do not move the bond, so they do not touch `firstBondedAt`. The `age_ramp` ([ADR 026 § Governance](026-tokenomics.md#governance)) therefore resumes from the original bonded date. An `unbond` that leaves the active bond below `bondFloorAtActivation` is different: it ends the tenure and clears `firstBondedAt`. The next entry restarts the age-ramp clock. `registerNode` records the live `minBond` as the new `bondFloorAtActivation` in both cases ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+1. **`firstBondedAt` is preserved while the bond stays.** Deregistration does not move the bond, so it does not touch `firstBondedAt`. The `age_ramp` ([ADR 026 § Governance](026-tokenomics.md#governance)) therefore resumes from the original bonded date. An `unbond` that leaves the active bond below `bondFloorAtActivation` is different: it ends the tenure and clears `firstBondedAt`. The next entry restarts the age-ramp clock. `registerNode` records the live `minBond` as the new `bondFloorAtActivation` in both cases ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 2. **`registrationNonce` is incremented.** On deregistration, `registrationNonce[nodeId]` is incremented. The operator must sign a fresh `ed25519Signature` with the new nonce before calling `registerNode` again.
 
-3. **`declaredMbps` is cleared — automatically on the deregistration path only.** `deregisterNode` (`decdn node deregister`) resets the declared capacity tier to 0, releasing the `bond_required(declaredMbps)` floor on the bond ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). The bond itself is untouched, so re-registration after a *voluntary* deregistration needs no new funds — `registerNode` is gated only by `minBond` while the tier is 0 — but Step 2.2's `declareMbps` must be repeated to serve at a tier again. **Ejection does not clear the tier**, so an operator who wants to *rejoin* faces gates in sequence: `registerNode` reverts `OperatorEjected` while the ejection flag is set. Governance's `unEjectNode` clears the blacklist latch first, and then a `bond()` that leaves the balance at or above `minBond` clears the flag. Once past that, `registerNode` re-checks `bond_required(declaredMbps)` against the standing tier, so rejoining at the old tier means re-bonding to its curve cost. An operator who wants to *exit* instead releases the tier with `declareMbps(0)`, which the contract accepts from any inactive operator (`decdn node unbond --all` issues it) — otherwise the floor would keep pinning `bond_required(declaredMbps)` with no `deregisterNode` available to clear it. Note the standing tier is not itself a trap on the bond: `declareMbps` enforces no monotonicity, so declaring *down* to `MIN_CAPACITY_PER_OPERATOR` has always released everything above that tier's curve cost.
+3. **`declaredMbps` is cleared.** `deregisterNode` (`decdn node deregister`) resets the declared capacity tier to 0, releasing the `bond_required(declaredMbps)` floor on the bond ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). The bond itself is untouched, so re-registration needs no new funds (`registerNode` is gated only by `minBond` while the tier is 0), but Step 2.2's `declareMbps` must be repeated to serve at a tier again. An operator displaced by `reclaimNodeId` keeps its tier. To exit, it releases the tier with `declareMbps(0)`, which the contract accepts from any inactive operator (`decdn node unbond --all` issues it). Note the standing tier is not itself a trap on the bond: `declareMbps` enforces no monotonicity, so declaring *down* to `MIN_CAPACITY_PER_OPERATOR` has always released everything above that tier's curve cost.
 
 If the node's iroh identity was replaced (key rotation), use `CapacityBond.bindNodeId()` after re-registration to associate the new `nodeId` with the same `ethAddress` — see [ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding). The old `nodeId` mapping is cleared.
 
@@ -277,19 +277,19 @@ Cache-and-serve operators handle third-party content the network does not inspec
 
 Enforcement is evaluated **at registration only**. A later bump of `currentTermsHash` binds new registrants; operators already registered under a prior version keep their recorded acceptance, which continues to evidence notice and assent at the time they joined. Tooling may prompt existing operators to re-accept a new version, but the cache-serving role does not require it.
 
-Registration-time-only on-chain enforcement does not freeze an operator's obligations at their accepted version. The terms bind each operator to revisions adopted through the canonical governance process, so governance retains authority to act on a breach of the *current* terms — including ejection under the content-takedown rules ([ADR 011 § Hash Evasion and Origin Blacklisting](011-content-takedown.md#hash-evasion-and-origin-blacklisting)) — regardless of which `termsHash` an operator's on-chain record carries. The recorded hash fixes the version a node *assented to*, not the ceiling of what governance may enforce.
+Registration-time-only on-chain enforcement does not freeze an operator's obligations at their accepted version. The terms bind each operator to revisions adopted through the canonical governance process, so governance retains authority to act on a breach of the *current* terms, for example by unseating a breaching origin ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)), regardless of which `termsHash` an operator's on-chain record carries. The recorded hash fixes the version a node *assented to*, not the ceiling of what governance may enforce.
 
 **Globally applicable terms.** The terms bind operators across jurisdictions without prescribing any single jurisdiction's mechanism. Three layers carry this:
 
 1. **Acknowledgement of applicable law.** The operator represents awareness of, and commitment to comply with, the content laws applicable to them, including any mandatory reporting obligations for illegal content in their jurisdiction. This incorporates each operator's own law by reference rather than naming one regime, so the same text is valid everywhere.
-2. **Region-routed obligations.** Jurisdiction-specific duties attach through the operator's declared `regionHint` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)) and the corresponding regional governance body ([ADR 011 § Regional Scope](011-content-takedown.md#regional-scope)). The region declaration is the routing key; the universal text stays generic.
+2. **Region-routed obligations.** Jurisdiction-specific duties attach through the operator's declared `regionHint` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)) and the notice list of the corresponding regional body ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). An operator with obligations in more than one jurisdiction follows each of their lists through `[content] regions`. The region declaration is the routing key; the universal text stays generic.
 3. **Universal knowledge-triggered floor.** The operator commits that, on actual knowledge that specific content is illegal, they will cease serving it and report it where their law requires. The floor is knowledge-triggered, not a mandate to run proactive scanning — proactive scanning is lawful in some jurisdictions and constrained in others, so it is not imposed in the universal text.
 
 Mechanism-specific guidance — particular hash-match databases, reporting endpoints such as national CSAM hotlines — is region-scoped operator documentation, deliberately kept out of the hashed terms so the canonical text and its hash stay stable across jurisdictions. Every clause is phrased as an operator duty ("the operator will…"), never as a network guarantee; the network does not represent that any content is screened.
 
 **Two compliance paths.** The duty is universal, but operators meet it through different postures:
 
-- **Cache operators** accept the terms; their content surface is governed reactively — unvetted content that lands in cache is removed through [`ContentBlacklist`](011-content-takedown.md#adr-011-content-takedown-and-hash-blacklisting) (the enforcement path for held content), and the operator's own local denylist. The cache role itself is content-addressed and permissionless: a node does not pre-authorize a serve by inspecting which namespace a request names (the `namespaceId` is a routing hint, [ADR 002 § Hash-to-namespace association](002-content-addressing.md#hash-to-namespace-association)).
+- **Cache operators** accept the terms; their content surface is governed reactively — content that lands in cache leaves it when its publisher withdraws the origin attestation, when the operator's region lists its tag in [`ContentBlacklist`](011-content-takedown.md#regional-notice-lists), or when the operator adds it to its own local denylist. The cache role itself is content-addressed and permissionless: a node does not pre-authorize a serve by inspecting which namespace a request names (the `namespaceId` is a routing hint, [ADR 002 § Hash-to-namespace association](002-content-addressing.md#hash-to-namespace-association)).
 - **Authorized origins** are seated by a governance-vetted publisher through [ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority); the network can condition that authorization on continued acceptance of the current terms, concentrating the heavier ongoing duty on the smaller, accountable origin set rather than on every cache operator.
 
 **What the record is and is not.** The on-chain `TermsAccepted` record is evidence of notice and assent and a basis for governance to act on a breach. It is not proof that any screening runs — the protocol cannot verify off-chain behavior and deliberately does not try. Its value is to foreclose the unaware-operator posture and give the network a documented operator-duty floor, while substantive enforcement remains with the operator's own jurisdiction.
@@ -299,9 +299,9 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 ### Positive
 
 - Operators have a single, ordered reference for joining the PoC testnet.
-- All startup prerequisites (rate floor, blacklist, registry) are explicitly ordered, eliminating a silent-failure class.
+- All startup prerequisites (rate floor, notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
-- Re-onboarding (post-ejection) is explicitly covered, preventing nonce confusion.
+- Re-onboarding after deregistration is explicitly covered, preventing nonce confusion.
 - Onboarding records an explicit operator-duty floor, foreclosing the unaware-operator posture without adding any on-chain content gate.
 - Terms versioning is an ordinary governance parameter (`currentTermsHash`), so the network can launch with an initial version and adopt a reviewed successor by a hash bump, with no contract migration.
 

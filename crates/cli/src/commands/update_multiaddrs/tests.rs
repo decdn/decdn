@@ -53,18 +53,14 @@ fn whitespace_only_multiaddr_is_rejected() {
         .expect_err("a whitespace-only entry must not proceed");
 }
 
-/// An ejected operator cannot register — `deregister` sends them to
-/// `unbond --all`, and so must this command, not to a `register` that reverts.
 #[test]
-fn inactive_message_routes_ejected_to_unbond_not_register_only() {
+fn inactive_message_names_both_routes() {
     let mut p = plan();
     p.active = false;
     let err = ensure_submittable(&p).expect_err("inactive must not proceed");
     let msg = format!("{err}");
-    assert!(
-        msg.contains("unbond --all"),
-        "names the ejected exit: {msg}"
-    );
+    assert!(msg.contains("node register"), "names re-entry: {msg}");
+    assert!(msg.contains("unbond --all"), "names the exit: {msg}");
 }
 
 #[test]

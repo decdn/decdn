@@ -1,7 +1,7 @@
 use super::*;
 
-/// A submittable plan: active and cooldown elapsed. Individual tests knock
-/// out one field to exercise each gate.
+/// A submittable plan. Individual tests knock out one field to exercise the
+/// gate.
 fn plan() -> Plan {
     Plan {
         capacity_bond: Address::repeat_byte(0xCB),
@@ -10,10 +10,6 @@ fn plan() -> Plan {
         active: true,
         current_region: "US".to_string(),
         new_region: "DE".to_string(),
-        last_changed: 1_000,
-        stability_window_secs: 3_600,
-        ready_at: 4_600,
-        head_timestamp: 10_000,
     }
 }
 
@@ -46,55 +42,22 @@ fn garbage_region_is_rejected() {
 fn non_alpha2_region_is_rejected() {
     validate_region("USA").expect_err("a three-letter code is not alpha-2");
     validate_region("").expect_err("an empty code is not a region");
-    validate_region("GLOBAL").expect_err("the GLOBAL sentinel is not an alpha-2 code");
 }
 
 #[test]
 fn submittable_plan_passes() {
-    ensure_submittable(&plan()).expect("an active, cooled-down plan is submittable");
+    ensure_submittable(&plan()).expect("an active plan is submittable");
 }
 
-/// An ejected operator cannot register — `deregister` sends them to
-/// `unbond --all`, and so must this command, not to a `register` that reverts.
 #[test]
-fn inactive_message_routes_ejected_to_unbond_not_register_only() {
+fn inactive_message_names_both_routes() {
     let mut p = plan();
     p.active = false;
     let err = ensure_submittable(&p).expect_err("inactive must not proceed");
     let msg = format!("{err}");
     assert!(msg.contains("NodeNotActive"), "names the revert: {msg}");
     assert!(msg.contains("node register"), "names re-entry: {msg}");
-    assert!(
-        msg.contains("unbond --all"),
-        "names the ejected exit: {msg}"
-    );
-}
-
-#[test]
-fn active_cooldown_reports_ready_at() {
-    let mut p = plan();
-    p.last_changed = 9_000;
-    p.stability_window_secs = 3_600;
-    p.ready_at = 12_600;
-    p.head_timestamp = 10_000; // before ready_at
-    let err = ensure_submittable(&p).expect_err("within cooldown must not proceed");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("RegionCooldownActive"),
-        "names the revert: {msg}"
-    );
-    assert!(msg.contains("12600"), "reports the ready-at time: {msg}");
-    assert!(msg.contains("2600"), "reports the remaining wait: {msg}");
-}
-
-/// Cooldown boundary: the contract accepts `head == ready_at` (its check is
-/// `block.timestamp < readyAt`), so the pre-check must too.
-#[test]
-fn head_equal_to_ready_at_passes() {
-    let mut p = plan();
-    p.ready_at = 10_000;
-    p.head_timestamp = 10_000;
-    ensure_submittable(&p).expect("head == ready_at clears the cooldown");
+    assert!(msg.contains("unbond --all"), "names the exit: {msg}");
 }
 
 #[test]
@@ -138,11 +101,6 @@ fn json_carries_the_plan_and_the_tx() {
     assert_eq!(
         v.get("current_region").and_then(serde_json::Value::as_str),
         Some("US")
-    );
-    assert_eq!(
-        v.get("stability_window_secs")
-            .and_then(serde_json::Value::as_u64),
-        Some(3_600)
     );
     assert_eq!(
         v.get("update_tx").and_then(serde_json::Value::as_str),

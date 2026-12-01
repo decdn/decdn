@@ -66,6 +66,9 @@ use super::{
     Connection, Hash, LaneDeliveryState, LaneId, Mutex, RecvStream, SendStream, ServeRejectReason,
 };
 
+/// How often a frame wait parked on the pull re-checks for a takedown.
+const TAKEDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The downstream credit frontier a serve leg publishes to its pull leg.
 #[derive(Debug, Clone, Copy)]
 struct CreditFrontier {
@@ -201,6 +204,20 @@ impl ClientHandler {
     /// connection closes for any reason, this node's own close included. A frame
     /// that is ready wins. [`client_left_error`] attributes the end, and a client
     /// that left meters a pull-through abandon.
+    /// Resolve once a takedown lands on `hash` ([`Self::takedown_landed`]),
+    /// polled every [`TAKEDOWN_POLL`]. The refusal sets have no change signal,
+    /// and the check is a few in-memory probes, so a poll is the cheap way to
+    /// wake a frame wait the refused pull no longer feeds.
+    async fn takedown_watch(&self, hash: Hash) {
+        let mut tick = tokio::time::interval(TAKEDOWN_POLL);
+        loop {
+            tick.tick().await;
+            if self.takedown_landed(hash) {
+                return;
+            }
+        }
+    }
+
     async fn frame_unless_client_left<T>(
         &self,
         frame: impl Future<Output = anyhow::Result<T>>,
@@ -497,18 +514,38 @@ impl ClientHandler {
             } else {
                 self.frame_target(delivered % chunk_bytes, chunk_bytes, credit)
             };
-            let frame = match waits
-                .time(
+            // A takedown also ends the wait: once the hash is refused, the pull
+            // fills no more of it, so a frame wait parked on the pull would
+            // otherwise hold the stream open until the pull gives up.
+            let next = tokio::select! {
+                biased;
+                next = waits.time(
                     Wait::Store,
                     self.frame_unless_client_left(
                         producer.next_frame_chunks(target),
                         client_left.as_mut(),
                     ),
-                )
-                .await
-            {
+                ) => next,
+                () = self.takedown_watch(hash) => {
+                    Self::terminate_for_takedown(send, recv, hash);
+                    return Ok(ServeEnd::Stopped {
+                        stop: ServeStop::Takedown,
+                        bytes: delivered,
+                    });
+                }
+            };
+            let frame = match next {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
+                // A refused hash makes the frame read fail too; the takedown is
+                // the cause, not the fill.
+                Err(_) if self.takedown_landed(hash) => {
+                    Self::terminate_for_takedown(send, recv, hash);
+                    return Ok(ServeEnd::Stopped {
+                        stop: ServeStop::Takedown,
+                        bytes: delivered,
+                    });
+                }
                 Err(e) => {
                     let e = match self.stop_at_held_cap(send, e, hash, delivered).await {
                         Err(e) => e,

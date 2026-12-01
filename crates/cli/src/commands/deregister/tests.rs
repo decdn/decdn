@@ -2,11 +2,10 @@ use alloy::primitives::U256;
 
 use super::*;
 
-fn plan(active: bool, ejected: bool, declared_mbps: u64) -> Plan {
+fn plan(active: bool, declared_mbps: u64) -> Plan {
     Plan {
         capacity_bond: Address::repeat_byte(0xCB),
         active,
-        ejected,
         declared_mbps,
         retained_bond: U256::from(5_000u64),
     }
@@ -19,19 +18,8 @@ fn rendered(p: &Plan, json: bool, tx: Option<&B256>, dry_run: bool) -> String {
 }
 
 #[test]
-fn ejected_operator_is_pointed_at_unbond_not_register() {
-    let err = ensure_active(&plan(false, true, 1000)).expect_err("ejected must not proceed");
-    let msg = format!("{err}");
-    assert!(msg.contains("unbond --all"), "names the exit: {msg}");
-    assert!(
-        !msg.contains("node register"),
-        "re-registering is exactly what an ejected operator cannot do: {msg}"
-    );
-}
-
-#[test]
 fn inactive_operator_gets_both_routes() {
-    let err = ensure_active(&plan(false, false, 0)).expect_err("inactive must not proceed");
+    let err = ensure_active(&plan(false, 0)).expect_err("inactive must not proceed");
     let msg = format!("{err}");
     assert!(msg.contains("node register"), "names re-entry: {msg}");
     assert!(msg.contains("unbond --all"), "names the exit: {msg}");
@@ -39,7 +27,7 @@ fn inactive_operator_gets_both_routes() {
 
 #[test]
 fn active_operator_proceeds() {
-    ensure_active(&plan(true, false, 1000)).expect("an active node is deregisterable");
+    ensure_active(&plan(true, 1000)).expect("an active node is deregisterable");
 }
 
 /// The bond disclosure is the point of the gate, not decoration: an
@@ -47,7 +35,7 @@ fn active_operator_proceeds() {
 #[test]
 fn disclosure_says_the_bond_is_not_returned() {
     let mut buf = Vec::new();
-    write_disclosure(&mut buf, &plan(true, false, 1000)).expect("write to a Vec cannot fail");
+    write_disclosure(&mut buf, &plan(true, 1000)).expect("write to a Vec cannot fail");
     let s = String::from_utf8(buf).expect("output is ASCII");
     assert!(s.contains("NOT returned"), "{s}");
     assert!(s.contains("stays deposited"), "{s}");
@@ -60,7 +48,7 @@ fn disclosure_says_the_bond_is_not_returned() {
 #[test]
 fn disclosure_omits_the_tier_line_when_none_was_declared() {
     let mut buf = Vec::new();
-    write_disclosure(&mut buf, &plan(true, false, 0)).expect("write to a Vec cannot fail");
+    write_disclosure(&mut buf, &plan(true, 0)).expect("write to a Vec cannot fail");
     let s = String::from_utf8(buf).expect("output is ASCII");
     assert!(!s.contains("declared tier"), "{s}");
     assert!(
@@ -71,11 +59,11 @@ fn disclosure_omits_the_tier_line_when_none_was_declared() {
 
 #[test]
 fn dry_run_reports_no_tx_and_is_distinguishable_from_a_failed_send() {
-    let dry = rendered(&plan(true, false, 1000), false, None, true);
+    let dry = rendered(&plan(true, 1000), false, None, true);
     assert!(dry.contains("deregister_tx=skipped"), "{dry}");
     assert!(dry.contains("submitted=false dry_run=true"), "{dry}");
 
-    let failed = rendered(&plan(true, false, 1000), false, None, false);
+    let failed = rendered(&plan(true, 1000), false, None, false);
     assert!(
         failed.contains("submitted=false dry_run=false"),
         "a failed send is not a preview: {failed}"
@@ -85,7 +73,7 @@ fn dry_run_reports_no_tx_and_is_distinguishable_from_a_failed_send() {
 #[test]
 fn json_carries_the_state_and_the_tx() {
     let tx = B256::repeat_byte(0xAB);
-    let s = rendered(&plan(true, false, 1000), true, Some(&tx), false);
+    let s = rendered(&plan(true, 1000), true, Some(&tx), false);
     let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
     assert_eq!(
         v.get("submitted").and_then(serde_json::Value::as_bool),
@@ -109,7 +97,7 @@ fn json_carries_the_state_and_the_tx() {
 
 #[test]
 fn json_null_tx_on_a_dry_run() {
-    let s = rendered(&plan(true, false, 0), true, None, true);
+    let s = rendered(&plan(true, 0), true, None, true);
     let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
     assert!(
         v.get("deregister_tx")

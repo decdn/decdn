@@ -9,11 +9,11 @@
 //! Two gotchas worth flagging here rather than at the call site:
 //!
 //! - `getRegisteredNodes` returns the `_registeredAddrs` page (every
-//!   registered operator, unfiltered for bond / ejection)
+//!   registered operator, unfiltered for bond)
 //!   alongside a parallel `active[]` that the contract computes with
 //!   `isActive(operator)` per entry — the strict "registered AND holds a
-//!   tenure (non-zero floor) AND active bond ≥ the operator's floor AND not
-//!   ejected" predicate. Callers take
+//!   tenure (non-zero floor) AND active bond ≥ the operator's floor"
+//!   predicate. Callers take
 //!   the membership set from `active[]` and keep the full page for the
 //!   payout bindings (an operator below its floor is `active == false`
 //!   but still payable), with no per-entry round-trip.
@@ -64,7 +64,7 @@ mod sol_types {
 
             /// Full active-bonder predicate: registered AND holds a tenure
             /// (non-zero `bondFloorAtActivation`) AND
-            /// `activeBond ≥ bondFloorAtActivation` AND not ejected.
+            /// `activeBond ≥ bondFloorAtActivation`.
             function isActive(address operator) external view returns (bool);
 
             /// `nodeId`-keyed convenience over `isActive`.
@@ -92,15 +92,15 @@ mod sol_types {
             /// leaves `activeBond ≥ minBond` while no tenure runs, or a
             /// `registerNode`. A tenured top-up leaves it alone. An `unbond`
             /// whose remainder falls below `bondFloorAtActivation` clears it.
-            /// `deregisterNode`, ejection and `bindNodeId` keep it. Read by
+            /// `deregisterNode` and `bindNodeId` keep it. Read by
             /// `decdn node rotate-key` to report the `age_ramp` anchor an
             /// Ethereum-key rotation destroys and an iroh-key rotation
             /// preserves (ADR 026 § Governance).
             function firstBondedAt(address operator) external view returns (uint64);
 
             /// Paginated snapshot of `_registeredAddrs` — every operator
-            /// with a current registration, **NOT** filtered for bond /
-            /// ejection — paired with a parallel `active[]`
+            /// with a current registration, **NOT** filtered for bond —
+            /// paired with a parallel `active[]`
             /// where `active[i] == isActive(page[i].ethAddress)`, computed
             /// on-chain. Take membership from `active`; keep `page` for the
             /// payout bindings (an operator below its floor is
@@ -121,14 +121,6 @@ mod sol_types {
             /// deregisterable, so `decdn node deregister` reads this (#1359).
             /// Zero-valued for a never-registered address.
             function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
-
-            /// Whether the operator was removed by the contract rather than by
-            /// choice — a `BLACKLIST_ROLE` `ejectNode`. Both inactive states
-            /// exit the same way (`declareMbps(0)` + unbond), but they differ
-            /// on RE-ENTRY: an
-            /// ejected operator's `registerNode` reverts `OperatorEjected` until
-            /// the latch clears, so the advice has to differ (#1359).
-            function ejected(address operator) external view returns (bool);
 
             // -----------------------------------------------------------------
             // Bonding views + writes (ADR 019 § Step 2.1–2.2, consumed by
@@ -205,25 +197,6 @@ mod sol_types {
             /// the ready time rather than surface a bare revert.
             function multiaddrUpdateCooldown() external view returns (uint256);
 
-            /// Region self-attestation state for `operator` (ADR 030), as
-            /// `(regionHint, regionPrev, regionLastChanged, regionStabilityWindow)`:
-            /// the current on-chain region, the previous region retained for the
-            /// blacklist-scope ripening predicate, the unix-second stamp of the
-            /// last change (registration counts), and the governable cooldown
-            /// between `updateRegion` calls. `decdn node update-region` reads it to
-            /// report the current region and the cooldown state — `readyAt =
-            /// regionLastChanged + regionStabilityWindow`; a call before it reverts
-            /// `RegionCooldownActive(readyAt)` — before the send.
-            function regionScopeData(address operator)
-                external
-                view
-                returns (
-                    string memory regionHint,
-                    string memory regionPrev,
-                    uint64 regionLastChanged,
-                    uint256 regionStabilityWindow
-                );
-
             /// Per-nodeId registration nonce. Feeds the ed25519
             /// ownership-proof digest (ADR 019 § Step 2.3); incremented on
             /// deregistration / rebinding so a fresh signature is required on
@@ -299,15 +272,13 @@ mod sol_types {
             function updateMultiaddrs(bytes multiaddrs) external;
 
             /// (Re)attest the caller's region (ADR 030), storing `newRegion` into
-            /// `_nodes[msg.sender].regionHint`, retaining the prior value in
-            /// `regionPrev`, and stamping `regionLastChanged`. Wrapped by `decdn
-            /// node update-region`, the non-destructive way for an active operator
-            /// to correct or move its region after registering. Reverts
-            /// `NodeNotActive` unless the caller is registered,
-            /// `RegionHintTooLong(size, ceiling)` above `MAX_REGION_HINT_BYTES`,
-            /// and `RegionCooldownActive(readyAt)` within `regionStabilityWindow`
-            /// of the last change — the active and cooldown gates pre-checked by the
-            /// CLI (a validated ISO 3166-1 alpha-2 code never nears the ceiling).
+            /// `_nodes[msg.sender].regionHint`. Wrapped by `decdn node
+            /// update-region`, the non-destructive way for an active operator to
+            /// correct or move its region after registering. Reverts
+            /// `NodeNotActive` unless the caller is registered (pre-checked by
+            /// the CLI) and `RegionHintTooLong(size, ceiling)` above
+            /// `MAX_REGION_HINT_BYTES` (a validated ISO 3166-1 alpha-2 code never
+            /// nears the ceiling).
             function updateRegion(string newRegion) external;
 
             // -----------------------------------------------------------------
@@ -339,18 +310,6 @@ mod sol_types {
             /// `registerNode` or `bindNodeId`. The confirmation
             /// `decdn node rotate-key` looks for in the bind receipt.
             event NodeIdBound(address indexed ethAddress, bytes32 indexed nodeId);
-
-            /// Node deactivated by `ejectNode`. `nodeId`-indexed.
-            event NodeAutoEjected(bytes32 indexed nodeId, uint256 remainingBond);
-
-            /// Node deactivated by `ContentBlacklist`-role caller.
-            /// **Operator-indexed** — translate via `nodeIdOf`.
-            event EjectedByBlacklist(address indexed operator);
-
-            /// Previously ejected operator brought bond back to
-            /// `minBond` via `bond()`. **Operator-indexed** —
-            /// translate via `nodeIdOf`.
-            event Reinstated(address indexed operator);
 
             /// Operator withdrew `amount` of active bond via `unbond`. Flips
             /// `isActive` to `false` at once when the retained active bond is

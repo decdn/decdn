@@ -15,17 +15,14 @@ use super::proof_wait::ChunkProofs;
 use super::serve_waits::{ServeWaits, Wait};
 use super::voucher::StreamAnchor;
 use super::{
-    Address, Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
+    Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
     MAX_PROOFS_PER_CHUNK, Mutex, RecvStream, SendStream, U256, VoucherRejectReason, VoucherStop,
 };
 
-/// What a stream holds for the checks that run before each send: the pool funder
-/// for the takedown check, the signer's held cap for the signer re-check, and the
-/// clock of the wall-clock re-checks.
+/// What a stream holds for the checks that run before each send: the signer's
+/// held cap for the signer re-check, and the clock of the wall-clock re-checks.
 #[derive(Debug)]
 pub(super) struct SendGuards {
-    /// The pool's funder (`getPool.owner`), or `None` when no pool view is wired.
-    funder: Option<Address>,
     /// The cap the node holds on the lane, or `None` when no re-check applies.
     held_signer_cap: Option<U256>,
     /// When the pool and signer re-checks last ran.
@@ -45,16 +42,10 @@ pub(super) enum Acquired {
 }
 
 impl ClientHandler {
-    /// The checks state for one stream. `funder` is the pool owner the
-    /// stream's admission read, or `None` when no pool view is wired. The clock
-    /// starts now, because admission already verified solvency once.
-    pub(super) async fn send_guards(
-        &self,
-        lane: &Arc<Mutex<LaneDeliveryState>>,
-        funder: Option<Address>,
-    ) -> SendGuards {
+    /// The checks state for one stream. The clock starts now, because
+    /// admission already verified solvency once.
+    pub(super) async fn send_guards(&self, lane: &Arc<Mutex<LaneDeliveryState>>) -> SendGuards {
         SendGuards {
-            funder,
             held_signer_cap: Some(lane.lock().await.state.cap),
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
@@ -90,7 +81,7 @@ impl ClientHandler {
         rate_per_mb: u64,
         guards: &mut SendGuards,
     ) -> anyhow::Result<Option<ServeStop>> {
-        if self.takedown_landed(hash, guards.funder) {
+        if self.takedown_landed(hash) {
             Self::terminate_for_takedown(send, recv, hash);
             return Ok(Some(ServeStop::Takedown));
         }
