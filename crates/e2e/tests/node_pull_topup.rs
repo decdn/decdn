@@ -213,7 +213,15 @@ async fn run() -> anyhow::Result<()> {
     let warm = make_blob(3 * CHUNK_GROUP + 7);
     let blob = make_blob(BLOB_BYTES);
 
-    let (provider, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &[&warm, &blob]).await?;
+    // The namespace the SERVER requests in exists before the provider launches,
+    // so the provider's origin root lists it: a miss in a non-zero namespace
+    // reads only the roots that list it (#3038).
+    let publisher = PrivateKeySigner::random();
+    chain.vet_publisher(publisher.address()).await?;
+    let namespace = chain.create_namespace(&publisher).await?;
+
+    let (provider, hashes) =
+        NodeFixture::launch_with_blobs_serving(&chain, "US", &[&warm, &blob], &[namespace]).await?;
     let (warm_hash, blob_hash) = {
         let mut it = hashes.into_iter();
         let warm_hash = it.next().context("provider missing warm hash")?;
@@ -235,9 +243,6 @@ async fn run() -> anyhow::Result<()> {
     // SERVER's on-chain `OriginAssignment` directory fallback resolves it on a
     // cache miss. Seated BEFORE the server launches so the server enumerates it
     // at directory bring-up.
-    let publisher = PrivateKeySigner::random();
-    chain.vet_publisher(publisher.address()).await?;
-    let namespace = chain.create_namespace(&publisher).await?;
     chain
         .add_origin(&publisher, namespace, provider.operator_addr())
         .await?;

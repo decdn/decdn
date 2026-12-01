@@ -323,12 +323,15 @@ impl NodeFixture {
     /// Like [`Self::launch_with_blobs`], but bound to the `PaymentPool` at
     /// `payment_pool` instead of the snapshot's — a node that joins after a
     /// `PaymentPool` redeploy (see [`ChainFixture::redeploy_payment_pool`]). It
-    /// serves, meters, and redeems against that deployment only.
+    /// serves, meters, and redeems against that deployment only. Its origin
+    /// root also lists `extra_namespaces`, as in
+    /// [`Self::launch_with_blobs_serving`].
     pub async fn launch_with_blobs_on_payment_pool(
         chain: &ChainFixture,
         payment_pool: Address,
         region: &str,
         serve_blobs: &[&[u8]],
+        extra_namespaces: &[alloy::primitives::U256],
     ) -> anyhow::Result<(Self, Vec<Hash>)> {
         Self::launch_configured(
             chain,
@@ -339,7 +342,7 @@ impl NodeFixture {
             true,
             Serving {
                 payment_pool,
-                extra_namespaces: &[],
+                extra_namespaces,
             },
         )
         .await

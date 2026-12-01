@@ -415,8 +415,16 @@ async fn stale_row_from_first_deployment(leg_two: LegTwoProvider) -> anyhow::Res
     let first = make_blob(6 * CHUNK_GROUP + 37);
     let second = make_blob(2 * CHUNK_GROUP + 11);
 
+    // One namespace per leg. Both exist before the providers launch, so their
+    // origin roots list them: a miss in a non-zero namespace reads only the
+    // roots that list it (#3038).
+    let publisher = PrivateKeySigner::random();
+    chain.vet_publisher(publisher.address()).await?;
+    let ns1 = chain.create_namespace(&publisher).await?;
+    let ns2 = chain.create_namespace(&publisher).await?;
+
     let (provider1, provider2, first_hash, second_hash) =
-        launch_providers(&chain, pool2, leg_two, &first, &second).await?;
+        launch_providers(&chain, pool2, leg_two, &first, &second, &[ns1, ns2]).await?;
     for provider in std::iter::once(&provider1).chain(provider2.as_ref()) {
         provider.set_rate_per_mb(RATE_PER_MB).await?;
         provider
@@ -424,15 +432,11 @@ async fn stale_row_from_first_deployment(leg_two: LegTwoProvider) -> anyhow::Res
             .await?;
     }
 
-    // One namespace per leg, each seated on its own provider, before the SERVER
-    // first boots so its directory enumerates both.
-    let publisher = PrivateKeySigner::random();
-    chain.vet_publisher(publisher.address()).await?;
-    let ns1 = chain.create_namespace(&publisher).await?;
+    // Each namespace seated on its own provider, before the SERVER first boots
+    // so its directory enumerates both.
     chain
         .add_origin(&publisher, ns1, provider1.operator_addr())
         .await?;
-    let ns2 = chain.create_namespace(&publisher).await?;
     chain
         .add_origin(
             &publisher,
@@ -526,21 +530,28 @@ async fn stale_row_from_first_deployment(leg_two: LegTwoProvider) -> anyhow::Res
 }
 
 /// Launch PROVIDER #1 on #1 and, for [`LegTwoProvider::Fresh`], PROVIDER #2 on
-/// `pool2`. Returns both providers and the hashes of `first` and `second`.
+/// `pool2`. Every provider's origin root lists `namespaces`. Returns both
+/// providers and the hashes of `first` and `second`.
 async fn launch_providers(
     chain: &ChainFixture,
     pool2: Address,
     leg_two: LegTwoProvider,
     first: &[u8],
     second: &[u8],
+    namespaces: &[U256],
 ) -> anyhow::Result<(NodeFixture, Option<NodeFixture>, Hash, Hash)> {
     Ok(match leg_two {
         LegTwoProvider::Fresh => {
             let (provider1, first_hashes) =
-                NodeFixture::launch_with_blobs(chain, "US", &[first]).await?;
-            let (provider2, second_hashes) =
-                NodeFixture::launch_with_blobs_on_payment_pool(chain, pool2, "US", &[second])
-                    .await?;
+                NodeFixture::launch_with_blobs_serving(chain, "US", &[first], namespaces).await?;
+            let (provider2, second_hashes) = NodeFixture::launch_with_blobs_on_payment_pool(
+                chain,
+                pool2,
+                "US",
+                &[second],
+                namespaces,
+            )
+            .await?;
             (
                 provider1,
                 Some(provider2),
@@ -554,7 +565,8 @@ async fn launch_providers(
         }
         LegTwoProvider::RepointedFirst => {
             let (provider1, hashes) =
-                NodeFixture::launch_with_blobs(chain, "US", &[first, second]).await?;
+                NodeFixture::launch_with_blobs_serving(chain, "US", &[first, second], namespaces)
+                    .await?;
             let [first_hash, second_hash] = hashes.as_slice() else {
                 anyhow::bail!("provider #1 must return two hashes, got {hashes:?}");
             };
