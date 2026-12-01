@@ -362,7 +362,11 @@ impl ClientHandler {
             return Err(ServeRejectReason::InsufficientDeposit);
         }
         let guards = self
-            .send_guards(&lane, funding.pool_status.map(|s| s.owner))
+            .send_guards(
+                &lane,
+                funding.pool_status.map(|s| s.owner),
+                adm.req.namespace_id,
+            )
             .await;
         Ok(Admitted {
             lane_key,

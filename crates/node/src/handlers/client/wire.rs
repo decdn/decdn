@@ -36,43 +36,50 @@ pub(super) enum Served {
 }
 
 impl ClientHandler {
-    /// Whether this node still holds a live attestation for `hash`, or needs
-    /// none: the check a running delivery repeats before each frame (ADR 005
-    /// § Serving rule). Unlike [`Self::attested`], it signs nothing and reads
-    /// no backend.
-    pub(super) fn attested_now(&self, hash: Hash) -> bool {
+    /// Whether this node still holds a live attestation for `hash` to serve a
+    /// request in `ns` with, or needs none: the check a running delivery
+    /// repeats before each frame (ADR 005 § Serving rule). Unlike
+    /// [`Self::attested`], it signs nothing and reads no backend.
+    pub(super) fn attested_now(&self, hash: Hash, ns: [u8; 32]) -> bool {
         self.attestations
             .as_ref()
-            .is_none_or(|a| hash == Hash::EMPTY || a.live(hash.as_bytes()).is_some())
+            .is_none_or(|a| hash == Hash::EMPTY || a.live(hash.as_bytes(), ns).is_some())
     }
 
-    /// The live attestation an `ok: true` response for `hash` carries, or
-    /// `Err(())` when the node holds none and must refuse. `Ok(None)` for the
-    /// empty blob and for a node with no attestation store.
-    fn served_attestation(&self, hash: Hash) -> Result<Option<OriginAttestation>, ()> {
+    /// The live attestation an `ok: true` response for `hash` in `ns`
+    /// carries ([`crate::attestations::Attestations::live`]), or `Err(())`
+    /// when the node holds none and must refuse. `Ok(None)` for the empty
+    /// blob and for a node with no attestation store.
+    fn served_attestation(
+        &self,
+        hash: Hash,
+        ns: [u8; 32],
+    ) -> Result<Option<OriginAttestation>, ()> {
         let Some(attestations) = &self.attestations else {
             return Ok(None);
         };
-        match attestations.live(hash.as_bytes()) {
+        match attestations.live(hash.as_bytes(), ns) {
             Some(live) => Ok(Some(live)),
             None if hash == Hash::EMPTY => Ok(None),
             None => Err(()),
         }
     }
 
-    /// Whether this node may serve `hash` (ADR 022 § Origin Attestation): it
-    /// holds a live, valid origin attestation for it, or its operator holds an
-    /// origin seat, its own backend holds the hash, and it signs its own now.
-    /// A seated origin re-signs from half the lifetime on, and a failed
-    /// re-sign falls back to the live attestation it holds. `true` for the
-    /// empty blob, which carries no content to attest or take down, and when
-    /// no attestation store is wired (tests without a DHT).
+    /// Whether this node may serve `hash` for a request in `ns` (ADR 022
+    /// § Origin Attestation): it holds a live, valid origin attestation for
+    /// it ([`crate::attestations::Attestations::live`]), or its operator
+    /// holds an origin seat and signs its own now, one in each namespace whose
+    /// origin roots hold the hash. A seated origin re-signs from half the
+    /// lifetime on, and a failed re-sign falls back to the live attestation it
+    /// holds. `true` for the empty blob, which carries no content to attest or
+    /// take down, and when no attestation store is wired (tests without a
+    /// DHT).
     ///
     /// Every caller holds the blob or proved its own backend does. A `false`
     /// therefore marks the hash wanted ([`crate::attestations::Attestations::want`]),
     /// so a blob whose attestation was lost serves again once the DHT yields
     /// one.
-    pub(super) async fn attested(&self, hash: Hash) -> bool {
+    pub(super) async fn attested(&self, hash: Hash, ns: [u8; 32]) -> bool {
         let Some(attestations) = &self.attestations else {
             return true;
         };
@@ -80,20 +87,16 @@ impl ClientHandler {
             return true;
         }
         let bytes = *hash.as_bytes();
-        let live = attestations.live(&bytes);
+        let live = attestations.live(&bytes, ns);
         let own = attestations.can_attest_own();
         if let Some(live) = &live
             && (!own || crate::handlers::timestamp_skew::now_us() < live.half_life_at_us())
         {
             return true;
         }
-        if matches!(
-            self.cache
-                .origin_presence(hash, decdn_cache::ANY_NAMESPACE)
-                .await,
-            decdn_cache::OriginPresence::Present(_)
-        ) {
-            if own && attestations.attest_own(bytes).is_some() {
+        let holding = self.cache.origin_namespaces_holding(hash).await;
+        if !holding.is_empty() {
+            if own && attestations.attest_own(bytes, &holding).is_some() {
                 return true;
             }
             if !own {
@@ -132,7 +135,9 @@ impl ClientHandler {
         total_bytes: u64,
         coverage: Coverage,
     ) -> anyhow::Result<Served> {
-        let Ok(origin_attestation) = self.served_attestation(Hash::from_bytes(req.hash)) else {
+        let Ok(origin_attestation) =
+            self.served_attestation(Hash::from_bytes(req.hash), req.namespace_id)
+        else {
             return Ok(Served::Unattested);
         };
         let proof = self

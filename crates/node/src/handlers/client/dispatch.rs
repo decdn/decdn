@@ -696,7 +696,9 @@ impl ClientHandler {
             self.partial_hit_size(hash, req.byte_offset, req.byte_len)
                 .await
         };
-        if (audit.is_serveable() || partial_size.is_some()) && !self.attested(hash).await {
+        if (audit.is_serveable() || partial_size.is_some())
+            && !self.attested(hash, req.namespace_id).await
+        {
             return self
                 .respond_error(&mut send, &req, ServeRejectReason::Unattested, rate_per_mb)
                 .await;
@@ -782,7 +784,9 @@ impl ClientHandler {
                     self.metrics.node_pull_through_error();
                     fault_seen = true;
                 }
-                decdn_cache::OriginPresence::Present(_) if !self.attested(hash).await => {
+                decdn_cache::OriginPresence::Present(_)
+                    if !self.attested(hash, req.namespace_id).await =>
+                {
                     // The own backend holds the blob, but this node holds no
                     // origin seat to attest it with, and no live attestation
                     // from another origin (ADR 022 § Origin Attestation).

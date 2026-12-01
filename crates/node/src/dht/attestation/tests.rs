@@ -68,7 +68,8 @@ fn a_seated_signer_outside_the_registered_set_attests_nothing() {
     );
     let att = sign(NAMESPACE, NOW, DEFAULT_ATTESTATION_TTL_SEC);
     assert_eq!(unregistered.verify_at([7; 32], &att, NOW), None);
-    assert_eq!(unregistered.attesting_namespace(&ORIGIN.address()), None);
+    assert!(!unregistered.may_attest(NAMESPACE, &ORIGIN.address()));
+    assert!(!unregistered.may_attest_any(&ORIGIN.address()));
 
     // Bound to a NodeId the staker set no longer reports active.
     let node = NodeId::from_bytes([9; 32]);
@@ -170,7 +171,7 @@ fn a_tampered_field_breaks_the_signature() {
 }
 
 #[test]
-fn the_attesting_namespace_is_the_lowest_seat() {
+fn a_seated_operator_may_attest_in_each_seat_namespace() {
     let v = AttestationVerifier::new(
         Arc::new(SeatedOriginSet::from_seats([
             (U256::from(9), ORIGIN.address()),
@@ -180,12 +181,11 @@ fn the_attesting_namespace_is_the_lowest_seat() {
         Arc::new(ContentDenylist::empty()),
         domain(),
     );
-    assert_eq!(
-        v.attesting_namespace(&ORIGIN.address()),
-        Some(U256::from(4))
-    );
-    assert_eq!(
-        v.attesting_namespace(&PrivateKeySigner::random().address()),
-        None
-    );
+    assert!(v.may_attest(U256::from(4), &ORIGIN.address()));
+    assert!(v.may_attest(U256::from(9), &ORIGIN.address()));
+    assert!(!v.may_attest(U256::from(5), &ORIGIN.address()));
+    assert!(v.may_attest_any(&ORIGIN.address()));
+    let stranger = PrivateKeySigner::random().address();
+    assert!(!v.may_attest(U256::from(4), &stranger));
+    assert!(!v.may_attest_any(&stranger));
 }

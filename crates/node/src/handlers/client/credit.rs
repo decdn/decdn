@@ -20,12 +20,16 @@ use super::{
 };
 
 /// What a stream holds for the checks that run before each send: the pool funder
-/// for the takedown check, the signer's held cap for the signer re-check, and the
-/// clock of the wall-clock re-checks.
+/// for the takedown check, the request's namespace for the attestation check,
+/// the signer's held cap for the signer re-check, and the clock of the
+/// wall-clock re-checks.
 #[derive(Debug)]
 pub(super) struct SendGuards {
     /// The pool's funder (`getPool.owner`), or `None` when no pool view is wired.
     funder: Option<Address>,
+    /// The namespace the stream's request names, which the attestation check
+    /// prefers ([`crate::attestations::Attestations::live`]).
+    namespace: [u8; 32],
     /// The cap the node holds on the lane, or `None` when no re-check applies.
     held_signer_cap: Option<U256>,
     /// When the pool and signer re-checks last ran.
@@ -46,15 +50,18 @@ pub(super) enum Acquired {
 
 impl ClientHandler {
     /// The checks state for one stream. `funder` is the pool owner the
-    /// stream's admission read, or `None` when no pool view is wired. The clock
-    /// starts now, because admission already verified solvency once.
+    /// stream's admission read, or `None` when no pool view is wired, and
+    /// `namespace` the request's namespace. The clock starts now, because
+    /// admission already verified solvency once.
     pub(super) async fn send_guards(
         &self,
         lane: &Arc<Mutex<LaneDeliveryState>>,
         funder: Option<Address>,
+        namespace: [u8; 32],
     ) -> SendGuards {
         SendGuards {
             funder,
+            namespace,
             held_signer_cap: Some(lane.lock().await.state.cap),
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
@@ -94,7 +101,7 @@ impl ClientHandler {
             Self::terminate_for_takedown(send, recv, hash);
             return Ok(Some(ServeStop::Takedown));
         }
-        if !self.attested_now(hash) {
+        if !self.attested_now(hash, guards.namespace) {
             Self::terminate_unattested(send, recv, hash);
             return Ok(Some(ServeStop::Unattested));
         }

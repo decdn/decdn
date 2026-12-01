@@ -129,13 +129,22 @@ impl AttestationVerifier {
         &self.domain
     }
 
-    /// The lowest namespace `operator` holds a seat in, when it may attest
-    /// there: the namespace a seated node signs its own attestations in.
+    /// Whether `operator` may sign its own attestations in `namespace` now:
+    /// it holds a seat there and [`Self::admits`] it. A seated node signs one
+    /// in each such namespace whose origin roots hold the hash.
     #[must_use]
-    pub fn attesting_namespace(&self, operator: &Address) -> Option<U256> {
-        self.seated
-            .first_namespace(operator)
-            .filter(|namespace| self.admits(*namespace, operator))
+    pub fn may_attest(&self, namespace: U256, operator: &Address) -> bool {
+        self.admits(namespace, operator)
+    }
+
+    /// Whether `operator` may attest in at least one namespace now: it holds
+    /// a seat in some non-zero namespace, it is in the registered set, and
+    /// the deny-set does not name it.
+    #[must_use]
+    pub fn may_attest_any(&self, operator: &Address) -> bool {
+        self.seated.holds_seat(operator)
+            && self.registered.is_registered(operator)
+            && !self.deny.is_origin_denied(operator)
     }
 
     /// Ask the seat set for an early re-read, rate-limited by the seat

@@ -8,7 +8,7 @@ use decdn_protocol::MIN_ATTESTATION_TTL_SEC;
 
 use super::*;
 use crate::attestations::{REFRESH_RETRY_US, SelfOrigin};
-use crate::dht::attestation::test_support::{ORIGIN, attest_at, verifier};
+use crate::dht::attestation::test_support::{NAMESPACE, ORIGIN, attest_at, verifier};
 
 const HOUR_US: u64 = 3_600_000_000;
 
@@ -61,7 +61,21 @@ impl Origin for Holds {
     }
 }
 
+/// The fixture origin's namespace, as the store keys it. The test backends'
+/// roots serve it.
+fn ns1() -> decdn_cache::NamespaceId {
+    NAMESPACE.to_be_bytes()
+}
+
 async fn refresher(
+    origin: Option<SelfOrigin>,
+    backend: Vec<Arc<dyn Origin>>,
+) -> (Refresher, tempfile::TempDir) {
+    refresher_with(verifier(), origin, backend).await
+}
+
+async fn refresher_with(
+    verifier: crate::dht::AttestationVerifier,
     origin: Option<SelfOrigin>,
     backend: Vec<Arc<dyn Origin>>,
 ) -> (Refresher, tempfile::TempDir) {
@@ -72,7 +86,7 @@ async fn refresher(
             .unwrap();
     (
         Refresher {
-            attestations: Arc::new(Attestations::in_memory(verifier(), origin)),
+            attestations: Arc::new(Attestations::in_memory(verifier, origin)),
             cache,
             metrics: Arc::new(Metrics::new()),
             pull: None,
@@ -97,9 +111,54 @@ async fn a_seated_origin_re_signs_its_own_content() {
     let aged = attest_at(hash, now_us() - AGED_US);
     assert!(r.attestations.keep(hash, aged.clone()));
     r.refresh_due().await;
-    let held = r.attestations.held(&hash).unwrap();
+    let held = r.attestations.held(&hash, ns1()).unwrap();
     assert!(held.timestamp_us > aged.timestamp_us, "re-signed");
     assert!(r.attestations.refresh_due(now_us()).is_empty());
+}
+
+/// A seated origin re-signs each held attestation in its own namespace, and
+/// only where a root listing that namespace holds the hash: an attestation
+/// in a namespace no root lists is not re-signed, so it expires.
+#[tokio::test]
+async fn a_seated_origin_re_signs_only_namespaces_its_roots_list() {
+    use crate::content_deny::ContentDenylist;
+    use crate::dht::attestation::test_support::{domain, registered};
+    use crate::dht::seated_origins::SeatedOriginSet;
+
+    let ns7 = alloy::primitives::U256::from(7);
+    let v = crate::dht::AttestationVerifier::new(
+        Arc::new(SeatedOriginSet::from_seats([
+            (NAMESPACE, ORIGIN.address()),
+            (ns7, ORIGIN.address()),
+        ])),
+        registered([ORIGIN.address()]),
+        Arc::new(ContentDenylist::empty()),
+        domain(),
+    );
+    let hash = blob_hash();
+    let backend: Arc<dyn Origin> = Arc::new(Holds(BLOB));
+    let (r, _dir) = refresher_with(v, Some(seated()), vec![backend]).await;
+    r.cache.rescan_origins().await;
+    let aged1 = attest_at(hash, now_us() - AGED_US);
+    let aged7 = crate::dht::attestation::sign_attestation(
+        &*ORIGIN,
+        &domain(),
+        hash,
+        ns7,
+        now_us() - AGED_US,
+        decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC,
+    )
+    .unwrap();
+    assert!(r.attestations.keep(hash, aged1.clone()));
+    assert!(r.attestations.keep(hash, aged7.clone()));
+    r.refresh_due().await;
+    let fresh1 = r.attestations.held(&hash, ns1()).unwrap();
+    assert!(fresh1.timestamp_us > aged1.timestamp_us, "re-signed in 1");
+    assert_eq!(
+        r.attestations.held(&hash, ns7.to_be_bytes()),
+        Some(aged7),
+        "no root lists 7"
+    );
 }
 
 #[tokio::test]
@@ -111,7 +170,11 @@ async fn a_seated_origin_does_not_attest_what_its_backend_lacks() {
     let aged = attest_at(hash, now_us() - AGED_US);
     assert!(r.attestations.keep(hash, aged.clone()));
     r.refresh_due().await;
-    assert_eq!(r.attestations.held(&hash), None, "dropped, never re-signed");
+    assert_eq!(
+        r.attestations.held(&hash, ns1()),
+        None,
+        "dropped, never re-signed"
+    );
 }
 
 #[tokio::test]
@@ -123,7 +186,7 @@ async fn a_refresh_with_no_source_retries_later() {
     let aged = attest_at(hash, now_us() - AGED_US);
     assert!(r.attestations.keep(hash, aged.clone()));
     r.refresh_due().await;
-    assert_eq!(r.attestations.held(&hash), Some(aged));
+    assert_eq!(r.attestations.held(&hash, ns1()), Some(aged));
     assert!(r.attestations.refresh_due(now_us()).is_empty(), "deferred");
     assert_eq!(
         r.attestations
@@ -172,8 +235,8 @@ async fn an_attestation_of_a_blob_the_node_lacks_is_dropped_not_refreshed() {
     assert!(r.attestations.keep(expired, expiring_soon(expired)));
     tokio::time::sleep(Duration::from_secs(3)).await;
     r.refresh_due().await;
-    assert_eq!(r.attestations.held(&live), None);
-    assert_eq!(r.attestations.held(&expired), None);
+    assert_eq!(r.attestations.held(&live, ns1()), None);
+    assert_eq!(r.attestations.held(&expired, ns1()), None);
     assert_eq!(expired_count(&r.metrics), 0, "no refresh ran");
 }
 
@@ -206,12 +269,12 @@ async fn an_expired_attestation_of_a_held_blob_stays_due_for_refresh() {
     assert!(r.attestations.keep(hash, short.clone()));
     tokio::time::sleep(Duration::from_secs(3)).await;
     r.refresh_due().await;
-    assert_eq!(r.attestations.held(&hash), Some(short));
-    assert_eq!(r.attestations.live(&hash), None);
+    assert_eq!(r.attestations.held(&hash, ns1()), Some(short));
+    assert_eq!(r.attestations.live(&hash, decdn_cache::ANY_NAMESPACE), None);
     let retry = now_us() + REFRESH_RETRY_US;
     assert_eq!(r.attestations.refresh_due(retry).len(), 1, "retried later");
     assert_eq!(
-        r.attestations.refresh_failed(hash, retry),
+        r.attestations.refresh_failed(hash, ns1(), retry),
         RefreshFailed::Lapsed { first: false }
     );
     assert_eq!(expired_count(&r.metrics), 1);
@@ -230,5 +293,5 @@ async fn an_unseated_node_never_self_signs_on_refresh() {
     let aged = attest_at(hash, now_us() - AGED_US);
     assert!(r.attestations.keep(hash, aged.clone()));
     r.refresh_due().await;
-    assert_eq!(r.attestations.held(&hash), Some(aged));
+    assert_eq!(r.attestations.held(&hash, ns1()), Some(aged));
 }

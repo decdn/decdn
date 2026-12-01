@@ -123,7 +123,10 @@ async fn a_leg_keeps_the_attestation_its_upstream_offers() {
     );
     let (_, reader) = source.open(root, range.clone()).await.unwrap();
     drop(reader);
-    assert_eq!(attestations.held(&root), Some(offered));
+    assert_eq!(
+        attestations.held(&root, offered.namespace_id),
+        Some(offered.clone())
+    );
 
     let stale = Arc::new(Attestations::in_memory(verifier(), None));
     let inner = ScriptedSource::new(vec![7u8; 4 * 1024]).unwrap();
@@ -139,7 +142,11 @@ async fn a_leg_keeps_the_attestation_its_upstream_offers() {
         source.open(root, range).await.is_err(),
         "an upstream that offers no valid attestation is refused"
     );
-    assert_eq!(stale.held(&root), None, "signed for another hash");
+    assert_eq!(
+        stale.live(&root, decdn_cache::ANY_NAMESPACE),
+        None,
+        "signed for another hash"
+    );
 }
 
 /// An adopted handshake pull keeps the start of its handshake open: the
