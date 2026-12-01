@@ -18,6 +18,7 @@ import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { ICapacityBondCredit } from "../src/interfaces/ICapacityBondCredit.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 import { ICapacityBondEjector } from "../src/interfaces/ICapacityBondEjector.sol";
@@ -82,7 +83,8 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          GOVERNANCE_ROLE on any target, if the
 ///                                          Timelock does not hold GOVERNANCE_ROLE,
 ///                                          if anyone still holds DEFAULT_ADMIN_ROLE
-///                                          (#2028), or if the Timelock's sole
+///                                          (#2028), if a target lets GOVERNANCE_ROLE
+///                                          be renounced (#3054), or if the Timelock's sole
 ///                                          proposer is not the one this deploy
 ///                                          mode seats. Runs in-script (not
 ///                                          just in tests) so a mainnet deploy
@@ -186,6 +188,11 @@ abstract contract BaseProtocolDeploy is Script {
     ///         table freezes; a lingering holder is a master key that could mint a
     ///         fresh `GOVERNANCE_ROLE` and defeat every other hardening.
     error AdminRoleNotRenounced(address target, address holder);
+    /// @notice Post-deploy invariant (#3054) — `target` lets a holder renounce
+    ///         `GOVERNANCE_ROLE`. With `DEFAULT_ADMIN_ROLE` renounced, no one
+    ///         could grant it again, so one passing proposal would leave
+    ///         `target` ungoverned for good.
+    error GovernanceRoleRenounceable(address target);
     /// @notice Post-deploy invariant (#2028) — `role`'s admin on `target` is not
     ///         the expected value. The rotatable off-chain-key roles must be
     ///         `GOVERNANCE_ROLE`-administered (so a compromised key can be rotated
@@ -538,13 +545,14 @@ abstract contract BaseProtocolDeploy is Script {
         d.timelock.renounceRole(d.timelock.DEFAULT_ADMIN_ROLE(), cfg.deployer);
     }
 
-    // Phase 6 — post-deploy invariant. Three checks per target: GOVERNANCE_ROLE
+    // Phase 6 — post-deploy invariant. Four checks per target: GOVERNANCE_ROLE
     // is off the deployer (no back door) and on the Timelock (governance is live,
-    // not stranded), and DEFAULT_ADMIN_ROLE is held by no one (#2028 — the role
-    // table is frozen, no master key survives). A handoff that revoked the deployer
-    // but skipped the Timelock grant would pass the back-door half yet leave a
-    // contract ungoverned; one that left DEFAULT_ADMIN_ROLE on the Timelock would
-    // leave the capture master key in place.
+    // not stranded), DEFAULT_ADMIN_ROLE is held by no one (#2028 — the role
+    // table is frozen, no master key survives), and GOVERNANCE_ROLE cannot be
+    // renounced (#3054 — a frozen table cannot restore it). A handoff that revoked
+    // the deployer but skipped the Timelock grant would pass the back-door half yet
+    // leave a contract ungoverned; one that left DEFAULT_ADMIN_ROLE on the Timelock
+    // would leave the capture master key in place.
     function _assertNoBackDoors(DeployConfig memory cfg, Deployment memory d) internal view {
         IAccessControl[6] memory targets = _governedTargets(d);
         address tl = address(d.timelock);
@@ -572,6 +580,7 @@ abstract contract BaseProtocolDeploy is Script {
             if (target.hasRole(DEFAULT_ADMIN_ROLE, tl)) {
                 revert AdminRoleNotRenounced(address(target), tl);
             }
+            _requireGovernanceUnrenounceable(target, tl);
         }
 
         // Timelock proposer/canceller seating (ADR 009, issue #1175). The role checks
@@ -646,6 +655,18 @@ abstract contract BaseProtocolDeploy is Script {
         address boundRouter = address(d.sweepReceiver.feeRouter());
         if (boundRouter != address(d.router)) {
             revert BindingNotWired(address(d.sweepReceiver), address(d.router), boundRouter);
+        }
+    }
+
+    /// @dev #3054 — assert `target.renounceRole(GOVERNANCE_ROLE, timelock)` reverts
+    ///      with `GovernanceRoleNotRenounceable`. A static call is enough: the
+    ///      guard reverts before any caller check or state write, so a target
+    ///      without it reverts with a different error (wrong caller) or none.
+    function _requireGovernanceUnrenounceable(IAccessControl target, address timelock) private view {
+        (bool ok, bytes memory ret) =
+            address(target).staticcall(abi.encodeCall(IAccessControl.renounceRole, (GOVERNANCE_ROLE, timelock)));
+        if (ok || bytes4(ret) != GovernedAccessControl.GovernanceRoleNotRenounceable.selector) {
+            revert GovernanceRoleRenounceable(address(target));
         }
     }
 

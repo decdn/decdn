@@ -6,6 +6,7 @@ import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
+import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
@@ -18,6 +19,7 @@ import { CapacityBond } from "../src/CapacityBond.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 
 import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
@@ -26,6 +28,14 @@ import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 ///      because a typo'd or dead address seated as the Timelock's only proposer
 ///      leaves the protocol permanently ungovernable.
 contract MockMultisig { }
+
+/// @dev A governed target without the `GovernedAccessControl` renounce guard:
+///      the Timelock holds `GOVERNANCE_ROLE` and no one holds `DEFAULT_ADMIN_ROLE`.
+contract PlainGoverned is AccessControl {
+    constructor(address timelock) {
+        _grantRole(keccak256("GOVERNANCE_ROLE"), timelock);
+    }
+}
 
 contract DeployUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") { }
@@ -348,24 +358,48 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     // Negative test for the OTHER half of the symmetric guard: a handoff that
     // revoked the deployer but failed to grant the Timelock leaves a contract
-    // ungoverned. `setUp` already ran a full, correct handoff (`d`), so we strip
-    // the Timelock's GOVERNANCE_ROLE on the router to simulate that gap. The
-    // deployer holds nothing, so the back-door checks pass and `GovernanceNotHandedOff`
-    // must fire — proving the positive assertion is real, not a no-op.
-    //
-    // The Timelock RENOUNCES its own GOVERNANCE_ROLE (not a revoke): after #2028
-    // renounces DEFAULT_ADMIN_ROLE there is no admin left to authorize a revoke, but
-    // renounceRole never needs one, so it is the only way to reach the stripped state.
+    // ungoverned. The handoff is skipped and the deployer revokes its own
+    // GOVERNANCE_ROLE on the router, so the back-door checks pass and
+    // `GovernanceNotHandedOff` must fire — proving the positive assertion is real,
+    // not a no-op.
     function test_assertNoBackDoors_revertsWhenTimelockMissingRole() public {
-        vm.prank(address(d.timelock));
-        d.router.renounceRole(GOVERNANCE_ROLE, address(d.timelock));
+        DeployConfig memory cfg2 = _testConfig();
+        Deployment memory d2 = _deployTargets(cfg2, _deployTimelock(cfg2));
+        _deployGovernor(cfg2, d2);
+        _wireCrossContractRoles(cfg2, d2);
+        d2.router.revokeRole(GOVERNANCE_ROLE, cfg2.deployer);
 
         vm.expectRevert(
             abi.encodeWithSelector(
-                BaseProtocolDeploy.GovernanceNotHandedOff.selector, address(d.router), GOVERNANCE_ROLE
+                BaseProtocolDeploy.GovernanceNotHandedOff.selector, address(d2.router), GOVERNANCE_ROLE
             )
         );
-        this.externalAssertNoBackDoors(cfg, d);
+        this.externalAssertNoBackDoors(cfg2, d2);
+    }
+
+    // #3054 — after the handoff the Timelock cannot renounce GOVERNANCE_ROLE on
+    // any governed target, so no proposal can leave a contract ungoverned.
+    function test_governanceRoleNotRenounceableOnAnyTarget() public {
+        IAccessControl[6] memory targets = _governedTargets(d);
+        address tl = address(d.timelock);
+        for (uint256 i = 0; i < targets.length; i++) {
+            vm.prank(tl);
+            vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+            targets[i].renounceRole(GOVERNANCE_ROLE, tl);
+            assertTrue(targets[i].hasRole(GOVERNANCE_ROLE, tl), "timelock keeps governance");
+        }
+    }
+
+    // Negative test: `_assertNoBackDoors` must REVERT when a target lets
+    // GOVERNANCE_ROLE be renounced. A plain AccessControl stands in for the
+    // registry; every other handoff property holds on it.
+    function test_assertNoBackDoors_revertsWhenGovernanceRenounceable() public {
+        Deployment memory d2 = d;
+        PlainGoverned plain = new PlainGoverned(address(d.timelock));
+        d2.registry = PublisherRegistry(address(plain));
+
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.GovernanceRoleRenounceable.selector, address(plain)));
+        this.externalAssertNoBackDoors(cfg, d2);
     }
 
     // -----------------------------------------------------------------
