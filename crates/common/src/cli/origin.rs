@@ -44,7 +44,7 @@ pub struct OriginIndexArgs {
     pub root: String,
 
     /// Print one JSON object instead of the human report. Shape:
-    /// `{"root":"<root>","added":[{"path":"<p>","uri":"decdn:<hex>"}],"modified":[{"path":"<p>","uri":"decdn:<hex>"}],"removed":["<p>"],"unchanged":<n>}`.
+    /// `{"root":"<root>","added":[{"path":"<p>","uri":"decdn:<hex>"}],"modified":[{"path":"<p>","uri":"decdn:<hex>"}],"removed":["<p>"],"unchanged":<n>,"warnings":["<text>"],"failed":[{"path":"<p>","error":"<text>"}]}`.
     #[arg(long)]
     pub json: bool,
 

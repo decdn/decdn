@@ -8,7 +8,9 @@
 //! - **unchanged**: a header lists the path with the listed fingerprint;
 //! - **modified**: a header lists the path with another fingerprint;
 //! - **added**: no header lists the path;
-//! - **removed**: a header lists a path the listing does not hold.
+//! - **removed**: a header lists a path the listing does not hold, outside
+//!   every place the listing could not read. A path under such a place
+//!   counts as unchanged.
 //!
 //! Added and modified paths are hashed and become sources of the `.meta` of
 //! their hash, which is written whole with the outboard just computed. A
@@ -26,20 +28,23 @@ use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
 use decdn_bao_range::{
     EncodedOutboard, Fingerprint, MAX_META_HEADER_BYTES, MAX_SOURCES, MetaHeader, Source,
-    SourcePath, encode_meta, encode_outboard, meta_key,
+    SourcePath, encode_meta, encode_outboard, expected_outboard_len, meta_key, verify_size_proof,
 };
 use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::cli::OriginIndexArgs;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 
-use super::store::{OriginStore, S3Opts};
+use super::store::{MetaInfo, ObjectListing, OriginStore, S3Opts};
 
 /// `.meta` header reads in flight while scanning.
 const HEADER_READS_IN_FLIGHT: usize = 32;
 /// Sources hashed at once.
 const HASHES_IN_FLIGHT: usize = 4;
-/// Rewrites and deletions of shrunk headers in flight.
-const SHRINK_WRITES_IN_FLIGHT: usize = 32;
+/// Rewrites of shrunk headers in flight. Each one holds a whole stored
+/// outboard in memory.
+const SHRINK_REWRITES_IN_FLIGHT: usize = 4;
+/// Deletions of emptied headers in flight.
+const SHRINK_DELETES_IN_FLIGHT: usize = 32;
 
 /// One path the run hashed, with the URI of its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,8 +68,9 @@ pub(crate) struct IndexReport {
     pub unchanged: usize,
     /// Things the operator should know about; none stops the run.
     pub warnings: Vec<String>,
-    /// Paths that could not be hashed. Each one also has a warning.
-    pub failed: usize,
+    /// Paths that could not be hashed, with the error. Each one also has a
+    /// warning.
+    pub failed: Vec<(SourcePath, String)>,
 }
 
 /// Every parseable `.meta` header under a root, by hash.
@@ -97,7 +103,7 @@ struct Scan {
     headers: IndexedHeaders,
     /// Encoded header length of each parsed `.meta`: where its outboard starts.
     header_lens: HashMap<[u8; 32], usize>,
-    /// `.meta` objects whose header does not parse.
+    /// `.meta` objects a node cannot serve from ([`check_header`]).
     broken: Vec<[u8; 32]>,
     warnings: Vec<String>,
 }
@@ -118,35 +124,61 @@ pub(crate) async fn scan_meta(
     Ok(scan.headers.paths())
 }
 
-/// Reads the header of each `.meta` in `hashes`, [`HEADER_READS_IN_FLIGHT`] at a time.
-async fn read_headers(store: &OriginStore, hashes: Vec<[u8; 32]>) -> anyhow::Result<Scan> {
+/// Reads the header of each `.meta` in `metas`, [`HEADER_READS_IN_FLIGHT`] at a
+/// time. A `.meta` whose header does not parse, whose size proof does not
+/// verify, or whose length is not its header plus the outboard of the size it
+/// states is broken: a node cannot serve from it.
+async fn read_headers(store: &OriginStore, metas: Vec<MetaInfo>) -> anyhow::Result<Scan> {
     let max = u64::try_from(MAX_META_HEADER_BYTES).unwrap_or(u64::MAX);
-    let mut reads = futures_util::stream::iter(hashes)
-        .map(|hash| async move {
-            let key = meta_key(&hex(&hash));
+    let mut reads = futures_util::stream::iter(metas)
+        .map(|meta| async move {
+            let key = meta_key(&hex(&meta.hash));
             let read = store.read_prefix(&key, max).await;
-            (hash, key, read)
+            (meta, key, read)
         })
         .buffer_unordered(HEADER_READS_IN_FLIGHT);
     let mut scan = Scan::default();
-    while let Some((hash, key, read)) = reads.next().await {
+    while let Some((meta, key, read)) = reads.next().await {
         let Some(prefix) = read.with_context(|| format!("read {key}"))? else {
             continue;
         };
-        match MetaHeader::parse(&prefix) {
+        match check_header(&meta, &prefix) {
             Ok((header, len)) => {
-                scan.headers.0.insert(hash, header);
-                scan.header_lens.insert(hash, len);
+                scan.headers.0.insert(meta.hash, header);
+                scan.header_lens.insert(meta.hash, len);
             }
-            Err(e) => {
+            Err(why) => {
                 scan.warnings.push(format!(
-                    "{key} does not parse ({e}): the files it covered are indexed again"
+                    "{key} {why}: the files it covered are indexed again"
                 ));
-                scan.broken.push(hash);
+                scan.broken.push(meta.hash);
             }
         }
     }
     Ok(scan)
+}
+
+/// The header at the front of `prefix` and its encoded length, when it parses,
+/// its size proof verifies against the hash, and the object `meta` lists is
+/// exactly the header plus the outboard of the stated size. `Err` says what is
+/// wrong.
+fn check_header(meta: &MetaInfo, prefix: &[u8]) -> Result<(MetaHeader, usize), String> {
+    let (header, len) = MetaHeader::parse(prefix).map_err(|e| format!("does not parse ({e})"))?;
+    if !verify_size_proof(meta.hash, header.size, &header.size_proof) {
+        return Err(format!(
+            "has a size proof that does not verify for {} bytes",
+            header.size
+        ));
+    }
+    let want = u64::try_from(len)
+        .unwrap_or(u64::MAX)
+        .saturating_add(expected_outboard_len(header.size));
+    match meta.len {
+        Some(got) if got != want => Err(format!(
+            "is {got} bytes long, not the {want} its header and outboard take"
+        )),
+        _ => Ok((header, len)),
+    }
 }
 
 /// One hash's `.meta` as the run sees it.
@@ -236,10 +268,10 @@ pub(crate) async fn origin_index(args: &OriginIndexArgs) -> anyhow::Result<()> {
     } else {
         print!("{}", render_human(&report, args.dry_run));
     }
-    if report.failed > 0 {
+    if !report.failed.is_empty() {
         anyhow::bail!(
             "{} file(s) could not be indexed; the warnings name them",
-            report.failed
+            report.failed.len()
         );
     }
     Ok(())
@@ -247,19 +279,20 @@ pub(crate) async fn origin_index(args: &OriginIndexArgs) -> anyhow::Result<()> {
 
 /// Indexes `store`. A dry run hashes but writes and deletes nothing.
 ///
+/// A place under the root that cannot be listed is a warning: the stored
+/// sources under it count as unchanged and keep their `.meta`s, and every
+/// other path is indexed as usual.
+///
 /// # Errors
 ///
-/// The listing, a header read, a write or a delete fails. A source that cannot
-/// be hashed is a warning and counts in [`IndexReport::failed`].
+/// The root itself cannot be listed, or the listing, a header read, a write
+/// or a delete fails. A source that cannot be hashed is a warning and is
+/// listed in [`IndexReport::failed`].
 pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Result<IndexReport> {
     let (listing, metas) = tokio::try_join!(store.list_objects(), store.list_meta())?;
-    // Files under an unreadable place look removed, and their `.meta`s would be
-    // deleted: nothing is written until the whole root lists.
-    if let Some(unread) = listing.error_summary(None) {
-        anyhow::bail!("cannot list the root completely; nothing was written: {unread}");
-    }
-    let scan = read_headers(store, metas).await?;
     let mut report = IndexReport::default();
+    let unreadable = unreadable_places(&listing, &mut report.warnings)?;
+    let scan = read_headers(store, metas).await?;
     for (name, reason) in &listing.skipped {
         report.warnings.push(format!("skipped {name}: {reason}"));
     }
@@ -312,6 +345,9 @@ pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Res
                 entry.sources.remove(path);
                 to_hash.push((path.clone(), fp.clone(), true));
             }
+            None if under_any(&unreadable, path) => {
+                unchanged.insert(path.clone());
+            }
             None => {
                 entry.sources.remove(path);
                 report.removed.push(path.clone());
@@ -354,6 +390,41 @@ pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Res
     Ok(report)
 }
 
+/// The places under the root that `listing` could not read, with one warning
+/// each in `warnings`. Files under such a place are unknown, not gone, so the
+/// run keeps their stored sources as they are.
+///
+/// # Errors
+///
+/// The root itself cannot be listed: every path would look removed.
+fn unreadable_places(
+    listing: &ObjectListing,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+    if let Some((_, reason)) = listing.errors.iter().find(|(place, _)| place == ".") {
+        anyhow::bail!("cannot list the origin root ({reason}); nothing was written");
+    }
+    for (place, reason) in &listing.errors {
+        warnings.push(format!(
+            "cannot list {place} ({reason}): the indexed files under it are kept as they are"
+        ));
+    }
+    Ok(listing
+        .errors
+        .iter()
+        .map(|(place, _)| place.clone())
+        .collect())
+}
+
+/// Whether `path` is one of `places` or lies below one.
+fn under_any(places: &[String], path: &SourcePath) -> bool {
+    places.iter().any(|place| {
+        path.as_str()
+            .strip_prefix(place.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// Hashes each path, [`HASHES_IN_FLIGHT`] at a time, adds it as a source of its
 /// hash's entry and writes that `.meta` when its sources changed. Returns the
 /// paths left out of a `.meta` that would list more than [`MAX_SOURCES`].
@@ -376,8 +447,9 @@ async fn hash_and_write(
         let encoded = match encoded {
             Ok(e) => e,
             Err(e) => {
-                report.warnings.push(format!("cannot hash {path}: {e:#}"));
-                report.failed += 1;
+                let error = format!("{e:#}");
+                report.warnings.push(format!("cannot hash {path}: {error}"));
+                report.failed.push((path, error));
                 continue;
             }
         };
@@ -433,16 +505,19 @@ async fn hash_source(
 /// Rewrites each `.meta` that only lost sources around its stored outboard,
 /// and deletes each one with no source left.
 async fn shrink(store: &OriginStore, entries: &HashMap<[u8; 32], Entry>) -> anyhow::Result<()> {
-    futures_util::stream::iter(entries.iter().filter(|(_, e)| !e.hashed && e.changed()))
+    let (emptied, shrunk): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .filter(|(_, e)| !e.hashed && e.changed())
+        .partition(|(_, e)| e.sources.is_empty());
+    let deletes = futures_util::stream::iter(emptied.into_iter().filter(|(_, e)| e.exists))
         .map(Ok)
-        .try_for_each_concurrent(SHRINK_WRITES_IN_FLIGHT, |(hash, entry)| async move {
+        .try_for_each_concurrent(SHRINK_DELETES_IN_FLIGHT, |(hash, _)| async move {
+            store.delete(&meta_key(&hex(hash))).await
+        });
+    let rewrites = futures_util::stream::iter(shrunk)
+        .map(Ok)
+        .try_for_each_concurrent(SHRINK_REWRITES_IN_FLIGHT, |(hash, entry)| async move {
             let key = meta_key(&hex(hash));
-            if entry.sources.is_empty() {
-                if entry.exists {
-                    store.delete(&key).await?;
-                }
-                return Ok(());
-            }
             let start = entry
                 .header_len
                 .ok_or_else(|| anyhow!("{key} has sources but no stored header"))?;
@@ -451,8 +526,9 @@ async fn shrink(store: &OriginStore, entries: &HashMap<[u8; 32], Entry>) -> anyh
                 .await?;
             let (bytes, _) = entry.encode(&outboard)?;
             store.put(&key, bytes).await
-        })
-        .await
+        });
+    tokio::try_join!(deletes, rewrites)?;
+    Ok(())
 }
 
 fn hex(hash: &[u8; 32]) -> String {
@@ -499,6 +575,12 @@ pub(crate) fn render_json(root: &str, report: &IndexReport) -> serde_json::Value
         "modified": list(&report.modified),
         "removed": report.removed.iter().map(SourcePath::as_str).collect::<Vec<_>>(),
         "unchanged": report.unchanged,
+        "warnings": report.warnings,
+        "failed": report
+            .failed
+            .iter()
+            .map(|(path, error)| serde_json::json!({ "path": path.as_str(), "error": error }))
+            .collect::<Vec<_>>(),
     })
 }
 

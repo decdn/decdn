@@ -5682,7 +5682,7 @@ fn classify_admit_decode_error(hash: Hash, e: std::io::Error) -> CacheError {
 /// range-pull path and gate its length. Saturates to `u64::MAX` only if the upstream `outboard_size` ever
 /// exceeds `u64` (it cannot for any real blob).
 pub(crate) fn expected_outboard_len(blob_size: u64) -> u64 {
-    bao_tree::BaoTree::new(blob_size, crate::range_pull::IROH_BLOCK_SIZE).outboard_size()
+    decdn_bao_range::expected_outboard_len(blob_size)
 }
 
 /// Name prefix of every size proof tag. A tag is

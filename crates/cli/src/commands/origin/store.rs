@@ -84,6 +84,15 @@ pub(crate) struct ObjectInfo {
     pub fingerprint: Fingerprint,
 }
 
+/// One `.meta` object under `.decdn/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MetaInfo {
+    /// The hash its file name holds.
+    pub hash: [u8; 32],
+    /// The object length in bytes; `None` when the listing does not state it.
+    pub len: Option<u64>,
+}
+
 /// What [`OriginStore::list_objects`] found.
 #[derive(Debug, Default)]
 pub(crate) struct ObjectListing {
@@ -177,12 +186,12 @@ impl OriginStore {
         }
     }
 
-    /// The hashes of every `.meta` under `.decdn/`.
+    /// Every `.meta` under `.decdn/`, with its length, ordered by hash.
     ///
     /// # Errors
     ///
     /// The listing request or walk fails.
-    pub(crate) async fn list_meta(&self) -> anyhow::Result<Vec<[u8; 32]>> {
+    pub(crate) async fn list_meta(&self) -> anyhow::Result<Vec<MetaInfo>> {
         match self {
             Self::Fs(s) => s.list_meta().await,
             Self::S3(s) => s.list_meta().await,
@@ -293,7 +302,7 @@ impl FsStore {
             .context("directory walk panicked")
     }
 
-    async fn list_meta(&self) -> anyhow::Result<Vec<[u8; 32]>> {
+    async fn list_meta(&self) -> anyhow::Result<Vec<MetaInfo>> {
         let dir = self.root.join(META_DIR);
         tokio::task::spawn_blocking(move || walk_meta(&dir))
             .await
@@ -457,21 +466,23 @@ fn fs_fingerprint(entry: &walkdir::DirEntry) -> anyhow::Result<Fingerprint> {
     })
 }
 
-fn walk_meta(dir: &Path) -> anyhow::Result<Vec<[u8; 32]>> {
+fn walk_meta(dir: &Path) -> anyhow::Result<Vec<MetaInfo>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut hashes = Vec::new();
+    let mut metas = Vec::new();
     for entry in WalkDir::new(dir).follow_links(false).sort_by_file_name() {
         let entry = entry.with_context(|| format!("walk {}", dir.display()))?;
         if !entry.file_type().is_file() {
             continue;
         }
         if let Some(hash) = entry.file_name().to_str().and_then(hash_from_meta_name) {
-            hashes.push(hash);
+            let len = entry.metadata().ok().map(|m| m.len());
+            metas.push(MetaInfo { hash, len });
         }
     }
-    Ok(hashes)
+    metas.sort_unstable_by_key(|m| m.hash);
+    Ok(metas)
 }
 
 // ---------------------------------------------------------------------------
@@ -662,16 +673,19 @@ impl S3Store {
         Ok(listing)
     }
 
-    async fn list_meta(&self) -> anyhow::Result<Vec<[u8; 32]>> {
+    async fn list_meta(&self) -> anyhow::Result<Vec<MetaInfo>> {
         let dir = format!("{}{META_DIR}/", self.prefix);
         let contents = self.list_keys(&dir).await?;
-        let mut hashes: Vec<[u8; 32]> = contents
+        let mut metas: Vec<MetaInfo> = contents
             .iter()
-            .filter_map(|c| c.key.rsplit('/').next().and_then(hash_from_meta_name))
+            .filter_map(|c| {
+                let hash = c.key.rsplit('/').next().and_then(hash_from_meta_name)?;
+                Some(MetaInfo { hash, len: c.size })
+            })
             .collect();
-        hashes.sort_unstable();
-        hashes.dedup();
-        Ok(hashes)
+        metas.sort_unstable_by_key(|m| m.hash);
+        metas.dedup_by_key(|m| m.hash);
+        Ok(metas)
     }
 
     /// A ranged GET of `key`. `None` on a missing object.

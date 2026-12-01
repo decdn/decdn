@@ -232,7 +232,7 @@ pub enum RangeVerifyError {
         blob_size: u64,
     },
     /// The supplied outboard is not the length a `blob_size`-byte blob's
-    /// pre-order outboard must be — the origin served a malformed outboard.
+    /// pre-order outboard must be: the origin served a malformed outboard.
     #[error("outboard is {got} bytes, expected {expected} for a {blob_size}-byte blob")]
     OutboardSize {
         /// Length a correct pre-order outboard would have.
@@ -545,6 +545,14 @@ pub fn encode_verified_range(
     encode_ranges_validated(&reader, &ob, aligned.chunk_ranges.as_ref(), &mut encoded)
         .map_err(|source| RangeVerifyError::Verification { source })?;
     Ok(Bytes::from(encoded))
+}
+
+/// The exact byte length of the pre-order bao outboard of a `blob_size`-byte
+/// blob under [`IROH_BLOCK_SIZE`]. A `.meta` object is its header followed by
+/// exactly this many bytes.
+#[must_use]
+pub fn expected_outboard_len(blob_size: u64) -> u64 {
+    BaoTree::new(blob_size, IROH_BLOCK_SIZE).outboard_size()
 }
 
 /// Whether the first chunk group of `window` verifies against `root` through

@@ -306,7 +306,20 @@ async fn json_report_shape() {
     let obj = json.as_object().unwrap();
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["added", "modified", "removed", "root", "unchanged"]);
+    assert_eq!(
+        keys,
+        [
+            "added",
+            "failed",
+            "modified",
+            "removed",
+            "root",
+            "unchanged",
+            "warnings"
+        ]
+    );
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    assert_eq!(json["failed"], serde_json::json!([]));
     assert_eq!(json["root"], "ROOT");
     assert_eq!(
         json["added"],
@@ -490,6 +503,24 @@ async fn scan_meta_maps_each_source_to_its_hash() {
 }
 
 #[test]
+fn json_report_lists_warnings_and_failed_paths() {
+    let report = IndexReport {
+        warnings: vec!["cannot hash a.bin: denied".into()],
+        failed: vec![(SourcePath::new("a.bin").unwrap(), "denied".into())],
+        ..IndexReport::default()
+    };
+    let json = render_json("r", &report);
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!(["cannot hash a.bin: denied"])
+    );
+    assert_eq!(
+        json["failed"],
+        serde_json::json!([{"path": "a.bin", "error": "denied"}])
+    );
+}
+
+#[test]
 fn human_report_ends_with_a_summary() {
     let report = IndexReport {
         added: vec![Indexed {
@@ -507,35 +538,115 @@ fn human_report_ends_with_a_summary() {
     );
 }
 
+/// A `.meta` whose outboard is cut short is written again from its source.
+#[tokio::test]
+async fn truncated_outboard_heals_on_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data = vec![3u8; 40_000];
+    write(root, "a.bin", &data);
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    let meta = root.join(meta_key(&hex_of(&data)));
+    let bytes = std::fs::read(&meta).unwrap();
+    std::fs::write(&meta, &bytes[..bytes.len() - 5]).unwrap();
+
+    let report = run_index(&store, false).await.unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w.contains(".meta")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(std::fs::read(&meta).unwrap(), bytes);
+}
+
+/// A `.meta` whose size proof does not verify is written again from its source.
+#[tokio::test]
+async fn corrupted_size_proof_heals_on_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let data = vec![4u8; 40_000];
+    write(root, "a.bin", &data);
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    let meta = root.join(meta_key(&hex_of(&data)));
+    let healthy = std::fs::read(&meta).unwrap();
+    let (mut header, outboard) = read_meta(root, &data);
+    let mut proof = header.size_proof.to_vec();
+    proof[0] ^= 1;
+    header.size_proof = Bytes::from(proof);
+    std::fs::write(&meta, encode_meta(&header, &outboard).unwrap()).unwrap();
+
+    let report = run_index(&store, false).await.unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w.contains(".meta")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(std::fs::read(&meta).unwrap(), healthy);
+}
+
+/// One unreadable directory does not stop the run: the other files are
+/// indexed, the stored sources under it are kept, and a warning names it.
 #[cfg(unix)]
 #[tokio::test]
-async fn index_writes_nothing_when_a_subdirectory_cannot_be_read() {
+async fn index_keeps_sources_under_an_unreadable_subdirectory() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(root, "a.bin", b"alpha");
     write(root, "locked/b.bin", b"beta");
     let store = fs_store(root);
     run_index(&store, false).await.unwrap();
-    let before = meta_files(root);
-    assert_eq!(before.len(), 2);
+    let beta_meta = std::fs::read(root.join(meta_key(&hex_of(b"beta")))).unwrap();
 
+    write(root, "c.bin", b"gamma");
     let locked = root.join("locked");
     let _restore = crate::commands::origin::test_support::RestoreMode::lock(&locked);
-    let results = if std::fs::read_dir(&locked).is_err() {
-        Some((
-            run_index(&store, false).await,
-            run_index(&store, true).await,
-        ))
-    } else {
-        None
-    };
-
-    let Some((real, dry)) = results else {
+    if std::fs::read_dir(&locked).is_ok() {
         return; // permissions are not enforced (running as root)
-    };
-    for result in [real, dry] {
-        let err = result.unwrap_err();
-        assert!(format!("{err:#}").contains("locked"), "{err:#}");
     }
-    assert_eq!(meta_files(root), before);
+    let report = run_index(&store, false).await.unwrap();
+
+    assert_eq!(paths(&report.added), ["c.bin"]);
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    assert_eq!(report.unchanged, 2);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("locked")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(
+        std::fs::read(root.join(meta_key(&hex_of(b"beta")))).unwrap(),
+        beta_meta
+    );
+    let (header, _) = read_meta(root, b"gamma");
+    assert_eq!(source_paths(&header), ["c.bin"]);
+}
+
+/// An unreadable root stops the run before it writes anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn index_writes_nothing_when_the_root_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    write(&root, "a.bin", b"alpha");
+    let store = fs_store(&root);
+    run_index(&store, false).await.unwrap();
+    std::fs::remove_file(root.join("a.bin")).unwrap();
+    let before = meta_files(&root);
+
+    let restore = crate::commands::origin::test_support::RestoreMode::lock(&root);
+    if std::fs::read_dir(&root).is_ok() {
+        return; // permissions are not enforced (running as root)
+    }
+    let real = run_index(&store, false).await;
+    let dry = run_index(&store, true).await;
+    drop(restore);
+
+    for result in [real, dry] {
+        assert!(result.is_err(), "an unreadable root must stop the run");
+    }
+    assert_eq!(meta_files(&root), before);
 }

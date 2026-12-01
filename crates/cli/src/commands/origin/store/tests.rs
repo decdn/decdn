@@ -136,7 +136,8 @@ async fn fs_put_then_read_prefix() {
 
     let metas = store.list_meta().await.unwrap();
     assert_eq!(metas.len(), 1);
-    assert_eq!(metas.first().unwrap().first(), Some(&0xab));
+    assert_eq!(metas.first().unwrap().hash.first(), Some(&0xab));
+    assert_eq!(metas.first().unwrap().len, Some(100));
 
     // A put overwrites and leaves no temp file behind.
     store.put(&key, b"new".to_vec()).await.unwrap();
@@ -288,7 +289,8 @@ async fn s3_list_meta_reads_hashes_under_the_meta_dir() {
     let (endpoint, _) = serve(handler).await;
     let metas = s3_store(endpoint, "pre/", None).list_meta().await.unwrap();
     assert_eq!(metas.len(), 1);
-    assert_eq!(metas.first().unwrap().first(), Some(&0xab));
+    assert_eq!(metas.first().unwrap().hash.first(), Some(&0xab));
+    assert_eq!(metas.first().unwrap().len, Some(3));
 }
 
 #[tokio::test]
