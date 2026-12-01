@@ -235,8 +235,7 @@ const REDEEM_RECEIPT_TIMEOUT: Duration = Duration::from_mins(3);
 /// ([`submit_chunk`]). A default-sized chunk (300) sits far under the
 /// block-gas ceiling, so a real oversize needs at most one or two halvings;
 /// this caps the worst-case fan-out of a transient error mis-flagged as
-/// oversize at 2^6 doomed sub-sends. A revert split has no depth bound: it
-/// runs down to single claims within the sweep (see [`submit_chunk`]).
+/// oversize at 2^6 doomed sub-sends.
 const MAX_SPLIT_DEPTH: u32 = 6;
 
 /// Lanes per pre-redeem `getWatermarks` read ([`reconcile_onchain_watermarks`]).
@@ -319,6 +318,55 @@ impl RedeemSchedule {
 /// the next idle wake, if one is scheduled.
 fn next_sweep_at(next_tick_at: u64, next_wake: Option<u64>) -> u64 {
     next_wake.map_or(next_tick_at, |wake| wake.min(next_tick_at))
+}
+
+/// The claims `PaymentPool` rejected as caller error in a landed `redeemMany`
+/// (`ClaimsRejected`: a bad capability or voucher signature, or a malformed
+/// chain), held out of later redemptions. Each entry maps a lane to the claim
+/// (`owed`) the pool rejected. A rejection is deterministic for its claim, so
+/// sending the same claim again only spends gas. A lane whose claim grows past
+/// the rejected one, on a later voucher, redeems again. The set lives in
+/// memory, so a restart sends each rejected claim once more.
+#[derive(Clone, Default)]
+struct RejectedClaims(Arc<std::sync::Mutex<HashMap<LaneKey, U256>>>);
+
+impl RejectedClaims {
+    /// Hold `key`'s claim `owed` out of later redemptions.
+    fn hold(&self, key: LaneKey, owed: U256) {
+        self.lock().insert(key, owed);
+    }
+
+    /// Drop every plan whose claim the pool already rejected, counting each
+    /// into `redemption_skipped_rejected`. A plan whose claim grew past the
+    /// rejected one is kept, and its entry is released.
+    fn hold_out(&self, plans: Vec<PlannedLane>, metrics: &Metrics) -> Vec<PlannedLane> {
+        let mut held = self.lock();
+        if held.is_empty() {
+            return plans;
+        }
+        let before = plans.len();
+        let kept: Vec<PlannedLane> = plans
+            .into_iter()
+            .filter(|plan| match held.get(&plan.key) {
+                Some(rejected) if plan.owed <= *rejected => false,
+                Some(_) => {
+                    held.remove(&plan.key);
+                    true
+                }
+                None => true,
+            })
+            .collect();
+        metrics.redemption_skipped_rejected_by(
+            u64::try_from(before.saturating_sub(kept.len())).unwrap_or(u64::MAX),
+        );
+        kept
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<LaneKey, U256>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// In-memory index of every lane's paid-cumulative watermark, keyed by
@@ -434,6 +482,72 @@ fn record_receipt_paid(
     }
 }
 
+/// Read the `ClaimsRejected` log `pool` emitted for `self_address` in a landed
+/// `redeemMany` receipt. Each rejected item counts into
+/// `redemption_claims_rejected` and warns with its lane and reason. A rejected
+/// capability or voucher holds its lane's submitted claim out of later
+/// redemptions ([`RejectedClaims`]). A `PoolClosed` item names no signer and
+/// holds nothing: the pool projection drops a closed pool's lanes once it
+/// reads the pool. A log of another contract or provider, or one that does not
+/// decode, is skipped. Returns how many of `lanes` the log names.
+fn record_receipt_rejected(
+    pool: Address,
+    self_address: Address,
+    receipt: &TransactionReceipt,
+    lanes: &[PlannedLane],
+    rejected: &RejectedClaims,
+    metrics: &Metrics,
+) -> usize {
+    let tx = receipt.transaction_hash;
+    let mut named: HashSet<LaneKey> = HashSet::new();
+    for log in receipt.logs() {
+        if log.address() != pool {
+            continue;
+        }
+        let Ok(event) = log.log_decode::<PaymentPool::ClaimsRejected>() else {
+            continue;
+        };
+        let event = event.inner.data;
+        if event.provider != self_address {
+            continue;
+        }
+        metrics.redemption_claims_rejected_by(u64::try_from(event.items.len()).unwrap_or(u64::MAX));
+        for item in &event.items {
+            let (pool_id, lane_signer) = (item.poolId, item.signer);
+            let reason = reject_reason_label(item.reason);
+            if matches!(item.reason, PaymentPool::RejectReason::PoolClosed) {
+                named.extend(lanes.iter().filter(|l| l.pool_id == pool_id).map(|l| l.key));
+                warn!(%pool_id, reason, %tx, "redeemMany rejected a closed pool's lanes; the pool projection drops them once it reads the pool");
+                continue;
+            }
+            let key = LaneKey {
+                pool_id,
+                signer: lane_signer,
+                provider: self_address,
+            };
+            if let Some(lane) = lanes.iter().find(|lane| lane.key == key) {
+                rejected.hold(key, lane.owed);
+                named.insert(key);
+            }
+            warn!(%pool_id, %lane_signer, reason, %tx, "redeemMany rejected a claim; holding the lane's claim out until a later voucher raises it");
+        }
+    }
+    named.len()
+}
+
+/// The `ClaimsRejected` reason as a log field value.
+const fn reject_reason_label(reason: PaymentPool::RejectReason) -> &'static str {
+    match reason {
+        PaymentPool::RejectReason::PoolClosed => "pool_closed",
+        PaymentPool::RejectReason::InvalidCapabilitySignature => "invalid_capability_signature",
+        PaymentPool::RejectReason::InvalidVoucherSignature => "invalid_voucher_signature",
+        PaymentPool::RejectReason::BadPreimage => "bad_preimage",
+        PaymentPool::RejectReason::ChainMeterReservedNonZero => "chain_meter_reserved_non_zero",
+        PaymentPool::RejectReason::ClaimOverflow => "claim_overflow",
+        PaymentPool::RejectReason::__Invalid => "unknown",
+    }
+}
+
 /// Seller-side `PaymentPool` settlement service. Generic over the alloy
 /// [`Provider`] (a wallet-filled provider is required for the `redeem` /
 /// `redeemMany` write path). Cheap to construct; owns its background tasks.
@@ -452,6 +566,9 @@ pub struct PoolSettlementService<P: Provider + Clone + 'static> {
     /// Writes the settlement ledger row for every `redeemMany` that lands
     /// (#2598); shared with the redeemer task.
     recorder: SettlementRecorder,
+    /// The claims the pool rejected, held out of later redemptions; shared
+    /// with the redeemer task.
+    rejected: RejectedClaims,
     /// The redeemer's published sweep schedule, read by `admin_v1_earnings`.
     schedule: RedeemSchedule,
     /// The redemption task handle. Held so shutdown can abort+await it before a
@@ -569,6 +686,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
         };
         let refresher = tokio::spawn(pool_refresh_loop(view, handler, deployment, closed));
 
+        let rejected = RejectedClaims::default();
         let redeemer = tokio::spawn(redeemer_loop(
             contract.clone(),
             Arc::clone(&store),
@@ -582,6 +700,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             Arc::clone(&metrics),
             pool_view.clone(),
             recorder.clone(),
+            rejected.clone(),
             schedule.clone(),
         ));
 
@@ -596,6 +715,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             metrics,
             pool_view,
             recorder,
+            rejected,
             schedule,
             redeemer: std::sync::Mutex::new(Some(redeemer)),
             refresher,
@@ -655,6 +775,7 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
             &self.metrics,
             &self.pool_view,
             &self.recorder,
+            &self.rejected,
         )
         .await;
     }
@@ -1428,6 +1549,7 @@ async fn redeemer_loop<P: Provider + Clone>(
     metrics: Arc<Metrics>,
     pool_view: PoolProjection,
     recorder: SettlementRecorder,
+    rejected: RejectedClaims,
     schedule: RedeemSchedule,
 ) {
     let mut ticker = tokio::time::interval(redeem_interval);
@@ -1458,7 +1580,7 @@ async fn redeemer_loop<P: Provider + Clone>(
                         metrics.redeem_hint_parked();
                     } else if redeem_one(
                         &contract, &store, &paid, self_address, floors, max_vouchers, key,
-                        &metrics, &pool_view, &recorder,
+                        &metrics, &pool_view, &recorder, &rejected,
                     )
                     .await
                     {
@@ -1510,6 +1632,7 @@ async fn redeemer_loop<P: Provider + Clone>(
             &metrics,
             &pool_view,
             &recorder,
+            &rejected,
         )
         .await;
         // Release the parked lanes only after a sweep without a chain fault. A
@@ -2124,6 +2247,7 @@ async fn redeem_one<P: Provider + Clone>(
     metrics: &Arc<Metrics>,
     pool_view: &PoolProjection,
     recorder: &SettlementRecorder,
+    rejected: &RejectedClaims,
 ) -> bool {
     let st = match store.get(key) {
         Ok(Some(st)) => st,
@@ -2148,6 +2272,7 @@ async fn redeem_one<P: Provider + Clone>(
         metrics,
         pool_view,
         recorder,
+        rejected,
     )
     .await
 }
@@ -2185,6 +2310,7 @@ async fn redeem_sweep<P: Provider + Clone>(
     metrics: &Arc<Metrics>,
     pool_view: &PoolProjection,
     recorder: &SettlementRecorder,
+    rejected: &RejectedClaims,
 ) -> bool {
     let mut plans = plan_lanes(paid, self_address, states, metrics, pool_view, unix_now());
     for plan in &mut plans {
@@ -2216,31 +2342,24 @@ async fn redeem_sweep<P: Provider + Clone>(
         metrics,
         pool_view,
         recorder,
+        rejected,
     )
     .await
 }
 
 /// Submit one chunk of planned lanes as a single `redeemMany`, sent by
-/// `signer`. Three outcomes of a multi-lane chunk halve it and retry each
-/// half: an oversize send ([`is_oversize_send`]), refused or possibly
-/// broadcast, bounded by `MAX_SPLIT_DEPTH`; a gas estimate that reverts
-/// ([`is_revert_send`]), since the provider estimates before every send; and
-/// the rarer mined on-chain revert (an estimate-to-inclusion state race). A revert split has no depth bound: it halves down to single claims
-/// in the same sweep, because the chunk cleared the redemption floor only as
-/// a whole. A sub-chunk left for the next sweep meets the floor again on its
-/// own value, and a few healthy claims fall below it and wait unpaid while
-/// their capabilities run out. Each halving at least halves the lane count,
-/// so the recursion ends at single claims: one poisoned claim costs about
-/// 2·log2(n) extra sends, and a chunk whose every claim reverts costs at most
-/// 2n − 1 sends. A deterministic veto fails at the gas estimate, which spends
-/// no gas, so the mined-revert split does not cascade into further mined
-/// reverts. The split lands the healthy claims and leaves the poisoned one
-/// alone in a single-claim chunk, whose warn names its lane. The halved send
-/// still counts into its `onchain_tx_*` bucket (`reverted`, `send_failed` or
-/// `maybe_broadcast`), but not into `redemption_failure`. A revert — mined or
-/// at the estimate — of a lone claim, a refused send that is not halved, and
-/// an oversize send that cannot be halved further each record one
-/// `redemption_failure`. An unconfirmed receipt (a failed or
+/// `signer`. A landed chunk raises the paid watermarks from its
+/// `PoolRedeemed` logs and holds out every claim its `ClaimsRejected` log
+/// names ([`record_receipt_rejected`]): the pool skips a bad claim and pays
+/// the rest, so a rejection is not a fault. A multi-lane chunk whose send is
+/// oversize ([`is_oversize_send`]), refused or possibly broadcast, halves and
+/// retries each half, bounded by `MAX_SPLIT_DEPTH`. The halved send still
+/// counts into its `onchain_tx_*` bucket (`send_failed` or
+/// `maybe_broadcast`), but not into `redemption_failure`. A revert, mined or
+/// at the gas estimate ([`is_revert_send`]), is batch-wide: no single claim
+/// causes it, so the chunk is not split, and its claims wait for the next
+/// sweep. A revert, a refused send, and an oversize send that cannot be
+/// halved further each record one `redemption_failure`. An unconfirmed receipt (a failed or
 /// lapsed wait that the by-hash fetch in `send_and_await_receipt` could not
 /// resolve) and any other send that may have broadcast are not failures: the
 /// tx may have mined, and each counts only into its `onchain_tx_*` bucket.
@@ -2258,7 +2377,11 @@ async fn redeem_sweep<P: Provider + Clone>(
 /// and the `outcome`. A halved retry nests its two halves as child spans.
 /// Every warning of a chunk that did not land names `signer`: a send with no
 /// tx hash resolves only through that account's pending and latest nonce.
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)] // one linear arm per TxOutcome, three of which halve.
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)] // one linear arm per TxOutcome.
 #[tracing::instrument(
     name = "onchain_tx",
     skip_all,
@@ -2278,6 +2401,7 @@ async fn submit_chunk<P: Provider + Clone>(
     signer: Address,
     metrics: &Arc<Metrics>,
     recorder: &SettlementRecorder,
+    rejected: &RejectedClaims,
     depth: u32,
 ) -> bool {
     if lanes.is_empty() {
@@ -2317,7 +2441,15 @@ async fn submit_chunk<P: Provider + Clone>(
                 "batched lane redemption landed (redeemMany)"
             );
             record_receipt_paid(store.as_ref(), *contract.address(), signer, &receipt);
-            record_landed_chunk(contract, store, &lanes, metrics).await;
+            let rejected_lanes = record_receipt_rejected(
+                *contract.address(),
+                signer,
+                &receipt,
+                &lanes,
+                rejected,
+                metrics,
+            );
+            record_landed_chunk(contract, store, &lanes, rejected_lanes, metrics).await;
             // The ledger row for `decdn node earnings` (#2598): the receipt
             // carries the operator's USDC transfer.
             recorder.record_landed(contract.provider(), &receipt).await;
@@ -2339,53 +2471,23 @@ async fn submit_chunk<P: Provider + Clone>(
                 "redeemMany send rejected oversized; halving chunk and retrying; lower \
                  blockchain.redeem_max_vouchers_per_tx if this repeats every sweep"
             );
-            return submit_halves(contract, store, lanes, signer, metrics, recorder, depth + 1)
-                .await;
+            return submit_halves(
+                contract,
+                store,
+                lanes,
+                signer,
+                metrics,
+                recorder,
+                rejected,
+                depth + 1,
+            )
+            .await;
         }
-        // A revert vetoes the whole chunk, and every healthy claim batched
-        // with it. The provider estimates gas before
-        // every send, so the common veto surfaces here, as the estimate
-        // reverting before anything broadcasts; a mined revert (the arm
-        // below) is the rarer estimate-to-inclusion state race. Either way,
-        // halving isolates the poison: the healthy halves land, and the
-        // poisoned claim ends alone in a single-claim chunk that stays on
-        // warn-and-retry. Re-sending the chunk's lanes in halves is safe for
-        // the same reason as the oversize split above.
-        TxOutcome::SendErr(err) if lanes.len() >= 2 && is_revert_send(&err) => {
-            span.record("outcome", "split");
-            warn!(
-                error = %sanitize_error_sources(&err),
-                voucher_count,
-                depth,
-                %signer,
-                "redeemMany gas estimate reverted; halving chunk to isolate the reverting claim"
-            );
-            return submit_halves(contract, store, lanes, signer, metrics, recorder, depth + 1)
-                .await;
-        }
-        TxOutcome::Reverted(receipt) if lanes.len() >= 2 => {
-            span.record("tx", tracing::field::display(receipt.transaction_hash));
-            span.record("outcome", "split");
-            warn!(
-                voucher_count,
-                depth,
-                %signer,
-                tx = %receipt.transaction_hash,
-                "redeemMany reverted on-chain; halving chunk to isolate the reverting claim"
-            );
-            return submit_halves(contract, store, lanes, signer, metrics, recorder, depth + 1)
-                .await;
-        }
-        // A lone claim's revert is the end of an isolation: the warn names its
-        // lane, the one identity an operator needs to trace the refused
-        // registration or voucher.
+        // The pool rejects a bad claim and pays the rest, so a revert is
+        // batch-wide: splitting the chunk would revert every half alike.
         TxOutcome::Reverted(receipt) => {
             record_tx_failure(&span, "reverted", Some(receipt.transaction_hash));
-            warn_lone_revert(
-                &lanes,
-                signer,
-                &RevertCause::Mined(receipt.transaction_hash),
-            );
+            warn!(voucher_count, %signer, tx = %receipt.transaction_hash, "redeemMany reverted on-chain for the whole batch; leaving claims for the next sweep");
         }
         TxOutcome::SendErr(err) | TxOutcome::MaybeBroadcast(err) if is_oversize_send(&err) => {
             record_tx_failure(&span, send_outcome, None);
@@ -2393,7 +2495,7 @@ async fn submit_chunk<P: Provider + Clone>(
         }
         TxOutcome::SendErr(err) if is_revert_send(&err) => {
             record_tx_failure(&span, "send_failed", None);
-            warn_lone_revert(&lanes, signer, &RevertCause::Estimate(&err));
+            warn!(error = %sanitize_error_sources(&err), voucher_count, %signer, "redeemMany gas estimate reverted for the whole batch; leaving claims for the next sweep");
         }
         TxOutcome::SendErr(err) => {
             record_tx_failure(&span, "send_failed", None);
@@ -2425,38 +2527,11 @@ async fn submit_chunk<P: Provider + Clone>(
     chain_fault
 }
 
-/// How a lone claim's `redeemMany` reverted, for [`warn_lone_revert`].
-enum RevertCause<'a> {
-    /// The transaction mined and reverted.
-    Mined(TxHash),
-    /// The pre-flight gas estimate reverted; nothing broadcast.
-    Estimate(&'a ContractError),
-}
-
-/// Warn for a reverted claim that is not halved — mined on-chain or refused
-/// at the pre-flight gas estimate. A revert halves every multi-lane chunk, so
-/// `lanes` holds the one claim the isolation ends at, and the warn names its
-/// lane: the one identity an operator needs to trace the refused
-/// registration or voucher. The claim stays for retry until its capability
-/// expires.
-fn warn_lone_revert(lanes: &[PlannedLane], signer: Address, cause: &RevertCause<'_>) {
-    for lane in lanes {
-        let (pool_id, lane_signer) = (lane.key.pool_id, lane.key.signer);
-        match cause {
-            RevertCause::Mined(tx) => {
-                warn!(%pool_id, %lane_signer, %signer, %tx, "redeemMany reverted on-chain for a lone claim; leaving the claim for retry until its capability expires");
-            }
-            RevertCause::Estimate(err) => {
-                warn!(error = %sanitize_error_sources(*err), %pool_id, %lane_signer, %signer, "redeemMany gas estimate reverted for a lone claim; the contract refuses it; leaving the claim for retry until its capability expires");
-            }
-        }
-    }
-}
-
-/// Submit the two halves of a halved chunk — oversize or reverting — each as
-/// its own [`submit_chunk`] at `depth`. Each half counts its own outcome; the
-/// split itself is not a failure. Returns whether either half hit a chain
-/// fault. The right half is sent whatever the left half's outcome.
+/// Submit the two halves of an oversize chunk, each as its own
+/// [`submit_chunk`] at `depth`. Each half counts its own outcome; the split
+/// itself is not a failure. Returns whether either half hit a chain fault.
+/// The right half is sent whatever the left half's outcome.
+#[allow(clippy::too_many_arguments)]
 async fn submit_halves<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     store: &Arc<dyn PoolStateStore>,
@@ -2464,15 +2539,16 @@ async fn submit_halves<P: Provider + Clone>(
     signer: Address,
     metrics: &Arc<Metrics>,
     recorder: &SettlementRecorder,
+    rejected: &RejectedClaims,
     depth: u32,
 ) -> bool {
     let right = lanes.split_off(lanes.len() / 2);
     let left_faulted = Box::pin(submit_chunk(
-        contract, store, lanes, signer, metrics, recorder, depth,
+        contract, store, lanes, signer, metrics, recorder, rejected, depth,
     ))
     .await;
     let right_faulted = Box::pin(submit_chunk(
-        contract, store, right, signer, metrics, recorder, depth,
+        contract, store, right, signer, metrics, recorder, rejected, depth,
     ))
     .await;
     left_faulted || right_faulted
@@ -2481,10 +2557,9 @@ async fn submit_halves<P: Provider + Clone>(
 /// Whether a `redeemMany` outcome is a chain fault that parks a hinted lane
 /// ([`redeemer_loop`]). Every outcome but `Landed` is one, the unconfirmed ones
 /// included: the lane's claim stays unsettled either way, so a hint that retries
-/// it at once meets the same fault. A chunk that `submit_chunk` halves — an
-/// oversize send, refused or possibly broadcast, a reverted gas estimate, or
-/// a mined revert of a multi-lane chunk — takes the outcome of its halves
-/// instead.
+/// it at once meets the same fault. A landed chunk whose `ClaimsRejected` names
+/// a claim is not one. An oversize chunk that `submit_chunk` halves, refused
+/// or possibly broadcast, takes the outcome of its halves instead.
 const fn is_chain_fault(outcome: &TxOutcome) -> bool {
     match outcome {
         TxOutcome::Landed(_) => false,
@@ -2505,10 +2580,9 @@ const fn is_chain_fault(outcome: &TxOutcome) -> bool {
 /// counts into `decdn_onchain_tx_receipt_failed_total` /
 /// `decdn_onchain_tx_timeout_total`, which `DecdnOnchainTxUnconfirmed` alerts
 /// on. Any other send that may have broadcast (`MaybeBroadcast`) may also mine,
-/// so it counts only into `decdn_onchain_tx_maybe_broadcast_total`. A chunk
-/// that `submit_chunk` halves — an oversize send, refused or possibly
-/// broadcast, a reverted gas estimate, or a mined revert of a multi-lane
-/// chunk — never reaches this count: each half counts its own outcome.
+/// so it counts only into `decdn_onchain_tx_maybe_broadcast_total`. An
+/// oversize chunk that `submit_chunk` halves never reaches this count: each
+/// half counts its own outcome.
 fn is_redemption_failure(outcome: &TxOutcome) -> bool {
     match outcome {
         TxOutcome::Reverted(_) | TxOutcome::SendErr(_) => true,
@@ -2517,10 +2591,10 @@ fn is_redemption_failure(outcome: &TxOutcome) -> bool {
     }
 }
 
-/// Record a landed `redeemMany` chunk: count its vouchers into
-/// `pool_redemptions`, then persist `registered_until` for every lane whose
-/// `CapabilityReg` rode in the chunk, so the next sweep does not register it
-/// again.
+/// Record a landed `redeemMany` chunk: count its vouchers, less the
+/// `rejected` ones its `ClaimsRejected` named, into `pool_redemptions`, then
+/// persist `registered_until` for every lane whose `CapabilityReg` rode in the
+/// chunk, so the next sweep does not register it again.
 ///
 /// The persisted value is the expiry the chain registered, read back with one
 /// batched `getAuthorizations`, not the attached `CapabilityReg`'s expiry.
@@ -2533,9 +2607,11 @@ async fn record_landed_chunk<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     store: &Arc<dyn PoolStateStore>,
     lanes: &[PlannedLane],
+    rejected: usize,
     metrics: &Metrics,
 ) {
-    metrics.pool_redemptions(u64::try_from(lanes.len()).unwrap_or(u64::MAX));
+    metrics
+        .pool_redemptions(u64::try_from(lanes.len().saturating_sub(rejected)).unwrap_or(u64::MAX));
     let registering: Vec<LaneKey> = lanes
         .iter()
         .filter(|lane| lane.register.is_some())
@@ -2879,7 +2955,8 @@ async fn resolve_unknown_pools<P: Provider + Clone>(
 /// strict flush add no fault of their own; the flush is local to this node.
 ///
 /// `signer` is the account that sends each `redeemMany`, the node's operator
-/// key; the warnings of a chunk that did not land name it.
+/// key; the warnings of a chunk that did not land name it. A plan whose claim
+/// the pool already rejected stays out of the cycle ([`RejectedClaims`]).
 #[allow(clippy::too_many_arguments)]
 async fn redeem_planned_lanes<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
@@ -2892,7 +2969,9 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
     metrics: &Arc<Metrics>,
     pool_view: &PoolProjection,
     recorder: &SettlementRecorder,
+    rejected: &RejectedClaims,
 ) -> bool {
+    let plans = rejected.hold_out(plans, metrics);
     // Apply the floors on the cached values before any chain read.
     if plans.is_empty()
         || (sum_unredeemed(&plans) < floors.chunk
@@ -2922,7 +3001,10 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
         }
         let mut faulted = read_failed;
         for chunk in chunks {
-            faulted |= submit_chunk(contract, store, chunk, signer, metrics, recorder, 0).await;
+            faulted |= submit_chunk(
+                contract, store, chunk, signer, metrics, recorder, rejected, 0,
+            )
+            .await;
         }
         faulted
     }
@@ -2969,13 +3051,10 @@ fn is_revert_send_marker(msg: &str) -> bool {
 /// Whether a `redeemMany` send error is the pre-flight gas estimate
 /// reverting. The node's wallet provider fills gas through
 /// [`decdn_incentive::tx::GasHeadroomFiller`], which estimates before every
-/// send, so a chunk holding a claim the contract refuses — e.g. a
-/// `CapabilityReg` whose signature `ecrecover` rejects — fails here, with
-/// nothing broadcast and no gas spent. Matched on the JSON-RPC answer only:
-/// revert data attached, the standard revert code `3`, or the
-/// `execution reverted` text. The caller bounds retry depth, so a false
-/// positive costs at most a bounded number of doomed smaller sends; a false
-/// negative leaves the chunk re-sent whole on every sweep.
+/// send, so a batch-wide revert fails here, with nothing broadcast and no gas
+/// spent. Matched on the JSON-RPC answer only: revert data attached, the
+/// standard revert code `3`, or the `execution reverted` text. It picks only
+/// the warning a refused send logs.
 fn is_revert_send(err: &ContractError) -> bool {
     use alloy::transports::RpcError;
 

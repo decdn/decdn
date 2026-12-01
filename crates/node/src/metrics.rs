@@ -744,10 +744,9 @@ pub struct DecdnMetrics {
     pub warming_credits_applied: Counter,
     /// Redemption steps that failed: a `redeemMany` chunk that reverted
     /// on-chain or that the RPC refused at `send`, a lane whose plan failed,
-    /// or a hint-path lane that could not be read from the lane store. A
-    /// multi-lane chunk the redeemer halves — oversize, estimate-reverted, or
-    /// mined-reverted — does not count here; each half counts its own
-    /// outcome. A chunk whose receipt stays unconfirmed after the by-hash
+    /// or a hint-path lane that could not be read from the lane store. An
+    /// oversize multi-lane chunk the redeemer halves does not count here;
+    /// each half counts its own outcome. A chunk whose receipt stays unconfirmed after the by-hash
     /// fetch does not count here either; it counts into
     /// `decdn_onchain_tx_receipt_failed_total` or
     /// `decdn_onchain_tx_timeout_total`. Nor does a chunk whose send may have
@@ -766,6 +765,21 @@ pub struct DecdnMetrics {
     /// which pools are dry. Operator-visible name:
     /// `decdn_redemption_skipped_insolvent_total`.
     pub redemption_skipped_insolvent: Counter,
+    /// Claims `PaymentPool` rejected as caller error in a `redeemMany` this
+    /// node landed, read from the receipt's `ClaimsRejected`: a bad capability
+    /// or voucher signature, a malformed chain, or a closed pool's group. The
+    /// pool skips a rejected claim and pays the rest of the batch, so the
+    /// transaction still counts as landed. Each rejection logs a `warn!` with
+    /// its lane and reason. Any increase points at a node bug or a payer that
+    /// signs bad claims. Operator-visible name:
+    /// `decdn_redemption_claims_rejected_total`.
+    pub redemption_claims_rejected: Counter,
+    /// Lanes the redeemer kept out of a submit because the pool already
+    /// rejected their claim (`decdn_redemption_claims_rejected_total`). A lane
+    /// redeems again once a later voucher raises its claim. Counted once per
+    /// skipped lane per cycle. Operator-visible name:
+    /// `decdn_redemption_skipped_rejected_total`.
+    pub redemption_skipped_rejected: Counter,
     /// Lanes the redeemer kept out of a submit because their pool stayed
     /// unknown after its pre-submit `getPool`: the read faulted, a fault ended
     /// the reads before this pool's, or the chain shows the pool absent or
@@ -2694,6 +2708,13 @@ recorders! {
     /// `n` lanes were held or dropped by `pool_is_redeemable` in one planning
     /// pass (ADR 003); the batched form of `redemption_skipped_insolvent`.
     redemption_skipped_insolvent_by(n: u64) => redemption_skipped_insolvent.inc_by(n);
+
+    /// A landed `redeemMany`'s `ClaimsRejected` named `n` claims.
+    redemption_claims_rejected_by(n: u64) => redemption_claims_rejected.inc_by(n);
+
+    /// `n` lanes were kept out of a submit because the pool already rejected
+    /// their claim.
+    redemption_skipped_rejected_by(n: u64) => redemption_skipped_rejected.inc_by(n);
 
     /// `n` lanes were kept out of a submit because their pool stayed unknown
     /// after the pre-submit `getPool` (`resolve_unknown_pools`).

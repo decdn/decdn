@@ -1874,7 +1874,7 @@ async fn landed_chunk_counts_redemptions_and_persists_registration() -> Result<(
     let lanes = vec![with_reg, planned(7, 51, 100, false)];
     let metrics = Metrics::new();
 
-    record_landed_chunk(&contract, &store, &lanes, &metrics).await;
+    record_landed_chunk(&contract, &store, &lanes, 0, &metrics).await;
 
     let persisted = store
         .get(registering.key())?
@@ -1910,6 +1910,7 @@ async fn landed_chunk_read_failure_persists_no_registration() -> Result<()> {
         &contract,
         &store,
         &[planned(7, 50, 100, true)],
+        0,
         &Metrics::new(),
     )
     .await;
@@ -2298,6 +2299,7 @@ async fn a_sub_floor_plan_set_reads_nothing_from_the_chain() -> Result<()> {
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -2349,6 +2351,7 @@ async fn a_set_that_clears_the_floor_in_total_reads_every_lane() -> Result<()> {
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -2390,6 +2393,7 @@ async fn a_zero_floor_still_reads_every_lane() -> Result<()> {
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -2431,6 +2435,7 @@ fn shutdown_service<P: Provider + Clone + 'static>(
         metrics,
         pool_view: open_pools(),
         recorder: test_recorder(),
+        rejected: RejectedClaims::default(),
         schedule: RedeemSchedule::default(),
         redeemer: std::sync::Mutex::new(None),
         refresher: tokio::spawn(async {}),
@@ -2739,6 +2744,7 @@ fn spawn_redeemer_with<P: Provider + Clone + 'static>(
         metrics,
         open_pools(),
         test_recorder(),
+        RejectedClaims::default(),
         RedeemSchedule::default(),
     ));
     (tx, handle)
@@ -3276,6 +3282,7 @@ async fn a_failed_strict_flush_skips_the_submit_without_a_chain_fault() -> Resul
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -3319,6 +3326,7 @@ async fn a_lane_on_an_unknown_pool_past_its_close_deadline_is_not_submitted() ->
             &metrics,
             &projection,
             &test_recorder(),
+            &RejectedClaims::default(),
         )
         .await;
         anyhow::ensure!(!faulted, "a dropped lane is not a chain fault");
@@ -3356,6 +3364,7 @@ async fn a_failed_pre_redeem_pool_read_holds_the_lane() -> Result<()> {
         &metrics,
         &PoolProjection::new(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -3402,6 +3411,7 @@ async fn a_lane_on_an_unknown_open_pool_is_seeded_and_kept() -> Result<()> {
         &metrics,
         &projection,
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -3455,6 +3465,7 @@ async fn a_faulted_pool_read_leaves_known_pools_to_redeem() -> Result<()> {
         &metrics,
         &projection,
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -3526,6 +3537,7 @@ async fn a_redeem_send_with_no_answer_is_possibly_broadcast() -> Result<()> {
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -3585,6 +3597,7 @@ async fn redeem_after_failed_sends(
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
     Ok((faulted, log, metrics))
@@ -3643,90 +3656,24 @@ async fn a_possibly_broadcast_oversize_redeem_halves() -> Result<()> {
     )
 }
 
-/// #2835: one claim the contract refuses vetoes the whole `redeemMany`, so a
-/// reverted multi-claim chunk halves like an oversize send: the healthy claim
-/// lands, and the poisoned claim ends alone in a single-claim chunk that
-/// stays on warn-and-retry.
-#[tokio::test]
-async fn a_reverted_multi_claim_chunk_halves_and_lands_the_healthy_claim() -> Result<()> {
+/// Drive one `redeem_planned_lanes` cycle over two claims of pool 1, whose
+/// one send gets `sends` (an error payload, or `None` to go through) and
+/// mines `receipt`.
+async fn redeem_two_claims(
+    receipt: alloy::rpc::types::TransactionReceipt,
+    sends: Vec<Option<alloy_json_rpc::ErrorPayload>>,
+    rejected: &RejectedClaims,
+) -> Result<(bool, CapturedLog, Arc<Metrics>)> {
     use alloy::sol_types::SolCall;
-    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt, reverted_receipt};
+    use decdn_incentive::test_rpc::ScriptedRpc;
 
     let log = CapturedLog::default();
     let _subscriber = log.install();
     let metrics = Arc::new(Metrics::new());
     let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let unpaid = vec![lane(0), lane(0)];
-    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&unpaid);
-    // The full 2-claim chunk reverts; its halves then send the healthy claim,
-    // which lands, and the poisoned claim, which reverts again — alone.
-    let provider = ScriptedRpc::mined_in_order([
-        reverted_receipt(Address::ZERO),
-        mined_receipt(Address::ZERO, Vec::new()),
-        reverted_receipt(Address::ZERO),
-    ])
-    .answering_calls([Bytes::from(watermarks)])
-    .provider();
-    let contract = PaymentPool::new(Address::ZERO, provider);
-
-    let faulted = redeem_planned_lanes(
-        &contract,
-        &store,
-        vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
-        SELLER,
-        floors(U256::from(1u64)),
-        300,
-        false,
-        &metrics,
-        &open_pools(),
-        &test_recorder(),
-    )
-    .await;
-
-    assert!(faulted, "the poisoned claim's lone revert is a chain fault");
-    let split = log.lines("halving chunk to isolate the reverting claim")?;
-    anyhow::ensure!(split.len() == 1, "the 2-claim chunk splits once: {split:?}");
-    let retried = log.lines("reverted on-chain for a lone claim")?;
-    anyhow::ensure!(
-        retried.len() == 1
-            && retried
-                .iter()
-                .all(|line| line.contains("pool_id=") && line.contains("lane_signer=")),
-        "only the lone poisoned claim stays on warn-and-retry, named by its lane: {retried:?}"
-    );
-    ensure_metric_lines(
-        &metrics,
-        &[
-            "decdn_onchain_tx_reverted_total 2",
-            "decdn_onchain_tx_landed_total 1",
-            "decdn_pool_redemptions_total 1",
-            "decdn_redemption_failures_total 1",
-        ],
-    )
-}
-
-/// #2835: the node's wallet provider estimates gas before every send, so the
-/// common surface of a poisoned claim is the estimate reverting — a refused
-/// send, not a mined revert. A multi-claim chunk halves there the same way:
-/// the healthy claim lands, the poisoned claim ends alone, warn-and-retried
-/// with its lane named.
-#[tokio::test]
-async fn an_estimate_reverting_multi_claim_chunk_halves_and_lands_the_healthy_claim() -> Result<()>
-{
-    use alloy::sol_types::SolCall;
-    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
-
-    let log = CapturedLog::default();
-    let _subscriber = log.install();
-    let metrics = Arc::new(Metrics::new());
-    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let unpaid = vec![lane(0), lane(0)];
-    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&unpaid);
-    // The full 2-claim chunk's estimate reverts; of its halves, the healthy
-    // claim's send goes through and mines, and the poisoned claim's estimate
-    // reverts again — alone.
-    let provider = ScriptedRpc::mined_in_order([mined_receipt(Address::ZERO, Vec::new())])
-        .erroring_sends([Some(revert_payload()), None, Some(revert_payload())])
+    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0), lane(0)]);
+    let provider = ScriptedRpc::mined_in_order([receipt])
+        .erroring_sends(sends)
         .answering_calls([Bytes::from(watermarks)])
         .provider();
     let contract = PaymentPool::new(Address::ZERO, provider);
@@ -3742,192 +3689,219 @@ async fn an_estimate_reverting_multi_claim_chunk_halves_and_lands_the_healthy_cl
         &metrics,
         &open_pools(),
         &test_recorder(),
+        rejected,
     )
     .await;
-
-    assert!(faulted, "the poisoned claim's lone revert is a chain fault");
-    let split = log.lines("gas estimate reverted; halving chunk")?;
-    anyhow::ensure!(split.len() == 1, "the 2-claim chunk splits once: {split:?}");
-    let retried = log.lines("gas estimate reverted for a lone claim")?;
-    anyhow::ensure!(
-        retried.len() == 1
-            && retried
-                .iter()
-                .all(|line| line.contains("pool_id=") && line.contains("lane_signer=")),
-        "the lone poisoned claim is warn-and-retried, named by its lane: {retried:?}"
-    );
-    ensure_metric_lines(
-        &metrics,
-        &[
-            "decdn_onchain_tx_send_failed_total 2",
-            "decdn_onchain_tx_reverted_total 0",
-            "decdn_onchain_tx_landed_total 1",
-            "decdn_pool_redemptions_total 1",
-            "decdn_redemption_failures_total 1",
-        ],
-    )
+    Ok((faulted, log, metrics))
 }
 
-/// A transient parent revert — the watermark raced between the plan and the
-/// send — whose halves both land is no fault at all: the hint path un-parks,
-/// and no redemption failure counts.
+/// A mined revert is batch-wide: the pool rejects a bad claim and pays the
+/// rest, so no single claim causes a revert. The chunk is sent once, not
+/// split, and its claims wait for the next sweep.
 #[tokio::test]
-async fn a_reverted_chunk_whose_halves_both_land_is_not_a_fault() -> Result<()> {
-    use alloy::sol_types::SolCall;
-    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt, reverted_receipt};
+async fn a_reverted_multi_claim_chunk_is_not_split() -> Result<()> {
+    use decdn_incentive::test_rpc::reverted_receipt;
 
-    let metrics = Arc::new(Metrics::new());
-    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let unpaid = vec![lane(0), lane(0)];
-    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&unpaid);
-    let provider = ScriptedRpc::mined_in_order([
+    let (faulted, log, metrics) = redeem_two_claims(
         reverted_receipt(Address::ZERO),
-        mined_receipt(Address::ZERO, Vec::new()),
-        mined_receipt(Address::ZERO, Vec::new()),
-    ])
-    .answering_calls([Bytes::from(watermarks)])
-    .provider();
-    let contract = PaymentPool::new(Address::ZERO, provider);
-
-    let faulted = redeem_planned_lanes(
-        &contract,
-        &store,
-        vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
-        SELLER,
-        floors(U256::from(1u64)),
-        300,
-        false,
-        &metrics,
-        &open_pools(),
-        &test_recorder(),
+        Vec::new(),
+        &RejectedClaims::default(),
     )
-    .await;
+    .await?;
 
-    assert!(
-        !faulted,
-        "both halves landed, so the chunk is no chain fault"
+    assert!(faulted, "a revert is a chain fault");
+    anyhow::ensure!(
+        log.lines("reverted on-chain for the whole batch")?.len() == 1,
+        "the chunk warns once"
     );
     ensure_metric_lines(
         &metrics,
         &[
             "decdn_onchain_tx_reverted_total 1",
-            "decdn_onchain_tx_landed_total 2",
-            "decdn_pool_redemptions_total 2",
-            "decdn_redemption_failures_total 0",
+            "decdn_onchain_tx_landed_total 0",
+            "decdn_redemption_failures_total 1",
         ],
     )
 }
 
-/// The oversize depth bound does not stop a revert split: a reverted
-/// multi-claim chunk already `MAX_SPLIT_DEPTH` halvings deep still halves,
-/// so the isolation always ends at the lone poisoned claim.
+/// A gas estimate that reverts is batch-wide too: one refused send, no split.
 #[tokio::test]
-async fn a_reverted_chunk_past_the_oversize_depth_bound_still_halves() -> Result<()> {
-    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt, reverted_receipt};
+async fn an_estimate_reverting_multi_claim_chunk_is_not_split() -> Result<()> {
+    use decdn_incentive::test_rpc::mined_receipt;
 
-    let metrics = Arc::new(Metrics::new());
-    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let provider = ScriptedRpc::mined_in_order([
-        reverted_receipt(Address::ZERO),
+    let (faulted, log, metrics) = redeem_two_claims(
         mined_receipt(Address::ZERO, Vec::new()),
-        reverted_receipt(Address::ZERO),
-    ])
-    .provider();
-    let contract = PaymentPool::new(Address::ZERO, provider);
-
-    let faulted = submit_chunk(
-        &contract,
-        &store,
-        vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
-        SELLER,
-        &metrics,
-        &test_recorder(),
-        MAX_SPLIT_DEPTH,
+        vec![Some(revert_payload())],
+        &RejectedClaims::default(),
     )
-    .await;
+    .await?;
 
-    assert!(faulted, "the poisoned claim's lone revert is a chain fault");
+    assert!(faulted, "a refused send is a chain fault");
+    anyhow::ensure!(
+        log.lines("gas estimate reverted for the whole batch")?
+            .len()
+            == 1,
+        "the chunk warns once"
+    );
     ensure_metric_lines(
         &metrics,
         &[
-            "decdn_onchain_tx_reverted_total 2",
+            "decdn_onchain_tx_send_failed_total 1",
+            "decdn_onchain_tx_landed_total 0",
+            "decdn_redemption_failures_total 1",
+        ],
+    )
+}
+
+/// A receipt log carrying `ClaimsRejected` for `provider`.
+fn claims_rejected_log(
+    provider: Address,
+    items: Vec<PaymentPool::Rejected>,
+) -> alloy::rpc::types::Log {
+    use alloy::sol_types::SolEvent;
+
+    let event = PaymentPool::ClaimsRejected { provider, items };
+    alloy::rpc::types::Log {
+        inner: alloy::primitives::Log {
+            address: Address::ZERO,
+            data: event.encode_log_data(),
+        },
+        ..Default::default()
+    }
+}
+
+/// A landed `redeemMany` whose `ClaimsRejected` names one claim is no fault:
+/// the pool paid the rest. The rejection counts, warns with its lane and
+/// reason, leaves the redemption count, and holds the claim out.
+#[tokio::test]
+async fn a_landed_chunk_with_a_rejected_claim_holds_the_claim_out() -> Result<()> {
+    use decdn_incentive::test_rpc::mined_receipt;
+
+    let bad_signer = Address::from([1u8; 20]);
+    let receipt = mined_receipt(
+        Address::ZERO,
+        vec![claims_rejected_log(
+            SELLER,
+            vec![PaymentPool::Rejected {
+                poolId: PoolId::from([1u8; 32]),
+                signer: bad_signer,
+                reason: PaymentPool::RejectReason::InvalidVoucherSignature,
+            }],
+        )],
+    );
+    let rejected = RejectedClaims::default();
+    let (faulted, log, metrics) = redeem_two_claims(receipt, vec![None], &rejected).await?;
+
+    assert!(
+        !faulted,
+        "a rejection inside a landed chunk is no chain fault"
+    );
+    let warned = log.lines("redeemMany rejected a claim")?;
+    anyhow::ensure!(
+        warned.len() == 1
+            && warned
+                .iter()
+                .all(|line| line.contains(&format!("lane_signer={bad_signer}"))
+                    && line.contains("invalid_voucher_signature")),
+        "the warning names the lane and the reason: {warned:?}"
+    );
+    ensure_metric_lines(
+        &metrics,
+        &[
             "decdn_onchain_tx_landed_total 1",
             "decdn_pool_redemptions_total 1",
-            "decdn_redemption_failures_total 1",
+            "decdn_redemption_claims_rejected_total 1",
+            "decdn_redemption_failures_total 0",
         ],
-    )
+    )?;
+
+    let held = rejected.hold_out(
+        vec![planned(1, 0, 1_000, false), planned(1, 1, 1_000, false)],
+        &metrics,
+    );
+    anyhow::ensure!(
+        held.iter()
+            .map(|plan| plan.key.signer)
+            .eq([Address::from([0u8; 20])]),
+        "the rejected claim stays out of the next cycle"
+    );
+    ensure_metric_lines(&metrics, &["decdn_redemption_skipped_rejected_total 1"])
 }
 
-/// One poisoned claim in a full default chunk under a nonzero floor: the
-/// isolation runs to the lone claim in the same sweep, so every healthy claim
-/// lands. A sub-chunk left for a later sweep would meet the floor again on its
-/// own value — 300 claims of 4,000 micro-USDC clear a 1,000,000 micro-USDC floor, but a
-/// handful of them never would — and its healthy claims would wait unpaid
-/// until their capabilities expire.
+/// A rejected lane redeems again once a later voucher raises its claim, and
+/// the held-out entry is released.
+#[test]
+fn a_raised_claim_is_released_from_the_rejected_set() {
+    let metrics = Metrics::new();
+    let rejected = RejectedClaims::default();
+    let stale = planned(1, 1, 1_000, false);
+    rejected.hold(stale.key, stale.owed);
+
+    let mut raised = planned(1, 1, 1_000, false);
+    raised.owed = stale.owed + U256::from(1u64);
+    let kept = rejected.hold_out(vec![raised], &metrics);
+    assert_eq!(kept.len(), 1, "a raised claim redeems again");
+    let kept = rejected.hold_out(vec![stale], &metrics);
+    assert_eq!(kept.len(), 1, "the entry is released once the claim rises");
+}
+
+/// A `PoolClosed` item names no signer: it holds nothing out, and every lane
+/// of that pool in the chunk leaves the redemption count.
 #[tokio::test]
-async fn a_full_chunk_isolates_one_poisoned_claim_in_one_sweep_under_a_floor() -> Result<()> {
-    use alloy::sol_types::SolCall;
-    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+async fn a_closed_pool_rejection_holds_nothing_out() -> Result<()> {
+    use decdn_incentive::test_rpc::mined_receipt;
 
-    const CLAIMS: usize = 300;
-    // The poisoned claim is the last lane, so every split leaves it in the
-    // right half: 300 → 150 → 75 → 38 → 19 → 10 → 5 → 3 → 2 → 1. Each of the
-    // nine splits sends a left half that lands and a right half that reverts
-    // at the estimate, after the full chunk's own reverting estimate.
-    const SPLITS: usize = 9;
-
-    let log = CapturedLog::default();
-    let _subscriber = log.install();
-    let metrics = Arc::new(Metrics::new());
-    let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
-    let plans: Vec<PlannedLane> = (1..=2u8)
-        .flat_map(|pool| (0..150u8).map(move |signer| planned(pool, signer, 4_000, false)))
-        .collect();
-    anyhow::ensure!(plans.len() == CLAIMS, "a full default chunk");
-    let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0); CLAIMS]);
-    let sends = std::iter::once(Some(revert_payload()))
-        .chain((0..SPLITS).flat_map(|_| [None, Some(revert_payload())]));
-    let provider =
-        ScriptedRpc::mined_in_order((0..SPLITS).map(|_| mined_receipt(Address::ZERO, Vec::new())))
-            .erroring_sends(sends)
-            .answering_calls([Bytes::from(watermarks)])
-            .provider();
-    let contract = PaymentPool::new(Address::ZERO, provider);
-
-    let faulted = redeem_planned_lanes(
-        &contract,
-        &store,
-        plans,
-        SELLER,
-        floors(U256::from(1_000_000u64)),
-        CLAIMS,
-        false,
-        &metrics,
-        &open_pools(),
-        &test_recorder(),
-    )
-    .await;
-
-    assert!(faulted, "the poisoned claim's lone revert is a chain fault");
-    let split = log.lines("gas estimate reverted; halving chunk")?;
-    anyhow::ensure!(
-        split.len() == SPLITS,
-        "every chunk holding the poison splits: {split:?}"
+    let receipt = mined_receipt(
+        Address::ZERO,
+        vec![claims_rejected_log(
+            SELLER,
+            vec![PaymentPool::Rejected {
+                poolId: PoolId::from([1u8; 32]),
+                signer: Address::ZERO,
+                reason: PaymentPool::RejectReason::PoolClosed,
+            }],
+        )],
     );
-    let retried = log.lines("gas estimate reverted for a lone claim")?;
-    anyhow::ensure!(
-        retried.len() == 1,
-        "only the lone poisoned claim stays on warn-and-retry: {retried:?}"
-    );
+    let rejected = RejectedClaims::default();
+    let (faulted, log, metrics) = redeem_two_claims(receipt, vec![None], &rejected).await?;
+
+    assert!(!faulted);
+    log.lines("rejected a closed pool's lanes")?;
     ensure_metric_lines(
         &metrics,
         &[
-            "decdn_onchain_tx_send_failed_total 10",
-            "decdn_onchain_tx_landed_total 9",
-            "decdn_pool_redemptions_total 299",
-            "decdn_redemption_failures_total 1",
+            "decdn_pool_redemptions_total 0",
+            "decdn_redemption_claims_rejected_total 1",
         ],
-    )
+    )?;
+    let kept = rejected.hold_out(vec![planned(1, 0, 1_000, false)], &metrics);
+    anyhow::ensure!(kept.len() == 1, "a closed pool holds no lane out");
+    Ok(())
+}
+
+/// A `ClaimsRejected` for another provider is not this node's.
+#[test]
+fn another_providers_rejection_is_ignored() {
+    use decdn_incentive::test_rpc::mined_receipt;
+
+    let metrics = Metrics::new();
+    let rejected = RejectedClaims::default();
+    let receipt = mined_receipt(
+        Address::ZERO,
+        vec![claims_rejected_log(
+            Address::from([0x77u8; 20]),
+            vec![PaymentPool::Rejected {
+                poolId: PoolId::from([1u8; 32]),
+                signer: Address::from([1u8; 20]),
+                reason: PaymentPool::RejectReason::BadPreimage,
+            }],
+        )],
+    );
+    let lanes = vec![planned(1, 1, 1_000, false)];
+    let named =
+        record_receipt_rejected(Address::ZERO, SELLER, &receipt, &lanes, &rejected, &metrics);
+    assert_eq!(named, 0);
+    assert_eq!(rejected.hold_out(lanes, &metrics).len(), 1);
 }
 
 /// The revert payload a node answers a send with when the pre-flight gas
@@ -4073,6 +4047,7 @@ async fn a_redeem_whose_gas_fill_fails_is_refused() -> Result<()> {
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -4110,6 +4085,7 @@ async fn a_failed_read_stays_a_chain_fault_past_a_failed_strict_flush() -> Resul
         &metrics,
         &open_pools(),
         &test_recorder(),
+        &RejectedClaims::default(),
     )
     .await;
 
@@ -4827,6 +4803,7 @@ mod redeem_schedule {
             Arc::new(Metrics::new()),
             PoolProjection::new(),
             test_recorder(),
+            RejectedClaims::default(),
             schedule.clone(),
         ));
         let published = tokio::time::timeout(Duration::from_secs(5), async {
@@ -4876,6 +4853,7 @@ mod redeem_schedule {
             Arc::new(Metrics::new()),
             PoolProjection::new(),
             test_recorder(),
+            RejectedClaims::default(),
             schedule.clone(),
         ));
         let wait_for = |pred: Box<dyn Fn(Option<u64>) -> bool + Send>| {
@@ -4967,6 +4945,7 @@ mod settlement_ledger_rows {
             &metrics,
             &open_pools(),
             &recorder,
+            &RejectedClaims::default(),
         )
         .await;
         anyhow::ensure!(!faulted, "the redeem landed");
