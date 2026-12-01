@@ -80,7 +80,6 @@ fn rejects_hostile_paths() {
 #[test]
 fn parse_rejects_truncated_and_bad_tag() {
     let mut h = header();
-    h.sources.truncate(1);
     h.sources = vec![source("a", 1, Version::MtimeNs(5))];
     let bytes = h.encode().unwrap();
     for cut in 0..bytes.len() {
@@ -140,4 +139,69 @@ fn meta_key_and_name() {
     assert_eq!(hash_from_meta_name(&format!("{hex}.obao4")), None);
     assert_eq!(hash_from_meta_name(&format!("{}.meta", &hex[..63])), None);
     assert_eq!(hash_from_meta_name(&format!("{}g.meta", &hex[..63])), None);
+}
+
+/// A raw source entry: path bytes (length written separately), fp size, `ETag`.
+fn raw_source(path_len: u16, path: &[u8], etag_len: u16, etag: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&path_len.to_le_bytes());
+    v.extend_from_slice(path);
+    v.extend_from_slice(&1u64.to_le_bytes());
+    v.push(0);
+    v.extend_from_slice(&etag_len.to_le_bytes());
+    v.extend_from_slice(etag);
+    v
+}
+
+fn raw_header(proof_len: u16, proof: &[u8], sources: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&1u64.to_le_bytes());
+    v.extend_from_slice(&proof_len.to_le_bytes());
+    v.extend_from_slice(proof);
+    v.push(u8::try_from(sources.len()).unwrap());
+    for s in sources {
+        v.extend_from_slice(s);
+    }
+    v
+}
+
+#[test]
+fn parse_rejects_hand_built_hostile_headers() {
+    let ok = |p: &str| raw_source(u16::try_from(p.len()).unwrap(), p.as_bytes(), 1, b"e");
+    assert!(MetaHeader::parse(&raw_header(0, &[], &[ok("a")])).is_ok());
+
+    let traversal = raw_header(0, &[], &[ok("../x")]);
+    assert!(matches!(
+        MetaHeader::parse(&traversal),
+        Err(MetaError::BadPath(_))
+    ));
+
+    let long_path = vec![b'a'; 1025];
+    let long = raw_header(0, &[], &[raw_source(1025, &long_path, 1, b"e")]);
+    assert_eq!(MetaHeader::parse(&long), Err(MetaError::PathTooLong));
+
+    let big = u16::try_from(crate::MAX_SIZE_PROOF_BYTES + 1).unwrap();
+    let proof = vec![0u8; usize::from(big)];
+    let long_proof = raw_header(big, &proof, &[ok("a")]);
+    assert_eq!(MetaHeader::parse(&long_proof), Err(MetaError::ProofTooLong));
+
+    let etag = vec![b'e'; 129];
+    let long_etag = raw_header(0, &[], &[raw_source(1, b"a", 129, &etag)]);
+    assert_eq!(MetaHeader::parse(&long_etag), Err(MetaError::ETagTooLong));
+
+    let bad_etag = raw_header(0, &[], &[raw_source(1, b"a", 2, &[0xff, 0xfe])]);
+    assert_eq!(MetaHeader::parse(&bad_etag), Err(MetaError::BadETag));
+
+    let dup = raw_header(0, &[], &[ok("a"), ok("a")]);
+    assert_eq!(MetaHeader::parse(&dup), Err(MetaError::DuplicatePath));
+}
+
+#[test]
+fn encode_rejects_duplicate_paths() {
+    let mut h = header();
+    h.sources = vec![
+        source("a", 1, Version::MtimeNs(1)),
+        source("a", 2, Version::MtimeNs(2)),
+    ];
+    assert_eq!(h.encode(), Err(MetaError::DuplicatePath));
 }

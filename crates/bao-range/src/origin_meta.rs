@@ -73,6 +73,12 @@ pub enum MetaError {
     /// A version tag is neither `0` (`ETag`) nor `1` (mtime).
     #[error("unknown version tag {0}")]
     BadVersionTag(u8),
+    /// An `ETag` is not valid UTF-8.
+    #[error("etag is not valid UTF-8")]
+    BadETag,
+    /// Two sources name the same path.
+    #[error("two sources name the same path")]
+    DuplicatePath,
     /// The input ends before the header does.
     #[error("meta header is truncated")]
     Truncated,
@@ -228,6 +234,12 @@ impl MetaHeader {
         let count = u8::try_from(self.sources.len()).map_err(|_| MetaError::TooManySources)?;
         let mut sources: Vec<&Source> = self.sources.iter().collect();
         sources.sort_by(|a, b| a.path.cmp(&b.path));
+        if sources.windows(2).any(|w| match w {
+            [a, b] => a.path == b.path,
+            _ => false,
+        }) {
+            return Err(MetaError::DuplicatePath);
+        }
 
         let mut out = Vec::new();
         out.extend_from_slice(&self.size.to_le_bytes());
@@ -298,12 +310,16 @@ impl MetaHeader {
                     if len > MAX_ETAG_BYTES {
                         return Err(MetaError::ETagTooLong);
                     }
-                    let etag = String::from_utf8_lossy(r.take(len)?).into_owned();
+                    let etag =
+                        String::from_utf8(r.take(len)?.to_vec()).map_err(|_| MetaError::BadETag)?;
                     Version::ETag(etag)
                 }
                 TAG_MTIME => Version::MtimeNs(r.u64()?),
                 other => return Err(MetaError::BadVersionTag(other)),
             };
+            if sources.iter().any(|s: &Source| s.path == path) {
+                return Err(MetaError::DuplicatePath);
+            }
             sources.push(Source {
                 path,
                 fingerprint: Fingerprint {
