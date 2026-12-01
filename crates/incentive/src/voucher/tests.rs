@@ -280,8 +280,8 @@ fn fixed_vector_recovers_expected_signer() -> anyhow::Result<()> {
 
 /// Pin the EIP-712 domain `name`/`version` to the on-chain contract's
 /// constructor args — `PaymentPool.sol` calls `EIP712("PaymentPool",
-/// "1")`. A divergence here makes every `redeem` revert with the
-/// contract's `InvalidVoucherSignature` even though off-chain
+/// "1")`. A divergence here makes the contract reject every voucher as
+/// `InvalidVoucherSignature` even though off-chain
 /// `verify_signer` passes, so the literal is asserted directly rather than
 /// derived from `DOMAIN_NAME` (which would let a regression slip through).
 #[test]

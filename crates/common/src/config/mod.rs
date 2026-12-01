@@ -152,7 +152,7 @@ const MIN_RECEIPT_POLL_INTERVAL_MS: u64 = 250;
 pub const DEFAULT_GET_LOGS_MAX_BLOCK_SPAN: u64 = 10_000;
 
 /// Default accrued-claim redemption threshold: 0.05 USDC (`50_000` `µUSDC`).
-/// One first-time `redeemMany` lane costs ~63.4k gas, about $0.002 on
+/// One first-time `redeemMany` lane costs ~64.6k gas, about $0.002 on
 /// Arbitrum One at a 0.01 gwei base fee and $3,000 ETH, so 0.05 USDC keeps a
 /// lane's gas near 5% of what it redeems with room for a 10x fee spike, while
 /// a lane that ends below the threshold leaves at most 0.05 USDC unredeemed.
@@ -166,18 +166,18 @@ const DEFAULT_REDEEM_THRESHOLD_MICRO_USDC: u64 = 50_000;
 pub const DEFAULT_REDEEM_IDLE_FLOOR_MICRO_USDC: u64 = 10_000;
 /// Default redemption chunk size: 300 vouchers per `redeemMany` transaction.
 /// The benchmarks in `contracts/test/PaymentPool.t.sol` pin two marginals for
-/// one added cold-lane voucher: ~34.5k gas when the signer is already
-/// registered (`test_redeemMany_gas_N…`), and ~63.4k gas when the signer is
+/// one added cold-lane voucher: ~35.4k gas when the signer is already
+/// registered (`test_redeemMany_gas_N…`), and ~64.6k gas when the signer is
 /// first-time and its capability registers in the same call
 /// (`test_redeemMany_gas_firstTime_N…`). A high-fan-out node serving one-time
-/// payers hits the first-time case on every lane, so ~63.4k is the sizing
+/// payers hits the first-time case on every lane, so ~64.6k is the sizing
 /// figure. Registration cost is bounded: the contract verifies a capability
 /// with one `ecrecover` over a static compact pair and at most one issuer
 /// read, so no unbounded signature verification enters a `redeemMany`. Against
 /// Arbitrum One's block gas limit (~32M gas, an external reference — confirm
 /// live via `eth_getBlockByNumber` before a deploy decision), 300 first-time
-/// lanes cost ~19M gas: they fit a full block (the first-time ceiling is ~504
-/// lanes) but exceed a conservative half-block budget (~252 lanes). The
+/// lanes cost ~19M gas: they fit a full block (the first-time ceiling is ~495
+/// lanes) but exceed a conservative half-block budget (~247 lanes). The
 /// reactive halve-retry in `submit_chunk` splits any chunk that a live block
 /// still rejects, so 300 stays safe with that backstop.
 const DEFAULT_REDEEM_MAX_VOUCHERS_PER_TX: u64 = 300;
@@ -191,8 +191,8 @@ pub const DEFAULT_REDEEM_INTERVAL_SECS: u64 = 300;
 /// Time the node's redeemer allows a `redeemMany` to land on chain: 120 s. The
 /// redeemer skips a lane whose capability expires, or whose pool's close deadline
 /// falls, within this slack of now: a transaction that lands past the expiry pays
-/// 0, and one that lands past the deadline reverts `PoolClosed` for its whole
-/// batch.
+/// 0, and one that lands past the deadline skips the pool's whole group as
+/// `PoolClosed`.
 pub const REDEEM_LANDING_SLACK_SECS: u64 = 120;
 /// The node's capability-expiry margin in seconds for a redeem interval: one
 /// interval plus [`REDEEM_LANDING_SLACK_SECS`] (ADR 003 §Revocation). Inside the

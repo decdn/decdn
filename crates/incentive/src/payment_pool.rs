@@ -140,8 +140,8 @@ mod sol_types {
             /// One lane's voucher inside a pool's batch. Names neither its
             /// pool (the enclosing `PoolBatch` does) nor its payee: the
             /// contract redeems for `msg.sender` and rebuilds the EIP-712
-            /// hash with it, so a voucher signed for another node fails as
-            /// `InvalidVoucherSignature`. The signature is the EIP-2098
+            /// hash with it, so a voucher signed for another node is
+            /// rejected as `InvalidVoucherSignature`. The signature is the EIP-2098
             /// compact pair `(r, vs)`, which makes this struct *static*: an
             /// array of it carries no per-element offset, no length word and
             /// no padding. A voucher signer must therefore be an EOA — the
@@ -350,7 +350,11 @@ mod sol_types {
             /// signer's remaining cap and the pool's remaining deposit; a
             /// transient-empty voucher (already-registered signer, expired
             /// capability, stale cumulative, or a drained lane/cap) is
-            /// skipped rather than reverting. Grouping by pool is what makes
+            /// skipped rather than reverting. A claim that is caller error (a
+            /// closed pool's group, a bad capability owner signature, a bad
+            /// voucher signature or a malformed chain) is skipped too and
+            /// reported in one `ClaimsRejected`, so one bad claim never
+            /// blocks the rest of the batch. Grouping by pool is what makes
             /// the pool's status gate and its `totalRedeemed` write happen
             /// once per group instead of once per lane. Every voucher is
             /// redeemed for `msg.sender`: `operatorBps` of the total pays the
@@ -417,6 +421,34 @@ mod sol_types {
             /// once for the group rather than once per lane is what keeps
             /// the log base and its topics off the per-lane cost.
             event PoolRedeemed(bytes32 indexed poolId, address indexed provider, LaneSettled[] lanes);
+
+            /// Why `redeemMany` skipped a claim as caller error. Variant
+            /// order is part of the ABI; do not rearrange.
+            enum RejectReason {
+                PoolClosed,
+                InvalidCapabilitySignature,
+                InvalidVoucherSignature,
+                BadPreimage,
+                ChainMeterReservedNonZero,
+                ClaimOverflow
+            }
+
+            /// One claim inside a `ClaimsRejected`. `signer` is the
+            /// capability or voucher signer, and zero for `PoolClosed`, which
+            /// skips the whole pool group. Field order is part of the ABI
+            /// tuple; do not rearrange.
+            struct Rejected {
+                bytes32 poolId;
+                address signer;
+                RejectReason reason;
+            }
+
+            /// `redeemMany` skipped `items` as caller error: a closed pool's
+            /// group, a capability with a bad owner signature, or a voucher
+            /// with a bad signature or a malformed chain. A skipped claim
+            /// writes no state, and the rest of the batch still pays. At most
+            /// one per call, in input order.
+            event ClaimsRejected(address indexed provider, Rejected[] items);
 
             /// The owner started the grace-window close on `poolId`.
             /// `redeem` stays callable until `disputeDeadline`.

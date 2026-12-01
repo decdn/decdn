@@ -64,8 +64,8 @@ pub const POOL_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A pool's on-chain lifecycle, from `getPool.status`. `Open` pools accept
 /// top-ups and redemptions; a `Closing` pool accepts redemptions only until
-/// `deadline` (the on-chain dispute deadline), after which `redeemMany` reverts
-/// `PoolClosed`. A pool never returns to `Open` once `Closing`, and a `Closing`
+/// `deadline` (the on-chain dispute deadline), after which `redeemMany` skips
+/// its group as `PoolClosed`. A pool never returns to `Open` once `Closing`, and a `Closing`
 /// pool cannot be topped up, so its `remaining` only falls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Lifecycle {
@@ -75,7 +75,7 @@ pub enum Lifecycle {
     /// Accepts redemptions only, and only until the deadline. A pool never
     /// returns to `Open`.
     Closing {
-        /// Unix seconds after which redemption reverts `PoolClosed`.
+        /// Unix seconds after which redemption skips the pool as `PoolClosed`.
         deadline: u64,
     },
 }

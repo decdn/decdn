@@ -407,14 +407,14 @@ impl LaneState {
     /// EIP-712 digest from BOTH halves — so the chain fields and the signature
     /// have to come from the same voucher. Installing a root beside an older
     /// voucher's signature yields a claim that recovers the wrong signer and
-    /// reverts `InvalidVoucherSignature` at redemption.
+    /// is rejected as `InvalidVoucherSignature` at redemption.
     ///
     /// That pairing is also why a re-asserting voucher CANNOT restate the price.
     /// The price is half the claim — redemption resolves `amount + index ×
     /// chunk_price` and rebuilds the EIP-712 digest from the price it is handed —
     /// so moving it under a signature that covered the old one yields a claim
-    /// that recovers the wrong signer, and `redeemMany` reverts
-    /// `InvalidVoucherSignature` for every lane in the batch, not just this one.
+    /// that recovers the wrong signer, and `redeemMany` rejects it as
+    /// `InvalidVoucherSignature` on every sweep, so the lane never collects.
     /// An already-satisfied voucher pays for nothing, so it has no authority to
     /// reprice the frontier the lane already proved: the lane keeps metering at
     /// the price its own anchor was signed at. A payer that wants a new price

@@ -58,7 +58,7 @@
 //!   forfeits its unredeemed vouchers, a node-ops failure, not a protocol gap.
 //!   The pre-submit pool read gives the redeemer the pool's lifecycle, so it
 //!   drops a drained lane, or one whose deadline falls within the landing
-//!   slack, instead of submitting a `redeemMany` that reverts `PoolClosed`.
+//!   slack, instead of submitting a claim `redeemMany` rejects as `PoolClosed`.
 //!
 //! Buyer-side `openPool`/`topUp`/`reclaim` (node→node cache-miss pulls) is out of
 //! scope here. The service owns the redeemer and the pool refresh as
@@ -714,19 +714,19 @@ impl<P: Provider + Clone + 'static> Drop for PoolSettlementService<P> {
 /// Those are not the same test: `secp256k1n / 2` sits below `2^255`, so about
 /// `2^128` values have a clear top bit and are still high-`s`. Compaction would
 /// happily fold the recovery bit into such a signature and the contract's
-/// `ECDSA.tryRecover` would then reject it — reverting the whole `redeemMany`,
-/// so one hostile lane would sink every honest lane batched with it. The node's
-/// voucher-accept path and the capability intake already refuse high-`s`
-/// (#836), so this is the second gate on a value that should never have been
-/// stored; a lane it rejects is dropped from the batch rather than allowed to
-/// sink it.
+/// `ECDSA.tryRecover` would then reject it as `InvalidVoucherSignature` or
+/// `InvalidCapabilitySignature`, so the lane would spend gas on every sweep
+/// and never pay. The node's voucher-accept path and the capability intake
+/// already refuse high-`s` (#836), so this is the second gate on a value that
+/// should never have been stored; a lane it rejects is dropped from the batch
+/// before it spends gas.
 fn compact_signature(sig: &[u8]) -> Result<(B256, B256)> {
     let raw: [u8; 65] = sig
         .try_into()
         .map_err(|_| anyhow::anyhow!("signature is not 65 bytes (r‖s‖v)"))?;
     let parsed = Signature::from_raw(&raw).context("signature is malformed")?;
     if is_high_s(&parsed) {
-        anyhow::bail!("signature is non-canonical (high `s`) and would revert on-chain");
+        anyhow::bail!("signature is non-canonical (high `s`) and the pool would reject it");
     }
 
     let r = B256::from(parsed.r().to_be_bytes::<32>());
@@ -1852,8 +1852,8 @@ fn chunk_redemptions(
 /// (a top-up re-drives it); a drained `Closing` pool is dropped (it cannot be
 /// topped up, so `remaining == 0` is irreversible); a funded `Closing` pool is
 /// redeemable only while its deadline lies more than [`REDEEM_LANDING_SLACK_SECS`]
-/// ahead. Past the deadline `redeemMany` reverts `PoolClosed`, and that revert
-/// takes the whole batch down with it.
+/// ahead. Past the deadline `redeemMany` skips the pool's whole group as
+/// `PoolClosed`, and the lanes' gas buys nothing.
 fn pool_is_redeemable(status: Option<PoolStatus>, now: u64) -> bool {
     match status {
         None => true,
@@ -2047,7 +2047,7 @@ fn plan_lane(
             // A row that does not parse, or holds a high-`s` signature the
             // contract's `tryRecover` refuses, is the same class of durability
             // fault as a missing one: skip it and surface the break rather
-            // than spend gas on a claim that reverts its whole batch.
+            // than spend gas on a claim the contract rejects.
             let Ok((r, vs)) = compact_signature(&owner_sig) else {
                 error!(
                     pool_id = %key.pool_id,
@@ -2301,10 +2301,8 @@ async fn redeem_sweep<P: Provider + Clone>(
 /// `signer`. Three outcomes of a multi-lane chunk halve it and retry each
 /// half: an oversize send ([`is_oversize_send`]), refused or possibly
 /// broadcast, bounded by `MAX_SPLIT_DEPTH`; a gas estimate that reverts
-/// ([`is_revert_send`]) — the usual surface of one claim the contract refuses
-/// vetoing the whole `redeemMany`, since the provider estimates before every
-/// send; and the rarer mined on-chain revert (an estimate-to-inclusion state
-/// race). A revert split has no depth bound: it halves down to single claims
+/// ([`is_revert_send`]), since the provider estimates before every send; and
+/// the rarer mined on-chain revert (an estimate-to-inclusion state race). A revert split has no depth bound: it halves down to single claims
 /// in the same sweep, because the chunk cleared the redemption floor only as
 /// a whole. A sub-chunk left for the next sweep meets the floor again on its
 /// own value, and a few healthy claims fall below it and wait unpaid while
@@ -2421,9 +2419,8 @@ async fn submit_chunk<P: Provider + Clone>(
             return submit_halves(contract, store, lanes, signer, metrics, recorder, depth + 1)
                 .await;
         }
-        // A revert vetoes the whole chunk: one claim the contract refuses —
-        // e.g. a capability registration it cannot verify — blocks every
-        // healthy claim batched with it. The provider estimates gas before
+        // A revert vetoes the whole chunk, and every healthy claim batched
+        // with it. The provider estimates gas before
         // every send, so the common veto surfaces here, as the estimate
         // reverting before anything broadcasts; a mined revert (the arm
         // below) is the rarer estimate-to-inclusion state race. Either way,
@@ -2881,8 +2878,8 @@ fn record_tx_failure(span: &tracing::Span, outcome: &'static str, tx: Option<TxH
 /// Read `getPool` for every pool of `plans` the projection holds no fresh read
 /// of ([`PoolProjection::fresh`]), and drop each lane whose pool cannot pay now
 /// ([`pool_is_redeemable`]). A lane on a pool that is closed or closing past its
-/// deadline reverts the whole `redeemMany` (`PoolClosed`), and would revert
-/// again on every sweep. A live pool's read is at most one refresh interval
+/// deadline is rejected as `PoolClosed`, and would be rejected again on every
+/// sweep. A live pool's read is at most one refresh interval
 /// old, so a submit on it costs no read.
 ///
 /// Fails closed: a lane whose pool is unknown after the reads (the read
@@ -2981,8 +2978,8 @@ async fn redeem_planned_lanes<P: Provider + Clone>(
         return false;
     }
     // Every submitted lane's pool must be known to the projection and able to
-    // pay: a lane on a pool that is closed, or closing past its deadline,
-    // reverts its whole `redeemMany`.
+    // pay: a lane on a pool that is closed, or closing past its deadline, is
+    // rejected as `PoolClosed` and spends gas for nothing.
     let (plans, resolve_failed) = resolve_unknown_pools(contract, plans, pool_view, metrics).await;
     // Last check before spending gas: reconcile against the on-chain watermark
     // and drop lanes the chain already shows settled, so a missed receipt or a
