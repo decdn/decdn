@@ -67,7 +67,7 @@ pub(crate) async fn check_origins(report: &mut Report, cfg: &ResolvedConfig, tim
     };
 
     for (i, origin) in cfg.cache.origins.iter().enumerate() {
-        match origin {
+        match &origin.backend {
             ResolvedOrigin::Http { url, .. } => {
                 let target = url.as_url().as_str();
                 // Origin URLs may carry basic-auth-in-URL credentials

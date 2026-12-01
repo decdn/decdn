@@ -1069,6 +1069,7 @@ relay_foreign_namespaces = {relay_foreign_namespaces}
 [cache.origin]
 kind = "fs"
 path = '{origin_dir}'
+namespaces = [1]
 
 [payment]
 rate_per_mb = 10

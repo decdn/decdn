@@ -726,17 +726,20 @@ pub struct ServeEconomicsConfig {
 /// [cache.origin]
 /// kind = "http"
 /// url = "https://origin.example/"
+/// namespaces = [1]
 ///
 /// # — or —
 /// [cache.origin]
 /// kind = "fs"
 /// path = "/var/lib/decdn/origin"
+/// namespaces = [1]
 ///
 /// # — or —
 /// [cache.origin]
 /// kind = "s3"
 /// bucket = "decdn-blobs"
 /// region = "us-east-1"
+/// namespaces = [1]
 /// # endpoint_url = "https://<accountid>.r2.cloudflarestorage.com"  # for R2/B2/MinIO
 /// # path_style = true                                               # for MinIO
 /// # prefix = "blobs/"
@@ -750,16 +753,23 @@ pub struct ServeEconomicsConfig {
 /// [[cache.origins]]
 /// kind = "http"
 /// url = "https://primary.example/"
+/// namespaces = [1]
 ///
 /// [[cache.origins]]
 /// kind = "s3"
 /// bucket = "mirror-blobs"
 /// region = "us-east-1"
+/// namespaces = [1, 2]
 ///
 /// [[cache.origins]]
 /// kind = "fs"
 /// path = "/var/lib/decdn/archive"
+/// namespaces = [2]
 /// ```
+///
+/// Every entry carries `namespaces`, the non-empty list of positive
+/// namespace ids the origin root serves. A miss in namespace `0` tries every
+/// root; a miss in another namespace tries only the roots listing it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OriginConfig {
@@ -768,12 +778,20 @@ pub enum OriginConfig {
         /// Base URL; must be `http`/`https` and is path-normalized to
         /// end with `/` so `{base}.join(&hex)` produces `{base}/{hex}`.
         url: String,
+        /// Namespaces this origin root serves: a non-empty list of positive
+        /// integers. Absent in the file => rejected at resolution.
+        #[serde(default)]
+        namespaces: Vec<u64>,
     },
     /// Local filesystem origin rooted at `path`; blobs live at
     /// `{path}/{hex[0..2]}/{hex}`.
     Fs {
         /// Filesystem root.
         path: PathBuf,
+        /// Namespaces this origin root serves: a non-empty list of positive
+        /// integers. Absent in the file => rejected at resolution.
+        #[serde(default)]
+        namespaces: Vec<u64>,
     },
     /// S3-compatible object storage (#437): AWS S3, Cloudflare R2,
     /// Backblaze B2, `MinIO`, etc. Object key layout is
@@ -824,6 +842,10 @@ pub struct S3OriginConfig {
     /// chain (env vars, `~/.aws/credentials`, IAM role / instance
     /// profile).
     pub credentials: Option<S3Credentials>,
+    /// Namespaces this origin root serves: a non-empty list of positive
+    /// integers. Absent in the file => rejected at resolution.
+    #[serde(default)]
+    pub namespaces: Vec<u64>,
 }
 
 /// S3 credential source (#437). Tagged on the inner `source` field.

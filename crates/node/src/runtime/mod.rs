@@ -20,7 +20,7 @@ use decdn_cache::{
 };
 use decdn_client::Connections;
 use decdn_common::config::{
-    ResolvedDiscovery, ResolvedNetwork, ResolvedOrigin, ResolvedS3Credentials,
+    ResolvedDiscovery, ResolvedNetwork, ResolvedOrigin, ResolvedOriginEntry, ResolvedS3Credentials,
 };
 use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher};
 use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, VarInt, presets};
@@ -3249,7 +3249,7 @@ async fn build_cache(
     // runtimes that call them. This runs on the node's main runtime.
     let mut origins: Vec<Arc<dyn Origin>> = Vec::with_capacity(cfg.cache.origins.len());
     for (idx, resolved) in cfg.cache.origins.iter().enumerate() {
-        let backend: Arc<dyn Origin> = match resolved {
+        let backend: Arc<dyn Origin> = match &resolved.backend {
             ResolvedOrigin::Http { url } => Arc::new(
                 HttpOrigin::new_with_user_agent(url.clone(), &cfg.cache.user_agent).with_context(
                     || format!("failed to build HTTP origin client for cache.origins[{idx}]"),
@@ -3346,13 +3346,13 @@ fn s3_origin_config_from_resolved(cfg: &decdn_common::config::ResolvedS3Config) 
 /// without parsing the structured fields back out. Returns `"none"`
 /// when the chain is empty (rather than emitting an empty string) so
 /// the field is always present and machine-parseable.
-fn origin_kinds_label(origins: &[ResolvedOrigin]) -> String {
+fn origin_kinds_label(origins: &[ResolvedOriginEntry]) -> String {
     if origins.is_empty() {
         return "none".to_string();
     }
     origins
         .iter()
-        .map(|o| match o {
+        .map(|o| match &o.backend {
             ResolvedOrigin::Http { .. } => "http",
             ResolvedOrigin::Fs { .. } => "fs",
             ResolvedOrigin::S3(_) => "s3",

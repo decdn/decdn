@@ -226,7 +226,7 @@ pub struct ResolvedCache {
     /// engine tries entries in this order on a cache miss and falls
     /// back to the next on `NotFound`, permanent error, or transient
     /// retry exhaustion.
-    pub origins: Vec<ResolvedOrigin>,
+    pub origins: Vec<ResolvedOriginEntry>,
     /// Operator-pinned blob hashes (#276). Hashes here are excluded from
     /// LRU eviction candidates by the cache engine. Resolved
     /// from the hex-encoded TOML form at load time, so any wrong-length
@@ -408,6 +408,18 @@ pub struct ResolvedServeEconomics {
     /// `0` disables time-based refill. Default
     /// [`crate::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL`].
     pub warming_refill: u64,
+}
+
+/// One resolved origin root: its backend and the namespaces it serves.
+///
+/// `namespaces` is non-empty, holds no zero and no duplicate; the resolver
+/// enforces all three.
+#[derive(Debug, Clone)]
+pub struct ResolvedOriginEntry {
+    /// The backend that holds the root's files.
+    pub backend: ResolvedOrigin,
+    /// Namespace ids this root serves.
+    pub namespaces: Vec<alloy::primitives::U256>,
 }
 
 /// Resolved + validated origin backend selection (#437). Mirrors

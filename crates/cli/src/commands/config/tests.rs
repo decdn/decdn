@@ -410,7 +410,7 @@ fn render_fs_origin_config_carries_the_path() {
     let rendered = render_config(None, &Role::Origin(spec)).expect("render");
     let cfg: config::FileConfig = toml::from_str(&rendered).expect("must parse as FileConfig");
     match cfg.cache.expect("[cache] present").origin {
-        Some(config::types::OriginConfig::Fs { path }) => {
+        Some(config::types::OriginConfig::Fs { path, .. }) => {
             assert_eq!(
                 path,
                 std::path::PathBuf::from("/var/lib/decdn blobs/ori\"gin")

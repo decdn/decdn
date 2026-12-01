@@ -826,7 +826,8 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
         OriginSpec::Http(url) => format!(
             "[cache.origin]\n\
              kind = \"http\"\n\
-             url = \"{url}\"\n"
+             url = \"{url}\"\n\
+             namespaces = [1]                         # MUST-EDIT: the namespace ids this origin serves\n"
         ),
         OriginSpec::Fs(path) => {
             let path = path
@@ -835,7 +836,8 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
             format!(
                 "[cache.origin]\n\
                  kind = \"fs\"\n\
-                 path = {}\n",
+                 path = {}\n\
+                 namespaces = [1]                         # MUST-EDIT: the namespace ids this origin serves\n",
                 toml_basic_string(path)?
             )
         }
@@ -856,6 +858,7 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
                  kind = \"s3\"\n\
                  {bucket_line}\n\
                  region = \"us-east-1\"                      # required even with a custom endpoint_url (SigV4 signing)\n\
+                 namespaces = [1]                           # MUST-EDIT: the namespace ids this origin serves\n\
                  # endpoint_url = \"https://<accountid>.r2.cloudflarestorage.com\"  # for R2/B2/MinIO; omit for AWS\n\
                  # path_style = true                         # required true for MinIO\n\
                  # prefix = \"blobs/\"                         # optional key prefix; final key is {{prefix}}{{hex[0..2]}}/{{hex}}\n\
@@ -1023,15 +1026,18 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # [cache.origin]
 # kind = "http"
 # url = "https://origin.example/"
-# — or a local filesystem origin (blobs at {path}/{hex[0..2]}/{hex}):
+# namespaces = [1]                         # REQUIRED on every origin: the namespace ids this origin serves (positive integers)
+# — or a local filesystem origin rooted at {path}:
 # [cache.origin]
 # kind = "fs"
 # path = "/var/lib/decdn/origin"
+# namespaces = [1]
 # — or an S3-compatible origin (AWS S3 / Cloudflare R2 / Backblaze B2 / MinIO):
 # [cache.origin]
 # kind = "s3"
 # bucket = "decdn-blobs"
 # region = "us-east-1"                      # required even with a custom endpoint_url (SigV4 signing)
+# namespaces = [1]
 # endpoint_url = "https://<accountid>.r2.cloudflarestorage.com"  # for R2/B2/MinIO; omit for AWS
 # path_style = true                         # required true for MinIO; AWS/R2 default to virtual-hosted-style
 # prefix = "blobs/"                         # optional key prefix; final key is {prefix}{hex[0..2]}/{hex}
@@ -1041,6 +1047,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # [[cache.origins]]
 # kind = "http"
 # url = "https://primary.example/"
+# namespaces = [1, 2]
 # Origin pull-through retry policy (#285); restart-required.
 # [cache.origin_retry]
 # max_retries = 3
