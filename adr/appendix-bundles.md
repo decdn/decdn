@@ -7,7 +7,7 @@
 > mechanisms (tarballs and the like) remain valid for their own use
 > cases.
 
-**Date:** 2026-05-07 — **Status:** Accepted (`decdn origin import`
+**Date:** 2026-05-07 — **Status:** Accepted (`decdn origin bundle`
 generates manifests and `decdn get` consumes them; both ship).
 **Touches:** `decdn` CLI, `decdn-client` bundle API, content publishing
 workflow.
@@ -19,7 +19,7 @@ content-addressed: every byte stream is identified by its BLAKE3 hash,
 and the protocol is "content-agnostic … applications may define their
 own metadata or manifest layers on top". Multi-file publishing is one
 such layer. Hand-authoring `path → hash` JSON is error-prone, so `decdn
-origin import` ships a deterministic manifest generator alongside the
+origin bundle` ships a deterministic manifest generator alongside the
 on-disk format spec it produces — the format is validated by its own
 generator and publishers never write a bundle file by hand.
 
@@ -38,7 +38,7 @@ fetch every entry by hash. No out-of-band file distribution.
 Top-level keys are `version` (integer, currently `1`) and `entries`
 (array). Each entry's keys come in this order: `path` (string), `hash`
 (string), `size` (integer). `path` and `hash` are required. `origin
-import` always emits `size`, but a reader treats it as optional and
+bundle` always emits `size`, but a reader treats it as optional and
 informational (see the `size` bullet). When a key is present it holds
 this order — field declaration order is load-bearing, see
 [Determinism](#determinism). A reader ignores any key it does not know.
@@ -83,31 +83,23 @@ rule 7), or with a path segment that is not a portable file name (rule 8).
 
 ## Path-safety rules (creation-time invariants)
 
-`origin import` enforces every rule below; consumers SHOULD re-validate
+`origin bundle` enforces every rule below; consumers SHOULD re-validate
 on read.
 
-1. **Canonicalize-and-contain.** The `--input` directory is
-   canonicalized once. Every walked path is canonicalized and required
-   to sit under that root via `starts_with`. Same shape as
-   `FilesystemOrigin::fetch` in the cache crate. With
-   `--follow-symlinks`, a symlink that resolves outside the root is a
-   hard error — the `path` field is a relative POSIX string and cannot
-   truthfully describe an external target. Without the flag, symlinks
-   are skipped before this check fires (see Rule 5).
+1. **Contain.** Every entry is a file that the listing of the origin
+   root finds under `<folder>/`. The entry `path` is the path relative
+   to the folder.
 2. **No `..`, root, or current-directory components.** Each component
-   of the produced relative path must be `Component::Normal`. The
-   canonicalize-and-strip-prefix flow shouldn't produce other variants;
-   we still assert because the invariant is load-bearing.
+   of the produced relative path must be `Component::Normal`.
 3. **No absolute paths.** Falls out of the no-root rule.
-4. **UTF-8 only.** Non-UTF-8 path components are a hard error; no
-   `to_string_lossy` substitution.
-5. **Symlinks.** Off by default: any symlink encountered is skipped
-   silently and surfaced via the `skipped_symlinks` counter on the
-   `--json` status report. With `--follow-symlinks`: walked
-   transparently, and the canonicalize-and-contain check still fires.
-6. **Directory state.** Empty input directory is valid and produces
-   `entries: []`. Missing or non-directory `--input` errors before
-   walking.
+4. **UTF-8 only.** A path with a non-UTF-8 component under the folder
+   stops the run with an error. There is no `to_string_lossy`
+   substitution.
+5. **Symlinks.** The directory walk does not follow symlinks and lists
+   only regular files, so a symlink never enters a manifest.
+6. **Directory state.** A folder that holds no file is an error. A
+   folder that the listing cannot read completely is an error, because
+   the manifest could miss a file.
 7. **Unique paths.** Two entries must not name one file. By default,
    macOS and Windows file systems ignore case. macOS also ignores
    Unicode normalization. On these systems, `README` and `readme` are
@@ -116,9 +108,9 @@ on read.
    path is its NFD form, mapped to lower case, then to upper case,
    then to lower case again, then put in NFC form. The key joins `ẞ`,
    `ß` and `ss`. It also joins some pairs that a file system keeps
-   apart, for example dotless `ı` and `i`. `origin import` checks the
-   paths before it imports a file. It refuses such a tree and moves or
-   writes nothing. A reader rejects the whole manifest, the same as a
+   apart, for example dotless `ı` and `i`. `origin bundle` checks the
+   manifest before it writes it. It refuses such a tree and writes
+   nothing. A reader rejects the whole manifest, the same as a
    bad hash (§ Hash format). A pull of entries that a caller builds
    without this check fails each colliding entry. It writes none of
    them.
@@ -141,7 +133,7 @@ on read.
      short name. Windows resolves it to the long name it was made for,
      which another entry can hold.
 
-   `origin import` refuses such a tree and moves or writes nothing. A
+   `origin bundle` refuses such a tree and writes nothing. A
    reader rejects the whole manifest, the same as a bad hash. A pull of
    entries that a caller builds without this check fails each such
    entry. The CLI also escapes control characters in every entry path
@@ -251,32 +243,36 @@ A URI with the wrong form gives a clear result:
 
 ## Generation
 
-`decdn origin import` walks a local file or directory and emits the
-canonical bundle manifest for it (see [Determinism](#determinism)). Each
-file becomes one whole-file blob, addressed by `hash`.
+`decdn origin bundle <root> <folder>` lists every file under `<folder>/`
+in an origin root and emits the canonical bundle manifest for it (see
+[Determinism](#determinism)). The root is a local directory or
+`s3://bucket[/prefix]`. `<folder>` is a relative POSIX path under the
+root, and it obeys the same path-safety rules as an entry path. Each
+file becomes one whole-file blob, addressed by `hash`, at its path
+relative to the folder. The command takes the hash of a file from the
+`.meta` index when the index lists the file with the fingerprint that
+the listing reports. It reads and hashes every other file once.
 
-`--to <dir>` writes blobs into a local filesystem cache origin store and
-is normally required. The filesystem is the only write backend. To fill an
-S3 origin, import to a directory and then sync it up with
-`aws s3 sync <dir> s3://<bucket>/<prefix>`. The fs and S3 object layouts are
-identical, so the sync renames nothing. An `s3://` or `http(s)://` value is
-rejected with that recipe. `--dry-run` makes `--to` optional: it writes no blobs
-anywhere and prints the canonical manifest bytes to stdout instead, so
-`origin import --dry-run` is the local "just make me a manifest" path —
-a publisher who only wants the manifest, without seeding an origin
-store yet, runs this and nothing else. `--bundle FILE` additionally
-writes the manifest to a file, with or without `--dry-run`.
+The command writes the manifest to `<folder>/.decdn-bundle`, an ordinary
+file under the root. `decdn origin index` then indexes it like any other
+file, so the manifest hash serves like any other blob. The command
+prints `decdn:<hex>` of the manifest, or one JSON object with `--json`.
 
-`--subfolder DIR` prefixes every manifest entry's `path` with `DIR`, so a
-pull writes the whole bundle under one directory rather than into the
-output root. `DIR` is a relative POSIX path and obeys the same path-safety
-rules as an entry path — `..`, absolute paths, and root prefixes are
-rejected; nesting (`a/b`) is allowed. A backslash is rejected too: `\` is
-not a POSIX separator, so it would produce a manifest path that a pull
-reads differently across platforms. The prefix is uniform, so it keeps
-the entries in their by-path-bytes order. The prefix is part of the
-manifest bytes, so it changes the bundle hash and every downstream pull
-sees the folder.
+A bundle never lists a file named `.decdn-bundle`, at any depth, and
+never lists the `.decdn/` index. So a second run over the same folder
+gives the same manifest, and the manifest of an inner folder never
+enters the manifest of an outer one.
+
+A publish runs the steps in this order:
+
+1. `decdn origin bundle ./dist releases/v2` (optional) writes the
+   manifest.
+2. `decdn origin index ./dist` writes the `.meta` index, the manifest
+   included.
+3. `rclone sync ./dist remote:bucket` (or any copy tool) uploads the
+   files and the index.
+4. `decdn publish point` (optional) points a namespace's gateway host at
+   the bundle ([namespace pointer](appendix-gateway.md#namespace-pointer)).
 
 ## Pull
 

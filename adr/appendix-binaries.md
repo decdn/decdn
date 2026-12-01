@@ -30,7 +30,7 @@ Adopt the dockerd shape. Two binaries, one shared support crate:
   easy to containerise, minimal supply-chain surface.
 - **`decdn`** (`crates/cli`, package `decdn-cli`) — single
   human-facing CLI. Carries every command anyone types: `probe`,
-  `get`, `gateway`, `dashboard`, `origin import`, `publish`, `pool`,
+  `get`, `gateway`, `dashboard`, `origin {index,bundle}`, `publish`, `pool`,
   `setup`, `key-gen`, `config {init,validate}`, and the `node`
   admin/on-chain subcommands (health, status, lanes, evict, reload,
   drain, top, lookup, register, deregister, bond, unbond,

@@ -620,10 +620,11 @@ what is missing was never announced.
 failed` at `WARN`.
 
 **What it means:** a rescan resolves each candidate against the origin — one
-read of its `{H}.sizeproof` object per deduped candidate — to decide what this
-node advertises. A candidate whose size proof is missing is not advertised; one
-whose size proof does not verify is a permanent fault. Run `decdn origin
-import` for the object to write its size proof again. A throttle window or
+bounded read of the header of its `.decdn/{hh}/{H}.meta` object per deduped
+candidate — to decide what this node advertises. A candidate with no `.meta` is
+not advertised; one whose header does not parse or whose size proof does not
+verify is a permanent fault. Run `decdn origin index` on the origin root to
+write the index again. A throttle window or
 transport outage during that pass leaves candidates unresolved. Each read runs
 once under the origin's circuit breaker; the rescan does not retry it, and the
 next rescan reads it again.
@@ -636,7 +637,7 @@ not carried, because it would read the same on every rescan and hold the entry
 until an operator intervened. A candidate first seen inside the fault window has
 nothing to carry and is simply absent until a later rescan resolves it.
 
-A 404 on `{H}.sizeproof` is "not held". A 403 is a permanent fault: the node
+A 404 on the `.meta` object is "not held". A 403 is a permanent fault: the node
 cannot tell a missing object from a refused one, so fix the origin's
 permissions so that a missing key answers 404. A 5xx, 408 or 429 counts as a
 retry-eligible fault.
@@ -653,6 +654,32 @@ serialized, so a slow one delays the next rather than stacking with it. A
 sustained nonzero rate means the rescan cadence is racing a backend that cannot
 serve it; raise `cache.fs_rescan_interval_sec` or the origin's request budget
 rather than restarting.
+
+## Origin misses its own content
+
+**Symptoms:** clients get `NotFound` or `Declined` for a hash the origin
+directory holds; `decdn_cache_origin_range_faults_total` may climb.
+
+**What it means:** each origin root carries a required `namespaces` list:
+
+```toml
+[[cache.origins]]
+kind = "fs"
+path = "/srv/dist"
+namespaces = [7]
+```
+
+A miss with a non-zero request namespace reads only the roots that list that
+namespace; a miss with no namespace reads every root. A seated origin signs one
+attestation per namespace that a root holding the hash lists and that it holds
+a seat in, so a root whose list misses the namespace neither serves nor attests
+there. The node serves from the publisher's own files, which the root's
+`.decdn/{hh}/{H}.meta` objects name. A file changed or removed after the index
+ran fails bao verification and counts as an origin range fault.
+
+**Remediate:** check that `namespaces` names the namespaces the operator is
+seated in, then `decdn node reload`. Run `decdn origin index <root>` after every
+change to the files under the root.
 
 ## Delivery hash mismatch — metered on the pull leg only
 

@@ -105,7 +105,7 @@ impl HttpOrigin {
         // (cloud metadata), `http://127.0.0.1`, or any RFC-1918 host —
         // the request lands on the internal target before BLAKE3
         // verification gets a chance to fire on the body. Origins must
-        // serve `{base}/{hex}` directly anyway (query/fragment are
+        // serve `{base}/{key}` directly anyway (query/fragment are
         // already rejected by `parse_origin_url`), so a redirect was
         // never a legitimate response shape.
         //
@@ -431,7 +431,7 @@ impl HttpOrigin {
         if status.is_redirection() {
             return Err(OriginPullError::Permanent(anyhow::anyhow!(
                 "origin {what} {url_log} returned {status}; redirects are disabled to prevent \
-                 SSRF — origin must serve {{base}}/{{hex}} directly"
+                 SSRF — origin must serve {{base}}/{{key}} directly"
             )));
         }
         let err = anyhow::anyhow!("origin {what} {url_log} answered {status}");

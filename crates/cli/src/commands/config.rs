@@ -861,7 +861,7 @@ fn insert_origin_block(template: &str, spec: &OriginSpec) -> anyhow::Result<Stri
                  namespaces = [1]                           # MUST-EDIT: the namespace ids this origin serves\n\
                  # endpoint_url = \"https://<accountid>.r2.cloudflarestorage.com\"  # for R2/B2/MinIO; omit for AWS\n\
                  # path_style = true                         # required true for MinIO\n\
-                 # prefix = \"blobs/\"                         # optional key prefix; final key is {{prefix}}{{hex[0..2]}}/{{hex}}\n\
+                 # prefix = \"blobs/\"                         # optional key prefix; keys are {{prefix}}<path> and {{prefix}}.decdn/<hh>/<hash>.meta\n\
                  # [cache.origin.credentials]\n\
                  # source = \"default-chain\"                  # or \"static\" with access_key_id = \"...\" and secret_access_key = \"...\"\n"
             )
@@ -1040,7 +1040,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # namespaces = [1]
 # endpoint_url = "https://<accountid>.r2.cloudflarestorage.com"  # for R2/B2/MinIO; omit for AWS
 # path_style = true                         # required true for MinIO; AWS/R2 default to virtual-hosted-style
-# prefix = "blobs/"                         # optional key prefix; final key is {prefix}{hex[0..2]}/{hex}
+# prefix = "blobs/"                         # optional key prefix; keys are {prefix}<path> and {prefix}.decdn/<hh>/<hash>.meta
 # [cache.origin.credentials]               # omit entirely to use the AWS default credential chain (env / ~/.aws / IAM role)
 # source = "default-chain"                  # or "static" with access_key_id = "..." and secret_access_key = "..."
 # Multi-origin fallback (#284), tried in order on a miss:
