@@ -121,7 +121,6 @@ async fn a_seated_origin_re_signs_its_own_content() {
 /// in a namespace no root lists is not re-signed, so it expires.
 #[tokio::test]
 async fn a_seated_origin_re_signs_only_namespaces_its_roots_list() {
-    use crate::content_deny::ContentDenylist;
     use crate::dht::attestation::test_support::{domain, registered};
     use crate::dht::seated_origins::SeatedOriginSet;
 
@@ -132,7 +131,6 @@ async fn a_seated_origin_re_signs_only_namespaces_its_roots_list() {
             (ns7, ORIGIN.address()),
         ])),
         registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
         domain(),
     );
     let hash = blob_hash();
@@ -163,7 +161,6 @@ async fn a_seated_origin_re_signs_only_namespaces_its_roots_list() {
 
 /// A verifier that admits [`ORIGIN`] in namespaces 7 and 9.
 fn seated_in_7_and_9() -> crate::dht::AttestationVerifier {
-    use crate::content_deny::ContentDenylist;
     use crate::dht::attestation::test_support::registered;
     use crate::dht::seated_origins::SeatedOriginSet;
 
@@ -173,7 +170,6 @@ fn seated_in_7_and_9() -> crate::dht::AttestationVerifier {
             (alloy::primitives::U256::from(9), ORIGIN.address()),
         ])),
         registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
         crate::dht::attestation::test_support::domain(),
     )
 }

@@ -6,16 +6,8 @@
 //! Authority) is:
 //!
 //!   seated-origin set (`OriginAssignment.getOrigins(namespaceId)`) → `[operator...]`
-//!     → drop operators the local [`ContentDenylist`] denies (the origin ∪
-//!       operator blacklist union the watcher syncs from `ContentBlacklist`,
-//!       plus the operator's own `[content] denied_origins`)
 //!     → capacity-bond reverse projection (`operator → NodeId`, binding only)
 //!     → keep operators the shared [`StakerSet`] reports `active`
-//!
-//! The blacklist drop is this node protecting itself: `getOrigins` is a routing
-//! hint the contract does not filter (ADR 011 § Interaction with
-//! `ContentBlacklist`), so the consumer applies the same deny-set its delivery
-//! gate already holds rather than trusting the seat set to be blacklist-clean.
 //!
 //! The bare hash carries no origin information (ADR 002 § Retrieval by
 //! namespace): the request supplies the namespace its content is published
@@ -27,16 +19,15 @@
 //! the snapshot does not list resolves to no origins and asks the snapshot for
 //! an early re-read, which the snapshot's refresh loop rate-limits.
 //!
-//! Every stage after the seat set reads live state: the deny-set, the
-//! `operator → NodeId` binding and staker liveness, so a blacklist or a
-//! liveness change takes effect on the next lookup.
+//! Every stage after the seat set reads live state: the `operator → NodeId`
+//! binding and staker liveness, so a liveness change takes effect on the next
+//! lookup.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use alloy::primitives::{Address, U256};
 
-use crate::content_deny::ContentDenylist;
 use crate::dht::attestation::RegisteredOperators;
 use crate::dht::origin::OriginDirectory;
 use crate::dht::routing::NodeId;
@@ -51,10 +42,6 @@ pub struct ChainOriginDirectory {
     /// The registered set: the capacity-bond reverse projection and staker
     /// liveness, the same rule the attestation verifier applies.
     registered: RegisteredOperators,
-    /// The node's live origin deny-set — the same union the delivery gate
-    /// consults. A blacklisted operator is dropped from every resolved origin
-    /// set, so this node never routes an origin-pull to one.
-    content_deny: Arc<ContentDenylist>,
 }
 
 impl std::fmt::Debug for ChainOriginDirectory {
@@ -72,17 +59,15 @@ impl ChainOriginDirectory {
         seated: Arc<dyn SeatedOrigins>,
         operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
         staker_set: Arc<dyn StakerSet>,
-        content_deny: Arc<ContentDenylist>,
     ) -> Self {
         Self {
             seated,
             registered: RegisteredOperators::new(operator_to_node, staker_set),
-            content_deny,
         }
     }
 
-    /// Resolve an operator address set to active origin `NodeId`s: drop any
-    /// operator the local deny-set blacklists, keep each operator in the
+    /// Resolve an operator address set to active origin `NodeId`s: keep each
+    /// operator in the
     /// registered set ([`RegisteredOperators::active_node`]) as its `NodeId`,
     /// and sort + dedup for a deterministic order. An operator with no reverse
     /// binding is dropped: the registry has not observed its node
@@ -90,7 +75,6 @@ impl ChainOriginDirectory {
     fn resolve(&self, operators: &[Address]) -> Vec<NodeId> {
         let mut nodes: Vec<NodeId> = operators
             .iter()
-            .filter(|op| !self.content_deny.is_origin_denied(op))
             .filter_map(|op| self.registered.active_node(op))
             .collect();
         nodes.sort_unstable();

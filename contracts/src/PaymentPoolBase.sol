@@ -5,7 +5,6 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 import { SunsettingPausable } from "./SunsettingPausable.sol";
 import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
@@ -68,7 +67,8 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // EIP-712 typing (ADR 003 § EIP-712 Voucher Signature)
     // -----------------------------------------------------------------
 
-    /// @dev Owner-signed, verified once per signer on first redemption. Names
+    /// @dev Signed by the pool owner or one of its issuers, verified once per
+    ///      signer on first redemption. Names
     ///      no provider: a capability is valid at every node.
     bytes32 public constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
@@ -178,14 +178,24 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
 
     mapping(address operator => Pending) internal _pending;
 
+    /// @notice The last second at which `issuer` may sign capabilities for
+    ///         `poolId`: `type(uint64).max` while active, `0` if never set,
+    ///         and `revokeIssuer`'s timestamp plus `disputeWindow` once revoked.
+    mapping(bytes32 poolId => mapping(address issuer => uint64)) public issuerValidUntil;
+
     // -----------------------------------------------------------------
     // Events (ADR 003 § Events)
     // -----------------------------------------------------------------
 
     /// @notice A pool opened with `deposit` credited.
     event PoolOpened(bytes32 indexed poolId, address indexed owner, uint256 deposit);
-    /// @notice The owner added `additionalDeposit` to an open pool.
+    /// @notice A caller added `additionalDeposit` to an open pool.
     event PoolToppedUp(bytes32 indexed poolId, uint256 additionalDeposit, uint256 newDeposit);
+    /// @notice The owner made `issuer` an active capability signer for `poolId`.
+    event IssuerSet(bytes32 indexed poolId, address indexed issuer);
+    /// @notice The owner revoked `issuer`. Its capabilities stay registrable
+    ///         until `validUntil`.
+    event IssuerRevoked(bytes32 indexed poolId, address indexed issuer, uint64 validUntil);
 
     /// @notice One lane's outcome inside a `PoolRedeemed`. `newPaidCumulative`
     ///         is the lane's cumulative paid amount after the advance, the
@@ -202,6 +212,37 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     ///         event, filtered on its own `provider`, as the single write path
     ///         for the paid side.
     event PoolRedeemed(bytes32 indexed poolId, address indexed provider, LaneSettled[] lanes);
+
+    /// @notice Why `redeemMany` skipped a claim as caller error. A skipped
+    ///         claim writes no state and pays nothing.
+    enum RejectReason {
+        /// The pool is closed, or past its grace window. Skips the whole group.
+        PoolClosed,
+        /// A capability signature recovers to neither the pool owner nor a key
+        /// the owner ever made an issuer.
+        InvalidCapabilitySignature,
+        /// A voucher signature does not recover to its signer for this payee.
+        InvalidVoucherSignature,
+        /// A hash-chain preimage does not reach `chainRoot` in `chainIndex` steps.
+        BadPreimage,
+        /// The packed `chainMeter` word has a non-zero reserved byte.
+        ChainMeterReservedNonZero,
+        /// The chain-extended claim does not fit `uint64`.
+        ClaimOverflow
+    }
+
+    /// @notice One claim inside a `ClaimsRejected`. `signer` is the capability
+    ///         or voucher signer, and zero for `PoolClosed`.
+    struct Rejected {
+        bytes32 poolId;
+        address signer;
+        RejectReason reason;
+    }
+
+    /// @notice `redeemMany` skipped `items` as caller error. Emitted at most
+    ///         once per call, with an entry per skipped capability, voucher or
+    ///         closed pool group, in input order.
+    event ClaimsRejected(address indexed provider, Rejected[] items);
 
     /// @notice The owner started the grace-window close on `poolId`.
     event PoolCloseInitiated(bytes32 indexed poolId, address indexed owner, uint256 disputeDeadline);
@@ -233,32 +274,20 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     error PoolNotOpen();
     /// @notice The caller is not the pool owner.
     error NotPoolOwner();
-    /// @notice A voucher signature does not recover to its signer for this payee.
-    error InvalidVoucherSignature();
-    /// @notice A capability signature does not verify against the pool owner.
-    error InvalidCapabilitySignature();
-    /// @notice The pool is closed, or past its grace window.
-    error PoolClosed();
     /// @notice `reclaim` on a pool that is not `Closing`.
     error PoolNotClosing();
     /// @notice `reclaim` before the grace window elapsed.
     error GraceWindowActive();
     /// @notice Batch view arrays differ in length.
     error LengthMismatch();
-    /// @dev A submitted hash-chain preimage does not reach `chainRoot` in
-    ///      `chainIndex` steps.
-    error BadPreimage();
-    /// @dev The packed `chainMeter` word has a non-zero byte in its reserved
-    ///      upper span.
-    error ChainMeterReservedNonZero();
-    /// @dev The chain-extended claim does not fit `uint64`.
-    error ClaimOverflow();
     /// @notice The batch total is below `minSweep`.
     error BelowMinSweep(uint256 total, uint256 minSweep);
     /// @notice A sweep batch is empty or longer than `MAX_SWEEP_BATCH`.
     error BadSweepBatch(uint256 length);
     /// @notice `pause` or `unpause` from an address other than `pauser`.
     error NotPauser();
+    /// @notice `revokeIssuer` on a key that is not an active issuer.
+    error IssuerNotActive();
 
     // -----------------------------------------------------------------
     // Constructor
@@ -323,12 +352,14 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         emit PoolOpened(poolId, msg.sender, received);
     }
 
-    /// @notice Owner-only: add funds to an open pool.
+    /// @notice Add funds to an open pool. Open to any caller: a top-up only
+    ///         adds to the deposit, and `reclaim` refunds the unspent rest to
+    ///         the owner, so the caller can only give.
     // slither-disable-next-line reentrancy-no-eth
     function topUp(bytes32 poolId, uint64 additionalDeposit) external nonReentrant whenNotPaused {
         Pool storage p = pools[poolId];
-        if (p.status != Status.Open) revert PoolNotOpen();
-        if (msg.sender != p.owner) revert NotPoolOwner();
+        // A never-opened pool reads `Open` with a zero owner.
+        if (p.status != Status.Open || p.owner == address(0)) revert PoolNotOpen();
         if (additionalDeposit == 0) revert ZeroAmount();
 
         // aderyn-ignore-next-line(reentrancy-state-change)
@@ -341,6 +372,27 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         p.deposit += received.toUint64();
 
         emit PoolToppedUp(poolId, received, p.deposit);
+    }
+
+    /// @notice Owner-only: make `issuer` an active capability signer for
+    ///         `poolId`. An issuer signs capabilities and nothing else. Also
+    ///         re-activates a revoked issuer.
+    function setIssuer(bytes32 poolId, address issuer) external {
+        if (msg.sender != pools[poolId].owner) revert NotPoolOwner();
+        if (issuer == address(0)) revert ZeroAddress();
+        issuerValidUntil[poolId][issuer] = type(uint64).max;
+        emit IssuerSet(poolId, issuer);
+    }
+
+    /// @notice Owner-only: revoke an active issuer. A capability it signed
+    ///         stays registrable for `disputeWindow`, the window `closePool`
+    ///         gives nodes, so a node that served against it can still redeem.
+    function revokeIssuer(bytes32 poolId, address issuer) external {
+        if (msg.sender != pools[poolId].owner) revert NotPoolOwner();
+        if (issuerValidUntil[poolId][issuer] != type(uint64).max) revert IssuerNotActive();
+        uint64 validUntil = uint64(block.timestamp + disputeWindow);
+        issuerValidUntil[poolId][issuer] = validUntil;
+        emit IssuerRevoked(poolId, issuer, validUntil);
     }
 
     /// @notice Owner-only: start the grace-window close on `poolId`. Moves no
@@ -380,11 +432,14 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // -----------------------------------------------------------------
 
     /// @notice One signer registration inside a pool's batch.
+    /// @dev    The signature is the EIP-2098 compact pair `(r, vs)`, which keeps
+    ///         the struct static: 5 words, 160 calldata bytes per registration.
     struct CapabilityReg {
         address signer;
         uint64 spendingCap;
         uint64 expiry;
-        bytes ownerSig;
+        bytes32 r;
+        bytes32 vs;
     }
 
     /// @notice One lane's voucher inside a pool's batch. Names neither its
@@ -413,61 +468,51 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         LaneVoucher[] vouchers;
     }
 
+    /// @dev The rejections one `redeemMany` call collects. `items` stays
+    ///      unallocated until the first rejection, which sizes it to
+    ///      `capacity`: one entry per group, capability and voucher.
+    struct RejectLog {
+        Rejected[] items;
+        uint256 count;
+        uint256 capacity;
+    }
+
     /// @notice The sole redemption entry point (ADR 003 § Batch redemption):
     ///         per pool, register every capability, then redeem every voucher.
     ///         Pays `operatorBps` of the total paid to `msg.sender` in the same
     ///         transaction and accrues the rest, with the paid-proportional
     ///         served bytes, in `pending[msg.sender]`. The pool clamps no bytes.
-    /// @dev    `_registerCapability` keeps the larger value of each field, is a
-    ///         no-op for a capability that raises neither, and reverts on a bad
-    ///         owner signature. `_applyVoucher` returns zeros on a transient-empty
-    ///         voucher, which the loop skips, and reverts on a bad voucher
-    ///         signature. Every lane advance lands before the single transfer.
+    /// @dev    A claim that is caller error is skipped with no state written
+    ///         and reported in one `ClaimsRejected`: a closed pool skips its
+    ///         group, a capability signed by neither the owner nor an issuer
+    ///         skips that capability, and a bad
+    ///         voucher signature or malformed chain skips its voucher. A
+    ///         transient-empty voucher pays nothing and is not reported. One
+    ///         bad claim never blocks the rest of the batch. Every lane advance
+    ///         lands before the single transfer.
     function redeemMany(PoolBatch[] calldata batches) external nonReentrant returns (uint256 totalPaid) {
         uint256 totalBytes = 0;
+        RejectLog memory log;
+        for (uint256 b = 0; b < batches.length; b++) {
+            log.capacity += 1 + batches[b].capabilities.length + batches[b].vouchers.length;
+        }
 
         for (uint256 b = 0; b < batches.length; b++) {
-            PoolBatch calldata batch = batches[b];
-            bytes32 poolId = batch.poolId;
-            Pool storage p = pools[poolId];
+            (uint64 poolPaid, uint256 poolBytes) = _redeemPool(batches[b], log);
+            totalPaid += poolPaid;
+            totalBytes += poolBytes;
+        }
 
-            if (p.status == Status.Closed) revert PoolClosed();
-            // forge-lint: disable-next-line(block-timestamp)
-            if (p.status == Status.Closing && block.timestamp >= p.disputeDeadline) revert PoolClosed();
-
-            for (uint256 i = 0; i < batch.capabilities.length; i++) {
-                CapabilityReg calldata c = batch.capabilities[i];
-                _registerCapability(poolId, c.signer, c.spendingCap, c.expiry, c.ownerSig);
+        uint256 rejectedCount = log.count;
+        if (rejectedCount != 0) {
+            Rejected[] memory items = log.items;
+            // Shorten the array to the rejections logged; `rejectedCount` is
+            // bounded by the allocated length.
+            // solhint-disable-next-line no-inline-assembly
+            assembly ("memory-safe") {
+                mstore(items, rejectedCount)
             }
-
-            uint64 remaining = p.deposit - p.totalRedeemed;
-            uint64 poolPaid = 0;
-            LaneSettled[] memory settled = new LaneSettled[](batch.vouchers.length);
-            uint256 settledCount = 0;
-
-            for (uint256 i = 0; i < batch.vouchers.length; i++) {
-                LaneVoucher calldata v = batch.vouchers[i];
-                (uint64 paid, uint64 bytesPaid, uint64 newCumulative) = _applyVoucher(poolId, v, remaining - poolPaid);
-                if (paid != 0) {
-                    settled[settledCount] =
-                        LaneSettled({ signer: v.signer, newPaidCumulative: newCumulative, bytesPaid: bytesPaid });
-                    settledCount++;
-                    poolPaid += paid;
-                    totalBytes += bytesPaid;
-                }
-            }
-
-            if (poolPaid != 0) {
-                p.totalRedeemed += poolPaid;
-                totalPaid += poolPaid;
-                // Shorten the array to the lanes that paid; `settledCount` is
-                // bounded by the allocated length.
-                // solhint-disable-next-line no-inline-assembly
-                assembly ("memory-safe") {
-                    mstore(settled, settledCount)
-                }
-                emit PoolRedeemed(poolId, msg.sender, settled);
-            }
+            emit ClaimsRejected(msg.sender, items);
         }
 
         if (totalPaid != 0) {
@@ -548,6 +593,28 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         }
     }
 
+    /// @notice Whether `issuer` may sign capabilities for `poolId` now: an
+    ///         active issuer, or a revoked one inside its `validUntil`.
+    function isIssuer(bytes32 poolId, address issuer) external view returns (bool) {
+        // forge-lint: disable-next-line(block-timestamp)
+        return block.timestamp <= issuerValidUntil[poolId][issuer];
+    }
+
+    /// @notice One `issuerValidUntil[poolIds[i]][issuers[i]]` read per pair, in
+    ///         input order. Reverts `LengthMismatch` when the arrays differ in
+    ///         length.
+    function getIssuers(bytes32[] calldata poolIds, address[] calldata issuers)
+        external
+        view
+        returns (uint64[] memory validUntil)
+    {
+        if (poolIds.length != issuers.length) revert LengthMismatch();
+        validUntil = new uint64[](poolIds.length);
+        for (uint256 i = 0; i < poolIds.length; i++) {
+            validUntil[i] = issuerValidUntil[poolIds[i]][issuers[i]];
+        }
+    }
+
     /// @notice The registration of `signer` on `poolId`.
     function getAuthorization(bytes32 poolId, address signer) external view returns (Authorization memory) {
         return authorized[poolId][signer];
@@ -624,21 +691,84 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // Internal
     // -----------------------------------------------------------------
 
-    /// @dev Register a signer's terms by verifying the owner's EIP-712
-    ///      `Capability`. The registration holds the larger value of each field
-    ///      over every capability the owner signed for the signer and anyone
-    ///      landed: the owner is bound by the most generous terms it signed, so
-    ///      a provider that holds a capability always redeems under at least its
-    ///      terms. A capability that raises neither field returns without
-    ///      re-verifying, and one that can pay nothing (a zero cap or an
-    ///      expiry already past) is never recorded.
-    function _registerCapability(
-        bytes32 poolId,
-        address signer,
-        uint64 spendingCap,
-        uint64 expiry,
-        bytes calldata ownerSig
-    ) internal {
+    /// @dev Redeem one pool group for `msg.sender`: gate the pool's status,
+    ///      register every capability, then redeem every voucher. Returns the
+    ///      group's paid total and paid-proportional bytes. A closed pool, or
+    ///      one past its grace window, logs one `PoolClosed` rejection and
+    ///      writes nothing.
+    function _redeemPool(PoolBatch calldata batch, RejectLog memory log)
+        internal
+        returns (uint64 poolPaid, uint256 poolBytes)
+    {
+        bytes32 poolId = batch.poolId;
+        Pool storage p = pools[poolId];
+
+        if (
+            p.status == Status.Closed
+                // forge-lint: disable-next-line(block-timestamp)
+                || (p.status == Status.Closing && block.timestamp >= p.disputeDeadline)
+        ) {
+            _logReject(log, poolId, address(0), RejectReason.PoolClosed);
+            return (0, 0);
+        }
+
+        for (uint256 i = 0; i < batch.capabilities.length; i++) {
+            _registerCapability(poolId, batch.capabilities[i], log);
+        }
+
+        uint64 remaining = p.deposit - p.totalRedeemed;
+        LaneSettled[] memory settled = new LaneSettled[](batch.vouchers.length);
+        uint256 settledCount = 0;
+
+        for (uint256 i = 0; i < batch.vouchers.length; i++) {
+            (uint64 paid, uint64 bytesPaid, uint64 newCumulative) =
+                _applyVoucher(poolId, batch.vouchers[i], remaining - poolPaid, log);
+            if (paid != 0) {
+                settled[settledCount] = LaneSettled({
+                    signer: batch.vouchers[i].signer, newPaidCumulative: newCumulative, bytesPaid: bytesPaid
+                });
+                settledCount++;
+                poolPaid += paid;
+                poolBytes += bytesPaid;
+            }
+        }
+
+        if (poolPaid != 0) {
+            p.totalRedeemed += poolPaid;
+            // Shorten the array to the lanes that paid; `settledCount` is
+            // bounded by the allocated length.
+            // solhint-disable-next-line no-inline-assembly
+            assembly ("memory-safe") {
+                mstore(settled, settledCount)
+            }
+            emit PoolRedeemed(poolId, msg.sender, settled);
+        }
+    }
+
+    /// @dev Append one rejection to `log`, allocating its buffer on the first.
+    function _logReject(RejectLog memory log, bytes32 poolId, address signer, RejectReason reason) internal pure {
+        if (log.count == 0) log.items = new Rejected[](log.capacity);
+        log.items[log.count] = Rejected({ poolId: poolId, signer: signer, reason: reason });
+        log.count++;
+    }
+
+    /// @dev Register a signer's terms by verifying an EIP-712 `Capability`
+    ///      signed by the pool owner or one of its issuers. The check is ECDSA
+    ///      only: an issuer key, not a contract signature, is how a
+    ///      smart-account owner delegates signing. The registration holds the
+    ///      larger value of each field over every capability signed for the
+    ///      signer and anyone landed: the pool is bound by the most generous
+    ///      terms its keys signed, so a provider that holds a capability always
+    ///      redeems under at least its terms. A capability that raises neither
+    ///      field returns without re-verifying. One that can pay nothing (a zero
+    ///      cap, an expiry already past, or an issuer past its `validUntil`) is
+    ///      never recorded and not reported. A signature from neither the owner
+    ///      nor a key the owner ever made an issuer records nothing and logs an
+    ///      `InvalidCapabilitySignature` rejection.
+    function _registerCapability(bytes32 poolId, CapabilityReg calldata c, RejectLog memory log) internal {
+        address signer = c.signer;
+        uint64 spendingCap = c.spendingCap;
+        uint64 expiry = c.expiry;
         Authorization storage a = authorized[poolId][signer];
         if (spendingCap <= a.cap && expiry <= a.expiry) return;
         // forge-lint: disable-next-line(block-timestamp)
@@ -646,16 +776,22 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
 
         bytes32 structHash = keccak256(abi.encode(CAPABILITY_TYPEHASH, signer, spendingCap, poolId, expiry));
         bytes32 digest = _hashTypedDataV4(structHash);
-        // ECDSA first, so a capability the owner's key signed stays valid if
-        // the owner later attaches code to its address. A smart-account owner
-        // falls through to ERC-1271.
-        address owner = pools[poolId].owner;
         // slither-disable-next-line unused-return
-        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, ownerSig);
-        if (
-            !(err == ECDSA.RecoverError.NoError && recovered == owner)
-                && !SignatureChecker.isValidERC1271SignatureNow(owner, digest, ownerSig)
-        ) revert InvalidCapabilitySignature();
+        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, c.r, c.vs);
+        if (err != ECDSA.RecoverError.NoError) {
+            _logReject(log, poolId, signer, RejectReason.InvalidCapabilitySignature);
+            return;
+        }
+        if (recovered != pools[poolId].owner) {
+            uint64 validUntil = issuerValidUntil[poolId][recovered];
+            // slither-disable-next-line incorrect-equality
+            if (validUntil == 0) {
+                _logReject(log, poolId, signer, RejectReason.InvalidCapabilitySignature);
+                return;
+            }
+            // forge-lint: disable-next-line(block-timestamp)
+            if (block.timestamp > validUntil) return;
+        }
         if (spendingCap > a.cap) a.cap = spendingCap;
         if (expiry > a.expiry) a.expiry = expiry;
     }
@@ -663,12 +799,12 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     /// @dev The cumulative-`min` redemption core (ADR 003 § Redemption
     ///      behavior) for the payee `msg.sender`. Returns the USDC `paid`, the
     ///      paid-proportional `bytesPaid`, and the lane's new cumulative, or
-    ///      zeros on a transient-empty voucher that writes no state (an
+    ///      zeros on a voucher that writes no state: a transient-empty one (an
     ///      unregistered signer, an expired capability, a cumulative at or
-    ///      below the watermark, or a drained pool or spent cap). Reverts only
-    ///      on a bad voucher signature or a malformed chain. Touches no pool
-    ///      storage and moves no money.
-    function _applyVoucher(bytes32 poolId, LaneVoucher calldata v, uint64 remaining)
+    ///      below the watermark, or a drained pool or spent cap), or one with a
+    ///      bad signature or a malformed chain, which `_checkClaim` logs as a
+    ///      rejection. Touches no pool storage and moves no money.
+    function _applyVoucher(bytes32 poolId, LaneVoucher calldata v, uint64 remaining, RejectLog memory log)
         internal
         returns (uint64 paid, uint64 bytesPaid, uint64 newCumulative)
     {
@@ -677,9 +813,8 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         Authorization storage a = authorized[poolId][signer];
         if (a.cap == 0 && a.expiry == 0) return (0, 0, 0);
 
-        (uint64 claimed, uint64 claimedBytes, uint256 chunkPrice) = _resolveClaim(v);
-
-        _verifyVoucher(poolId, v, chunkPrice);
+        (bool valid, uint64 claimed, uint64 claimedBytes) = _checkClaim(poolId, v, log);
+        if (!valid) return (0, 0, 0);
 
         // forge-lint: disable-next-line(block-timestamp)
         if (block.timestamp >= a.expiry) return (0, 0, 0);
@@ -703,18 +838,38 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         newCumulative = w.amount;
     }
 
+    /// @dev Resolve the claim `v` authorizes and verify its signature. Returns
+    ///      `valid == false`, with the reason logged, on a malformed chain or a
+    ///      bad signature.
+    function _checkClaim(bytes32 poolId, LaneVoucher calldata v, RejectLog memory log)
+        internal
+        view
+        returns (bool valid, uint64 claimed, uint64 claimedBytes)
+    {
+        bool resolved;
+        RejectReason reason;
+        uint256 chunkPrice;
+        (resolved, reason, claimed, claimedBytes, chunkPrice) = _resolveClaim(v);
+        if (resolved && !_verifyVoucher(poolId, v, chunkPrice)) {
+            (resolved, reason) = (false, RejectReason.InvalidVoucherSignature);
+        }
+        if (!resolved) _logReject(log, poolId, v.signer, reason);
+        valid = resolved;
+    }
+
     /// @dev Resolve a voucher's chain into the claim it authorizes (ADR 003 §
     ///      Hash-chain metering (`PayWord`)): unpack `chainMeter`, walk
     ///      `preimage` forward `chainIndex` times to `chainRoot`, and extend
     ///      the anchor by `chainIndex` chunks. A sealed voucher (zero root,
     ///      zero preimage, zero meter) resolves to exactly `cumulative`.
+    ///      Returns `ok == false` and the `reason` on a malformed chain.
     function _resolveClaim(LaneVoucher calldata v)
         internal
         pure
-        returns (uint64 claimed, uint64 claimedBytes, uint256 chunkPrice)
+        returns (bool ok, RejectReason reason, uint64 claimed, uint64 claimedBytes, uint256 chunkPrice)
     {
         uint256 meter = v.chainMeter;
-        if (meter >> 72 != 0) revert ChainMeterReservedNonZero();
+        if (meter >> 72 != 0) return (false, RejectReason.ChainMeterReservedNonZero, 0, 0, 0);
         chunkPrice = uint256(uint64(meter >> 8));
         uint256 chainIndex = uint256(uint8(meter));
 
@@ -722,23 +877,26 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         for (uint256 i = 0; i < chainIndex; i++) {
             walked = keccak256(abi.encodePacked(walked));
         }
-        if (walked != v.chainRoot) revert BadPreimage();
+        if (walked != v.chainRoot) return (false, RejectReason.BadPreimage, 0, 0, 0);
 
         // Derived from calldata rather than read from a signed `uint64`, so
         // both are bounded here before narrowing.
         uint256 wideClaimed = uint256(v.cumulative) + chainIndex * chunkPrice;
         uint256 wideBytes = uint256(v.bytesDelivered) + chainIndex * CHUNK_BYTES;
-        if (wideClaimed > type(uint64).max || wideBytes > type(uint64).max) revert ClaimOverflow();
+        if (wideClaimed > type(uint64).max || wideBytes > type(uint64).max) {
+            return (false, RejectReason.ClaimOverflow, 0, 0, 0);
+        }
 
+        ok = true;
         claimed = uint64(wideClaimed);
         claimedBytes = uint64(wideBytes);
     }
 
-    /// @dev Verify an EIP-712 `Voucher` signature against `v.signer` with
-    ///      `msg.sender` as the `provider`. A voucher signer is an EOA: the
-    ///      check is a plain `ecrecover` over the compact pair, which keeps
+    /// @dev Whether `v`'s EIP-712 `Voucher` signature recovers to `v.signer`
+    ///      with `msg.sender` as the `provider`. A voucher signer is an EOA:
+    ///      the check is a plain `ecrecover` over the compact pair, which keeps
     ///      lane calldata static and skips an `EXTCODESIZE` per lane.
-    function _verifyVoucher(bytes32 poolId, LaneVoucher calldata v, uint256 chunkPrice) internal view {
+    function _verifyVoucher(bytes32 poolId, LaneVoucher calldata v, uint256 chunkPrice) internal view returns (bool) {
         bytes32 structHash = keccak256(
             abi.encode(
                 VOUCHER_TYPEHASH, poolId, v.signer, msg.sender, v.cumulative, v.bytesDelivered, v.chainRoot, chunkPrice
@@ -747,6 +905,6 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         bytes32 digest = _hashTypedDataV4(structHash);
         // slither-disable-next-line unused-return
         (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, v.r, v.vs);
-        if (err != ECDSA.RecoverError.NoError || recovered != v.signer) revert InvalidVoucherSignature();
+        return err == ECDSA.RecoverError.NoError && recovered == v.signer;
     }
 }

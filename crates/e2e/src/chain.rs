@@ -34,8 +34,8 @@ use decdn_incentive::node_register;
 use decdn_node::chain_events::snapshot::SNAPSHOT_LAG_MARGIN_BLOCKS;
 
 use crate::bindings::{
-    AccessControl, CapacityBond, ContentBlacklist, ContentBlacklistOrigin, Erc20,
-    ManualVettingPolicy, OriginAssignment, PaymentPoolParams, PublisherRegistry, Vetting,
+    CapacityBond, ContentBlacklist, Erc20, ManualVettingPolicy, OriginAssignment,
+    PaymentPoolParams, PublisherRegistry, Vetting,
 };
 
 /// The single chain id every anvil-e2e chain runs on: the one-time protocol
@@ -65,13 +65,6 @@ const DEPLOYER_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// Deliberately NOT account #0 (the forge-script broadcaster, whose nonce the
 /// script advances by ~25 — sharing it desyncs alloy's cached nonce).
 const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
-
-/// Address the fixture grants `EMERGENCY_MULTISIG_ROLE` to, purely so
-/// `registerRegionalBody` has a role-holding comparison side for its
-/// signer-disjointness check. An EOA, so the on-chain `getOwners()` probe finds
-/// nothing enumerable and registration takes ADR 011's off-chain-attestation
-/// path — the realistic bootstrap posture, where no multisig is constituted yet.
-const E2E_EMERGENCY_MULTISIG: Address = Address::new([0xE0; 20]);
 
 /// Deploy default `minBond` (50_000e18 TOKEN).
 const MIN_BOND_WEI: &str = "50000000000000000000000";
@@ -1029,162 +1022,45 @@ impl ChainFixture {
             .erased()
     }
 
-    /// Add `hash` to the GLOBAL blacklist as governance. Impersonates the
-    /// Timelock (which holds `GOVERNANCE_ROLE` after handoff) and blocks until
-    /// mined. Emits `HashBlacklisted(GLOBAL, hash)`.
-    pub async fn add_hash_global(&self, hash: B256) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
-        let raw = self.raw_provider();
-        let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &raw)
-            .addHashGlobal(hash, "e2e-takedown".to_string())
-            .from(self.addrs.timelock)
-            .send()
-            .await
-            .context("addHashGlobal send")?
-            .get_receipt()
-            .await
-            .context("addHashGlobal receipt")?;
-        crate::ensure_mined(&receipt, "addHashGlobal")
-    }
-
-    /// Remove `hash` from the GLOBAL blacklist as governance — the
-    /// `removeHashGlobal` slow path that models an appeal / wrongful-entry
-    /// reversal (ADR 011 § Content Takedown). Impersonates the Timelock (which
-    /// holds `GOVERNANCE_ROLE` after handoff) and blocks until mined. Emits
-    /// `HashRemoved(GLOBAL, hash)`, which the node's blacklist watcher projects by
-    /// lifting the governance deny — the eviction itself stays sticky.
-    pub async fn remove_hash_global(&self, hash: B256) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
-        let raw = self.raw_provider();
-        let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &raw)
-            .removeHashGlobal(hash)
-            .from(self.addrs.timelock)
-            .send()
-            .await
-            .context("removeHashGlobal send")?
-            .get_receipt()
-            .await
-            .context("removeHashGlobal receipt")?;
-        crate::ensure_mined(&receipt, "removeHashGlobal")
-    }
-
-    /// Blacklist (or un-blacklist) an origin operator as governance —
-    /// `ContentBlacklist.setOriginBlacklist` (ADR 011 § Hash Evasion and Origin
-    /// Blacklisting). Impersonates the Timelock (which holds `GOVERNANCE_ROLE`
-    /// after handoff) and blocks until mined. Emits
-    /// `OriginBlacklistUpdated(origin, blacklisted)`, which the node's blacklist
-    /// watcher projects into its origin deny-set + announce-gate bar (#1398).
-    pub async fn set_origin_blacklist(
-        &self,
-        origin: Address,
-        blacklisted: bool,
-    ) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
-        let raw = self.raw_provider();
-        let receipt = ContentBlacklistOrigin::new(self.addrs.content_blacklist, &raw)
-            .setOriginBlacklist(origin, blacklisted)
-            .from(self.addrs.timelock)
-            .send()
-            .await
-            .context("setOriginBlacklist send")?
-            .get_receipt()
-            .await
-            .context("setOriginBlacklist receipt")?;
-        crate::ensure_mined(&receipt, "setOriginBlacklist")
-    }
-
-    /// Read the on-chain `isOriginBlacklisted(origin)` view — the fixture-side
-    /// confirmation that [`Self::set_origin_blacklist`] landed, independent of
-    /// the node's event-tail projection.
-    pub async fn is_origin_blacklisted(&self, origin: Address) -> anyhow::Result<bool> {
-        ContentBlacklistOrigin::new(self.addrs.content_blacklist, &self.admin)
-            .isOriginBlacklisted(origin)
-            .call()
-            .await
-            .context("isOriginBlacklisted")
-    }
-
-    /// `ContentBlacklist.addOperator` / `removeOperator` — the SECOND,
-    /// independent address-level deny list (ADR 011 § Hash Evasion and Origin
-    /// Blacklisting).
-    ///
-    /// Distinct from [`Self::set_origin_blacklist`] and not a convenience
-    /// wrapper over it: `addOperator` writes `isOperatorBlacklisted` and emits
-    /// `OperatorBlacklisted`, never touching `_isOriginBlacklisted` or
-    /// `OriginBlacklistUpdated`. A consumer watching only the origin event
-    /// misses this path entirely — and it is the primary governance route, since
-    /// it also ejects the operator from `CapacityBond`. `OriginAssignment` treats
-    /// the two as a union, so a node must too.
-    pub async fn set_operator_blacklist(
-        &self,
-        operator: Address,
-        blacklisted: bool,
-    ) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
-        let raw = self.raw_provider();
-        let contract = ContentBlacklistOrigin::new(self.addrs.content_blacklist, &raw);
-        // The two calls are distinct builder types, so each arm sends its own
-        // rather than binding one variable.
-        let (receipt, label) = if blacklisted {
-            let r = contract
-                .addOperator(operator)
-                .from(self.addrs.timelock)
-                .send()
-                .await
-                .context("addOperator send")?
-                .get_receipt()
-                .await
-                .context("addOperator receipt")?;
-            (r, "addOperator")
-        } else {
-            let r = contract
-                .removeOperator(operator)
-                .from(self.addrs.timelock)
-                .send()
-                .await
-                .context("removeOperator send")?
-                .get_receipt()
-                .await
-                .context("removeOperator receipt")?;
-            (r, "removeOperator")
-        };
-        crate::ensure_mined(&receipt, label)
-    }
-
-    /// Read the on-chain `isOperatorBlacklisted(operator)` mapping — the
-    /// fixture-side confirmation for [`Self::set_operator_blacklist`], and the
-    /// other half of the union `OriginAssignment` evaluates.
-    pub async fn is_operator_blacklisted(&self, operator: Address) -> anyhow::Result<bool> {
-        ContentBlacklistOrigin::new(self.addrs.content_blacklist, &self.admin)
-            .isOperatorBlacklisted(operator)
-            .call()
-            .await
-            .context("isOperatorBlacklisted")
-    }
-
-    /// Add `hash` to `region`'s blacklist, acting as that region's registered
-    /// body. `region` is the packed key from [`region_key`]. Emits
-    /// `HashBlacklisted(region, hash)`.
-    ///
-    /// A bare `REGIONAL_BODY_ROLE` grant is NOT sufficient authority: ADR 011
-    /// § Regional Governance Bodies scopes a body to exactly one jurisdiction,
-    /// so `addHashRegional` also requires the caller to be the body registered
-    /// for the region it names. This therefore registers a distinct
-    /// region-derived body address (idempotently) and sends from it.
-    pub async fn add_hash_regional(&self, region: B256, hash: B256) -> anyhow::Result<()> {
+    /// List the deny tag of `hash` in `region`, acting as that region's
+    /// registered body (ADR 011 § Regional notice lists). `region` is the packed
+    /// key from [`region_key`]. Registers the body first when the region has
+    /// none, and blocks until mined.
+    pub async fn add_tag(&self, region: B256, hash: B256) -> anyhow::Result<()> {
         let body = self.ensure_regional_body(region).await?;
         self.impersonate(body).await?;
         let raw = self.raw_provider();
+        let tag = B256::new(decdn_protocol::deny_tag(&hash.0));
         let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &raw)
-            .addHashRegional(region, hash, "e2e-takedown".to_string())
+            .addTag(region, tag, keccak256(b"e2e-notice"))
             .from(body)
             .send()
             .await
-            .context("addHashRegional send")?
+            .context("addTag send")?
             .get_receipt()
             .await
-            .context("addHashRegional receipt")?;
-        crate::ensure_mined(&receipt, "addHashRegional")
+            .context("addTag receipt")?;
+        crate::ensure_mined(&receipt, "addTag")
+    }
+
+    /// Remove the deny tag of `hash` from `region`, acting as that region's
+    /// registered body: the wrongful-entry reversal. The node lifts the refusal
+    /// on its next poll; the eviction itself stays sticky.
+    pub async fn remove_tag(&self, region: B256, hash: B256) -> anyhow::Result<()> {
+        let body = self.ensure_regional_body(region).await?;
+        self.impersonate(body).await?;
+        let raw = self.raw_provider();
+        let tag = B256::new(decdn_protocol::deny_tag(&hash.0));
+        let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &raw)
+            .removeTag(region, tag)
+            .from(body)
+            .send()
+            .await
+            .context("removeTag send")?
+            .get_receipt()
+            .await
+            .context("removeTag receipt")?;
+        crate::ensure_mined(&receipt, "removeTag")
     }
 
     /// Register (once) a body for `region` and return its address.
@@ -1194,22 +1070,14 @@ impl ChainFixture {
     /// directions, so reusing a single address across regions would revert on
     /// the second. Idempotent: a second call for the same region returns the
     /// already-registered body rather than re-registering.
-    ///
-    /// `registerRegionalBody` also takes the `EMERGENCY_MULTISIG_ROLE` holder to
-    /// check signer-disjointness against, and verifies it actually holds the
-    /// role, so the fixture grants that role to a fixed address first. Both are
-    /// EOAs, so the on-chain `getOwners()` probe finds nothing enumerable and
-    /// registration takes the ADR's off-chain-attestation path — which is the
-    /// realistic bootstrap posture anyway.
     async fn ensure_regional_body(&self, region: B256) -> anyhow::Result<Address> {
-        let blacklist = ContentBlacklist::new(self.addrs.content_blacklist, &self.admin);
-        let existing = blacklist
-            .getRegionalBody(region)
+        let existing = ContentBlacklist::new(self.addrs.content_blacklist, &self.admin)
+            .regionalBodyOf(region)
             .call()
             .await
-            .context("getRegionalBody")?;
-        if existing.body != Address::ZERO {
-            return Ok(existing.body);
+            .context("regionalBodyOf")?;
+        if existing != Address::ZERO {
+            return Ok(existing);
         }
 
         // Deterministic per-region body address; the low bytes of the region key
@@ -1221,19 +1089,8 @@ impl ChainFixture {
 
         self.impersonate(self.addrs.timelock).await?;
         let provider = self.raw_provider();
-        let grant = AccessControl::new(self.addrs.content_blacklist, &provider)
-            .grantRole(emergency_multisig_role(), E2E_EMERGENCY_MULTISIG)
-            .from(self.addrs.timelock)
-            .send()
-            .await
-            .context("grantRole EMERGENCY_MULTISIG_ROLE send")?
-            .get_receipt()
-            .await
-            .context("grantRole receipt")?;
-        crate::ensure_mined(&grant, "grantRole")?;
-
         let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &provider)
-            .registerRegionalBody(region, body, E2E_EMERGENCY_MULTISIG)
+            .registerRegionalBody(region, body)
             .from(self.addrs.timelock)
             .send()
             .await
@@ -1246,8 +1103,7 @@ impl ChainFixture {
     }
 
     /// Advance chain time by `secs` and mine, so a test can step past a
-    /// contract-side window (e.g. the ADR 011 compliance window before a
-    /// blacklist entry takes effect).
+    /// contract-side window.
     pub async fn advance_time(&self, secs: u64) -> anyhow::Result<()> {
         let _: serde_json::Value = self
             .admin
@@ -1262,38 +1118,9 @@ impl ChainFixture {
         Ok(())
     }
 
-    /// `ContentBlacklist.complianceWindow()` — the ADR 011 grace between an
-    /// entry's `addedAt` and the moment it takes effect. Read rather than
-    /// hardcoded so a governance change to the default cannot silently turn
-    /// these tests into no-ops.
-    pub async fn compliance_window(&self) -> anyhow::Result<u64> {
-        ContentBlacklist::new(self.addrs.content_blacklist, &self.admin)
-            .complianceWindow()
-            .call()
-            .await
-            .context("read complianceWindow")
-    }
-
-    /// `CapacityBond.regionStabilityWindow()` — the ADR 030 region-change cooldown
-    /// (and ripening window), in seconds. Read rather than hardcoded so a
-    /// governance change to the default cannot silently turn a time-advance into
-    /// a no-op.
-    pub async fn region_stability_window(&self) -> anyhow::Result<u64> {
-        let window = CapacityBond::new(self.addrs.capacity_bond, &self.admin)
-            .regionStabilityWindow()
-            .call()
-            .await
-            .context("read regionStabilityWindow")?;
-        u64::try_from(window).context("regionStabilityWindow exceeds u64")
-    }
-
     /// Change an operator's self-attested region via `CapacityBond.updateRegion`
-    /// (ADR 030). Sent by the operator itself. The cooldown (=
-    /// `REGION_STABILITY_WINDOW`) runs from when the current region took effect,
-    /// including registration, so a caller must advance chain time past
-    /// [`Self::region_stability_window`] before the change or the tx reverts
-    /// `RegionCooldownActive`. Used to exercise a scope transition that emits no
-    /// `ContentBlacklist` event.
+    /// (ADR 030). Sent by the operator itself. Moves the notice list the node
+    /// follows without any `ContentBlacklist` write.
     pub async fn update_region(
         &self,
         operator: &PrivateKeySigner,
@@ -2068,17 +1895,11 @@ fn admin_address() -> anyhow::Result<Address> {
 }
 
 /// Pack a region string (ISO 3166-1 alpha-2, or any ≤32-byte label) into the
-/// left-aligned, zero-padded `bytes32` key `ContentBlacklist` and
-/// `RegionScopeLib` use — matching Solidity's `bytes32("literal")`.
+/// left-aligned, zero-padded `bytes32` key `ContentBlacklist` uses — matching
+/// Solidity's `bytes32("literal")` and [`decdn_protocol::region_key`].
 #[must_use]
 pub fn region_key(region: &str) -> B256 {
     B256::right_padding_from(region.as_bytes())
-}
-
-/// `keccak256("EMERGENCY_MULTISIG_ROLE")` — `registerRegionalBody` verifies its
-/// comparison-side address holds this.
-fn emergency_multisig_role() -> B256 {
-    keccak256(b"EMERGENCY_MULTISIG_ROLE")
 }
 
 /// The `contracts.<name>` address the manifest at `path` records.

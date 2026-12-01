@@ -7,7 +7,6 @@ use alloy::signers::local::PrivateKeySigner;
 use decdn_protocol::{DEFAULT_ATTESTATION_TTL_SEC, OriginAttestation};
 
 use super::{AttestationVerifier, RegisteredOperators, sign_attestation};
-use crate::content_deny::ContentDenylist;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOriginSet;
 use crate::dht::staker_set::ConfigStakerSet;
@@ -57,7 +56,6 @@ pub fn verifier() -> AttestationVerifier {
     AttestationVerifier::new(
         Arc::new(SeatedOriginSet::from_seats([(NAMESPACE, ORIGIN.address())])),
         registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
         domain(),
     )
 }

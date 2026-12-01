@@ -645,9 +645,6 @@ fn client_handler_deps(
         decdn_node::handlers::client::PoolRoute::new(deployment_of(&domains.voucher), store),
         rate,
         max_concurrent_streams,
-        // Empty by default; a test needing a populated deny-set overwrites the
-        // `content_deny` field via the `configure` closure of `build_handler_with`.
-        Arc::new(decdn_node::content_deny::ContentDenylist::empty()),
         // No refundable-floor gate in the loopback fixtures: a seeded lane serves
         // from the first voucher regardless of the pool's remaining deposit.
         alloy::primitives::U256::ZERO,

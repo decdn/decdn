@@ -22,10 +22,17 @@ contract PaymentPoolInterfaceFreezeTest is Test {
             p.redeemMany.selector,
             bytes4(
                 keccak256(
-                    "redeemMany((bytes32,(address,uint64,uint64,bytes)[],(address,uint64,uint64,bytes32,bytes32,bytes32,bytes32,uint256)[])[])"
+                    "redeemMany((bytes32,(address,uint64,uint64,bytes32,bytes32)[],(address,uint64,uint64,bytes32,bytes32,bytes32,bytes32,uint256)[])[])"
                 )
             ),
             "redeemMany"
+        );
+        assertEq(p.setIssuer.selector, bytes4(keccak256("setIssuer(bytes32,address)")), "setIssuer");
+        assertEq(p.revokeIssuer.selector, bytes4(keccak256("revokeIssuer(bytes32,address)")), "revokeIssuer");
+        assertEq(p.isIssuer.selector, bytes4(keccak256("isIssuer(bytes32,address)")), "isIssuer");
+        assertEq(p.getIssuers.selector, bytes4(keccak256("getIssuers(bytes32[],address[])")), "getIssuers");
+        assertEq(
+            p.issuerValidUntil.selector, bytes4(keccak256("issuerValidUntil(bytes32,address)")), "issuerValidUntil"
         );
         assertEq(p.closePool.selector, bytes4(keccak256("closePool(bytes32)")), "closePool");
         assertEq(p.reclaim.selector, bytes4(keccak256("reclaim(bytes32)")), "reclaim");

@@ -85,10 +85,6 @@ alloy::sol! {
         function addressToNodeId(address operator) external view returns (bytes32);
         function deregisterNode() external;
         function updateRegion(string newRegion) external;
-        // ADR 030 region-change cooldown / ripening window (seconds). Read so the
-        // scope-transition journey can advance past the cooldown before its
-        // `updateRegion`, rather than hardcoding the 7-day default.
-        function regionStabilityWindow() external view returns (uint256);
         function declareMbps(uint256 mbps) external;
         function bondRequired(uint256 mbps) external view returns (uint256);
         function activeBond(address operator) external view returns (uint256);
@@ -174,37 +170,6 @@ alloy::sol! {
         uint256 nonce;
     }
 
-    /// `ContentBlacklist` origin/operator blacklist writes (ADR 011 § Hash
-    /// Evasion and Origin Blacklisting), absent from the re-exported production
-    /// binding — the watcher only READS the `OriginBlacklistUpdated` /
-    /// `OperatorBlacklisted` events these emit. Bound at the `ContentBlacklist`
-    /// address. `setOriginBlacklist` / `addOperator` are `GOVERNANCE_ROLE`
-    /// (driven under Timelock impersonation, like `addHashGlobal`).
-    ///
-    /// Declaring these here is also the ABI-drift guard for the hand-written
-    /// origin declarations the node watcher decodes (#1398): the origin-blacklist
-    /// journey is the only test that exercises the on-chain write → event →
-    /// watcher path end to end, so a signature drift surfaces here rather than
-    /// silently mis-decoding in production.
-    #[sol(rpc)]
-    contract ContentBlacklistOrigin {
-        function setOriginBlacklist(address origin, bool blacklisted) external;
-        function addOperator(address operator) external;
-        function removeOperator(address operator) external;
-        function isOriginBlacklisted(address origin) external view returns (bool);
-        /// The operator-level deny list, which `addOperator` writes and
-        /// `isOriginBlacklisted` does NOT reflect — the two are independent
-        /// mappings that `OriginAssignment` unions.
-        function isOperatorBlacklisted(address operator) external view returns (bool);
-    }
-
-    /// OpenZeppelin `AccessControl` surface, bound at a governed contract's
-    /// address so the fixture can grant `REGIONAL_BODY_ROLE` (impersonating the
-    /// role admin) for the regional-blacklist journey.
-    #[sol(rpc)]
-    contract AccessControl {
-        function grantRole(bytes32 role, address account) external;
-    }
 
     /// `PaymentPool` construction parameters, read back so a redeployed pool
     /// copies the snapshot pool's economics and wiring (see

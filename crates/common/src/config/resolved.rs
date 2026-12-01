@@ -4,10 +4,8 @@
 //! universal default; `relay_urls` is a (possibly empty) list — empty means
 //! "fall back to the n0 default relays".
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
-use alloy::primitives::Address;
 use decdn_config_types::DeniedHashes;
 
 use crate::cli::common::{LogFormat, LogLevel};
@@ -724,19 +722,17 @@ pub struct ResolvedConfig {
     pub content: ResolvedContent,
 }
 
-/// Resolved local content denylist (ADR 011 §Local Denylist).
-///
-/// Both sets are hot-reloadable: a takedown order with a sub-day deadline must
-/// not require a restart to discharge.
+/// Resolved `[content]` section: the local denylist (ADR 011 §Local Denylist)
+/// and the extra regional notice lists the node follows.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContent {
-    /// Blob hashes refused at the delivery path. A distinct type from
-    /// [`ResolvedCache::pinned_hashes`]'s `PinnedHashes` on purpose — the two
-    /// are both hash sets meaning opposite things, and confusing them would pin
-    /// content the operator was ordered to remove.
+    /// Blob hashes refused at the delivery path. Hot-reloadable: a takedown
+    /// order with a sub-day deadline must not require a restart to discharge.
+    /// A distinct type from [`ResolvedCache::pinned_hashes`]'s `PinnedHashes`
+    /// on purpose — the two are both hash sets meaning opposite things, and
+    /// confusing them would pin content the operator was ordered to remove.
     pub denied_hashes: DeniedHashes,
-    /// Operator addresses whose pools are refused. Unioned with the on-chain
-    /// origin blacklist at the gate, so the wire refusal cannot distinguish a
-    /// local entry from a governance one (ADR 011 §`StreamRequest` Response).
-    pub denied_origins: HashSet<Address>,
+    /// Regions whose notice lists the node follows beyond its own on-chain
+    /// region, sorted and without duplicates. Applied at restart.
+    pub regions: Vec<decdn_protocol::Region>,
 }

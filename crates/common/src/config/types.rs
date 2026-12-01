@@ -1090,10 +1090,12 @@ pub struct ContentConfig {
     /// silently leave content served. Duplicates are de-duplicated, not
     /// rejected — a repeated deny is still a deny.
     pub denied_hashes: Option<Vec<String>>,
-    /// Operator addresses whose payment pools this node refuses to serve.
-    /// `0x`-prefixed hex, checksum-agnostic (any case accepted); the zero
-    /// address is rejected.
-    pub denied_origins: Option<Vec<String>>,
+    /// Regions whose `ContentBlacklist` notice lists this node follows beyond
+    /// the region of its own on-chain `regionHint` (ADR 011 § Regional notice
+    /// lists), for an operator with obligations in several jurisdictions.
+    /// ISO 3166-1 alpha-2 codes, case-insensitive. An invalid code fails
+    /// resolution. Applied at restart.
+    pub regions: Option<Vec<String>>,
 }
 
 #[cfg(test)]

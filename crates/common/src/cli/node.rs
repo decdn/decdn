@@ -218,9 +218,8 @@ pub enum NodeCommand {
     /// a running node's admin RPC, and signs with the operator Ethereum key. The
     /// region is validated as an ISO 3166-1 alpha-2 code CLI-side — the contract
     /// only length-checks and would otherwise store a garbage string. The node
-    /// must be active; the contract's `regionStabilityWindow` cooldown between
-    /// updates is pre-checked and reported before the send. Pass `--dry-run` to
-    /// print the plan (current region, new region, cooldown state) without
+    /// must be active, which is pre-checked and reported before the send. Pass
+    /// `--dry-run` to print the plan (current region, new region) without
     /// submitting.
     UpdateRegion(UpdateRegionArgs),
     /// Unpaid client-side discovery of active nodes via
@@ -892,8 +891,8 @@ pub struct UnbondArgs {
     /// entry. Whether it does is tier-dependent; the command reports it
     /// (`below_floor`) before submitting.
     ///
-    /// For an operator that is NOT in the registered set — ejected, or bonded
-    /// and declared but never registered — this additionally clears the
+    /// For an operator that is NOT in the registered set — displaced by
+    /// `reclaimNodeId`, or bonded and declared but never registered — this additionally clears the
     /// declared tier (`declareMbps(0)`), making it a full exit: nothing is
     /// retained. That is the only route to the bond those operators have, since
     /// `decdn node deregister` requires an active registration. A registered

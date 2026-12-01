@@ -194,6 +194,10 @@ pub fn decdn_protocol::coverage::byte_range_blocks(u64, u64) -> core::ops::range
 pub fn decdn_protocol::coverage::discovery_block_bytes() -> u64
 pub fn decdn_protocol::coverage::num_blocks(u64) -> u32
 pub fn decdn_protocol::coverage::override_discovery_block_bytes_for_test(u64) -> decdn_protocol::coverage::TestBlockSizeGuard
+pub mod decdn_protocol::deny_tag
+pub const decdn_protocol::deny_tag::DENY_TAG_CONTEXT: &str
+pub fn decdn_protocol::deny_tag::deny_tag(&[u8; 32]) -> [u8; 32]
+pub fn decdn_protocol::deny_tag::region_key(decdn_protocol::region::Region) -> [u8; 32]
 pub mod decdn_protocol::dht
 pub enum decdn_protocol::dht::DhtMessage
 pub decdn_protocol::dht::DhtMessage::BatchStore(decdn_protocol::dht::BatchStoreRequest)
@@ -725,6 +729,7 @@ pub const decdn_protocol::APP_ERR_TIMESTAMP_SKEW: u32
 pub const decdn_protocol::BINDING_SIG_LEN: usize
 pub const decdn_protocol::CHUNK_BYTES: u64
 pub const decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC: u32
+pub const decdn_protocol::DENY_TAG_CONTEXT: &str
 pub const decdn_protocol::DISCOVERY_BLOCK_BYTES: u64
 pub const decdn_protocol::EMPTY_ROOT: [u8; 32]
 pub const decdn_protocol::ID_LEN: usize
@@ -756,6 +761,7 @@ impl decdn_protocol::framing::TopLevelEnum for decdn_protocol::dht::DhtMessage
 pub const decdn_protocol::dht::DhtMessage::VARIANT_COUNT: u32
 pub fn decdn_protocol::byte_range_blocks(u64, u64) -> core::ops::range::Range<u64>
 pub fn decdn_protocol::decode_message<M: serde_core::de::DeserializeOwned>(&[u8]) -> core::result::Result<(M, &[u8]), decdn_protocol::framing::FrameError>
+pub fn decdn_protocol::deny_tag(&[u8; 32]) -> [u8; 32]
 pub fn decdn_protocol::discovery_block_bytes() -> u64
 pub fn decdn_protocol::encode_chunk_frame(&[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_protocol::message::MessageValidationError>
 pub fn decdn_protocol::encode_find_value_response(&decdn_protocol::dht::FindValueResponse, core::option::Option<&decdn_protocol::dht::FindValueResponseExt>) -> core::result::Result<alloc::vec::Vec<u8>, postcard::error::Error>
@@ -772,4 +778,5 @@ pub fn decdn_protocol::parse_store_request_ext(&[u8]) -> core::result::Result<de
 pub fn decdn_protocol::parse_stream_request_ext(&[u8]) -> core::result::Result<decdn_protocol::client::StreamRequestExt, postcard::error::Error>
 pub fn decdn_protocol::parse_stream_response_ext(&[u8]) -> core::result::Result<decdn_protocol::client::StreamResponseExt, postcard::error::Error>
 pub async fn decdn_protocol::read_frame<R: tokio::io::async_read::AsyncRead + core::marker::Unpin>(&mut R, u32) -> core::result::Result<alloc::vec::Vec<u8>, decdn_protocol::framing::FrameError>
+pub fn decdn_protocol::region_key(decdn_protocol::region::Region) -> [u8; 32]
 pub async fn decdn_protocol::write_frame<W: tokio::io::async_write::AsyncWrite + core::marker::Unpin>(&mut W, &[u8]) -> core::result::Result<(), decdn_protocol::framing::FrameError>

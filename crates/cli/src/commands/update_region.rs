@@ -4,25 +4,23 @@
 //! An operator who ran `decdn node register` with the wrong `--region`, or whose
 //! node has physically relocated, needs to correct the on-chain `regionHint`
 //! every downstream reader (`getRegisteredNodes`, off-chain DHT locality
-//! ranking, ADR 030 blacklist-scope ripening) keys on. `register` cannot fix it
-//! (a second call reverts `NodeAlreadyRegistered`), and the only other route is a
-//! hand-encoded `cast send … updateRegion(string)`. This command is the
-//! one-command fix: it validates the code as ISO 3166-1 alpha-2, normalizes it,
-//! and submits `CapacityBond.updateRegion` from the operator Ethereum key.
+//! ranking, the regional notice list the node follows) keys on. `register`
+//! cannot fix it (a second call reverts `NodeAlreadyRegistered`), and the only
+//! other route is a hand-encoded `cast send … updateRegion(string)`. This
+//! command is the one-command fix: it validates the code as ISO 3166-1 alpha-2,
+//! normalizes it, and submits `CapacityBond.updateRegion` from the operator
+//! Ethereum key.
 //!
 //! The region is validated CLI-side because the contract only length-checks the
 //! string — an unvalidated code would be stored verbatim and read back as "no
 //! locality information" by every consumer that parses it with
 //! [`Region::parse`]. The value fully REPLACES the on-chain `regionHint`.
 //!
-//! Like `decdn node update-multiaddrs`, the contract's guardrails are read and
-//! checked before the send so they surface as named errors rather than a bare
-//! `execution reverted`: `NodeNotActive` (the operator must be registered) and
-//! the `regionStabilityWindow` cooldown between updates (`RegionCooldownActive`).
-//! The cooldown is compared against the head block timestamp — the same clock the
-//! contract uses — so the pre-check and the on-chain check agree. (The
-//! `MAX_REGION_HINT_BYTES` length ceiling needs no pre-check: a validated
-//! two-letter code never nears it.)
+//! The contract's one state guardrail, `NodeNotActive` (the operator must be
+//! registered), is read and checked before the send so it surfaces as a named
+//! error rather than a bare `execution reverted`. (The `MAX_REGION_HINT_BYTES`
+//! length ceiling needs no pre-check: a validated two-letter code never nears
+//! it.)
 
 use std::io;
 use std::path::Path;
@@ -65,9 +63,7 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
         return Ok(());
     }
 
-    // Pre-flight rather than a bare revert: name which guardrail would trip and
-    // report its exact chain-read bound. The check order mirrors the contract's
-    // (active → cooldown) so the first failing gate is the one reported.
+    // Pre-flight rather than a bare revert: name the guardrail that would trip.
     ensure_submittable(&plan)?;
 
     // Caller-owned slot (#1355): from the send onward the transaction is
@@ -77,7 +73,7 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
     let result = chain_ctx::send(
         bond.updateRegion(new_region),
         "updateRegion",
-        Some("the node must be active and the region-stability cooldown must have elapsed"),
+        Some("the node must be active"),
         &mut tx,
     )
     .await;
@@ -89,7 +85,7 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
     result.map(|_| ())
 }
 
-/// What `updateRegion` will attest and the guardrails it must clear, read from
+/// What `updateRegion` will attest and the guardrail it must clear, read from
 /// the chain before anything is sent. Owned so [`write_plan`] and
 /// [`ensure_submittable`] are testable without a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,60 +105,30 @@ pub(crate) struct Plan {
     pub(crate) current_region: String,
     /// The normalized ISO 3166-1 alpha-2 code being attested.
     pub(crate) new_region: String,
-    /// `regionLastChanged` timestamp (unix seconds); stamped at registration and
-    /// on every change, so `0` only for a never-registered operator.
-    pub(crate) last_changed: u64,
-    /// Governable `regionStabilityWindow` (seconds) between updates.
-    pub(crate) stability_window_secs: u64,
-    /// Earliest timestamp a new update is accepted: `last_changed +
-    /// stability_window_secs`.
-    pub(crate) ready_at: u64,
-    /// Head block timestamp — the clock the contract compares `ready_at`
-    /// against, read here so the pre-check and the on-chain check agree.
-    pub(crate) head_timestamp: u64,
 }
 
-/// Read the operator's registry state and region-attestation state, plus the
-/// head block timestamp the cooldown is measured against.
+/// Read the operator's registry state and current region.
 async fn build_plan<P: Provider + Clone>(
     bond: &CapacityBond::CapacityBondInstance<P>,
     operator: Address,
     capacity_bond: Address,
     new_region: String,
 ) -> anyhow::Result<Plan> {
-    let ctx = |what: &str| format!("failed to read {what} from CapacityBond at {capacity_bond}");
-
     let info = bond
         .getNodeByAddress(operator)
         .call()
         .await
-        .with_context(|| ctx("getNodeByAddress"))?;
-    let scope = bond
-        .regionScopeData(operator)
-        .call()
-        .await
-        .with_context(|| ctx("regionScopeData"))?;
-    let head_timestamp = chain_ctx::head_timestamp(bond.provider()).await?;
-
-    // Saturating rather than `try_into`: the stability window is a governance
-    // parameter bounded far below `u64::MAX`, so a value past `u64` is
-    // unreachable — and failing the whole command on an unreachable read would be
-    // worse than clamping.
-    let stability_window_secs: u64 = scope.regionStabilityWindow.saturating_to();
-    let last_changed = scope.regionLastChanged;
-    let ready_at = last_changed.saturating_add(stability_window_secs);
+        .with_context(|| {
+            format!("failed to read getNodeByAddress from CapacityBond at {capacity_bond}")
+        })?;
 
     Ok(Plan {
         capacity_bond,
         operator,
         node_id: info.nodeId,
         active: info.active,
-        current_region: scope.regionHint,
+        current_region: info.regionHint,
         new_region,
-        last_changed,
-        stability_window_secs,
-        ready_at,
-        head_timestamp,
     })
 }
 
@@ -179,31 +145,17 @@ pub(crate) fn validate_region(raw: &str) -> anyhow::Result<Region> {
     })
 }
 
-/// Refuse a run the contract would revert, naming the guardrail and its exact
-/// bound. Split from `run` so every branch is testable without a chain. The order
-/// matches the contract's active → cooldown gates. (The `RegionHintTooLong`
-/// length ceiling is not checked here: [`validate_region`] guarantees a two-byte
-/// code, which never exceeds the ceiling.)
+/// Refuse a run the contract would revert, naming the guardrail. Split from
+/// `run` so it is testable without a chain. (The `RegionHintTooLong` length
+/// ceiling is not checked here: [`validate_region`] guarantees a two-byte code,
+/// which never exceeds the ceiling.)
 pub(crate) fn ensure_submittable(plan: &Plan) -> anyhow::Result<()> {
     anyhow::ensure!(
         plan.active,
         "this operator is not in the active node set — `updateRegion` would revert \
-         NodeNotActive. A registered node re-enters with `decdn node register`. An ejected \
-         operator cannot register (it would revert too) and instead exits the bond with \
+         NodeNotActive. Re-enter with `decdn node register`, or exit the bond with \
          `decdn node unbond --all`."
     );
-    if plan.head_timestamp < plan.ready_at {
-        let wait = plan.ready_at.saturating_sub(plan.head_timestamp);
-        anyhow::bail!(
-            "the region-stability cooldown is active — `updateRegion` would revert \
-             RegionCooldownActive. The region last changed at {} (unix); the next change is \
-             accepted at {} (unix), ~{} s from the current head at {}.",
-            plan.last_changed,
-            plan.ready_at,
-            wait,
-            plan.head_timestamp,
-        );
-    }
     Ok(())
 }
 
@@ -231,10 +183,6 @@ pub(crate) fn write_plan(
             "active": p.active,
             "current_region": p.current_region,
             "new_region": p.new_region,
-            "last_changed": p.last_changed,
-            "stability_window_secs": p.stability_window_secs,
-            "ready_at": p.ready_at,
-            "head_timestamp": p.head_timestamp,
             "update_tx": tx_hex,
         });
         return writeln!(w, "{value}");
@@ -252,10 +200,6 @@ pub(crate) fn write_plan(
     };
     writeln!(w, "current_region={current}")?;
     writeln!(w, "new_region={}", p.new_region)?;
-    writeln!(w, "last_changed={}", p.last_changed)?;
-    writeln!(w, "stability_window_secs={}", p.stability_window_secs)?;
-    writeln!(w, "ready_at={}", p.ready_at)?;
-    writeln!(w, "head_timestamp={}", p.head_timestamp)?;
     match tx_hex {
         Some(h) => writeln!(w, "update_tx={h}")?,
         None => writeln!(w, "update_tx=skipped")?,

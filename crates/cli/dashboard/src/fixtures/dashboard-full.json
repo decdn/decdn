@@ -261,7 +261,7 @@
         "republish": {
           "scheduled_records": 1204
         },
-        "chain_denied_origins": 0,
+        "chain_deny_tags": 0,
         "operator_address": "0xB2B2b2b2B2b2b2b2B2b2b2b2b2b2B2b2b2B2b2B2",
         "pull_through": {
           "enabled": true,

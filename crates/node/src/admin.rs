@@ -148,10 +148,6 @@ pub struct AdminState {
     /// `AdminState` cannot confirm registration, and the optimistic answer would
     /// tell an operator their node is registered when nothing checked.
     staker_set: Option<Arc<dyn crate::dht::staker_set::StakerSet>>,
-    /// The live content denylist, attached via [`AdminState::with_denylist`].
-    /// `None` (unit tests that don't wire it) reports `chain_denied_origins:
-    /// 0` — an unwired `AdminState` has no chain-origin deny-set to count.
-    denylist: Option<Arc<crate::content_deny::ContentDenylist>>,
     /// The operator Ethereum address this node runs under, attached via
     /// [`AdminState::with_operator_address`]. Sampled once at bring-up from the
     /// loaded eth keystore — the same value the node-id binding check derives —
@@ -457,7 +453,6 @@ impl AdminState {
             binding: BindingReport::unknown(),
             warming: None,
             staker_set: None,
-            denylist: None,
             operator_address: None,
         }
     }
@@ -565,17 +560,6 @@ impl AdminState {
         warming: Arc<crate::warming_allowance::WarmingAllowance>,
     ) -> Self {
         self.warming = Some(warming);
-        self
-    }
-
-    /// Attach the live content denylist so `admin_v1_status` can report the
-    /// current on-chain origin deny-set size (`chain_denied_origins`). The
-    /// production runtime calls this once after `new` with the SAME `Arc` the
-    /// client handler and blacklist watcher hold; without it, `status`
-    /// reports `0`.
-    #[must_use]
-    pub fn with_denylist(mut self, denylist: Arc<crate::content_deny::ContentDenylist>) -> Self {
-        self.denylist = Some(denylist);
         self
     }
 
@@ -851,9 +835,8 @@ impl AdminRpcServer for AdminRpcImpl {
             republish: RepublishHealth {
                 scheduled_records: u64::try_from(dht.republish.len()).unwrap_or(u64::MAX),
             },
-            chain_denied_origins: self.state.denylist.as_ref().map_or(0, |d| {
-                u64::try_from(d.chain_origin_count()).unwrap_or(u64::MAX)
-            }),
+            chain_deny_tags: u64::try_from(self.state.cache.chain_deny_tag_count())
+                .unwrap_or(u64::MAX),
             // `Address`'s `Display` is the EIP-55 mixed-case checksum, the same
             // rendering the lane snapshots use. Sampled once at bring-up (no
             // chain read here); `None` when no operator was wired in.

@@ -605,7 +605,7 @@ where
     /// [`PoolFunds::Gone`] unless a run of this command saw it live
     /// ([`UnconfirmedEscrows::saw_live`]), and the step replaces it under the
     /// run's `topUp` lock ([`Self::replace_unknown`]). Such a pool is a stored row that this
-    /// deployment never opened, and a `topUp` on it reverts `NotPoolOwner`, so
+    /// deployment never opened, and a `topUp` on it reverts `PoolNotOpen`, so
     /// the step opens a replacement. A pool a run saw live reads so only on a
     /// lagging RPC. It keeps the run's view, because a replacement would
     /// escrow a second deposit beside it.

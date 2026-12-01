@@ -264,7 +264,7 @@ const NODE_STATUS: Keys<StatusResponse> = {
   known_stakers: true,
   record_store: true,
   republish: true,
-  chain_denied_origins: true,
+  chain_deny_tags: true,
   operator_address: true,
   pull_through: true,
 };

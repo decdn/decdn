@@ -30,19 +30,21 @@
 //!   `getWatermark`, one read per triple in input order),
 //!   `ownerPoolNonce(owner)` (next
 //!   nonce used to derive a pool id), `getPools(owner, offset, limit)` (page
-//!   of an owner's pool ids), and `pending(operator)` (the operator's unswept
-//!   protocol share and the served bytes that ride with it);
+//!   of an owner's pool ids), `pending(operator)` (the operator's unswept
+//!   protocol share and the served bytes that ride with it), and the issuer
+//!   reads `issuerValidUntil(poolId, issuer)`, `isIssuer(poolId, issuer)` and
+//!   their batch companion `getIssuers(poolIds, issuers)`;
 //! - owner writes: `openPool` (escrow a deposit and derive a fresh
-//!   `poolId`), `topUp` (add funds to an open pool), `closePool` (start the
-//!   grace-window close — `redeem` stays callable until the dispute
-//!   deadline), and `reclaim` (callable by anyone once the window elapses;
-//!   refunds the owner's residual and closes the pool);
-//! - redeemer (node) writes: `redeem` (pay a single `(signer, provider)`
-//!   lane against a monotone cumulative voucher, optionally registering the
-//!   signer's capability in the same call) and `redeemMany` (register a
-//!   batch of capabilities, then redeem a batch of vouchers, in one
-//!   transaction — the node's redeem sweep collapses a tick's redemptions
-//!   into one tx), and `sweep(operators)` (anyone may send the pending
+//!   `poolId`), `setIssuer` / `revokeIssuer` (name or retire a key that may
+//!   sign capabilities), `closePool` (start the grace-window close —
+//!   redemption stays callable until the dispute deadline);
+//! - open writes: `topUp` (anyone may add funds to an open pool) and
+//!   `reclaim` (anyone may call it once the window elapses; it refunds the
+//!   owner's residual and closes the pool);
+//! - redeemer (node) writes: `redeemMany` (register a batch of
+//!   capabilities, then redeem a batch of vouchers, in one transaction — the
+//!   node's redeem sweep collapses a tick's redemptions into one tx), and
+//!   `sweep(operators)` (anyone may send the pending
 //!   protocol shares of up to `MAX_SWEEP_BATCH()` operators over CCTP to the
 //!   governance chain's `CctpSweepReceiver` in one transfer once the batch
 //!   total reaches `minSweep`);
@@ -55,11 +57,10 @@
 //!   governance chain) and `SweepSent` (one per batch: its total and fee).
 //!
 //! The capability/voucher EIP-712 domain (name `"PaymentPool"`, version
-//! `"1"`) lives in [`crate::voucher`]; the `capability` argument to `redeem`
-//! is the ABI-encoded `(spendingCap, expiry, ownerSig)` tuple carrying the
-//! owner's EIP-712 `Capability` signature, and `voucherSig` is the signer's
-//! EIP-712 `Voucher` signature over `{poolId, signer, provider, cumulative,
-//! bytesDelivered}`.
+//! `"1"`) lives in [`crate::voucher`]. A `CapabilityReg` carries the EIP-712
+//! `Capability` signature of the pool owner or an issuer, and a `LaneVoucher`
+//! the signer's EIP-712 `Voucher` signature; both are ECDSA-only EIP-2098
+//! compact pairs `(r, vs)`.
 
 // The `sol!`-generated bindings include macro-emitted code that uses
 // patterns workspace clippy denies (raw indexing into ABI fixed-size byte
@@ -121,22 +122,26 @@ mod sol_types {
                 uint64 bytesDelivered;
             }
 
-            /// One signer registration inside a pool's batch: the owner's
-            /// EIP-712 `Capability` signature and the limits it authorizes.
-            /// The pool is the enclosing `PoolBatch`. Field order is part of
-            /// the ABI tuple; do not rearrange.
+            /// One signer registration inside a pool's batch: the EIP-712
+            /// `Capability` signature of the pool owner or one of its
+            /// issuers, and the limits it authorizes. The pool is the
+            /// enclosing `PoolBatch`. The signature is the EIP-2098 compact
+            /// pair `(r, vs)`, which makes this struct static: 5 words, 160
+            /// calldata bytes. Field order is part of the ABI tuple; do not
+            /// rearrange.
             struct CapabilityReg {
                 address signer;
                 uint64 spendingCap;
                 uint64 expiry;
-                bytes ownerSig;
+                bytes32 r;
+                bytes32 vs;
             }
 
             /// One lane's voucher inside a pool's batch. Names neither its
             /// pool (the enclosing `PoolBatch` does) nor its payee: the
             /// contract redeems for `msg.sender` and rebuilds the EIP-712
-            /// hash with it, so a voucher signed for another node fails as
-            /// `InvalidVoucherSignature`. The signature is the EIP-2098
+            /// hash with it, so a voucher signed for another node is
+            /// rejected as `InvalidVoucherSignature`. The signature is the EIP-2098
             /// compact pair `(r, vs)`, which makes this struct *static*: an
             /// array of it carries no per-element offset, no length word and
             /// no padding. A voucher signer must therefore be an EOA — the
@@ -286,6 +291,22 @@ mod sol_types {
                 view
                 returns (bytes32[] memory);
 
+            /// The last second `issuer` may sign capabilities for `poolId`:
+            /// `type(uint64).max` while active, `0` if never set, and the
+            /// revocation time plus `disputeWindow` once revoked.
+            function issuerValidUntil(bytes32 poolId, address issuer) external view returns (uint64);
+
+            /// Whether `issuer` may sign capabilities for `poolId` now.
+            function isIssuer(bytes32 poolId, address issuer) external view returns (bool);
+
+            /// Batch companion to `issuerValidUntil`: one read per
+            /// `(poolIds[i], issuers[i])` pair, in input order. Reverts on a
+            /// length mismatch. A node's admission reads of unseen issuers go
+            /// out in one call.
+            function getIssuers(bytes32[] calldata poolIds, address[] calldata issuers)
+                external
+                view
+                returns (uint64[] memory);
 
             // -----------------------------------------------------------------
             // Write functions (owner path)
@@ -296,8 +317,17 @@ mod sol_types {
             /// provider and no signer — a pool is bound to no payee at open.
             function openPool(uint64 deposit) external returns (bytes32 poolId);
 
-            /// Owner-only: add `additionalDeposit` USDC to an open pool.
+            /// Add `additionalDeposit` USDC to an open pool. Open to any
+            /// caller: `reclaim` refunds the unspent rest to the owner.
             function topUp(bytes32 poolId, uint64 additionalDeposit) external;
+
+            /// Owner-only: make `issuer` an active capability signer for
+            /// `poolId`.
+            function setIssuer(bytes32 poolId, address issuer) external;
+
+            /// Owner-only: revoke an active issuer. Its capabilities stay
+            /// registrable for `disputeWindow`.
+            function revokeIssuer(bytes32 poolId, address issuer) external;
 
             /// Owner-only: start the grace-window close on `poolId`. Moves
             /// no funds — redemption stays callable until `disputeDeadline`.
@@ -320,7 +350,11 @@ mod sol_types {
             /// signer's remaining cap and the pool's remaining deposit; a
             /// transient-empty voucher (already-registered signer, expired
             /// capability, stale cumulative, or a drained lane/cap) is
-            /// skipped rather than reverting. Grouping by pool is what makes
+            /// skipped rather than reverting. A claim that is caller error (a
+            /// closed pool's group, a bad capability owner signature, a bad
+            /// voucher signature or a malformed chain) is skipped too and
+            /// reported in one `ClaimsRejected`, so one bad claim never
+            /// blocks the rest of the batch. Grouping by pool is what makes
             /// the pool's status gate and its `totalRedeemed` write happen
             /// once per group instead of once per lane. Every voucher is
             /// redeemed for `msg.sender`: `operatorBps` of the total pays the
@@ -355,7 +389,14 @@ mod sol_types {
             /// An owner opened a pool.
             event PoolOpened(bytes32 indexed poolId, address indexed owner, uint256 deposit);
 
-            /// An owner topped up an open pool. The watcher updates the
+            /// The owner made `issuer` an active capability signer.
+            event IssuerSet(bytes32 indexed poolId, address indexed issuer);
+
+            /// The owner revoked `issuer`; its capabilities stay registrable
+            /// until `validUntil`.
+            event IssuerRevoked(bytes32 indexed poolId, address indexed issuer, uint64 validUntil);
+
+            /// A caller topped up an open pool. The watcher updates the
             /// tracked deposit to `newDeposit` so a redeemer's `paid <=
             /// remaining deposit` bound accepts post-top-up redemptions
             /// instead of rejecting them against a stale deposit.
@@ -380,6 +421,34 @@ mod sol_types {
             /// once for the group rather than once per lane is what keeps
             /// the log base and its topics off the per-lane cost.
             event PoolRedeemed(bytes32 indexed poolId, address indexed provider, LaneSettled[] lanes);
+
+            /// Why `redeemMany` skipped a claim as caller error. Variant
+            /// order is part of the ABI; do not rearrange.
+            enum RejectReason {
+                PoolClosed,
+                InvalidCapabilitySignature,
+                InvalidVoucherSignature,
+                BadPreimage,
+                ChainMeterReservedNonZero,
+                ClaimOverflow
+            }
+
+            /// One claim inside a `ClaimsRejected`. `signer` is the
+            /// capability or voucher signer, and zero for `PoolClosed`, which
+            /// skips the whole pool group. Field order is part of the ABI
+            /// tuple; do not rearrange.
+            struct Rejected {
+                bytes32 poolId;
+                address signer;
+                RejectReason reason;
+            }
+
+            /// `redeemMany` skipped `items` as caller error: a closed pool's
+            /// group, a capability with a bad owner signature, or a voucher
+            /// with a bad signature or a malformed chain. A skipped claim
+            /// writes no state, and the rest of the batch still pays. At most
+            /// one per call, in input order.
+            event ClaimsRejected(address indexed provider, Rejected[] items);
 
             /// The owner started the grace-window close on `poolId`.
             /// `redeem` stays callable until `disputeDeadline`.

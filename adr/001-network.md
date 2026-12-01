@@ -40,7 +40,7 @@ iroh also runs its built-in discovery. Each node publishes a signed pkarr record
 
 iroh races all paths to the peer. A peer with a reachable address connects directly, with no relay. The relay path stays as the fallback for a peer behind NAT. A self-attested address never gates a dial: it is one path among several, so a stale or wrong address loses the race but never fails the connection.
 
-The active set is the sole membership source. A node checks it before it initiates a paid pull (see Content Discovery), and the `cdn/dht/v1` STORE path admits records only from an active-bonded `NodeId` ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). A `NodeDeregistered` or `NodeAutoEjected` event removes the peer from the local view in the same handler that updates the cached active set.
+The active set is the sole membership source. A node checks it before it initiates a paid pull (see Content Discovery), and the `cdn/dht/v1` STORE path admits records only from an active-bonded `NodeId` ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). A `NodeDeregistered` event removes the peer from the local view in the same handler that updates the cached active set.
 
 ### Node Region Metadata
 

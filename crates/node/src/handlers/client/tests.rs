@@ -300,7 +300,6 @@ async fn handler_for_tests_with(
         ),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         pool_min_remaining_deposit,
         always_admit_shed(),
     );
@@ -730,7 +729,6 @@ fn takedown_reject_reasons_are_declined() {
     for reason in [
         ServeRejectReason::HashDenied,
         ServeRejectReason::ChainHashDenied,
-        ServeRejectReason::OriginDenied,
         ServeRejectReason::Withdrawn,
         ServeRejectReason::InternalError,
         ServeRejectReason::BlobTooLarge,
@@ -795,8 +793,8 @@ async fn lane_owner_sig(handler: &ClientHandler, key: &LaneKey) -> Option<[u8; 6
 }
 
 /// Capability intake outside the funding gates: verify `capability` against
-/// `pool_owner`, then register the lane it authorizes.
-fn intake(
+/// `pool_owner` and the route's issuers, then register the lane it authorizes.
+async fn intake(
     handler: &ClientHandler,
     deployment: Deployment,
     pool_id: B256,
@@ -804,8 +802,9 @@ fn intake(
     pool_owner: Address,
     capability: &decdn_protocol::client::WireCapability,
 ) {
-    if let Some(lane) =
-        handler.verify_capability(deployment, pool_id, signer, pool_owner, capability)
+    if let Some(lane) = handler
+        .verify_capability(deployment, pool_id, signer, pool_owner, capability)
+        .await
     {
         handler.register_grant(deployment, lane);
     }
@@ -862,7 +861,6 @@ async fn handler_with_capability_intake(
         ),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         U256::ZERO,
         always_admit_shed(),
     );
@@ -943,7 +941,6 @@ async fn handler_with_deps(
         ),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         U256::ZERO,
         always_admit_shed(),
     );
@@ -1034,7 +1031,8 @@ async fn intake_rejects_wrong_owner_capability() {
         signer,
         owner.address(),
         &bad,
-    );
+    )
+    .await;
     assert!(
         !handler.lanes.contains_key(&tid(lane_key)),
         "a forged-owner capability must not register a lane"
@@ -1056,7 +1054,8 @@ async fn intake_rejects_wrong_owner_capability() {
         signer,
         owner.address(),
         &good,
-    );
+    )
+    .await;
     assert!(
         handler.lanes.contains_key(&tid(lane_key)),
         "a correct-owner capability registers its lane so vouchers can be served"
@@ -1066,6 +1065,79 @@ async fn intake_rejects_wrong_owner_capability() {
         Some(expected_sig),
         "the verified owner signature is captured on the lane record for the redeemer"
     );
+}
+
+/// A pool view with a fixed owner and one issuer valid through `valid_until`.
+#[derive(Debug)]
+struct IssuerPoolView {
+    owner: Address,
+    issuer: Address,
+    valid_until: Option<u64>,
+}
+
+#[async_trait::async_trait]
+impl crate::pool_view::PoolView for IssuerPoolView {
+    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }.status(pool_id).await
+    }
+
+    async fn issuer_valid_until(&self, _pool_id: B256, issuer: Address) -> Option<u64> {
+        if issuer == self.issuer {
+            self.valid_until
+        } else {
+            Some(0)
+        }
+    }
+}
+
+/// Capability intake accepts a grant signed by an issuer the pool view
+/// confirms, through a revoked issuer's deadline, and drops it past that
+/// deadline or when the issuer read faults.
+#[tokio::test]
+async fn intake_accepts_a_live_issuer_capability() {
+    let owner = Address::repeat_byte(0x0A);
+    let issuer = PrivateKeySigner::random();
+    let pool_id = B256::repeat_byte(0x78);
+    let signer = Address::repeat_byte(0x12);
+    let domain = TEST_DEPLOYMENT.voucher_domain();
+    let grant = Capability {
+        signer,
+        spending_cap: 1_000_000,
+        pool_id,
+        expiry: 1_900_000_000,
+    }
+    .sign(&issuer, &domain)
+    .expect("sign capability");
+    let wire = decdn_protocol::client::WireCapability {
+        spending_cap: grant.capability.spending_cap,
+        expiry: grant.capability.expiry,
+        owner_signature: grant.signature.as_bytes().to_vec(),
+    };
+    let now = crate::coarse_clock::CoarseClock::new().unix_seconds();
+
+    for (valid_until, accepted) in [
+        (Some(u64::MAX), true),
+        (Some(now + 3_600), true),
+        (Some(now.saturating_sub(3_600)), false),
+        (Some(0), false),
+        (None, false),
+    ] {
+        let metrics = Arc::new(Metrics::new());
+        let view = Arc::new(IssuerPoolView {
+            owner,
+            issuer: issuer.address(),
+            valid_until,
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
+        let lane = handler
+            .verify_capability(TEST_DEPLOYMENT, pool_id, signer, owner, &wire)
+            .await;
+        assert_eq!(
+            lane.is_some(),
+            accepted,
+            "issuer valid until {valid_until:?} at {now}"
+        );
+    }
 }
 
 /// The funding gates of a capability-carrying request from `signer` on
@@ -1411,7 +1483,8 @@ async fn assert_intake_drop(
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
 
     let lane_key = LaneKey {
         pool_id,
@@ -1533,7 +1606,8 @@ async fn intake_counts_a_lane_store_failure() {
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
 
     let lane_key = LaneKey {
         pool_id,
@@ -1609,7 +1683,8 @@ async fn intake_stores_a_raw_parity_owner_signature_canonicalized() {
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
 
     let lane_key = LaneKey {
         pool_id,
@@ -1735,7 +1810,8 @@ async fn high_s_capability_is_dropped_and_cached_as_invalid() {
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
     intake(
         &handler,
         TEST_DEPLOYMENT,
@@ -1743,7 +1819,8 @@ async fn high_s_capability_is_dropped_and_cached_as_invalid() {
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
 
     assert!(
         !handler.lanes.contains_key(&tid(lane_key)),
@@ -1808,7 +1885,8 @@ async fn repeat_capability_send_hits_verify_cache_and_keeps_the_genuine_material
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
     intake(
         &handler,
         TEST_DEPLOYMENT,
@@ -1816,7 +1894,8 @@ async fn repeat_capability_send_hits_verify_cache_and_keeps_the_genuine_material
         signer,
         owner.address(),
         &wire,
-    );
+    )
+    .await;
     let cache_len = handler
         .capability_verify_cache
         .lock()
@@ -1859,7 +1938,8 @@ async fn repeat_capability_send_hits_verify_cache_and_keeps_the_genuine_material
         signer,
         owner.address(),
         &forged_wire,
-    );
+    )
+    .await;
     assert_eq!(
         handler
             .capability_verify_cache
@@ -2466,7 +2546,6 @@ async fn sign_served_carries_the_live_attestation_or_refuses_unattested() -> any
 /// namespace 9 attestation (#3038).
 #[tokio::test]
 async fn a_suspended_namespace_serves_under_another_namespaces_attestation() -> anyhow::Result<()> {
-    use crate::content_deny::ContentDenylist;
     use crate::dht::attestation::sign_attestation;
     use crate::dht::attestation::test_support::{ORIGIN, domain, registered};
     use crate::dht::seated_origins::SeatedOriginSet;
@@ -2479,7 +2558,6 @@ async fn a_suspended_namespace_serves_under_another_namespaces_attestation() -> 
     let verifier = crate::dht::AttestationVerifier::new(
         Arc::clone(&seats) as Arc<dyn crate::dht::seated_origins::SeatedOrigins>,
         registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
         domain(),
     );
     let metrics = Arc::new(Metrics::new());

@@ -182,13 +182,14 @@ impl ClientHandler {
         }
 
         // Capability intake (ADR 003 § Capability delegation): a capability
-        // whose owner signature verifies against the pool owner authorizes a
-        // lane. It runs only with a confirmed pool, so the owner is known. The
-        // grant registers its lane only after the closing and expiry gates
-        // below, so a refused request leaves no lane behind.
+        // signed by the pool owner or one of its issuers authorizes a lane. It
+        // runs only with a confirmed pool, so the owner is known. The grant
+        // registers its lane only after the closing and expiry gates below, so
+        // a refused request leaves no lane behind.
         let grant = match (verified_client, ext.capability.as_ref(), pool_status) {
             (Some(signer), Some(capability), Some(status)) => {
                 self.verify_capability(deployment, pool_id, signer, status.owner, capability)
+                    .await
             }
             _ => None,
         };
@@ -209,17 +210,6 @@ impl ClientHandler {
             if let Some(reason) = super::dispatch::signer_refusal(auth, floor_micro, now) {
                 return Err(reason);
             }
-        }
-
-        // ADR 011 § On Blacklist Event: refuse a pool whose funder
-        // (`getPool.owner`) is on the local `denied_origins` or the on-chain
-        // origin blacklist. Spend authority is a signer question and compliance
-        // a funder question, so a clean delegate signer does not launder a
-        // blacklisted funder.
-        if let Some(status) = pool_status
-            && self.content_deny.is_origin_denied(&status.owner)
-        {
-            return Err(ServeRejectReason::OriginDenied);
         }
 
         // A `Closing` pool takes no top-up, and its redemption ends at the
@@ -361,13 +351,7 @@ impl ClientHandler {
             );
             return Err(ServeRejectReason::InsufficientDeposit);
         }
-        let guards = self
-            .send_guards(
-                &lane,
-                funding.pool_status.map(|s| s.owner),
-                adm.req.namespace_id,
-            )
-            .await;
+        let guards = self.send_guards(&lane, adm.req.namespace_id).await;
         Ok(Admitted {
             lane_key,
             lane,

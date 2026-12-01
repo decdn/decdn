@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { SunsettingPausable } from "./SunsettingPausable.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -9,9 +9,7 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 
 import { ICapacityBond } from "./interfaces/ICapacityBond.sol";
-import { ICapacityBondEjector } from "./interfaces/ICapacityBondEjector.sol";
 import { ICapacityBondEpoch } from "./interfaces/ICapacityBondEpoch.sol";
-import { ICapacityBondRegionView } from "./interfaces/ICapacityBondRegionView.sol";
 import { IEd25519Verifier } from "./interfaces/IEd25519Verifier.sol";
 import { BondMath } from "./BondMath.sol";
 import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
@@ -28,8 +26,8 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 /// @dev    The bond / unbond / node-registry primitives, plus:
 ///           - `firstBondedAt[op]`  — tenure start, stamped at entry and reset by
 ///                                    an `unbond` below the floor (ADR 036)
-///           - `regionPrev[op]` + `regionLastChanged[op]` + `updateRegion`
-///                                    (ADR 030 § Node Region Self-Attestation)
+///           - `regionHint` + `updateRegion` (ADR 030 § Node Region
+///                                    Self-Attestation)
 ///           - `declaredMbps[op]`   — operator-asserted capacity (ADR 026
 ///                                    § Capacity-bond curve), set via
 ///                                    `declareMbps` within the governable
@@ -39,23 +37,13 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 ///                                    `declareMbps` / `unbond` /
 ///                                    `registerNode`, with `k`/`α`
 ///                                    governance-tunable via `setK` / `setAlpha`
-contract CapacityBond is
-    ICapacityBond,
-    ICapacityBondEjector,
-    ICapacityBondEpoch,
-    ICapacityBondRegionView,
-    AccessControl,
-    ReentrancyGuard,
-    SunsettingPausable
-{
+contract CapacityBond is ICapacityBond, ICapacityBondEpoch, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
 
     // -----------------------------------------------------------------
     // Roles
     // -----------------------------------------------------------------
 
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
-    bytes32 public constant BLACKLIST_ROLE = keccak256("BLACKLIST_ROLE");
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
 
     // -----------------------------------------------------------------
@@ -102,10 +90,6 @@ contract CapacityBond is
 
     uint256 internal constant MAX_REGION_HINT_BYTES = 16;
 
-    /// @notice Bounds on `regionStabilityWindow` per ADR 030 § Cooldown.
-    uint256 internal constant REGION_STABILITY_WINDOW_FLOOR = 3 days;
-    uint256 internal constant REGION_STABILITY_WINDOW_CEILING = 30 days;
-
     /// @notice Canonical epoch length shared with `FeeRouter` (ADR 026 §
     ///         FeeRouter split, ADR 036 § Formula). Stored as a constant
     ///         on this contract so `declaredMbpsAtEpoch` derives the same epoch
@@ -138,15 +122,6 @@ contract CapacityBond is
     // -----------------------------------------------------------------
 
     mapping(address operator => uint256 amount) public activeBond;
-    mapping(address operator => bool) public ejected;
-
-    /// @notice Governance-blacklist ejection latch (ADR 011 § Hash Evasion and
-    ///         Origin Blacklisting). Set by the `BLACKLIST_ROLE` `ejectNode`
-    ///         path together with `ejected`: while set, `bond()` MUST NOT clear
-    ///         `ejected`, so a blacklisted operator cannot self-reinstate by
-    ///         re-bonding. Cleared only by `unEjectNode` when governance lifts
-    ///         the blacklist.
-    mapping(address operator => bool) public blacklistEjected;
 
     /// @notice Tenure start per operator (ADR 036 § Formula — `age_ramp`
     ///         numerator): the timestamp of the entry that began the operator's
@@ -176,7 +151,7 @@ contract CapacityBond is
     ///         `NodeNotActive` otherwise) and `declareMbps(0)` (inactive — the
     ///         one sub-band value it accepts, and only from an inactive
     ///         caller). Both are needed: a tier declared without registering,
-    ///         or left standing by an ejection, has no `deregisterNode` to
+    ///         or left standing by `reclaimNodeId`, has no `deregisterNode` to
     ///         reach, and would otherwise keep pinning `bondRequired(mbps)` of
     ///         the bond forever. See ADR 026 § Capacity-bond curve and issue
     ///         #1361.
@@ -192,8 +167,7 @@ contract CapacityBond is
     /// @notice Global minimum active bond that gates ENTRY into the active set
     ///         (ADR 026 § Operator bond). `minBond` is non-retroactive: it is
     ///         read live only at the entries (a `bond` that starts a tenure,
-    ///         `registerNode`) and at the `bond` reinstatement gate, never for
-    ///         ongoing active status. A tenured operator's `bond` top-up never
+    ///         `registerNode`), never for ongoing active status. A tenured operator's `bond` top-up never
     ///         reads it, so a raise does not move that operator's floor. An
     ///         operator whose `unbond` ends its tenure re-enters at the live
     ///         value. Governance may tighten it as the network matures without
@@ -228,32 +202,6 @@ contract CapacityBond is
     ///         fixed-point `pow` math out of this contract's runtime size).
     uint256 public kConstant;
     uint256 public alphaWad;
-
-    // -----------------------------------------------------------------
-    // Storage — region attestation (ADR 030)
-    // -----------------------------------------------------------------
-
-    /// @notice Previous-region snapshot taken on each region change, by
-    ///         `updateRegion` or by a re-registration into a new region.
-    ///         Consulted by the ADR 030 § Region-stability window blacklist-scope
-    ///         ripening predicate (*"a node is in scope iff the entry is global,
-    ///         OR entry.region == regionHint, OR (block.timestamp -
-    ///         regionLastChanged < REGION_STABILITY_WINDOW AND entry.region ==
-    ///         regionPrev)"*) at scope-test time. The predicate is read by
-    ///         `ContentBlacklist.isHashBlacklistedForOperator`, which reads this
-    ///         slot (with `regionLastChanged`) via `RegionScopeLib` off the
-    ///         aggregate `regionScopeData` getter.
-    mapping(address operator => string) public regionPrev;
-
-    /// @notice Timestamp the operator's current region took effect: set to
-    ///         `block.timestamp` at `registerNode` and restamped on each
-    ///         `updateRegion`. Never 0 for an active node. The ripening window
-    ///         (and the `updateRegion` cooldown) both run from this stamp.
-    mapping(address operator => uint64) public regionLastChanged;
-
-    /// @notice Cooldown enforced between `updateRegion` calls per ADR 030
-    ///         (default 7 days; governable [3d, 30d]).
-    uint256 public regionStabilityWindow;
 
     // -----------------------------------------------------------------
     // Storage — node registry (ADR 019 § Node Onboarding;
@@ -299,15 +247,11 @@ contract CapacityBond is
     /// @notice `amount` of TOKEN left the operator's active bond and went to
     ///         the operator in the same `unbond` call.
     event Unbonded(address indexed operator, uint256 amount, uint256 newActiveBond);
-    event EjectedByBlacklist(address indexed operator);
-    event BlacklistEjectionCleared(address indexed operator);
-    event Reinstated(address indexed operator);
     event MinBondUpdated(uint256 oldValue, uint256 newValue);
     event KUpdated(uint256 oldValue, uint256 newValue);
     event AlphaUpdated(uint256 oldValue, uint256 newValue);
     event MultiaddrUpdateCooldownUpdated(uint256 oldValue, uint256 newValue);
     event MaxMultiaddrSizeUpdated(uint256 oldValue, uint256 newValue);
-    event RegionStabilityWindowUpdated(uint256 oldValue, uint256 newValue);
     event MinCapacityMbpsUpdated(uint256 oldValue, uint256 newValue);
     event MaxCapacityMbpsUpdated(uint256 oldValue, uint256 newValue);
 
@@ -328,7 +272,6 @@ contract CapacityBond is
     // canonical operator-terms hash new registrants must accept.
     event CurrentTermsHashUpdated(bytes32 oldHash, bytes32 newHash);
     event NodeDeregistered(bytes32 indexed nodeId);
-    event NodeAutoEjected(bytes32 indexed nodeId, uint256 remainingBond);
     event NodeIdReclaimed(bytes32 indexed nodeId, address indexed previousOwner);
 
     // ADR 030 — region self-attestation.
@@ -364,12 +307,8 @@ contract CapacityBond is
     error MultiaddrCooldownActive(uint256 readyAt);
     error NodeNotActive();
     error BondBelowMinimum(uint256 bond, uint256 required);
-    error OperatorEjected();
     error NodeIdNotBound(bytes32 nodeId);
     error RegionHintTooLong(uint256 size, uint256 ceiling);
-
-    // ADR 030
-    error RegionCooldownActive(uint64 readyAt);
 
     // -----------------------------------------------------------------
     // Constructor
@@ -381,9 +320,7 @@ contract CapacityBond is
     /// @param minBond_                  Initial minimum active bond.
     /// @param multiaddrUpdateCooldown_ Initial multiaddr-update cooldown.
     /// @param maxMultiaddrSize_         Initial multiaddrs byte-length cap.
-    /// @param regionStabilityWindow_    Initial region-update cooldown (default
-    ///                                  7 days; bounded `[3d, 30d]`).
-    /// @param currentTermsHash_         Genesis operator-terms hash new
+    /// @param currentTermsHash_        Genesis operator-terms hash new
     ///                                  registrants must accept (ADR 019 §
     ///                                  Terms Acceptance). Governance-swappable
     ///                                  via `setCurrentTermsHash`; unbounded
@@ -395,7 +332,6 @@ contract CapacityBond is
         uint256 minBond_,
         uint256 multiaddrUpdateCooldown_,
         uint256 maxMultiaddrSize_,
-        uint256 regionStabilityWindow_,
         bytes32 currentTermsHash_
     ) {
         if (address(token_) == address(0) || address(ed25519Verifier_) == address(0) || admin == address(0)) {
@@ -404,14 +340,12 @@ contract CapacityBond is
         _enforceMinBondBounds(minBond_);
         _enforceMultiaddrCooldownBounds(multiaddrUpdateCooldown_);
         _enforceMaxMultiaddrSizeBounds(maxMultiaddrSize_);
-        _enforceRegionStabilityWindowBounds(regionStabilityWindow_);
 
         token = token_;
         ed25519Verifier = ed25519Verifier_;
         minBond = minBond_;
         multiaddrUpdateCooldown = multiaddrUpdateCooldown_;
         maxMultiaddrSize = maxMultiaddrSize_;
-        regionStabilityWindow = regionStabilityWindow_;
         if (currentTermsHash_ == bytes32(0)) revert ZeroTermsHash();
         currentTermsHash = currentTermsHash_;
 
@@ -465,14 +399,6 @@ contract CapacityBond is
         // missed by a strict comparison.
         // slither-disable-next-line incorrect-equality
         if (newBalance >= minBond && _firstBondedAt[msg.sender] == 0) _recordEntry();
-
-        // A governance blacklist latch (ADR 011) blocks re-entry by re-bonding:
-        // re-entry after a blacklist goes through `unEjectNode` first, and the
-        // next bond that holds `minBond` then clears `ejected`.
-        if (ejected[msg.sender] && !blacklistEjected[msg.sender] && newBalance >= minBond) {
-            ejected[msg.sender] = false;
-            emit Reinstated(msg.sender);
-        }
 
         emit Bonded(msg.sender, amount, newBalance);
     }
@@ -555,19 +481,15 @@ contract CapacityBond is
     ///         tier as part of the exit.
     /// @dev    Without this branch the tier is unclearable from every state
     ///         `deregisterNode` cannot be called in — bonded-and-declared but
-    ///         never registered, blacklist-ejected, or displaced by
-    ///         `reclaimNodeId` — so `unbond`'s `bondRequired(declaredMbps)`
-    ///         floor outlives the registration it was sized for.
+    ///         never registered, or displaced by `reclaimNodeId` — so
+    ///         `unbond`'s `bondRequired(declaredMbps)` floor outlives the
+    ///         registration it was sized for.
     ///
     ///         This function does not enforce monotonicity, so such an operator
     ///         can also declare DOWN to `minCapacityMbps` and unbond everything
     ///         above `bondRequired(minCapacityMbps)`. That two-step tier-down
     ///         strands the floor-tier cost; this branch is a one-step release
     ///         that strands nothing.
-    ///
-    ///         The exception is a blacklist-ejected operator: `registerNode`
-    ///         reverts `OperatorEjected` no matter how they re-bond, so for them
-    ///         this is the only full exit.
     function declareMbps(uint256 mbps) external {
         // Checked before the band so a zero declaration from an inactive
         // operator skips BOTH gates: the band floor (bounded to
@@ -608,24 +530,12 @@ contract CapacityBond is
     // Region self-attestation (ADR 030)
     // -----------------------------------------------------------------
 
-    /// @notice Update the operator's region. Every call is gated by
-    ///         `regionStabilityWindow`, counted from the registration or the
-    ///         change that set the current region.
+    /// @notice Update the operator's self-attested region.
     /// @dev    The new region is stored in the operator's `NodeInfo.regionHint`
     ///         so all downstream readers (`getRegisteredNodes`, off-chain DHT)
-    ///         see the same source of truth. `regionPrev` retains the prior
-    ///         value for the ADR 030 § Region-stability window blacklist-scope
-    ///         ripening predicate
-    ///         ("the previous region's entries keep applying until the change
-    ///         ripens"), read on-chain by `ContentBlacklist` via the
-    ///         `regionScopeData` view (#800).
-    /// @dev    Only the length ceiling is enforced here; `"GLOBAL"` and `""` are
-    ///         accepted as region strings. `RegionScopeLib` is the canonical guard
-    ///         that excludes them from the scope predicate (a GLOBAL/empty current
-    ///         or prev region is never a regional-leg match), and `addHashRegional`
-    ///         independently rejects them as entry keys — so neither can collide
-    ///         with the global blacklist. Rejecting them here too would only add
-    ///         bytecode to this near-EIP-170-ceiling contract for no new guarantee.
+    ///         see the same source of truth. Only the length ceiling is
+    ///         enforced: the region is a routing and compliance hint the
+    ///         operator states for itself (ADR 030).
     function updateRegion(string calldata newRegion) external whenNotPaused {
         if (bytes(newRegion).length > MAX_REGION_HINT_BYTES) {
             revert RegionHintTooLong({ size: bytes(newRegion).length, ceiling: MAX_REGION_HINT_BYTES });
@@ -633,42 +543,9 @@ contract CapacityBond is
         NodeInfo storage info = _nodes[msg.sender];
         if (!info.active) revert NodeNotActive();
 
-        // `regionLastChanged` is stamped at registration and on every change, so
-        // the stability-window cooldown applies uniformly from the moment the
-        // current region took effect — including an operator's first change.
-        _requireRegionCooldownElapsed();
-
-        emit RegionUpdated(info.nodeId, _setRegion(info, newRegion), newRegion);
-    }
-
-    /// @dev ADR 030 § Cooldown: reverts `RegionCooldownActive` until
-    ///      `regionStabilityWindow` has elapsed since `regionLastChanged`.
-    function _requireRegionCooldownElapsed() internal view {
-        uint64 readyAt = regionLastChanged[msg.sender] + uint64(regionStabilityWindow);
-        // forge-lint: disable-next-line(block-timestamp)
-        if (block.timestamp < readyAt) revert RegionCooldownActive(readyAt);
-    }
-
-    /// @dev ADR 030 § Region-stability window: a region change snapshots the
-    ///      old region into `regionPrev`, so its entries keep applying until the
-    ///      change ripens; an unchanged region keeps the existing snapshot.
-    ///      A change is subject to the `updateRegion` cooldown on every path, so
-    ///      a deregister/re-register cycle cannot flip the region twice inside
-    ///      one window and push the serve-time region out of both slots. A
-    ///      first registration (`regionLastChanged == 0`) has no prior region
-    ///      and skips the cooldown. `regionLastChanged` is stamped on every
-    ///      call, so it is never 0 for an active node, and both the ripening
-    ///      window and the cooldown run from it. A re-registration restarts the
-    ///      window.
-    function _setRegion(NodeInfo storage info, string calldata newRegion) internal returns (string memory oldRegion) {
-        oldRegion = info.regionHint;
-        if (keccak256(bytes(oldRegion)) != keccak256(bytes(newRegion))) {
-            if (regionLastChanged[msg.sender] != 0) _requireRegionCooldownElapsed();
-            regionPrev[msg.sender] = oldRegion;
-            info.regionHint = newRegion;
-        }
-        // forge-lint: disable-next-line(block-timestamp)
-        regionLastChanged[msg.sender] = uint64(block.timestamp);
+        string memory oldRegion = info.regionHint;
+        info.regionHint = newRegion;
+        emit RegionUpdated(info.nodeId, oldRegion, newRegion);
     }
 
     // -----------------------------------------------------------------
@@ -735,7 +612,6 @@ contract CapacityBond is
         if (activeBond[msg.sender] < required) {
             revert BondBelowCurve({ bond: activeBond[msg.sender], required: required });
         }
-        if (ejected[msg.sender]) revert OperatorEjected();
         if (_nodes[msg.sender].active) revert NodeAlreadyRegistered();
     }
 
@@ -765,7 +641,7 @@ contract CapacityBond is
         info.active = true;
         info.lastMultiaddrUpdate = uint64(block.timestamp);
         info.multiaddrs = multiaddrs;
-        _setRegion(info, regionHint);
+        info.regionHint = regionHint;
     }
 
     /// @notice Leave the active set. Deactivates the node without touching the
@@ -872,41 +748,6 @@ contract CapacityBond is
     }
 
     // -----------------------------------------------------------------
-    // Blacklist ejection
-    // -----------------------------------------------------------------
-
-    function ejectNode(address operator) external override onlyRole(BLACKLIST_ROLE) {
-        if (operator == address(0)) revert ZeroAddress();
-        // Set the governance latch UNCONDITIONALLY — an operator still
-        // `ejected` from an earlier blacklist (latch cleared by `unEjectNode`,
-        // not yet reinstated by `bond`) would otherwise skip the
-        // one-time-effects block below and never get latched, leaving the
-        // self-reinstatement hole open.
-        blacklistEjected[operator] = true;
-        if (!ejected[operator]) {
-            ejected[operator] = true;
-            emit EjectedByBlacklist(operator);
-            bytes32 nodeId = _ejectNodeEffects(operator);
-            if (nodeId != bytes32(0)) {
-                emit NodeAutoEjected(nodeId, activeBond[operator]);
-            }
-        }
-    }
-
-    /// @notice Release the governance-blacklist ejection latch when governance
-    ///         lifts the blacklist (ADR 011). Clears only `blacklistEjected`;
-    ///         the operator re-enters the active set through the normal re-bond
-    ///         path (`bond()` reinstatement then `registerNode`), so an
-    ///         operator below `minBond` stays ejected. Idempotent.
-    function unEjectNode(address operator) external override onlyRole(BLACKLIST_ROLE) {
-        if (operator == address(0)) revert ZeroAddress();
-        if (blacklistEjected[operator]) {
-            blacklistEjected[operator] = false;
-            emit BlacklistEjectionCleared(operator);
-        }
-    }
-
-    // -----------------------------------------------------------------
     // Governance setters
     // -----------------------------------------------------------------
 
@@ -914,8 +755,8 @@ contract CapacityBond is
     ///         `[MIN_BOND_FLOOR, MIN_BOND_CEILING]` (10K–1M TOKEN) rail
     ///         (ADR 026 § Operator bond). Non-retroactive in both directions:
     ///         `minBond` gates only entry (a `bond` that starts a tenure,
-    ///         `registerNode`) and `bond` reinstatement, so a change applies to
-    ///         new entrants and re-entrants alone. Tenured operators keep the
+    ///         `registerNode`), so a change applies to new entrants and
+    ///         re-entrants alone. Tenured operators keep the
     ///         `bondFloorAtActivation` they entered under, also across `bond`
     ///         top-ups — governance may tighten the entry bar as the network
     ///         matures without purging the electorate, and a raise alone never
@@ -1015,13 +856,6 @@ contract CapacityBond is
         emit MaxMultiaddrSizeUpdated(oldSize, newSize);
     }
 
-    function setRegionStabilityWindow(uint256 newWindow) external onlyRole(GOVERNANCE_ROLE) {
-        _enforceRegionStabilityWindowBounds(newWindow);
-        uint256 oldWindow = regionStabilityWindow;
-        regionStabilityWindow = newWindow;
-        emit RegionStabilityWindowUpdated(oldWindow, newWindow);
-    }
-
     // -----------------------------------------------------------------
     // Pause control
     // -----------------------------------------------------------------
@@ -1050,7 +884,7 @@ contract CapacityBond is
         // holds no tenure, so it is inactive until its next entry, even while
         // registered. Active thus implies a running tenure.
         uint256 entryFloor = bondFloorAtActivation[operator];
-        return _nodes[operator].active && entryFloor != 0 && activeBond[operator] >= entryFloor && !ejected[operator];
+        return _nodes[operator].active && entryFloor != 0 && activeBond[operator] >= entryFloor;
     }
 
     /// @inheritdoc ICapacityBond
@@ -1079,20 +913,6 @@ contract CapacityBond is
         return _nodes[ethAddress];
     }
 
-    /// @inheritdoc ICapacityBondRegionView
-    function regionScopeData(address operator)
-        external
-        view
-        returns (
-            string memory regionHint,
-            string memory regionPrev_,
-            uint64 regionLastChanged_,
-            uint256 regionStabilityWindow_
-        )
-    {
-        return (_nodes[operator].regionHint, regionPrev[operator], regionLastChanged[operator], regionStabilityWindow);
-    }
-
     function isActiveNode(bytes32 nodeId) external view returns (bool) {
         address ethAddress = nodeIdToAddress[nodeId];
         if (ethAddress == address(0)) return false;
@@ -1106,7 +926,7 @@ contract CapacityBond is
     /// @notice Paginated read of the registered-operator set, with per-entry
     ///         activeness computed on-chain.
     /// @dev    Returns the raw `_registeredAddrs` page (every operator whose node
-    ///         record is registered, regardless of bond or ejection) plus
+    ///         record is registered, regardless of bond) plus
     ///         a parallel `active[]` where `active[i] == isActive(page[i].ethAddress)`.
     ///         The two projections diverge on purpose: an operator whose bond sits
     ///         below its floor is `active[i] == false` but still present in `page` because it remains
@@ -1158,15 +978,6 @@ contract CapacityBond is
         delete _registeredIndex[operator];
     }
 
-    function _ejectNodeEffects(address operator) internal returns (bytes32 nodeId) {
-        NodeInfo storage info = _nodes[operator];
-        if (!info.active) return bytes32(0);
-        nodeId = info.nodeId;
-        info.active = false;
-        registrationNonce[nodeId] += 1;
-        _removeFromRegisteredSet(operator);
-    }
-
     // -----------------------------------------------------------------
     // Internal helpers — parameter bounds
     // -----------------------------------------------------------------
@@ -1203,14 +1014,6 @@ contract CapacityBond is
         if (value < MAX_MULTIADDR_SIZE_FLOOR || value > MAX_MULTIADDR_SIZE_CEILING) {
             revert ParamOutOfBounds({
                 value: value, floor: MAX_MULTIADDR_SIZE_FLOOR, ceiling: MAX_MULTIADDR_SIZE_CEILING
-            });
-        }
-    }
-
-    function _enforceRegionStabilityWindowBounds(uint256 value) internal pure {
-        if (value < REGION_STABILITY_WINDOW_FLOOR || value > REGION_STABILITY_WINDOW_CEILING) {
-            revert ParamOutOfBounds({
-                value: value, floor: REGION_STABILITY_WINDOW_FLOOR, ceiling: REGION_STABILITY_WINDOW_CEILING
             });
         }
     }

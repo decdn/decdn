@@ -6,6 +6,7 @@ import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
+import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
@@ -18,6 +19,7 @@ import { CapacityBond } from "../src/CapacityBond.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 
 import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
@@ -26,6 +28,14 @@ import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 ///      because a typo'd or dead address seated as the Timelock's only proposer
 ///      leaves the protocol permanently ungovernable.
 contract MockMultisig { }
+
+/// @dev A governed target without the `GovernedAccessControl` renounce guard:
+///      the Timelock holds `GOVERNANCE_ROLE` and no one holds `DEFAULT_ADMIN_ROLE`.
+contract PlainGoverned is AccessControl {
+    constructor(address timelock) {
+        _grantRole(keccak256("GOVERNANCE_ROLE"), timelock);
+    }
+}
 
 contract DeployUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") { }
@@ -76,7 +86,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             minBond: 50_000e18,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
-            regionStabilityWindow: 7 days,
             currentTermsHash: keccak256("decdn operator terms v1"),
             feeRouterEpochLength: 7 days,
             feeRouterWindowEpochs: 13,
@@ -122,9 +131,9 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(d.bond.getRoleAdmin(d.bond.PAUSER_ROLE()), GOVERNANCE_ROLE, "bond pauser admin");
         assertEq(d.router.getRoleAdmin(d.router.PAUSER_ROLE()), GOVERNANCE_ROLE, "router pauser admin");
         assertEq(
-            d.blacklist.getRoleAdmin(d.blacklist.EMERGENCY_MULTISIG_ROLE()),
+            d.originAssignment.getRoleAdmin(d.originAssignment.EMERGENCY_ROLE()),
             GOVERNANCE_ROLE,
-            "blacklist emergency admin"
+            "originAssignment emergency admin"
         );
         // GOVERNANCE_ROLE is frozen: its admin is the renounced DEFAULT_ADMIN_ROLE.
         assertEq(d.router.getRoleAdmin(GOVERNANCE_ROLE), DEFAULT_ADMIN_ROLE, "governance role frozen");
@@ -178,7 +187,10 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     function test_roleMatrix_emergencyMultisigGrants() public view {
-        assertTrue(d.blacklist.hasRole(d.blacklist.EMERGENCY_MULTISIG_ROLE(), emergencyMultisig), "blacklist emergency");
+        assertTrue(
+            d.originAssignment.hasRole(d.originAssignment.EMERGENCY_ROLE(), emergencyMultisig),
+            "originAssignment emergency"
+        );
     }
 
     // The emergency multisig must hold PAUSER_ROLE on every deployed Pausable
@@ -211,10 +223,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     // -----------------------------------------------------------------
     // Cross-contract wiring (ADR 016 § Post-Deployment Initialization)
     // -----------------------------------------------------------------
-
-    function test_crossContractWiring_capacityBondPeerRoles() public view {
-        assertTrue(d.bond.hasRole(d.bond.BLACKLIST_ROLE(), address(d.blacklist)), "blacklist to bond eject");
-    }
 
     // Peer wiring for the three contracts added in #452. Lives in the canonical
     // role-matrix test (not only the E2E lifecycle test) so a wiring regression
@@ -319,24 +327,27 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     // no-op. Routed through an external wrapper because `vm.expectRevert` only
     // catches reverts at external-call boundaries.
     //
-    // Every other peer role is granted; only the blacklist's BLACKLIST_ROLE on
-    // CapacityBond is skipped, which is the exact gap the guard exists to catch.
-    function test_assertPeerRolesWired_revertsWhenBlacklistEjectorUnwired() public {
+    // Every other peer role is granted; only the emergency multisig's
+    // EMERGENCY_ROLE on OriginAssignment is skipped, which is the exact gap the
+    // guard exists to catch.
+    function test_assertPeerRolesWired_revertsWhenNamespaceSuspensionUnwired() public {
         DeployConfig memory cfg2 = _testConfig();
         Deployment memory d2 = _deployTargets(cfg2, _deployTimelock(cfg2));
         _deployGovernor(cfg2, d2);
         // Deployer still holds the admin roles (handoff skipped).
+        bytes32 bondPauser = d2.bond.PAUSER_ROLE();
+        bytes32 routerPauser = d2.router.PAUSER_ROLE();
+        bytes32 emergencyRole = d2.originAssignment.EMERGENCY_ROLE();
         vm.startPrank(cfg2.deployer);
-        d2.blacklist.grantRole(d2.blacklist.EMERGENCY_MULTISIG_ROLE(), cfg2.emergencyMultisig);
-        d2.bond.grantRole(d2.bond.PAUSER_ROLE(), cfg2.emergencyMultisig);
-        d2.router.grantRole(d2.router.PAUSER_ROLE(), cfg2.emergencyMultisig);
+        d2.bond.grantRole(bondPauser, cfg2.emergencyMultisig);
+        d2.router.grantRole(routerPauser, cfg2.emergencyMultisig);
         vm.stopPrank();
         vm.expectRevert(
             abi.encodeWithSelector(
                 BaseProtocolDeploy.PeerRoleNotWired.selector,
-                address(d2.bond),
-                d2.bond.BLACKLIST_ROLE(),
-                address(d2.blacklist)
+                address(d2.originAssignment),
+                emergencyRole,
+                cfg2.emergencyMultisig
             )
         );
         this.externalAssertPeerRolesWired(cfg2, d2);
@@ -348,24 +359,48 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     // Negative test for the OTHER half of the symmetric guard: a handoff that
     // revoked the deployer but failed to grant the Timelock leaves a contract
-    // ungoverned. `setUp` already ran a full, correct handoff (`d`), so we strip
-    // the Timelock's GOVERNANCE_ROLE on the router to simulate that gap. The
-    // deployer holds nothing, so the back-door checks pass and `GovernanceNotHandedOff`
-    // must fire — proving the positive assertion is real, not a no-op.
-    //
-    // The Timelock RENOUNCES its own GOVERNANCE_ROLE (not a revoke): after #2028
-    // renounces DEFAULT_ADMIN_ROLE there is no admin left to authorize a revoke, but
-    // renounceRole never needs one, so it is the only way to reach the stripped state.
+    // ungoverned. The handoff is skipped and the deployer revokes its own
+    // GOVERNANCE_ROLE on the router, so the back-door checks pass and
+    // `GovernanceNotHandedOff` must fire — proving the positive assertion is real,
+    // not a no-op.
     function test_assertNoBackDoors_revertsWhenTimelockMissingRole() public {
-        vm.prank(address(d.timelock));
-        d.router.renounceRole(GOVERNANCE_ROLE, address(d.timelock));
+        DeployConfig memory cfg2 = _testConfig();
+        Deployment memory d2 = _deployTargets(cfg2, _deployTimelock(cfg2));
+        _deployGovernor(cfg2, d2);
+        _wireCrossContractRoles(cfg2, d2);
+        d2.router.revokeRole(GOVERNANCE_ROLE, cfg2.deployer);
 
         vm.expectRevert(
             abi.encodeWithSelector(
-                BaseProtocolDeploy.GovernanceNotHandedOff.selector, address(d.router), GOVERNANCE_ROLE
+                BaseProtocolDeploy.GovernanceNotHandedOff.selector, address(d2.router), GOVERNANCE_ROLE
             )
         );
-        this.externalAssertNoBackDoors(cfg, d);
+        this.externalAssertNoBackDoors(cfg2, d2);
+    }
+
+    // #3054 — after the handoff the Timelock cannot renounce GOVERNANCE_ROLE on
+    // any governed target, so no proposal can leave a contract ungoverned.
+    function test_governanceRoleNotRenounceableOnAnyTarget() public {
+        IAccessControl[6] memory targets = _governedTargets(d);
+        address tl = address(d.timelock);
+        for (uint256 i = 0; i < targets.length; i++) {
+            vm.prank(tl);
+            vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+            targets[i].renounceRole(GOVERNANCE_ROLE, tl);
+            assertTrue(targets[i].hasRole(GOVERNANCE_ROLE, tl), "timelock keeps governance");
+        }
+    }
+
+    // Negative test: `_assertNoBackDoors` must REVERT when a target lets
+    // GOVERNANCE_ROLE be renounced. A plain AccessControl stands in for the
+    // registry; every other handoff property holds on it.
+    function test_assertNoBackDoors_revertsWhenGovernanceRenounceable() public {
+        Deployment memory d2 = d;
+        PlainGoverned plain = new PlainGoverned(address(d.timelock));
+        d2.registry = PublisherRegistry(address(plain));
+
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.GovernanceRoleRenounceable.selector, address(plain)));
+        this.externalAssertNoBackDoors(cfg, d2);
     }
 
     // -----------------------------------------------------------------
@@ -845,8 +880,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     // ZeroAddress fail-fast checks in `_deployTargets`. One test per validated
-    // field — these guard against silent misconfiguration (e.g. ContentBlacklist
-    // granting EMERGENCY_MULTISIG_ROLE to `address(0)` when the multisig is zero).
+    // field — these guard against silent misconfiguration (e.g. OriginAssignment
+    // granting EMERGENCY_ROLE to `address(0)` when the multisig is zero).
 
     function externalDeployTargets(DeployConfig calldata cfgIn) external returns (Deployment memory) {
         return _deployTargets(cfgIn, _deployTimelock(cfgIn));

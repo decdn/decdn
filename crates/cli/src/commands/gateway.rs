@@ -194,7 +194,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
 
 use decdn_cache::{CacheEngine, CacheMetrics, Flights};
 
-use super::capability_pool::{CapabilityPoolError, capability_pool, read_pool_owner};
+use super::capability_pool::{CapabilityPoolError, capability_pool, read_pool_signer};
 use super::fetch::{
     BlobFetch, CacheStores, Credential, MALFORMED_MANIFEST, MAX_MANIFEST_BYTES, manifest_cap_mb,
     resolve_chain,
@@ -506,10 +506,18 @@ fn start_eviction(
 /// its state.
 fn announce(gateway: &Gateway) {
     match &gateway.sites {
-        SiteDomain::Public { origin } => println!(
-            "decdn gateway serving {origin} on {} (Ctrl-C to stop)",
-            gateway.listen
-        ),
+        SiteDomain::Public { origin } => {
+            let serves = gateway
+                .public
+                .as_ref()
+                .and_then(|p| p.namespace)
+                .map(|ns| format!(" (namespace {ns} on the bare host)"))
+                .unwrap_or_default();
+            println!(
+                "decdn gateway serving {origin}{serves} on {} (Ctrl-C to stop)",
+                gateway.listen
+            );
+        }
         SiteDomain::Loopback { .. } => println!(
             "decdn gateway on http://{}/ (Ctrl-C to stop)\nsee it with: decdn dashboard",
             gateway.listen,
@@ -562,6 +570,7 @@ fn mode(
         Some(Public {
             pointers,
             registry,
+            namespace: args.public.namespace,
             lookups: std::sync::Mutex::new(Budgets::default()),
             pointer_writes: Mutex::new(()),
         }),
@@ -804,6 +813,9 @@ struct Public {
     pointers: Pointers,
     /// The `PublisherRegistry` a pointer's signer must own its namespace on.
     registry: Address,
+    /// The namespace the bare host serves (`--namespace`): every path outside
+    /// the [API](API_PATHS) there is its pointer's bundle, as on `<ns>.<host>`.
+    namespace: Option<u64>,
     /// The owner lookups made this minute: the shared budget against
     /// [`POINTER_LOOKUPS_PER_MINUTE`], and each namespace's budget for its
     /// known signers against [`KNOWN_SIGNER_LOOKUPS_PER_MINUTE`], one per
@@ -1147,6 +1159,14 @@ impl Gateway {
         if route.is_none() && !self.hosts.iter().any(|allowed| allowed == host) {
             return text(StatusCode::FORBIDDEN, "unknown Host\n");
         }
+        // A bare host with `--namespace` serves that namespace's bundle on
+        // every path but the API's.
+        let route = match (route, self.public.as_ref().and_then(|p| p.namespace)) {
+            (Some(Route::Bare) | None, Some(ns)) if !API_PATHS.contains(&req.uri().path()) => {
+                Some(Route::Namespace(ns))
+            }
+            (route, _) => route,
+        };
         if !self.public()
             && let Err((status, why)) = site::browser_gate(req.method(), req.headers(), |origin| {
                 self.hosts.iter().any(|own| own == origin) || self.sites.route(origin).is_some()
@@ -1284,10 +1304,7 @@ impl Gateway {
         pointer: Option<u64>,
     ) -> Response<Body> {
         let path = req.uri().path();
-        if matches!(
-            path,
-            "/_delegate" | "/_capability" | "/_pointer" | "/_status"
-        ) {
+        if API_PATHS.contains(&path) {
             return text(
                 StatusCode::NOT_FOUND,
                 "the gateway API answers on the gateway origin only\n",
@@ -1451,9 +1468,18 @@ impl Gateway {
                 "namespace": ns,
                 "root": alloy::hex::encode(root),
                 "seq": seq,
-                "url": format!("{}/", self.sites.origin(&self.sites.namespace_host(ns))),
+                "url": self.namespace_url(public, ns),
             }),
         )
+    }
+
+    /// The URL namespace `ns` serves at: the bare origin when it is the
+    /// gateway's `--namespace`, else `<ns>.<host>`.
+    fn namespace_url(&self, public: &Public, ns: u64) -> String {
+        match &self.sites {
+            SiteDomain::Public { origin } if public.namespace == Some(ns) => origin.to_string(),
+            sites => format!("{}/", sites.origin(&sites.namespace_host(ns))),
+        }
     }
 
     /// A redirect to the site that serves bundle `uri`, at its entry path.
@@ -1596,10 +1622,11 @@ impl Gateway {
         json(StatusCode::CREATED, &response)
     }
 
-    /// The configured `PaymentPool` contract whose on-chain owner of
-    /// `grant`'s pool signed it, and signed its `scope` when it has one
-    /// ([`capability_pool`]), or the status and text to answer with: 422 for
-    /// a malformed signature, a scope no candidate pool's owner signed, or no
+    /// The configured `PaymentPool` contract on which `grant`'s pool owner or
+    /// one of its issuers signed it, with the same key signing its `scope`
+    /// when it has one ([`capability_pool`]), or the status and text to answer
+    /// with: 422 for a malformed signature, a scope the capability's key did
+    /// not sign, or no
     /// matching pool; 502 when no pool matches and a read failed. The scope
     /// is checked against each pool's domains before any chain read. Whether
     /// the pool can pay shows only when a pull draws on it: a funding stop
@@ -1632,16 +1659,17 @@ impl Gateway {
                 }
                 if agree.is_empty() {
                     return Err(unprocessable(
-                        "the scope is not signed by the capability's pool owner\n".to_owned(),
+                        "the scope is not signed by the key that signed the capability\n"
+                            .to_owned(),
                     ));
                 }
                 agree
             }
         };
-        capability_pool(grant, &candidates, |pool, pool_id| {
+        capability_pool(grant, &candidates, |pool, pool_id, key| {
             let pool = pool.clone();
             async move {
-                read_pool_owner(&pool, pool_id)
+                read_pool_signer(&pool, pool_id, key)
                     .await
                     .map_err(|e| sanitize_err_chain(&e))
             }
@@ -3101,6 +3129,10 @@ const PUBLIC_EXPOSED: header::HeaderValue = header::HeaderValue::from_static(
      Content-Disposition, ETag, Retry-After, Link",
 );
 
+/// The gateway API's paths. They answer on the bare host only, with or
+/// without `--namespace`.
+const API_PATHS: [&str; 4] = ["/_delegate", "/_capability", "/_pointer", "/_status"];
+
 /// The origins that may read a public gateway's answers: all of them.
 const ANY_ORIGIN: header::HeaderValue = header::HeaderValue::from_static("*");
 
@@ -3114,7 +3146,7 @@ const ANY_ORIGIN: header::HeaderValue = header::HeaderValue::from_static("*");
 /// [`Gateway::handle`].
 fn public_preflight(path: &str, bare: bool) -> Response<Body> {
     let (methods, headers) = match path {
-        "/_delegate" | "/_capability" | "/_pointer" | "/_status" if !bare => {
+        api if !bare && API_PATHS.contains(&api) => {
             return text(
                 StatusCode::NOT_FOUND,
                 "the gateway API answers on the gateway origin only\n",

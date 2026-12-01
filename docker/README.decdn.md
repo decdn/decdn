@@ -96,6 +96,15 @@ under the volume. The registry comes from `--publisher-registry-address`, the co
 file, or the built-in testnet. See
 [`adr/appendix-gateway.md`](https://github.com/decdn/decdn/blob/main/adr/appendix-gateway.md#namespace-pointer).
 
+To keep your own hostname and paths, run the gateway on that hostname with
+`--namespace <ns>`: `decdn gateway --public-url https://downloads.example.com --namespace 7`.
+The bare host then serves namespace 7's pointed bundle, so
+`https://downloads.example.com/<path>` is `<path>` inside the bundle. Bundle the folder
+that was your old URL root, and every old link keeps working. The gateway API keeps its
+`/_` paths there, so `decdn publish point 7 … --gateway https://downloads.example.com` and
+`PUT /_capability` work as before. A capability scoped to namespace 7 pays for these
+requests. The bare host answers no raw `/<hash>`; use `/_status` as the health check.
+
 ## Tags
 
 | Tag | Points at |

@@ -16,19 +16,19 @@ serde = { workspace = true }
 postcard = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# `deny_tag`: the one-way tag a regional notice list carries in place of a
+# content hash (ADR 011 § Regional notice lists).
+blake3 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 # `Region`'s serde round-trip (#1348). Dev-only on purpose: this crate is a
-# deliberate leaf (serde + postcard + thiserror + tokio), and JSON is the
+# deliberate leaf (serde + postcard + thiserror + tokio + blake3), and JSON is the
 # consumer-side format (the `decdn-client` peer store), not one this crate speaks. `postcard`
 # would serialize a `&str` length-prefixed, which cannot assert the property
 # under test — that a `Region` encodes as the plain 2-character string.
 serde_json = { workspace = true }
-# Proves `EMPTY_ROOT` is the BLAKE3 hash of zero bytes. Dev-only: the leaf
-# crate names the constant and never hashes.
-blake3 = { workspace = true }
 # Public-API stability snapshot (issue #304). Only exercised by the
 # `public_api` test target below, which is gated behind `public-api-test`.
 public-api = { workspace = true }

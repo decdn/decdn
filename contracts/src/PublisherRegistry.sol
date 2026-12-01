@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /// @title PublisherRegistry — namespace ownership and lifecycle (ADR 002)
@@ -13,7 +13,8 @@ import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 ///         Hash-to-namespace association). Spec: ADR 002 § Contract:
 ///         PublisherRegistry.
 ///
-/// @dev    OZ composition: `AccessControl` only — the one governable
+/// @dev    OZ composition: `AccessControl` (through `GovernedAccessControl`)
+///         only — the one governable
 ///         parameter (`maxNamespacesPerPublisher`) carries `GOVERNANCE_ROLE`,
 ///         held by the Timelock post-deploy.
 ///
@@ -26,12 +27,8 @@ import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 ///         `namespaceId == 0` is reserved for content published without a
 ///         namespace (ADR 002 § Namespace 0) and is never assigned — the
 ///         counter starts at 1.
-contract PublisherRegistry is AccessControl {
+contract PublisherRegistry is GovernedAccessControl {
     using SafeCast for uint256;
-
-    /// @notice Setter authority for the governable namespace cap. Held by
-    ///         `TimelockController` post-deploy.
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
     // Governable-parameter defaults + bounds (ADR 002 / ADR 009).
     uint64 internal constant DEFAULT_MAX_NAMESPACES = 100;

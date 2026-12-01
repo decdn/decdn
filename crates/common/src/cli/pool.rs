@@ -71,6 +71,16 @@ pub enum PoolCommand {
     Open(PoolOpenArgs),
     /// Add funds to a pool the caller owns (`topUp`).
     TopUp(PoolTopUpArgs),
+    /// Name a key that may sign capabilities for a pool the caller owns
+    /// (`setIssuer`). An issuer signs capabilities and nothing else: closing,
+    /// reclaiming and refunds stay with the owner. Also re-activates a revoked
+    /// issuer.
+    SetIssuer(PoolIssuerArgs),
+    /// Revoke an issuer of a pool the caller owns (`revokeIssuer`). Capabilities
+    /// it signed stay registrable for the pool's dispute window, so nodes that
+    /// served against them can still redeem. To rotate a key, `set-issuer` the
+    /// new one first, then `revoke-issuer` the old one.
+    RevokeIssuer(PoolIssuerArgs),
     /// Start the grace-window close on a pool the caller owns (`closePool`).
     /// Redemptions stay valid until the dispute deadline; run `pool reclaim`
     /// after it elapses to recover the residual deposit.
@@ -159,6 +169,22 @@ pub struct PoolTopUpArgs {
     /// Amount to add, in micro-USDC (USDC base units).
     #[arg(long, value_name = "MICRO_USDC")]
     pub amount_micro_usdc: u64,
+
+    /// Shared chain + store coordinates.
+    #[command(flatten)]
+    pub chain: PoolChainArgs,
+}
+
+/// `decdn pool set-issuer` and `decdn pool revoke-issuer` flags.
+#[derive(Args, Debug)]
+pub struct PoolIssuerArgs {
+    /// The pool (0x-prefixed 32-byte `poolId`).
+    #[arg(long, value_name = "0xHASH")]
+    pub pool_id: String,
+
+    /// The issuer key's Ethereum address (0x-prefixed, 20 bytes).
+    #[arg(long, value_name = "0xADDRESS")]
+    pub issuer: String,
 
     /// Shared chain + store coordinates.
     #[command(flatten)]

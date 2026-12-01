@@ -114,8 +114,8 @@ mod sol_types {
                 address indexed by
             );
 
-            /// An `operator` that left the active set (unbonded, deregistered,
-            /// or ejected) was permissionlessly pruned from `namespaceId`'s
+            /// An `operator` that left the active set (unbonded or
+            /// deregistered) was permissionlessly pruned from `namespaceId`'s
             /// authorized set. Same cache effect as a removal (remove one).
             event InactiveOriginPruned(
                 uint256 indexed namespaceId,

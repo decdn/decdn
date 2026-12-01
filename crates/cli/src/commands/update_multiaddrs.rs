@@ -207,8 +207,7 @@ pub(crate) fn ensure_submittable(plan: &Plan) -> anyhow::Result<()> {
     anyhow::ensure!(
         plan.active,
         "this operator is not in the active node set — `updateMultiaddrs` would revert \
-         NodeNotActive. A registered node re-enters with `decdn node register`. An ejected \
-         operator cannot register (it would revert too) and instead exits the bond with \
+         NodeNotActive. Re-enter with `decdn node register`, or exit the bond with \
          `decdn node unbond --all`."
     );
     ensure_packed_within(

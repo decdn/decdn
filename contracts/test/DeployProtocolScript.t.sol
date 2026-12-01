@@ -97,7 +97,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(cfg.minBond, DEFAULT_MIN_BOND, "minBond");
         assertEq(cfg.multiaddrUpdateCooldown, DEFAULT_MULTIADDR_UPDATE_COOLDOWN, "multiaddrCooldown");
         assertEq(cfg.maxMultiaddrSize, DEFAULT_MAX_MULTIADDR_SIZE, "maxMultiaddrSize");
-        assertEq(cfg.regionStabilityWindow, DEFAULT_REGION_STABILITY_WINDOW, "regionStability");
         assertEq(cfg.currentTermsHash, TEST_TERMS_HASH, "currentTermsHash");
         // Epoch length is fixed (not env-tunable); the deploy suites assert it
         // matches CapacityBond.EPOCH_LENGTH via the FeeRouter constructor check.

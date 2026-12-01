@@ -18,7 +18,7 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 | `OriginAssignment` | Namespace origin sets: a vetted publisher seats and unseats bonded operators as origins for its namespaces | [011](../adr/011-content-takedown.md) |
 | `ManualVettingPolicy` | Genesis vetting policy: a `VETTER_ROLE` holder approves which publishers may seat origins | [011](../adr/011-content-takedown.md#vetting-policies) |
 | `OpenVettingPolicy` | Vetting policy that vets every publisher; for local and test deployments only | [011](../adr/011-content-takedown.md#vetting-policies) |
-| `ContentBlacklist` | Global + regional content-hash blacklist, operator- and origin-level blacklists | [011](../adr/011-content-takedown.md) |
+| `ContentBlacklist` | Regional notice lists of one-way deny tags, each written only by the body governance registers for that region, plus an append-only mutation ledger nodes follow | [011](../adr/011-content-takedown.md) |
 | `PublisherRegistry` | Permissionless namespace creation and two-step namespace ownership transfer | [002](../adr/002-content-addressing.md) |
 | `DecdnGovernor` | Served-bytes-weighted on-chain governor with a Timelock executor | [036](../adr/036-served-bytes-voting-weight.md) |
 | `Ed25519Verifier` | RFC 8032 PureEdDSA verifier (crypto-lib EIP-6565) with strict canonicalization guards | — |
@@ -26,8 +26,6 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 Libraries:
 
 - `BondMath` — pure arithmetic for the ADR 026 capacity-bond curve.
-- `RegionScopeLib` — region string packing and the ADR 030 region-stability scope test,
-  inlined into `ContentBlacklist`.
 - `DeclaredMbpsHistoryLib` — per-operator `declaredMbps` checkpoint history for
   `CapacityBond`, read back per epoch for the ADR 036 vote-weight cap.
 
@@ -35,7 +33,7 @@ Libraries:
 
 ```
 contracts/
-  src/            — contracts (PaymentPoolBase abstract) + 3 libraries
+  src/            — contracts (PaymentPoolBase abstract) + 2 libraries
     interfaces/   — frozen external surfaces (I*.sol), including the CCTP V2 calls
   test/           — Foundry suite (*.t.sol + mocks/ + ed25519-vectors/)
   testnet/        — TestnetFaucet and LoopbackCctp (same-chain CCTP for local deploys)

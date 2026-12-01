@@ -15,18 +15,15 @@ use super::proof_wait::ChunkProofs;
 use super::serve_waits::{ServeWaits, Wait};
 use super::voucher::StreamAnchor;
 use super::{
-    Address, Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
+    Arc, BufferedProofReader, ClientHandler, Connection, Hash, LaneDeliveryState, LaneId,
     MAX_PROOFS_PER_CHUNK, Mutex, RecvStream, SendStream, U256, VoucherRejectReason, VoucherStop,
 };
 
-/// What a stream holds for the checks that run before each send: the pool funder
-/// for the takedown check, the request's namespace for the attestation check,
-/// the signer's held cap for the signer re-check, and the clock of the
-/// wall-clock re-checks.
+/// What a stream holds for the checks that run before each send: the request's
+/// namespace for the attestation check, the signer's held cap for the signer
+/// re-check, and the clock of the wall-clock re-checks.
 #[derive(Debug)]
 pub(super) struct SendGuards {
-    /// The pool's funder (`getPool.owner`), or `None` when no pool view is wired.
-    funder: Option<Address>,
     /// The namespace the stream's request names, which the attestation check
     /// prefers ([`crate::attestations::Attestations::live`]).
     namespace: [u8; 32],
@@ -49,18 +46,15 @@ pub(super) enum Acquired {
 }
 
 impl ClientHandler {
-    /// The checks state for one stream. `funder` is the pool owner the
-    /// stream's admission read, or `None` when no pool view is wired, and
-    /// `namespace` the request's namespace. The clock starts now, because
-    /// admission already verified solvency once.
+    /// The checks state for one stream. `namespace` is the request's
+    /// namespace. The clock starts now, because admission already verified
+    /// solvency once.
     pub(super) async fn send_guards(
         &self,
         lane: &Arc<Mutex<LaneDeliveryState>>,
-        funder: Option<Address>,
         namespace: [u8; 32],
     ) -> SendGuards {
         SendGuards {
-            funder,
             namespace,
             held_signer_cap: Some(lane.lock().await.state.cap),
             last_pool_check: Instant::now(),
@@ -97,7 +91,7 @@ impl ClientHandler {
         rate_per_mb: u64,
         guards: &mut SendGuards,
     ) -> anyhow::Result<Option<ServeStop>> {
-        if self.takedown_landed(hash, guards.funder) {
+        if self.takedown_landed(hash) {
             Self::terminate_for_takedown(send, recv, hash);
             return Ok(Some(ServeStop::Takedown));
         }

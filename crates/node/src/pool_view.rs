@@ -64,8 +64,8 @@ pub const POOL_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A pool's on-chain lifecycle, from `getPool.status`. `Open` pools accept
 /// top-ups and redemptions; a `Closing` pool accepts redemptions only until
-/// `deadline` (the on-chain dispute deadline), after which `redeemMany` reverts
-/// `PoolClosed`. A pool never returns to `Open` once `Closing`, and a `Closing`
+/// `deadline` (the on-chain dispute deadline), after which `redeemMany` skips
+/// its group as `PoolClosed`. A pool never returns to `Open` once `Closing`, and a `Closing`
 /// pool cannot be topped up, so its `remaining` only falls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Lifecycle {
@@ -75,7 +75,7 @@ pub enum Lifecycle {
     /// Accepts redemptions only, and only until the deadline. A pool never
     /// returns to `Open`.
     Closing {
-        /// Unix seconds after which redemption reverts `PoolClosed`.
+        /// Unix seconds after which redemption skips the pool as `PoolClosed`.
         deadline: u64,
     },
 }
@@ -162,6 +162,26 @@ pub trait PoolView: Send + Sync + std::fmt::Debug {
     async fn signer_spent_cached(&self, pool_id: B256, signer: Address) -> Option<u64> {
         let _ = (pool_id, signer);
         None
+    }
+
+    /// The capability-intake issuer confirm: `issuerValidUntil(pool_id,
+    /// issuer)`, the last Unix second `issuer` may sign capabilities for the
+    /// pool (ADR 003 §Capability delegation). Intake calls it only for a
+    /// capability that recovers to a key other than the pool owner.
+    ///
+    /// - `Some(0)` — the key was never an issuer, or no chain is wired.
+    /// - `Some(u64::MAX)` — an active issuer.
+    /// - `Some(t)` — a revoked issuer, valid through `t`.
+    /// - `None` — the read faulted; intake drops the capability.
+    ///
+    /// The default answers `Some(0)`: the bare [`PoolProjection`] and test
+    /// doubles hold no chain. The production wrapper
+    /// ([`crate::payment_settlement::ResolvingPoolView`]) reads a
+    /// `(pool, issuer)` once in a batched admit read and keeps the answer for
+    /// [`POOL_REFRESH_INTERVAL`].
+    async fn issuer_valid_until(&self, pool_id: B256, issuer: Address) -> Option<u64> {
+        let _ = (pool_id, issuer);
+        Some(0)
     }
 }
 

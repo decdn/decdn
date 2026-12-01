@@ -6778,7 +6778,6 @@ async fn build_node_b(
         &[(leaf_pool_id, leaf_eth_addr, leaf_eth_addr, leaf_deposit)],
         max_blob_size_bytes,
         64,
-        None,
         DEFAULT_TEST_PULL_DEADLINES,
     )
     .await
@@ -6802,10 +6801,6 @@ async fn build_node_b(
 /// and the ADR 011 compliance gates key on the FUNDER. Passing the same address
 /// twice is the undelegated default.
 ///
-/// `content_deny` wires B's ADR 011 deny-set. `None` means "deny nothing" (the
-/// steady state for every other caller); a shared `Arc` lets a test flip an entry
-/// on mid-stream.
-///
 /// `node_pull_deadlines` is B's own upstream `(pull_timeout, stall_timeout)`. Pass
 /// [`DEFAULT_TEST_PULL_DEADLINES`] unless the test is about the deadline gate itself — see
 /// [`provisioned_origin_with_deadlines`] for the one case that is.
@@ -6820,7 +6815,6 @@ async fn build_node_b_with_leaves(
     leaves: &[(B256, Address, Address, U256)],
     max_blob_size_bytes: u64,
     engine_max_blob_mb: u64,
-    content_deny: Option<Arc<decdn_node::content_deny::ContentDenylist>>,
     node_pull_deadlines: (Duration, Duration),
 ) -> Result<(
     Arc<decdn_node::handlers::client::ClientHandler>,
@@ -6842,7 +6836,6 @@ async fn build_node_b_with_leaves(
         leaves,
         max_blob_size_bytes,
         engine_max_blob_mb,
-        content_deny,
         node_pull_deadlines,
         |store| Arc::new(store) as Arc<dyn PoolStateStore>,
     )
@@ -6863,7 +6856,6 @@ async fn build_node_b_with_store(
     leaves: &[(B256, Address, Address, U256)],
     max_blob_size_bytes: u64,
     engine_max_blob_mb: u64,
-    content_deny: Option<Arc<decdn_node::content_deny::ContentDenylist>>,
     node_pull_deadlines: (Duration, Duration),
     wrap_store: impl FnOnce(MemoryPoolStateStore) -> Arc<dyn PoolStateStore>,
 ) -> Result<(
@@ -6965,9 +6957,6 @@ async fn build_node_b_with_store(
             deps.pull_through = Some(Duration::from_secs(20));
             deps.pull_through_origin = Some(Arc::new(origin));
             support::set_pool_view(deps, pool_view);
-            if let Some(deny) = content_deny {
-                deps.content_deny = deny;
-            }
         },
     )?;
 
@@ -7402,27 +7391,20 @@ async fn window_pull_through_completes_a_multi_mb_blob() -> Result<()> {
     Ok(())
 }
 
-/// COMPLIANCE REGRESSION GUARD (ADR 011 §On Blacklist Event), WINDOW half.
+/// COMPLIANCE REGRESSION GUARD (ADR 011), WINDOW half.
 ///
-/// `client_loopback.rs`'s `blacklisting_the_funder_mid_stream_cuts_off_a_
-/// delegated_delivery` pins the same property on the cache-hit `delivery.rs`
-/// path, but it structurally cannot reach this one: its harness wires no
-/// `pull_through_origin`, and `serve_via_window_pull_through` is only entered
-/// when that provider is `Some`. So the window loop's per-interval re-check —
-/// which reads the funder ONCE at the top of the serve and re-consults it after
-/// every accepted voucher — was guarded by a comment and nothing else.
-///
-/// Here the leaf's pool is funded by one address and its lane signed by a DIFFERENT,
-/// never-blacklisted delegate. Nothing is denied at open time, so the request is
-/// admitted, B starts fusing the upstream pull with downstream delivery, and only
-/// then does the FUNDER go on the deny-set. If the re-check were re-keyed onto
-/// `voucher_signer`, the clean delegate would launder the blacklisted funder and
-/// the 12 MiB delivery would run to completion — which is what this test fails on.
+/// `client_loopback.rs`'s `takedown_mid_stream_terminates_the_delivery` pins
+/// the same property on the cache-hit `delivery.rs` path, but it structurally
+/// cannot reach this one: its harness wires no `pull_through_origin`, and
+/// `serve_via_window_pull_through` is only entered when that provider is
+/// `Some`. Here nothing is refused at open time, so the request is admitted,
+/// B starts fusing the upstream pull with downstream delivery, and only then
+/// does a regional notice list the hash's tag. The window loop's per-frame
+/// re-check must cut the 12 MiB delivery off.
 #[tokio::test(flavor = "multi_thread")]
-async fn window_pull_through_funder_blacklisted_mid_stream_cuts_off_a_delegated_delivery()
--> Result<()> {
+async fn window_pull_through_listing_mid_stream_cuts_off_the_delivery() -> Result<()> {
     // Many 1 MiB chunks, so plenty of re-check boundaries remain
-    // after the deny-set flip lands. Kept under node A's 16 MiB engine cap.
+    // after the listing lands. Kept under node A's 16 MiB engine cap.
     let payload = vec![0x6Bu8; 12 * 1024 * 1024];
     let hash = support::register_payload(&payload);
 
@@ -7436,10 +7418,7 @@ async fn window_pull_through_funder_blacklisted_mid_stream_cuts_off_a_delegated_
     let leaf_funder = Arc::new(PrivateKeySigner::random());
     let leaf_delegate = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x2F);
-    // Starts empty: the admission gates must admit the request, so the cut-off
-    // can only come from the mid-stream check.
-    let deny = Arc::new(decdn_node::content_deny::ContentDenylist::empty());
-    let (handler_b, b_target, ep_b, _recorded, _cache_b, b_metrics, _local_rep, b_operator) =
+    let (handler_b, b_target, ep_b, _recorded, cache_b, b_metrics, _local_rep, b_operator) =
         build_node_b_with_leaves(
             a_id,
             a_addr,
@@ -7455,7 +7434,6 @@ async fn window_pull_through_funder_blacklisted_mid_stream_cuts_off_a_delegated_
             )],
             0,
             64,
-            Some(Arc::clone(&deny)),
             DEFAULT_TEST_PULL_DEADLINES,
         )
         .await?;
@@ -7482,8 +7460,8 @@ async fn window_pull_through_funder_blacklisted_mid_stream_cuts_off_a_delegated_
     });
 
     // Wait until the window loop is demonstrably running: the pause counter only
-    // ticks inside it, past the funder read at the top of the serve. Flipping the
-    // deny-set before this would race the open-time gates and prove nothing.
+    // ticks inside it. Listing the tag before this would race the open-time
+    // gates and prove nothing.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while counter_value(&b_metrics, "node_pull_through_window_paused_total")? == 0 {
         anyhow::ensure!(
@@ -7493,16 +7471,15 @@ async fn window_pull_through_funder_blacklisted_mid_stream_cuts_off_a_delegated_
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    // Only the FUNDER is blacklisted; the delegate signer stays clean.
-    deny.set_chain_origins(std::collections::HashSet::from([leaf_funder.address()]));
+    cache_b.set_chain_deny_tags([decdn_protocol::deny_tag(hash.as_bytes())].into());
 
     let outcome = tokio::time::timeout(Duration::from_secs(45), leaf)
         .await
         .map_err(|_| anyhow::anyhow!("the leaf pull never returned"))??;
     anyhow::ensure!(
         outcome.is_err(),
-        "delivery completed for a blacklisted funder — the window loop's mid-stream \
-         re-check has been re-keyed onto the voucher signer: {outcome:?}"
+        "delivery completed for a listed hash — the window loop's mid-stream \
+         re-check did not run: {outcome:?}"
     );
     // The dispatch sink counts the stop once the serve task returns, which can
     // trail the leaf seeing the reset.
@@ -7560,7 +7537,6 @@ async fn window_pull_through_local_fault_refuses_internal_error_not_not_found() 
             )],
             0,
             64,
-            None,
             // B's fault: no stall budget, so no upstream pull may legally run.
             (Duration::from_secs(20), Duration::ZERO),
         )
@@ -7659,7 +7635,6 @@ async fn window_pull_through_honest_upstream_miss_still_refuses_not_found() -> R
             )],
             0,
             64,
-            None,
             DEFAULT_TEST_PULL_DEADLINES,
         )
         .await?;
@@ -7838,7 +7813,6 @@ async fn window_pull_through_concurrent_same_hash_single_upstream_pull() -> Resu
             ],
             0,
             64,
-            None,
             DEFAULT_TEST_PULL_DEADLINES,
         )
         .await?;
@@ -9782,7 +9756,6 @@ async fn window_pull_through_store_record_failure_is_a_node_fault_not_an_abandon
             )],
             0,
             64,
-            None,
             DEFAULT_TEST_PULL_DEADLINES,
             |store| {
                 Arc::new(support::FailingRecordStore { inner: store }) as Arc<dyn PoolStateStore>
@@ -10141,7 +10114,6 @@ async fn window_pull_through_oversized_upstream_stops_at_the_held_cap() -> Resul
             ],
             max_blob_size_bytes,
             64,
-            None,
             DEFAULT_TEST_PULL_DEADLINES,
         )
         .await?;
@@ -10444,7 +10416,6 @@ async fn window_pull_through_with_the_cap_already_held_is_refused_before_commit(
             ],
             cap,
             64,
-            None,
             DEFAULT_TEST_PULL_DEADLINES,
         )
         .await?;

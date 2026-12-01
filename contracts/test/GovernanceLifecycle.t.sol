@@ -122,7 +122,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             minBond: MIN_BOND,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
-            regionStabilityWindow: 7 days,
             currentTermsHash: TERMS_HASH,
             feeRouterEpochLength: EPOCH,
             feeRouterWindowEpochs: WINDOW_EPOCHS,
@@ -320,7 +319,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     // =================================================================
-    // CapacityBond (8 setters)
+    // CapacityBond (7 setters)
     // =================================================================
 
     function test_lifecycle_CapacityBond_setMinBond_happy() public {
@@ -361,21 +360,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             address(bond),
             abi.encodeCall(CapacityBond.setMaxMultiaddrSize, (uint256(32))),
             abi.encodeWithSelector(CapacityBond.ParamOutOfBounds.selector, uint256(32), uint256(64), uint256(1024))
-        );
-    }
-
-    function test_lifecycle_CapacityBond_setRegionStabilityWindow_happy() public {
-        _runLifecycle(address(bond), abi.encodeCall(CapacityBond.setRegionStabilityWindow, (14 days)));
-        assertEq(bond.regionStabilityWindow(), 14 days);
-    }
-
-    function test_lifecycle_CapacityBond_setRegionStabilityWindow_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(bond),
-            abi.encodeCall(CapacityBond.setRegionStabilityWindow, (uint256(31 days))),
-            abi.encodeWithSelector(
-                CapacityBond.ParamOutOfBounds.selector, uint256(31 days), uint256(3 days), uint256(30 days)
-            )
         );
     }
 
@@ -440,96 +424,47 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     // =================================================================
-    // ContentBlacklist (7 setters)
+    // ContentBlacklist (2 setters)
     // =================================================================
-
-    function test_lifecycle_ContentBlacklist_addHashGlobal_happy() public {
-        bytes32 h = keccak256("bad-content");
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.addHashGlobal, (h, "DMCA-2026-001")));
-        assertTrue(blacklist.isHashBlacklisted(h));
-    }
-
-    function test_lifecycle_ContentBlacklist_addHashGlobal_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.addHashGlobal, (bytes32(0), "DMCA-2026-001")),
-            abi.encodeWithSelector(ContentBlacklist.ZeroHash.selector)
-        );
-    }
-
-    function test_lifecycle_ContentBlacklist_removeHashGlobal_happy() public {
-        bytes32 h = keccak256("removable");
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.addHashGlobal, (h, "DMCA-2026-001")));
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.removeHashGlobal, (h)));
-        assertFalse(blacklist.isHashBlacklisted(h));
-    }
-
-    function test_lifecycle_ContentBlacklist_removeHashGlobal_outOfBounds() public {
-        // Removing a hash that was never added.
-        bytes32 h = keccak256("never-added");
-        _runLifecycleExpectExecuteRevert(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.removeHashGlobal, (h)),
-            abi.encodeWithSelector(ContentBlacklist.EntryNotBlacklisted.selector, bytes32("GLOBAL"), h)
-        );
-    }
-
-    function test_lifecycle_ContentBlacklist_addOperator_happy() public {
-        // ContentBlacklist.addOperator calls bond.ejectNode, which requires
-        // BLACKLIST_ROLE on CapacityBond — granted in _wireCrossContractRoles.
-        address op = address(0xDEAD01);
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.addOperator, (op)));
-        assertTrue(blacklist.isOperatorBlacklisted(op));
-    }
-
-    function test_lifecycle_ContentBlacklist_addOperator_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.addOperator, (address(0))),
-            abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector)
-        );
-    }
-
-    function test_lifecycle_ContentBlacklist_removeOperator_happy() public {
-        address op = address(0xDEAD02);
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.addOperator, (op)));
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.removeOperator, (op)));
-        assertFalse(blacklist.isOperatorBlacklisted(op));
-    }
-
-    // `removeOperator` has no revert path on its own (idempotent no-op when
-    // the operator isn't currently blacklisted) — happy-path only.
-
-    function test_lifecycle_ContentBlacklist_setOriginBlacklist_happy() public {
-        address origin = address(0xFEED01);
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.setOriginBlacklist, (origin, true)));
-        assertTrue(blacklist.isOriginBlacklisted(origin));
-    }
-
-    function test_lifecycle_ContentBlacklist_setOriginBlacklist_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.setOriginBlacklist, (address(0), true)),
-            abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector)
-        );
-    }
 
     function test_lifecycle_ContentBlacklist_registerRegionalBody_happy() public {
         address regionalBody = address(0xEEEE01);
         _runLifecycle(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody, multisig))
+            address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
         );
-        assertTrue(blacklist.hasRole(blacklist.REGIONAL_BODY_ROLE(), regionalBody));
-        assertEq(blacklist.getRegionalBody(REGION_DE).body, regionalBody);
+        assertEq(blacklist.regionalBodyOf(REGION_DE), regionalBody);
         assertEq(blacklist.regionOfBody(regionalBody), REGION_DE);
+
+        // The registered body writes its region's list directly, with no proposal.
+        bytes32 tag = keccak256("tag");
+        vm.prank(regionalBody);
+        blacklist.addTag(REGION_DE, tag, keccak256("notice"));
+        assertTrue(blacklist.isTagged(REGION_DE, tag));
     }
 
     function test_lifecycle_ContentBlacklist_registerRegionalBody_outOfBounds() public {
         _runLifecycleExpectExecuteRevert(
             address(blacklist),
-            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, address(0), multisig)),
+            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, address(0))),
             abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector)
+        );
+    }
+
+    function test_lifecycle_ContentBlacklist_deregisterRegionalBody_happy() public {
+        address regionalBody = address(0xEEEE02);
+        _runLifecycle(
+            address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
+        );
+        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)));
+        assertEq(blacklist.regionalBodyOf(REGION_DE), address(0));
+        assertEq(blacklist.regionOfBody(regionalBody), bytes32(0));
+    }
+
+    function test_lifecycle_ContentBlacklist_deregisterRegionalBody_outOfBounds() public {
+        _runLifecycleExpectExecuteRevert(
+            address(blacklist),
+            abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)),
+            abi.encodeWithSelector(ContentBlacklist.RegionalBodyNotRegistered.selector, REGION_DE)
         );
     }
 

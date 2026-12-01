@@ -1,6 +1,6 @@
 # deCDN Operator Terms
 
-**Version:** 1.0.0-draft
+**Version:** 1.1.0-draft
 **Status:** DRAFT — not yet validated by counsel. Shipped pre-testnet to establish the mechanism and posture; a counsel-reviewed successor is adopted later by a governance `currentTermsHash` bump, with no contract change.
 
 By registering a node on the deCDN network you, the operator, accept these
@@ -21,10 +21,13 @@ require that you follow it.
 
 The region you declare at registration (`regionHint`) determines which
 regional obligations and which regional governance body apply to your node.
-You will keep your declared region truthful, and you accept the content-removal
-and enforcement scope of your declared region as described in the network's
-content-takedown rules. Obligations that are specific to a jurisdiction attach
-to you through your declared region.
+You will keep your declared region truthful. Your node follows the notice list
+that the registered body of your declared region publishes, as described in
+the network's content-takedown rules, and you will not disable that. If you
+have obligations in further jurisdictions, you will configure your node to
+follow their lists as well. Obligations that are specific to a jurisdiction
+attach to you through your declared region and through any further region you
+follow.
 
 ## 3. Acting on knowledge of illegal content
 
@@ -49,10 +52,10 @@ compliance or non-compliance does not alter yours.
 
 ## 5. Consequences of breach
 
-If you breach these terms, the network's governance may act against your node
-under the content-takedown rules — including blacklisting and ejection —
-and you remain subject to enforcement by the authorities of your
-own jurisdiction. The on-chain record of your acceptance is evidence that you
+If you breach these terms, the network's governance may act under the
+content-takedown rules, including by removing your node as an origin for the
+content it serves, and you remain subject to enforcement by the authorities of
+your own jurisdiction. The on-chain record of your acceptance is evidence that you
 were on notice of these duties; it is not evidence that you performed them.
 
 ## 6. Changes to these terms

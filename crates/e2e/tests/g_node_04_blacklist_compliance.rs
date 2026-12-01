@@ -1,40 +1,38 @@
-//! G-NODE-04 — blacklist compliance loop (issue #1031).
+//! G-NODE-04 — regional notice-list compliance loop (issue #1031).
 //!
 //! Drives the full cross-layer loop on a real anvil deployment + in-process
-//! `decdn-node` daemon:
+//! `decdn-node` daemon. Every entry is a deny tag of the hash, listed by the
+//! registered body of a region (ADR 011 § Regional notice lists):
 //!
-//! - **Global compliance (`global_blacklist_compliance`):** a node holds and
-//!   serves blob `H`; governance adds `H` to `ContentBlacklist`; the node's
-//!   blacklist watcher evicts `H` (asserted via admin `evict` dry-run flipping
-//!   `was_present` true→false), then refuses paid delivery `Declined` *for the
-//!   blacklist reason* (its `chain_hash_denied` counter), and refuses a
-//!   voucher-less discovery open. Eviction is durable across a daemon restart.
-//! - **Regional scope (`regional_blacklist_scope`, ties GOV-05):** a US and a DE
-//!   node both hold `H2`; a US-regional entry is evicted by the US node and
-//!   ignored by the DE node. A global sentinel blob (held only by DE, blacklisted
-//!   *after* the regional entry) is the ordering barrier: DE evicting it proves
-//!   its watcher processed past the regional entry before we assert non-eviction.
-//! - **Scope transition (`regional_scope_transition`):** a US-regional entry is
-//!   retained-but-not-evicted by a DE operator, then evicted after the operator
-//!   `updateRegion`s to US — a scope change that emits no `ContentBlacklist`
-//!   event, so only the watcher's periodic re-scope of its retained deny-set
-//!   catches it.
-//!
+//! - **Compliance (`notice_list_compliance`):** a US node holds and serves blob
+//!   `H`; the US body lists `tag(H)`; the node's watcher evicts `H` (asserted
+//!   via admin `evict` dry-run flipping `was_present` true→false), then refuses
+//!   paid delivery `Declined` *for the notice reason* (its `chain_hash_denied`
+//!   counter), and refuses a voucher-less discovery open. Eviction is durable
+//!   across a daemon restart.
+//! - **Regional scope (`regional_notice_scope`, ties GOV-05):** a US and a DE
+//!   node both hold `H2`; a US entry is evicted by the US node and ignored by
+//!   the DE node. A DE entry for a sentinel blob (held only by DE, listed
+//!   *after* the US entry) is the ordering barrier: DE evicting it proves its
+//!   watcher processed past the US entry before we assert non-eviction.
+//! - **Region change (`region_change_follows_the_new_list`):** a US entry is
+//!   ignored by a DE operator, then evicted after the operator `updateRegion`s
+//!   to US — a change that writes nothing to `ContentBlacklist`, so only the
+//!   watcher's per-poll `regionHint` read catches it.
 //! - **Removal reversal (`removal_lifts_the_deny_but_eviction_is_sticky`):** the
-//!   `removeHashGlobal` slow path (an appeal / wrongful-entry reversal) lifts the
-//!   node's governance deny, so the refusal *reason* moves from `chain_hash_denied`
-//!   to the sticky eviction — but the wire code stays `Declined`, the blob stays
-//!   evicted, and a discovery open is still refused. Content un-eviction is not a
-//!   watcher action (eviction is durable and one-way, `evicted.log`).
+//!   body's `removeTag` (a wrongful-entry reversal) lifts the node's refusal, so
+//!   the refusal *reason* moves from `chain_hash_denied` to the sticky eviction
+//!   — but the wire code stays `Declined`, the blob stays evicted, and a
+//!   discovery open is still refused. Content un-eviction is not a watcher
+//!   action (eviction is durable and one-way, `evicted.log`).
 //! - **Open-stream interplay (`takedown_evicts_a_blob_pinned_by_an_open_stream`):**
 //!   a discovery open pins `H` for the life of its stream (the node answers
-//!   `ok`), then governance blacklists `H`; the watcher evicts it anyway. The
-//!   pin is LRU-exemption only — a governance takedown always wins (ADR 040
-//!   §Pinning).
+//!   `ok`), then the body lists `tag(H)`; the watcher evicts it anyway. The pin
+//!   is LRU-exemption only — a takedown always wins (ADR 040 §Pinning).
 //!
 //! **Coverage.** The journey exercises both node-side serving seams end-to-end
-//! against the daemon — delivery refusal (`Declined`, pinned to the governance
-//! deny by the node's per-reason counter) and the discovery open (a signed
+//! against the daemon — delivery refusal (`Declined`, pinned to the notice
+//! by the node's per-reason counter) and the discovery open (a signed
 //! refusal). DHT announce-suppression stays delegated to
 //! `crates/node/src/dht/publish.rs` unit tests (its `refuses` gate).
 
@@ -76,32 +74,32 @@ const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 /// `--test-threads 2` contention.
 const REMOVAL_OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
 
-/// The node's refusal counter for a governance hash deny.
+/// The node's refusal counter for a hash whose tag a followed list names.
 const CHAIN_HASH_DENIED: &str = "decdn_serve_stream_rejected_chain_hash_denied_total";
 /// The node's refusal counter for a blob it no longer holds after an open.
 const WITHDRAWN: &str = "decdn_serve_stream_rejected_withdrawn_total";
 
 #[tokio::test(flavor = "multi_thread")]
-async fn global_blacklist_compliance() -> anyhow::Result<()> {
-    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_global()))
+async fn notice_list_compliance() -> anyhow::Result<()> {
+    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_compliance()))
         .await
-        .context("global blacklist e2e exceeded the overall timeout")??;
+        .context("notice-list compliance e2e exceeded the overall timeout")??;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn regional_blacklist_scope() -> anyhow::Result<()> {
+async fn regional_notice_scope() -> anyhow::Result<()> {
     tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_regional()))
         .await
-        .context("regional blacklist e2e exceeded the overall timeout")??;
+        .context("regional scope e2e exceeded the overall timeout")??;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn regional_scope_transition() -> anyhow::Result<()> {
-    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_scope_transition()))
+async fn region_change_follows_the_new_list() -> anyhow::Result<()> {
+    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_region_change()))
         .await
-        .context("scope-transition e2e exceeded the overall timeout")??;
+        .context("region-change e2e exceeded the overall timeout")??;
     Ok(())
 }
 
@@ -121,7 +119,7 @@ async fn takedown_evicts_a_blob_pinned_by_an_open_stream() -> anyhow::Result<()>
     Ok(())
 }
 
-async fn run_global() -> anyhow::Result<()> {
+async fn run_compliance() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
@@ -144,10 +142,8 @@ async fn run_global() -> anyhow::Result<()> {
         .await?;
     assert_eq!(outcome.bytes, payload, "delivered bytes must match H");
 
-    // Governance blacklists H globally; advance a while to model the compliance
-    // window passing.
-    chain.add_hash_global(hash_key).await?;
-    time::increase_time(chain.admin(), 3600).await?;
+    // The US body lists tag(H).
+    chain.add_tag(region_key("US"), hash_key).await?;
 
     // The watcher evicts H — assert the blob left the store.
     let evicted = poll(Duration::from_secs(60), || async {
@@ -169,9 +165,9 @@ async fn run_global() -> anyhow::Result<()> {
     assert_open_refused(&chain, &node, hash, "an evicted blacklisted blob").await?;
 
     // Eviction is durable across a daemon restart — and so is its *cause*. The
-    // refusal assertion below is the cross-layer proof of the governance deny
-    // projection: `evicted.log` alone would bring the node back up refusing for
-    // the plain eviction, with the governance deny lost.
+    // refusal assertion below is the cross-layer proof of the tag projection:
+    // `evicted.log` alone would bring the node back up refusing for the plain
+    // eviction, with the notice lost.
     node.restart().await?;
     assert!(
         !evict_was_present(&admin, hash).await?,
@@ -199,11 +195,11 @@ async fn assert_refused_as_blacklisted(
         .err()
         .ok_or_else(|| anyhow::anyhow!("fetch of an evicted blacklisted blob must fail"))?;
     let msg = format!("{err:#}");
-    // A governance takedown and this operator's own `[content] denied_hashes`
+    // A regional notice and this operator's own `[content] denied_hashes`
     // share the one wire code `Declined` (ADR 011 §`StreamRequest` Response), so
     // a client cannot fingerprint an operator's private legal exposure. The
-    // counter proves the watcher's governance deny reaches the serve path on a
-    // real deployment, not only the eviction.
+    // counter proves the watcher's tag set reaches the serve path on a real
+    // deployment, not only the eviction.
     anyhow::ensure!(
         msg.contains("Declined"),
         "refusal must be Declined, got: {msg}"
@@ -279,7 +275,6 @@ async fn declined_counters(node: &NodeFixture) -> anyhow::Result<String> {
         "internal_error",
         "range_not_satisfiable",
         "blob_too_large",
-        "origin_denied",
     ] {
         let name = format!("decdn_serve_stream_rejected_{reason}_total");
         out.push(format!("{reason}={}", node.scrape_metric(&name).await?));
@@ -287,8 +282,8 @@ async fn declined_counters(node: &NodeFixture) -> anyhow::Result<String> {
     Ok(out.join(" "))
 }
 
-/// The `removeHashGlobal` reversal (an appeal / wrongful-entry override) lifts the
-/// governance deny but not the eviction: the refusal stays `Declined` but its
+/// The body's `removeTag` reversal (a wrongful-entry override) lifts the
+/// refusal but not the eviction: the refusal stays `Declined` but its
 /// reason moves to the sticky eviction, the blob stays evicted, and the
 /// node still refuses a discovery open. Content un-eviction is never a watcher
 /// action — `evicted.log` is durable and one-way.
@@ -320,9 +315,8 @@ async fn run_removal_reversal() -> anyhow::Result<()> {
     let client = ClientFixture::new(&chain).await?;
     let (mut session, _warm) = client.open_session(&chain, &node, warmup_hash).await?;
 
-    // Blacklist H globally and let the watcher evict it.
-    chain.add_hash_global(hash_key).await?;
-    time::increase_time(chain.admin(), 3600).await?;
+    // List tag(H) in US and let the watcher evict it.
+    chain.add_tag(region_key("US"), hash_key).await?;
     let evicted = poll(Duration::from_secs(60), || async {
         Ok((!evict_was_present(&admin, hash).await?).then_some(()))
     })
@@ -332,7 +326,7 @@ async fn run_removal_reversal() -> anyhow::Result<()> {
         "node never evicted the blacklisted blob H"
     );
 
-    // While the entry stands, delivery is refused for the governance deny.
+    // While the entry stands, delivery is refused for the notice.
     let denied = poll_refusal_reason(
         &client,
         &mut session,
@@ -344,13 +338,13 @@ async fn run_removal_reversal() -> anyhow::Result<()> {
     )
     .await?;
     if let Err(last) = denied {
-        panic!("delivery must be refused for the governance deny while the entry stands: {last}");
+        panic!("delivery must be refused for the notice while the entry stands: {last}");
     }
 
-    // Governance removes the entry (the appeal / wrongful-entry slow path). The
-    // watcher lifts the governance deny on the `HashRemoved` tail event, moving
-    // the refusal reason to the sticky eviction (`undeny_hash`).
-    chain.remove_hash_global(hash_key).await?;
+    // The body removes the entry (the wrongful-entry reversal). The watcher
+    // applies the `TAG_REMOVE` record and drops the tag, moving the refusal
+    // reason to the sticky eviction.
+    chain.remove_tag(region_key("US"), hash_key).await?;
 
     // Mine across the poll, so the `safe` block the ledger poll pins moves past
     // the removal. `180s` covers the `10s` RPC timeout plus poll jitter under
@@ -367,14 +361,14 @@ async fn run_removal_reversal() -> anyhow::Result<()> {
     .await?;
     if let Err(last) = reverted {
         panic!(
-            "removal must lift the governance deny — the refusal must move to the \
+            "removal must lift the notice refusal — the refusal must move to the \
              sticky eviction once the entry is gone; last refusal was: {last}"
         );
     }
 
     // The eviction itself is sticky and one-way: the blob is still gone and a
-    // discovery open still declines it, even though the hash is no longer
-    // blacklisted.
+    // discovery open still declines it, even though the tag is no longer
+    // listed.
     assert!(
         !evict_was_present(&admin, hash).await?,
         "removal must NOT un-evict the blob (eviction is durable, one-way)"
@@ -383,16 +377,16 @@ async fn run_removal_reversal() -> anyhow::Result<()> {
         &chain,
         &node,
         hash,
-        "an evicted blob after the blacklist entry is removed",
+        "an evicted blob after the notice entry is removed",
     )
     .await?;
 
     Ok(())
 }
 
-/// An open stream's pin does not shield a blob from a governance takedown. A
+/// An open stream's pin does not shield a blob from a regional notice. A
 /// discovery open makes the node answer `ok` and pin H for the life of the
-/// stream; governance then blacklists H while the stream is still open, and the
+/// stream; the body then lists tag(H) while the stream is still open, and the
 /// watcher evicts it anyway — the pin is LRU-exemption only, and a takedown
 /// always wins (ADR 040 §Pinning).
 async fn run_open_stream_interplay() -> anyhow::Result<()> {
@@ -416,18 +410,17 @@ async fn run_open_stream_interplay() -> anyhow::Result<()> {
         "node must answer H (and so pin it for the open stream) before the takedown"
     );
 
-    // Blacklist H while the stream is open. The watcher evicts within a couple
+    // List tag(H) while the stream is open. The watcher evicts within a couple
     // of its 2s poll cycles, so the eviction is observed against a pin the
     // takedown had to override.
-    chain.add_hash_global(hash_key).await?;
-    time::increase_time(chain.admin(), 3600).await?;
+    chain.add_tag(region_key("US"), hash_key).await?;
     let evicted = poll(Duration::from_secs(60), || async {
         Ok((!evict_was_present(&admin, hash).await?).then_some(()))
     })
     .await?;
     assert!(
         evicted.is_some(),
-        "a governance takedown must evict a blob an open stream pins (the pin does not \
+        "a regional notice must evict a blob an open stream pins (the pin does not \
          shield it)"
     );
     held.cancel();
@@ -474,17 +467,16 @@ async fn run_regional() -> anyhow::Result<()> {
         "DE must hold the sentinel"
     );
 
-    // A US-regional entry (in scope for US, out of scope for DE), then a GLOBAL
-    // sentinel that DE holds. Emitting the sentinel *after* the regional entry
-    // makes DE's eviction of the sentinel a positive signal that its watcher has
-    // processed events at/after the regional entry — so a scope bug that evicts
-    // the regional entry a cycle late would already have fired before we assert
+    // A US entry (followed by US, not by DE), then a DE entry for a sentinel
+    // that DE holds. Listing the sentinel *after* the US entry makes DE's
+    // eviction of the sentinel a positive signal that its watcher has processed
+    // the ledger at/after the US entry — so a scope bug that evicts the US
+    // entry a cycle late would already have fired before we assert
     // non-eviction.
+    chain.add_tag(region_key("US"), to_b256(hash)).await?;
     chain
-        .add_hash_regional(region_key("US"), to_b256(hash))
+        .add_tag(region_key("DE"), to_b256(sentinel_hash))
         .await?;
-    chain.add_hash_global(to_b256(sentinel_hash)).await?;
-    time::increase_time(chain.admin(), 3600).await?;
 
     // US evicts the in-region entry.
     let us_evicted = poll(Duration::from_secs(60), || async {
@@ -493,24 +485,24 @@ async fn run_regional() -> anyhow::Result<()> {
     .await?;
     assert!(
         us_evicted.is_some(),
-        "US node never evicted the in-region blacklisted blob"
+        "US node never evicted the blob its list names"
     );
 
-    // Barrier: DE evicting the global sentinel proves its watcher processed past
-    // the regional entry.
+    // Barrier: DE evicting its sentinel proves its watcher processed past the
+    // US entry.
     let de_barrier = poll(Duration::from_secs(60), || async {
         Ok((!evict_was_present(&de_admin, sentinel_hash).await?).then_some(()))
     })
     .await?;
     assert!(
         de_barrier.is_some(),
-        "DE node never evicted the global sentinel (watcher not processing events)"
+        "DE node never evicted its sentinel (watcher not processing the ledger)"
     );
 
-    // DE ignored the US-regional entry: still holds H2 and still delivers it.
+    // DE ignored the US entry: still holds H2 and still delivers it.
     assert!(
         evict_was_present(&de_admin, hash).await?,
-        "DE (out-of-region) node must NOT evict a US-regional entry"
+        "a DE node must NOT evict a US entry"
     );
     let outcome = ClientFixture::new(&chain)
         .await?
@@ -524,11 +516,11 @@ async fn run_regional() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A blacklist entry that is out of scope when first seen must still be evicted
-/// once a later transition brings it into scope — even though that transition
-/// (here `updateRegion`) emits no `ContentBlacklist` event, so it is only caught
-/// by the watcher's periodic re-scope of its retained deny-set.
-async fn run_scope_transition() -> anyhow::Result<()> {
+/// An entry in a region the node does not follow must still be evicted once the
+/// node moves into that region — even though `updateRegion` writes nothing to
+/// `ContentBlacklist`, so only the watcher's per-poll `regionHint` read
+/// catches it.
+async fn run_region_change() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
@@ -541,36 +533,27 @@ async fn run_scope_transition() -> anyhow::Result<()> {
     let admin = node.admin_client()?;
     assert!(evict_was_present(&admin, hash).await?, "node must hold H");
 
-    // Blacklist H regionally for US — out of scope for the DE operator. The
-    // watcher retains it in its deny-set but must NOT evict.
-    chain
-        .add_hash_regional(region_key("US"), to_b256(hash))
-        .await?;
-    // Several 2s poll cycles to confirm the out-of-scope entry is not evicted.
+    // List tag(H) for US — a list the DE operator does not follow, so the
+    // watcher must NOT evict.
+    chain.add_tag(region_key("US"), to_b256(hash)).await?;
+    // Several 2s poll cycles to confirm the unfollowed entry is not evicted.
     tokio::time::sleep(Duration::from_secs(8)).await;
     assert!(
         evict_was_present(&admin, hash).await?,
-        "out-of-region entry must NOT be evicted before the region changes"
+        "a US entry must NOT be evicted before the region changes"
     );
 
-    // The operator registered as DE, which stamps `regionLastChanged`; the
-    // `updateRegion` cooldown (= REGION_STABILITY_WINDOW) runs from that stamp,
-    // so step past it before the region change or the tx reverts
-    // `RegionCooldownActive`.
-    let window = chain.region_stability_window().await?;
-    chain.advance_time(window + 60).await?;
-
-    // Operator moves to US (no ContentBlacklist event fires) — H is now in scope.
+    // Operator moves to US (nothing is written to ContentBlacklist).
     chain.update_region(node.operator(), "US").await?;
 
-    // The periodic re-scope of the retained deny-set now finds H in scope and evicts.
+    // The next poll reads the new region, pages the US list and evicts.
     let evicted = poll(Duration::from_secs(60), || async {
         Ok((!evict_was_present(&admin, hash).await?).then_some(()))
     })
     .await?;
     assert!(
         evicted.is_some(),
-        "node must evict once the region transition brings H into scope"
+        "node must evict once it follows the list that names H"
     );
 
     Ok(())

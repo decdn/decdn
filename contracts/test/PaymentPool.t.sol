@@ -47,6 +47,35 @@ contract RejectingWallet {
     }
 }
 
+/// @dev A `CapabilityReg` from a 65-byte `r ‖ s ‖ v` signature, folded into the
+///      EIP-2098 compact pair the contract takes. Any other length becomes a
+///      zero pair, which recovers nothing. A free function, so its named
+///      parameters match the struct's fields without shadowing test state.
+function _reg(address signer, uint64 spendingCap, uint64 expiry, bytes memory ownerSig)
+    pure
+    returns (PaymentPoolBase.CapabilityReg memory)
+{
+    (bytes32 r, bytes32 vs) = _compact(ownerSig);
+    return PaymentPoolBase.CapabilityReg(signer, spendingCap, expiry, r, vs);
+}
+
+/// @dev The EIP-2098 compact pair of a 65-byte `r ‖ s ‖ v` signature with
+///      `v` of 27 or 28, or a zero pair for any other input (another length or
+///      another `v`).
+function _compact(bytes memory sig) pure returns (bytes32 r, bytes32 vs) {
+    if (sig.length != 65) return (bytes32(0), bytes32(0));
+    bytes32 s;
+    uint8 v;
+    // solhint-disable-next-line no-inline-assembly
+    assembly ("memory-safe") {
+        r := mload(add(sig, 0x20))
+        s := mload(add(sig, 0x40))
+        v := byte(0, mload(add(sig, 0x60)))
+    }
+    if (v != 27 && v != 28) return (bytes32(0), bytes32(0));
+    vs = bytes32(uint256(s) | (uint256(v - 27) << 255));
+}
+
 contract PaymentPoolTest is Test {
     MockUSDC internal usdc;
     MockTokenMessengerV2 internal messenger;
@@ -105,6 +134,24 @@ contract PaymentPoolTest is Test {
         lanes[0] = PaymentPoolBase.LaneSettled({
             signer: signer_, newPaidCumulative: newPaidCumulative, bytesPaid: bytesPaid
         });
+    }
+
+    /// @dev Mirrors `PaymentPoolBase.ClaimsRejected` for `vm.expectEmit`.
+    event ClaimsRejected(address indexed provider, PaymentPoolBase.Rejected[] items);
+
+    /// @dev Expect the next call to `emitter` to emit one `ClaimsRejected` for
+    ///      `payee` carrying the single item `(poolId, signer_, reason)`.
+    function _expectRejected(
+        address emitter,
+        address payee,
+        bytes32 poolId,
+        address signer_,
+        PaymentPoolBase.RejectReason reason
+    ) internal {
+        PaymentPoolBase.Rejected[] memory items = new PaymentPoolBase.Rejected[](1);
+        items[0] = PaymentPoolBase.Rejected({ poolId: poolId, signer: signer_, reason: reason });
+        vm.expectEmit(true, true, true, true, emitter);
+        emit ClaimsRejected(payee, items);
     }
 
     /// @dev Mirrors for `vm.expectEmit`: close and reclaim.
@@ -296,11 +343,30 @@ contract PaymentPoolTest is Test {
         assertEq(pool.getPool(id).deposit, DEPOSIT + 500e6);
     }
 
-    function test_topUp_onlyOwner() public {
+    /// Any caller can top up an open pool. The money stays the owner's: the
+    /// unspent rest refunds to the owner on `reclaim`.
+    function test_topUp_openToAnyCaller() public {
         bytes32 id = _open();
+        usdc.transfer(stranger, 500e6);
         vm.prank(stranger);
-        vm.expectRevert(PaymentPoolBase.NotPoolOwner.selector);
+        usdc.approve(address(pool), type(uint256).max);
+        vm.prank(stranger);
         pool.topUp(id, 500e6);
+        assertEq(pool.getPool(id).deposit, DEPOSIT + 500e6);
+
+        vm.prank(owner);
+        pool.closePool(id);
+        vm.warp(block.timestamp + DISPUTE_WINDOW);
+        uint256 before = usdc.balanceOf(owner);
+        pool.reclaim(id);
+        assertEq(usdc.balanceOf(owner) - before, DEPOSIT + 500e6, "refund goes to the owner");
+        assertEq(usdc.balanceOf(stranger), 0);
+    }
+
+    function test_topUp_revertsOnUnknownPool() public {
+        vm.prank(owner);
+        vm.expectRevert(PaymentPoolBase.PoolNotOpen.selector);
+        pool.topUp(keccak256("no such pool"), 1);
     }
 
     function test_topUp_revertsWhenClosing() public {
@@ -595,9 +661,7 @@ contract PaymentPoolTest is Test {
             new PaymentPoolBase.CapabilityReg[](capability.length == 0 ? 0 : 1);
         if (capability.length != 0) {
             (uint64 spendingCap, uint64 exp, bytes memory ownerSig) = abi.decode(capability, (uint64, uint64, bytes));
-            caps[0] = PaymentPoolBase.CapabilityReg({
-                signer: signer_, spendingCap: spendingCap, expiry: exp, ownerSig: ownerSig
-            });
+            caps[0] = _reg({ signer: signer_, spendingCap: spendingCap, expiry: exp, ownerSig: ownerSig });
         }
         PaymentPoolBase.LaneVoucher[] memory v = new PaymentPoolBase.LaneVoucher[](1);
         v[0] = _laneOf(signer_, amount, bytesDelivered, sig);
@@ -641,7 +705,9 @@ contract PaymentPoolTest is Test {
         assertEq(spent2, 500e6, "voucher-only redeem advanced spent");
     }
 
-    function test_redeem_firstRedeem_revertsOnBadCapabilitySig() public {
+    /// A bad owner signature registers nothing and is reported. The voucher
+    /// then rides no registration, so it is transient-empty and pays nothing.
+    function test_redeem_firstRedeem_skipsBadCapabilitySig() public {
         bytes32 id = _open();
         // The tuple advertises SPENDING_CAP but the signature is over a
         // different cap → recovery misses the owner.
@@ -649,19 +715,24 @@ contract PaymentPoolTest is Test {
         bytes memory badCap = abi.encode(SPENDING_CAP, expiry, ownerSig);
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidCapabilitySignature.selector);
-        _redeemOne(id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), badCap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidCapabilitySignature);
+        uint256 paid = _redeemOne(id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), badCap);
+
+        assertEq(paid, 0, "nothing pays");
+        (uint64 cap,,) = pool.authorized(id, signer);
+        assertEq(cap, 0, "nothing registers");
     }
 
-    function test_redeem_firstRedeem_revertsOnCapabilityForOtherOwner() public {
+    function test_redeem_firstRedeem_skipsCapabilityForOtherOwner() public {
         bytes32 id = _open();
         // Capability signed by a non-owner key.
         bytes memory ownerSig = _signCapabilityFor(address(pool), id, signer, SPENDING_CAP, expiry, STRANGER_PK);
         bytes memory cap = abi.encode(SPENDING_CAP, expiry, ownerSig);
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidCapabilitySignature.selector);
-        _redeemOne(id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), cap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidCapabilitySignature);
+        uint256 paid = _redeemOne(id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), cap);
+        assertEq(paid, 0, "nothing pays");
     }
 
     // -----------------------------------------------------------------
@@ -790,30 +861,37 @@ contract PaymentPoolTest is Test {
     }
 
     // -----------------------------------------------------------------
-    // redeem — structural reverts
+    // redeem — structural rejections
     // -----------------------------------------------------------------
 
     /// A voucher names its payee in the signed payload, and the contract
     /// rebuilds that payload with `msg.sender`. A node presenting another
     /// node's voucher therefore recovers the wrong signer, so the wrong-payee
-    /// case and the forged-signature case are one and the same revert — there
-    /// is no separate payee field to disagree with.
-    function test_redeem_revertsWhenCallerIsNotTheVouchersPayee() public {
+    /// case and the forged-signature case are one and the same rejection —
+    /// there is no separate payee field to disagree with.
+    function test_redeem_rejectsWhenCallerIsNotTheVouchersPayee() public {
         bytes32 id = _open();
         vm.prank(stranger);
-        vm.expectRevert(PaymentPoolBase.InvalidVoucherSignature.selector);
-        _redeemOne(
+        _expectRejected(address(pool), stranger, id, signer, PaymentPoolBase.RejectReason.InvalidVoucherSignature);
+        uint256 paid = _redeemOne(
             id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), _cap(id, SPENDING_CAP, expiry)
         );
+        assertEq(paid, 0, "another node's voucher pays nothing");
+        (uint64 wAmount,) = pool.watermark(id, signer, stranger);
+        assertEq(wAmount, 0, "and advances no lane");
     }
 
-    function test_redeem_revertsOnBadVoucherSig() public {
+    function test_redeem_rejectsBadVoucherSig() public {
         bytes32 id = _open();
         // Voucher signed over a different amount than submitted → recovery misses signer.
         Sig memory sig = _voucher(id, 300e6, 30_000_000);
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidVoucherSignature.selector);
-        _redeemOne(id, signer, provider, 301e6, 30_000_000, sig, _cap(id, SPENDING_CAP, expiry));
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidVoucherSignature);
+        uint256 paid = _redeemOne(id, signer, provider, 301e6, 30_000_000, sig, _cap(id, SPENDING_CAP, expiry));
+        assertEq(paid, 0, "a bad voucher signature pays nothing");
+        (uint64 cap,, uint64 spent) = pool.authorized(id, signer);
+        assertEq(cap, SPENDING_CAP, "the valid capability in the same group still registers");
+        assertEq(spent, 0, "and nothing is spent");
     }
 
     /// @notice A zero-cap or already-expired capability is never recorded, so
@@ -860,7 +938,7 @@ contract PaymentPoolTest is Test {
         assertEq(paid, 0, "an expired capability pays nothing");
     }
 
-    function test_redeem_revertsOnClosedPool() public {
+    function test_redeem_rejectsClosedPool() public {
         PaymentPoolHarness harness = _harness();
         vm.prank(owner);
         bytes32 id = harness.openPool(DEPOSIT);
@@ -868,7 +946,7 @@ contract PaymentPoolTest is Test {
         harness.forceStatus(id, PaymentPoolBase.Status.Closed);
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -882,8 +960,11 @@ contract PaymentPoolTest is Test {
             _signVoucherFor(address(harness), id, signer, provider, 300e6, 30_000_000, SIGNER_PK)
         );
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.PoolClosed.selector);
-        harness.redeemMany(_batch(id, caps, vouchers));
+        _expectRejected(address(harness), provider, id, address(0), PaymentPoolBase.RejectReason.PoolClosed);
+        uint256 paid = harness.redeemMany(_batch(id, caps, vouchers));
+        assertEq(paid, 0, "a closed pool pays nothing");
+        (uint64 cap,,) = harness.authorized(id, signer);
+        assertEq(cap, 0, "and registers no signer");
     }
 
     function test_redeem_allowedDuringClosingBeforeDeadline() public {
@@ -902,11 +983,13 @@ contract PaymentPoolTest is Test {
         _redeemOne(id, signer, provider, 200e6, 20_000_000, _voucher(id, 200e6, 20_000_000), "");
         assertEq(pool.getPool(id).totalRedeemed, 200e6);
 
-        // Past the deadline: redeem reverts PoolClosed.
+        // Past the deadline: the group is rejected as `PoolClosed`.
         vm.warp(block.timestamp + DISPUTE_WINDOW);
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.PoolClosed.selector);
-        _redeemOne(id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), "");
+        _expectRejected(address(pool), provider, id, address(0), PaymentPoolBase.RejectReason.PoolClosed);
+        uint256 paid = _redeemOne(id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), "");
+        assertEq(paid, 0, "past the deadline nothing pays");
+        assertEq(pool.getPool(id).totalRedeemed, 200e6);
     }
 
     // -----------------------------------------------------------------
@@ -969,31 +1052,257 @@ contract PaymentPoolTest is Test {
         Sig memory sig = _signVoucherFor(address(pool), id, address(wallet), provider, 300e6, 30_000_000, SIGNER_PK);
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidVoucherSignature.selector);
-        _redeemOne(id, address(wallet), provider, 300e6, 30_000_000, sig, cap);
+        _expectRejected(
+            address(pool), provider, id, address(wallet), PaymentPoolBase.RejectReason.InvalidVoucherSignature
+        );
+        uint256 paid = _redeemOne(id, address(wallet), provider, 300e6, 30_000_000, sig, cap);
+        assertEq(paid, 0, "an ERC-1271 voucher signer pays nothing");
     }
 
-    function test_redeem_acceptsErc1271CapabilityOwner() public {
-        // Pool owner is a smart-account wallet whose owner key is OWNER_PK.
-        MockERC1271Wallet ownerWallet = new MockERC1271Wallet(owner);
-        usdc.transfer(address(ownerWallet), 10_000e6);
-        vm.prank(address(ownerWallet));
-        usdc.approve(address(pool), type(uint256).max);
-        vm.prank(address(ownerWallet));
-        bytes32 id = pool.openPool(DEPOSIT);
+    /// Capability signatures are ECDSA only. A smart-account owner's key
+    /// signature is refused even when the wallet would honour it under
+    /// ERC-1271; the wallet delegates through `setIssuer` instead.
+    function test_redeem_rejectsErc1271CapabilityOwner() public {
+        bytes32 id = _openAsWallet(new MockERC1271Wallet(owner));
 
-        // Capability signed by the wallet's owner key; verified via ERC-1271 against the wallet.
         bytes memory cap = abi.encode(
             SPENDING_CAP, expiry, _signCapabilityFor(address(pool), id, signer, SPENDING_CAP, expiry, OWNER_PK)
         );
         Sig memory sig = _signVoucherFor(address(pool), id, signer, provider, 300e6, 30_000_000, SIGNER_PK);
 
         vm.prank(provider);
-        _redeemOne(id, signer, provider, 300e6, 30_000_000, sig, cap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidCapabilitySignature);
+        assertEq(_redeemOne(id, signer, provider, 300e6, 30_000_000, sig, cap), 0);
+        (uint64 cap2,,) = pool.authorized(id, signer);
+        assertEq(cap2, 0, "an ERC-1271 owner signature registers nothing");
+    }
 
-        (uint64 cap2, uint64 exp2,) = pool.authorized(id, signer);
-        assertEq(cap2, SPENDING_CAP, "ERC-1271 capability owner accepted");
-        assertEq(uint256(exp2), uint256(expiry));
+    /// A key the owner never named is rejected like any bad signature, and
+    /// the rest of the batch still pays.
+    function test_redeem_rejectsCapabilityFromAKeyNeverAnIssuer() public {
+        bytes32 id = _open();
+        vm.prank(provider);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidCapabilitySignature);
+        uint256 paid = _redeemOne(
+            id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), _issuerCap(id, signer)
+        );
+        assertEq(paid, 0);
+    }
+
+    /// A smart-account owner makes its owner key an issuer with one ordinary
+    /// call, and capabilities that key signs register.
+    function test_redeem_smartAccountOwnerDelegatesThroughIssuer() public {
+        MockERC1271Wallet wallet = new MockERC1271Wallet(owner);
+        bytes32 id = _openAsWallet(wallet);
+        vm.prank(address(wallet));
+        pool.setIssuer(id, owner);
+
+        bytes memory cap = abi.encode(
+            SPENDING_CAP, expiry, _signCapabilityFor(address(pool), id, signer, SPENDING_CAP, expiry, OWNER_PK)
+        );
+        Sig memory sig = _signVoucherFor(address(pool), id, signer, provider, 300e6, 30_000_000, SIGNER_PK);
+
+        vm.prank(provider);
+        assertEq(_redeemOne(id, signer, provider, 300e6, 30_000_000, sig, cap), 300e6);
+    }
+
+    /// @dev Open a pool owned by `wallet`, funded from this contract.
+    function _openAsWallet(MockERC1271Wallet wallet) internal returns (bytes32 id) {
+        usdc.transfer(address(wallet), 10_000e6);
+        vm.prank(address(wallet));
+        usdc.approve(address(pool), type(uint256).max);
+        vm.prank(address(wallet));
+        id = pool.openPool(DEPOSIT);
+    }
+
+    // -----------------------------------------------------------------
+    // Issuers
+    // -----------------------------------------------------------------
+
+    /// @dev The issuer key the tests below delegate to.
+    function _issuer() internal pure returns (address) {
+        return vm.addr(STRANGER_PK);
+    }
+
+    /// @dev A `_cap(...)` blob signed by the issuer key.
+    function _issuerCap(bytes32 id, address signer_) internal view returns (bytes memory) {
+        return abi.encode(
+            SPENDING_CAP, expiry, _signCapabilityFor(address(pool), id, signer_, SPENDING_CAP, expiry, STRANGER_PK)
+        );
+    }
+
+    function test_setIssuer_marksActiveAndEmits() public {
+        bytes32 id = _open();
+        vm.expectEmit(true, true, false, false, address(pool));
+        emit PaymentPoolBase.IssuerSet(id, _issuer());
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+
+        assertEq(pool.issuerValidUntil(id, _issuer()), type(uint64).max);
+        assertTrue(pool.isIssuer(id, _issuer()));
+        assertFalse(pool.isIssuer(id, stranger), "a key never set is no issuer");
+    }
+
+    function test_setIssuer_onlyOwner() public {
+        bytes32 id = _open();
+        vm.prank(_issuer());
+        vm.expectRevert(PaymentPoolBase.NotPoolOwner.selector);
+        pool.setIssuer(id, _issuer());
+    }
+
+    function test_setIssuer_rejectsZeroAddress() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        vm.expectRevert(PaymentPoolBase.ZeroAddress.selector);
+        pool.setIssuer(id, address(0));
+    }
+
+    function test_redeem_acceptsIssuerSignedCapability() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+
+        vm.prank(provider);
+        uint256 paid = _redeemOne(
+            id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), _issuerCap(id, signer)
+        );
+        assertEq(paid, 300e6);
+        (uint64 cap,,) = pool.authorized(id, signer);
+        assertEq(cap, SPENDING_CAP);
+    }
+
+    function test_revokeIssuer_waitsOutTheDisputeWindow() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+
+        uint64 validUntil = uint64(block.timestamp + DISPUTE_WINDOW);
+        vm.expectEmit(true, true, false, true, address(pool));
+        emit PaymentPoolBase.IssuerRevoked(id, _issuer(), validUntil);
+        vm.prank(owner);
+        pool.revokeIssuer(id, _issuer());
+        assertEq(pool.issuerValidUntil(id, _issuer()), validUntil);
+
+        // At the deadline a capability the issuer signed still registers.
+        vm.warp(validUntil);
+        assertTrue(pool.isIssuer(id, _issuer()));
+        vm.prank(provider);
+        uint256 paid = _redeemOne(
+            id, signer, provider, 300e6, 30_000_000, _voucher(id, 300e6, 30_000_000), _issuerCap(id, signer)
+        );
+        assertEq(paid, 300e6, "registrable until validUntil");
+    }
+
+    /// Past its `validUntil` a revoked issuer's capability registers nothing
+    /// and does not revert, so the rest of the batch still pays.
+    function test_redeem_lapsedIssuerCapabilitySkipsWithoutRevert() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+        vm.prank(owner);
+        pool.revokeIssuer(id, _issuer());
+        vm.warp(block.timestamp + DISPUTE_WINDOW + 1);
+        assertFalse(pool.isIssuer(id, _issuer()));
+
+        address signer2 = vm.addr(SIGNER_PK + 1);
+        PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](2);
+        caps[0] = _reg({
+            signer: signer,
+            spendingCap: SPENDING_CAP,
+            expiry: expiry,
+            ownerSig: _signCapabilityFor(address(pool), id, signer, SPENDING_CAP, expiry, STRANGER_PK)
+        });
+        caps[1] = _reg({
+            signer: signer2,
+            spendingCap: SPENDING_CAP,
+            expiry: expiry,
+            ownerSig: _signCapabilityFor(address(pool), id, signer2, SPENDING_CAP, expiry, OWNER_PK)
+        });
+        PaymentPoolBase.LaneVoucher[] memory vouchers = new PaymentPoolBase.LaneVoucher[](2);
+        vouchers[0] = _laneOf(
+            signer,
+            300e6,
+            30_000_000,
+            _signVoucherFor(address(pool), id, signer, provider, 300e6, 30_000_000, SIGNER_PK)
+        );
+        vouchers[1] = _laneOf(
+            signer2,
+            200e6,
+            20_000_000,
+            _signVoucherFor(address(pool), id, signer2, provider, 200e6, 20_000_000, SIGNER_PK + 1)
+        );
+
+        vm.prank(provider);
+        uint256 paid = pool.redeemMany(_batch(id, caps, vouchers));
+        assertEq(paid, 200e6, "only the owner-signed lane pays");
+        (uint64 cap,,) = pool.authorized(id, signer);
+        assertEq(cap, 0, "lapsed issuer registers nothing");
+    }
+
+    function test_revokeIssuer_onlyOwner() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+        vm.prank(_issuer());
+        vm.expectRevert(PaymentPoolBase.NotPoolOwner.selector);
+        pool.revokeIssuer(id, _issuer());
+    }
+
+    /// Revoking a key that is not active reverts, so a second revoke cannot
+    /// push an issuer's deadline out.
+    function test_revokeIssuer_requiresActiveIssuer() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        vm.expectRevert(PaymentPoolBase.IssuerNotActive.selector);
+        pool.revokeIssuer(id, _issuer());
+
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+        vm.prank(owner);
+        pool.revokeIssuer(id, _issuer());
+        vm.warp(block.timestamp + 1);
+        vm.prank(owner);
+        vm.expectRevert(PaymentPoolBase.IssuerNotActive.selector);
+        pool.revokeIssuer(id, _issuer());
+    }
+
+    /// Rotation: set the new key, then revoke the old one. Both sign until the
+    /// old key's deadline.
+    function test_issuer_rotationKeepsBothKeysValid() public {
+        bytes32 id = _open();
+        address next = vm.addr(STRANGER_PK + 1);
+        vm.startPrank(owner);
+        pool.setIssuer(id, _issuer());
+        pool.setIssuer(id, next);
+        pool.revokeIssuer(id, _issuer());
+        vm.stopPrank();
+        assertTrue(pool.isIssuer(id, _issuer()));
+        assertTrue(pool.isIssuer(id, next));
+
+        bytes32[] memory ids = new bytes32[](2);
+        ids[0] = id;
+        ids[1] = id;
+        address[] memory keys = new address[](2);
+        keys[0] = _issuer();
+        keys[1] = next;
+        uint64[] memory validUntil = pool.getIssuers(ids, keys);
+        assertEq(validUntil[0], uint64(block.timestamp + DISPUTE_WINDOW));
+        assertEq(validUntil[1], type(uint64).max);
+    }
+
+    function test_getIssuers_revertsOnLengthMismatch() public {
+        vm.expectRevert(PaymentPoolBase.LengthMismatch.selector);
+        pool.getIssuers(new bytes32[](1), new address[](0));
+    }
+
+    /// An issuer signs capabilities and nothing else.
+    function test_issuer_cannotCloseThePool() public {
+        bytes32 id = _open();
+        vm.prank(owner);
+        pool.setIssuer(id, _issuer());
+        vm.prank(_issuer());
+        vm.expectRevert(PaymentPoolBase.NotPoolOwner.selector);
+        pool.closePool(id);
     }
 
     /// @notice A capability the owner's key signed stays valid when the owner
@@ -1150,9 +1459,7 @@ contract PaymentPoolTest is Test {
         caps = new PaymentPoolBase.CapabilityReg[](capability.length == 0 ? 0 : 1);
         if (capability.length != 0) {
             (uint64 spendingCap, uint64 exp, bytes memory ownerSig) = abi.decode(capability, (uint64, uint64, bytes));
-            caps[0] = PaymentPoolBase.CapabilityReg({
-                signer: signer, spendingCap: spendingCap, expiry: exp, ownerSig: ownerSig
-            });
+            caps[0] = _reg({ signer: signer, spendingCap: spendingCap, expiry: exp, ownerSig: ownerSig });
         }
     }
 
@@ -1184,12 +1491,13 @@ contract PaymentPoolTest is Test {
     /// @notice Nothing hashes to zero, so a sealed voucher cannot be redeemed
     ///         at any index above 0. This is what makes the zero root a safe
     ///         sentinel rather than a special case.
-    function test_redeem_payWord_sealedVoucherRevertsAtAnyIndexAboveZero() public {
+    function test_redeem_payWord_sealedVoucherRejectedAtAnyIndexAboveZero() public {
         bytes32 id = _open();
         bytes memory cap = _cap(id, DEPOSIT, expiry);
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.BadPreimage.selector);
-        _redeemChained(id, _chained(5000, bytes32(0), CHUNK_PRICE, _preimage(SEED, 1), 1), cap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.BadPreimage);
+        uint256 paid = _redeemChained(id, _chained(5000, bytes32(0), CHUNK_PRICE, _preimage(SEED, 1), 1), cap);
+        assertEq(paid, 0);
     }
 
     /// @notice A REAL-root voucher settles its own `cumulative` the same way a
@@ -1282,20 +1590,22 @@ contract PaymentPoolTest is Test {
         v[0] = _laneOfChained(signer, 5000, 0, sig, root, root, _meter(CHUNK_PRICE, 0) | (uint256(1) << 72));
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.ChainMeterReservedNonZero.selector);
-        pool.redeemMany(_batch(id, _capsOf(_cap(id, DEPOSIT, expiry)), v));
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.ChainMeterReservedNonZero);
+        uint256 paid = pool.redeemMany(_batch(id, _capsOf(_cap(id, DEPOSIT, expiry)), v));
+        assertEq(paid, 0);
     }
 
     /// @notice A preimage from another chain is caller error, not transient
-    ///         pool state, so it reverts the whole call — unlike a zero-paying
-    ///         voucher, which is skipped.
-    function test_redeem_payWord_foreignPreimageRevertsTheWholeCall() public {
+    ///         pool state, so it is reported as a rejection — unlike a
+    ///         zero-paying voucher, which is skipped silently.
+    function test_redeem_payWord_foreignPreimageIsRejected() public {
         bytes32 id = _open();
         bytes32 root = _chainRoot(SEED);
         bytes memory cap = _cap(id, DEPOSIT, expiry);
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.BadPreimage.selector);
-        _redeemChained(id, _chained(5000, root, CHUNK_PRICE, _preimage(keccak256("other"), 3), 3), cap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.BadPreimage);
+        uint256 paid = _redeemChained(id, _chained(5000, root, CHUNK_PRICE, _preimage(keccak256("other"), 3), 3), cap);
+        assertEq(paid, 0);
     }
 
     /// @notice A shallower preimage cannot be passed off as a deeper one:
@@ -1305,8 +1615,9 @@ contract PaymentPoolTest is Test {
         bytes32 root = _chainRoot(SEED);
         bytes memory cap = _cap(id, DEPOSIT, expiry);
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.BadPreimage.selector);
-        _redeemChained(id, _chained(5000, root, CHUNK_PRICE, _preimage(SEED, 4), 5), cap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.BadPreimage);
+        uint256 paid = _redeemChained(id, _chained(5000, root, CHUNK_PRICE, _preimage(SEED, 4), 5), cap);
+        assertEq(paid, 0);
     }
 
     /// @notice Rollover, both ways round. Redeeming the retired chain and then
@@ -1426,15 +1737,17 @@ contract PaymentPoolTest is Test {
         uint64 huge = type(uint64).max;
         bytes memory cap = _cap(id, DEPOSIT, expiry);
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.ClaimOverflow.selector);
-        _redeemChained(id, _chained(huge, root, huge, _preimage(SEED, 1), 1), cap);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.ClaimOverflow);
+        uint256 paid = _redeemChained(id, _chained(huge, root, huge, _preimage(SEED, 1), 1), cap);
+        assertEq(paid, 0);
     }
 
-    /// @notice A bad preimage on ONE lane reverts the whole batch, where a
-    ///         zero-paying lane is merely skipped. That split is the point: a
-    ///         mismatched hash is caller error the node can fix locally, while
-    ///         a drained pool is transient state it should retry through.
-    function test_redeemMany_payWord_badPreimageLanePoisonsTheBatch() public {
+    /// @notice A bad preimage on ONE lane skips that lane alone, and the rest
+    ///         of the batch pays. The bad lane is reported in
+    ///         `ClaimsRejected`, where a zero-paying lane is skipped silently:
+    ///         a mismatched hash is caller error the node can fix locally,
+    ///         while a drained pool is transient state it should retry through.
+    function test_redeemMany_payWord_badPreimageLaneIsSkippedAndTheRestPay() public {
         bytes32 id = _open();
         bytes32 root = _chainRoot(SEED);
 
@@ -1451,8 +1764,11 @@ contract PaymentPoolTest is Test {
         );
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.BadPreimage.selector);
-        pool.redeemMany(_batch(id, _capsOf(_cap(id, DEPOSIT, expiry)), v));
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.BadPreimage);
+        uint256 paid = pool.redeemMany(_batch(id, _capsOf(_cap(id, DEPOSIT, expiry)), v));
+        assertEq(paid, 1000, "the healthy lane pays");
+        (uint64 wAmount,) = pool.watermark(id, signer, provider);
+        assertEq(wAmount, 1000, "the rejected lane advanced nothing past the healthy one");
     }
 
     /// @notice The chain adds no storage. `chainRoot`, `preimage` and
@@ -1515,7 +1831,7 @@ contract PaymentPoolTest is Test {
         address provider2 = address(0xCAFE);
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -1598,7 +1914,7 @@ contract PaymentPoolTest is Test {
         address signer2 = vm.addr(signer2Pk);
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer2,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -1621,7 +1937,7 @@ contract PaymentPoolTest is Test {
         assertEq(totalPaid, 100e6, "stale lane skipped without reverting; the fresh signer's voucher still pays");
     }
 
-    function test_redeemMany_revertsOnBadVoucherSignature() public {
+    function test_redeemMany_rejectsBadVoucherSignature() public {
         bytes32 id = _open();
         vm.prank(provider);
         _redeemOne(
@@ -1634,14 +1950,17 @@ contract PaymentPoolTest is Test {
         vouchers[0] = _laneOf(signer, 300e6, 30_000_000, _voucher(id, 299e6, 30_000_000));
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidVoucherSignature.selector);
-        pool.redeemMany(_batch(id, noCaps, vouchers));
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidVoucherSignature);
+        uint256 paid = pool.redeemMany(_batch(id, noCaps, vouchers));
+        assertEq(paid, 0);
+        (uint64 wAmount,) = pool.watermark(id, signer, provider);
+        assertEq(wAmount, 200e6, "the lane holds its earlier watermark");
     }
 
     /// A batch is redeemed for `msg.sender`, and every voucher's signature is
     /// checked against that payee. A node cannot present a batch of another
     /// node's vouchers: each one recovers the wrong signer.
-    function test_redeemMany_revertsWhenCallerIsNotTheVouchersPayee() public {
+    function test_redeemMany_rejectsWhenCallerIsNotTheVouchersPayee() public {
         bytes32 id = _open();
         vm.prank(provider);
         _redeemOne(
@@ -1654,15 +1973,16 @@ contract PaymentPoolTest is Test {
 
         // The voucher is signed for `provider`, not for this caller.
         vm.prank(stranger);
-        vm.expectRevert(PaymentPoolBase.InvalidVoucherSignature.selector);
-        pool.redeemMany(_batch(id, noCaps, vouchers));
+        _expectRejected(address(pool), stranger, id, signer, PaymentPoolBase.RejectReason.InvalidVoucherSignature);
+        uint256 paid = pool.redeemMany(_batch(id, noCaps, vouchers));
+        assertEq(paid, 0);
     }
 
-    function test_redeemMany_revertsOnBadCapabilityOwnerSig() public {
+    function test_redeemMany_rejectsBadCapabilityOwnerSig() public {
         bytes32 id = _open();
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -1672,8 +1992,10 @@ contract PaymentPoolTest is Test {
         PaymentPoolBase.LaneVoucher[] memory noVouchers = new PaymentPoolBase.LaneVoucher[](0);
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidCapabilitySignature.selector);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidCapabilitySignature);
         pool.redeemMany(_batch(id, caps, noVouchers));
+        (uint64 cap,,) = pool.authorized(id, signer);
+        assertEq(cap, 0, "nothing registers");
     }
 
     function test_redeemMany_capabilityRaisingNeitherFieldIsANoOp() public {
@@ -1684,7 +2006,7 @@ contract PaymentPoolTest is Test {
         // A second entry for the same signer with lower terms and a signature
         // that would fail if verified. It raises neither field, so it is never
         // evaluated.
-        caps[1] = PaymentPoolBase.CapabilityReg({ signer: signer, spendingCap: 1, expiry: 1, ownerSig: hex"00" });
+        caps[1] = _reg({ signer: signer, spendingCap: 1, expiry: 1, ownerSig: hex"00" });
         PaymentPoolBase.LaneVoucher[] memory noVouchers = new PaymentPoolBase.LaneVoucher[](0);
 
         vm.prank(provider);
@@ -1759,8 +2081,9 @@ contract PaymentPoolTest is Test {
     }
 
     /// A capability that raises a field is verified, so a bad owner signature
-    /// on a raise reverts against an existing registration too.
-    function test_redeemMany_raiseWithBadOwnerSigReverts() public {
+    /// on a raise is rejected against an existing registration too, and the
+    /// registration holds.
+    function test_redeemMany_raiseWithBadOwnerSigIsRejected() public {
         bytes32 id = _open();
         PaymentPoolBase.LaneVoucher[] memory noVouchers = new PaymentPoolBase.LaneVoucher[](0);
 
@@ -1770,15 +2093,17 @@ contract PaymentPoolTest is Test {
         pool.redeemMany(_batch(id, first, noVouchers));
 
         PaymentPoolBase.CapabilityReg[] memory raise = new PaymentPoolBase.CapabilityReg[](1);
-        raise[0] = PaymentPoolBase.CapabilityReg({
+        raise[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
             ownerSig: _signCapabilityFor(address(pool), id, signer, 1, expiry, OWNER_PK)
         });
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.InvalidCapabilitySignature.selector);
+        _expectRejected(address(pool), provider, id, signer, PaymentPoolBase.RejectReason.InvalidCapabilitySignature);
         pool.redeemMany(_batch(id, raise, noVouchers));
+        (uint64 cap,,) = pool.authorized(id, signer);
+        assertEq(cap, 1, "the registration holds its earlier cap");
     }
 
     function _capabilityReg(bytes32 id, uint64 spendingCap, uint64 capExpiry)
@@ -1786,7 +2111,7 @@ contract PaymentPoolTest is Test {
         view
         returns (PaymentPoolBase.CapabilityReg memory)
     {
-        return PaymentPoolBase.CapabilityReg({
+        return _reg({
             signer: signer,
             spendingCap: spendingCap,
             expiry: capExpiry,
@@ -1800,13 +2125,13 @@ contract PaymentPoolTest is Test {
         address signer2 = vm.addr(signer2Pk);
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](2);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
             ownerSig: _signCapabilityFor(address(pool), id, signer, SPENDING_CAP, expiry, OWNER_PK)
         });
-        caps[1] = PaymentPoolBase.CapabilityReg({
+        caps[1] = _reg({
             signer: signer2,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -1844,13 +2169,13 @@ contract PaymentPoolTest is Test {
         address signer2 = vm.addr(signer2Pk);
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](2);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer,
             spendingCap: DEPOSIT,
             expiry: expiry,
             ownerSig: _signCapabilityFor(address(pool), id, signer, DEPOSIT, expiry, OWNER_PK)
         });
-        caps[1] = PaymentPoolBase.CapabilityReg({
+        caps[1] = _reg({
             signer: signer2,
             spendingCap: DEPOSIT,
             expiry: expiry,
@@ -1915,7 +2240,7 @@ contract PaymentPoolTest is Test {
     {
         address s_ = vm.addr(pk);
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: s_,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -1940,9 +2265,9 @@ contract PaymentPoolTest is Test {
         );
     }
 
-    /// A closed pool anywhere in the call reverts the whole thing, including
-    /// the registrations and draws of pools that came before it.
-    function test_redeemMany_aClosedPoolRevertsEveryGroup() public {
+    /// A closed pool skips its own group only. The other groups in the call
+    /// register and pay as if it were absent.
+    function test_redeemMany_aClosedPoolSkipsOnlyItsGroup() public {
         bytes32 idA = _open();
         bytes32 idB = _open();
 
@@ -1951,7 +2276,7 @@ contract PaymentPoolTest is Test {
         vm.warp(block.timestamp + DISPUTE_WINDOW);
 
         PaymentPoolBase.CapabilityReg[] memory capsA = new PaymentPoolBase.CapabilityReg[](1);
-        capsA[0] = PaymentPoolBase.CapabilityReg({
+        capsA[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -1969,12 +2294,76 @@ contract PaymentPoolTest is Test {
         });
 
         vm.prank(provider);
-        vm.expectRevert(PaymentPoolBase.PoolClosed.selector);
-        pool.redeemMany(batches);
+        _expectRejected(address(pool), provider, idB, address(0), PaymentPoolBase.RejectReason.PoolClosed);
+        uint256 paid = pool.redeemMany(batches);
 
-        assertEq(pool.getPool(idA).totalRedeemed, 0, "the earlier group rolled back too");
+        assertEq(paid, 100e6, "the open pool's group pays");
+        assertEq(pool.getPool(idA).totalRedeemed, 100e6);
         (uint64 cap,,) = pool.authorized(idA, signer);
-        assertEq(cap, 0, "and so did its registration");
+        assertEq(cap, SPENDING_CAP, "and registers its signer");
+        assertEq(pool.getPool(idB).totalRedeemed, 0, "the closed pool pays nothing");
+    }
+
+    /// Every rejection in a call lands in one `ClaimsRejected`, in input
+    /// order, while every healthy claim in the same call pays.
+    function test_redeemMany_reportsEveryRejectionInOneEvent() public {
+        bytes32 idA = _open();
+        bytes32 idB = _open();
+        vm.prank(owner);
+        pool.closePool(idB);
+        vm.warp(block.timestamp + DISPUTE_WINDOW);
+
+        uint256 signer2Pk = 0x5162;
+        address signer2 = vm.addr(signer2Pk);
+
+        PaymentPoolBase.CapabilityReg[] memory capsA = new PaymentPoolBase.CapabilityReg[](2);
+        capsA[0] = _capabilityReg(idA, SPENDING_CAP, expiry);
+        // signer2's capability is signed by a stranger.
+        capsA[1] = _reg({
+            signer: signer2,
+            spendingCap: SPENDING_CAP,
+            expiry: expiry,
+            ownerSig: _signCapabilityFor(address(pool), idA, signer2, SPENDING_CAP, expiry, STRANGER_PK)
+        });
+        PaymentPoolBase.LaneVoucher[] memory vouchersA = new PaymentPoolBase.LaneVoucher[](2);
+        // Signed over a different amount than presented.
+        vouchersA[0] = _laneOf(signer, 100e6, 10_000_000, _voucher(idA, 99e6, 10_000_000));
+        vouchersA[1] = _laneOf(signer, 50e6, 5_000_000, _voucher(idA, 50e6, 5_000_000));
+
+        PaymentPoolBase.PoolBatch[] memory batches = new PaymentPoolBase.PoolBatch[](2);
+        batches[0] = PaymentPoolBase.PoolBatch({ poolId: idB, capabilities: capsA, vouchers: vouchersA });
+        batches[1] = PaymentPoolBase.PoolBatch({ poolId: idA, capabilities: capsA, vouchers: vouchersA });
+
+        PaymentPoolBase.Rejected[] memory items = new PaymentPoolBase.Rejected[](3);
+        items[0] = PaymentPoolBase.Rejected({
+            poolId: idB, signer: address(0), reason: PaymentPoolBase.RejectReason.PoolClosed
+        });
+        items[1] = PaymentPoolBase.Rejected({
+            poolId: idA, signer: signer2, reason: PaymentPoolBase.RejectReason.InvalidCapabilitySignature
+        });
+        items[2] = PaymentPoolBase.Rejected({
+            poolId: idA, signer: signer, reason: PaymentPoolBase.RejectReason.InvalidVoucherSignature
+        });
+
+        vm.prank(provider);
+        vm.expectEmit(true, true, true, true, address(pool));
+        emit ClaimsRejected(provider, items);
+        uint256 paid = pool.redeemMany(batches);
+        assertEq(paid, 50e6, "the one healthy voucher pays");
+    }
+
+    /// A call with no rejection emits no `ClaimsRejected`.
+    function test_redeemMany_cleanCallEmitsNoRejection() public {
+        bytes32 id = _open();
+        vm.recordLogs();
+        vm.prank(provider);
+        _redeemOne(
+            id, signer, provider, 100e6, 10_000_000, _voucher(id, 100e6, 10_000_000), _cap(id, SPENDING_CAP, expiry)
+        );
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            assertTrue(logs[i].topics[0] != ClaimsRejected.selector, "no ClaimsRejected on a clean call");
+        }
     }
 
     function test_redeemMany_settlesOnceForTheWholeBatch() public {
@@ -1983,13 +2372,13 @@ contract PaymentPoolTest is Test {
         address signer2 = vm.addr(signer2Pk);
 
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](2);
-        caps[0] = PaymentPoolBase.CapabilityReg({
+        caps[0] = _reg({
             signer: signer,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
             ownerSig: _signCapabilityFor(address(pool), id, signer, SPENDING_CAP, expiry, OWNER_PK)
         });
-        caps[1] = PaymentPoolBase.CapabilityReg({
+        caps[1] = _reg({
             signer: signer2,
             spendingCap: SPENDING_CAP,
             expiry: expiry,
@@ -2083,7 +2472,7 @@ contract PaymentPoolTest is Test {
             address who = vm.addr(pk);
             pks[i] = pk;
             signers[i] = who;
-            caps[i] = PaymentPoolBase.CapabilityReg({
+            caps[i] = _reg({
                 signer: who,
                 spendingCap: SPENDING_CAP,
                 expiry: expiry,
@@ -2211,7 +2600,7 @@ contract PaymentPoolTest is Test {
         // These lanes are all SEALED vouchers (zero root, zero preimage, zero
         // meter), so the walk is empty and the three words are pure zero bytes,
         // which is the cooperative path a finalized delivery actually redeems.
-        assertApproxEqAbs(gasUsed, 407_346, 5000, "redeemMany gas for N vouchers drifted from the pinned figure");
+        assertApproxEqAbs(gasUsed, 412_957, 5000, "redeemMany gas for N vouchers drifted from the pinned figure");
     }
 
     /// @notice Companion to `test_redeemMany_gas_NVouchers` — same setup,
@@ -2225,7 +2614,7 @@ contract PaymentPoolTest is Test {
         // Tolerance covers toolchain/compiler-version gas drift without
         // masking a real regression. See `test_redeemMany_gas_NVouchers` for
         // what the per-lane figure covers.
-        assertApproxEqAbs(gasUsed, 442_312, 5000, "redeemMany gas for N+1 vouchers drifted from the pinned figure");
+        assertApproxEqAbs(gasUsed, 448_355, 5000, "redeemMany gas for N+1 vouchers drifted from the pinned figure");
     }
 
     /// @dev Opens a fresh pool and, unlike `_redeemFreshLanesAndSnapshotGas`,
@@ -2251,7 +2640,7 @@ contract PaymentPoolTest is Test {
             address who = vm.addr(pk);
             pks[i] = pk;
             signers[i] = who;
-            caps[i] = PaymentPoolBase.CapabilityReg({
+            caps[i] = _reg({
                 signer: who,
                 spendingCap: SPENDING_CAP,
                 expiry: expiry,
@@ -2283,7 +2672,7 @@ contract PaymentPoolTest is Test {
         // N owner-signed capability registrations plus N cold voucher
         // settlements in one call.
         assertApproxEqAbs(
-            gasUsed, 695_329, 8000, "redeemMany gas for first-time N vouchers drifted from the pinned figure"
+            gasUsed, 705_091, 8000, "redeemMany gas for first-time N vouchers drifted from the pinned figure"
         );
     }
 
@@ -2301,7 +2690,7 @@ contract PaymentPoolTest is Test {
         emit log_named_uint("redeemMany gas, first-time N+1 vouchers", gasUsed);
         // Pinned from an actual `forge test -vv` run on this branch.
         assertApproxEqAbs(
-            gasUsed, 759_105, 8000, "redeemMany gas for first-time N+1 vouchers drifted from the pinned figure"
+            gasUsed, 769_714, 8000, "redeemMany gas for first-time N+1 vouchers drifted from the pinned figure"
         );
     }
 

@@ -81,7 +81,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             minBond: MIN_BOND,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
-            regionStabilityWindow: 7 days,
             currentTermsHash: keccak256("decdn operator terms v1"),
             feeRouterEpochLength: 7 days,
             feeRouterWindowEpochs: 13,
@@ -169,11 +168,9 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     function _redeem(bytes32 poolId) internal {
         uint64 expiry = uint64(block.timestamp + 365 days);
         PaymentPoolBase.CapabilityReg[] memory caps = new PaymentPoolBase.CapabilityReg[](1);
+        (bytes32 cr, bytes32 cvs) = _capabilitySig(poolId, signer, SPENDING_CAP, expiry, OWNER_PK);
         caps[0] = PaymentPoolBase.CapabilityReg({
-            signer: signer,
-            spendingCap: SPENDING_CAP,
-            expiry: expiry,
-            ownerSig: _capabilitySig(poolId, signer, SPENDING_CAP, expiry, OWNER_PK)
+            signer: signer, spendingCap: SPENDING_CAP, expiry: expiry, r: cr, vs: cvs
         });
         (bytes32 vr, bytes32 vvs) = _voucherSig(poolId, signer, operator, SETTLE_AMOUNT, SETTLE_BYTES, SIGNER_PK);
         PaymentPoolBase.LaneVoucher[] memory vouchers = new PaymentPoolBase.LaneVoucher[](1);
@@ -226,15 +223,16 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         );
     }
 
+    /// @dev A capability signature as the EIP-2098 compact pair `(r, vs)`.
     function _capabilitySig(bytes32 poolId, address signer_, uint64 spendingCap, uint64 expiry, uint256 pk)
         internal
         view
-        returns (bytes memory)
+        returns (bytes32 r, bytes32 vs)
     {
         bytes32 structHash = keccak256(abi.encode(CAPABILITY_TYPEHASH, signer_, spendingCap, poolId, expiry));
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", _domainSeparator(address(pool)), structHash));
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
-        return abi.encodePacked(r, s, v);
+        (uint8 v, bytes32 rr, bytes32 s) = vm.sign(pk, digest);
+        return (rr, bytes32(uint256(s) | (uint256(v - 27) << 255)));
     }
 
     /// @dev The EIP-2098 compact pair the contract takes: `vs` is `s` with the

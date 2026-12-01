@@ -17,7 +17,6 @@
 //! | Cache misses | [`node_origin`] (the paid node-to-node pull-through origin), [`selection`] (provider choice), [`dht`] (the content DHT) |
 //! | Payment | [`payment_settlement`] (seller-side redemption), [`buyer_pool`] and [`buyer_ledgers`] (buyer-side pools and lanes), [`pool_store`] and [`pool_view`] (lane state), [`onchain_tx`] (transaction submission) |
 //! | Chain watchers | [`chain_events`], [`blacklist_watcher`], [`chain_freshness`], [`binding_check`] |
-//! | Compliance | [`content_deny`] (the origin deny-set) |
 //! | Operations | [`admin`] (the loopback admin JSON-RPC server, [Local Admin HTTP]), [`metrics`], [`systemd_watchdog`] |
 //!
 //! Wire types live in [`decdn_protocol`]. The config schema and admin RPC types
@@ -37,7 +36,6 @@ pub mod chain_events;
 pub mod chain_freshness;
 pub mod coarse_clock;
 pub mod commands;
-pub mod content_deny;
 pub mod dht;
 pub mod dispatch;
 pub mod fee_shares;

@@ -245,6 +245,20 @@ impl ChainPool {
             payment_pool,
         })
     }
+
+    /// Whether `key` may sign capabilities for `pool_id` as an issuer now
+    /// (`isIssuer`).
+    ///
+    /// # Errors
+    ///
+    /// The read fails.
+    pub(super) async fn is_issuer(&self, pool_id: B256, key: Address) -> anyhow::Result<bool> {
+        self.contract
+            .isIssuer(pool_id, key)
+            .call()
+            .await
+            .map_err(|e| anyhow::anyhow!("isIssuer({pool_id}): {}", redacted(&e)))
+    }
 }
 
 #[async_trait]

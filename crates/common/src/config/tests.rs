@@ -2221,29 +2221,14 @@ fn parse_denied_hashes_none_and_empty_are_both_empty() -> anyhow::Result<()> {
 }
 
 #[test]
-fn parse_denied_origins_accepts_addresses_and_rejects_zero() -> anyhow::Result<()> {
-    let raw = vec!["0x000000000000000000000000000000000000dEaD".to_string()];
-    anyhow::ensure!(parse_denied_origins(Some(&raw))?.len() == 1);
-    let zero = vec!["0x0000000000000000000000000000000000000000".to_string()];
-    assert!(parse_denied_origins(Some(&zero)).is_err(), "zero rejected");
-    assert!(parse_denied_origins(Some(&["nope".to_string()])).is_err());
+fn parse_content_regions_normalizes_dedupes_and_rejects_unknown_codes() -> anyhow::Result<()> {
+    let raw = vec![" fr ".to_string(), "DE".to_string(), "fr".to_string()];
+    let regions = parse_content_regions(Some(&raw))?;
+    let codes: Vec<&str> = regions.iter().map(decdn_protocol::Region::as_str).collect();
+    anyhow::ensure!(codes == ["DE", "FR"], "{codes:?}");
+    anyhow::ensure!(parse_content_regions(None)?.is_empty());
+    assert!(parse_content_regions(Some(&["XYZ".to_string()])).is_err());
     Ok(())
-}
-
-#[test]
-fn parse_denied_origins_zero_error_advises_an_operator_not_a_contract() {
-    let zero = vec!["0x0000000000000000000000000000000000000000".to_string()];
-    let err = parse_denied_origins(Some(&zero))
-        .expect_err("zero rejected")
-        .to_string();
-    assert!(
-        err.contains("operator address"),
-        "denylist zero-address advice should be operator-oriented: {err}"
-    );
-    assert!(
-        !err.contains("deployed contract address"),
-        "denylist must not reuse the contract-address hint: {err}"
-    );
 }
 
 #[test]
@@ -2299,14 +2284,14 @@ fn disjoint_pinned_and_denied_hashes_are_accepted() -> anyhow::Result<()> {
 #[test]
 fn resolve_content_from_file_config() -> anyhow::Result<()> {
     let file: FileConfig = toml::from_str(&format!(
-        "[content]\ndenied_hashes = [\"{}\"]\ndenied_origins = [\"0x000000000000000000000000000000000000dEaD\"]\n",
+        "[content]\ndenied_hashes = [\"{}\"]\nregions = [\"de\"]\n",
         "cd".repeat(32)
     ))?;
     let mut bag = ConfigDiagnostics::new();
     let resolved = resolve_content_into(file.content.as_ref(), &mut bag);
     bag.into_result()?;
     anyhow::ensure!(resolved.denied_hashes.len() == 1);
-    anyhow::ensure!(resolved.denied_origins.len() == 1);
+    anyhow::ensure!(resolved.regions.len() == 1);
     Ok(())
 }
 
@@ -2316,7 +2301,7 @@ fn resolve_content_absent_section_denies_nothing() {
     let resolved = resolve_content_into(None, &mut bag);
     assert!(bag.into_result().is_ok());
     assert!(resolved.denied_hashes.is_empty());
-    assert!(resolved.denied_origins.is_empty());
+    assert!(resolved.regions.is_empty());
 }
 
 #[test]
