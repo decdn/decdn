@@ -247,6 +247,55 @@ pub trait Origin: std::fmt::Debug + Send + Sync + 'static {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// Read the first `min(max, object_len)` bytes of the object at `key`.
+    ///
+    /// `key` is a `/`-separated path relative to the origin root: a
+    /// publisher's own source path or a `.decdn/{hh}/{H}.meta` key
+    /// ([`decdn_bao_range::meta_key`]). `Ok(None)` means no such object. An
+    /// object shorter than `max` comes back whole. The bytes are
+    /// **untrusted**: a `.meta` header is verified against its hash by the
+    /// caller. A key that escapes the root, a refused object or a transport
+    /// fault surfaces as [`OriginPullError`]; the HTTP adapter faults a 403
+    /// here as [`OriginPullError::Permanent`], because a `.meta` read is the
+    /// presence answer.
+    ///
+    /// The default answers `Ok(None)`.
+    fn read_prefix(
+        &self,
+        _key: &str,
+        _max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Read exactly `[req.fetch_start, req.fetch_end)` of the object at
+    /// `key` (a `/`-separated path relative to the origin root).
+    ///
+    /// An object shorter than the span is [`OriginPullError::Permanent`], as
+    /// is a response that is not exactly the span. A missing object is
+    /// [`OriginRangeFetch::NotFound`]; the HTTP adapter reads a 403 as
+    /// missing. The returned `data` is **untrusted** until the engine
+    /// verifies it against the root hash.
+    ///
+    /// The default answers [`OriginRangeFetch::NotFound`].
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(OriginRangeFetch::NotFound) })
+    }
+
+    /// Enumerate the hashes whose `.decdn/{hh}/{H}.meta` object this origin
+    /// holds, so a node can advertise them before any pull-through. Only an
+    /// enumerable backend (the local filesystem) overrides it; the walk reads
+    /// file names, never contents. The default returns an empty list.
+    fn enumerate_meta(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// Tag identifying the backend type. Surfaced through
     /// [`crate::EvictionPreview::origin_kinds`] so admin dry-run callers
     /// can estimate origin egress cost (#439) — `Filesystem` is a local

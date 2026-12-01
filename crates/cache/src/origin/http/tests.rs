@@ -576,3 +576,124 @@ async fn fetch_range_data_404_and_403_are_not_found() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Each key segment is percent-encoded onto the base URL.
+#[tokio::test]
+async fn http_percent_encodes_segments() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"abcd".to_vec()))
+        .mount(&server)
+        .await;
+    let origin = HttpOrigin::parse(&server.uri())?;
+
+    match origin
+        .read_range(
+            "dir/a b#c.iso",
+            OriginRangeRequest {
+                fetch_start: 0,
+                fetch_end: 4,
+            },
+        )
+        .await?
+    {
+        OriginRangeFetch::Ranged { data } => anyhow::ensure!(data.as_ref() == b"abcd"),
+        OriginRangeFetch::NotFound => anyhow::bail!("expected Ranged, got NotFound"),
+    }
+    let requests = server
+        .received_requests()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("request recording is off"))?;
+    let first = requests
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no request arrived"))?;
+    anyhow::ensure!(
+        first.url.path() == "/dir/a%20b%23c.iso",
+        "path was {}",
+        first.url.path()
+    );
+    Ok(())
+}
+
+/// A key segment of `..` is refused before any request.
+#[tokio::test]
+async fn http_rejects_dot_dot_segment() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    let origin = HttpOrigin::parse(&server.uri())?;
+    let err = origin.read_prefix("a/../b", 16).await;
+    anyhow::ensure!(
+        matches!(err, Err(OriginPullError::Permanent(_))),
+        "got: {err:?}"
+    );
+    Ok(())
+}
+
+/// A prefix read asks for `Range: bytes=0-(max-1)` and returns the body; an
+/// origin that ignores `Range` and answers `200` is cut to `max` bytes.
+#[tokio::test]
+async fn http_read_prefix_returns_at_most_max() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    mount_get(
+        &server,
+        "ranged".to_owned(),
+        ResponseTemplate::new(206).set_body_bytes(b"hel".to_vec()),
+    )
+    .await;
+    mount_get(
+        &server,
+        "whole".to_owned(),
+        ResponseTemplate::new(200).set_body_bytes(b"hello world".to_vec()),
+    )
+    .await;
+    mount_get(&server, "empty".to_owned(), ResponseTemplate::new(416)).await;
+    mount_get(&server, "gone".to_owned(), ResponseTemplate::new(404)).await;
+    let origin = HttpOrigin::parse(&server.uri())?;
+
+    let got = origin.read_prefix("ranged", 3).await?;
+    anyhow::ensure!(got.as_deref() == Some(b"hel".as_slice()), "got: {got:?}");
+    let got = origin.read_prefix("whole", 5).await?;
+    anyhow::ensure!(got.as_deref() == Some(b"hello".as_slice()), "got: {got:?}");
+    let got = origin.read_prefix("empty", 5).await?;
+    anyhow::ensure!(got.as_deref() == Some(b"".as_slice()), "got: {got:?}");
+    anyhow::ensure!(origin.read_prefix("gone", 5).await?.is_none());
+
+    let requests = server
+        .received_requests()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("request recording is off"))?;
+    let range = requests
+        .iter()
+        .find(|r| r.url.path() == "/ranged")
+        .and_then(|r| r.headers.get("range"))
+        .and_then(|v| v.to_str().ok());
+    anyhow::ensure!(range == Some("bytes=0-2"), "range header was {range:?}");
+    Ok(())
+}
+
+/// A `403` on a prefix read is a permanent fault: the prefix read is the
+/// presence answer, and an absence is memoised.
+#[tokio::test]
+async fn http_prefix_403_is_fault() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    mount_get(&server, "locked".to_owned(), ResponseTemplate::new(403)).await;
+    let origin = HttpOrigin::parse(&server.uri())?;
+    let err = origin.read_prefix("locked", 16).await;
+    anyhow::ensure!(
+        matches!(err, Err(OriginPullError::Permanent(_))),
+        "got: {err:?}"
+    );
+    Ok(())
+}
+
+/// A `403` on a keyed range read is a missing object, as on the data read.
+#[tokio::test]
+async fn http_range_403_is_not_found() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    mount_get(&server, "locked".to_owned(), ResponseTemplate::new(403)).await;
+    let origin = HttpOrigin::parse(&server.uri())?;
+    anyhow::ensure!(matches!(
+        origin.read_range("locked", FIRST_KIB).await?,
+        OriginRangeFetch::NotFound
+    ));
+    Ok(())
+}

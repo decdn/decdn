@@ -85,6 +85,75 @@ impl FilesystemOrigin {
         self.base.join(shard).join(hex.as_str())
     }
 
+    /// The path of the `/`-separated `key` under the base. Each segment is
+    /// pushed on its own, so a leading slash cannot replace the base; empty
+    /// and `.` segments are dropped. A `..` segment or a symlink that leaves
+    /// the base is caught by [`Self::resolve_regular`].
+    fn path_for_key(&self, key: &str) -> PathBuf {
+        key.split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .fold(self.base.clone(), |path, seg| path.join(seg))
+    }
+
+    /// Read exactly `[req.fetch_start, req.fetch_end)` of the regular file at
+    /// `path`. `NotFound` when nothing exists there; an object shorter than
+    /// the span is a permanent fault.
+    async fn read_span(
+        &self,
+        path: &Path,
+        req: OriginRangeRequest,
+    ) -> Result<OriginRangeFetch, OriginPullError> {
+        let Some((canonical, _)) = self.resolve_regular(path).await? else {
+            return Ok(OriginRangeFetch::NotFound);
+        };
+
+        let mut file = match tokio::fs::File::open(&canonical).await {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(OriginRangeFetch::NotFound);
+            }
+            Err(err) => {
+                let msg = format!("cache.origin.path open failed for {}", canonical.display());
+                return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
+            }
+        };
+
+        // Empty span only arises for a zero-length blob; nothing to read.
+        if req.is_empty() {
+            return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
+        }
+
+        // Seek to the start and read exactly `req.len()` bytes. A short read
+        // (the on-disk object is smaller than the span the engine derived
+        // from the proven blob size) means the origin copy is stale or
+        // truncated: a permanent fault.
+        if let Err(err) = file.seek(std::io::SeekFrom::Start(req.fetch_start)).await {
+            let msg = format!("cache.origin.path seek failed for {}", canonical.display());
+            return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
+        }
+        let want = usize::try_from(req.len()).unwrap_or(usize::MAX);
+        let mut data = vec![0u8; want];
+        if let Err(err) = file.read_exact(&mut data).await {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Err(OriginPullError::Permanent(anyhow::anyhow!(
+                    "cache.origin.path entry {} is shorter than the range [{}, {})",
+                    canonical.display(),
+                    req.fetch_start,
+                    req.fetch_end
+                )));
+            }
+            let msg = format!(
+                "cache.origin.path range read failed for {}",
+                canonical.display()
+            );
+            return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
+        }
+
+        Ok(OriginRangeFetch::Ranged {
+            data: Bytes::from(data),
+        })
+    }
+
     /// Build the sibling outboard path: `{base}/{hex[0..2]}/{hex}.obao4`
     /// ([ADR 037 §Origin-tier pull-through](https://github.com/decdn/decdn/blob/main/adr/037-regional-proxy-warming.md)).
     /// Sits next to the data object so a pre-seed `cp`/`sync` carries both.
@@ -313,57 +382,108 @@ impl Origin for FilesystemOrigin {
         hash: Hash,
         req: OriginRangeRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
-        Box::pin(async move {
-            let Some((canonical, _)) = self.resolve_regular(&self.path_for(hash)).await? else {
-                return Ok(OriginRangeFetch::NotFound);
-            };
+        Box::pin(async move { self.read_span(&self.path_for(hash), req).await })
+    }
 
-            let mut file = match tokio::fs::File::open(&canonical).await {
+    fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let path = self.path_for_key(key);
+        Box::pin(async move {
+            let Some((canonical, meta)) = self.resolve_regular(&path).await? else {
+                return Ok(None);
+            };
+            let file = match tokio::fs::File::open(&canonical).await {
                 Ok(f) => f,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(OriginRangeFetch::NotFound);
-                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => {
                     let msg = format!("cache.origin.path open failed for {}", canonical.display());
                     return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
                 }
             };
-
-            // Empty span only arises for a zero-length blob; nothing to read.
-            if req.is_empty() {
-                return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
-            }
-
-            // Seek to the aligned start and read exactly `req.len()` bytes. A
-            // short read (the on-disk object is smaller than the aligned span
-            // the engine derived from the proven blob size) means the origin
-            // copy is stale or truncated: a permanent fault.
-            if let Err(err) = file.seek(std::io::SeekFrom::Start(req.fetch_start)).await {
-                let msg = format!("cache.origin.path seek failed for {}", canonical.display());
-                return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
-            }
-            let want = usize::try_from(req.len()).unwrap_or(usize::MAX);
-            let mut data = vec![0u8; want];
-            if let Err(err) = file.read_exact(&mut data).await {
-                if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                    return Err(OriginPullError::Permanent(anyhow::anyhow!(
-                        "cache.origin.path entry {} is shorter than the range [{}, {}); \
-                         re-run `decdn origin import` for the object",
-                        canonical.display(),
-                        req.fetch_start,
-                        req.fetch_end
-                    )));
-                }
+            let want = meta.len().min(max);
+            // `take(max)` bounds the read even when the file grew after the stat.
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(usize::try_from(want).unwrap_or(usize::MAX))
+                .map_err(|err| {
+                    classify_io_error(std::io::Error::new(std::io::ErrorKind::OutOfMemory, err))
+                })?;
+            file.take(max).read_to_end(&mut buf).await.map_err(|err| {
                 let msg = format!(
-                    "cache.origin.path range read failed for {}",
+                    "cache.origin.path prefix read failed for {}",
                     canonical.display()
                 );
-                return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
-            }
+                classify_io_error(err).map_inner(|e| e.context(msg))
+            })?;
+            Ok(Some(Bytes::from(buf)))
+        })
+    }
 
-            Ok(OriginRangeFetch::Ranged {
-                data: Bytes::from(data),
-            })
+    fn read_range(
+        &self,
+        key: &str,
+        req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        let path = self.path_for_key(key);
+        Box::pin(async move { self.read_span(&path, req).await })
+    }
+
+    fn enumerate_meta(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
+        Box::pin(async move {
+            // Presence-only walk of `{base}/.decdn/{hh}/{H}.meta`: the file
+            // name is the hash, so no content is read. A name that is not
+            // `{64 hex}.meta` under its own shard is ignored.
+            let meta_dir = self.base.join(decdn_bao_range::META_DIR);
+            let mut shards = match tokio::fs::read_dir(&meta_dir).await {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "cache.origin.path read_dir failed for {}",
+                        meta_dir.display()
+                    );
+                    return Err(classify_io_error(err).map_inner(|e| e.context(msg)));
+                }
+            };
+            let mut out = Vec::new();
+            while let Some(shard) = shards.next_entry().await.map_err(|err| {
+                classify_io_error(err)
+                    .map_inner(|e| e.context("cache.origin.path shard read failed".to_string()))
+            })? {
+                let shard_name = shard.file_name();
+                let Some(shard_str) = shard_name.to_str().filter(|s| s.len() == 2) else {
+                    continue;
+                };
+                match shard.file_type().await {
+                    Ok(ft) if ft.is_dir() => {}
+                    _ => continue,
+                }
+                // A shard that vanished mid-walk is not fatal to the rest.
+                let Ok(mut entries) = tokio::fs::read_dir(shard.path()).await else {
+                    continue;
+                };
+                while let Some(entry) = entries.next_entry().await.map_err(|err| {
+                    classify_io_error(err)
+                        .map_inner(|e| e.context("cache.origin.path entry read failed".to_string()))
+                })? {
+                    let name = entry.file_name();
+                    let Some(bytes) = name.to_str().and_then(decdn_bao_range::hash_from_meta_name)
+                    else {
+                        continue;
+                    };
+                    let hash = Hash::from_bytes(bytes);
+                    if hash.to_hex().get(..2) == Some(shard_str) {
+                        out.push(hash);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 

@@ -719,3 +719,152 @@ async fn a_dangling_outboard_symlink_is_permanent() -> anyhow::Result<()> {
     let err = origin.fetch_outboard(hash, 1 << 20).await.err();
     ensure_permanent("fetch_outboard", err, "symlink whose target does not exist")
 }
+
+/// Write `bytes` at the `/`-separated `key` under `base`.
+async fn seed_key(base: &Path, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let path = key
+        .split('/')
+        .fold(base.to_path_buf(), |p, seg| p.join(seg));
+    create_parent(&path).await?;
+    tokio::fs::write(&path, bytes).await?;
+    Ok(())
+}
+
+/// A prefix read of an object shorter than `max` returns the whole object.
+#[tokio::test]
+async fn fs_read_prefix_short_object_returns_whole() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    seed_key(tmp.path(), "models/a b.bin", b"hello").await?;
+
+    let got = origin.read_prefix("models/a b.bin", 1024).await?;
+    anyhow::ensure!(got.as_deref() == Some(b"hello".as_slice()), "got: {got:?}");
+    let capped = origin.read_prefix("models/a b.bin", 3).await?;
+    anyhow::ensure!(
+        capped.as_deref() == Some(b"hel".as_slice()),
+        "got: {capped:?}"
+    );
+    anyhow::ensure!(
+        origin.read_prefix("models/absent.bin", 3).await?.is_none(),
+        "a missing key is None"
+    );
+    Ok(())
+}
+
+/// A keyed range read returns exactly `[fetch_start, fetch_end)`.
+#[tokio::test]
+async fn fs_read_range_exact() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    seed_key(tmp.path(), "d/blob", b"0123456789").await?;
+
+    let req = OriginRangeRequest {
+        fetch_start: 2,
+        fetch_end: 6,
+    };
+    match origin.read_range("d/blob", req).await? {
+        OriginRangeFetch::Ranged { data } => {
+            anyhow::ensure!(data.as_ref() == b"2345", "got: {data:?}");
+        }
+        OriginRangeFetch::NotFound => anyhow::bail!("expected Ranged, got NotFound"),
+    }
+    anyhow::ensure!(
+        matches!(
+            origin.read_range("d/none", req).await?,
+            OriginRangeFetch::NotFound
+        ),
+        "a missing key is NotFound"
+    );
+    Ok(())
+}
+
+/// An object shorter than the requested span is a permanent fault.
+#[tokio::test]
+async fn fs_read_range_short_is_permanent() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    seed_key(tmp.path(), "d/blob", b"0123").await?;
+
+    let err = origin.read_range("d/blob", first_bytes(64)).await.err();
+    ensure_permanent("read_range", err, "shorter than the range")
+}
+
+/// A key that walks through a symlink out of the root is refused on both
+/// keyed reads.
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_rejects_key_escaping_root() -> anyhow::Result<()> {
+    let outside = tempfile::tempdir()?;
+    tokio::fs::write(outside.path().join("passwd"), b"secret").await?;
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    tokio::fs::symlink(outside.path(), tmp.path().join("a")).await?;
+
+    let err = origin.read_prefix("a/passwd", 16).await.err();
+    ensure_permanent("read_prefix", err, "outside base")?;
+    let err = origin.read_range("a/passwd", first_bytes(4)).await.err();
+    ensure_permanent("read_range", err, "outside base")?;
+    let outside_name = outside
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("tempdir has no name"))?;
+    let err = origin
+        .read_prefix(&format!("../{outside_name}/passwd"), 16)
+        .await
+        .err();
+    ensure_permanent("read_prefix", err, "outside base")
+}
+
+/// A key with a leading slash stays under the root.
+#[tokio::test]
+async fn fs_leading_slash_key_stays_under_root() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    seed_key(tmp.path(), "etc/passwd", b"inside").await?;
+
+    let got = origin.read_prefix("/etc/passwd", 16).await?;
+    anyhow::ensure!(got.as_deref() == Some(b"inside".as_slice()), "got: {got:?}");
+    Ok(())
+}
+
+/// `enumerate_meta` lists the `{root}/.decdn/{hh}/{H}.meta` hashes only: a
+/// stray file, a sharded `{hh}/{H}` data name and a malformed `.meta` name
+/// are ignored.
+#[tokio::test]
+async fn fs_enumerate_lists_meta_only() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    let a = Hash::new(b"meta-a");
+    let b = Hash::new(b"meta-b");
+    for h in [a, b] {
+        seed_key(tmp.path(), &decdn_bao_range::meta_key(&h.to_hex()), b"m").await?;
+    }
+    let sharded = Hash::new(b"sharded-name");
+    let sharded_hex = sharded.to_hex();
+    seed_key(
+        tmp.path(),
+        &format!("{}/{}", sharded_hex.get(..2).unwrap_or(""), sharded_hex),
+        b"data",
+    )
+    .await?;
+    seed_key(tmp.path(), ".decdn/ab/stray.txt", b"x").await?;
+    seed_key(tmp.path(), ".decdn/ab/short.meta", b"x").await?;
+    seed_key(tmp.path(), "top-level.meta", b"x").await?;
+
+    let mut got = origin.enumerate_meta().await?;
+    got.sort_by_key(|h| *h.as_bytes());
+    let mut want = vec![a, b];
+    want.sort_by_key(|h| *h.as_bytes());
+    anyhow::ensure!(got == want, "got: {got:?}");
+    Ok(())
+}
+
+/// A root with no `.decdn` directory enumerates empty.
+#[tokio::test]
+async fn fs_enumerate_meta_without_meta_dir_is_empty() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let origin = FilesystemOrigin::new(tmp.path()).await?;
+    anyhow::ensure!(origin.enumerate_meta().await?.is_empty(), "expected empty");
+    Ok(())
+}

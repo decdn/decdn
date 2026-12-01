@@ -260,24 +260,52 @@ impl Origin for HttpOrigin {
         req: OriginRangeRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
         Box::pin(async move {
-            // Ranged data read. `Range: bytes=a-(b-1)` is inclusive-end. A
-            // compliant origin answers `206 Partial Content` with exactly the
-            // requested span (see `get_range_bytes`).
             let data_url = self.url_for(&hash.to_hex(), hash)?;
-            // Empty span only for a zero-length blob — nothing to range.
-            if req.is_empty() {
-                return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
-            }
-            // Inclusive end: HTTP byte ranges are `[a, b]`, our span is
-            // `[fetch_start, fetch_end)`. `fetch_end > fetch_start` here (the
-            // empty-span case returned above), so the subtraction is sound.
-            let range_val = format!("bytes={}-{}", req.fetch_start, req.fetch_end - 1);
-            let want = req.len();
-            let Some(data) = self.get_range_bytes(&data_url, &range_val, want).await? else {
-                return Ok(OriginRangeFetch::NotFound);
-            };
-            Ok(OriginRangeFetch::Ranged { data })
+            self.range_at(&data_url, req).await
         })
+    }
+
+    fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let url = self.url_for_key(key);
+        Box::pin(async move {
+            let url = url?;
+            let url_log = redact_for_log(&url);
+            // `bytes=0-(max-1)`; a zero `max` still asks for one byte so the
+            // answer tells present from missing, and the body is cut to `max`.
+            let range_val = format!("bytes=0-{}", max.max(1) - 1);
+            let resp = self
+                .send(
+                    self.client.get(url.clone()).header(RANGE, range_val),
+                    &format!("GET {url_log} (prefix)"),
+                )
+                .await?;
+            let status = resp.status();
+            // A `416` answers a range over an empty object.
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                return Ok(Some(Bytes::new()));
+            }
+            if !status.is_success() {
+                // A 403 is a fault: the `.meta` read is the presence answer.
+                self.missing_or_fault(status, &url_log, "GET (prefix)", Forbidden::Fault)?;
+                return Ok(None);
+            }
+            // An origin that ignores `Range` answers `200` with the whole
+            // object; reading stops at `max` bytes.
+            self.collect_prefix(resp, max, url_log).await.map(Some)
+        })
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        let url = self.url_for_key(key);
+        Box::pin(async move { self.range_at(&url?, req).await })
     }
 
     fn fetch_outboard(
@@ -317,6 +345,81 @@ impl Origin for HttpOrigin {
 }
 
 impl HttpOrigin {
+    /// The URL of the `/`-separated `key` under the base URL, each segment
+    /// percent-encoded. Empty segments are dropped; a `.` or `..` segment is
+    /// a permanent fault, because a client would fold it into the path.
+    fn url_for_key(&self, key: &str) -> Result<reqwest::Url, OriginPullError> {
+        let mut url = self.base_url.as_url().clone();
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                OriginPullError::Permanent(anyhow::anyhow!("origin base URL cannot hold a path"))
+            })?;
+            segments.pop_if_empty();
+            for seg in key.split('/').filter(|s| !s.is_empty()) {
+                if seg == "." || seg == ".." {
+                    return Err(OriginPullError::Permanent(anyhow::anyhow!(
+                        "origin key {key:?} holds a {seg:?} segment"
+                    )));
+                }
+                segments.push(seg);
+            }
+        }
+        Ok(url)
+    }
+
+    /// Read exactly the span `req` of the object at `url` with one ranged GET.
+    /// `Range: bytes=a-(b-1)` is inclusive-end; a compliant origin answers
+    /// `206 Partial Content` with exactly the span (see `get_range_bytes`).
+    async fn range_at(
+        &self,
+        url: &reqwest::Url,
+        req: OriginRangeRequest,
+    ) -> Result<OriginRangeFetch, OriginPullError> {
+        // Empty span only for a zero-length blob — nothing to range.
+        if req.is_empty() {
+            return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
+        }
+        // Inclusive end: HTTP byte ranges are `[a, b]`, our span is
+        // `[fetch_start, fetch_end)`. `fetch_end > fetch_start` here (the
+        // empty-span case returned above), so the subtraction is sound.
+        let range_val = format!("bytes={}-{}", req.fetch_start, req.fetch_end - 1);
+        let Some(data) = self.get_range_bytes(url, &range_val, req.len()).await? else {
+            return Ok(OriginRangeFetch::NotFound);
+        };
+        Ok(OriginRangeFetch::Ranged { data })
+    }
+
+    /// Drain at most `max` bytes of `resp`'s body and drop the rest. The
+    /// per-chunk idle timeout bounds a slow-trickle origin.
+    async fn collect_prefix(
+        &self,
+        mut resp: reqwest::Response,
+        max: u64,
+        url_log: String,
+    ) -> Result<Bytes, OriginPullError> {
+        let cap = usize::try_from(max).unwrap_or(usize::MAX);
+        let mut buf = BytesMut::new();
+        while buf.len() < cap {
+            match tokio::time::timeout(self.chunk_idle_timeout, resp.chunk()).await {
+                Err(_elapsed) => {
+                    return Err(OriginPullError::Transient(anyhow::anyhow!(
+                        "origin GET {url_log} body read stalled"
+                    )));
+                }
+                Ok(Err(reqwest_err)) => {
+                    return Err(classify_reqwest_error(reqwest_err)
+                        .map_inner(|e| e.context(format!("origin GET {url_log} body failed"))));
+                }
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(chunk))) => {
+                    let room = cap - buf.len();
+                    buf.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or(&chunk));
+                }
+            }
+        }
+        Ok(buf.freeze())
+    }
+
     /// Send `req` on [`Self::io`] and wait for the response headers.
     /// `what` names the request in errors (`GET {url}`, already redacted).
     ///

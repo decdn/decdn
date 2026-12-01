@@ -609,3 +609,106 @@ async fn fetch_outboard_oversize_is_permanent_without_buffering() -> anyhow::Res
     );
     Ok(())
 }
+
+/// Both keyed reads address `{prefix}{key}` verbatim: the key is the
+/// publisher's own path, with no shard or hash layout applied.
+#[tokio::test]
+async fn s3_key_carries_prefix() -> anyhow::Result<()> {
+    let prefix_rule = mock!(Client::get_object)
+        .match_requests(|req| {
+            req.bucket() == Some(BUCKET)
+                && req.key() == Some("blobs/dir/a b.iso")
+                && req.range() == Some("bytes=0-3")
+        })
+        .then_output(|| {
+            GetObjectOutput::builder()
+                .body(ByteStream::from_static(b"abcd"))
+                .build()
+        });
+    let range_rule = mock!(Client::get_object)
+        .match_requests(|req| {
+            req.key() == Some("blobs/.decdn/ab/x.meta") && req.range() == Some("bytes=2-5")
+        })
+        .then_output(|| {
+            GetObjectOutput::builder()
+                .body(ByteStream::from_static(b"cdef"))
+                .build()
+        });
+    let client = mock_s3_client_match_any(&[&prefix_rule, &range_rule]);
+    let origin = s3_origin(client, "blobs/")?;
+
+    let got = origin.read_prefix("dir/a b.iso", 4).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b"abcd"[..]), "got: {got:?}");
+    let req = OriginRangeRequest {
+        fetch_start: 2,
+        fetch_end: 6,
+    };
+    match origin.read_range(".decdn/ab/x.meta", req).await? {
+        OriginRangeFetch::Ranged { data } => anyhow::ensure!(data.as_ref() == b"cdef"),
+        OriginRangeFetch::NotFound => anyhow::bail!("expected Ranged, got NotFound"),
+    }
+    anyhow::ensure!(prefix_rule.num_calls() == 1 && range_rule.num_calls() == 1);
+    Ok(())
+}
+
+/// A prefix read of an object shorter than `max` returns it whole; a missing
+/// key is `None`; the `416` S3 answers a range over an empty object is an
+/// empty prefix.
+#[tokio::test]
+async fn s3_read_prefix_short_missing_and_empty() -> anyhow::Result<()> {
+    let short = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("short"))
+        .then_output(|| {
+            GetObjectOutput::builder()
+                .body(ByteStream::from_static(b"hi"))
+                .build()
+        });
+    let missing = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("missing"))
+        .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
+    let empty = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("empty"))
+        .sequence()
+        .http_status(416, None)
+        .build();
+    let client = mock_s3_client_match_any(&[&short, &missing, &empty]);
+    let origin = s3_origin(client, "")?;
+
+    let got = origin.read_prefix("short", 1024).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b"hi"[..]), "got: {got:?}");
+    anyhow::ensure!(origin.read_prefix("missing", 8).await?.is_none());
+    let got = origin.read_prefix("empty", 8).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b""[..]), "got: {got:?}");
+    Ok(())
+}
+
+/// A keyed range read of a missing key is `NotFound`; an answer that is not
+/// the requested span is a permanent fault.
+#[tokio::test]
+async fn s3_read_range_missing_and_short() -> anyhow::Result<()> {
+    let missing = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("missing"))
+        .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
+    let short = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("short"))
+        .then_output(|| {
+            GetObjectOutput::builder()
+                .body(ByteStream::from_static(b"ab"))
+                .build()
+        });
+    let client = mock_s3_client_match_any(&[&missing, &short]);
+    let origin = s3_origin(client, "")?;
+    let req = OriginRangeRequest {
+        fetch_start: 0,
+        fetch_end: 8,
+    };
+
+    anyhow::ensure!(matches!(
+        origin.read_range("missing", req).await?,
+        OriginRangeFetch::NotFound
+    ));
+    ensure_permanent(
+        origin.read_range("short", req).await.err(),
+        "answered 2 bytes for a 8-byte range",
+    )
+}

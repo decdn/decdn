@@ -353,6 +353,100 @@ impl S3Origin {
         range: Option<String>,
         log_target: &str,
     ) -> Result<Option<aws_sdk_s3::operation::get_object::GetObjectOutput>, OriginPullError> {
+        match self.get_object_checked(key, range, log_target).await? {
+            Fetched::Found(resp) => Ok(Some(*resp)),
+            Fetched::Missing => Ok(None),
+            Fetched::Unsatisfiable => Err(OriginPullError::Permanent(anyhow::anyhow!(
+                "{log_target}: S3 GetObject returned 416"
+            ))),
+        }
+    }
+
+    /// The object key for the `/`-separated `key`: the configured prefix
+    /// followed by the key verbatim. A leading slash on `key` is dropped.
+    fn object_key(&self, key: &str) -> String {
+        format!("{}{}", self.prefix, key.trim_start_matches('/'))
+    }
+
+    /// Read exactly the span `req` of the object at `object_key` with one
+    /// ranged `GetObject`.
+    async fn range_at(
+        &self,
+        object_key: &str,
+        req: OriginRangeRequest,
+    ) -> Result<OriginRangeFetch, OriginPullError> {
+        // Empty span only for a zero-length blob.
+        if req.is_empty() {
+            return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
+        }
+
+        // S3 `Range` is inclusive-end (`bytes=a-b`), matching HTTP. S3 answers
+        // `206` for an honored range; the SDK surfaces that transparently, so
+        // the read validates by exact returned length instead of inspecting
+        // the status (a server that ignored the range returns the whole
+        // object and trips the length check).
+        let range_val = format!("bytes={}-{}", req.fetch_start, req.fetch_end - 1);
+        let want = req.len();
+        // `s3://bucket/key` is the conventional log shape. The bucket and
+        // prefix come from operator-set config; the key is a path the
+        // publisher chose. No credentials.
+        let log_target = format!("s3://{}/{} (range {range_val})", self.bucket, object_key);
+        let Some(resp) = self
+            .get_object(object_key, Some(range_val), &log_target)
+            .await?
+        else {
+            return Ok(OriginRangeFetch::NotFound);
+        };
+        // A ranged GET of a stored-compressed object returns encoded bytes,
+        // which break the offset-to-byte mapping the bao proof anchors on.
+        if resp
+            .content_encoding()
+            .is_some_and(|e| !e.trim().is_empty())
+        {
+            return Err(OriginPullError::Permanent(anyhow::anyhow!(
+                "{log_target}: object carries a Content-Encoding; the origin must store \
+                 canonical bytes"
+            )));
+        }
+        let wrong_length = |got: u64| {
+            OriginPullError::Permanent(anyhow::anyhow!(
+                "{log_target}: answered {got} bytes for a {want}-byte range; the object \
+                 is short or the origin ignores `Range`"
+            ))
+        };
+        // Fail on a `Content-Length` that doesn't match the requested span
+        // BEFORE collecting the body: an origin that ignored `Range` (and is
+        // about to stream the whole object) advertises the full length here.
+        // The exact-length gate on the collected bytes below is the
+        // load-bearing check; this only avoids reading a body already known
+        // to be wrong-sized.
+        if let Some(len) = resp.content_length() {
+            let len = u64::try_from(len).unwrap_or(u64::MAX);
+            if len != want {
+                return Err(wrong_length(len));
+            }
+        }
+        let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
+        let Some(data) = collect_bounded(resp.body, want_usize).await? else {
+            return Err(wrong_length(want.saturating_add(1)));
+        };
+        // Exact-length gate: a server that ignored `Range` (returned the
+        // whole object) or returned multipart bytes is rejected here.
+        let got = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if got != want {
+            return Err(wrong_length(got));
+        }
+        Ok(OriginRangeFetch::Ranged { data })
+    }
+
+    /// Like [`Self::get_object`], but a `416` (a range over an empty object)
+    /// is [`Fetched::Unsatisfiable`] and not a fault.
+    async fn get_object_checked(
+        &self,
+        key: &str,
+        range: Option<String>,
+        log_target: &str,
+    ) -> Result<Fetched, OriginPullError> {
         let sent = self
             .io
             .run(
@@ -366,14 +460,28 @@ impl S3Origin {
             .await
             .map_err(|e| e.map_inner(|e| e.context(format!("{log_target}: S3 GetObject"))))?;
         match sent {
-            Ok(resp) => Ok(Some(resp)),
-            Err(e) => classify_get_object_error(e, log_target).map(|Missing| None),
+            Ok(resp) => Ok(Fetched::Found(Box::new(resp))),
+            Err(SdkError::ServiceError(e)) if e.raw().status().as_u16() == 416 => {
+                Ok(Fetched::Unsatisfiable)
+            }
+            Err(e) => classify_get_object_error(e, log_target).map(|Missing| Fetched::Missing),
         }
     }
 }
 
 /// The object a `GetObject` asked for does not exist.
 struct Missing;
+
+/// The answer to one `GetObject`.
+enum Fetched {
+    /// The object answered.
+    Found(Box<aws_sdk_s3::operation::get_object::GetObjectOutput>),
+    /// The object does not exist.
+    Missing,
+    /// The requested range lies outside the object: S3's answer to a range
+    /// over an empty object.
+    Unsatisfiable,
+}
 
 /// Classify an HTTP status code returned via an S3 `ServiceError`.
 /// 5xx and the two retry-flagged 4xx codes (408 Request Timeout, 429
@@ -523,70 +631,59 @@ impl Origin for S3Origin {
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
         Box::pin(async move {
             let data_key = key_for(&self.prefix, hash);
-            // Empty span only for a zero-length blob.
-            if req.is_empty() {
-                return Ok(OriginRangeFetch::Ranged { data: Bytes::new() });
-            }
+            self.range_at(&data_key, req).await
+        })
+    }
 
-            // Ranged data read. S3 `Range` is inclusive-end (`bytes=a-b`),
-            // matching HTTP. S3 answers `206` for an honored range; the SDK
-            // surfaces that transparently, so we validate by exact returned
-            // length instead of inspecting the status (a server that ignored
-            // the range returns the whole object and trips the length check).
-            let range_val = format!("bytes={}-{}", req.fetch_start, req.fetch_end - 1);
-            let want = req.len();
-            // `s3://bucket/key` is the conventional log shape. Safe to print:
-            // the bucket comes from operator-set config and the key is
-            // `{prefix}{hex[..2]}/{hex}` over a content-addressed BLAKE3 hash —
-            // no caller-controlled bytes, no credentials.
-            let log_target = format!("s3://{}/{} (range {range_val})", self.bucket, data_key);
-            let Some(resp) = self
-                .get_object(&data_key, Some(range_val), &log_target)
+    fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let object_key = self.object_key(key);
+        Box::pin(async move {
+            // `bytes=0-(max-1)`; a zero `max` still asks for one byte so the
+            // answer tells present from missing, and the body is cut to `max`.
+            let range_val = format!("bytes=0-{}", max.max(1) - 1);
+            let log_target = format!("s3://{}/{} (prefix)", self.bucket, object_key);
+            let resp = match self
+                .get_object_checked(&object_key, Some(range_val), &log_target)
                 .await?
-            else {
-                return Ok(OriginRangeFetch::NotFound);
-            };
-            // A ranged GET of a stored-compressed object returns encoded bytes,
-            // which break the offset→byte mapping the bao proof anchors on.
-            if resp
-                .content_encoding()
-                .is_some_and(|e| !e.trim().is_empty())
             {
-                return Err(OriginPullError::Permanent(anyhow::anyhow!(
-                    "{log_target}: object carries a Content-Encoding; store canonical bytes \
-                     with `decdn origin import`"
-                )));
-            }
-            let wrong_length = |got: u64| {
-                OriginPullError::Permanent(anyhow::anyhow!(
-                    "{log_target}: answered {got} bytes for a {want}-byte range; the object \
-                     is short or the origin ignores `Range`"
-                ))
+                Fetched::Found(resp) => *resp,
+                Fetched::Missing => return Ok(None),
+                // S3 answers a range over an empty object with 416.
+                Fetched::Unsatisfiable => return Ok(Some(Bytes::new())),
             };
-            // Fail on a `Content-Length` that doesn't match the requested span
-            // BEFORE collecting the body: an origin that ignored `Range` (and is
-            // about to stream the whole object) advertises the full length
-            // here. The exact-length gate on the collected bytes below is the
-            // load-bearing check; this only avoids reading a body already known
-            // to be wrong-sized.
-            if let Some(len) = resp.content_length() {
-                let len = u64::try_from(len).unwrap_or(u64::MAX);
-                if len != want {
-                    return Err(wrong_length(len));
+            let cap = usize::try_from(max).unwrap_or(usize::MAX);
+            let mut body = resp.body;
+            let mut buf = BytesMut::new();
+            while buf.len() < cap {
+                match body.try_next().await {
+                    Ok(None) => break,
+                    Ok(Some(chunk)) => {
+                        let room = cap - buf.len();
+                        buf.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or(&chunk));
+                    }
+                    Err(e) => {
+                        return Err(OriginPullError::Transient(
+                            anyhow::Error::from(e)
+                                .context(format!("{log_target}: S3 prefix body read failed")),
+                        ));
+                    }
                 }
             }
-            let want_usize = usize::try_from(want).unwrap_or(usize::MAX);
-            let Some(data) = collect_bounded(resp.body, want_usize).await? else {
-                return Err(wrong_length(want.saturating_add(1)));
-            };
-            // Exact-length gate: a server that ignored `Range` (returned the
-            // whole object) or returned multipart bytes is rejected here.
-            let got = u64::try_from(data.len()).unwrap_or(u64::MAX);
-            if got != want {
-                return Err(wrong_length(got));
-            }
-            Ok(OriginRangeFetch::Ranged { data })
+            Ok(Some(buf.freeze()))
         })
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        let object_key = self.object_key(key);
+        Box::pin(async move { self.range_at(&object_key, req).await })
     }
 
     fn fetch_outboard(
