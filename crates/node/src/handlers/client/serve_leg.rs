@@ -209,7 +209,11 @@ impl ClientHandler {
     /// and the check is a few in-memory probes, so a poll is the cheap way to
     /// wake a frame wait the refused pull no longer feeds.
     async fn takedown_watch(&self, hash: Hash) {
+        // The first tick fires at once, so a takedown already in force ends
+        // the wait without a delay. `Skip` keeps a delayed task from bursting
+        // through missed ticks.
         let mut tick = tokio::time::interval(TAKEDOWN_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             if self.takedown_landed(hash) {
