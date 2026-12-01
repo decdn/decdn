@@ -44,12 +44,18 @@ use positioned_io::ReadAt;
 #[cfg(feature = "test-util")]
 pub mod conformance;
 pub mod ingest;
+pub mod origin_meta;
 pub mod origin_seed;
 pub mod ranged_store;
 pub mod size_proof;
 pub use ingest::{
     BaoRangeReader, HashMismatch, IngestEnd, IngestFuture, IngestStore, SourceFuture, StashedFault,
     StreamStore,
+};
+pub use origin_meta::{
+    Fingerprint, MAX_ETAG_BYTES, MAX_META_HEADER_BYTES, MAX_SOURCE_PATH_BYTES, MAX_SOURCES,
+    META_DIR, META_SUFFIX, MetaError, MetaHeader, Source, SourcePath, Version, encode_meta,
+    hash_from_meta_name, meta_key,
 };
 pub use origin_seed::{
     EncodedOutboard, MAX_SIZE_PROOF_OBJECT_BYTES, OBAO4_SUFFIX, SIZE_PROOF_SUFFIX, encode_outboard,
