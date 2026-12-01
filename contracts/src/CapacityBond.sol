@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { SunsettingPausable } from "./SunsettingPausable.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -44,7 +44,7 @@ contract CapacityBond is
     ICapacityBondEjector,
     ICapacityBondEpoch,
     ICapacityBondRegionView,
-    AccessControl,
+    GovernedAccessControl,
     ReentrancyGuard,
     SunsettingPausable
 {
@@ -54,7 +54,6 @@ contract CapacityBond is
     // Roles
     // -----------------------------------------------------------------
 
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
     bytes32 public constant BLACKLIST_ROLE = keccak256("BLACKLIST_ROLE");
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
 

@@ -5,6 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 
 contract ManualVettingPolicyTest is Test {
     ManualVettingPolicy internal policy;
@@ -176,5 +177,12 @@ contract ManualVettingPolicyTest is Test {
     function test_constructor_rejectsZeroAdmin() public {
         vm.expectRevert(ManualVettingPolicy.ZeroAddress.selector);
         new ManualVettingPolicy(address(0), vetter);
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        policy.renounceRole(GOVERNANCE_ROLE, admin);
+        assertTrue(policy.hasRole(GOVERNANCE_ROLE, admin), "admin keeps governance");
     }
 }
