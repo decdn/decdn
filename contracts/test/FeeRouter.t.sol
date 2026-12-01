@@ -7,6 +7,7 @@ import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.so
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import { FeeRouter } from "../src/FeeRouter.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { SunsettingPausable } from "../src/SunsettingPausable.sol";
 import { ICapacityBondCredit } from "../src/interfaces/ICapacityBondCredit.sol";
 import { MockCreditBond } from "./mocks/MockCreditBond.sol";
@@ -368,6 +369,14 @@ contract FeeRouterTest is Test {
         _expectMissingRole(operator, pauserRole);
         vm.prank(operator);
         router.pause();
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        bytes32 gov = router.GOVERNANCE_ROLE();
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        router.renounceRole(gov, admin);
+        assertTrue(router.hasRole(gov, admin), "admin keeps governance");
     }
 
     function _expectMissingRole(address caller, bytes32 role) internal {

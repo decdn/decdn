@@ -5,6 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 
 contract PublisherRegistryTest is Test {
     PublisherRegistry internal reg;
@@ -261,5 +262,13 @@ contract PublisherRegistryTest is Test {
             assertEq(reg.ownerOf(id), alice);
         }
         assertEq(reg.namespaceCount(alice), count);
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        bytes32 gov = reg.GOVERNANCE_ROLE();
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        reg.renounceRole(gov, admin);
+        assertTrue(reg.hasRole(gov, admin), "admin keeps governance");
     }
 }

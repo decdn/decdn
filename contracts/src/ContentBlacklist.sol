@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 
@@ -16,7 +16,7 @@ import { RegionScopeLib } from "./RegionScopeLib.sol";
 ///         entries are added by governance, by a registered regional body, or
 ///         by the emergency multisig, and are removed by the global-override
 ///         slow path (`removeHashGlobal` / `removeHashRegional`).
-contract ContentBlacklist is AccessControl, ReentrancyGuard {
+contract ContentBlacklist is GovernedAccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.Bytes32Set;
     using EnumerableSet for EnumerableSet.AddressSet;
 
@@ -24,7 +24,6 @@ contract ContentBlacklist is AccessControl, ReentrancyGuard {
     // Roles
     // -----------------------------------------------------------------
 
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
     bytes32 public constant EMERGENCY_MULTISIG_ROLE = keccak256("EMERGENCY_MULTISIG_ROLE");
     bytes32 public constant REGIONAL_BODY_ROLE = keccak256("REGIONAL_BODY_ROLE");
 

@@ -5,6 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { OriginAssignment } from "../src/OriginAssignment.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 import { ICapacityBondActivity } from "../src/interfaces/ICapacityBondActivity.sol";
 import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistryOwnership.sol";
@@ -730,5 +731,12 @@ contract OriginAssignmentTest is Test {
             keccak256("NamespaceSuspensionLifted(uint256,address)"),
             "NamespaceSuspensionLifted"
         );
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        oa.renounceRole(GOVERNANCE_ROLE, admin);
+        assertTrue(oa.hasRole(GOVERNANCE_ROLE, admin), "admin keeps governance");
     }
 }

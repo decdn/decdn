@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 
@@ -32,8 +32,8 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         ever seated for it — `getOrigins(0)` is empty and
 ///         `isAuthorizedOrigin(0, op)` is always false. Authorized sets are
 ///         `EnumerableSet`s.
-/// @dev    OZ bases per ADR 016 § Contract Inventory: `AccessControl` (governance
-///         gating) + `ReentrancyGuard` (all cross-contract reads are views, but
+/// @dev    OZ bases per ADR 016 § Contract Inventory: `AccessControl` through
+///         `GovernedAccessControl` (governance gating) + `ReentrancyGuard` (all cross-contract reads are views, but
 ///         the guard matches the inventory and the repo's external-call-then-write
 ///         convention). Holds no funds. Blacklist filtering is not a concern of
 ///         this contract: the seat set is a routing hint, and consumers of
@@ -41,15 +41,13 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         `CapacityBond.isActive` themselves (ADR 011 § Interaction with
 ///         ContentBlacklist). `pruneInactiveOrigin` keeps the set from
 ///         accumulating operators that have left the active set.
-contract OriginAssignment is AccessControl, ReentrancyGuard {
+contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.AddressSet;
     using EnumerableSet for EnumerableSet.UintSet;
 
     // -----------------------------------------------------------------
     // Roles
     // -----------------------------------------------------------------
-
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
     /// @notice The emergency authority (ADR 009 § Emergency Multisig). Holds
     ///         `suspendNamespace` and `liftSuspension` only. Its admin is `GOVERNANCE_ROLE`, so
