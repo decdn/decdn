@@ -192,3 +192,88 @@ async fn bundle_rejects_a_folder_outside_the_root() {
         assert!(run_bundle(&store, folder).await.is_err(), "{folder:?}");
     }
 }
+
+#[tokio::test]
+async fn bundle_accepts_a_trailing_slash_and_rejects_a_dot_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "releases/a.bin", b"one");
+    let store = fs_store(root);
+
+    let outcome = run_bundle(&store, "releases/").await.unwrap();
+    assert_eq!(outcome.folder, "releases");
+    assert!(root.join("releases/.decdn-bundle").exists());
+    assert!(run_bundle(&store, "./releases").await.is_err());
+}
+
+#[tokio::test]
+async fn bundle_rehashes_a_file_whose_fingerprint_changed() {
+    let objects: Objects = Arc::default();
+    objects
+        .lock()
+        .unwrap()
+        .insert("pre/rel/a.bin".into(), ("etag-1".into(), b"alpha".to_vec()));
+    let (endpoint, log) = serve(bucket_handler(Arc::clone(&objects))).await;
+    let store = s3_store(endpoint, "pre/", None);
+    run_index(&store, false).await.unwrap();
+    objects.lock().unwrap().insert(
+        "pre/rel/a.bin".into(),
+        ("etag-2".into(), b"changed".to_vec()),
+    );
+
+    let before = log.lock().unwrap().len();
+    run_bundle(&store, "rel").await.unwrap();
+    let opens = log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(before)
+        .filter(|s| s.method == "GET" && s.path.ends_with("/rel/a.bin"))
+        .count();
+    assert_eq!(opens, 1);
+    let manifest_bytes = objects
+        .lock()
+        .unwrap()
+        .get("pre/rel/.decdn-bundle")
+        .unwrap()
+        .1
+        .clone();
+    let manifest = BundleManifest::parse(&manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.entries.first().unwrap().hash,
+        *blake3::hash(b"changed").as_bytes()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bundle_errors_when_a_subdirectory_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "rel/a.bin", b"one");
+    write(root, "rel/locked/b.bin", b"two");
+    write(root, "sibling/c.bin", b"three");
+    let store = fs_store(root);
+    let locked = root.join("rel/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&locked).is_err();
+    let results = if unreadable {
+        Some((
+            run_bundle(&store, "rel").await,
+            run_bundle(&store, "sibling").await,
+        ))
+    } else {
+        None
+    };
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let Some((blocked, sibling)) = results else {
+        return; // permissions are not enforced (running as root)
+    };
+    let err = blocked.unwrap_err();
+    assert!(format!("{err:#}").contains("rel/locked"), "{err:#}");
+    assert!(!root.join("rel/.decdn-bundle").exists());
+    assert_eq!(sibling.unwrap().entries, 1);
+}

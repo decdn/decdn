@@ -253,6 +253,11 @@ pub(crate) async fn origin_index(args: &OriginIndexArgs) -> anyhow::Result<()> {
 /// be hashed is a warning and counts in [`IndexReport::failed`].
 pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Result<IndexReport> {
     let (listing, metas) = tokio::try_join!(store.list_objects(), store.list_meta())?;
+    // Files under an unreadable place look removed, and their `.meta`s would be
+    // deleted: nothing is written until the whole root lists.
+    if let Some(unread) = listing.error_summary(None) {
+        anyhow::bail!("cannot list the root completely; nothing was written: {unread}");
+    }
     let scan = read_headers(store, metas).await?;
     let mut report = IndexReport::default();
     for (name, reason) in &listing.skipped {

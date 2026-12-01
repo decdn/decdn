@@ -414,3 +414,32 @@ async fn s3_keys_with_special_characters_round_trip_in_the_path() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_list_reports_an_unreadable_directory_by_relative_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ok.bin"), b"x").unwrap();
+    let locked = dir.path().join("sub/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&locked).is_err();
+    let listing = fs_store(dir.path()).list_objects().await.unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !unreadable {
+        return; // permissions are not enforced (running as root)
+    }
+
+    assert_eq!(paths(&listing), ["ok.bin"]);
+    assert!(listing.skipped.is_empty());
+    let [(name, _)] = listing.errors.as_slice() else {
+        panic!("one error: {:?}", listing.errors);
+    };
+    assert_eq!(name, "sub/locked");
+    assert!(listing.error_summary(Some("sub")).is_some());
+    assert!(listing.error_summary(Some("sub/locked/deeper")).is_some());
+    assert!(listing.error_summary(Some("other")).is_none());
+    assert!(listing.error_summary(None).is_some());
+}

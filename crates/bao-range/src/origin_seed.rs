@@ -22,10 +22,9 @@ use bytes::Bytes;
 use crate::IROH_BLOCK_SIZE;
 use crate::size_proof::{encode_size_proof, size_proof_tail_start};
 
-/// The two-character shard prefix for a blob's lowercase-hex address:
-/// `.decdn/{hex[0..2]}/{hex}.meta`. The first two hex chars shard the directory
-/// so a content set with millions of entries doesn't land in a single dirent
-/// list.
+/// The first two hex characters of a blob's lowercase-hex address, the shard
+/// directory of its `.meta`: `.decdn/{hex[0..2]}/{hex}.meta`. Sharding keeps a
+/// content set with millions of entries out of a single dirent list.
 ///
 /// Panic-free: a `hex` shorter than two chars (never produced by a real BLAKE3
 /// address, but the workspace's anti-indexing lint forbids `&hex[..2]`) yields

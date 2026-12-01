@@ -103,8 +103,9 @@ fn run_label(output: &Path) -> String {
 ///
 /// The globs match an entry's POSIX relative `path` — the manifest field
 /// (`models/a.bin`), never the on-disk absolute path — with the same gitignore
-/// glob dialect (`*` does not cross `/`, `**` recurses), via [`build_glob_set`]. An entry is kept iff it passes the
-/// include gate AND matches no exclude. The include gate is open when no
+/// glob dialect (`*` does not cross `/`, `**` recurses), via [`build_glob_set`].
+/// An entry is kept iff it passes the include gate AND matches no exclude. The
+/// include gate is open when no
 /// `--include` was given (every entry passes) and otherwise requires a match
 /// against at least one include pattern; `--exclude` always wins over
 /// `--include`.

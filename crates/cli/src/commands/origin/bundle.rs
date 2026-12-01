@@ -78,6 +78,9 @@ pub(crate) async fn run_bundle(store: &OriginStore, folder: &str) -> anyhow::Res
     let prefix = format!("{folder}/");
 
     let listing = store.list_objects().await?;
+    if let Some(unread) = listing.error_summary(Some(&folder)) {
+        bail!("cannot list {folder}/ completely, so the manifest could miss files: {unread}");
+    }
     if let Some((name, reason)) = listing.skipped.iter().find(|(n, _)| n.starts_with(&prefix)) {
         bail!("{name} cannot be bundled ({reason}); the manifest would miss it");
     }

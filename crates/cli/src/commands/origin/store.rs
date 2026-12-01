@@ -94,6 +94,34 @@ pub(crate) struct ObjectListing {
     /// than the fingerprint holds, or an unreadable file. The caller prints these
     /// as warnings.
     pub skipped: Vec<(String, String)>,
+    /// Places the listing could not read, as `(path, reason)` with the path
+    /// relative to the root (`.` for the root itself): an unreadable directory.
+    /// Files under such a place are unknown, so a caller that acts on absence
+    /// stops instead of treating them as gone.
+    pub errors: Vec<(String, String)>,
+}
+
+impl ObjectListing {
+    /// A message naming every unreadable place under `folder` (the whole root
+    /// when `folder` is `None`), or `None` when there is none. A place counts
+    /// when it is the root, `folder` itself, below it, or one of its parents.
+    pub(crate) fn error_summary(&self, folder: Option<&str>) -> Option<String> {
+        let hits: Vec<String> = self
+            .errors
+            .iter()
+            .filter(|(path, _)| match folder {
+                None => true,
+                Some(folder) => {
+                    path == "."
+                        || path == folder
+                        || path.starts_with(&format!("{folder}/"))
+                        || folder.starts_with(&format!("{path}/"))
+                }
+            })
+            .map(|(path, reason)| format!("{path} ({reason})"))
+            .collect();
+        (!hits.is_empty()).then(|| hits.join(", "))
+    }
 }
 
 /// An origin root: a local directory or an S3 bucket prefix.
@@ -372,8 +400,11 @@ fn walk_objects(root: &Path) -> ObjectListing {
             Err(e) => {
                 let name = e
                     .path()
-                    .map_or_else(|| root.display().to_string(), |p| p.display().to_string());
-                listing.skipped.push((name, e.to_string()));
+                    .and_then(|p| p.strip_prefix(root).ok())
+                    .and_then(rel_name)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| ".".to_owned());
+                listing.errors.push((name, e.to_string()));
                 continue;
             }
         };
