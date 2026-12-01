@@ -31,8 +31,8 @@
 //! An operator who is already INACTIVE cannot deregister — the contract reverts
 //! `NodeNotActive` — so this command clears their tier itself, via
 //! `declareMbps(0)` (#1361, accepted only from an inactive operator). That is
-//! what lets an ejected operator, or one who declared a tier without ever
-//! registering, reach a full exit with `--all` alone.
+//! what lets an operator displaced by `reclaimNodeId`, or one who declared a
+//! tier without ever registering, reach a full exit with `--all` alone.
 
 use std::io;
 use std::path::Path;

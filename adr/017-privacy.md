@@ -40,7 +40,7 @@ Each row is a discrete data exposure. **ID** back-references the analysis and di
 | P-11 | Discovery-to-delivery correlation | The winner's discovery open becomes its paid stream, and a pull from the 30-second candidate cache ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh)) follows a recent discovery round, so the link between discovery and delivery is trivially observable | T2 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [005](005-protocol.md#adr-005-wire-protocol) |
 | P-12 | Registry node enumeration | Reading the on-chain `CapacityBond` active set (`getRegisteredNodes`) enumerates every active node with its self-reported `regionHint` | T1 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [003](003-payments.md#adr-003-payment-model) |
 | P-13 | GeoIP inference | Self-reported `regionHint` combined with IP addresses from `multiaddrs` enables geolocation | T2 | [001](001-network.md#adr-001-network-topology-and-peer-mesh) |
-| P-15 | RPC provider query visibility | Registry queries, blacklist polling, and rate-bounds lookups are visible to the RPC provider | T3 | [architecture.md](architecture.md#architecture-overview) § Trust Assumptions |
+| P-15 | RPC provider query visibility | Registry queries, notice-list polling, and rate-bounds lookups are visible to the RPC provider | T3 | [architecture.md](architecture.md#architecture-overview) § Trust Assumptions |
 | P-17 | Relay connection metadata | iroh relays see source/destination IP pairs and connection timing for relayed connections | T3 | [architecture.md](architecture.md#architecture-overview) § Trust Assumptions |
 | P-18 | Unencrypted iroh key (PoC) | Client's Ed25519 secret key stored at `~/.decdn/iroh_key` with `0600` permissions, no encryption | T4 | [012](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model) § iroh Identity Key |
 | P-21 | Permanent client NodeId | Ed25519 identity is persistent across sessions; all content requests are correlatable under one identity | T2 | [012](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model) § iroh Identity Key |
@@ -100,7 +100,7 @@ Privileged view of specific interaction channels.
 
 ##### RPC provider (P-15)
 
-Observes all on-chain queries: registry lookups, blacklist polling, rate-bounds checks — revealing which nodes a client or node is interested in. A client and a node use a governance-chain RPC and a payment-chain RPC, and each provider sees only the queries for its own chain. [architecture.md](architecture.md#architecture-overview) trust assumptions already document this and plan multi-source bootstrap for production.
+Observes all on-chain queries: registry lookups, notice-list polling, rate-bounds checks — revealing which nodes a client or node is interested in. Notice-list polling reads whole regional lists and the mutation ledger, so it reveals the node's followed regions and no content hash ([ADR 011 § Enforcement](011-content-takedown.md#enforcement)). A client and a node use a governance-chain RPC and a payment-chain RPC, and each provider sees only the queries for its own chain. [architecture.md](architecture.md#architecture-overview) trust assumptions already document this and plan multi-source bootstrap for production.
 
 ##### Relay (P-17)
 

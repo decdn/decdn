@@ -1355,7 +1355,7 @@ fn write_status(
         "republish scheduled_records={}",
         s.republish.scheduled_records
     )?;
-    writeln!(w, "chain_denied_origins={}", s.chain_denied_origins)?;
+    writeln!(w, "chain_deny_tags={}", s.chain_deny_tags)?;
     writeln!(w, "{}", pull_through_line(s.pull_through.as_ref()))?;
     writeln!(w, "{}", earnings_summary_line(earnings))?;
 

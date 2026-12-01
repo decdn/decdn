@@ -11,8 +11,9 @@ import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 ///         ends: `paused()` reads false, so every `whenNotPaused` gate opens.
 ///         The protocol keeps no standing freeze switch (progressive
 ///         immutability). The narrow, permanent unlawful-content-removal
-///         powers live on the non-pausable `ContentBlacklist` and are
-///         unaffected by this sunset.
+///         powers (`OriginAssignment.suspendNamespace` and the regional lists
+///         on `ContentBlacklist`) are not pausable and are unaffected by this
+///         sunset.
 /// @dev    Each deploying contract anchors its own deadline at construction
 ///         (`block.timestamp + PAUSE_SUNSET_PERIOD`), so contracts in one
 ///         deploy batch expire within minutes of each other. The deadline is

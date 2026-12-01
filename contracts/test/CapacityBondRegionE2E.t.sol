@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import { Test } from "forge-std/Test.sol";
 
 import { CapacityBond } from "../src/CapacityBond.sol";
-import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 import { Token } from "../src/Token.sol";
 
@@ -12,8 +11,8 @@ import { Token } from "../src/Token.sol";
 /// @notice End-to-end ADR 030 `updateRegion` coverage (#689): a node is
 ///         registered through the *production* {Ed25519Verifier} with a real
 ///         ed25519 ownership signature (not the mock used by
-///         `CapacityBondTest`), then the region cooldown / prev-snapshot /
-///         replay-protection and the cross-contract eject path are exercised.
+///         `CapacityBondTest`), then the region update and replay protection
+///         are exercised.
 /// @dev    The ed25519 signature is produced by `test/ed25519-vectors`
 ///         (ed25519-dalek 2.2.0) over the exact `registerNode` ownership digest
 ///         `keccak256(nodeId ‖ operator ‖ chainId ‖ registrationNonce)` and
@@ -29,7 +28,6 @@ contract CapacityBondRegionE2ETest is Test {
     address internal admin = address(0xA11CE);
 
     uint256 internal constant MIN_BOND = 50_000e18;
-    uint256 internal constant REGION_WINDOW = 7 days;
 
     // ===================================================================
     // AUTO-GENERATED — do not edit by hand.
@@ -79,7 +77,6 @@ contract CapacityBondRegionE2ETest is Test {
             minBond_: MIN_BOND,
             multiaddrUpdateCooldown_: 0,
             maxMultiaddrSize_: 1024,
-            regionStabilityWindow_: REGION_WINDOW,
             currentTermsHash_: REG_TERMS_HASH
         });
 
@@ -122,57 +119,20 @@ contract CapacityBondRegionE2ETest is Test {
     }
 
     // ----------------------------------------------------------------------
-    // updateRegion — cooldown, prev-snapshot, event
+    // updateRegion — event and stored hint
     // ----------------------------------------------------------------------
 
-    /// @notice ADR 030 § Region-stability window over a real registration: the
-    ///         cooldown now runs from `regionLastChanged`, which is stamped at
-    ///         registration, so even the FIRST `updateRegion` is gated —
-    ///         attempting it inside the window reverts `RegionCooldownActive`.
-    ///         Once the window elapses the call succeeds and snapshots the prior
-    ///         region into `regionPrev`; a further call inside the fresh window
-    ///         reverts again; once that elapses it succeeds and re-snapshots.
-    ///         Asserts the `RegionUpdated` payload on both successful calls.
-    function test_updateRegion_cooldownPrevSnapshotAndEvent() public {
+    /// @notice ADR 030 § Node Region Self-Attestation over a real registration:
+    ///         `updateRegion` writes the new hint into `NodeInfo.regionHint` and
+    ///         emits `RegionUpdated(nodeId, old, new)`.
+    function test_updateRegion_storesHintAndEmits() public {
         _bondAndRegister();
 
-        // `regionLastChanged` is stamped at registration, so the first update is
-        // no longer cooldown-exempt: inside the window it reverts.
-        uint64 registeredAt = bond.regionLastChanged(REG_OPERATOR);
-        assertEq(registeredAt, uint64(block.timestamp));
-        vm.prank(REG_OPERATOR);
-        vm.expectRevert(
-            abi.encodeWithSelector(CapacityBond.RegionCooldownActive.selector, registeredAt + uint64(REGION_WINDOW))
-        );
-        bond.updateRegion("eu-west");
-
-        // Past the window after registration the first update succeeds and
-        // snapshots the registered region into `regionPrev`.
-        vm.warp(uint256(registeredAt) + REGION_WINDOW + 1);
         vm.expectEmit(true, false, false, true, address(bond));
         emit CapacityBond.RegionUpdated(REG_NODE_ID, "us-east", "eu-west");
         vm.prank(REG_OPERATOR);
         bond.updateRegion("eu-west");
-        assertEq(bond.regionPrev(REG_OPERATOR), "us-east");
-        assertEq(bond.regionLastChanged(REG_OPERATOR), uint64(block.timestamp));
-
-        uint64 firstChanged = bond.regionLastChanged(REG_OPERATOR);
-
-        // A further update inside the fresh window reverts with the exact ready time.
-        vm.warp(block.timestamp + 1 days);
-        vm.prank(REG_OPERATOR);
-        vm.expectRevert(
-            abi.encodeWithSelector(CapacityBond.RegionCooldownActive.selector, firstChanged + uint64(REGION_WINDOW))
-        );
-        bond.updateRegion("ap-south");
-
-        // After the window elapses the call succeeds and re-snapshots.
-        vm.warp(uint256(firstChanged) + REGION_WINDOW + 1);
-        vm.expectEmit(true, false, false, true, address(bond));
-        emit CapacityBond.RegionUpdated(REG_NODE_ID, "eu-west", "ap-south");
-        vm.prank(REG_OPERATOR);
-        bond.updateRegion("ap-south");
-        assertEq(bond.regionPrev(REG_OPERATOR), "eu-west");
+        assertEq(bond.getNodeByAddress(REG_OPERATOR).regionHint, "eu-west");
     }
 
     // ----------------------------------------------------------------------
@@ -181,11 +141,9 @@ contract CapacityBondRegionE2ETest is Test {
 
     /// @notice The ed25519 ownership signature is bound to
     ///         `registrationNonce[nodeId]`, so it cannot be replayed once the
-    ///         nonce advances. `deregisterNode` increments the nonce without
-    ///         ejecting (the eject/already-active preconditions revert before
-    ///         the signature check, so deregister is the path that isolates the
-    ///         ed25519 layer): replaying the original signature in a fresh
-    ///         registration now reverts `InvalidEd25519Signature`.
+    ///         nonce advances. `deregisterNode` increments the nonce, so
+    ///         replaying the original signature in a fresh registration reverts
+    ///         `InvalidEd25519Signature`.
     function test_registerNode_replayAfterNonceBump_reverts() public {
         _bondAndRegister();
 
@@ -199,46 +157,6 @@ contract CapacityBondRegionE2ETest is Test {
         vm.prank(REG_OPERATOR);
         vm.expectRevert(CapacityBond.InvalidEd25519Signature.selector);
         bond.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, REG_ED25519_SIG);
-    }
-
-    // ----------------------------------------------------------------------
-    // Cross-contract eject
-    // ----------------------------------------------------------------------
-
-    /// @notice The cross-contract eject path: `ContentBlacklist.addOperator`
-    ///         (GOVERNANCE_ROLE) calls `CapacityBond.ejectNode` (BLACKLIST_ROLE),
-    ///         deactivating the node and bumping `registrationNonce`. The
-    ///         operator-level blacklist eject path is region-independent.
-    function test_crossContractEject_viaContentBlacklist() public {
-        _bondAndRegister();
-
-        ContentBlacklist blacklist = new ContentBlacklist(bond, admin);
-        // Cache the role getter before pranking: a nested external call inside
-        // the pranked statement would otherwise consume the prank.
-        bytes32 blacklistRole = bond.BLACKLIST_ROLE();
-        vm.prank(admin);
-        bond.grantRole(blacklistRole, address(blacklist));
-
-        // Both eject side-effect events fire, in order: the blacklist marker
-        // then the node auto-eject carrying the remaining bond (MIN_BOND — the
-        // operator bonded the minimum).
-        vm.expectEmit(true, false, false, false, address(bond));
-        emit CapacityBond.EjectedByBlacklist(REG_OPERATOR);
-        vm.expectEmit(true, false, false, true, address(bond));
-        emit CapacityBond.NodeAutoEjected(REG_NODE_ID, MIN_BOND);
-        vm.prank(admin);
-        blacklist.addOperator(REG_OPERATOR);
-
-        assertFalse(bond.isActive(REG_OPERATOR));
-        assertFalse(bond.isActiveNode(REG_NODE_ID));
-        // The `ejected` flag must be set, not just `active` cleared: it is what
-        // the `registerNode` precondition checks, so a re-registration of the
-        // operator stays blocked (`OperatorEjected`) rather than slipping
-        // through on a cleared `active` alone.
-        assertTrue(bond.ejected(REG_OPERATOR));
-        // `_ejectNodeEffects` bumps the nonce so the old NodeId can't be reclaimed
-        // with a stale ownership proof.
-        assertEq(bond.registrationNonce(REG_NODE_ID), 1);
     }
 
     // ----------------------------------------------------------------------

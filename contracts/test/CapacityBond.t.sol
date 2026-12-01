@@ -17,11 +17,8 @@ import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 /// @title CapacityBond unit tests
 /// @notice Coverage of the bond / unbond / capacity-curve surface, the node
-///         registry, the blacklist-ejection latch, and the ADR 036 / 030 reads
-///         (`firstBondedAt`, `declaredMbpsAtEpoch`, `regionScopeData`).
-/// @dev    `admin` is granted `BLACKLIST_ROLE` in `setUp` so ejection tests can
-///         drive `ejectNode` / `unEjectNode` directly, standing in for the
-///         `ContentBlacklist` contract.
+///         registry, the ADR 030 region hint, and the ADR 036 reads
+///         (`firstBondedAt`, `declaredMbpsAtEpoch`).
 contract CapacityBondTest is Test {
     Token internal token;
     MockEd25519Verifier internal ed25519;
@@ -46,12 +43,10 @@ contract CapacityBondTest is Test {
             minBond_: MIN_BOND,
             multiaddrUpdateCooldown_: 0,
             maxMultiaddrSize_: 1024,
-            regionStabilityWindow_: 7 days,
             currentTermsHash_: TERMS_HASH
         });
 
         vm.startPrank(admin);
-        bond.grantRole(bond.BLACKLIST_ROLE(), admin);
         token.transfer(operator, 200_000e18);
         vm.stopPrank();
 
@@ -242,190 +237,6 @@ contract CapacityBondTest is Test {
             assertEq(bond.bondFloorAtActivation(sybil), 0, "nor a floor");
             assertEq(token.balanceOf(sybil), MIN_BOND, "the round trip returns the bond");
         }
-    }
-
-    // ── Blacklist-ejection latch (issue #850) ───────────────────────────────
-    // Governance blacklisting (ADR 011) sets `ejected` through `ejectNode`, and
-    // `blacklistEjected` latches it so `bond()` can't clear it. `unEjectNode`
-    // releases only the latch; the next `bond()` that holds `minBond` then
-    // clears `ejected`.
-
-    /// @notice Core bug lock-in: a governance-blacklisted operator cannot
-    ///         self-reinstate by re-bonding above `minBond`.
-    function test_blacklistEjected_cannotSelfReinstateViaBond() public {
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-
-        vm.prank(admin);
-        bond.ejectNode(operator);
-        assertTrue(bond.ejected(operator));
-        assertTrue(bond.blacklistEjected(operator));
-        assertFalse(bond.isActive(operator));
-
-        // Re-bond well above `minBond` — the reinstatement path must NOT fire
-        // while the governance latch is set.
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-        assertTrue(bond.ejected(operator)); // still ejected — no self-reinstate
-        assertTrue(bond.blacklistEjected(operator));
-        assertFalse(bond.isActive(operator));
-    }
-
-    /// @notice Governance lifting the blacklist clears only the latch; the
-    ///         operator re-enters through the normal re-bond reinstatement.
-    function test_unEjectNode_clearsBlacklistLatch_thenRebondReinstates() public {
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-        vm.prank(admin);
-        bond.ejectNode(operator);
-
-        vm.expectEmit(true, false, false, false, address(bond));
-        emit CapacityBond.BlacklistEjectionCleared(operator);
-        vm.prank(admin);
-        bond.unEjectNode(operator);
-        assertFalse(bond.blacklistEjected(operator));
-        assertTrue(bond.ejected(operator)); // latch cleared, master gate not
-
-        // A re-bond (balance already ≥ minBond) now reinstates via `bond()`.
-        vm.expectEmit(true, false, false, false, address(bond));
-        emit CapacityBond.Reinstated(operator);
-        vm.prank(operator);
-        bond.bond(1e18);
-        assertFalse(bond.ejected(operator));
-    }
-
-    /// @notice An ejected operator that unbonds below its floor loses its
-    ///         tenure. After `unEjectNode`, the bond that holds `minBond` both
-    ///         reinstates it and starts a fresh tenure.
-    function test_unEjectNode_afterFloorDip_rebondReinstatesWithFreshTenure() public {
-        vm.warp(1_000_000);
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-        vm.prank(admin);
-        bond.ejectNode(operator);
-
-        vm.prank(operator);
-        bond.unbond(MIN_BOND);
-        assertEq(bond.firstBondedAt(operator), 0, "the dip ends the tenure");
-        assertEq(bond.bondFloorAtActivation(operator), 0, "and clears the floor");
-
-        vm.prank(admin);
-        bond.unEjectNode(operator);
-        assertTrue(bond.ejected(operator), "setup: the latch is cleared, the gate is not");
-
-        vm.warp(2_000_000);
-        vm.expectEmit(true, false, false, false, address(bond));
-        emit CapacityBond.Reinstated(operator);
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-        assertFalse(bond.ejected(operator), "the bond that holds minBond reinstates");
-        assertEq(bond.firstBondedAt(operator), 2_000_000, "and stamps a fresh tenure");
-        assertEq(bond.bondFloorAtActivation(operator), MIN_BOND, "at the live minBond");
-    }
-
-    function test_unEjectNode_onlyBlacklistRole() public {
-        _expectMissingRole(operator, bond.BLACKLIST_ROLE());
-        vm.prank(operator);
-        bond.unEjectNode(operator);
-    }
-
-    /// @notice Un-ejecting an operator that was never blacklist-ejected is a
-    ///         clean no-op (guarded; no revert, no state flip).
-    function test_unEjectNode_idempotentNoState() public {
-        vm.prank(admin);
-        bond.unEjectNode(operator);
-        assertFalse(bond.blacklistEjected(operator));
-        assertFalse(bond.ejected(operator));
-    }
-
-    /// @notice The latch is set even when the operator is ALREADY ejected
-    ///         (an earlier blacklist, lifted by `unEjectNode` but not yet
-    ///         reinstated by `bond`) — proves `blacklistEjected` is written
-    ///         outside the `if (!ejected)` one-time-effects guard in `ejectNode`.
-    function test_ejectNode_setsBlacklistLatch_evenWhenAlreadyEjected() public {
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-
-        vm.startPrank(admin);
-        bond.ejectNode(operator);
-        bond.unEjectNode(operator);
-        vm.stopPrank();
-        assertTrue(bond.ejected(operator));
-        assertFalse(bond.blacklistEjected(operator));
-
-        vm.prank(admin);
-        bond.ejectNode(operator);
-        assertTrue(bond.blacklistEjected(operator));
-
-        // Re-bond above `minBond` still cannot reinstate.
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-        assertTrue(bond.ejected(operator));
-    }
-
-    /// @notice End-to-end security property via the REAL gates: a registered,
-    ///         active operator who is blacklisted flips `isActive` to false and
-    ///         cannot re-register (`registerNode` reverts `OperatorEjected`)
-    ///         even after re-bonding above the curve. The `isActive` assertion
-    ///         here is load-bearing (the node WAS active), unlike the latch
-    ///         unit tests where the operator never registered.
-    function test_blacklistEjected_registerNodeBarred_isActiveFlips() public {
-        uint256 opPk = 0xBEEF1234;
-        address opAddr = vm.addr(opPk);
-
-        uint256 bonded = bond.bondRequired(1000);
-        vm.prank(admin);
-        token.transfer(opAddr, bonded * 2);
-        vm.startPrank(opAddr);
-        token.approve(address(bond), type(uint256).max);
-        bond.bond(bonded);
-        bond.declareMbps(1000);
-        vm.stopPrank();
-
-        vm.warp(1_000_000);
-        bytes32 nodeId = bytes32(uint256(0xB1AC5));
-        vm.prank(opAddr);
-        bond.registerNode(nodeId, hex"", "us-east", TERMS_HASH, hex"01");
-        assertTrue(bond.isActive(opAddr)); // active before blacklist
-
-        vm.prank(admin);
-        bond.ejectNode(opAddr);
-        assertFalse(bond.isActive(opAddr)); // gate flips — not a tautology
-
-        // Re-bond well above the curve; the latch must keep both `isActive`
-        // false and `registerNode` barred.
-        vm.prank(opAddr);
-        bond.bond(bonded);
-        assertFalse(bond.isActive(opAddr));
-        vm.prank(opAddr);
-        vm.expectRevert(CapacityBond.OperatorEjected.selector);
-        bond.registerNode(nodeId, hex"", "us-east", TERMS_HASH, hex"01");
-    }
-
-    /// @notice The re-bond of a blacklisted operator must NOT emit `Reinstated`
-    ///         (the off-chain reactivation signal). Guards against a regression
-    ///         that emits the event while leaving `ejected` set.
-    function test_blacklistEjected_reBond_doesNotEmitReinstated() public {
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-        vm.prank(admin);
-        bond.ejectNode(operator);
-
-        vm.recordLogs();
-        vm.prank(operator);
-        bond.bond(MIN_BOND);
-
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        bytes32 reinstatedSig = keccak256("Reinstated(address)");
-        for (uint256 i = 0; i < logs.length; i++) {
-            assertTrue(logs[i].topics[0] != reinstatedSig, "Reinstated must not fire while blacklisted");
-        }
-    }
-
-    function test_unEjectNode_revertsZeroAddress() public {
-        vm.prank(admin);
-        vm.expectRevert(CapacityBond.ZeroAddress.selector);
-        bond.unEjectNode(address(0));
     }
 
     // ADR 026 § Capacity-bond curve — declared-capacity band on `declareMbps`.
@@ -814,10 +625,9 @@ contract CapacityBondTest is Test {
     //
     // `deregisterNode` requires an active node, so the paths that deactivate
     // without it leave the tier standing; those operators exit via
-    // `declareMbps(0)` instead (#1361). The four tests below —
+    // `declareMbps(0)` instead (#1361). The three tests below —
     // `test_belowCurveOperator_canReleaseTheTierAndExit`,
-    // `test_neverRegistered_canReleaseTheTierAndExit`,
-    // `test_blacklistEjectedOperator_canReleaseTheTierAndExit`, and the negative
+    // `test_neverRegistered_canReleaseTheTierAndExit`, and the negative
     // `test_activeOperator_cannotDeclareZero` — pin that split.
 
     /// @dev Bond up to the tier requirement, declare it, and register a node
@@ -941,46 +751,18 @@ contract CapacityBondTest is Test {
         assertEq(token.balanceOf(operator), balBefore + MIN_BOND, "principal returned while paused");
     }
 
-    /// @notice A re-registration into a new region snapshots the old region in
-    ///         `regionPrev`, so the old region's blacklist entries keep applying
-    ///         through the stability window (ADR 030). #2837: two
-    ///         deregister/re-register hops inside one stability
-    ///         window cannot flip the region twice. A → B waits out the window;
-    ///         B → C inside the next window reverts `RegionCooldownActive`, so
-    ///         `regionPrev` still holds A and A's regional entries still reach
-    ///         the operator.
-    function test_reRegister_secondRegionFlipInsideWindow_reverts() public {
+    /// @notice A re-registration stores the region it names, in the same block
+    ///         as the deregistration (ADR 030 § Node Region Self-Attestation).
+    function test_reRegister_intoNewRegion_storesHint() public {
         uint256 opPk = 0x8EEA;
         bytes32 nodeId = bytes32(uint256(0x8EEA));
         address opAddr = _onboardAtTier(opPk, 1000, nodeId);
 
-        // Inside the registration-time window, even the first flip reverts.
-        uint64 readyAt = uint64(block.timestamp + bond.regionStabilityWindow());
         vm.prank(opAddr);
         bond.deregisterNode();
         vm.prank(opAddr);
-        vm.expectRevert(abi.encodeWithSelector(CapacityBond.RegionCooldownActive.selector, readyAt));
         bond.registerNode(nodeId, hex"", "eu-west", TERMS_HASH, hex"01");
-
-        // A → B once the window has elapsed.
-        vm.warp(readyAt);
-        vm.prank(opAddr);
-        bond.registerNode(nodeId, hex"", "eu-west", TERMS_HASH, hex"01");
-
-        // B → C in the same block: rejected.
-        vm.prank(opAddr);
-        bond.deregisterNode();
-        readyAt = uint64(block.timestamp + bond.regionStabilityWindow());
-        vm.prank(opAddr);
-        vm.expectRevert(abi.encodeWithSelector(CapacityBond.RegionCooldownActive.selector, readyAt));
-        bond.registerNode(nodeId, hex"", "ap-south", TERMS_HASH, hex"01");
-
-        // Re-registering into the current region is not a change and is allowed.
-        vm.prank(opAddr);
-        bond.registerNode(nodeId, hex"", "eu-west", TERMS_HASH, hex"01");
-        (string memory region, string memory prev,,) = bond.regionScopeData(opAddr);
-        assertEq(region, "eu-west");
-        assertEq(prev, "us-east", "the serve-time region stays in scope");
+        assertEq(bond.getNodeByAddress(opAddr).regionHint, "eu-west");
     }
 
     function test_reRegisterAfterDeregister_keepsBondAndNeedsFreshDeclare() public {
@@ -1058,9 +840,9 @@ contract CapacityBondTest is Test {
     ///         approve -> `bond` -> `declareMbps` and never registers, so an
     ///         operator who stops there holds a standing tier with no
     ///         `deregisterNode` available.
-    /// @dev    Distinct from the ejected case: here the bond still clears the
-    ///         curve, so the operator is pinned at `bondRequired(tier)` rather
-    ///         than at everything. `unbond(bonded)` is the assertion —
+    /// @dev    Distinct from the below-curve case: here the bond still clears
+    ///         the curve, so the operator is pinned at `bondRequired(tier)`
+    ///         rather than at everything. `unbond(bonded)` is the assertion —
     ///         the surplus was always releasable, the floor never was.
     function test_neverRegistered_canReleaseTheTierAndExit() public {
         address opAddr = vm.addr(0x4E4E4);
@@ -1088,27 +870,6 @@ contract CapacityBondTest is Test {
         vm.stopPrank();
 
         assertEq(bond.activeBond(opAddr), 0, "a never-registered operator can get their bond back");
-    }
-
-    /// @notice A blacklist-ejected operator can release and exit without
-    ///         governance intervention.
-    /// @dev    This is the state with no other escape at all: `registerNode`
-    ///         reverts `OperatorEjected` until governance calls `unEjectNode`,
-    ///         so no "re-register, then deregister" route exists here.
-    function test_blacklistEjectedOperator_canReleaseTheTierAndExit() public {
-        address opAddr = _onboardAtTier(0xB1AC4, 1000, bytes32(uint256(0xB1AC4)));
-        uint256 bonded = bond.activeBond(opAddr);
-
-        vm.prank(admin);
-        bond.ejectNode(opAddr);
-        assertTrue(bond.blacklistEjected(opAddr), "the fixture must actually blacklist-eject");
-
-        vm.startPrank(opAddr);
-        bond.declareMbps(0);
-        bond.unbond(bonded);
-        vm.stopPrank();
-
-        assertEq(bond.activeBond(opAddr), 0, "no unEjectNode needed to recover the bond");
     }
 
     /// @notice The release is not a back door around the capacity band: an
@@ -1303,39 +1064,28 @@ contract CapacityBondTest is Test {
     // ADR 030 — region self-attestation
     //
     // The full keygen → signed `registerNode` (real `Ed25519Verifier`) →
-    // `updateRegion` cooldown/replay flow, plus the cross-contract eject path,
-    // lives in `CapacityBondRegionE2E.t.sol` (it needs the production verifier
-    // and the generated signing vector). `CapacityBondTest` deploys the mock
-    // verifier, so only the no-signature unit branch (`NodeNotActive`) is
-    // exercised here, plus the ADR 030 ripening-predicate read surface below.
+    // `updateRegion` / replay flow lives in `CapacityBondRegionE2E.t.sol` (it
+    // needs the production verifier and the generated signing vector).
+    // `CapacityBondTest` deploys the mock verifier.
     // ----------------------------------------------------------------------
 
-    function test_regionScopeData_returnsRegisteredNodeInputs() public {
-        uint256 opPk = 0xF00D;
-        address opAddr = vm.addr(opPk);
-
-        uint256 bonded = bond.bondRequired(1000);
-        vm.prank(admin);
-        token.transfer(opAddr, bonded);
-        vm.startPrank(opAddr);
-        token.approve(address(bond), type(uint256).max);
-        bond.bond(bonded);
-        bond.declareMbps(1000);
-        vm.stopPrank();
-
+    /// @notice `updateRegion` has no cooldown: two back-to-back calls in one
+    ///         block both land, each emitting `RegionUpdated(nodeId, old, new)`.
+    function test_updateRegion_backToBack_noCooldown() public {
         bytes32 nodeId = bytes32(uint256(0xF00DF00D));
+        address opAddr = _onboardAtTier(0xF00D, 1000, nodeId);
+
+        vm.expectEmit(true, false, false, true, address(bond));
+        emit CapacityBond.RegionUpdated(nodeId, "us-east", "eu-west");
         vm.prank(opAddr);
-        bond.registerNode(nodeId, hex"", "us-east", TERMS_HASH, hex"01");
+        bond.updateRegion("eu-west");
 
-        (string memory regionHint, string memory regionPrev, uint64 regionLastChanged, uint256 window) =
-            bond.regionScopeData(opAddr);
+        vm.expectEmit(true, false, false, true, address(bond));
+        emit CapacityBond.RegionUpdated(nodeId, "eu-west", "ap-south");
+        vm.prank(opAddr);
+        bond.updateRegion("ap-south");
 
-        assertEq(regionHint, "us-east");
-        assertEq(regionPrev, ""); // never changed
-        // Stamped at registration (ADR 030): never 0 for an active node — the
-        // ripening window and `updateRegion` cooldown both run from this stamp.
-        assertEq(regionLastChanged, uint64(block.timestamp));
-        assertEq(window, bond.regionStabilityWindow());
+        assertEq(bond.getNodeByAddress(opAddr).regionHint, "ap-south");
     }
 
     // ----------------------------------------------------------------------
@@ -1364,12 +1114,6 @@ contract CapacityBondTest is Test {
         _expectMissingRole(operator, bond.GOVERNANCE_ROLE());
         vm.prank(operator);
         bond.setMaxMultiaddrSize(512);
-    }
-
-    function test_setRegionStabilityWindow_revertsWithoutRole() public {
-        _expectMissingRole(operator, bond.GOVERNANCE_ROLE());
-        vm.prank(operator);
-        bond.setRegionStabilityWindow(7 days);
     }
 
     function test_pause_revertsWithoutRole() public {
@@ -1490,7 +1234,6 @@ contract CapacityBondTest is Test {
 
         // Still active though active bond (50k) sits below the new minBond.
         assertTrue(bond.isActive(opAddr));
-        assertFalse(bond.ejected(opAddr), "a minBond raise alone never ejects");
         assertEq(bond.activeBond(opAddr), MIN_BOND);
         assertEq(bond.bondFloorAtActivation(opAddr), MIN_BOND); // floor unchanged
     }
@@ -1815,7 +1558,6 @@ contract CapacityBondTest is Test {
             minBond_: MIN_BOND,
             multiaddrUpdateCooldown_: 0,
             maxMultiaddrSize_: 1024,
-            regionStabilityWindow_: 7 days,
             currentTermsHash_: bytes32(0)
         });
     }

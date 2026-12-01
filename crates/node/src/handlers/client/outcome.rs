@@ -98,7 +98,6 @@ pub(super) const fn refusal_reason(reason: ServeRejectReason) -> &'static str {
         ServeRejectReason::BlobTooLarge => "blob_too_large",
         ServeRejectReason::HashDenied => "hash_denied",
         ServeRejectReason::ChainHashDenied => "chain_hash_denied",
-        ServeRejectReason::OriginDenied => "origin_denied",
         ServeRejectReason::ForeignNamespaceDeclined => "foreign_declined",
         ServeRejectReason::Unattested => "unattested",
         ServeRejectReason::ChainStale => "chain_stale",
@@ -250,7 +249,6 @@ fn meter_refusal(metrics: &Metrics, reason: ServeRejectReason) {
         ServeRejectReason::ChainHashDenied => {
             metrics.serve_stream_rejected_chain_hash_denied();
         }
-        ServeRejectReason::OriginDenied => metrics.serve_stream_rejected_origin_denied(),
         ServeRejectReason::ForeignNamespaceDeclined => {
             metrics.serve_stream_rejected_foreign_declined();
         }

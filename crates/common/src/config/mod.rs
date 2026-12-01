@@ -583,9 +583,9 @@ pub fn resolve_config(
 /// belongs at the resolver boundary alongside the port-layout check rather than
 /// inside either single-section resolver.
 ///
-/// Scope: this is a *static local-config* check only. The on-chain governance
-/// deny-set (fed at runtime through `CacheEngine::set_chain_denied_one`) can still
-/// collide with a pinned hash after startup; no static check can catch that.
+/// Scope: this is a *static local-config* check only. A regional notice list
+/// (fed at runtime through `CacheEngine::set_chain_deny_tags`) can still name a
+/// pinned hash after startup; no static check can catch that.
 // Single-section shim preserving the `anyhow::Result` API for the unit tests;
 // `resolve_config` uses the `*_into` worker with the shared bag instead.
 #[cfg(test)]
@@ -1478,11 +1478,9 @@ fn resolve_blockchain_into(
         bag,
     );
     // The zero address is a fail-open trap for compliance (unlike the opt-in
-    // origin-directory addresses): every `isHashBlacklistedForOperator` call
-    // against a codeless address reverts on empty return data, the watcher maps
-    // that to "leave the blob in place", and nothing is ever evicted while the
-    // operator believes compliance is active. Reject it explicitly, mirroring
-    // `capacity_bond_address`.
+    // origin-directory addresses): a node pointed at a codeless address would
+    // follow no notice list while the operator believes compliance is active.
+    // Reject it explicitly, mirroring `capacity_bond_address`.
     if !content_blacklist_address.is_empty() {
         bag.check(
             content_blacklist_address
@@ -2693,41 +2691,30 @@ fn parse_hash_list(
     Ok(out)
 }
 
-/// Parse the operator-supplied `content.denied_origins` list (ADR 011 §Local
-/// Denylist) into a set of operator addresses.
-///
-/// These are operator **EOAs**, not contract addresses, so this does NOT use
-/// [`crate::address::parse_nonzero_address`] — that helper's zero-address hint
-/// ("set it to the deployed contract address") is wrong advice for a denylist of
-/// operator accounts (see the note on that fn). The zero address is still
-/// rejected — it can never own a payment pool, and accepting it would let a
-/// stray empty string sit in the denylist reading as a real entry — but with an
-/// operator-appropriate message.
-pub fn parse_denied_origins(
+/// Parse the operator-supplied `content.regions` list (ADR 011 § Regional
+/// notice lists) into sorted, de-duplicated region codes.
+pub fn parse_content_regions(
     raw: Option<&[String]>,
-) -> anyhow::Result<std::collections::HashSet<alloy::primitives::Address>> {
-    let mut out = std::collections::HashSet::new();
-    let Some(entries) = raw else {
-        return Ok(out);
-    };
-    for (idx, entry) in entries.iter().enumerate() {
-        let label = format!("content.denied_origins[{idx}]");
-        let addr = crate::address::parse_address(entry.trim(), &label)?;
-        anyhow::ensure!(
-            addr != alloy::primitives::Address::ZERO,
-            "{label} must not be the zero address — list a real operator address, \
-             or remove the entry"
-        );
-        out.insert(addr);
+) -> anyhow::Result<Vec<decdn_protocol::Region>> {
+    let mut out = Vec::new();
+    for (idx, entry) in raw.unwrap_or_default().iter().enumerate() {
+        let region = decdn_protocol::Region::parse(entry).with_context(|| {
+            format!("content.regions[{idx}] is not an ISO 3166-1 alpha-2 region code")
+        })?;
+        out.push(region);
     }
+    out.sort_unstable();
+    out.dedup();
     Ok(out)
 }
 
-/// Resolve the local content denylist (ADR 011 §Local Denylist).
+/// Resolve the `[content]` section (ADR 011 §Local Denylist, § Regional
+/// notice lists).
 ///
 /// Both lists fail resolution on a malformed entry rather than skipping it. A
-/// denylist is discharging a legal order; "one line was ignored" is the one
-/// outcome an operator must never get silently.
+/// denylist is discharging a legal order, and a followed list is a legal
+/// obligation; "one line was ignored" is the one outcome an operator must
+/// never get silently.
 fn resolve_content_into(
     file: Option<&types::ContentConfig>,
     bag: &mut ConfigDiagnostics,
@@ -2739,16 +2726,16 @@ fn resolve_content_into(
                 .context("invalid content.denied_hashes"),
         )
         .unwrap_or_else(decdn_config_types::DeniedHashes::empty);
-    let denied_origins = bag
+    let regions = bag
         .try_with(
-            "content.denied_origins",
-            parse_denied_origins(file.and_then(|c| c.denied_origins.as_deref()))
-                .context("invalid content.denied_origins"),
+            "content.regions",
+            parse_content_regions(file.and_then(|c| c.regions.as_deref()))
+                .context("invalid content.regions"),
         )
         .unwrap_or_default();
     ResolvedContent {
         denied_hashes,
-        denied_origins,
+        regions,
     }
 }
 

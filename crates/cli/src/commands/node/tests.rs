@@ -69,7 +69,7 @@ fn health_names_the_bound_id_on_a_mismatch() {
 /// `binding` does: a script grepping for the failure has to be able to tell
 /// "checked, and this node cannot sell" from "the line is missing" (#1030).
 /// The two fields are independent — a node can be correctly `bound` and
-/// still be out of the active set (deregistered, ejected, or active bond
+/// still be out of the active set (deregistered, or active bond
 /// below its floor), which is exactly the case an operator misreads
 /// without this line.
 #[test]
@@ -262,7 +262,7 @@ fn mk_status(last_refresh_us: Option<u64>) -> StatusResponse {
         republish: RepublishHealth {
             scheduled_records: 5,
         },
-        chain_denied_origins: 3,
+        chain_deny_tags: 3,
         pull_through: Some(decdn_common::admin::PullThroughStatus {
             enabled: true,
             buyer_wallet_micro_usdc: Some(12_500_000),
@@ -295,7 +295,7 @@ fn write_status_renders_summary_and_bucket_table() -> anyhow::Result<()> {
     // Record-store utilization: 50000/100000 → 50%.
     assert!(s.contains("record_store records=50000/100000 (50%)"), "{s}");
     assert!(s.contains("republish scheduled_records=5"), "{s}");
-    assert!(s.contains("chain_denied_origins=3"), "{s}");
+    assert!(s.contains("chain_deny_tags=3"), "{s}");
     assert!(
         s.contains("pull_through=on buyer_wallet_usdc=12.500000\n"),
         "{s}"

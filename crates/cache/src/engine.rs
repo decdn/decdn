@@ -333,25 +333,26 @@ struct Inner {
     /// next consumer inherits the check instead of forgetting it. The in-flight
     /// one is exactly that: it was added later and needed no wiring of its own.
     denied: ArcSwap<HashSet<Hash>>,
-    /// Hashes refused because *governance* blacklisted them — the blacklist
-    /// watcher's live projection of `ContentBlacklist`, kept in its own slot
-    /// beside [`Self::denied`] for the same reason the node keeps local and
-    /// on-chain origins apart: the two have independent lifecycles, and a config
-    /// reload calling [`CacheEngine::set_denied`] must not clobber what the
-    /// chain watcher learned (nor the reverse).
+    /// Deny tags ([`decdn_protocol::deny_tag()`]) listed by the regional notice
+    /// lists this node follows: the blacklist watcher's live projection of
+    /// `ContentBlacklist`. A hash is refused when its tag is in the set. Kept in
+    /// its own slot beside [`Self::denied`] because the two have independent
+    /// lifecycles: a config reload calling [`CacheEngine::set_denied`] must not
+    /// clobber what the chain watcher learned (nor the reverse).
     ///
-    /// Membership is not what stops the serving — the watcher also
-    /// [`CacheEngine::evict`]s, which is sticky and durable. What this set adds
-    /// is the *reason*, and the reason picks the refusal reason the node
-    /// meters: a denied hash rather than `Withdrawn`, the reason the
-    /// eviction arm reports without this slot. On the wire every one of these
-    /// refusals is `Declined`, so a governance takedown and this operator's own
-    /// denylist stay indistinguishable (ADR 011 §`StreamRequest` Response).
+    /// Membership is not all that stops the serving: the watcher also
+    /// [`CacheEngine::evict`]s every held hash whose tag is listed, which is
+    /// sticky and durable. What this set adds is the *reason*, and the reason
+    /// picks the refusal reason the node meters: a denied hash rather than
+    /// `Withdrawn`, the reason the eviction arm reports without this slot. On
+    /// the wire every one of these refusals is `Declined`, so a regional notice
+    /// and this operator's own denylist stay indistinguishable (ADR 011
+    /// §`StreamRequest` Response).
     ///
-    /// It is also the earlier of the two gates: the watcher denies *before* it
-    /// evicts, so a takedown whose durable eviction fails still stops serving on
-    /// the same tick rather than waiting for the retry.
-    chain_denied: ArcSwap<HashSet<Hash>>,
+    /// It is also the earlier of the two gates: the watcher swaps the tag set
+    /// in *before* it evicts, so a takedown whose durable eviction fails still
+    /// stops serving on the same tick rather than waiting for the retry.
+    chain_denied: ArcSwap<HashSet<[u8; 32]>>,
     /// Hashes the operator has explicitly evicted via [`CacheEngine::evict`]
     /// (issue #279). Membership is honored by [`CacheEngine::has`] and
     /// [`CacheEngine::refuses`] so an evicted blob is not served, even though
@@ -2571,50 +2572,69 @@ impl CacheEngine {
         self.inner.denied.load().contains(&hash)
     }
 
-    /// Replace the governance deny-set wholesale.
-    #[cfg(test)]
-    pub fn set_chain_denied(&self, hashes: HashSet<Hash>) {
-        self.inner.chain_denied.store(Arc::new(hashes));
-    }
-
-    /// Add or drop one governance-denied hash, returning whether the set
-    /// actually changed. The blacklist watcher re-denies every live in-scope
-    /// hash on each enforcement pass, so most calls change nothing.
+    /// Replace the regional deny-tag set wholesale, returning whether it
+    /// changed. The blacklist watcher publishes the tags of every list it
+    /// follows on each enforcement pass, so most calls change nothing.
     ///
-    /// The governance deny-set records *why* a hash is refused —
-    /// governance-sourced, which selects the wire refusal code — a fact
-    /// `evicted.log` (which records only *that* a hash was evicted) cannot
-    /// express. The blacklist watcher writes it one hash at a time through this
-    /// setter.
-    ///
-    /// Read-modify-write rather than in-place mutation, because [`ArcSwap`] has
-    /// no such thing. Blacklist events are governance actions and therefore
-    /// rare, so the clone costs nothing next to keeping the read side — which is
-    /// on the request hot path — lock-free.
-    pub fn set_chain_denied_one(&self, hash: Hash, denied: bool) -> bool {
-        let current = self.inner.chain_denied.load();
-        if current.contains(&hash) == denied {
+    /// The tag set records *why* a hash is refused (a regional notice, which
+    /// selects the refusal metric), a fact `evicted.log` (which records only
+    /// *that* a hash was evicted) cannot express.
+    pub fn set_chain_deny_tags(&self, tags: HashSet<[u8; 32]>) -> bool {
+        if **self.inner.chain_denied.load() == tags {
             return false;
         }
-        let mut next = HashSet::clone(&current);
-        if denied {
-            next.insert(hash);
-        } else {
-            next.remove(&hash);
-        }
-        self.inner.chain_denied.store(Arc::new(next));
+        self.inner.chain_denied.store(Arc::new(tags));
         true
     }
 
-    /// Is `hash` on the live governance deny-set? Cheap O(1) lookup.
+    /// Number of deny tags in the followed regional lists. For telemetry and
+    /// the admin surface.
+    pub fn chain_deny_tag_count(&self) -> usize {
+        self.inner.chain_denied.load().len()
+    }
+
+    /// Is the deny tag of `hash` listed by a followed regional list? One
+    /// BLAKE3 `derive_key` over 32 bytes and a hash-set probe, skipped while no
+    /// tag is listed.
     ///
     /// Prefer [`Self::refuses`] unless you specifically need to tell a
-    /// governance takedown apart from an eviction or a local denylist entry —
+    /// regional notice apart from an eviction or a local denylist entry —
     /// the serve path does, to pick the operator-side metric; nothing else
     /// should care, and the *wire* code deliberately cannot tell this apart from
     /// [`Self::is_denied`].
     pub fn is_chain_denied(&self, hash: Hash) -> bool {
-        self.inner.chain_denied.load().contains(&hash)
+        tag_listed(&self.inner.chain_denied.load(), hash)
+    }
+
+    /// The stored hashes whose deny tag a followed regional list names and
+    /// which are not yet evicted: the blobs the blacklist watcher must evict.
+    /// Walks the whole store, partial blobs included, because a deny tag cannot
+    /// be inverted into the hash it was computed from.
+    ///
+    /// # Errors
+    ///
+    /// A failure on the store's listing cursor.
+    pub async fn chain_denied_held(&self) -> CacheResult<Vec<Hash>> {
+        let tags = self.inner.chain_denied.load_full();
+        if tags.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stream = self
+            .inner
+            .store
+            .blobs()
+            .list()
+            .stream()
+            .await
+            .map_err(|e| CacheError::Store(anyhow::Error::from(e)))?;
+        let mut out = Vec::new();
+        while let Some(hash) = stream.next().await {
+            let hash = hash.map_err(|e| CacheError::Store(anyhow::Error::from(e)))?;
+            if tag_listed(&tags, hash) && !self.is_evicted(hash) {
+                out.push(hash);
+            }
+        }
+        Ok(out)
     }
 
     /// Does this node refuse to serve, announce, or acquire `hash`?
@@ -4694,7 +4714,7 @@ impl CacheEngine {
                 // regardless, so the space path need not race the use. The
                 // carve-out targets the *pin* (the hold-forever case), which is
                 // the actual "worst combination".
-                let deny_listed = denied.contains(h) || chain_denied.contains(h);
+                let deny_listed = denied.contains(h) || tag_listed(&chain_denied, *h);
                 if held.contains(h) || (pinned.contains(h) && !deny_listed) {
                     None
                 } else {
@@ -5247,6 +5267,12 @@ const EXPORT_CUT_SHORT: &str = "export bao stream ended before all requested dat
 /// `UnexpectedEof`, and only the message tells them apart; the
 /// `a_cut_short_export_is_not_a_short_file` test pins it against the real
 /// stream.
+/// Whether `tags` lists the deny tag of `hash`. Skips the hashing while no
+/// tag is listed, the common case.
+fn tag_listed(tags: &HashSet<[u8; 32]>, hash: Hash) -> bool {
+    !tags.is_empty() && tags.contains(&decdn_protocol::deny_tag(hash.as_bytes()))
+}
+
 fn export_cut_short(err: &std::io::Error) -> bool {
     err.to_string() == EXPORT_CUT_SHORT
 }

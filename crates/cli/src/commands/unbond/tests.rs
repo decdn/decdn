@@ -353,7 +353,7 @@ mod plan_computation {
     }
 
     /// [`resolve`] for an operator that is NOT in the registered set —
-    /// ejected, or bonded-and-declared but never registered (#1361).
+    /// displaced, or bonded-and-declared but never registered (#1361).
     async fn resolve_inactive(
         calls: &[U256],
         request: AmountRequest,

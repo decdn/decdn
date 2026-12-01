@@ -45,9 +45,8 @@
 //! - [`HEAVY`] (600s) — journeys whose *internal* poll ladder is long enough
 //!   that a slow poll under contention could crowd the deploy ladder inside
 //!   300s: a sequential poll budget above ~150s, i.e. more than half the
-//!   standard tier. Today those are:
-//!   `origin_blacklist_compliance` (repeated 180s catch-up polls), the
-//!   `g_node_04` removal-reversal journey (60s evict + 30s blacklist + 180s
+//!   standard tier. Today those are: the
+//!   `g_node_04` removal-reversal journey (60s evict + 30s notice + 180s
 //!   removal convergence), the `g_node_07` Ethereum leg (four sequential CLI
 //!   invocations, a daemon restart and a new registration), and both
 //!   `node_pull_pool_redeploy` journeys (60s bootstrap, log, and store waits

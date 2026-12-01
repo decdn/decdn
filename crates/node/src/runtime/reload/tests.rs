@@ -488,17 +488,15 @@ fn denylist_state(initial: &decdn_common::config::ResolvedConfig) -> RuntimeRelo
 async fn reload_applies_content_denylist_to_the_cache_lever() {
     let dir = tempfile::tempdir().unwrap();
     let h = make_hex_hash(7);
-    let origin = "0x000000000000000000000000000000000000dEaD";
     let path = write_config(
         dir.path(),
-        &format!("[content]\ndenied_hashes = [\"{h}\"]\ndenied_origins = [\"{origin}\"]\n"),
+        &format!("[content]\ndenied_hashes = [\"{h}\"]\n"),
     );
 
     let initial = seed_resolved(10, LogLevel::Info);
     let state = denylist_state(&initial);
     let (engine, _tmp) = build_test_cache().await;
     state.attach_cache(Some(engine.clone()));
-    let deny = state.content_denylist();
     let hash = decdn_cache::Hash::from_str(&h).unwrap();
 
     assert!(!engine.is_denied(hash), "nothing denied before reload");
@@ -510,23 +508,6 @@ async fn reload_applies_content_denylist_to_the_cache_lever() {
     assert!(
         engine.refuses(hash),
         "and therefore refused by DHT republish and the fill paths too"
-    );
-    assert!(
-        deny.is_origin_denied(&origin.parse().unwrap()),
-        "origin denied after reload"
-    );
-}
-
-/// The handler holds the same `Arc` the reload path swaps, so a reload is
-/// effective without rebuilding the handler. If these ever diverged the
-/// denylist would silently stop applying to live connections.
-#[tokio::test]
-async fn content_denylist_handle_is_shared_not_copied() {
-    let initial = seed_resolved(10, LogLevel::Info);
-    let state = denylist_state(&initial);
-    assert!(
-        Arc::ptr_eq(&state.content_denylist(), &state.content_denylist()),
-        "every caller must get the same deny-set"
     );
 }
 

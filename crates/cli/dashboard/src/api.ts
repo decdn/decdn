@@ -273,7 +273,7 @@ export interface StatusResponse {
   known_stakers: number;
   record_store: RecordStoreHealth;
   republish: RepublishHealth;
-  chain_denied_origins: number;
+  chain_deny_tags: number;
   operator_address: string | null;
   pull_through: PullThroughStatus | null;
 }

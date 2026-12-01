@@ -5,7 +5,7 @@ pragma solidity 0.8.28;
 /// @notice The `CapacityBond` reads `FeeRouter.deposit` needs to credit a
 ///         sweep (ADR 016 § Contract: FeeRouter, ADR 036 § Capacity clamp).
 interface ICapacityBondCredit {
-    /// @notice True when `operator` holds a registered, non-ejected node.
+    /// @notice True when `operator` holds a registered node at or above its bond floor.
     ///         Gates the rebate and the weight credit.
     function isActive(address operator) external view returns (bool);
 

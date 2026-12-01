@@ -65,7 +65,7 @@ new content cannot be admitted.
 
 **Symptoms:** startup fails fast with the existing `check_rpc_reachability`
 error in `crates/node/src/runtime/mod.rs`; running nodes stop receiving
-blacklist updates and stop being able to redeem lanes. Once
+notice-list updates and stop being able to redeem lanes. Once
 [#283](https://github.com/decdn/decdn/issues/283) lands, the
 `decdn_rpc_healthy` gauge drops to 0.
 
@@ -75,10 +75,10 @@ retrying after backoff` at `WARN` and retries. The daemon exits when the next
 retry could not start before a shared 10-minute boot deadline (`gave up after
 N attempts`), or at once on a deterministic fault (`deterministic failure, not
 retried`: a wrong contract address, an ABI mismatch, a revert, a disk error
-that decides a blacklist enforcement attempt). A best-effort
+that decides a notice-list enforcement attempt). A best-effort
 `PaymentPool.operatorBps()` read that gives up logs the same text but falls
 back to the floor share instead of exiting. The node
-serves nothing until the blacklist enumeration and enforcement complete. The
+serves nothing until the notice-list snapshot and its enforcement complete. The
 metrics listener serves during boot: `decdn_node_boot_ready` reads `0` until
 bring-up finishes, and `decdn_chain_boot_read_retries_total` rises while the
 boot chain reads retry. The RPC preflight's own retries show only in its
@@ -93,8 +93,8 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   and `decdn_blacklist_ledger_poll_failures_total` and
   `decdn_capacity_bond_registry_resync_failures_total` rise together.
   Both rising together points at the RPC endpoint rather than at any one
-  loop. A stale blacklist timestamp matters most: the node may serve a hash
-  blacklisted since its last poll; see
+  loop. A stale watcher timestamp matters most: the node may serve a hash
+  whose tag a followed list added since its last poll; see
   [ContentBlacklist compliance](#contentblacklist-compliance). Each failed
   refresh keeps the projection the node already has and retries on its next
   interval.
@@ -107,7 +107,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   provider plan is too small for the node's poll cadence; `transport_error`
   and `timeout` mean the provider is unreachable or overloaded; `rpc_error`
   on `eth_call` can mean the provider does not support the `safe` block tag,
-  which the blacklist sync needs.
+  which the notice-list sync needs.
 - Direct probe:
 
   ```bash
@@ -147,7 +147,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
    (`https://sepolia-rollup.arbitrum.io/rpc`) — rate-limited; for production,
    use a paid provider.
 3. After recovery, confirm RPC reachability is restored before considering the
-   incident closed. (Blacklist sync liveness is tracked by
+   incident closed. (Notice-list sync liveness is tracked by
    `decdn_blacklist_watcher_last_tick_timestamp_seconds` — see
    [ContentBlacklist compliance](#contentblacklist-compliance).)
 
@@ -211,60 +211,53 @@ decrypt.
 
 ## ContentBlacklist compliance
 
-**Symptoms:** governance or a regional body has published a blocked BLAKE3
-hash on-chain via `ContentBlacklist`, and this node may still be caching,
-announcing, or serving it. A node must stop serving a blocked hash by the
-entry's `effectiveAt`, and governance can blacklist and eject an operator that
-does not (`ContentBlacklist.addOperator`, below). Protocol semantics:
+**Symptoms:** a regional body has listed a content tag in its region's
+`ContentBlacklist` list, the node follows that region, and the node may still
+be caching, announcing or serving the hash. Protocol semantics:
 [ADR 011](../adr/011-content-takedown.md).
 
-**How a node learns about a blocked hash.** `crates/node/src/blacklist_watcher.rs`
+The lists hold one-way tags, `tag = blake3::derive_key("decdn deny-tag v1", H)`,
+never the content hash `H`. A list informs operators. An operator who ignores its
+region's list answers to that region's law; the protocol has no on-chain penalty.
+Network-wide removal is the publisher's action through origin attestations,
+backed by the emergency authority's namespace suspension, so it needs no list.
+
+**Which lists a node follows.** The canonical region of the node's own on-chain
+`regionHint`, read again at each poll, plus every region in `[content] regions`
+in local config (applied at restart). See
+[ADR 011 § Followed regions](../adr/011-content-takedown.md#followed-regions).
+
+**How a node learns about a listed tag.** `crates/node/src/blacklist_watcher.rs`
 implements what
 [ADR 011 § Node Behavior](../adr/011-content-takedown.md#node-behavior)
 specifies. Absence of `blockchain.content_blacklist_address` is a hard startup
-failure, so every paid-delivery node runs it. On boot it reads the whole
-in-scope deny-set from `ContentBlacklist` at the `safe` block —
-`getScopeRegions(operator)` for the one-to-three regions in scope, then the
-paged hash and address lists per region — together with the
-`mutationCount` at that block. After boot it polls the mutation ledger every
+failure, so every paid-delivery node runs it. On boot it reads, at the `safe`
+block, the `mutationCount`, its own `regionHint`, and the paged tags of each
+followed region. After boot it polls every
 `blockchain.content_blacklist_poll_interval_sec` (at most 5 minutes):
-`mutationCount` at the `safe` block, then `getMutations` for the new records,
-applied in ledger order. The cursor is in memory only, so a node returning
-after any downtime rebuilds the complete deny-set from one snapshot. Every
-tick also re-applies local expiry and region ripening, which change scope
-without a new ledger record.
+`mutationCount` and `regionHint` at the `safe` block, then `getMutations` for the
+new records, applied in ledger order. The cursor is in memory only, so a node
+returning after any downtime builds a new snapshot. The node never sends a
+content hash to its RPC provider.
 
-Enforcement is two writes per hash, in order — a governance-sourced *deny*, then
-the *eviction*. `CacheEngine::evict` durably records the takedown in `evicted.log`
-and cascades to every serving surface through `CacheEngine::refuses` — including
-the DHT republisher dropping the hash on its next tick, and the client handler
-refusing every stream for it, discovery opens included, and refusing to
-re-pull-fill it. `evict` is sticky and works on absent hashes, so a hash blacklisted while the
-node was offline is pre-blocked. The separate deny
-records *why*, which `evicted.log` cannot express. Every one of these refusals
-reaches the client as the one class `Declined`, so a client cannot tell which
-list a hash is on (ADR 011 § `StreamRequest` Response); the deny keeps the
-cause on the node's own per-reason counters
-(`decdn_serve_stream_rejected_chain_hash_denied_total`,
-`..._hash_denied_total`, `..._withdrawn_total`). A
-fail-closed readiness gate keeps every ALPN listener shut until the first
-enumeration + enforcement pass completes, so a node refuses to serve rather than
-serve un-enforced.
+Enforcement has two steps, in order. The watcher first swaps in the new tag
+set, so `CacheEngine::refuses` refuses a listed hash on every surface at once:
+the client handler (discovery opens included), the DHT republisher, the fill
+paths and the per-MB in-flight re-check. It then scans the held hashes and
+durably evicts each one whose tag is listed (`CacheEngine::evict`, recorded in
+`evicted.log`). Eviction is one-way: a later `removeTag` lifts the tag refusal
+and leaves the eviction in place. Every one of these refusals reaches the client
+as the one class `Declined`, so a client cannot tell which list a hash is on
+(ADR 011 § `StreamRequest` Response); the node keeps the cause on its own
+per-reason counters (`decdn_serve_stream_rejected_chain_hash_denied_total`,
+`..._hash_denied_total`, `..._withdrawn_total`). The admin status field
+`chain_deny_tags` reports how many tags the followed lists hold. A fail-closed
+readiness gate keeps every ALPN listener shut until the first snapshot is
+enforced, so a node refuses to serve rather than serve un-enforced.
 
 Manual eviction (Remediate below) is therefore for a takedown notice you received
-out of band, or for confirming the sync already acted — not the primary
+out of band, or for confirming the sync already acted. It is not the primary
 mechanism.
-
-Operator-*level* blacklisting runs on a different path, and takes effect in two
-places. When governance calls `ContentBlacklist.addOperator`, the contract calls
-`CapacityBond.ejectNode`, so the ejected node leaves `getRegisteredNodes`. The
-node's 5-minute registry refresh drops it from the active set (see
-`crates/node/src/dht/capacity_bond_registry.rs`). Separately, the blacklist sync
-folds the blacklisted-address union into the node's origin deny-set, so a
-`StreamRequest` on a pool funded by a blacklisted operator is refused at the
-delivery gate with `OriginDenied` and any in-flight stream is cut at the next MB
-boundary (`crates/node/src/content_deny.rs`). Both are automatic — no operator
-action is required.
 
 **Detect:**
 
@@ -272,20 +265,24 @@ action is required.
   - `DecdnBlacklistWatcherStalled` (critical) — no successful ledger poll for
     several intervals; fires on the age of
     `decdn_blacklist_watcher_last_tick_timestamp_seconds`.
-  - `DecdnBlacklistEnforcementFailing` (critical) — a re-scope could not
-    re-verify or evict every known entry, so a blacklisted hash may still be
-    servable even while the poll timestamp is fresh. The two answer different
-    questions: deny-set enforced vs chain readable.
+  - `DecdnBlacklistEnforcementFailing` (critical): an enforcement pass could
+    not evict every held hash whose tag is listed. The tag refusal still stops
+    serving, but the bytes stay on disk. The two alerts answer different
+    questions: tag set enforced vs chain readable.
 - `decdn_blacklist_ledger_poll_failures_total` rising means ledger polls fail;
   the next poll retries from the same cursor.
 - The tick-age gauge above is the liveness coverage
   (`adr/011-content-takedown.md` § Node Behavior).
-- Manual on-chain check: query `ContentBlacklist` directly with
-  the hash from the takedown notice — `isHashBlacklisted(hash)` for global
-  entries, `isHashBlacklistedInRegion(hash, region)` for a regional entry. The
-  `region` argument is `bytes32`, not a string: global scope is the sentinel
-  `bytes32("GLOBAL")` (with `cast`, pass the literal `GLOBAL` right-padded to
-  32 bytes). `getHashEntry(region, hash)` returns the raw entry.
+- Manual on-chain check: compute the tag of the hash from the notice, then ask
+  `ContentBlacklist` whether the region lists it. The region key is the
+  two-letter code left-aligned in `bytes32`:
+
+  ```bash
+  TAG=0x$(printf '%s' "$HASH_HEX" | xxd -r -p \
+    | b3sum --derive-key "decdn deny-tag v1" --no-names)
+  cast call "$CONTENT_BLACKLIST" "isTagged(bytes32,bytes32)(bool)" \
+    "$(cast format-bytes32-string DE)" "$TAG" --rpc-url "$RPC_URL"
+  ```
 
 **Remediate:**
 
@@ -304,56 +301,21 @@ action is required.
    DMCA/takedown action — confirm you have the right blob and catch a pinned
    hash or an idempotent re-run.
 
-2. **You have a grace window, but evict immediately anyway.**
-   [ADR 011 § Compliance Window](../adr/011-content-takedown.md#compliance-window)
-   gives every entry an `effectiveAt = addedAt + window` — 24 hours for a
-   governance or regional add, 2 hours for an emergency multisig add. The
-   compliance rule binds from `effectiveAt`, not `addedAt`: a node must stop
-   serving the hash by then. Practical consequences:
-   - The window is a safety margin for poll latency and downtime, not a licence.
-     Evict on discovery; do not schedule against the deadline.
-   - Both windows are governance-tunable within `[1 hour, 7 days]`, so read
-     `complianceWindow()` / `emergencyComplianceWindow()` rather than assuming
-     24h/2h. The value is stamped on the entry at add time, so an entry keeps
-     the window that was in force when it landed — check the entry's own
-     `effectiveAt` via `getHashEntry(region, hash)`.
-   - The rule covers **global and in-scope regional** entries alike
-     (ADR 030 scope: global ∪ current region ∪ ripening previous region).
-   - An emergency entry (`emergency == true`) auto-expires — 14 days for
-     `GENERAL`, 90 for `CSAM`/`TERRORIST` — unless governance ratifies it with
-     `addHashGlobal`. It stops binding at that deadline whether or not
-     anyone has called `expireEmergencyEntry` to materialize the removal.
+2. **Check the followed regions.** If the node should follow a region it does
+   not, either correct the on-chain region (`decdn node update-region`; the
+   node follows the new region at its next poll) or add the code to
+   `[content] regions` and restart. A list the node does not follow does not
+   change what it serves.
 
-3. **If you believe the entry is wrong, escalate it — don't just keep serving.**
-   There is no per-entry appeal contract; the entry comes off through the
-   ordinary removal path, and **which path depends on the entry's scope.**
-
-   - **Global entry** (`region == GLOBAL`): a DecdnGovernor `removeHashGlobal`
-     proposal through the standard timelock (~10 days).
-   - **Regional entry**: only the registered body for that region can remove it.
-     `removeHashRegional` is `REGIONAL_BODY_ROLE`-gated *and* requires the
-     caller to be that region's currently-registered, unsuspended body — so
-     `removeHashGlobal` cannot reach it and neither can governance directly.
-     Raise it with the body: for them it is one transaction, no vote.
-   - **Regional entry, body will not act**: governance must replace the body —
-     `deregisterRegionalBody(region)` then `registerRegionalBody(region, …)`
-     with a body that will act, which then calls `removeHashRegional`. Two
-     governance actions, so budget more than one timelock cycle.
-
-   **Do not reach for `suspendRegionalBody` here.** It is the right tool for a
-   body that is issuing bad entries, and the wrong one for a body that will not
-   remove them: `_requireActiveBodyFor` gates `addHashRegional` **and**
-   `removeHashRegional`, so suspending closes the only route by which that
-   body's existing entries could come off. Suspension also retracts nothing —
-   every entry already issued stays live and enforceable, because `_isLive`
-   does not consult `_bodySuspended`. If a
-   suspension is already in place and you need an entry removed, governance must
-   first `unsuspendRegionalBody` or replace the body outright.
-
-   In every case, keep the hash evicted until the removal actually lands: the
-   entry is enforceable right up to that point.
+3. **If you believe the entry is wrong, raise it with the region's body.**
+   There is no per-entry appeal contract. Only the body registered for the
+   region can call `removeTag`: for it this is one transaction, no vote. If the
+   body will not act, governance must replace it with `deregisterRegionalBody`
+   then `registerRegionalBody`, and the new body removes the tag. That is two
+   governance actions, so budget more than one timelock cycle. A removal lifts
+   the tag refusal only. The node's eviction of the blob stays in place.
    Semantics:
-   [ADR 011 § Removing a Wrongful Entry](../adr/011-content-takedown.md#removing-a-wrongful-entry).
+   [ADR 011 § Removing a wrongful entry](../adr/011-content-takedown.md#removing-a-wrongful-entry).
 
 ## Node-to-node pulls never succeed (buyer wallet or pool)
 

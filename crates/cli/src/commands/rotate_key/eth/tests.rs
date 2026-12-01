@@ -569,8 +569,8 @@ async fn an_oversized_carried_forward_set_fails_the_reonboard_plan() {
     assert!(msg.contains("64 bytes"), "reports the ceiling: {msg}");
 }
 
-/// An operator out of the active set without `deregisterNode` (ejected, or
-/// displaced by `reclaimNodeId`) still has a declared tier, and `unbond` of
+/// An operator out of the active set without `deregisterNode` (displaced by
+/// `reclaimNodeId`) still has a declared tier, and `unbond` of
 /// the whole bond reverts `BondBelowCurve` against it. The unbond phase must
 /// clear that tier first, and name it, since nothing can read it back later.
 #[tokio::test]

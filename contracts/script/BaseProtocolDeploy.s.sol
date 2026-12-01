@@ -21,7 +21,6 @@ import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
-import { ICapacityBondEjector } from "../src/interfaces/ICapacityBondEjector.sol";
 import { ICapacityBondActivity } from "../src/interfaces/ICapacityBondActivity.sol";
 import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistryOwnership.sol";
 
@@ -62,9 +61,8 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         `_initialProposer` — the Governor, or
 ///                                         the bootstrap multisig when one is
 ///                                         configured (ADR 009).
-///           4. `_wireCrossContractRoles` — peer role grants (blacklist ejector,
-///                                          emergency multisig on the blacklist and
-///                                          OriginAssignment, PAUSER_ROLE on every
+///           4. `_wireCrossContractRoles` — peer role grants (emergency multisig
+///                                          on OriginAssignment, PAUSER_ROLE on every
 ///                                          Pausable target), run here while the
 ///                                          deployer still holds the role admin so
 ///                                          they skip the Timelock delay they would
@@ -96,8 +94,8 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          the Governor does not.
 ///           7. `_assertPeerRolesWired`   — reverts if any phase-4 peer-role grant
 ///                                          or address binding (pausers, emergency
-///                                          multisig, blacklist ejector, vetting
-///                                          policy, receiver → router) did not
+///                                          multisig, vetting policy, receiver →
+///                                          router) did not
 ///                                          land.
 ///                                          `grantRole` to a wrong address does not
 ///                                          revert, so without this a half-wired
@@ -142,7 +140,6 @@ abstract contract BaseProtocolDeploy is Script {
         uint256 minBond;
         uint256 multiaddrUpdateCooldown;
         uint256 maxMultiaddrSize;
-        uint256 regionStabilityWindow;
         // ADR 019 § Terms Acceptance — genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). Governance-swappable post-deploy
         // via CapacityBond.setCurrentTermsHash.
@@ -243,11 +240,11 @@ abstract contract BaseProtocolDeploy is Script {
     ///         proposal alone. ADR 009
     ///         § Bootstrap-multisig phase requires the multisig at launch.
     error BootstrapMultisigRequired();
-    /// @notice Post-deploy invariant — a phase-4 peer role (e.g. `BLACKLIST_ROLE`,
-    ///         `PAUSER_ROLE`) was not actually granted to `grantee` on `target`.
+    /// @notice Post-deploy invariant — a phase-4 peer role (e.g. `PAUSER_ROLE`,
+    ///         `EMERGENCY_ROLE`) was not actually granted to `grantee` on `target`.
     ///         OZ `grantRole` does not revert when the target address is wrong, so
     ///         a dropped or mis-targeted peer grant is otherwise silent — shipping
-    ///         a dead blacklist ejector or no live pauser.
+    ///         no live pauser or no namespace suspension.
     error PeerRoleNotWired(address target, bytes32 role, address grantee);
     /// @notice Post-deploy invariant — an address binding (such as
     ///         `OriginAssignment.vettingPolicy` or `CctpSweepReceiver.feeRouter`)
@@ -291,18 +288,17 @@ abstract contract BaseProtocolDeploy is Script {
         // Fail-fast on the five fields whose absence either reverts a
         // constructor with an opaque error (`usdc`, `ed25519Verifier`,
         // `initialTokenHolder`) or silently mis-wires a role grant downstream
-        // (`emergencyMultisig`: ContentBlacklist would grant
-        // EMERGENCY_MULTISIG_ROLE to `address(0)`).
+        // (`emergencyMultisig`: OriginAssignment would grant EMERGENCY_ROLE
+        // to `address(0)`).
         // The treasury is not validated here: it is `address(timelock)`, always
         // non-zero.
         if (address(cfg.usdc) == address(0)) revert ZeroAddress("usdc");
         if (address(cfg.ed25519Verifier) == address(0)) revert ZeroAddress("ed25519Verifier");
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
         if (cfg.emergencyMultisig == address(0)) revert ZeroAddress("emergencyMultisig");
-        // On mainnet the emergency multisig holds every PAUSER_ROLE, the
-        // blacklist emergency role and the namespace suspension, so it must be
-        // a real multisig, never
-        // the deployer key. Testnet and e2e deploys seat the deployer on purpose.
+        // On mainnet the emergency multisig holds every PAUSER_ROLE and the
+        // namespace suspension, so it must be a real multisig, never the
+        // deployer key. Testnet and e2e deploys seat the deployer on purpose.
         if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) {
             if (cfg.emergencyMultisig == cfg.deployer) revert EmergencyMultisigIsDeployer(cfg.deployer);
             if (cfg.emergencyMultisig.code.length == 0) revert EmergencyMultisigNotAContract(cfg.emergencyMultisig);
@@ -323,7 +319,6 @@ abstract contract BaseProtocolDeploy is Script {
             minBond_: cfg.minBond,
             multiaddrUpdateCooldown_: cfg.multiaddrUpdateCooldown,
             maxMultiaddrSize_: cfg.maxMultiaddrSize,
-            regionStabilityWindow_: cfg.regionStabilityWindow,
             currentTermsHash_: cfg.currentTermsHash
         });
 
@@ -353,10 +348,9 @@ abstract contract BaseProtocolDeploy is Script {
         // it as a constructor immutable. Needs only `admin`.
         d.registry = new PublisherRegistry({ admin: cfg.deployer });
 
-        // `ContentBlacklist` takes no token: it custodies no funds (ADR 016
-        // § Contract Inventory).
-        d.blacklist =
-            new ContentBlacklist({ capacityBond_: ICapacityBondEjector(address(d.bond)), admin: cfg.deployer });
+        // `ContentBlacklist` takes no peer binding: it custodies no funds and
+        // makes no external calls (ADR 016 § Contract Inventory).
+        d.blacklist = new ContentBlacklist({ admin: cfg.deployer });
 
         // ManualVettingPolicy (ADR 011): the genesis vetting policy, consumed by
         // `OriginAssignment` below as a constructor arg. Deployer is admin +
@@ -365,9 +359,8 @@ abstract contract BaseProtocolDeploy is Script {
         // so governance re-points it post-handoff.
         d.vettingPolicy = new ManualVettingPolicy({ admin: cfg.deployer, initialVetter: cfg.initialVetter });
 
-        // OriginAssignment (ADR 011): the seat set is a routing hint, so it takes
-        // no ContentBlacklist binding — consumers of `getOrigins` filter against
-        // the blacklist themselves. The vetting policy is a constructor
+        // OriginAssignment (ADR 011): the seat set is a routing hint. The
+        // vetting policy is a constructor
         // immutable-shaped binding (governance swaps it via `setVettingPolicy`),
         // non-zero from genesis.
         d.originAssignment = new OriginAssignment({
@@ -468,19 +461,10 @@ abstract contract BaseProtocolDeploy is Script {
     //
     // These grants all require the deployer to still hold the role's admin on
     // the target, so they run before the phase-5 handoff. After it, a role's
-    // fate follows its admin. `BLACKLIST_ROLE` on CapacityBond is admin'd by
-    // `DEFAULT_ADMIN_ROLE`, which phase 5 renounces, so that grant freezes.
-    // `EMERGENCY_MULTISIG_ROLE` on ContentBlacklist and `PAUSER_ROLE` on
-    // CapacityBond and FeeRouter are admin'd by `GOVERNANCE_ROLE`, so they stay
-    // rotatable behind the 48h Timelock.
+    // fate follows its admin. `EMERGENCY_ROLE` on OriginAssignment and
+    // `PAUSER_ROLE` on CapacityBond and FeeRouter are admin'd by
+    // `GOVERNANCE_ROLE`, so they stay rotatable behind the 48h Timelock.
     function _wireCrossContractRoles(DeployConfig memory cfg, Deployment memory d) internal {
-        // ContentBlacklist ejects operators via CapacityBond on blacklist add.
-        d.bond.grantRole(d.bond.BLACKLIST_ROLE(), address(d.blacklist));
-
-        // EMERGENCY_MULTISIG_ROLE: ContentBlacklist has no constructor grant,
-        // so grant explicitly.
-        d.blacklist.grantRole(d.blacklist.EMERGENCY_MULTISIG_ROLE(), cfg.emergencyMultisig);
-
         // EMERGENCY_ROLE on OriginAssignment: the emergency authority's namespace
         // suspension. Its admin is GOVERNANCE_ROLE, so governance rotates it.
         d.originAssignment.grantRole(d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
@@ -517,9 +501,8 @@ abstract contract BaseProtocolDeploy is Script {
     // over the role table — a holder could `grantRole(GOVERNANCE_ROLE, anyEOA)` and
     // hand that EOA the whole governance surface with no vote and no Timelock delay,
     // bypassing every other hardening. Renouncing it freezes the table: GOVERNANCE_ROLE
-    // and the contract-held peer roles (their admin is the now-unheld DEFAULT_ADMIN_ROLE)
     // can no longer be granted or rotated. The narrow, genuinely-rotatable off-chain-key
-    // roles (PAUSER / EMERGENCY_MULTISIG) are GOVERNANCE_ROLE-administered by
+    // roles (PAUSER / EMERGENCY) are GOVERNANCE_ROLE-administered by
     // each constructor, so governance keeps exactly that minimal rotation
     // power and nothing more. Migrating governance to a successor Governor is a
     // redeploy, consistent with the no-proxy philosophy.
@@ -616,16 +599,12 @@ abstract contract BaseProtocolDeploy is Script {
     //
     // `_assertNoBackDoors` covers only the GOVERNANCE_ROLE/DEFAULT_ADMIN_ROLE
     // handoff. The peer grants and address bindings wired in `_wireCrossContractRoles`
-    // are security-critical (the blacklist ejector, the live pausers, the
+    // are security-critical (the namespace suspension, the live pausers, the
     // vetting-policy binding, the receiver's router binding) yet none are reverting:
     // OZ `grantRole` to the wrong address is a silent no-op of the intended
     // property. This phase re-reads each one so a dropped or mis-targeted grant
     // fails the deploy loudly instead of shipping a half-wired protocol.
     function _assertPeerRolesWired(DeployConfig memory cfg, Deployment memory d) internal view {
-        // CapacityBond peer role.
-        _requireRole(d.bond, d.bond.BLACKLIST_ROLE(), address(d.blacklist));
-        // EMERGENCY_MULTISIG_ROLE on the blacklist.
-        _requireRole(d.blacklist, d.blacklist.EMERGENCY_MULTISIG_ROLE(), cfg.emergencyMultisig);
         // EMERGENCY_ROLE on the origin seat set.
         _requireRole(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
         // PAUSER_ROLE on every deployed Pausable target.
@@ -639,7 +618,6 @@ abstract contract BaseProtocolDeploy is Script {
         // this read surfaces it. Checked on every deployed Pausable target.
         _requireRoleAdmin(d.bond, d.bond.PAUSER_ROLE(), GOVERNANCE_ROLE);
         _requireRoleAdmin(d.router, d.router.PAUSER_ROLE(), GOVERNANCE_ROLE);
-        _requireRoleAdmin(d.blacklist, d.blacklist.EMERGENCY_MULTISIG_ROLE(), GOVERNANCE_ROLE);
         _requireRoleAdmin(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), GOVERNANCE_ROLE);
 
         // Address bindings.

@@ -60,12 +60,7 @@ fn an_unseated_signer_attests_nothing() {
 #[test]
 fn a_seated_signer_outside_the_registered_set_attests_nothing() {
     let seated = Arc::new(SeatedOriginSet::from_seats([(NAMESPACE, ORIGIN.address())]));
-    let unregistered = AttestationVerifier::new(
-        seated.clone(),
-        registered([]),
-        Arc::new(ContentDenylist::empty()),
-        domain(),
-    );
+    let unregistered = AttestationVerifier::new(seated.clone(), registered([]), domain());
     let att = sign(NAMESPACE, NOW, DEFAULT_ATTESTATION_TTL_SEC);
     assert_eq!(unregistered.verify_at([7; 32], &att, NOW), None);
     assert_eq!(unregistered.attesting_namespace(&ORIGIN.address()), None);
@@ -79,7 +74,6 @@ fn a_seated_signer_outside_the_registered_set_attests_nothing() {
             Arc::new(RwLock::new(HashMap::from([(ORIGIN.address(), node)]))),
             stakers,
         ),
-        Arc::new(ContentDenylist::empty()),
         domain(),
     );
     assert_eq!(inactive.verify_at([7; 32], &att, NOW), None);
@@ -103,7 +97,6 @@ fn namespace_zero_attests_nothing() {
             ORIGIN.address(),
         )])),
         registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
         domain(),
     );
     let att = sign(U256::ZERO, NOW, DEFAULT_ATTESTATION_TTL_SEC);
@@ -116,12 +109,7 @@ fn unseating_the_signer_from_its_namespace_cancels_its_attestation() {
         (NAMESPACE, ORIGIN.address()),
         (U256::from(2), ORIGIN.address()),
     ]));
-    let v = AttestationVerifier::new(
-        seated.clone(),
-        registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
-        domain(),
-    );
+    let v = AttestationVerifier::new(seated.clone(), registered([ORIGIN.address()]), domain());
     let att = sign(NAMESPACE, NOW, DEFAULT_ATTESTATION_TTL_SEC);
     assert!(v.verify_at([7; 32], &att, NOW).is_some());
     seated.unseat(NAMESPACE, ORIGIN.address());
@@ -177,7 +165,6 @@ fn the_attesting_namespace_is_the_lowest_seat() {
             (U256::from(4), ORIGIN.address()),
         ])),
         registered([ORIGIN.address()]),
-        Arc::new(ContentDenylist::empty()),
         domain(),
     );
     assert_eq!(

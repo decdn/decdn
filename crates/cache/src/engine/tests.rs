@@ -646,7 +646,7 @@ async fn release_for_eviction_reclaims_a_deny_listed_pinned_hash() -> anyhow::Re
 
     // Governance denies it → the pin no longer exempts it.
     anyhow::ensure!(
-        engine.set_chain_denied_one(hash, true),
+        engine.set_chain_deny_tags(tags(&[hash])),
         "deny must change the set"
     );
     engine.release_for_eviction(hash).await?;
@@ -1127,7 +1127,7 @@ async fn deny_listed_pinned_hash_is_an_eviction_candidate() -> anyhow::Result<()
         .insert(denied_hash, Instant::now());
 
     anyhow::ensure!(
-        engine.set_chain_denied_one(denied_hash, true),
+        engine.set_chain_deny_tags(tags(&[denied_hash])),
         "deny must change the set"
     );
 
@@ -1621,7 +1621,7 @@ async fn serve_audit_withholds_the_size_of_a_denied_blob() -> anyhow::Result<()>
     let hash = Hash::new(payload);
     let _ = engine.insert_blob(payload.to_vec()).await?;
 
-    engine.set_chain_denied_one(hash, true);
+    engine.set_chain_deny_tags(tags(&[hash]));
     let audit = engine.serve_audit(hash).await?;
     anyhow::ensure!(
         audit == ServeAudit::Unavailable { withdrawn: false },
@@ -1993,18 +1993,22 @@ async fn empty_engine(tmp: &std::path::Path) -> anyhow::Result<CacheEngine> {
     Ok(CacheEngine::open_with_pinned(tmp, Vec::new(), 10, crate::PinnedHashes::empty()).await?)
 }
 
-/// The governance set has to feed `refuses`, or the takedown suppresses
+/// The regional tag set has to feed `refuses`, or the takedown suppresses
 /// nothing before the (separate, slower) eviction lands.
 #[tokio::test]
 async fn chain_denied_hash_is_refused() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let engine = empty_engine(tmp.path()).await?;
-    let hash = Hash::new(b"governance takedown");
+    let hash = Hash::new(b"regional takedown");
 
     anyhow::ensure!(!engine.refuses(hash), "nothing refused before the deny");
-    anyhow::ensure!(engine.set_chain_denied_one(hash, true), "set changed");
+    anyhow::ensure!(engine.set_chain_deny_tags(tags(&[hash])), "set changed");
     anyhow::ensure!(engine.is_chain_denied(hash));
-    anyhow::ensure!(engine.refuses(hash), "a governance deny must refuse");
+    anyhow::ensure!(engine.refuses(hash), "a listed tag must refuse");
+    anyhow::ensure!(
+        !engine.is_chain_denied(Hash::new(b"another blob")),
+        "the tag names only its own hash"
+    );
     anyhow::ensure!(
         !engine.is_denied(hash),
         "and must NOT masquerade as a local denylist entry — the two feed \
@@ -2014,22 +2018,22 @@ async fn chain_denied_hash_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A no-op replay must be reported as such: the watcher re-scans a block
-/// range after a restart and re-delivers events it already applied, and
-/// every one of those would otherwise log as a fresh takedown.
+/// The watcher republishes the tag set on every pass, so an unchanged set
+/// must report no change.
 #[tokio::test]
-async fn set_chain_denied_one_reports_whether_it_changed_anything() -> anyhow::Result<()> {
+async fn set_chain_deny_tags_reports_whether_it_changed_anything() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let engine = empty_engine(tmp.path()).await?;
-    let hash = Hash::new(b"replayed");
+    let hash = Hash::new(b"republished");
 
-    anyhow::ensure!(engine.set_chain_denied_one(hash, true));
+    anyhow::ensure!(engine.set_chain_deny_tags(tags(&[hash])));
     anyhow::ensure!(
-        !engine.set_chain_denied_one(hash, true),
-        "replay is a no-op"
+        !engine.set_chain_deny_tags(tags(&[hash])),
+        "republish is a no-op"
     );
-    anyhow::ensure!(engine.set_chain_denied_one(hash, false));
-    anyhow::ensure!(!engine.set_chain_denied_one(hash, false));
+    anyhow::ensure!(engine.chain_deny_tag_count() == 1);
+    anyhow::ensure!(engine.set_chain_deny_tags(tags(&[])));
+    anyhow::ensure!(!engine.set_chain_deny_tags(tags(&[])));
     anyhow::ensure!(
         !engine.refuses(hash),
         "a de-listed hash stops being refused"
@@ -2037,32 +2041,57 @@ async fn set_chain_denied_one_reports_whether_it_changed_anything() -> anyhow::R
     Ok(())
 }
 
+/// The store walk names exactly the held, un-evicted hashes whose tag is
+/// listed: it is how the watcher finds blobs to evict without the hash.
+#[tokio::test]
+async fn chain_denied_held_names_held_listed_unevicted_hashes() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let engine = empty_engine(tmp.path()).await?;
+    let listed = engine.insert_blob(b"listed".to_vec()).await?;
+    let clean = engine.insert_blob(b"clean".to_vec()).await?;
+    anyhow::ensure!(
+        engine.chain_denied_held().await?.is_empty(),
+        "no tag listed, nothing to evict"
+    );
+
+    engine.set_chain_deny_tags(tags(&[listed, Hash::new(b"not held")]));
+    anyhow::ensure!(engine.chain_denied_held().await? == vec![listed]);
+    anyhow::ensure!(!engine.refuses(clean));
+
+    engine.evict(listed).await?;
+    anyhow::ensure!(
+        engine.chain_denied_held().await?.is_empty(),
+        "an evicted hash is not named again"
+    );
+    Ok(())
+}
+
 /// The reason the two deny-sets are separate slots: their lifecycles are
-/// independent. A config reload must not drop a governance takedown, and the
+/// independent. A config reload must not drop a regional takedown, and the
 /// watcher must not drop the operator's own list.
 #[tokio::test]
 async fn local_and_chain_deny_sets_do_not_clobber_each_other() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let engine = empty_engine(tmp.path()).await?;
     let local = Hash::new(b"local entry");
-    let governance = Hash::new(b"governance entry");
+    let regional = Hash::new(b"regional entry");
 
     engine.set_denied(&denied(&[local]));
-    engine.set_chain_denied_one(governance, true);
+    engine.set_chain_deny_tags(tags(&[regional]));
 
-    // A reload that drops the local entry leaves the governance one standing.
+    // A reload that drops the local entry leaves the regional one standing.
     engine.set_denied(&crate::DeniedHashes::empty());
     anyhow::ensure!(!engine.refuses(local), "local entry lifted by the reload");
     anyhow::ensure!(
-        engine.refuses(governance),
-        "a config reload must not lift a governance takedown"
+        engine.refuses(regional),
+        "a config reload must not lift a regional takedown"
     );
 
-    // ...and a governance removal leaves a re-added local entry standing.
+    // ...and a regional removal leaves a re-added local entry standing.
     engine.set_denied(&denied(&[local]));
-    engine.set_chain_denied_one(governance, false);
+    engine.set_chain_deny_tags(tags(&[]));
     anyhow::ensure!(engine.refuses(local));
-    anyhow::ensure!(!engine.refuses(governance));
+    anyhow::ensure!(!engine.refuses(regional));
     Ok(())
 }
 
@@ -2075,26 +2104,18 @@ async fn hash_on_both_deny_sets_survives_removal_from_one() -> anyhow::Result<()
     let hash = Hash::new(b"both lists");
 
     engine.set_denied(&denied(&[hash]));
-    engine.set_chain_denied_one(hash, true);
-    engine.set_chain_denied_one(hash, false);
+    engine.set_chain_deny_tags(tags(&[hash]));
+    engine.set_chain_deny_tags(tags(&[]));
     anyhow::ensure!(engine.refuses(hash), "the local entry still stands");
     Ok(())
 }
 
-/// The watcher's boot restore replaces wholesale — it is reloading a
-/// projection, not merging events into one.
-#[tokio::test]
-async fn set_chain_denied_replaces_wholesale() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let engine = empty_engine(tmp.path()).await?;
-    let stale = Hash::new(b"stale");
-    let restored = Hash::new(b"restored");
-
-    engine.set_chain_denied_one(stale, true);
-    engine.set_chain_denied([restored].into_iter().collect());
-    anyhow::ensure!(!engine.refuses(stale));
-    anyhow::ensure!(engine.refuses(restored));
-    Ok(())
+/// The deny tags of `hashes`, as a regional list carries them.
+pub(super) fn tags(hashes: &[Hash]) -> HashSet<[u8; 32]> {
+    hashes
+        .iter()
+        .map(|h| decdn_protocol::deny_tag(h.as_bytes()))
+        .collect()
 }
 
 fn denied(hashes: &[Hash]) -> crate::DeniedHashes {

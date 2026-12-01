@@ -52,7 +52,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! This crate holds no cryptography. The signatures carried in these messages
+//! This crate holds no signature code. The signatures carried in these messages
 //! are made and checked by [`decdn-incentive`]. It has few dependencies, so
 //! code that only speaks the protocol links no blob store, Ethereum client, or
 //! cloud SDK.
@@ -66,6 +66,7 @@
 pub mod chain_id;
 pub mod client;
 pub mod coverage;
+pub mod deny_tag;
 pub mod dht;
 pub mod framing;
 pub mod identity;
@@ -88,6 +89,7 @@ pub use coverage::{
 };
 #[cfg(feature = "test-support")]
 pub use coverage::{TestBlockSizeGuard, override_discovery_block_bytes_for_test};
+pub use deny_tag::{DENY_TAG_CONTEXT, deny_tag, region_key};
 pub use dht::{
     BatchStoreAck, BatchStoreRequest, CloserNodes, CloserNodesError, DEFAULT_ATTESTATION_TTL_SEC,
     DhtMessage, FindNodeRequest, FindNodeResponse, FindValueRequest, FindValueResponse,

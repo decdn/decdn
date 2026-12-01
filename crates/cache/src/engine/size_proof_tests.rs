@@ -381,7 +381,7 @@ async fn a_refused_hash_reads_no_origin() -> anyhow::Result<()> {
     let hash = Hash::new(&data);
     let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
-    engine.set_chain_denied_one(hash, true);
+    engine.set_chain_deny_tags([decdn_protocol::deny_tag(hash.as_bytes())].into());
     anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Absent);
     anyhow::ensure!(origin.reads() == 0);
     Ok(())

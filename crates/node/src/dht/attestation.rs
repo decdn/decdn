@@ -29,7 +29,6 @@ use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
 use decdn_protocol::OriginAttestation;
 
-use crate::content_deny::ContentDenylist;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
 use crate::dht::staker_set::StakerSet;
@@ -91,7 +90,6 @@ impl RegisteredOperators {
 pub struct AttestationVerifier {
     seated: Arc<dyn SeatedOrigins>,
     registered: RegisteredOperators,
-    deny: Arc<ContentDenylist>,
     domain: Eip712Domain,
 }
 
@@ -105,20 +103,17 @@ impl std::fmt::Debug for AttestationVerifier {
 }
 
 impl AttestationVerifier {
-    /// Build a verifier over the seated-origin set, the registered set, the
-    /// node's origin deny-set and the `CapacityBond` EIP-712 domain the
-    /// signatures use.
+    /// Build a verifier over the seated-origin set, the registered set and
+    /// the `CapacityBond` EIP-712 domain the signatures use.
     #[must_use]
     pub fn new(
         seated: Arc<dyn SeatedOrigins>,
         registered: RegisteredOperators,
-        deny: Arc<ContentDenylist>,
         domain: Eip712Domain,
     ) -> Self {
         Self {
             seated,
             registered,
-            deny,
             domain,
         }
     }
@@ -154,14 +149,12 @@ impl AttestationVerifier {
     }
 
     /// Whether `signer` may attest in `namespace` now: the namespace is not
-    /// 0, `signer` holds a seat in it, `signer` is in the registered set, and
-    /// the deny-set does not name it.
+    /// 0, `signer` holds a seat in it, and `signer` is in the registered set.
     #[must_use]
     pub fn admits(&self, namespace: U256, signer: &Address) -> bool {
         !namespace.is_zero()
             && self.seated.is_seated_in(namespace, signer)
             && self.registered.is_registered(signer)
-            && !self.deny.is_origin_denied(signer)
     }
 
     /// The signer of `attestation` for `hash` when it is valid at `now_us`,

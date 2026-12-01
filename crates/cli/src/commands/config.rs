@@ -371,8 +371,8 @@ pub fn write_validate_summary<W: std::io::Write>(
     )?;
     writeln!(
         w,
-        "  content.denied_origins:   {}",
-        resolved.content.denied_origins.len()
+        "  content.regions:          {}",
+        resolved.content.regions.len()
     )?;
     write_notices(w, notices)
 }
@@ -1126,19 +1126,23 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # max_tracked_per_peer = 4096               # cap on the per-peer keyed-limiter map; 0 = unbounded
 
 [content]
-# ADR 011 local denylist — this operator's own removal lever, independent of
-# governance. Entries take effect on `decdn node reload` (no restart) and bind
-# only this node. This is the fastest removal path the protocol offers and the
-# one sized to a sub-day statutory deadline (e.g. the EU TCO one-hour clock),
-# because it is entirely within the order recipient's control. Refused
-# requests are signed as Declined, which does not reveal whether the entry is
-# local or on-chain.
+# ADR 011 local denylist — this operator's own removal lever. Entries take
+# effect on `decdn node reload` (no restart) and bind only this node. This is
+# the fastest removal path the protocol offers and the one sized to a sub-day
+# statutory deadline (e.g. the EU TCO one-hour clock), because it is entirely
+# within the order recipient's control. Refused requests are signed as
+# Declined, which does not reveal whether the entry is local or on a regional
+# notice list.
 #
 # Hashes are bare 64-char lowercase hex — the same spelling as
 # cache.pinned_hashes. An invalid entry FAILS startup rather than being skipped:
 # a typo in a takedown must not silently leave content served.
 # denied_hashes = ["0000000000000000000000000000000000000000000000000000000000000000"]
-# denied_origins = ["0x000000000000000000000000000000000000dEaD"]   # operator addresses whose pools are refused (the zero address is rejected)
+#
+# The node follows the ContentBlacklist notice list of its own on-chain region.
+# List further ISO 3166-1 alpha-2 regions here when this operator has legal
+# obligations in more than one jurisdiction. Applied at restart.
+# regions = ["DE"]
 
 [client]
 # `decdn get` discovery pre-filter (independent of the

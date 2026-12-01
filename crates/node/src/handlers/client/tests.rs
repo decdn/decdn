@@ -300,7 +300,6 @@ async fn handler_for_tests_with(
         ),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         pool_min_remaining_deposit,
         always_admit_shed(),
     );
@@ -730,7 +729,6 @@ fn takedown_reject_reasons_are_declined() {
     for reason in [
         ServeRejectReason::HashDenied,
         ServeRejectReason::ChainHashDenied,
-        ServeRejectReason::OriginDenied,
         ServeRejectReason::Withdrawn,
         ServeRejectReason::InternalError,
         ServeRejectReason::BlobTooLarge,
@@ -863,7 +861,6 @@ async fn handler_with_capability_intake(
         ),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         U256::ZERO,
         always_admit_shed(),
     );
@@ -944,7 +941,6 @@ async fn handler_with_deps(
         ),
         1,
         16,
-        Arc::new(crate::content_deny::ContentDenylist::empty()),
         U256::ZERO,
         always_admit_shed(),
     );
