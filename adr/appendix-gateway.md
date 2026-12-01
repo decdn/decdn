@@ -103,7 +103,8 @@ it as `"scope": {"namespaces": [7, 9], "signature": "0x…"}`.
 with `"scope": "any"`.
 
 On a public gateway, a scoped capability pays only for a request that a
-namespace pointer serves: a request on `<ns>.<host>` for the bundle that the
+namespace pointer serves: a request on `<ns>.<host>`, or on the bare host of a
+gateway that serves `<ns>` there ([Hosts](#hosts)), for the bundle that the
 pointer names, with `ns` in the scope. The namespace's owner signs the
 pointer. Thus another client can make the capability pay only for content
 that the owner chose to serve. A request names a namespace in two more ways:
@@ -139,13 +140,29 @@ terminates TLS. A request names what it wants by its `Host`:
 Every other `Host` is refused. The gateway's own listen address reaches the
 bare host, for a health check.
 
+A publisher can run a gateway on its own hostname and keep its paths.
+`decdn gateway --public-url <origin> --namespace <ns>` makes the bare host
+serve namespace `<ns>` as `<ns>.<host>` serves it: the bundle its pointer
+names, as a website, with the site policy, `HEAD` and ranges. A path on the
+bare host is a path inside that bundle. Thus a publisher bundles the folder
+that was its old URL root, and every old link stays valid. The bare host
+then answers no raw `/<hash>`, so the namespace owns its whole path space.
+The other host forms do not change. A gateway serves one namespace on its
+bare host. A publisher with two hostnames runs two gateways. The pointer
+`url` for `<ns>` names the bare origin. `/_status` is the health check.
+
+The gateway does not serve the hostnames of other publishers. That needs a
+certificate per customer domain and a proof of domain control. A gateway
+operator decides that as a product.
+
 A site is a separate browser origin. It is a separate site, with its own
 cookies, only when `<host>` is a public suffix. The operator registers the
 host on the Public Suffix List.
 
 The API (`/_delegate`, `/_capability`, `/_pointer` and
-[`/_status`](#state)) answers on the bare host only. On every other host it
-answers 404. `/` keeps its short page.
+[`/_status`](#state)) answers on the bare host only, also with `--namespace`.
+On every other host it answers 404. Without `--namespace`, `/` keeps its
+short page.
 The browser's `Sec-Fetch-*` headers decide nothing: the gateway pays. A
 `/_decdn/` request with no `Sec-Fetch-Mode` is a navigation.
 

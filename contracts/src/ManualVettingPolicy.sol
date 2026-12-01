@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 
@@ -40,10 +40,7 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         role to a new key.
 ///
 ///         Holds no funds and makes no external calls, so no `ReentrancyGuard`.
-contract ManualVettingPolicy is AccessControl, EIP712, IVettingPolicy {
-    /// @notice Admin of `VETTER_ROLE` — decides who may vet. Timelock post-handoff.
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
-
+contract ManualVettingPolicy is GovernedAccessControl, EIP712, IVettingPolicy {
     /// @notice May call `setVetted` and sign `Vetting` approvals. Held by
     ///         whatever governance appoints.
     bytes32 public constant VETTER_ROLE = keccak256("VETTER_ROLE");

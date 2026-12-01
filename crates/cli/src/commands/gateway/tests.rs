@@ -182,6 +182,7 @@ fn public_with(pointers_dir: &Path) -> Public {
     Public {
         pointers: Pointers::load(pointers_dir, 421_614, REGISTRY).unwrap(),
         registry: REGISTRY,
+        namespace: None,
         lookups: std::sync::Mutex::new(Budgets::default()),
         pointer_writes: Mutex::new(()),
     }
@@ -1697,6 +1698,17 @@ async fn public_gateway_unpaid(
     proves: HashMap<[u8; 32], u64>,
     common: cli::ClientFetchArgs,
 ) -> (Arc<Gateway>, Logs, String) {
+    public_gateway_serving(found, proves, common, None).await
+}
+
+/// [`public_gateway_unpaid`] whose bare host serves `namespace`
+/// (`--namespace`).
+async fn public_gateway_serving(
+    found: HashMap<[u8; 32], u64>,
+    proves: HashMap<[u8; 32], u64>,
+    common: cli::ClientFetchArgs,
+    namespace: Option<u64>,
+) -> (Arc<Gateway>, Logs, String) {
     let replies = HashMap::from([
         (BLOB, Reply::Bytes(public_manifest())),
         (ENTRY, Reply::Bytes(b"abc".to_vec())),
@@ -1728,7 +1740,10 @@ async fn public_gateway_unpaid(
     let sites = SiteDomain::Public {
         origin: "https://decdn.test".parse().unwrap(),
     };
-    let public = public_with(logs.pointers_dir.path());
+    let public = Public {
+        namespace,
+        ..public_with(logs.pointers_dir.path())
+    };
     let gateway = test_gateway_in(backend, common, sites, Some(public), 1).await;
     let host = gateway.sites.site_host(&Site {
         hash: BLOB,
@@ -4199,6 +4214,107 @@ async fn a_scoped_capability_pays_only_on_its_namespace_host() {
             refused.body
         );
     }
+}
+
+/// With `--namespace 7`, the bare host serves namespace 7's bundle as
+/// `7.<host>` does, under the site policy, and a capability scoped to 7 pays
+/// for it. A raw `/<hash>` there is a path inside the bundle, so it pulls no
+/// other blob. The API keeps its `/_` paths, and the other hosts are
+/// unchanged.
+#[tokio::test]
+async fn a_bare_host_namespace_serves_its_pointer_on_the_bare_host() {
+    let (gateway, _logs, site_host) =
+        public_gateway_serving(HashMap::new(), HashMap::new(), flags(&[]), Some(7)).await;
+    hold(
+        &gateway,
+        unsigned_pointer(7, BLOB, 1),
+        Address::repeat_byte(7),
+    );
+    {
+        let mut delegates = gateway.delegates();
+        let signer = delegates.pending();
+        delegates
+            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .unwrap();
+    }
+    let entry = request(&gateway, "decdn.test", "/a.txt", &[]).await;
+    assert_eq!(entry.status, StatusCode::OK, "{}", entry.body);
+    assert_eq!(entry.body, "abc");
+    assert_eq!(
+        entry.header(header::CONTENT_SECURITY_POLICY),
+        Some(site::CONTENT_SECURITY_POLICY)
+    );
+    let index = request(&gateway, "decdn.test", "/", &[]).await;
+    assert_eq!(index.status, StatusCode::OK, "{}", index.body);
+    assert_eq!(index.body, "<p>hi</p>");
+    let head = send(&gateway, Method::HEAD, "decdn.test", "/a.txt", &[]).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.header(header::CONTENT_LENGTH), Some("3"));
+    let ranged = request(&gateway, "decdn.test", "/a.txt", &[("range", "bytes=1-")]).await;
+    assert_eq!(
+        ranged.status,
+        StatusCode::PARTIAL_CONTENT,
+        "{}",
+        ranged.body
+    );
+    assert_eq!(ranged.body, "bc");
+
+    let raw = request(
+        &gateway,
+        "decdn.test",
+        &format!("/{}", alloy::hex::encode(OTHER)),
+        &[],
+    )
+    .await;
+    assert_eq!(raw.status, StatusCode::NOT_FOUND, "{}", raw.body);
+
+    let status = request(&gateway, "decdn.test", "/_status", &[]).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    let pointer = send_body(&gateway, Method::PUT, "decdn.test", "/_pointer", "{}").await;
+    assert_eq!(pointer.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let on_ns_host = request(&gateway, "7.decdn.test", "/a.txt", &[]).await;
+    assert_eq!(on_ns_host.body, "abc");
+    let on_site_host = request(&gateway, &site_host, "/a.txt", &[]).await;
+    assert_eq!(
+        on_site_host.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the scope pays on the pointer's hosts only"
+    );
+}
+
+/// A bare host whose namespace has no pointer answers 404 on content paths,
+/// and its preflight admits a ranged read there and a JSON `PUT /_pointer`.
+#[tokio::test]
+async fn a_bare_host_namespace_without_a_pointer_is_not_found() {
+    let (gateway, _logs, _) =
+        public_gateway_serving(HashMap::new(), HashMap::new(), flags(&[]), Some(7)).await;
+    for path in ["/", "/a.txt"] {
+        let answer = request(&gateway, "decdn.test", path, &[]).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(answer.body.contains("namespace 7"), "{}", answer.body);
+    }
+    let content = send(&gateway, Method::OPTIONS, "decdn.test", "/a.txt", &[]).await;
+    assert_eq!(
+        content.header(header::ACCESS_CONTROL_ALLOW_METHODS),
+        Some("GET, HEAD")
+    );
+    let api = send(&gateway, Method::OPTIONS, "decdn.test", "/_pointer", &[]).await;
+    assert_eq!(
+        api.header(header::ACCESS_CONTROL_ALLOW_METHODS),
+        Some("PUT")
+    );
+}
+
+/// A stored pointer names the URL its namespace serves at: the bare origin
+/// for the gateway's `--namespace`, `<ns>.<host>` for any other.
+#[tokio::test]
+async fn a_pointer_url_names_the_bare_origin_for_the_bare_host_namespace() {
+    let (gateway, _logs, _) =
+        public_gateway_serving(HashMap::new(), HashMap::new(), flags(&[]), Some(7)).await;
+    let public = gateway.public.as_ref().unwrap();
+    assert_eq!(gateway.namespace_url(public, 7), "https://decdn.test/");
+    assert_eq!(gateway.namespace_url(public, 8), "https://8.decdn.test/");
 }
 
 /// On a loopback gateway, the namespace a request's `decdn:` URI names

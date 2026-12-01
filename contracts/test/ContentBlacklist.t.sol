@@ -6,6 +6,7 @@ import { Test } from "forge-std/Test.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { ICapacityBondEjector } from "../src/interfaces/ICapacityBondEjector.sol";
 import { ICapacityBondRegionView } from "../src/interfaces/ICapacityBondRegionView.sol";
 import { Token } from "../src/Token.sol";
@@ -1034,5 +1035,21 @@ contract ContentBlacklistTest is Test {
             blacklist.isHashBlacklistedForOperator(hash, operator),
             "enumeration union must equal the point query"
         );
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        bytes32 gov = blacklist.GOVERNANCE_ROLE();
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        blacklist.renounceRole(gov, admin);
+        assertTrue(blacklist.hasRole(gov, admin), "admin keeps governance");
+    }
+
+    /// @dev Helper roles stay renounceable: governance can grant them again.
+    function test_renounceRole_helperRoleSucceeds() public {
+        bytes32 role = blacklist.EMERGENCY_MULTISIG_ROLE();
+        vm.prank(multisig);
+        blacklist.renounceRole(role, multisig);
+        assertFalse(blacklist.hasRole(role, multisig), "multisig renounced");
     }
 }

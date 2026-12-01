@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { SunsettingPausable } from "./SunsettingPausable.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -24,7 +24,7 @@ import { ICapacityBondCredit } from "./interfaces/ICapacityBondCredit.sol";
 ///         transaction. The weight credit is priced on the treasury leg, never
 ///         on the rebate, and is clamped to the operator's declared capacity
 ///         for the arrival epoch.
-contract FeeRouter is IFeeRouter, AccessControl, ReentrancyGuard, SunsettingPausable {
+contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
     using Checkpoints for Checkpoints.Trace208;
 
@@ -32,8 +32,6 @@ contract FeeRouter is IFeeRouter, AccessControl, ReentrancyGuard, SunsettingPaus
     // Roles
     // -----------------------------------------------------------------
 
-    /// @notice Holder of every governance setter (the `TimelockController`).
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
     /// @notice Holder of `pause` and `unpause` (the emergency multisig).
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
 
