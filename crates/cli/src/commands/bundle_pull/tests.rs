@@ -830,7 +830,7 @@ fn entry_filter_excludes_are_ored() {
 }
 
 /// A bare `*.txt` does NOT cross `/`, so it leaves nested `.txt` entries in
-/// place — the same gitignore separator rule `origin import --exclude` uses.
+/// place, by the gitignore separator rule.
 #[test]
 fn entry_filter_star_does_not_cross_slash() {
     assert_eq!(

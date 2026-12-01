@@ -366,10 +366,10 @@ fn seed_cold_start_schedules_every_hash_within_cold_start_window() {
 /// Single-blob stub origin.
 ///
 /// Independent axes, because the real backends differ on exactly these:
-/// `fetch_size_proof` is what `origin_presence` asks (the ownership test);
-/// `enumerate` plus `fetch_size_proof` is what puts it in the origin-held
-/// index. A filesystem origin does both; a remote S3/R2/HTTP origin serves
-/// the size proof but deliberately does not enumerate. Tests put a hash in
+/// the `.meta` read is what `origin_presence` asks (the ownership test);
+/// `enumerate` plus that read is what puts it in the origin-held index. A
+/// filesystem origin does both; a remote S3/R2/HTTP origin serves the
+/// `.meta` but deliberately does not enumerate. Tests put a hash in
 /// the store with `CacheEngine::insert_blob`.
 #[derive(Debug)]
 struct StubOrigin {
@@ -391,10 +391,10 @@ struct StubAxes {
     /// `enumerate` lists the blob, which is what puts it in the origin-held
     /// index.
     enumerable: bool,
-    /// `fetch_size_proof` serves the blob's verifying size proof — the
-    /// ownership test.
+    /// The `.meta` read serves the blob's verifying header: the ownership
+    /// test.
     answers_size: bool,
-    /// `fetch_size_proof` returns a transport error instead of an answer, because a
+    /// The `.meta` read returns a transport error instead of an answer, because a
     /// backend that is merely unreachable must not read as one that does not
     /// hold the object.
     faults_size: bool,
@@ -408,9 +408,10 @@ impl decdn_cache::Origin for StubOrigin {
         decdn_cache::OriginKind::Filesystem
     }
 
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        hash: decdn_cache::Hash,
+        key: &str,
+        max: u64,
     ) -> std::pin::Pin<
         Box<
             dyn Future<Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>>
@@ -421,13 +422,28 @@ impl decdn_cache::Origin for StubOrigin {
         if self.axes.faults_size {
             return Box::pin(async {
                 Err(decdn_cache::OriginPullError::Transient(anyhow::anyhow!(
-                    "synthetic size proof outage"
+                    "synthetic `.meta` outage"
                 )))
             });
         }
-        let object =
-            (self.axes.answers_size && hash == self.hash).then(|| size_proof_object_of(&self.data));
+        let meta = meta_object_of(&self.data);
+        let object = (self.axes.answers_size && key == meta.key)
+            .then(|| decdn_cache::test_util::object_prefix(&meta.bytes, max));
         Box::pin(async move { Ok(object) })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: decdn_cache::OriginRangeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<decdn_cache::OriginRangeFetch, decdn_cache::OriginPullError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(decdn_cache::OriginRangeFetch::NotFound) })
     }
 
     fn enumerate(
@@ -455,78 +471,77 @@ impl decdn_cache::Origin for StubOrigin {
     }
 }
 
-/// The `{H}.sizeproof` object `decdn origin import` writes for `data`.
-fn size_proof_object_of(data: &[u8]) -> bytes::Bytes {
-    let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
-    let encoded = decdn_bao_range::encode_outboard(data, size).expect("encode the outboard");
-    bytes::Bytes::from(encoded.size_proof_object())
+/// The `.meta` object `decdn origin index` writes for `data`.
+fn meta_object_of(data: &[u8]) -> decdn_cache::test_util::MetaObject {
+    decdn_cache::test_util::meta_object(data, &["blob"]).expect("index the blob")
 }
 
-/// A filesystem-shaped origin: enumerates and serves its size proof, so its blob
-/// lands in the origin-held index.
-fn stub_origin(payload: &'static [u8], enumerable: bool) -> Arc<dyn decdn_cache::Origin> {
-    Arc::new(StubOrigin {
+/// A root over a [`StubOrigin`] holding `payload` on `axes`.
+fn stub_root(payload: &'static [u8], axes: StubAxes) -> decdn_cache::OriginRoot {
+    decdn_cache::test_util::root(Arc::new(StubOrigin {
         data: bytes::Bytes::from_static(payload),
         hash: decdn_cache::Hash::new(payload),
-        axes: StubAxes {
+        axes,
+    }))
+}
+
+/// A filesystem-shaped origin: enumerates and serves its `.meta`, so its blob
+/// lands in the origin-held index.
+fn stub_origin(payload: &'static [u8], enumerable: bool) -> decdn_cache::OriginRoot {
+    stub_root(
+        payload,
+        StubAxes {
             enumerable,
             answers_size: enumerable,
             ..StubAxes::default()
         },
-    })
+    )
 }
 
 /// A remote-shaped origin: answers `size` (so it is this node's own
 /// content) but never enumerates, so nothing puts it in the origin-held
 /// index. Unpinned objects on S3/R2/HTTP have exactly this shape.
-fn remote_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin> {
-    Arc::new(StubOrigin {
-        data: bytes::Bytes::from_static(payload),
-        hash: decdn_cache::Hash::new(payload),
-        axes: StubAxes {
+fn remote_stub_origin(payload: &'static [u8]) -> decdn_cache::OriginRoot {
+    stub_root(
+        payload,
+        StubAxes {
             answers_size: true,
             ..StubAxes::default()
         },
-    })
+    )
 }
 
-/// An origin that cannot be listed and cannot answer `size` — a backend that
+/// An origin that cannot be listed and cannot answer `size`: a backend that
 /// has gone away entirely, so the rescan reports both of its legs.
-fn enumerating_faulting_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin> {
-    Arc::new(StubOrigin {
-        data: bytes::Bytes::from_static(payload),
-        hash: decdn_cache::Hash::new(payload),
-        axes: StubAxes {
+fn enumerating_faulting_stub_origin(payload: &'static [u8]) -> decdn_cache::OriginRoot {
+    stub_root(
+        payload,
+        StubAxes {
             enumerable: true,
             answers_size: true,
             faults_size: true,
             faults_enumerate: true,
         },
-    })
+    )
 }
 
 /// A remote-shaped origin that has gone unreachable: `size` returns a
 /// transport error, so the ownership test can neither confirm nor deny.
-fn faulting_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin> {
-    Arc::new(StubOrigin {
-        data: bytes::Bytes::from_static(payload),
-        hash: decdn_cache::Hash::new(payload),
-        axes: StubAxes {
+fn faulting_stub_origin(payload: &'static [u8]) -> decdn_cache::OriginRoot {
+    stub_root(
+        payload,
+        StubAxes {
             answers_size: true,
             faults_size: true,
             ..StubAxes::default()
         },
-    })
+    )
 }
 
 /// An origin that holds nothing: no enumerate, no size. Content fetched
 /// through it is foreign relay traffic, not this node's own.
-fn foreign_stub_origin(payload: &'static [u8]) -> Arc<dyn decdn_cache::Origin> {
-    Arc::new(StubOrigin {
-        data: bytes::Bytes::from_static(payload),
-        hash: decdn_cache::Hash::new(payload),
-        axes: StubAxes::default(),
-    })
+fn foreign_stub_origin(payload: &'static [u8]) -> decdn_cache::OriginRoot {
+    stub_root(payload, StubAxes::default())
 }
 
 /// With relay on, the snapshot is the union of both halves — and a hash
@@ -1292,11 +1307,11 @@ async fn a_sweep_abandons_its_walk_once_shutdown_starts() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// `fetch_size_proof` blocks on `gate`, then panics — the injection point
-/// for the walk-panic path. Under the origin-only policy the ownership probe
-/// is the only origin call a sweep makes, and `fetch_size_proof` is that
-/// probe; the gate makes the panic's timing deterministic so a test can
-/// queue a second pass behind the first before either fires.
+/// The `.meta` read blocks on `gate`, then panics: the injection point for
+/// the walk-panic path. Under the origin-only policy the ownership probe is
+/// the only origin call a sweep makes, and the `.meta` read is that probe;
+/// the gate makes the panic's timing deterministic so a test can queue a
+/// second pass behind the first before either fires.
 #[derive(Debug)]
 struct PanickingSizeOrigin {
     gate: Arc<tokio::sync::Semaphore>,
@@ -1307,9 +1322,10 @@ impl decdn_cache::Origin for PanickingSizeOrigin {
         decdn_cache::OriginKind::Filesystem
     }
 
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        _hash: decdn_cache::Hash,
+        _key: &str,
+        _max: u64,
     ) -> std::pin::Pin<
         Box<
             dyn Future<Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>>
@@ -1322,6 +1338,20 @@ impl decdn_cache::Origin for PanickingSizeOrigin {
             let _permit = gate.acquire().await;
             panic!("synthetic walk panic");
         })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: decdn_cache::OriginRangeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<decdn_cache::OriginRangeFetch, decdn_cache::OriginPullError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(decdn_cache::OriginRangeFetch::NotFound) })
     }
 }
 
@@ -1338,9 +1368,11 @@ async fn a_panicking_walk_consumes_the_queued_pass_and_releases_the_slot() -> an
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let cache = decdn_cache::CacheEngine::open(
         tmp.path(),
-        vec![Arc::new(PanickingSizeOrigin {
-            gate: Arc::clone(&gate),
-        })],
+        vec![decdn_cache::test_util::root(Arc::new(
+            PanickingSizeOrigin {
+                gate: Arc::clone(&gate),
+            },
+        ))],
         16,
     )
     .await?;

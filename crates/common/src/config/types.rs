@@ -425,8 +425,8 @@ pub struct CacheConfig {
     pub pinned_hashes: Option<Vec<String>>,
     /// Origin retry policy (#285). Controls exponential backoff for
     /// transient origin errors on the node-to-node `pull_through` fetch and
-    /// on each `{H}.obao4` and range-window read, each retried on its own.
-    /// The `{H}.sizeproof` presence read runs once (the presence memo is its
+    /// on each outboard and range-window read, each retried on its own.
+    /// The `.meta` header presence read runs once (the presence memo is its
     /// retry), and a rescan's `enumerate` is not retried.
     /// Absent => defaults from
     /// [`decdn_config_types::RetryPolicy::default`] (3 retries, 100ms
@@ -439,7 +439,7 @@ pub struct CacheConfig {
     /// the fields filled from defaults.
     pub origin_retry: Option<decdn_config_types::RetryPolicy>,
     /// Per-origin circuit-breaker policy (#963). Fronts each origin's
-    /// `pull_through` fetch and its `{H}.sizeproof`, `{H}.obao4` and
+    /// `pull_through` fetch and its `.meta` header, outboard and
     /// range-window reads (not `enumerate`): after `failure_threshold`
     /// consecutive origin-unavailable
     /// failures (transient errors that exhausted the retry budget — NOT
@@ -485,11 +485,11 @@ pub struct CacheConfig {
     /// TTL, in seconds, for a memoised positive live-origin probe answer (#1130
     /// pt3). Absent => [`crate::config::DEFAULT_ORIGIN_PROBE_TTL_SEC`] (15). A
     /// request for a hash absent from the `fs`-enumeration ∪ pins index falls
-    /// back to a live `{H}.sizeproof` read against the http/s3 origin; a
+    /// back to a live `.meta` header read against the http/s3 origin; a
     /// present-with-size answer is cached for this long so a non-pinned bucket
     /// object is discoverable without an origin round-trip on every request.
     /// Shorter TTLs track origin deletions faster at the cost of more
-    /// `{H}.sizeproof` reads. See `origin_probe_negative_ttl_sec` for the absent-answer TTL.
+    /// `.meta` reads. See `origin_probe_negative_ttl_sec` for the absent-answer TTL.
     pub origin_probe_ttl_sec: Option<u64>,
     /// TTL, in seconds, for a memoised negative (absent) live-origin probe
     /// answer (#1130 pt3). Absent =>
@@ -507,8 +507,8 @@ pub struct CacheConfig {
     /// Rejected unless `origin_probe_negative_ttl_sec <=
     /// origin_probe_fault_ttl_sec <= origin_probe_ttl_sec`.
     pub origin_probe_fault_ttl_sec: Option<u64>,
-    /// Ceiling, in milliseconds, on one live `{H}.sizeproof` walk of the
-    /// origin chain (#1130 pt3): one budget for every origin in turn, not per
+    /// Ceiling, in milliseconds, on one live `.meta` walk of the origin
+    /// roots (#1130 pt3): one budget for every origin in turn, not per
     /// origin. Absent => [`crate::config::DEFAULT_ORIGIN_PROBE_TIMEOUT_MS`]
     /// (2000). A slow origin must never stall the serve hot path; on overrun
     /// the node does not advertise the blob and memoises the fault for one
@@ -620,7 +620,7 @@ pub struct CacheConfig {
     /// ~3 seconds of worst-case client wait on a total miss (169 s at defaults).
     ///
     /// It also sets the head start of the time budget for each own-origin range-pull read
-    /// (ADR 037): one `{H}.obao4` fetch or one data window of at most 4 MiB. That budget is
+    /// (ADR 037): one outboard fetch or one data window of at most 4 MiB. That budget is
     /// this window plus the read size at [`Self::node_pull_min_throughput_bps`], so it
     /// scales with the read and never caps the blob size.
     pub node_pull_stall_window_sec: Option<u64>,
@@ -719,24 +719,28 @@ pub struct ServeEconomicsConfig {
 /// payload so that an operator typo (`pth = "..."` on the Fs variant, for
 /// instance) fails at config load instead of silently no-opping.
 ///
-/// Every origin publishes each blob's data `{hex}`, its `{hex}.obao4`
-/// outboard and its `{hex}.sizeproof`, as `decdn origin import` writes them.
+/// Every origin root holds the publisher's own files and, for each blob, a
+/// `.decdn/{hh}/{hex}.meta` that names the files holding its bytes, as
+/// `decdn origin index` writes it.
 ///
 /// ```toml
 /// [cache.origin]
 /// kind = "http"
 /// url = "https://origin.example/"
+/// namespaces = [1]
 ///
 /// # — or —
 /// [cache.origin]
 /// kind = "fs"
 /// path = "/var/lib/decdn/origin"
+/// namespaces = [1]
 ///
 /// # — or —
 /// [cache.origin]
 /// kind = "s3"
 /// bucket = "decdn-blobs"
 /// region = "us-east-1"
+/// namespaces = [1]
 /// # endpoint_url = "https://<accountid>.r2.cloudflarestorage.com"  # for R2/B2/MinIO
 /// # path_style = true                                               # for MinIO
 /// # prefix = "blobs/"
@@ -750,36 +754,51 @@ pub struct ServeEconomicsConfig {
 /// [[cache.origins]]
 /// kind = "http"
 /// url = "https://primary.example/"
+/// namespaces = [1]
 ///
 /// [[cache.origins]]
 /// kind = "s3"
 /// bucket = "mirror-blobs"
 /// region = "us-east-1"
+/// namespaces = [1, 2]
 ///
 /// [[cache.origins]]
 /// kind = "fs"
 /// path = "/var/lib/decdn/archive"
+/// namespaces = [2]
 /// ```
+///
+/// Every entry carries `namespaces`, the non-empty list of positive
+/// namespace ids the origin root serves. A miss in namespace `0` tries every
+/// root; a miss in another namespace tries only the roots listing it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OriginConfig {
-    /// HTTP(S) origin served at `{url}/{blake3_hex}`.
+    /// HTTP(S) origin: every object is a `GET` of `{url}/{key}`.
     Http {
-        /// Base URL; must be `http`/`https` and is path-normalized to
-        /// end with `/` so `{base}.join(&hex)` produces `{base}/{hex}`.
+        /// Base URL; must be `http`/`https` and is path-normalized to end
+        /// with `/`. Each `/`-separated key segment is appended to it.
         url: String,
+        /// Namespaces this origin root serves: a non-empty list of positive
+        /// integers. Absent in the file => rejected at resolution.
+        #[serde(default)]
+        namespaces: Vec<u64>,
     },
-    /// Local filesystem origin rooted at `path`; blobs live at
-    /// `{path}/{hex[0..2]}/{hex}`.
+    /// Local filesystem origin rooted at `path`; every object is the file at
+    /// `{path}/{key}`.
     Fs {
         /// Filesystem root.
         path: PathBuf,
+        /// Namespaces this origin root serves: a non-empty list of positive
+        /// integers. Absent in the file => rejected at resolution.
+        #[serde(default)]
+        namespaces: Vec<u64>,
     },
     /// S3-compatible object storage (#437): AWS S3, Cloudflare R2,
-    /// Backblaze B2, `MinIO`, etc. Object key layout is
-    /// `{prefix?}{hex[0..2]}/{hex}` — sharded the same way as the
-    /// filesystem backend so operators can copy blobs between
-    /// backends without rewriting tooling.
+    /// Backblaze B2, `MinIO`, etc. Every object is the S3 key
+    /// `{prefix?}{key}`: the same keys as the paths under a filesystem
+    /// root, so operators can copy a tree between backends without
+    /// rewriting tooling.
     S3(S3OriginConfig),
 }
 
@@ -813,7 +832,8 @@ pub struct S3OriginConfig {
     /// Absent => fall back to the SDK default (virtual-hosted-style).
     pub path_style: Option<bool>,
     /// Optional key prefix prepended to every fetched object. Final
-    /// key is `{prefix}{hex[0..2]}/{hex}`. Validation rejects
+    /// key is `{prefix}{key}`, where `key` is the `/`-separated object key
+    /// (a `.meta` key or a source path). Validation rejects
     /// `prefix` starting with `/`, containing `..`, containing
     /// backslash, or containing ASCII control / whitespace
     /// characters; auto-appends a trailing `/` if the prefix is
@@ -824,6 +844,10 @@ pub struct S3OriginConfig {
     /// chain (env vars, `~/.aws/credentials`, IAM role / instance
     /// profile).
     pub credentials: Option<S3Credentials>,
+    /// Namespaces this origin root serves: a non-empty list of positive
+    /// integers. Absent in the file => rejected at resolution.
+    #[serde(default)]
+    pub namespaces: Vec<u64>,
 }
 
 /// S3 credential source (#437). Tagged on the inner `source` field.

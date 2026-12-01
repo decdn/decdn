@@ -224,7 +224,7 @@ pub struct ResolvedCache {
     /// engine tries entries in this order on a cache miss and falls
     /// back to the next on `NotFound`, permanent error, or transient
     /// retry exhaustion.
-    pub origins: Vec<ResolvedOrigin>,
+    pub origins: Vec<ResolvedOriginEntry>,
     /// Operator-pinned blob hashes (#276). Hashes here are excluded from
     /// LRU eviction candidates by the cache engine. Resolved
     /// from the hex-encoded TOML form at load time, so any wrong-length
@@ -267,7 +267,7 @@ pub struct ResolvedCache {
     pub fs_rescan_interval_sec: u64,
     /// TTL in seconds for a memoised positive live-origin probe answer (#1130
     /// pt3). Default [`crate::config::DEFAULT_ORIGIN_PROBE_TTL_SEC`]. Backs the
-    /// per-request `{H}.sizeproof` read that discovers non-pinned http/s3
+    /// per-request `.meta` header read that discovers non-pinned http/s3
     /// objects the enumeration index cannot see.
     pub origin_probe_ttl_sec: u64,
     /// Default [`crate::config::DEFAULT_ORIGIN_PROBE_NEGATIVE_TTL_SEC`]. The
@@ -279,8 +279,8 @@ pub struct ResolvedCache {
     /// hash that faulted is not re-probed, and is capped by
     /// `origin_probe_ttl_sec` so a recovered origin is noticed soon.
     pub origin_probe_fault_ttl_sec: u64,
-    /// Ceiling in milliseconds on one live `{H}.sizeproof` walk of the origin
-    /// chain (#1130 pt3). Default
+    /// Ceiling in milliseconds on one live `.meta` walk of the origin roots
+    /// (#1130 pt3). Default
     /// [`crate::config::DEFAULT_ORIGIN_PROBE_TIMEOUT_MS`]. Keeps a slow origin
     /// off the serve hot path.
     pub origin_probe_timeout_ms: u64,
@@ -406,6 +406,18 @@ pub struct ResolvedServeEconomics {
     /// `0` disables time-based refill. Default
     /// [`crate::config::DEFAULT_SERVE_ECONOMICS_WARMING_REFILL`].
     pub warming_refill: u64,
+}
+
+/// One resolved origin root: its backend and the namespaces it serves.
+///
+/// `namespaces` is non-empty, holds no zero and no duplicate; the resolver
+/// enforces all three.
+#[derive(Debug, Clone)]
+pub struct ResolvedOriginEntry {
+    /// The backend that holds the root's files.
+    pub backend: ResolvedOrigin,
+    /// Namespace ids this root serves.
+    pub namespaces: Vec<alloy::primitives::U256>,
 }
 
 /// Resolved + validated origin backend selection (#437). Mirrors

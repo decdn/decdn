@@ -9,10 +9,10 @@
 //! the cache engine as the single source of retry budget and makes
 //! per-test dispatch counts deterministic.
 //!
-//! An S3 origin serves three objects per blob: the data `{key}`, the
-//! outboard `{key}.obao4` and the size proof `{key}.sizeproof`. The status
-//! classification is shared by every read; the tests below pin it on the
-//! size proof read, which is the origin's presence answer.
+//! An S3 origin serves each blob's `.decdn/{hh}/{H}.meta` and the source keys
+//! it names. The status classification is shared by every read; the tests
+//! below pin it on the `.meta` prefix read, which is the origin's presence
+//! answer.
 #![cfg(feature = "s3")]
 
 use std::sync::Arc;
@@ -23,14 +23,21 @@ use aws_sdk_s3::types::error::NoSuchKey;
 use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
 use aws_smithy_types::byte_stream::ByteStream;
 use aws_smithy_types::retry::RetryConfig;
+use decdn_cache::test_util::{meta_object, root};
 use decdn_cache::{
-    CacheEngine, Hash, Origin, OriginPresence, OriginPullError, OriginRangeFetch,
-    OriginRangeRequest, OutboardFetch, S3Origin,
+    ANY_NAMESPACE, CacheEngine, Hash, Origin, OriginPresence, OriginPullError, OriginRangeFetch,
+    OriginRangeRequest, S3Origin,
 };
 
 /// Bucket used across tests. Matching constants on every rule keep the test
 /// setup terse and the failure messages easy to read.
 const BUCKET: &str = "decdn-blobs";
+
+/// A `.meta` key the status tests read.
+const META: &str = ".decdn/ab/x.meta";
+
+/// A source key the range tests read.
+const SOURCE: &str = "media/blob.bin";
 
 /// Build a mock-backed S3 client with the SDK's internal retry layer
 /// **disabled**, matching what `S3Origin::new` configures (via
@@ -39,7 +46,7 @@ const BUCKET: &str = "decdn-blobs";
 /// every `Transient` test would silently observe extra dispatches.
 ///
 /// The integration suite uses `S3Origin::from_parts` to inject the mock
-/// client, which skips `S3Origin::new`'s SDK config wiring — so the
+/// client, which skips `S3Origin::new`'s SDK config wiring, so the
 /// retry-disable has to be re-applied here on the mock side.
 fn mock_s3_client(rules: &[&Rule]) -> Client {
     mock_client!(aws_sdk_s3, RuleMode::Sequential, rules, |conf| {
@@ -62,51 +69,21 @@ fn s3_origin(client: Client, prefix: &str) -> anyhow::Result<S3Origin> {
     S3Origin::from_parts(client, BUCKET, prefix)
 }
 
-/// Convert a hash to its expected sharded S3 key. Mirrors `S3Origin`'s
-/// `key_for` so a regression in the layout would fail this helper rather
-/// than silently mis-assert across multiple tests.
-fn expected_key(prefix: &str, hash: Hash) -> String {
-    let hex = hash.to_hex();
-    let shard = hex.get(..2).unwrap_or("");
-    format!("{prefix}{shard}/{}", hex.as_str())
-}
-
-/// The size proof key of `hash` under `prefix`.
-fn size_proof_key(prefix: &str, hash: Hash) -> String {
-    format!(
-        "{}{}",
-        expected_key(prefix, hash),
-        decdn_bao_range::SIZE_PROOF_SUFFIX
-    )
-}
-
-/// The `{H}.sizeproof` object `decdn origin import` writes for `blob`, and
-/// its hash.
-fn size_proof_object(blob: &[u8]) -> anyhow::Result<(Hash, Vec<u8>)> {
-    let encoded = decdn_bao_range::encode_outboard(blob, u64::try_from(blob.len())?)?;
-    let hash = Hash::new(blob);
-    Ok((hash, encoded.size_proof_object()))
-}
-
-/// A published size proof is read verbatim from `{key}.sizeproof`.
+/// A prefix read returns the object's bytes from `{key}`.
 #[tokio::test]
-async fn fetch_size_proof_returns_the_object() -> anyhow::Result<()> {
-    let hash = Hash::new(b"s3-size-proof");
-    let key = size_proof_key("", hash);
-    let object = decdn_bao_range::size_proof_object(5, b"proof");
-    let body = object.clone();
+async fn read_prefix_returns_the_object() -> anyhow::Result<()> {
     let rule = mock!(Client::get_object)
-        .match_requests(move |req| req.bucket() == Some(BUCKET) && req.key() == Some(&key))
-        .then_output(move || {
+        .match_requests(|req| req.bucket() == Some(BUCKET) && req.key() == Some(META))
+        .then_output(|| {
             GetObjectOutput::builder()
-                .body(ByteStream::from(body.clone()))
+                .body(ByteStream::from_static(b"meta"))
                 .build()
         });
     let client = mock_s3_client(&[&rule]);
     let origin = s3_origin(client, "")?;
 
-    let got = origin.fetch_size_proof(hash).await?;
-    anyhow::ensure!(got.as_deref() == Some(object.as_slice()), "got: {got:?}");
+    let got = origin.read_prefix(META, 64).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b"meta"[..]), "got: {got:?}");
     anyhow::ensure!(
         rule.num_calls() == 1,
         "a single read must hit the rule once"
@@ -115,7 +92,7 @@ async fn fetch_size_proof_returns_the_object() -> anyhow::Result<()> {
 }
 
 /// `NoSuchKey` (the modeled S3 not-found error) is a missing object: no
-/// proof, so the origin does not hold the blob.
+/// `.meta`, so the origin does not hold the blob.
 #[tokio::test]
 async fn no_such_key_is_missing() -> anyhow::Result<()> {
     let rule = mock!(Client::get_object)
@@ -124,10 +101,7 @@ async fn no_such_key_is_missing() -> anyhow::Result<()> {
     let origin = s3_origin(client, "")?;
 
     anyhow::ensure!(
-        origin
-            .fetch_size_proof(Hash::new(b"absent"))
-            .await?
-            .is_none(),
+        origin.read_prefix(META, 64).await?.is_none(),
         "NoSuchKey must be a missing object"
     );
     Ok(())
@@ -136,7 +110,7 @@ async fn no_such_key_is_missing() -> anyhow::Result<()> {
 /// A bare HTTP 404 with no AWS error code is also a missing object. Some
 /// non-AWS S3 endpoints emit a 404 without the modeled `NoSuchKey` XML body,
 /// so the status-only fallback is load-bearing on those backends. The
-/// fallback is **gated on an empty / `NoSuchKey` error code** — a 404 with
+/// fallback is **gated on an empty / `NoSuchKey` error code**: a 404 with
 /// `NoSuchBucket` or `AccessDenied` (covered below) is `Permanent`.
 #[tokio::test]
 async fn bare_http_404_is_missing() -> anyhow::Result<()> {
@@ -148,10 +122,7 @@ async fn bare_http_404_is_missing() -> anyhow::Result<()> {
     let origin = s3_origin(client, "")?;
 
     anyhow::ensure!(
-        origin
-            .fetch_size_proof(Hash::new(b"absent"))
-            .await?
-            .is_none(),
+        origin.read_prefix(META, 64).await?.is_none(),
         "a bare 404 must be a missing object"
     );
     Ok(())
@@ -171,13 +142,13 @@ fn ensure_permanent(err: Option<OriginPullError>, needle: &str) -> anyhow::Resul
 
 /// A 404 with `<Code>NoSuchBucket</Code>` in the AWS error body is a
 /// **misconfigured-bucket** failure, not an absent object. It must surface
-/// as `Permanent` — otherwise an operator with a typo'd `bucket = "..."`
+/// as `Permanent`, otherwise an operator with a typo'd `bucket = "..."`
 /// would see every blob reported missing with no diagnostic.
 #[tokio::test]
 async fn http_404_with_no_such_bucket_is_permanent_not_missing() -> anyhow::Result<()> {
     // The SDK parses `<Code>NoSuchBucket</Code>` into
     // `ProvideErrorMetadata::code() == Some("NoSuchBucket")` even though
-    // `NoSuchBucket` is not a modeled variant on `GetObjectError` — the
+    // `NoSuchBucket` is not a modeled variant on `GetObjectError`: the
     // masking case the classifier guards against.
     let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message>\
@@ -190,10 +161,7 @@ async fn http_404_with_no_such_bucket_is_permanent_not_missing() -> anyhow::Resu
     let client = mock_s3_client(&[&rule]);
     let origin = s3_origin(client, "")?;
 
-    ensure_permanent(
-        origin.fetch_size_proof(Hash::new(b"any")).await.err(),
-        "NoSuchBucket",
-    )
+    ensure_permanent(origin.read_prefix(META, 64).await.err(), "NoSuchBucket")
 }
 
 /// A 404 with `<Code>AccessDenied</Code>` is what AWS S3 returns when the
@@ -212,13 +180,10 @@ async fn http_404_with_access_denied_is_permanent_not_missing() -> anyhow::Resul
     let client = mock_s3_client(&[&rule]);
     let origin = s3_origin(client, "")?;
 
-    ensure_permanent(
-        origin.fetch_size_proof(Hash::new(b"forbidden")).await.err(),
-        "AccessDenied",
-    )
+    ensure_permanent(origin.read_prefix(META, 64).await.err(), "AccessDenied")
 }
 
-/// 5xx errors are transient and surface after **a single dispatch** —
+/// 5xx errors are transient and surface after **a single dispatch**:
 /// `S3Origin::new` configures the SDK with `RetryConfig::disabled()` so the
 /// SDK does not retry internally. Pinning `num_calls() == 1` catches a
 /// regression where a future SDK upgrade or feature-flag edit re-enables
@@ -233,7 +198,7 @@ async fn http_5xx_is_transient_with_no_internal_retry() -> anyhow::Result<()> {
     let origin = s3_origin(client, "")?;
 
     let err = origin
-        .fetch_size_proof(Hash::new(b"transient"))
+        .read_prefix(META, 64)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("503 should produce a Transient error"))?;
@@ -261,7 +226,7 @@ async fn http_4xx_is_permanent_and_does_not_retry() -> anyhow::Result<()> {
     let origin = s3_origin(client, "")?;
 
     let err = origin
-        .fetch_size_proof(Hash::new(b"forbidden"))
+        .read_prefix(META, 64)
         .await
         .err()
         .ok_or_else(|| anyhow::anyhow!("4xx should produce an error"))?;
@@ -277,63 +242,16 @@ async fn http_4xx_is_permanent_and_does_not_retry() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A size proof over its cap is a broken object: a permanent fault, never
-/// an absence. The mock omits Content-Length, so the streaming abort in
-/// `collect_bounded` is what catches it.
-#[tokio::test]
-async fn oversize_size_proof_is_permanent() -> anyhow::Result<()> {
-    let big = vec![0u8; decdn_bao_range::MAX_SIZE_PROOF_OBJECT_BYTES + 1];
-    let rule = mock!(Client::get_object).then_output(move || {
-        GetObjectOutput::builder()
-            .body(ByteStream::from(big.clone()))
-            .build()
-    });
-    let client = mock_s3_client(&[&rule]);
-    let origin = s3_origin(client, "")?;
-
-    ensure_permanent(
-        origin.fetch_size_proof(Hash::new(b"oversize")).await.err(),
-        "over its",
-    )
-}
-
-/// A non-empty prefix is applied to the request key. The rule's
-/// `match_requests` predicate enforces the exact key shape, so a
-/// regression in `key_for` (e.g. forgetting to apply the prefix, or
-/// double-applying the trailing slash) would surface here as a
-/// "rule did not match" failure.
-#[tokio::test]
-async fn reads_apply_prefix_with_sharded_key_layout() -> anyhow::Result<()> {
-    let hash = Hash::new(b"prefixed");
-    let prefix = "blobs/";
-    let key = size_proof_key(prefix, hash);
-
-    let rule = mock!(Client::get_object)
-        .match_requests(move |req| req.bucket() == Some(BUCKET) && req.key() == Some(&key))
-        .then_output(|| {
-            GetObjectOutput::builder()
-                .body(ByteStream::from_static(b"prefixed bytes"))
-                .build()
-        });
-    // `MatchAny` keeps the failure message clear ("no rule matched the
-    // bucket/key") if a future regression breaks the key layout.
-    let client = mock_s3_client_match_any(&[&rule]);
-    let origin = s3_origin(client, prefix)?;
-
-    let got = origin.fetch_size_proof(hash).await?;
-    anyhow::ensure!(got.as_deref() == Some(&b"prefixed bytes"[..]));
-    anyhow::ensure!(rule.num_calls() == 1, "rule must match the prefixed key");
-    Ok(())
-}
-
-/// End-to-end through the cache engine: the S3 origin's `{key}.sizeproof`
+/// End-to-end through the cache engine: the S3 origin's `.meta` header
 /// proves the blob's presence and size, and a second presence answer comes
 /// from the memo with no further origin read.
 #[tokio::test]
-async fn cache_engine_presence_reads_the_s3_size_proof_once() -> anyhow::Result<()> {
+async fn cache_engine_presence_reads_the_s3_meta_once() -> anyhow::Result<()> {
     let blob = make_blob(40 * 1024);
-    let (hash, object) = size_proof_object(&blob)?;
-    let key = size_proof_key("", hash);
+    let meta = meta_object(&blob, &[SOURCE])?;
+    let (hash, size) = (meta.hash, meta.size);
+    let key = meta.key.clone();
+    let object = meta.bytes.to_vec();
     let rule = mock!(Client::get_object)
         .match_requests(move |req| req.key() == Some(&key))
         .then_output(move || {
@@ -345,15 +263,14 @@ async fn cache_engine_presence_reads_the_s3_size_proof_once() -> anyhow::Result<
     let origin: Arc<dyn Origin> = Arc::new(s3_origin(client, "")?);
 
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin], 16).await?;
-    let size = u64::try_from(blob.len())?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(origin)], 16).await?;
 
     anyhow::ensure!(
-        engine.origin_presence(hash).await == OriginPresence::Present(size),
-        "a verifying size proof must answer Present(size)"
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size),
+        "a verifying `.meta` must answer Present(size)"
     );
     anyhow::ensure!(
-        engine.origin_presence(hash).await == OriginPresence::Present(size),
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size),
         "the memoised answer must stand"
     );
     anyhow::ensure!(
@@ -368,9 +285,9 @@ async fn cache_engine_presence_reads_the_s3_size_proof_once() -> anyhow::Result<
     Ok(())
 }
 
-/// End-to-end absence: a `NoSuchKey` size proof is `Absent`, not a fault.
-/// This is the contract the serve gate depends on to distinguish "object
-/// doesn't exist" from "origin is broken".
+/// End-to-end absence: a `NoSuchKey` `.meta` is `Absent`, not a fault. This
+/// is the contract the serve gate depends on to distinguish "object doesn't
+/// exist" from "origin is broken".
 #[tokio::test]
 async fn cache_engine_presence_is_absent_for_no_such_key() -> anyhow::Result<()> {
     let rule = mock!(Client::get_object)
@@ -379,10 +296,13 @@ async fn cache_engine_presence_is_absent_for_no_such_key() -> anyhow::Result<()>
     let origin: Arc<dyn Origin> = Arc::new(s3_origin(client, "")?);
 
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin], 16).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(origin)], 16).await?;
 
     anyhow::ensure!(
-        engine.origin_presence(Hash::new(b"missing")).await == OriginPresence::Absent,
+        engine
+            .origin_presence(Hash::new(b"missing"), ANY_NAMESPACE)
+            .await
+            == OriginPresence::Absent,
         "NoSuchKey must answer Absent"
     );
     Ok(())
@@ -391,9 +311,8 @@ async fn cache_engine_presence_is_absent_for_no_such_key() -> anyhow::Result<()>
 // ----------------------------------------------------------------------------
 // Origin range pull-through (#962, ADR 037 §Origin-tier pull-through).
 //
-// `S3Origin::fetch_range_data` issues one ranged data GET; the outboard is a
-// separate `fetch_outboard` GET (tested below). The mock dispatcher keys on the
-// requested key and on the presence of a `Range`.
+// `S3Origin::read_range` issues one ranged GET of a key. The mock dispatcher
+// keys on the requested key and on the presence of a `Range`.
 // ----------------------------------------------------------------------------
 
 fn make_blob(len: usize) -> Vec<u8> {
@@ -409,20 +328,15 @@ fn make_blob(len: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn fetch_range_data_returns_span() -> anyhow::Result<()> {
+async fn read_range_returns_span() -> anyhow::Result<()> {
     let blob = make_blob(200 * 1024);
-    let hash = Hash::new(&blob);
-    let data_key = expected_key("", hash);
 
     // Aligned span [16 KiB, 48 KiB).
     let (start, end) = (16 * 1024usize, 48 * 1024usize);
     let span = blob.get(start..end).unwrap_or_default().to_vec();
 
-    // Ranged data rule: GET on `{key}` with a Range header. No outboard GET —
-    // the engine reads the outboard once, through `fetch_outboard`.
-    let data_match = data_key.clone();
     let data_rule = mock!(Client::get_object)
-        .match_requests(move |req| req.key() == Some(&data_match) && req.range().is_some())
+        .match_requests(move |req| req.key() == Some(SOURCE) && req.range().is_some())
         .then_output(move || {
             GetObjectOutput::builder()
                 .body(ByteStream::from(span.clone()))
@@ -435,7 +349,7 @@ async fn fetch_range_data_returns_span() -> anyhow::Result<()> {
         fetch_start: start as u64,
         fetch_end: end as u64,
     };
-    match origin.fetch_range_data(hash, req).await? {
+    match origin.read_range(SOURCE, req).await? {
         OriginRangeFetch::Ranged { data } => {
             anyhow::ensure!(
                 data.as_ref() == blob.get(start..end).unwrap_or_default(),
@@ -444,68 +358,14 @@ async fn fetch_range_data_returns_span() -> anyhow::Result<()> {
         }
         OriginRangeFetch::NotFound => anyhow::bail!("expected Ranged, got NotFound"),
     }
-    anyhow::ensure!(data_rule.num_calls() == 1, "one ranged data GET");
+    anyhow::ensure!(data_rule.num_calls() == 1, "one ranged GET");
     Ok(())
 }
 
 #[tokio::test]
-async fn fetch_range_data_missing_object_is_not_found() -> anyhow::Result<()> {
-    let blob = make_blob(64 * 1024);
-    let hash = Hash::new(&blob);
-    let data_match = expected_key("", hash);
-    let data_rule = mock!(Client::get_object)
-        .match_requests(move |req| req.key() == Some(&data_match))
-        .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
-    let client = mock_s3_client_match_any(&[&data_rule]);
-    let origin = s3_origin(client, "")?;
-
-    let req = OriginRangeRequest {
-        fetch_start: 0,
-        fetch_end: 16 * 1024,
-    };
-    anyhow::ensure!(
-        matches!(
-            origin.fetch_range_data(hash, req).await?,
-            OriginRangeFetch::NotFound
-        ),
-        "a missing object must be NotFound",
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn fetch_range_data_wrong_length_span_is_permanent() -> anyhow::Result<()> {
-    // The ranged GET returns a *shorter* body than the requested span (origin
-    // ignored Range / truncated object).
-    let blob = make_blob(200 * 1024);
-    let hash = Hash::new(&blob);
-    let data_match = expected_key("", hash);
-    let data_rule = mock!(Client::get_object)
-        .match_requests(move |req| req.key() == Some(&data_match) && req.range().is_some())
-        .then_output(|| {
-            GetObjectOutput::builder()
-                .body(ByteStream::from_static(b"short!!!"))
-                .build()
-        });
-    let client = mock_s3_client_match_any(&[&data_rule]);
-    let origin = s3_origin(client, "")?;
-
-    let req = OriginRangeRequest {
-        fetch_start: 16 * 1024,
-        fetch_end: 48 * 1024,
-    };
-    ensure_permanent(
-        origin.fetch_range_data(hash, req).await.err(),
-        "for a 32768-byte range",
-    )
-}
-
-#[tokio::test]
-async fn fetch_range_data_of_a_compressed_object_is_permanent() -> anyhow::Result<()> {
+async fn read_range_of_a_compressed_object_is_permanent() -> anyhow::Result<()> {
     // A ranged GET of a stored-compressed object returns encoded bytes, which
     // break the offset→byte mapping the bao proof anchors on.
-    let blob = make_blob(64 * 1024);
-    let hash = Hash::new(&blob);
     let data_rule = mock!(Client::get_object).then_output(|| {
         GetObjectOutput::builder()
             .body(ByteStream::from(vec![0u8; 16 * 1024]))
@@ -520,92 +380,110 @@ async fn fetch_range_data_of_a_compressed_object_is_permanent() -> anyhow::Resul
         fetch_end: 16 * 1024,
     };
     ensure_permanent(
-        origin.fetch_range_data(hash, req).await.err(),
+        origin.read_range(SOURCE, req).await.err(),
         "Content-Encoding",
     )
 }
 
-// ----------------------------------------------------------------------------
-// `S3Origin::fetch_outboard` (#1130) — a standalone `GetObject` on the
-// sibling `{key}.obao4`, no accompanying data GET — the one outboard read a
-// range pull makes before it fetches the span window by window.
-// ----------------------------------------------------------------------------
-
+/// Both keyed reads address `{prefix}{key}` verbatim: the key is the
+/// publisher's own path, with no shard or hash layout applied.
 #[tokio::test]
-async fn fetch_outboard_returns_sibling_obao4() -> anyhow::Result<()> {
-    let hash = Hash::new(b"s3-outboard-marker");
-    let obao4_key = format!("{}.obao4", expected_key("", hash));
-    let outboard_bytes = vec![0xCDu8; 4096];
-
-    let body = outboard_bytes.clone();
-    let obao4_rule = mock!(Client::get_object)
-        .match_requests(move |req| req.key() == Some(&obao4_key))
-        .then_output(move || {
+async fn s3_key_carries_prefix() -> anyhow::Result<()> {
+    let prefix_rule = mock!(Client::get_object)
+        .match_requests(|req| {
+            req.bucket() == Some(BUCKET)
+                && req.key() == Some("blobs/dir/a b.iso")
+                && req.range() == Some("bytes=0-3")
+        })
+        .then_output(|| {
             GetObjectOutput::builder()
-                .body(ByteStream::from(body.clone()))
+                .body(ByteStream::from_static(b"abcd"))
                 .build()
         });
-    let client = mock_s3_client_match_any(&[&obao4_rule]);
-    let origin = s3_origin(client, "")?;
+    let range_rule = mock!(Client::get_object)
+        .match_requests(|req| {
+            req.key() == Some("blobs/.decdn/ab/x.meta") && req.range() == Some("bytes=2-5")
+        })
+        .then_output(|| {
+            GetObjectOutput::builder()
+                .body(ByteStream::from_static(b"cdef"))
+                .build()
+        });
+    let client = mock_s3_client_match_any(&[&prefix_rule, &range_rule]);
+    let origin = s3_origin(client, "blobs/")?;
 
-    match origin.fetch_outboard(hash, 1 << 20).await? {
-        OutboardFetch::Found(bytes) => {
-            anyhow::ensure!(
-                bytes.as_ref() == outboard_bytes.as_slice(),
-                "outboard bytes mismatch"
-            );
-        }
-        OutboardFetch::NotFound => anyhow::bail!("expected Found, got NotFound"),
+    let got = origin.read_prefix("dir/a b.iso", 4).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b"abcd"[..]), "got: {got:?}");
+    let req = OriginRangeRequest {
+        fetch_start: 2,
+        fetch_end: 6,
+    };
+    match origin.read_range(".decdn/ab/x.meta", req).await? {
+        OriginRangeFetch::Ranged { data } => anyhow::ensure!(data.as_ref() == b"cdef"),
+        OriginRangeFetch::NotFound => anyhow::bail!("expected Ranged, got NotFound"),
     }
-    anyhow::ensure!(obao4_rule.num_calls() == 1, "exactly one outboard GET");
+    anyhow::ensure!(prefix_rule.num_calls() == 1 && range_rule.num_calls() == 1);
     Ok(())
 }
 
+/// A prefix read of an object shorter than `max` returns it whole; a missing
+/// key is `None`; the `416` S3 answers a range over an empty object is an
+/// empty prefix.
 #[tokio::test]
-async fn fetch_outboard_missing_sibling_is_not_found() -> anyhow::Result<()> {
-    let hash = Hash::new(b"s3-outboard-missing-marker");
-    let obao4_key = format!("{}.obao4", expected_key("", hash));
-    let obao4_rule = mock!(Client::get_object)
-        .match_requests(move |req| req.key() == Some(&obao4_key))
-        .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
-    let client = mock_s3_client_match_any(&[&obao4_rule]);
-    let origin = s3_origin(client, "")?;
-
-    anyhow::ensure!(
-        matches!(
-            origin.fetch_outboard(hash, 1 << 20).await?,
-            OutboardFetch::NotFound
-        ),
-        "missing sibling must be NotFound",
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn fetch_outboard_oversize_is_permanent_without_buffering() -> anyhow::Result<()> {
-    // OOM guard on the one outboard read a range pull makes: the mock omits
-    // Content-Length (matching real chunked responses) so the pre-check can't
-    // short-circuit, exercising the streaming abort in `collect_bounded`.
-    let hash = Hash::new(b"s3-outboard-oversize-marker");
-    let obao4_key = format!("{}.obao4", expected_key("", hash));
-    let huge_outboard = vec![0x5Au8; 8 * 1024 * 1024];
-    let obao4_rule = mock!(Client::get_object)
-        .match_requests(move |req| req.key() == Some(&obao4_key))
-        .then_output(move || {
+async fn s3_read_prefix_short_missing_and_empty() -> anyhow::Result<()> {
+    let short = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("short"))
+        .then_output(|| {
             GetObjectOutput::builder()
-                .body(ByteStream::from(huge_outboard.clone()))
+                .body(ByteStream::from_static(b"hi"))
                 .build()
         });
-    let client = mock_s3_client_match_any(&[&obao4_rule]);
+    let missing = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("missing"))
+        .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
+    let empty = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("empty"))
+        .sequence()
+        .http_status(416, None)
+        .build();
+    let client = mock_s3_client_match_any(&[&short, &missing, &empty]);
     let origin = s3_origin(client, "")?;
 
-    ensure_permanent(
-        origin.fetch_outboard(hash, 4 * 1024).await.err(),
-        "over its 4096-byte cap",
-    )?;
-    anyhow::ensure!(
-        obao4_rule.num_calls() == 1,
-        "outboard GET issued exactly once"
-    );
+    let got = origin.read_prefix("short", 1024).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b"hi"[..]), "got: {got:?}");
+    anyhow::ensure!(origin.read_prefix("missing", 8).await?.is_none());
+    let got = origin.read_prefix("empty", 8).await?;
+    anyhow::ensure!(got.as_deref() == Some(&b""[..]), "got: {got:?}");
     Ok(())
+}
+
+/// A keyed range read of a missing key is `NotFound`; an answer that is not
+/// the requested span is a permanent fault.
+#[tokio::test]
+async fn s3_read_range_missing_and_short() -> anyhow::Result<()> {
+    let missing = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("missing"))
+        .then_error(|| GetObjectError::NoSuchKey(NoSuchKey::builder().build()));
+    let short = mock!(Client::get_object)
+        .match_requests(|req| req.key() == Some("short"))
+        .then_output(|| {
+            GetObjectOutput::builder()
+                .body(ByteStream::from_static(b"ab"))
+                .build()
+        });
+    let client = mock_s3_client_match_any(&[&missing, &short]);
+    let origin = s3_origin(client, "")?;
+    let req = OriginRangeRequest {
+        fetch_start: 0,
+        fetch_end: 8,
+    };
+
+    anyhow::ensure!(matches!(
+        origin.read_range("missing", req).await?,
+        OriginRangeFetch::NotFound
+    ));
+    ensure_permanent(
+        origin.read_range("short", req).await.err(),
+        "answered 2 bytes for a 8-byte range",
+    )
 }

@@ -11,8 +11,9 @@
 //! through the [`ClientHandler`].
 //!
 //! Two shapes of origin:
-//! 1. The origin publishes `{H}`, `{H}.obao4` and `{H}.sizeproof` → the handler
-//!    answers from the memoised size proof, then streams after admission
+//! 1. The origin publishes the blob at `{H}` and its `.decdn/{hh}/{H}.meta` →
+//!    the handler answers from the memoised header's size proof, then streams
+//!    after admission
 //!    (outboard GETs, `206` ranged data GETs per draw), serves the span, and a
 //!    partial request leaves the blob **partial** (never a whole-blob GET).
 //! 2. One of those objects is missing or broken, or the origin ignores `Range`
@@ -29,7 +30,7 @@ use alloy::signers::local::PrivateKeySigner;
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use bytes::BytesMut;
 use decdn_cache::range_pull::{IROH_BLOCK_SIZE, align_range, encode_verified_range};
-use decdn_cache::{CacheEngine, Hash, HttpOrigin, Origin};
+use decdn_cache::{CacheEngine, Hash, HttpOrigin};
 use decdn_incentive::{
     LaneState, MemoryPoolStateStore, PoolStateStore, Voucher, binding_signing_hash,
     capacity_bond_domain, signed_to_wire_voucher, voucher_domain,
@@ -151,7 +152,7 @@ async fn handler_over_http_origin_capped(
     let origin = Arc::new(HttpOrigin::parse(origin_uri)?);
     let cache = CacheEngine::open(
         cache_dir.path(),
-        vec![origin as Arc<dyn Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         max_blob_mb,
     )
     .await?;
@@ -462,20 +463,46 @@ async fn write_frame_to(send: &mut SendStream, payload: &[u8]) -> anyhow::Result
         .map_err(|e| anyhow::anyhow!("write frame: {e}"))
 }
 
-/// Serve the `{hex}.sizeproof` sibling `decdn origin import` writes, which
-/// proves the blob's size before the node states it (ADR 005 § Bounded
-/// byte ranges).
+/// The URL path of the `.meta` of `hex` under the origin's base URL.
+fn meta_path(hex: &str) -> String {
+    format!("/{}", decdn_bao_range::meta_key(hex))
+}
+
+/// The `Range` the node's `.meta` header read asks for.
+fn prefix_range() -> String {
+    format!("bytes=0-{}", decdn_bao_range::MAX_META_HEADER_BYTES - 1)
+}
+
+/// Whether `req` is the `.meta` header read: the prefix `Range`.
+fn is_prefix_read(req: &Request) -> bool {
+    req.headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == prefix_range())
+}
+
+/// Matches a ranged read of the outboard behind a `.meta` header: any
+/// `Range` other than the header read's.
+struct OutboardRead;
+
+impl wiremock::Match for OutboardRead {
+    fn matches(&self, req: &Request) -> bool {
+        req.headers.contains_key("range") && !is_prefix_read(req)
+    }
+}
+
+/// Serve the header of the `.meta` `decdn origin index` writes for `blob`,
+/// with one source at `{hex}`: it proves the blob's size before the node
+/// states it (ADR 005 § Bounded byte ranges). The outboard behind it is
+/// mounted apart, with [`OutboardRead`].
 async fn mount_size_proof(server: &MockServer, hex: &str, blob: &[u8]) {
-    let size = u64::try_from(blob.len()).unwrap_or(u64::MAX);
-    let Ok(eo) = decdn_bao_range::encode_outboard(blob, size) else {
+    let Ok(meta) = decdn_cache::test_util::meta_object(blob, &[hex]) else {
         return;
     };
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/{hex}{}",
-            decdn_bao_range::SIZE_PROOF_SUFFIX
-        )))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(eo.size_proof_object()))
+        .and(path(meta_path(hex)))
+        .and(header("range", prefix_range().as_str()))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(meta.cut(meta.header_len)))
         .mount(server)
         .await;
 }
@@ -516,8 +543,9 @@ async fn cold_range_request_pulls_only_the_range_from_origin() -> anyhow::Result
     mount_size_proof(&server, &hex, &blob).await;
     // (2) sibling outboard GET.
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     // (3) ranged data GET → 206 with exactly the aligned span. NOTE: there is
@@ -632,8 +660,9 @@ async fn unauthorized_range_request_triggers_no_origin_fetch() -> anyhow::Result
     mount_size_proof(&server, &hex, &blob).await;
     // Mount the full range-pull surface; the assertion is that NONE of it is hit.
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard))
         .mount(&server)
         .await;
 
@@ -644,7 +673,12 @@ async fn unauthorized_range_request_triggers_no_origin_fetch() -> anyhow::Result
     let server_eth = Arc::new(PrivateKeySigner::random());
     let cache_dir = tempfile::tempdir()?;
     let origin = Arc::new(HttpOrigin::parse(&server.uri())?);
-    let cache = CacheEngine::open(cache_dir.path(), vec![origin as Arc<dyn Origin>], 16).await?;
+    let cache = CacheEngine::open(
+        cache_dir.path(),
+        vec![decdn_cache::test_util::root(origin)],
+        16,
+    )
+    .await?;
     let metrics = Arc::new(Metrics::new());
     let mut status = std::collections::HashMap::new();
     status.insert(
@@ -751,8 +785,9 @@ async fn resume_to_end_range_pull_serves_tail() -> anyhow::Result<()> {
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -849,8 +884,9 @@ async fn end_past_the_blob_own_origin_cold_miss_serves_clamped_tail() -> anyhow:
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -1062,8 +1098,9 @@ impl CappedOriginNode {
         let hex = hash.to_hex();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path(format!("/{hex}.obao4")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard))
+            .and(path(meta_path(&hex)))
+            .and(OutboardRead)
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard))
             .mount(&server)
             .await;
         mount_size_proof(&server, &hex, blob).await;
@@ -1390,7 +1427,7 @@ fn parse_byte_range(h: &str) -> Option<(u64, u64)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-/// A WHOLE-BLOB cold miss whose own origin publishes the `{H}.obao4` outboard is
+/// A WHOLE-BLOB cold miss whose own origin publishes the `.meta` outboard is
 /// served through the own-origin two-leg path (`serve_via_backend_origin`):
 /// dispatch reads the origin's size proof, signs `ok:true`, and runs the local pull leg (fill the cache from origin)
 /// beside the serve leg (stream the filling cache to the paying client). This
@@ -1422,8 +1459,9 @@ async fn whole_blob_own_origin_miss_serves_via_backend_origin() -> anyhow::Resul
     // (2) sibling outboard GET: the pull leg's first draw reads it, and later
     //     draws reuse the cached copy (#2061).
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     // (3) ranged data GET → 206 with the whole aligned span (the single full-miss
@@ -1501,7 +1539,7 @@ async fn whole_blob_own_origin_miss_serves_via_backend_origin() -> anyhow::Resul
     // The outboard is read from the origin once per hash: the first draw caches
     // it and every later draw reuses it (#2061).
     let obao_gets = count_requests(&server, |r| {
-        r.method.as_str() == "GET" && r.url.path() == format!("/{hex}.obao4")
+        r.method.as_str() == "GET" && r.url.path() == meta_path(&hex) && !is_prefix_read(r)
     })
     .await?;
     anyhow::ensure!(
@@ -1546,8 +1584,9 @@ async fn bounded_whole_blob_own_origin_miss_streams_via_backend_origin() -> anyh
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -1647,8 +1686,9 @@ async fn bounded_unaligned_offset_own_origin_miss_streams_the_exact_bytes() -> a
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -1738,8 +1778,9 @@ async fn throwaway_open_then_real_open_shares_one_multi_draw_fill() -> anyhow::R
     let server = MockServer::start().await;
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     // Slow dynamic 206 responder: every draw takes 300 ms, so the throwaway's
@@ -1893,8 +1934,9 @@ async fn tail_open_ahead_of_a_stalled_owner_does_not_starve() -> anyhow::Result<
     let server = MockServer::start().await;
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     let blob_for_resp = blob.clone();
@@ -2013,8 +2055,9 @@ async fn throwaway_open_torn_down_before_real_open_still_serves() -> anyhow::Res
     let server = MockServer::start().await;
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     let blob_for_resp = blob.clone();
@@ -2121,15 +2164,15 @@ async fn throwaway_open_torn_down_before_real_open_still_serves() -> anyhow::Res
 }
 
 /// How a broken own origin answers the reads a two-leg serve makes after
-/// admission. Every case publishes a valid `{H}.sizeproof`, so the open
+/// admission. Every case publishes a valid `.meta` header, so the open
 /// answers `ok: true`.
 #[derive(Clone, Copy, Debug)]
 enum BrokenObject {
-    /// `{H}.obao4` answers `404`: the origin does not publish the outboard.
+    /// The outboard read behind the header answers `404`: the `.meta` is gone.
     MissingOutboard,
-    /// `{H}.obao4` answers `503`.
+    /// The outboard read answers `503`.
     OutboardOutage,
-    /// `{H}.obao4` is shorter than the proven size needs.
+    /// The outboard is shorter than the proven size needs.
     TruncatedOutboard,
     /// The data object ignores `Range`: a ranged GET answers `200` with the
     /// whole body.
@@ -2154,17 +2197,18 @@ async fn mount_broken_origin(
     let outboard_response = match case {
         BrokenObject::MissingOutboard => ResponseTemplate::new(404),
         BrokenObject::OutboardOutage => ResponseTemplate::new(503),
-        BrokenObject::TruncatedOutboard => ResponseTemplate::new(200).set_body_bytes(
+        BrokenObject::TruncatedOutboard => ResponseTemplate::new(206).set_body_bytes(
             outboard
                 .get(..outboard.len().saturating_sub(7))
                 .unwrap_or_default(),
         ),
         BrokenObject::NoRangeSupport | BrokenObject::RangeOutage | BrokenObject::MissingData => {
-            ResponseTemplate::new(200).set_body_bytes(outboard.to_vec())
+            ResponseTemplate::new(206).set_body_bytes(outboard.to_vec())
         }
     };
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
+        .and(path(meta_path(hex)))
+        .and(OutboardRead)
         .respond_with(outboard_response)
         .mount(server)
         .await;
@@ -2346,8 +2390,9 @@ async fn a_data_object_that_fails_mid_stream_ends_the_stream() -> anyhow::Result
     let server = MockServer::start().await;
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(ob.data.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(ob.data.clone()))
         .mount(&server)
         .await;
     // The first window serves; every later window answers 404.
@@ -2475,7 +2520,7 @@ async fn range_read_outage_faults_before_any_chunk() -> anyhow::Result<()> {
 }
 
 /// #1129 through the own-origin presence read: a TRANSPORT fault on the own
-/// origin's `{H}.sizeproof` read (GET → 500) with no other fill tier configured
+/// origin's `.meta` read (GET → 500) with no other fill tier configured
 /// must terminally refuse as `InternalError` (a degraded node) before any
 /// signature, never `NotFound` (an empty one). Guards the dispatch fault latch
 /// against `CacheEngine::origin_presence` swallowing the fault into a clean
@@ -2487,13 +2532,10 @@ async fn own_origin_size_proof_fault_refuses_internal_error_not_cache_miss() -> 
     drop(blob);
 
     let server = MockServer::start().await;
-    // The size-proof read faults (5xx is a transport-class fault, unlike a
+    // The `.meta` read faults (5xx is a transport-class fault, unlike a
     // 404's clean absence). Nothing else is mounted: no fill tier can serve.
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/{hex}{}",
-            decdn_bao_range::SIZE_PROOF_SUFFIX
-        )))
+        .and(path(meta_path(&hex)))
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
@@ -2591,8 +2633,9 @@ async fn cold_out_of_bounds_range_is_refused_before_signing() -> anyhow::Result<
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -2705,8 +2748,9 @@ async fn span_capped_floor_accepts_a_small_range_a_window_poor_pool() -> anyhow:
 
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -2741,7 +2785,12 @@ async fn span_capped_floor_accepts_a_small_range_a_window_poor_pool() -> anyhow:
     ))?;
     let cache_dir = tempfile::tempdir()?;
     let origin = Arc::new(HttpOrigin::parse(&server.uri())?);
-    let cache = CacheEngine::open(cache_dir.path(), vec![origin as Arc<dyn Origin>], 16).await?;
+    let cache = CacheEngine::open(
+        cache_dir.path(),
+        vec![decdn_cache::test_util::root(origin)],
+        16,
+    )
+    .await?;
     let metrics = Arc::new(Metrics::new());
     let limiter = permissive_limiter(&metrics);
     let store_dyn: Arc<dyn PoolStateStore> = store;
@@ -2868,8 +2917,9 @@ async fn interior_hold_own_origin_miss_pulls_only_the_gaps() -> anyhow::Result<(
     mount_size_proof(&server, &hex, &blob).await;
     // (2) sibling outboard GET: the pull leg's range-encode outboard fetch.
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     // (3) ranged data GET → a DYNAMIC 206 that serves exactly whatever inclusive
@@ -3051,8 +3101,9 @@ async fn a_bounded_miss_seeds_only_the_held_ranges_inside_it() -> anyhow::Result
     let server = MockServer::start().await;
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     let blob_for_resp = blob.clone();
@@ -3248,7 +3299,12 @@ async fn handler_two_pools_over_http_origin(
 
     let cache_dir = tempfile::tempdir()?;
     let origin = Arc::new(HttpOrigin::parse(origin_uri)?);
-    let cache = CacheEngine::open(cache_dir.path(), vec![origin as Arc<dyn Origin>], 16).await?;
+    let cache = CacheEngine::open(
+        cache_dir.path(),
+        vec![decdn_cache::test_util::root(origin)],
+        16,
+    )
+    .await?;
 
     let metrics = Arc::new(Metrics::new());
     let limiter = permissive_limiter(&metrics);
@@ -3299,8 +3355,9 @@ async fn mid_blob_open_behind_a_paying_owners_frontier_attaches() -> anyhow::Res
     let server = MockServer::start().await;
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     // Slow dynamic 206 responder: each draw takes 300 ms, so the owner's fill
@@ -3360,7 +3417,7 @@ async fn mid_blob_open_behind_a_paying_owners_frontier_attaches() -> anyhow::Res
     let cache_metrics = Arc::new(decdn_cache::CacheMetrics::default());
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         decdn_cache::PinnedHashes::default(),
         decdn_cache::RetryPolicy::default(),
@@ -3505,8 +3562,9 @@ async fn concurrent_whole_blob_own_origin_misses_coalesce_to_one_pull() -> anyho
     // leg's range encode reads.
     mount_size_proof(&server, &hex, &blob).await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
         .mount(&server)
         .await;
     // The ranged data GET — DELAYED so the owning request holds the live fill
@@ -3687,8 +3745,9 @@ async fn two_concurrent_disjoint_own_origin_misses_two_fetches_no_wedge() -> any
         let range_val = format!("bytes={a_start}-{}", a_end - 1);
         mount_size_proof(&server, &hex, blob).await;
         Mock::given(method("GET"))
-            .and(path(format!("/{hex}.obao4")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.clone()))
+            .and(path(meta_path(&hex)))
+            .and(OutboardRead)
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard.clone()))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3846,7 +3905,7 @@ fn bound_ext(
 
 /// The own-origin presence read that runs before admission goes through the
 /// presence memo: two opens for the same hash the origin lacks reach the origin
-/// with one `{H}.sizeproof` read, and both answer `NotFound`.
+/// with one `.meta` read, and both answer `NotFound`.
 #[tokio::test(flavor = "multi_thread")]
 async fn repeat_opens_for_an_absent_hash_read_the_origin_once() -> anyhow::Result<()> {
     let hash = Hash::new(b"a blob no origin holds");
@@ -3906,12 +3965,12 @@ async fn repeat_opens_for_an_absent_hash_read_the_origin_once() -> anyhow::Resul
             "an absent hash answers NotFound"
         );
     }
-    let size_proof_path = format!("/{}{}", hash.to_hex(), decdn_bao_range::SIZE_PROOF_SUFFIX);
+    let meta = meta_path(hash.to_hex().as_str());
     let reads = count_requests(&server, |_| true).await?;
-    let proof_reads = count_requests(&server, |r| r.url.path() == size_proof_path).await?;
+    let meta_reads = count_requests(&server, |r| r.url.path() == meta).await?;
     anyhow::ensure!(
-        reads == 1 && proof_reads == 1,
-        "two opens must cost one origin size-proof read, saw {reads} reads"
+        reads == 1 && meta_reads == 1,
+        "two opens must cost one origin `.meta` read, saw {reads} reads"
     );
 
     conn.close(0u32.into(), b"done");
@@ -3931,8 +3990,9 @@ async fn an_underfunded_own_origin_open_is_refused_at_admission_and_reads_no_ran
     let hex = hash.to_hex();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard))
+        .and(path(meta_path(&hex)))
+        .and(OutboardRead)
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(outboard))
         .mount(&server)
         .await;
     mount_size_proof(&server, &hex, &blob).await;
@@ -3957,7 +4017,12 @@ async fn an_underfunded_own_origin_open_is_refused_at_admission_and_reads_no_ran
     ))?;
     let cache_dir = tempfile::tempdir()?;
     let origin = Arc::new(HttpOrigin::parse(&server.uri())?);
-    let cache = CacheEngine::open(cache_dir.path(), vec![origin as Arc<dyn Origin>], 16).await?;
+    let cache = CacheEngine::open(
+        cache_dir.path(),
+        vec![decdn_cache::test_util::root(origin)],
+        16,
+    )
+    .await?;
     let metrics = Arc::new(Metrics::new());
     // The whole 200 KiB blob costs 2 at the harness rate; the pool holds 1.
     let mut status = std::collections::HashMap::new();
@@ -4013,8 +4078,7 @@ async fn an_underfunded_own_origin_open_is_refused_at_admission_and_reads_no_ran
     write_frame_to(&mut send, &encode_stream_request(&req, Some(&ext))?).await?;
     let (resp, _resp_ext) = read_stream_response(&mut recv).await?;
     anyhow::ensure!(resp.body.ok, "the own-origin open answers before admission");
-    let gets =
-        |r: &Request| r.method.as_str() == "GET" && r.url.path() != format!("/{hex}.sizeproof");
+    let gets = |r: &Request| r.method.as_str() == "GET" && !is_prefix_read(r);
 
     let first_proof = Voucher {
         pool_id,

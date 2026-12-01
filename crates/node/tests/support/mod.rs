@@ -191,28 +191,30 @@ pub(crate) fn honest_bao_wire_range(
         .to_vec())
 }
 
-/// Seed `payload` into the filesystem origin at `root` as `decdn origin
-/// import` does: the object at `{hex[0..2]}/{hex}`, its `{hex}.obao4`
-/// pre-order outboard, and its `{hex}.sizeproof` sibling, which proves the
-/// size the node states for it. Registers the payload ([`register_payload`])
-/// and returns its hash.
+/// Seed `payload` into the filesystem origin at `root` as
+/// `decdn origin index` does: the object at `blobs/{hex}` and its
+/// `.decdn/{hh}/{hex}.meta`, which proves the size the node states for it and
+/// carries the outboard. Registers the payload ([`register_payload`]) and
+/// returns its hash.
 pub(crate) fn seed_origin_object(root: &std::path::Path, payload: &[u8]) -> anyhow::Result<Hash> {
     let hash = register_payload(payload);
-    let encoded = decdn_bao_range::encode_outboard(payload, u64::try_from(payload.len())?)?;
-    let shard = root.join(encoded.shard());
-    std::fs::create_dir_all(&shard)?;
-    std::fs::write(shard.join(&encoded.hash_hex), payload)?;
-    std::fs::write(shard.join(encoded.obao4_name()), &encoded.outboard)?;
-    std::fs::write(
-        shard.join(encoded.size_proof_name()),
-        encoded.size_proof_object(),
+    let source = format!("blobs/{}", hash.to_hex());
+    let meta = decdn_cache::test_util::meta_object(payload, &[source.as_str()])?;
+    std::fs::create_dir_all(root.join("blobs"))?;
+    std::fs::write(root.join(&source), payload)?;
+    let meta_path = root.join(&meta.key);
+    std::fs::create_dir_all(
+        meta_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("`.meta` has no parent"))?,
     )?;
+    std::fs::write(meta_path, &meta.bytes)?;
     Ok(hash)
 }
 
 /// The origin egress of one own-origin serve of the whole of `payload` from a
-/// cold cache: the `{hex}.obao4` outboard plus every data byte, as
-/// `decdn_cache_pull_through_bytes_total` meters it. The `{hex}.sizeproof`
+/// cold cache: the outboard behind the `.meta` header plus every data byte,
+/// as `decdn_cache_pull_through_bytes_total` meters it. The `.meta` header
 /// read is not metered.
 pub(crate) fn own_origin_egress(payload: &[u8]) -> anyhow::Result<u64> {
     let size = u64::try_from(payload.len())?;

@@ -571,7 +571,10 @@ fn expand_env_per_field_error_context() -> anyhow::Result<()> {
         }),
         ("cache.origin.url", |c, v| {
             c.cache = Some(types::CacheConfig {
-                origin: Some(types::OriginConfig::Http { url: v.to_string() }),
+                origin: Some(types::OriginConfig::Http {
+                    url: v.to_string(),
+                    namespaces: vec![1],
+                }),
                 ..Default::default()
             });
         }),
@@ -579,6 +582,7 @@ fn expand_env_per_field_error_context() -> anyhow::Result<()> {
             c.cache = Some(types::CacheConfig {
                 origin: Some(types::OriginConfig::Fs {
                     path: PathBuf::from(v),
+                    namespaces: vec![1],
                 }),
                 ..Default::default()
             });
@@ -652,6 +656,7 @@ fn expand_env_substitutes_cache_origin_url() -> anyhow::Result<()> {
         cache: Some(types::CacheConfig {
             origin: Some(types::OriginConfig::Http {
                 url: "https://origin.example/${HOME}/bucket".to_string(),
+                namespaces: vec![1],
             }),
             ..Default::default()
         }),
@@ -679,6 +684,7 @@ fn expand_env_substitutes_cache_origin_fs_path() -> anyhow::Result<()> {
         cache: Some(types::CacheConfig {
             origin: Some(types::OriginConfig::Fs {
                 path: PathBuf::from("${HOME}/cache-origin"),
+                namespaces: vec![1],
             }),
             ..Default::default()
         }),
@@ -686,7 +692,7 @@ fn expand_env_substitutes_cache_origin_fs_path() -> anyhow::Result<()> {
     };
     expand_env(&mut cfg)?;
     let path = match cfg.cache.as_ref().and_then(|c| c.origin.as_ref()) {
-        Some(types::OriginConfig::Fs { path }) => path.clone(),
+        Some(types::OriginConfig::Fs { path, .. }) => path.clone(),
         other => anyhow::bail!("expected Fs origin, got: {other:?}"),
     };
     let expected = PathBuf::from(format!("{home}/cache-origin"));
@@ -1054,13 +1060,14 @@ fn resolve_cache_origin_fs_expands_tilde_in_path() -> anyhow::Result<()> {
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Fs {
             path: PathBuf::from("~/origin"),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
     let resolved = common::test_support::with_home_override(Some(&home), || {
         resolve_cache(&cli, Some(&toml), Path::new("/data-dir"))
     })?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::Fs { path }) => {
             anyhow::ensure!(
                 path == home.join("origin"),
@@ -1086,7 +1093,10 @@ fn resolve_cache_origin_fs_expands_tilde_in_path() -> anyhow::Result<()> {
 fn resolve_cache_rejects_empty_http_origin_url() -> anyhow::Result<()> {
     let cli = empty_cache_args();
     let toml = types::CacheConfig {
-        origin: Some(types::OriginConfig::Http { url: String::new() }),
+        origin: Some(types::OriginConfig::Http {
+            url: String::new(),
+            namespaces: vec![1],
+        }),
         ..Default::default()
     };
     let err = resolve_cache(&cli, Some(&toml), Path::new("/tmp"))
@@ -1110,6 +1120,7 @@ fn resolve_cache_rejects_empty_fs_origin_path() -> anyhow::Result<()> {
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Fs {
             path: PathBuf::new(),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
@@ -1398,9 +1409,11 @@ fn resolve_cache_accepts_array_of_origins_preserving_order() -> anyhow::Result<(
         origins: Some(vec![
             types::OriginConfig::Http {
                 url: "https://primary.example/".to_string(),
+                namespaces: vec![1],
             },
             types::OriginConfig::Fs {
                 path: PathBuf::from("/var/lib/decdn/mirror"),
+                namespaces: vec![1],
             },
         ]),
         ..Default::default()
@@ -1416,7 +1429,7 @@ fn resolve_cache_accepts_array_of_origins_preserving_order() -> anyhow::Result<(
     // matching the TOML declaration order.
     anyhow::ensure!(
         matches!(
-            resolved.origins[0],
+            resolved.origins[0].backend,
             crate::config::ResolvedOrigin::Http { .. }
         ),
         "expected origins[0] to be Http, got {:?}",
@@ -1424,7 +1437,7 @@ fn resolve_cache_accepts_array_of_origins_preserving_order() -> anyhow::Result<(
     );
     anyhow::ensure!(
         matches!(
-            resolved.origins[1],
+            resolved.origins[1].backend,
             crate::config::ResolvedOrigin::Fs { .. }
         ),
         "expected origins[1] to be Fs, got {:?}",
@@ -1442,9 +1455,11 @@ fn resolve_cache_rejects_both_origin_and_origins() -> anyhow::Result<()> {
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "https://one.example/".to_string(),
+            namespaces: vec![1],
         }),
         origins: Some(vec![types::OriginConfig::Http {
             url: "https://two.example/".to_string(),
+            namespaces: vec![1],
         }]),
         ..Default::default()
     };
@@ -1493,6 +1508,7 @@ fn resolve_cache_origin_singular_resolves_to_one_element_vec() -> anyhow::Result
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "https://only.example/".to_string(),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
@@ -1504,7 +1520,7 @@ fn resolve_cache_origin_singular_resolves_to_one_element_vec() -> anyhow::Result
     );
     anyhow::ensure!(
         matches!(
-            resolved.origins[0],
+            resolved.origins[0].backend,
             crate::config::ResolvedOrigin::Http { .. }
         ),
         "expected the single origin to be Http"
@@ -1536,6 +1552,7 @@ fn resolve_cache_relay_foreign_namespaces_defaults_false_with_origin() -> anyhow
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "https://origin.example/".to_string(),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
@@ -1599,6 +1616,7 @@ fn resolve_cache_relay_foreign_namespaces_explicit_true_overrides_origin_default
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "https://origin.example/".to_string(),
+            namespaces: vec![1],
         }),
         relay_foreign_namespaces: Some(true),
         ..Default::default()
@@ -1617,6 +1635,7 @@ fn origin_cache(pull_through: Option<bool>) -> types::CacheConfig {
     types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "https://origin.example/".to_string(),
+            namespaces: vec![1],
         }),
         node_to_node_pull_through_enabled: pull_through,
         ..Default::default()
@@ -1692,9 +1711,11 @@ fn resolve_cache_accepts_duplicate_origins_without_erroring() -> anyhow::Result<
         origins: Some(vec![
             types::OriginConfig::Http {
                 url: "https://shared.example/".to_string(),
+                namespaces: vec![1],
             },
             types::OriginConfig::Http {
                 url: "https://shared.example/".to_string(),
+                namespaces: vec![1],
             },
         ]),
         ..Default::default()
@@ -1734,8 +1755,12 @@ fn resolve_cache_origins_propagates_per_entry_error_with_index() -> anyhow::Resu
         origins: Some(vec![
             types::OriginConfig::Http {
                 url: "https://good.example/".to_string(),
+                namespaces: vec![1],
             },
-            types::OriginConfig::Http { url: String::new() },
+            types::OriginConfig::Http {
+                url: String::new(),
+                namespaces: vec![1],
+            },
         ]),
         ..Default::default()
     };
@@ -1760,12 +1785,15 @@ fn resolve_cache_origins_accumulates_every_bad_entry() -> anyhow::Result<()> {
         origins: Some(vec![
             types::OriginConfig::Http {
                 url: String::new(), // idx 0: empty URL
+                namespaces: vec![1],
             },
             types::OriginConfig::Http {
                 url: "https://good.example/".to_string(), // idx 1: valid
+                namespaces: vec![1],
             },
             types::OriginConfig::Fs {
                 path: std::path::PathBuf::new(), // idx 2: empty path
+                namespaces: vec![1],
             },
         ]),
         ..Default::default()
@@ -1794,6 +1822,7 @@ fn resolve_cache_rejects_non_http_origin_url() -> anyhow::Result<()> {
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "file:///etc/passwd".to_string(),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
@@ -1834,11 +1863,12 @@ fn resolve_cache_origin_http_from_toml_round_trips() -> anyhow::Result<()> {
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Http {
             url: "https://origin.example/".to_string(),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
     let resolved = resolve_cache(&cli, Some(&toml), std::path::Path::new("/tmp"))?;
-    let url = match resolved.origins.into_iter().next() {
+    let url = match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::Http { url, .. }) => url,
         other => anyhow::bail!("expected Http origin, got: {other:?}"),
     };
@@ -1877,11 +1907,12 @@ fn resolve_cache_origin_fs_round_trips() -> anyhow::Result<()> {
     let toml = types::CacheConfig {
         origin: Some(types::OriginConfig::Fs {
             path: PathBuf::from("/tmp/origin"),
+            namespaces: vec![1],
         }),
         ..Default::default()
     };
     let resolved = resolve_cache(&cli, Some(&toml), std::path::Path::new("/tmp"))?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::Fs { path }) => {
             anyhow::ensure!(path == Path::new("/tmp/origin"), "path: {}", path.display());
         }
@@ -2517,6 +2548,7 @@ fn s3_cfg(bucket: &str) -> types::S3OriginConfig {
         path_style: None,
         prefix: None,
         credentials: None,
+        namespaces: vec![1],
     }
 }
 
@@ -2537,9 +2569,10 @@ fn resolve_cache_origin_s3_happy_path() -> anyhow::Result<()> {
         path_style: Some(true),
         prefix: Some("blobs".to_string()),
         credentials: None,
+        namespaces: vec![1],
     });
     let resolved = resolve_cache(&cli, Some(&file), Path::new("/tmp"))?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => {
             anyhow::ensure!(s3.bucket == "decdn-blobs", "bucket: {}", s3.bucket);
             anyhow::ensure!(s3.region == "us-east-1", "region: {}", s3.region);
@@ -2565,7 +2598,7 @@ fn resolve_s3_origin_prefix_trailing_slash_already_present_unchanged() -> anyhow
     let mut s3 = s3_cfg("decdn-blobs");
     s3.prefix = Some("foo/bar/".to_string());
     let resolved = resolve_cache(&cli, Some(&cache_with_s3(s3)), Path::new("/tmp"))?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => {
             anyhow::ensure!(s3.prefix == "foo/bar/", "prefix: {}", s3.prefix);
         }
@@ -2580,7 +2613,7 @@ fn resolve_s3_origin_empty_prefix_stays_empty() -> anyhow::Result<()> {
     let mut s3 = s3_cfg("decdn-blobs");
     s3.prefix = Some(String::new());
     let resolved = resolve_cache(&cli, Some(&cache_with_s3(s3)), Path::new("/tmp"))?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => {
             anyhow::ensure!(s3.prefix.is_empty(), "prefix should remain empty");
         }
@@ -2597,7 +2630,7 @@ fn resolve_s3_origin_path_style_none_collapses_to_false() -> anyhow::Result<()> 
         Some(&cache_with_s3(s3_cfg("decdn-blobs"))),
         Path::new("/tmp"),
     )?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => {
             anyhow::ensure!(
                 !s3.path_style,
@@ -2906,6 +2939,7 @@ fn resolve_cache_origin_s3_static_credentials_round_trip() -> anyhow::Result<()>
         endpoint_url: None,
         path_style: None,
         prefix: None,
+        namespaces: vec![1],
         credentials: Some(types::S3Credentials::Static {
             access_key_id: secret::SecretString::new("AKIA-test-id"),
             secret_access_key: secret::SecretString::new("test-secret-value"),
@@ -2913,7 +2947,7 @@ fn resolve_cache_origin_s3_static_credentials_round_trip() -> anyhow::Result<()>
         }),
     });
     let resolved = resolve_cache(&cli, Some(&file), Path::new("/tmp"))?;
-    let creds = match resolved.origins.into_iter().next() {
+    let creds = match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => s3
             .credentials
             .ok_or_else(|| anyhow::anyhow!("credentials missing"))?,
@@ -2950,10 +2984,11 @@ fn resolve_cache_origin_s3_default_chain_no_profile() -> anyhow::Result<()> {
         endpoint_url: None,
         path_style: None,
         prefix: None,
+        namespaces: vec![1],
         credentials: Some(types::S3Credentials::DefaultChain { profile: None }),
     });
     let resolved = resolve_cache(&cli, Some(&file), Path::new("/tmp"))?;
-    let creds = match resolved.origins.into_iter().next() {
+    let creds = match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => s3
             .credentials
             .ok_or_else(|| anyhow::anyhow!("credentials missing"))?,
@@ -2986,12 +3021,13 @@ fn resolve_cache_origin_s3_default_chain_empty_profile_collapses_to_none() -> an
         endpoint_url: None,
         path_style: None,
         prefix: None,
+        namespaces: vec![1],
         credentials: Some(types::S3Credentials::DefaultChain {
             profile: Some(String::new()),
         }),
     });
     let resolved = resolve_cache(&cli, Some(&file), Path::new("/tmp"))?;
-    let creds = match resolved.origins.into_iter().next() {
+    let creds = match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => s3
             .credentials
             .ok_or_else(|| anyhow::anyhow!("credentials missing"))?,
@@ -3018,7 +3054,7 @@ fn resolve_cache_origin_s3_no_credentials_resolves_to_none() -> anyhow::Result<(
     let cli = cache_cli(None, None);
     let file = cache_with_s3(s3_cfg("decdn-blobs"));
     let resolved = resolve_cache(&cli, Some(&file), Path::new("/tmp"))?;
-    match resolved.origins.into_iter().next() {
+    match resolved.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => {
             anyhow::ensure!(
                 s3.credentials.is_none(),
@@ -3046,6 +3082,7 @@ fn expand_env_substitutes_s3_bucket_and_region() -> anyhow::Result<()> {
                 path_style: None,
                 prefix: None,
                 credentials: None,
+                namespaces: vec![1],
             })),
             ..Default::default()
         }),
@@ -3073,6 +3110,7 @@ fn expand_env_substitutes_s3_endpoint_and_prefix() -> anyhow::Result<()> {
                 path_style: None,
                 prefix: Some("blobs-${HOME}/".to_string()),
                 credentials: None,
+                namespaces: vec![1],
             })),
             ..Default::default()
         }),
@@ -3104,6 +3142,7 @@ fn expand_env_substitutes_s3_static_credentials() -> anyhow::Result<()> {
                 endpoint_url: None,
                 path_style: None,
                 prefix: None,
+                namespaces: vec![1],
                 credentials: Some(types::S3Credentials::Static {
                     access_key_id: secret::SecretString::new("${HOME}-access"),
                     secret_access_key: secret::SecretString::new("${HOME}-secret"),
@@ -3154,6 +3193,7 @@ fn expand_env_substitutes_s3_default_chain_profile() -> anyhow::Result<()> {
                 endpoint_url: None,
                 path_style: None,
                 prefix: None,
+                namespaces: vec![1],
                 credentials: Some(types::S3Credentials::DefaultChain {
                     profile: Some("${HOME}-prof".to_string()),
                 }),
@@ -3195,6 +3235,7 @@ fn expand_secret_error_on_missing_env_var_does_not_leak_partial_value() -> anyho
                 endpoint_url: None,
                 path_style: None,
                 prefix: None,
+                namespaces: vec![1],
                 credentials: Some(types::S3Credentials::Static {
                     access_key_id: secret::SecretString::new(format!(
                         "AKIA-prefix-${{{missing}}}-suffix"
@@ -3235,14 +3276,14 @@ fn resolve_config_accepts_s3_origin_today() -> anyhow::Result<()> {
     // would otherwise accept.
     let toml_body = format!(
         "{}\n\n[cache.origin]\nkind = \"s3\"\n\
-         bucket = \"decdn-blobs\"\nregion = \"us-east-1\"\n",
+         bucket = \"decdn-blobs\"\nregion = \"us-east-1\"\nnamespaces = [1]\n",
         complete_toml_body()
     );
     let dir = data_dir_with_keystore()?;
     let path = write_minimal_toml(&dir, &toml_body)?;
     let args = run_args_with_data_dir(dir.path());
     let (resolved, _notices) = resolve_config(Some(&path), &args)?;
-    match resolved.cache.origins.into_iter().next() {
+    match resolved.cache.origins.into_iter().next().map(|e| e.backend) {
         Some(ResolvedOrigin::S3(s3)) => {
             anyhow::ensure!(s3.bucket == "decdn-blobs");
         }
@@ -6418,14 +6459,17 @@ capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 [[cache.origins]]
 kind = "http"
 url = ""
+namespaces = [1]
 
 [[cache.origins]]
 kind = "http"
 url = "https://good.example/"
+namespaces = [1]
 
 [[cache.origins]]
 kind = "fs"
 path = ""
+namespaces = [1]
 
 [payment]
 rate_per_mb = 0
@@ -7106,4 +7150,105 @@ fn configured_external_addrs_names_an_unexpanded_var() {
     assert!(msg.contains("network.external_addrs[0]"), "{msg}");
     assert!(msg.contains("does not expand"), "{msg}");
     assert!(msg.contains("--multiaddr"), "{msg}");
+}
+
+fn cache_from_toml(body: &str) -> anyhow::Result<types::CacheConfig> {
+    Ok(toml::from_str(body)?)
+}
+
+fn origin_resolve_error(toml: &types::CacheConfig) -> anyhow::Result<String> {
+    let err = resolve_cache(&empty_cache_args(), Some(toml), Path::new("/tmp"))
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected the origin config to be rejected"))?;
+    Ok(format!("{err:#}"))
+}
+
+#[test]
+fn origin_without_namespaces_fails() -> anyhow::Result<()> {
+    let toml = cache_from_toml("[[origins]]\nkind = \"fs\"\npath = \"/x\"\n")?;
+    let msg = origin_resolve_error(&toml)?;
+    anyhow::ensure!(
+        msg.contains("cache.origins[0]") && msg.contains("namespaces"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn origin_namespace_zero_fails() -> anyhow::Result<()> {
+    let toml = cache_from_toml("[[origins]]\nkind = \"fs\"\npath = \"/x\"\nnamespaces = [7, 0]\n")?;
+    let msg = origin_resolve_error(&toml)?;
+    anyhow::ensure!(
+        msg.contains("cache.origins[0]") && msg.contains("namespaces"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn origin_duplicate_namespace_fails() -> anyhow::Result<()> {
+    let toml = cache_from_toml(
+        "[[origins]]\nkind = \"fs\"\npath = \"/x\"\nnamespaces = [1]\n\
+         [[origins]]\nkind = \"fs\"\npath = \"/y\"\nnamespaces = [4, 4]\n",
+    )?;
+    let msg = origin_resolve_error(&toml)?;
+    anyhow::ensure!(
+        msg.contains("cache.origins[1]") && msg.contains("duplicate"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn origin_namespaces_resolve() -> anyhow::Result<()> {
+    let toml = cache_from_toml(
+        "[[origins]]\nkind = \"http\"\nurl = \"https://o.example/\"\nnamespaces = [7, 9]\n",
+    )?;
+    let resolved = resolve_cache(&empty_cache_args(), Some(&toml), Path::new("/tmp"))?;
+    let entry = resolved
+        .origins
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no origin resolved"))?;
+    anyhow::ensure!(
+        entry.namespaces
+            == vec![
+                alloy::primitives::U256::from(7),
+                alloy::primitives::U256::from(9)
+            ],
+        "{:?}",
+        entry.namespaces
+    );
+    Ok(())
+}
+
+#[test]
+fn s3_origin_takes_namespaces() -> anyhow::Result<()> {
+    let toml = cache_from_toml(
+        "[[origins]]\nkind = \"s3\"\nbucket = \"my-bucket\"\nregion = \"us-east-1\"\nnamespaces = [3]\n",
+    )?;
+    let resolved = resolve_cache(&empty_cache_args(), Some(&toml), Path::new("/tmp"))?;
+    let entry = resolved
+        .origins
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no origin resolved"))?;
+    anyhow::ensure!(entry.namespaces == vec![alloy::primitives::U256::from(3)]);
+    Ok(())
+}
+
+#[test]
+fn singular_origin_takes_namespaces() -> anyhow::Result<()> {
+    let toml = cache_from_toml("[origin]\nkind = \"fs\"\npath = \"/x\"\nnamespaces = [5]\n")?;
+    let resolved = resolve_cache(&empty_cache_args(), Some(&toml), Path::new("/tmp"))?;
+    let entry = resolved
+        .origins
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no origin resolved"))?;
+    anyhow::ensure!(entry.namespaces == vec![alloy::primitives::U256::from(5)]);
+    let missing = cache_from_toml("[origin]\nkind = \"fs\"\npath = \"/x\"\n")?;
+    let msg = origin_resolve_error(&missing)?;
+    anyhow::ensure!(
+        msg.contains("cache.origin") && msg.contains("namespaces"),
+        "{msg}"
+    );
+    Ok(())
 }

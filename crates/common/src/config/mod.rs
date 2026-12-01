@@ -22,8 +22,8 @@ pub use errors::{ConfigDiagnostics, ConfigNotice, ConfigNoticeLevel};
 pub use resolved::{
     LoadShedPolicyKind, ResolvedBlockchain, ResolvedCache, ResolvedConfig, ResolvedContent,
     ResolvedDht, ResolvedDiscovery, ResolvedDiscoveryPeer, ResolvedIdentity, ResolvedLoadShed,
-    ResolvedNetwork, ResolvedObservability, ResolvedOrigin, ResolvedPayment, ResolvedPaymentChain,
-    ResolvedS3Config, ResolvedS3Credentials, ResolvedSecurity, ResolvedServe,
+    ResolvedNetwork, ResolvedObservability, ResolvedOrigin, ResolvedOriginEntry, ResolvedPayment,
+    ResolvedPaymentChain, ResolvedS3Config, ResolvedS3Credentials, ResolvedSecurity, ResolvedServe,
     ResolvedServeEconomics, ResolvedTinyLfu,
 };
 pub use types::FileConfig;
@@ -2195,7 +2195,7 @@ pub const fn role_derived_pull_through(explicit: Option<bool>, has_origin: bool)
 
 /// Resolve and validate the cache origin section (#437, #284). Collapses
 /// the singular `[cache.origin]` table and the plural `[[cache.origins]]`
-/// array-of-tables into a single canonical [`Vec<ResolvedOrigin>`]:
+/// array-of-tables into a single canonical [`Vec<ResolvedOriginEntry>`]:
 /// absent => `vec![]`, singular => one-element vec, plural => the
 /// resolved vec in operator-supplied order. The two wire forms are
 /// mutually exclusive — setting both at once is an operator mistake
@@ -2215,7 +2215,7 @@ pub const fn role_derived_pull_through(explicit: Option<bool>, has_origin: bool)
 fn resolve_origins_into(
     file: Option<&types::CacheConfig>,
     bag: &mut ConfigDiagnostics,
-) -> Vec<crate::config::ResolvedOrigin> {
+) -> Vec<crate::config::ResolvedOriginEntry> {
     let Some(cache) = file else {
         return Vec::new();
     };
@@ -2300,13 +2300,13 @@ fn origin_identity_key(origin: &crate::config::ResolvedOrigin) -> String {
 /// fallback behaviour, and the engine handles duplicate backends
 /// without misbehaviour.
 fn warn_on_duplicate_origins(
-    origins: &[crate::config::ResolvedOrigin],
+    origins: &[crate::config::ResolvedOriginEntry],
     bag: &mut ConfigDiagnostics,
 ) {
     let mut seen: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(origins.len());
     for (idx, origin) in origins.iter().enumerate() {
-        let key = origin_identity_key(origin);
+        let key = origin_identity_key(&origin.backend);
         if !seen.insert(key.clone()) {
             bag.warn(
                 format!("cache.origins[{idx}]"),
@@ -2325,28 +2325,59 @@ fn warn_on_duplicate_origins(
 /// for HTTP, S3 bucket/region/prefix shape) and reject empty paths or
 /// URLs early so a misconfigured backend surfaces at startup rather
 /// than on the first cache miss.
-fn resolve_origin(cfg: &types::OriginConfig) -> anyhow::Result<crate::config::ResolvedOrigin> {
-    use crate::config::ResolvedOrigin;
-    match cfg {
-        types::OriginConfig::Http { url } => {
+fn resolve_origin(cfg: &types::OriginConfig) -> anyhow::Result<crate::config::ResolvedOriginEntry> {
+    use crate::config::{ResolvedOrigin, ResolvedOriginEntry};
+    let (backend, namespaces) = match cfg {
+        types::OriginConfig::Http { url, namespaces } => {
             anyhow::ensure!(!url.is_empty(), "cache.origin.url must not be empty");
             let parsed =
                 decdn_config_types::parse_origin_url(url).context("invalid cache.origin.url")?;
-            Ok(ResolvedOrigin::Http { url: parsed })
+            (ResolvedOrigin::Http { url: parsed }, namespaces)
         }
-        types::OriginConfig::Fs { path } => {
+        types::OriginConfig::Fs { path, namespaces } => {
             let expanded = expand_tilde(path);
             anyhow::ensure!(
                 !expanded.as_os_str().is_empty(),
                 "cache.origin.path must not be empty"
             );
-            Ok(ResolvedOrigin::Fs { path: expanded })
+            (ResolvedOrigin::Fs { path: expanded }, namespaces)
         }
         types::OriginConfig::S3(s3) => {
+            let namespaces = &s3.namespaces;
             let resolved = resolve_s3_origin(s3.clone())?;
-            Ok(ResolvedOrigin::S3(resolved))
+            (ResolvedOrigin::S3(resolved), namespaces)
         }
+    };
+    Ok(ResolvedOriginEntry {
+        backend,
+        namespaces: resolve_origin_namespaces(namespaces)?,
+    })
+}
+
+/// Validate an origin entry's `namespaces`: non-empty, every id positive,
+/// no id repeated. Namespace `0` is the any-namespace wildcard on a request
+/// and never names an origin root. The caller's context names the entry
+/// (`cache.origin` or `cache.origins[i]`), so the messages name only the field.
+fn resolve_origin_namespaces(raw: &[u64]) -> anyhow::Result<Vec<alloy::primitives::U256>> {
+    anyhow::ensure!(
+        !raw.is_empty(),
+        "namespaces is required and must list at least one namespace id"
+    );
+    let mut seen = std::collections::HashSet::with_capacity(raw.len());
+    for &ns in raw {
+        anyhow::ensure!(
+            ns != 0,
+            "namespaces must not contain 0 (namespace ids are positive)"
+        );
+        anyhow::ensure!(
+            seen.insert(ns),
+            "namespaces lists namespace {ns} twice (duplicate id)"
+        );
     }
+    Ok(raw
+        .iter()
+        .map(|&ns| alloy::primitives::U256::from(ns))
+        .collect())
 }
 
 /// Validate, normalize, and lift an `S3OriginConfig` into the runtime
@@ -2389,6 +2420,7 @@ fn resolve_s3_origin(
         path_style,
         prefix,
         credentials,
+        namespaces: _,
     } = cfg;
 
     validate_s3_bucket_name(&bucket).context("invalid cache.origin.bucket")?;
@@ -3388,7 +3420,7 @@ fn expand_origin(origin: &mut types::OriginConfig, prefix: &str) -> anyhow::Resu
         types::OriginConfig::Http { url, .. } => {
             *url = expand_value(url, &format!("{prefix}.url"))?;
         }
-        types::OriginConfig::Fs { path } => {
+        types::OriginConfig::Fs { path, .. } => {
             let as_str = path.to_string_lossy();
             let expanded = expand_value(&as_str, &format!("{prefix}.path"))?;
             *path = PathBuf::from(expanded);

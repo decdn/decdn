@@ -60,23 +60,23 @@ fn validate_relpath_joins_with_posix_slash() {
 }
 
 #[test]
-fn build_excluder_compiles_pattern() {
-    let g = build_excluder(&["*.log".to_string()]).unwrap();
+fn build_glob_set_compiles_pattern() {
+    let g = build_glob_set(&["*.log".to_string()], "--exclude").unwrap();
     assert!(g.is_match("file.log"));
     assert!(!g.is_match("file.txt"));
 }
 
 #[test]
-fn build_excluder_combines_multiple_patterns() {
-    let g = build_excluder(&["*.log".to_string(), "tmp/*".to_string()]).unwrap();
+fn build_glob_set_combines_multiple_patterns() {
+    let g = build_glob_set(&["*.log".to_string(), "tmp/*".to_string()], "--exclude").unwrap();
     assert!(g.is_match("a.log"));
     assert!(g.is_match("tmp/x"));
     assert!(!g.is_match("src/main.rs"));
 }
 
 #[test]
-fn build_excluder_rejects_invalid_pattern() {
-    let err = build_excluder(&["[".to_string()]).unwrap_err();
+fn build_glob_set_rejects_invalid_pattern() {
+    let err = build_glob_set(&["[".to_string()], "--exclude").unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("invalid --exclude pattern"), "msg was: {msg}");
 }
@@ -112,176 +112,6 @@ fn serialize_canonical_empty_entries() {
         std::str::from_utf8(&bytes).unwrap(),
         "{\"version\":1,\"entries\":[]}"
     );
-}
-
-#[test]
-fn hash_file_at_matches_in_memory_blake3_and_size() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("hello.txt");
-    std::fs::write(&path, b"hello world\n").unwrap();
-    let (hash, size) = hash_file_at(&path).unwrap();
-    assert_eq!(hash, blake3::hash(b"hello world\n"));
-    assert_eq!(size, 12);
-}
-
-#[test]
-fn write_bundle_persists_target_no_temp_leftover() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let target = dir.path().join("bundle.json");
-    write_bundle(&target, b"{\"version\":1,\"entries\":[]}").unwrap();
-    assert_eq!(
-        std::fs::read(&target).unwrap(),
-        b"{\"version\":1,\"entries\":[]}"
-    );
-    let mut entries: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|r| r.unwrap().file_name())
-        .collect();
-    entries.sort();
-    assert_eq!(entries, vec![std::ffi::OsString::from("bundle.json")]);
-}
-
-#[test]
-fn write_bundle_overwrites_existing_target() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let target = dir.path().join("bundle.json");
-    std::fs::write(&target, b"old").unwrap();
-    write_bundle(&target, b"{\"version\":1,\"entries\":[]}").unwrap();
-    assert_eq!(
-        std::fs::read(&target).unwrap(),
-        b"{\"version\":1,\"entries\":[]}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn write_bundle_replaces_symlink_target_does_not_follow() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let decoy = dir.path().join("decoy.txt");
-    std::fs::write(&decoy, b"do not touch").unwrap();
-    let target = dir.path().join("bundle.json");
-    symlink(&decoy, &target).unwrap();
-
-    write_bundle(&target, b"{\"version\":1,\"entries\":[]}").unwrap();
-
-    assert_eq!(
-        std::fs::read(&target).unwrap(),
-        b"{\"version\":1,\"entries\":[]}"
-    );
-    let meta = std::fs::symlink_metadata(&target).unwrap();
-    assert!(
-        meta.file_type().is_file(),
-        "target should be a regular file"
-    );
-    assert_eq!(std::fs::read(&decoy).unwrap(), b"do not touch");
-}
-
-// Collect a canonical-rooted tree and return the set of manifest paths,
-// using the same per-file hasher `origin import` uses.
-fn collect_paths(
-    root: &Path,
-    follow_symlinks: bool,
-    exclude: &[&str],
-) -> anyhow::Result<Vec<String>> {
-    let canonical = std::fs::canonicalize(root)?;
-    let excluder = build_excluder(&exclude.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())?;
-    let out = walk_and_collect(&canonical, follow_symlinks, &excluder, |canon, _rel| {
-        let (h, s) = hash_file_at(canon)?;
-        Ok((b3_hex_str(h), s))
-    })?;
-    Ok(out.entries.into_iter().map(|e| e.path).collect())
-}
-
-#[test]
-fn collect_excludes_matched_files() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(dir.path().join("keep.txt"), b"k").unwrap();
-    std::fs::write(dir.path().join("drop.log"), b"d").unwrap();
-    let paths = collect_paths(dir.path(), false, &["*.log"]).unwrap();
-    assert_eq!(paths, vec!["keep.txt".to_string()]);
-}
-
-#[test]
-fn collect_prunes_recursively_excluded_directory() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("tmp/sub")).unwrap();
-    std::fs::write(dir.path().join("tmp/a.txt"), b"a").unwrap();
-    std::fs::write(dir.path().join("tmp/sub/b.txt"), b"b").unwrap();
-    std::fs::write(dir.path().join("keep.txt"), b"k").unwrap();
-    let paths = collect_paths(dir.path(), false, &["tmp/**"]).unwrap();
-    assert_eq!(paths, vec!["keep.txt".to_string()]);
-}
-
-#[test]
-fn collect_one_level_glob_keeps_deeper_files() {
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("tmp/sub")).unwrap();
-    std::fs::write(dir.path().join("tmp/x.txt"), b"x").unwrap();
-    std::fs::write(dir.path().join("tmp/sub/y.txt"), b"y").unwrap();
-    std::fs::write(dir.path().join("keep.txt"), b"k").unwrap();
-    let mut paths = collect_paths(dir.path(), false, &["tmp/*"]).unwrap();
-    paths.sort();
-    assert_eq!(
-        paths,
-        vec!["keep.txt".to_string(), "tmp/sub/y.txt".to_string()]
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn collect_excluded_dir_with_escaping_symlink_does_not_error() {
-    use std::os::unix::fs::symlink;
-
-    let outside = tempfile::TempDir::new().unwrap();
-    std::fs::write(outside.path().join("secret.txt"), b"s").unwrap();
-
-    let dir = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir(dir.path().join("tmp")).unwrap();
-    std::fs::write(dir.path().join("tmp/inner.txt"), b"i").unwrap();
-    symlink(
-        outside.path().join("secret.txt"),
-        dir.path().join("tmp/escape"),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("keep.txt"), b"k").unwrap();
-
-    let paths = collect_paths(dir.path(), true, &["tmp/**"]).unwrap();
-    assert_eq!(paths, vec!["keep.txt".to_string()]);
-}
-
-#[cfg(unix)]
-#[test]
-fn collect_non_excluded_escaping_symlink_errors() {
-    use std::os::unix::fs::symlink;
-
-    let outside = tempfile::TempDir::new().unwrap();
-    std::fs::write(outside.path().join("secret.txt"), b"s").unwrap();
-
-    let dir = tempfile::TempDir::new().unwrap();
-    symlink(outside.path().join("secret.txt"), dir.path().join("escape")).unwrap();
-
-    let err = collect_paths(dir.path(), true, &[]).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("outside root"), "msg was: {msg}");
-}
-
-#[cfg(unix)]
-#[test]
-fn collect_excluded_symlinked_dir_does_not_error() {
-    use std::os::unix::fs::symlink;
-
-    let outside = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir(outside.path().join("payload")).unwrap();
-    std::fs::write(outside.path().join("payload/secret.txt"), b"s").unwrap();
-
-    let dir = tempfile::TempDir::new().unwrap();
-    symlink(outside.path().join("payload"), dir.path().join("tmp")).unwrap();
-    std::fs::write(dir.path().join("keep.txt"), b"k").unwrap();
-
-    let paths = collect_paths(dir.path(), true, &["tmp/**"]).unwrap();
-    assert_eq!(paths, vec!["keep.txt".to_string()]);
 }
 
 /// A manifest this writer emits parses as one, with every hash and size it

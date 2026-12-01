@@ -1,26 +1,27 @@
 //! [`CacheEngine::size_proof`]: every source the engine builds a proof from,
 //! and the refusal of a size that the blob does not have; and
-//! [`CacheEngine::origin_presence`], the origin's `{H}.sizeproof` read that
-//! answers presence and keeps the proof.
+//! [`CacheEngine::origin_presence`], the read of an origin root's `.meta`
+//! header that answers presence and keeps the proof.
 
 use super::*;
 use crate::CHUNK_GROUP_BYTES;
 use crate::error::OriginPullError;
-use crate::origin::FilesystemOrigin;
+use crate::origin::{FilesystemOrigin, OriginRangeFetch, OriginRangeRequest};
+use crate::test_util::{meta_object, object_prefix, object_range, root, roots};
 use std::sync::atomic::AtomicUsize;
 
-/// What a [`ProofReads`] origin answers to every `{H}.sizeproof` read.
+/// What a [`ProofReads`] origin answers to every `.meta` read.
 #[derive(Debug, Clone)]
 enum ProofAnswer {
     /// No object: the origin does not hold the blob.
     Missing,
     /// A transport fault.
     Down,
-    /// This `{H}.sizeproof` object.
+    /// This `.meta` object.
     Object(Bytes),
 }
 
-/// An origin that answers every `{H}.sizeproof` read with `answer`, after
+/// An origin that answers every `.meta` prefix read with `answer`, after
 /// `delay`. It counts the reads.
 #[derive(Debug)]
 struct ProofReads {
@@ -48,9 +49,10 @@ impl ProofReads {
 }
 
 impl Origin for ProofReads {
-    fn fetch_size_proof(
+    fn read_prefix(
         &self,
-        _hash: Hash,
+        _key: &str,
+        max: u64,
     ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let answer = self.answer.clone();
@@ -64,7 +66,21 @@ impl Origin for ProofReads {
                 ProofAnswer::Down => {
                     Err(OriginPullError::Transient(anyhow::anyhow!("origin down")))
                 }
-                ProofAnswer::Object(object) => Ok(Some(object)),
+                ProofAnswer::Object(object) => Ok(Some(object_prefix(&object, max))),
+            }
+        })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        let answer = self.answer.clone();
+        Box::pin(async move {
+            match answer {
+                ProofAnswer::Object(object) => object_range(&object, req),
+                ProofAnswer::Missing | ProofAnswer::Down => Ok(OriginRangeFetch::NotFound),
             }
         })
     }
@@ -74,31 +90,30 @@ impl Origin for ProofReads {
     }
 }
 
-/// The `{H}.sizeproof` object `decdn origin import` writes for `data`.
-fn size_proof_object(data: &[u8]) -> anyhow::Result<Bytes> {
-    let size = u64::try_from(data.len())?;
-    Ok(Bytes::from(
-        decdn_bao_range::encode_outboard(data, size)?.size_proof_object(),
-    ))
+/// The `.meta` object `decdn origin index` writes for `data`.
+fn size_proof_answer(data: &[u8]) -> anyhow::Result<Bytes> {
+    Ok(meta_object(data, &["blob"])?.bytes)
 }
 
 /// An engine over the one origin `origin`.
 async fn engine_over(origin: Arc<ProofReads>) -> anyhow::Result<(CacheEngine, tempfile::TempDir)> {
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin as Arc<dyn Origin>], 64).await?;
+    let engine = CacheEngine::open(tmp.path(), vec![root(origin)], 64).await?;
     Ok((engine, tmp))
 }
 
-/// A verifying `{H}.sizeproof` makes the blob present at the size it states,
+/// A verifying `.meta` header makes the blob present at the size it states,
 /// and keeps the proof, so `size_proof` of that size reads no origin.
 #[tokio::test]
 async fn a_verifying_size_proof_is_present_and_kept() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
     anyhow::ensure!(origin.reads() == 1);
     anyhow::ensure!(engine.kept_size_proof(hash).map(|(s, _)| s) == Some(size));
     anyhow::ensure!(engine.size_proof(hash, size).await.is_some());
@@ -110,43 +125,45 @@ async fn a_verifying_size_proof_is_present_and_kept() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The fs origin answers presence from the `{H}.sizeproof` that
-/// `decdn origin import` writes.
+/// The fs origin answers presence from the `.meta` that `decdn origin index`
+/// writes.
 #[tokio::test]
-async fn an_fs_origin_is_present_from_its_size_proof() -> anyhow::Result<()> {
+async fn an_fs_origin_is_present_from_its_meta() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let (hash, _dir, origin) = seeded_fs_origin(&data, true).await?;
     let tmp = tempfile::tempdir()?;
     let engine = CacheEngine::open(tmp.path(), vec![origin], 64).await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
 
     let (bare, _bare_dir, bare_origin) = seeded_fs_origin(&data, false).await?;
     let bare_tmp = tempfile::tempdir()?;
     let bare_engine = CacheEngine::open(bare_tmp.path(), vec![bare_origin], 64).await?;
     anyhow::ensure!(
-        bare_engine.origin_presence(bare).await == OriginPresence::Absent,
-        "data with no size proof is not present"
+        bare_engine.origin_presence(bare, ANY_NAMESPACE).await == OriginPresence::Absent,
+        "data with no `.meta` is not present"
     );
     Ok(())
 }
 
-/// No `{H}.sizeproof` anywhere, or no origin at all, is `Absent`, and the
+/// No `.meta` anywhere, or no origin at all, is `Absent`, and the
 /// absence is memoised.
 #[tokio::test]
 async fn no_size_proof_is_absent_and_memoised() -> anyhow::Result<()> {
     let hash = Hash::new(b"absent");
     let origin = ProofReads::new(ProofAnswer::Missing);
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Absent);
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Absent);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Absent);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Absent);
     anyhow::ensure!(origin.reads() == 1, "the memo answers the repeat");
     anyhow::ensure!(engine.size_proof(hash, 9000).await.is_none());
     anyhow::ensure!(origin.reads() == 1, "size_proof takes the memoised absence");
 
     let tmp = tempfile::tempdir()?;
     let bare = CacheEngine::open(tmp.path(), vec![], 64).await?;
-    anyhow::ensure!(bare.origin_presence(hash).await == OriginPresence::Absent);
+    anyhow::ensure!(bare.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Absent);
     Ok(())
 }
 
@@ -157,7 +174,7 @@ async fn an_adapter_error_is_a_fault() -> anyhow::Result<()> {
     let hash = Hash::new(b"outage");
     let origin = ProofReads::new(ProofAnswer::Down);
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Fault);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Fault);
     anyhow::ensure!(origin.reads() == 1, "the size proof read is not retried");
     anyhow::ensure!(engine.size_proof(hash, 9000).await.is_none());
     anyhow::ensure!(origin.reads() == 1, "the fault is memoised");
@@ -172,18 +189,20 @@ async fn a_size_proof_outage_falls_through_to_the_next_origin() -> anyhow::Resul
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
     let down = ProofReads::new(ProofAnswer::Down);
-    let good = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let good = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let tmp = tempfile::tempdir()?;
     let engine = CacheEngine::open(
         tmp.path(),
-        vec![
+        roots([
             Arc::clone(&down) as Arc<dyn Origin>,
             Arc::clone(&good) as Arc<dyn Origin>,
-        ],
+        ]),
         64,
     )
     .await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
     anyhow::ensure!(
         down.reads() == 1,
         "the outage is read once: {}",
@@ -200,7 +219,7 @@ async fn a_size_proof_outage_is_a_transient_fault() -> anyhow::Result<()> {
     let origin = ProofReads::new(ProofAnswer::Down);
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     let probe = engine
-        .probe_origin_chain(hash, Duration::from_secs(30))
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(30), false)
         .await;
     anyhow::ensure!(probe.presence == OriginPresence::Fault, "{probe:?}");
     anyhow::ensure!(probe.transient, "an outage stays transient: {probe:?}");
@@ -224,7 +243,7 @@ async fn one_strike_engine(
     let tmp = tempfile::tempdir()?;
     let engine = CacheEngine::open_full(
         tmp.path(),
-        origins,
+        roots(origins),
         64,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -250,7 +269,7 @@ async fn a_later_origin_cut_off_by_the_walk_ceiling_is_not_charged() -> anyhow::
     let hash = Hash::new(&data);
     let slow_down = ProofReads::slow(ProofAnswer::Down, Duration::from_millis(60));
     let slow_good = ProofReads::slow(
-        ProofAnswer::Object(size_proof_object(&data)?),
+        ProofAnswer::Object(size_proof_answer(&data)?),
         Duration::from_millis(400),
     );
     let (engine, _tmp) = one_strike_engine(vec![
@@ -259,7 +278,7 @@ async fn a_later_origin_cut_off_by_the_walk_ceiling_is_not_charged() -> anyhow::
     ])
     .await?;
     let probe = engine
-        .probe_origin_chain(hash, Duration::from_millis(100))
+        .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_millis(100), false)
         .await;
     anyhow::ensure!(probe.presence == OriginPresence::Fault, "{probe:?}");
     anyhow::ensure!(probe.transient, "{probe:?}");
@@ -278,18 +297,19 @@ async fn a_later_origin_cut_off_by_the_walk_ceiling_is_not_charged() -> anyhow::
     Ok(())
 }
 
-/// A `{H}.sizeproof` that does not verify — a corrupt proof, a wrong stated
-/// size, or an object too short to parse — is a non-transient `Fault`, never
+/// A `.meta` header that does not verify (a corrupt proof, a wrong stated
+/// size, or an object too short to parse) is a non-transient `Fault`, never
 /// a presence.
 #[tokio::test]
 async fn a_size_proof_that_does_not_verify_is_a_permanent_fault() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let good = size_proof_object(&data)?;
+    let good = size_proof_answer(&data)?;
+    // The proof starts after the 8-byte size and the 2-byte proof length.
     let mut corrupt = good.to_vec();
-    if let Some(last) = corrupt.last_mut() {
-        *last ^= 0xff;
+    if let Some(first_proof_byte) = corrupt.get_mut(10) {
+        *first_proof_byte ^= 0xff;
     }
     let mut wrong_size = good.to_vec();
     wrong_size
@@ -300,7 +320,7 @@ async fn a_size_proof_that_does_not_verify_is_a_permanent_fault() -> anyhow::Res
         let origin = ProofReads::new(ProofAnswer::Object(Bytes::from(object)));
         let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
         let probe = engine
-            .probe_origin_chain(hash, Duration::from_secs(5))
+            .probe_origin_chain(hash, ANY_NAMESPACE, Duration::from_secs(5), false)
             .await;
         anyhow::ensure!(probe.presence == OriginPresence::Fault, "{probe:?}");
         anyhow::ensure!(!probe.transient, "a broken object is no transient fault");
@@ -308,10 +328,10 @@ async fn a_size_proof_that_does_not_verify_is_a_permanent_fault() -> anyhow::Res
             probe
                 .cause
                 .as_deref()
-                .is_some_and(|c| c.contains("decdn origin import")),
+                .is_some_and(|c| c.contains("decdn origin index")),
             "{probe:?}"
         );
-        anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Fault);
+        anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Fault);
         anyhow::ensure!(engine.kept_size_proof(hash).is_none());
     }
     Ok(())
@@ -324,15 +344,17 @@ async fn a_verifying_proof_wins_over_a_fault() -> anyhow::Result<()> {
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
     let down = ProofReads::new(ProofAnswer::Down);
-    let good = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let good = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let tmp = tempfile::tempdir()?;
     let engine = CacheEngine::open(
         tmp.path(),
-        vec![down as Arc<dyn Origin>, good as Arc<dyn Origin>],
+        roots([down as Arc<dyn Origin>, good as Arc<dyn Origin>]),
         64,
     )
     .await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
     Ok(())
 }
 
@@ -342,10 +364,12 @@ async fn a_present_answer_is_memoised() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     for _ in 0..3 {
-        anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
+        anyhow::ensure!(
+            engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+        );
     }
     anyhow::ensure!(origin.reads() == 1);
     Ok(())
@@ -358,13 +382,13 @@ async fn concurrent_cold_calls_read_the_origin_once() -> anyhow::Result<()> {
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
     let origin = ProofReads::slow(
-        ProofAnswer::Object(size_proof_object(&data)?),
+        ProofAnswer::Object(size_proof_answer(&data)?),
         Duration::from_millis(100),
     );
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     let (a, b, c) = tokio::join!(
-        engine.origin_presence(hash),
-        engine.origin_presence(hash),
+        engine.origin_presence(hash, ANY_NAMESPACE),
+        engine.origin_presence(hash, ANY_NAMESPACE),
         engine.size_proof(hash, size),
     );
     anyhow::ensure!(a == OriginPresence::Present(size));
@@ -379,10 +403,10 @@ async fn concurrent_cold_calls_read_the_origin_once() -> anyhow::Result<()> {
 async fn a_refused_hash_reads_no_origin() -> anyhow::Result<()> {
     let data = blob();
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
     engine.set_chain_deny_tags([decdn_protocol::deny_tag(hash.as_bytes())].into());
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Absent);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Absent);
     anyhow::ensure!(origin.reads() == 0);
     Ok(())
 }
@@ -393,7 +417,7 @@ async fn a_walk_past_the_ceiling_is_a_fault() -> anyhow::Result<()> {
     let data = blob();
     let hash = Hash::new(&data);
     let origin = ProofReads::slow(
-        ProofAnswer::Object(size_proof_object(&data)?),
+        ProofAnswer::Object(size_proof_answer(&data)?),
         Duration::from_millis(400),
     );
     let (engine, _tmp) = one_strike_engine(vec![Arc::clone(&origin) as Arc<dyn Origin>]).await?;
@@ -401,8 +425,8 @@ async fn a_walk_past_the_ceiling_is_a_fault() -> anyhow::Result<()> {
         timeout: Duration::from_millis(20),
         ..OriginProbePolicy::default()
     });
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Fault);
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Fault);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Fault);
+    anyhow::ensure!(engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Fault);
     anyhow::ensure!(origin.reads() == 1, "the fault is memoised");
     anyhow::ensure!(
         breaker_state(&engine, 0) == Some(crate::circuit_breaker::BreakerState::Open),
@@ -412,16 +436,23 @@ async fn a_walk_past_the_ceiling_is_a_fault() -> anyhow::Result<()> {
 }
 
 /// The kept proof answers `size_proof` while the presence memo stands; once
-/// the size-proof memo drops it, `size_proof` reads the origin again.
+/// the size-proof memo drops it, `size_proof` takes it from the root's
+/// memoised `.meta` header, and reads the origin again once that is gone too.
 #[tokio::test]
 async fn a_dropped_proof_is_read_again() -> anyhow::Result<()> {
     let data = blob();
     let size = u64::try_from(data.len())?;
     let hash = Hash::new(&data);
-    let origin = ProofReads::new(ProofAnswer::Object(size_proof_object(&data)?));
+    let origin = ProofReads::new(ProofAnswer::Object(size_proof_answer(&data)?));
     let (engine, _tmp) = engine_over(Arc::clone(&origin)).await?;
-    anyhow::ensure!(engine.origin_presence(hash).await == OriginPresence::Present(size));
+    anyhow::ensure!(
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size)
+    );
     engine.inner.size_proofs.remove(&hash);
+    anyhow::ensure!(engine.size_proof(hash, size).await.is_some());
+    anyhow::ensure!(origin.reads() == 1, "the header memo keeps the proof");
+    engine.inner.size_proofs.remove(&hash);
+    engine.root_memo_lock().forget(|_| true);
     anyhow::ensure!(engine.size_proof(hash, size).await.is_some());
     anyhow::ensure!(origin.reads() == 2);
     Ok(())
@@ -460,25 +491,22 @@ fn blob() -> Vec<u8> {
         .collect()
 }
 
-/// A filesystem origin seeded as `decdn origin import` seeds it, with or
-/// without the `{H}.sizeproof` sibling.
+/// A filesystem origin holding `data` at `blob.bin`, indexed as
+/// `decdn origin index` indexes it when `with_meta`, else with no `.meta`.
 async fn seeded_fs_origin(
     data: &[u8],
-    with_proof: bool,
-) -> anyhow::Result<(Hash, tempfile::TempDir, Arc<dyn Origin>)> {
+    with_meta: bool,
+) -> anyhow::Result<(Hash, tempfile::TempDir, OriginRoot)> {
     let dir = tempfile::tempdir()?;
-    let size = u64::try_from(data.len())?;
-    let eo = decdn_bao_range::encode_outboard(data, size)?;
-    let shard = dir.path().join(eo.shard());
-    std::fs::create_dir_all(&shard)?;
-    std::fs::write(shard.join(&eo.hash_hex), data)?;
-    std::fs::write(shard.join(eo.obao4_name()), &eo.outboard)?;
-    if with_proof {
-        std::fs::write(shard.join(eo.size_proof_name()), eo.size_proof_object())?;
+    std::fs::write(dir.path().join("blob.bin"), data)?;
+    let object = meta_object(data, &["blob.bin"])?;
+    if with_meta {
+        let path = dir.path().join(&object.key);
+        std::fs::create_dir_all(path.parent().ok_or_else(|| anyhow::anyhow!("no parent"))?)?;
+        std::fs::write(path, &object.bytes)?;
     }
-    let hash = Hash::new(data);
     let origin = Arc::new(FilesystemOrigin::new(dir.path()).await?) as Arc<dyn Origin>;
-    Ok((hash, dir, origin))
+    Ok((object.hash, dir, root(origin)))
 }
 
 /// The names of the size proof tags the store keeps for `hash`, each with
@@ -663,7 +691,7 @@ async fn a_proof_for_an_unheld_blob_stays_in_memory() -> anyhow::Result<()> {
 }
 
 /// Releasing a held blob for eviction drops its proof from memory and from
-/// the store. A later lookup reads the origin's `{H}.sizeproof` again, and
+/// the store. A later lookup reads the origin's `.meta` again, and
 /// writes no tag for the blob the store no longer tracks, so nothing keeps
 /// the released blob's content alive.
 #[tokio::test]
@@ -712,18 +740,53 @@ async fn evicting_the_empty_blob_keeps_other_proofs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A rescan that lists an object with no `{H}.sizeproof` does not advertise
-/// it, and counts it: the listing proves the data exists, so the publish is
-/// broken, not absent.
+/// An origin that lists `hash` but answers every read as missing: a `.meta`
+/// removed between the listing and the read.
+#[derive(Debug)]
+struct ListedButGone {
+    hash: Hash,
+}
+
+impl Origin for ListedButGone {
+    fn read_prefix(
+        &self,
+        _key: &str,
+        _max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        Box::pin(async { Ok(OriginRangeFetch::NotFound) })
+    }
+
+    fn enumerate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
+        let hash = self.hash;
+        Box::pin(async move { Ok(vec![hash]) })
+    }
+
+    fn kind(&self) -> OriginKind {
+        OriginKind::Filesystem
+    }
+}
+
+/// A rescan that lists a `.meta` gone by the time it is read does not
+/// advertise it, and counts it.
 #[tokio::test]
-async fn a_listed_object_without_a_size_proof_is_counted() -> anyhow::Result<()> {
-    let data = blob();
-    let (hash, _dir, origin) = seeded_fs_origin(&data, false).await?;
+async fn a_listed_meta_gone_when_read_is_counted() -> anyhow::Result<()> {
+    let hash = Hash::new(blob());
+    let origin = Arc::new(ListedButGone { hash }) as Arc<dyn Origin>;
     let tmp = tempfile::tempdir()?;
     let metrics = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![origin],
+        vec![root(origin)],
         64,
         PinnedHashes::empty(),
         RetryPolicy::default(),
@@ -739,17 +802,17 @@ async fn a_listed_object_without_a_size_proof_is_counted() -> anyhow::Result<()>
     Ok(())
 }
 
-/// A pin can name a hash no origin holds, so a pinned-only hash with no size
-/// proof is absent, not a broken publish: it is not counted.
+/// A pin can name a hash no origin holds, so a pinned-only hash with no
+/// `.meta` is absent, not a removed one: it is not counted.
 #[tokio::test]
-async fn a_pinned_only_hash_without_a_size_proof_is_not_counted() -> anyhow::Result<()> {
+async fn a_pinned_only_hash_without_a_meta_is_not_counted() -> anyhow::Result<()> {
     let hash = Hash::new(b"pinned-elsewhere");
     let origin = ProofReads::new(ProofAnswer::Missing);
     let tmp = tempfile::tempdir()?;
     let metrics = Arc::new(CacheMetrics::default());
     let engine = CacheEngine::open_full(
         tmp.path(),
-        vec![origin as Arc<dyn Origin>],
+        vec![root(origin)],
         64,
         PinnedHashes::new([from_store_hash(hash)].into_iter().collect()),
         RetryPolicy::default(),

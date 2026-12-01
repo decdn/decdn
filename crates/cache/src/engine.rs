@@ -32,8 +32,11 @@ use crate::error::{CacheError, CacheResult};
 use crate::fill_session::{FillClaim, FillRegistry, FillSession};
 use crate::flights::Flights;
 use crate::metrics::CacheMetrics;
-use crate::origin::{Origin, OriginKind, OutboardFetch};
-use crate::origin_probe::{OriginProbeMemo, OriginProbePolicy, Presence};
+use crate::origin::{
+    ANY_NAMESPACE, NamespaceId, Origin, OriginKind, OriginRangeFetch, OriginRangeRequest,
+    OriginRoot,
+};
+use crate::origin_probe::{MemoAnswer, OriginProbeMemo, OriginProbePolicy, Presence};
 use crate::origin_range::{
     MAX_CONCURRENT_RANGE_PULLS, OriginRangeCursor, OriginRangeWire, OriginReadBudget,
     RANGE_PULL_PERMIT_WARN_AFTER, guarded_origin_read,
@@ -118,10 +121,48 @@ struct RescanResolution {
     /// Faulted candidates that kept an entry from the previous index. Always
     /// `<= faults`, hence the same width.
     carried: u64,
-    /// Listed candidates that every origin answered with no `{H}.sizeproof`.
-    /// The listing proves the data object exists, so the publish is broken:
-    /// the object lacks the proof `decdn origin import` writes.
+    /// Listed candidates whose `.meta` every root answered as missing: the
+    /// object was removed between the listing and the read.
     unpublished: u64,
+}
+
+/// One origin root's `.meta` header for a hash: parsed, with its size proof
+/// verified against the hash.
+#[derive(Debug)]
+struct RootMeta {
+    /// The header: size, size proof and sources.
+    header: decdn_bao_range::MetaHeader,
+    /// Where the outboard starts in the `.meta` object.
+    header_len: u64,
+    /// The `.meta` object's key.
+    key: String,
+}
+
+/// What one origin root answered for a hash's `.meta` object.
+#[derive(Debug, Clone)]
+enum RootRead {
+    /// The root holds a `.meta` that parses and whose proof verifies.
+    Present(Arc<RootMeta>),
+    /// The root holds no `.meta` for the hash.
+    Absent,
+    /// The read failed, or the object does not parse or verify, or a range
+    /// read of the root failed after a present answer.
+    Fault {
+        /// Whether a later read might answer: a retry-eligible error.
+        transient: bool,
+        /// The error, with its cause chain.
+        cause: String,
+    },
+}
+
+impl MemoAnswer for RootRead {
+    fn class(&self) -> Presence {
+        match self {
+            Self::Present(meta) => Presence::Present(meta.header.size),
+            Self::Absent => Presence::Absent,
+            Self::Fault { .. } => Presence::Fault,
+        }
+    }
 }
 
 /// One hash an origin rescan resolves.
@@ -170,18 +211,19 @@ pub struct OriginHeldReport {
 /// one onto the memoised `crate::origin_probe::Presence`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginPresence {
-    /// A configured origin holds the blob: its `{H}.sizeproof` proves the
-    /// total byte size it carries.
+    /// A configured origin root holds the blob: its `.meta` header's size
+    /// proof proves the total byte size it carries.
     Present(u64),
-    /// No configured origin holds the blob: every origin answered that it
-    /// has no `{H}.sizeproof`, or no origin is configured at all (a node with
+    /// No origin root the walk tried holds the blob: every one answered that
+    /// it has no `.meta`, or no root serves the namespace at all (a node with
     /// nothing configured genuinely holds nothing; that is not a transient
     /// condition).
     Absent,
     /// The walk could not get an authoritative answer: a transport error, a
-    /// permanent fault (an HTTP 403, a symlink escape, an object over its
-    /// cap), a `{H}.sizeproof` that does not verify, an open circuit breaker,
-    /// or the walk overran `cache.origin_probe_timeout_ms`. Distinct from `Absent` on purpose — a
+    /// permanent fault (an HTTP 403, a symlink escape), a `.meta` that does
+    /// not parse or verify, a range read that failed after a present answer,
+    /// an open circuit breaker, or the walk overran
+    /// `cache.origin_probe_timeout_ms`. Distinct from `Absent` on purpose: a
     /// caller that would otherwise sign an authoritative `NotFound` must not
     /// do so on a fault.
     Fault,
@@ -209,19 +251,19 @@ pub struct CacheEngine {
 #[derive(Debug)]
 struct Inner {
     store: FsStore,
-    /// Ordered list of origin backends consulted on cache misses
-    /// (#284). Empty vec => no origin configured: every origin presence
-    /// read answers `Absent`. A single-element vec is the single-origin
-    /// case. Entries are tried in operator-supplied order; the next entry
-    /// is consulted on `NotFound`, a permanent error, or retry-budget
-    /// exhaustion.
-    origins: Vec<Arc<dyn Origin>>,
+    /// Ordered list of origin roots consulted on cache misses (#284), each
+    /// with the namespaces it serves. Empty vec => no origin configured:
+    /// every origin presence read answers `Absent`. A miss in a namespace
+    /// tries, in operator-supplied order, the roots that list it (every root
+    /// for [`ANY_NAMESPACE`]); the next root is consulted on `NotFound`, a
+    /// permanent error, or retry-budget exhaustion.
+    origins: Vec<OriginRoot>,
     /// Per-origin circuit-breakers (#963), parallel to `origins` by
-    /// index. `breakers[i]` fronts every ranged-object read of
-    /// `origins[i]` ([`CacheEngine::read_guard`]). A sustained outage on
-    /// one backend fast-fails its reads without burning retry/backoff,
-    /// while the chain still advances to the next backend. Always the same
-    /// length as `origins` (built together in `open_full`).
+    /// index. `breakers[i]` fronts every read of `origins[i]`
+    /// ([`CacheEngine::read_guard`]). A sustained outage on one backend
+    /// fast-fails its reads without burning retry/backoff, while the chain
+    /// still advances to the next root. Always the same length as `origins`
+    /// (built together in `open_full`).
     breakers: Vec<Arc<OriginBreaker>>,
     max_blob_bytes: u64,
     /// Per-hash recency for eviction ordering: the instant of the last access,
@@ -303,15 +345,23 @@ struct Inner {
     /// collapses any number of triggers into a single rerun, which is all a
     /// rerun can be worth — the next pass re-derives everything from scratch.
     rescan_slot: AtomicU8,
-    /// Live-origin presence memo (#1130 pt3). The `origin_held` index only
-    /// covers fs enumeration ∪ pins — http/s3 do not list, so a non-pinned
-    /// bucket object is absent from it. [`CacheEngine::origin_presence`] reads
-    /// each origin's `{H}.sizeproof` for such hashes and memoises the answer
-    /// here (positive AND negative AND fault) under the `cache.origin_probe_*`
-    /// TTLs, so a probe flood costs at most one origin round-trip per hash per
-    /// TTL window rather than one per probe. Restart-configured; swapped in
-    /// wholesale by [`CacheEngine::set_origin_probe_config`] at bring-up.
-    origin_probe_memo: Mutex<OriginProbeMemo>,
+    /// Live-origin presence memo (#1130 pt3), keyed by hash and namespace.
+    /// The `origin_held` index only covers fs enumeration ∪ pins (http/s3 do
+    /// not list), so a non-pinned bucket object is absent from it.
+    /// [`CacheEngine::origin_presence`] reads each routed root's `.meta`
+    /// header for such hashes and memoises the answer here (positive AND
+    /// negative AND fault) under the `cache.origin_probe_*` TTLs, so a probe
+    /// flood costs at most one origin round-trip per key per TTL window
+    /// rather than one per probe. Restart-configured; swapped in wholesale by
+    /// [`CacheEngine::set_origin_probe_config`] at bring-up.
+    origin_probe_memo: Mutex<OriginProbeMemo<(Hash, NamespaceId)>>,
+    /// Each origin root's answer for a hash's `.meta`, keyed by hash and root
+    /// index, under the same policy as `origin_probe_memo`. A present answer
+    /// keeps the parsed header, so a range open after a presence answer reads
+    /// no `.meta` prefix again, and walks in several namespaces read a root
+    /// once. A range read that fails after a present answer replaces the
+    /// root's entry with a fault ([`CacheEngine::origin_range_wire`]).
+    root_meta_memo: Mutex<OriginProbeMemo<(Hash, usize), RootRead>>,
     /// Hashes this node refuses to serve, announce, or acquire because the
     /// operator's own `[content] denied_hashes` names them, and which a later
     /// config reload can UN-refuse (ADR 011 § Local Denylist). The governance
@@ -494,8 +544,8 @@ struct Inner {
     /// (#2065); each holds a permit for its whole span and `O(window + outboard)`
     /// bytes, so the bound caps their sum.
     own_origin_range_pulls: Arc<tokio::sync::Semaphore>,
-    /// Origin `{H}.obao4` outboards already read, keyed by hash, tagged with
-    /// the serving origin, and bounded by bytes. Every
+    /// Origin outboards already read from behind a `.meta` header, keyed by
+    /// hash, tagged with the serving root, and bounded by bytes. Every
     /// [`CacheEngine::origin_range_wire`] draw reads it and fills it. Each
     /// [`OriginRangeWire`] holds a handle and evicts the copy it used when the
     /// range fails bao verification.
@@ -1453,6 +1503,44 @@ enum GatedOutboard {
     WrongLength,
 }
 
+/// One root's answer to a range open over the sources of its `.meta`.
+enum SourceOpen {
+    /// A source served the first window at the right length, and its first
+    /// chunk group verifies against `H`.
+    Opened(OriginRangeCursor),
+    /// No source opened the range.
+    Failed {
+        /// The last source fault, or that no source exists. `None` when every
+        /// source that answered served a first window that cannot verify.
+        err: Option<CacheError>,
+        /// Whether a source served a first window of the wrong length or one
+        /// whose first chunk group fails verification against `H`.
+        wrong: bool,
+    },
+}
+
+/// Why the first window of `cursor` cannot verify against `H` for a
+/// `blob_size`-byte blob, or `None` when its first chunk group verifies.
+fn first_window_fault(cursor: &OriginRangeCursor, blob_size: u64) -> Option<&'static str> {
+    if cursor.first_is_wrong_length() {
+        Some("the source served a wrong-length first window")
+    } else if !cursor.first_window_verifies(blob_size) {
+        Some(
+            "the first chunk group fails bao verification: the source changed since it was indexed",
+        )
+    } else {
+        None
+    }
+}
+
+/// The origin fault for a range of `hash` no root could open, saying `why`.
+fn no_range(hash: Hash, why: &str) -> CacheError {
+    CacheError::OriginError {
+        hash,
+        source: anyhow::anyhow!("no origin root serves a range of {hash}: {why}"),
+    }
+}
+
 impl CacheEngine {
     /// Open or create the store at `cache_dir`. `max_blob_mb` caps the size
     /// of any single blob pulled from the origin. Oversize payloads typically
@@ -1462,7 +1550,7 @@ impl CacheEngine {
     /// that exceed the cap without self-enforcement.
     pub async fn open(
         cache_dir: &Path,
-        origins: Vec<Arc<dyn Origin>>,
+        origins: Vec<OriginRoot>,
         max_blob_mb: u64,
     ) -> CacheResult<Self> {
         Self::open_with_pinned(cache_dir, origins, max_blob_mb, PinnedHashes::empty()).await
@@ -1479,7 +1567,7 @@ impl CacheEngine {
     /// `cache.gc_interval_sec` through that path.
     pub async fn open_with_pinned(
         cache_dir: &Path,
-        origins: Vec<Arc<dyn Origin>>,
+        origins: Vec<OriginRoot>,
         max_blob_mb: u64,
         pinned: PinnedHashes,
     ) -> CacheResult<Self> {
@@ -1517,7 +1605,7 @@ impl CacheEngine {
     #[allow(clippy::too_many_arguments)]
     pub async fn open_full(
         cache_dir: &Path,
-        origins: Vec<Arc<dyn Origin>>,
+        origins: Vec<OriginRoot>,
         max_blob_mb: u64,
         pinned: PinnedHashes,
         retry_policy: RetryPolicy,
@@ -1547,7 +1635,7 @@ impl CacheEngine {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one field per engine part
     pub async fn open_full_with_clock(
         cache_dir: &Path,
-        origins: Vec<Arc<dyn Origin>>,
+        origins: Vec<OriginRoot>,
         max_blob_mb: u64,
         pinned: PinnedHashes,
         retry_policy: RetryPolicy,
@@ -1674,6 +1762,7 @@ impl CacheEngine {
                 origin_held: ArcSwap::from(Arc::new(OriginHeldIndex::default())),
                 rescan_slot: AtomicU8::new(RESCAN_IDLE),
                 origin_probe_memo: Mutex::new(OriginProbeMemo::default()),
+                root_meta_memo: Mutex::new(OriginProbeMemo::default()),
                 denied: ArcSwap::from(Arc::new(HashSet::new())),
                 chain_denied: ArcSwap::from(Arc::new(HashSet::new())),
                 evicted: MonotoneHashSet::new(evicted),
@@ -1907,13 +1996,14 @@ impl CacheEngine {
     /// serve path and DHT-announce can advertise them. The set is the union of
     ///
     /// - every enumerable origin's [`Origin::enumerate`] listing (the local
-    ///   filesystem walks its sharded tree; HTTP/S3 enumerate to nothing), and
+    ///   filesystem walks its `.decdn` tree; HTTP/S3 enumerate to nothing), and
     /// - operator `pinned_hashes` the origin chain actually has (the remote
     ///   discovery path — HTTP has no listing, S3's is deliberately not walked,
     ///   so the pin list is their advertisement set),
     ///
     /// each mapped to its total byte size and filtered through [`Self::refuses`]
-    /// so denied/blacklisted content is never advertised. Rebuilt wholesale and
+    /// so denied/blacklisted content is never advertised. The walk tries every
+    /// root, as a miss in [`ANY_NAMESPACE`] does. Rebuilt wholesale and
     /// swapped atomically (like `pinned`): a concurrent reader sees the old or
     /// the new map, never a partial one.
     ///
@@ -1939,14 +2029,15 @@ impl CacheEngine {
     /// `decdn_cache_origin_enumerate_failures_total` and rides the same
     /// snapshot.
     ///
-    /// Every adapter reserves [`Origin::fetch_size_proof`]'s `Ok(None)` for an
+    /// Every adapter reserves [`Origin::read_prefix`]'s `Ok(None)` for an
     /// authoritative absence (a genuine 404): an HTTP or S3 5xx/408/429
     /// surfaces as a transient fault and carries forward, a permission decline
-    /// as a permanent one — so no outage is dropped here as an absence.
+    /// as a permanent one, so no outage is dropped here as an absence.
     ///
-    /// **Cost:** one `{H}.sizeproof` read per deduped candidate — every listed
-    /// entry and every pin, including the ones that resolve absent and never
-    /// enter the index. Each object is a few KiB at most. Runs off the hot path
+    /// **Cost:** one `.meta` prefix read per root per deduped candidate, up
+    /// to the first root that holds it: every listed entry and every pin,
+    /// including the ones that resolve absent and never enter the index. Each
+    /// read is at most [`decdn_bao_range::MAX_META_HEADER_BYTES`]. Runs off the hot path
     /// at the configured rescan cadence (startup / interval / reload), never
     /// per request.
     ///
@@ -2055,7 +2146,8 @@ impl CacheEngine {
 
     /// Count and log what one rescan could not resolve: probe faults (of
     /// which `carried` kept an older entry), failed listings, and listed
-    /// objects with no `{H}.sizeproof`. `count` is the size of the new index.
+    /// `.meta` objects gone by the time they were read. `count` is the size
+    /// of the new index.
     fn report_rescan(
         &self,
         count: usize,
@@ -2078,8 +2170,9 @@ impl CacheEngine {
         if unpublished > 0 {
             tracing::warn!(
                 unpublished,
-                "rescan_origins: listed origin objects have no `{{H}}.sizeproof`, so the node \
-                 neither advertises nor serves them; run `decdn origin import` for each"
+                "rescan_origins: listed `.meta` objects were gone when the rescan read them, \
+                 so the node neither advertises nor serves them; run `decdn origin index` \
+                 if they should be served"
             );
         }
         if faults > 0 {
@@ -2119,7 +2212,7 @@ impl CacheEngine {
     async fn rescan_candidates(&self) -> (Vec<RescanCandidate>, u64) {
         let mut candidates: Vec<RescanCandidate> = Vec::new();
         let mut enumerate_failures = 0u64;
-        for origin in &self.inner.origins {
+        for OriginRoot { origin, .. } in &self.inner.origins {
             match origin.enumerate().await {
                 Ok(hashes) => candidates.extend(
                     hashes
@@ -2154,12 +2247,13 @@ impl CacheEngine {
     /// Resolve each candidate against the origin chain for
     /// [`Self::rescan_origins`], deduping so a hash is probed once.
     ///
-    /// One `{H}.sizeproof` read per deduped candidate, through
+    /// One `.meta` read per root per deduped candidate, through
     /// [`Self::probe_origin_chain`].
     ///
-    /// The presence memo and the kept size-proof memo are deliberately
-    /// bypassed: an enumeration is as large as the origin's listing, and both
-    /// memos are bounded maps that evict a live entry once full, so walking a
+    /// The presence memo, the per-root header memo and the kept size-proof
+    /// memo are deliberately bypassed: an enumeration is as large as the
+    /// origin's listing, and the memos are bounded maps that evict a live
+    /// entry once full, so walking a
     /// rescan through them would push out the serve path's warm answers. The
     /// store walk in the DHT seed does go through the presence memo, because it
     /// asks the same question the serve gate asks about the same hashes
@@ -2188,20 +2282,22 @@ impl CacheEngine {
             if self.refuses(hash) || !seen.insert(hash) {
                 continue;
             }
-            let probe = self.probe_origin_chain(hash, RESCAN_PROBE_TIMEOUT).await;
+            let probe = self
+                .probe_origin_chain(hash, ANY_NAMESPACE, RESCAN_PROBE_TIMEOUT, false)
+                .await;
             match probe.presence {
                 OriginPresence::Present(size) => {
                     out.held.insert(hash, size);
                 }
                 // A pin can name a hash the origin does not hold. A listing
-                // proves the data object exists, so a listed hash with no size
-                // proof is a broken publish.
+                // names a `.meta` that existed, so a listed hash that reads
+                // absent was removed in between.
                 OriginPresence::Absent => {
                     if listed {
                         out.unpublished = out.unpublished.saturating_add(1);
                         tracing::debug!(
                             %hash,
-                            "rescan_origins: listed object has no `{{H}}.sizeproof`"
+                            "rescan_origins: listed `.meta` was gone when read"
                         );
                     }
                 }
@@ -2272,95 +2368,117 @@ impl CacheEngine {
         self.inner.origin_held.load().held.get(&hash).copied()
     }
 
-    /// Walk the origin chain for `hash`, distinguishing a genuine negative from
-    /// a backend fault, with no memo read or write.
+    /// Walk the origin roots that serve `ns` for `hash`, distinguishing a
+    /// genuine negative from a backend fault. With `memo`, each root's answer
+    /// is read from and written to the per-root header memo; without it, the
+    /// walk reads every root live and writes nothing.
     ///
-    /// Each origin is asked for its `{H}.sizeproof` object
-    /// ([`Origin::fetch_size_proof`]). The object states the blob's size
-    /// beside its proof ([`decdn_bao_range::parse_size_proof_object`]), and
-    /// the proof is verified against `hash` at that size.
+    /// Each root is asked for the header of its `.meta` object
+    /// ([`Self::live_root_read`]): one prefix read of at most
+    /// [`decdn_bao_range::MAX_META_HEADER_BYTES`]. The header states the
+    /// blob's size beside its proof, and the proof is verified against
+    /// `hash` at that size.
     ///
-    /// - ANY origin serving an object that verifies is `Present(size)` — the
-    ///   first such answer wins, in chain order;
-    /// - failing that, ANY origin answering `Err(_)` (a transport error, a
-    ///   permanent fault or an open breaker), or serving an object that does
+    /// - ANY root serving a header that parses and verifies is
+    ///   `Present(size)`: the first such answer wins, in root order;
+    /// - failing that, ANY root answering `Err(_)` (a transport error, a
+    ///   permanent fault or an open breaker), or serving a `.meta` that does
     ///   not parse or verify, or the whole walk overrunning `timeout`, is
     ///   `Fault`;
-    /// - only when every configured origin answered `Ok(None)` — or no origin
-    ///   is configured at all, a node that genuinely holds nothing — is the
-    ///   answer `Absent`. This is deliberately the lowest-precedence outcome:
-    ///   if at least one origin is unreachable and none confirmed the object,
-    ///   the honest answer is "unknown", never an authoritative `NotFound`.
+    /// - only when every routed root answered `Ok(None)`, or no root serves
+    ///   `ns` at all (a node that genuinely holds nothing), is the answer
+    ///   `Absent`. This is deliberately the lowest-precedence outcome: if at
+    ///   least one root is unreachable and none confirmed the object, the
+    ///   honest answer is "unknown", never an authoritative `NotFound`.
     ///
-    /// One `timeout` covers the whole chain rather than resetting per origin,
-    /// so a chain of slow origins cannot add up past the caller's budget.
-    /// Each read runs once under its origin's circuit breaker, with no retry
+    /// One `timeout` covers the whole walk rather than resetting per root,
+    /// so a chain of slow roots cannot add up past the caller's budget.
+    /// Each read runs once under its root's circuit breaker, with no retry
     /// ([`Self::presence_guard`]): a fault fails fast and leaves the time to
-    /// the next origin. Only the first origin's overrun counts against its
-    /// breaker; a later origin had only the time the earlier ones left. A walk
-    /// that overruns keeps the cause an earlier origin gave.
+    /// the next root. Only the first root read live counts its overrun
+    /// against its breaker; a later root had only the time the earlier ones
+    /// left. A walk that overruns keeps the cause an earlier root gave.
     ///
     /// A `Fault` also says whether it is worth waiting out
-    /// ([`ChainProbe::transient`]): `true` when at least one origin failed with
+    /// ([`ChainProbe::transient`]): `true` when at least one root failed with
     /// a retry-eligible error, or the walk hit its ceiling. A `Fault` built only
-    /// from [`crate::OriginPullError::Permanent`] or a broken object — a symlink
-    /// escape, a permission denied, an HTTP 4xx, a proof that does not verify
-    /// — will still be there on the next pass and the one after, so a caller
-    /// that would otherwise hold state open on the strength of "this might
-    /// come back" must not. It also carries the walk's first operator-actionable
-    /// per-origin error ([`ChainProbe::cause`]) for the caller's log.
+    /// from [`crate::OriginPullError::Permanent`] or a broken object (a symlink
+    /// escape, a permission denied, an HTTP 4xx, a header that does not parse
+    /// or verify) will still be there on the next pass and the one after, so a
+    /// caller that would otherwise hold state open on the strength of "this
+    /// might come back" must not. It also carries the walk's first
+    /// operator-actionable per-root error ([`ChainProbe::cause`]) for the
+    /// caller's log.
     ///
     /// Reads no data object and no outboard.
-    async fn probe_origin_chain(&self, hash: Hash, timeout: Duration) -> ChainProbe {
-        // One deadline for the whole chain. The first origin has the whole
-        // budget, so its overrun counts against its breaker. A later origin
-        // gets only what the earlier ones left, so its overrun does not.
+    async fn probe_origin_chain(
+        &self,
+        hash: Hash,
+        ns: NamespaceId,
+        timeout: Duration,
+        memo: bool,
+    ) -> ChainProbe {
+        // One deadline for the whole walk. The first live read has the whole
+        // budget, so its overrun counts against its breaker. A later one gets
+        // only what the earlier ones left, so its overrun does not.
         let at = tokio::time::Instant::now() + timeout;
         let mut cause = None;
         let mut kept_permanent_cause = false;
         let mut any_transient = false;
-        for (ix, origin) in self.inner.origins.iter().enumerate() {
-            let deadline = Deadline {
-                at,
-                charge: ix == 0,
+        let mut live_reads = 0usize;
+        for (ix, root) in self.inner.origins.iter().enumerate() {
+            if !root.routes(&ns) {
+                continue;
+            }
+            let origin = &root.origin;
+            let memoised = if memo {
+                self.memoised_root(hash, ix)
+            } else {
+                None
             };
-            let read = self
-                .presence_guard(ix)
-                .run(hash, Some(deadline), || origin.fetch_size_proof(hash))
-                .await;
-            let (fault, transient) = match read {
-                Ok(Some(object)) => match verified_size_proof(hash, &object) {
-                    Some((size, proof)) => {
-                        return ChainProbe {
-                            presence: OriginPresence::Present(size),
-                            transient: false,
-                            cause: None,
-                            proof: Some(proof),
-                        };
+            let read = if let Some(read) = memoised {
+                read
+            } else {
+                let deadline = Deadline {
+                    at,
+                    charge: live_reads == 0,
+                };
+                live_reads = live_reads.saturating_add(1);
+                match self.live_root_read(hash, ix, origin, deadline).await {
+                    Ok(read) => {
+                        if memo {
+                            self.root_memo_lock()
+                                .insert((hash, ix), read.clone(), Instant::now());
+                        }
+                        read
                     }
-                    None => (
-                        "its `{H}.sizeproof` does not verify against the hash; re-run \
-                         `decdn origin import` for the object"
-                            .to_owned(),
-                        false,
-                    ),
-                },
-                Ok(None) => continue,
-                Err(ReadFailure::Origin(e)) => (format!("{e:#}"), e.is_transient()),
-                // A ceiling the origin overran says nothing about whether it
-                // would answer given longer, so it is the waitable kind. The
-                // walk ends here, and an earlier origin's cause stands.
-                Err(ReadFailure::Deadline { last }) => {
-                    any_transient = true;
-                    if cause.is_none() {
-                        let last = last.map_or_else(String::new, |e| format!(" ({e})"));
-                        cause = Some(format!(
-                            "{:?} origin: the origin chain walk overran {timeout:?}{last}",
-                            origin.kind()
-                        ));
+                    // A ceiling the root overran says nothing about whether it
+                    // would answer given longer, so it is the waitable kind.
+                    // The walk ends here, and an earlier root's cause stands.
+                    Err(last) => {
+                        any_transient = true;
+                        if cause.is_none() {
+                            let last = last.map_or_else(String::new, |e| format!(" ({e})"));
+                            cause = Some(format!(
+                                "{:?} origin: the origin chain walk overran {timeout:?}{last}",
+                                origin.kind()
+                            ));
+                        }
+                        break;
                     }
-                    break;
                 }
+            };
+            let (fault, transient) = match read {
+                RootRead::Present(meta) => {
+                    return ChainProbe {
+                        presence: OriginPresence::Present(meta.header.size),
+                        transient: false,
+                        cause: None,
+                        proof: Some(meta.header.size_proof.clone()),
+                    };
+                }
+                RootRead::Absent => continue,
+                RootRead::Fault { transient, cause } => (cause, transient),
             };
             tracing::debug!(
                 %hash,
@@ -2394,32 +2512,160 @@ impl CacheEngine {
         }
     }
 
-    /// Whether a configured origin holds `hash`, and its proven size,
-    /// distinguishing a genuine negative from a backend fault (#1766).
+    /// Read the `.meta` header of `hash` from the root at `ix` once, under
+    /// its circuit breaker with no retry, within `deadline`.
+    ///
+    /// `Ok(Absent)` for no object; `Ok(Present)` for a header that parses and
+    /// whose size proof verifies against `hash`; `Ok(Fault)` for a read error
+    /// or a header that does not parse or verify. `Err(last)` when the read
+    /// overran `deadline`, with the last attempt's error.
+    async fn live_root_read(
+        &self,
+        hash: Hash,
+        ix: usize,
+        origin: &Arc<dyn Origin>,
+        deadline: Deadline,
+    ) -> Result<RootRead, Option<String>> {
+        let key = decdn_bao_range::meta_key(&hash.to_hex());
+        let max = u64::try_from(decdn_bao_range::MAX_META_HEADER_BYTES).unwrap_or(u64::MAX);
+        let read = self
+            .presence_guard(ix)
+            .run(hash, Some(deadline), || origin.read_prefix(&key, max))
+            .await;
+        match read {
+            Ok(None) => Ok(RootRead::Absent),
+            Ok(Some(prefix)) => Ok(match parse_root_meta(hash, key, &prefix) {
+                Ok(meta) => RootRead::Present(Arc::new(meta)),
+                Err(cause) => RootRead::Fault {
+                    transient: false,
+                    cause,
+                },
+            }),
+            Err(ReadFailure::Origin(e)) => Ok(RootRead::Fault {
+                transient: e.is_transient(),
+                cause: format!("{e:#}"),
+            }),
+            Err(ReadFailure::Deadline { last }) => Err(last),
+        }
+    }
+
+    /// The memoised answer of the root at `ix` for `hash`, or `None` to read
+    /// it live.
+    fn memoised_root(&self, hash: Hash, ix: usize) -> Option<RootRead> {
+        self.root_memo_lock().get((hash, ix), Instant::now())
+    }
+
+    /// Lock the per-root header memo, recovering a poisoned mutex as
+    /// [`Self::probe_memo_lock`] does.
+    fn root_memo_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, OriginProbeMemo<(Hash, usize), RootRead>> {
+        self.inner
+            .root_meta_memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The `.meta` header of `hash` at the root `ix`, for a range open: the
+    /// memoised `Present` or `Absent`, or one live read under the probe
+    /// timeout. A memoised `Fault` reads live too, so a fill already running
+    /// tries the root again, and the fault stays memoised for the presence
+    /// walk; any other live answer is memoised. A live read that overruns is
+    /// a transient fault.
+    async fn root_meta_for_range(
+        &self,
+        hash: Hash,
+        ix: usize,
+        origin: &Arc<dyn Origin>,
+    ) -> RootRead {
+        let memoised = self.memoised_root(hash, ix);
+        if let Some(read @ (RootRead::Present(_) | RootRead::Absent)) = memoised {
+            return read;
+        }
+        let timeout = self.probe_memo_lock().timeout();
+        let deadline = Deadline {
+            at: tokio::time::Instant::now() + timeout,
+            charge: true,
+        };
+        let read = match self.live_root_read(hash, ix, origin, deadline).await {
+            Ok(read) => read,
+            Err(last) => RootRead::Fault {
+                transient: true,
+                cause: format!(
+                    "the `.meta` read overran {timeout:?}{}",
+                    last.map_or_else(String::new, |e| format!(" ({e})"))
+                ),
+            },
+        };
+        if memoised.is_none() {
+            self.root_memo_lock()
+                .insert((hash, ix), read.clone(), Instant::now());
+        }
+        read
+    }
+
+    /// The namespaces this node's origin roots serve: the union of every
+    /// root's list, sorted and deduplicated.
+    #[must_use]
+    pub fn origin_namespaces(&self) -> Vec<NamespaceId> {
+        let mut out: Vec<NamespaceId> = self
+            .inner
+            .origins
+            .iter()
+            .flat_map(|root| root.namespaces.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Each namespace of [`Self::origin_namespaces`] in which
+    /// [`Self::origin_presence`] answers `Present` for `hash`, in order.
+    /// Walks share the per-root header memo, so each root is read at most
+    /// once.
+    pub async fn origin_namespaces_holding(&self, hash: Hash) -> Vec<NamespaceId> {
+        let mut out = Vec::new();
+        for ns in self.origin_namespaces() {
+            if matches!(
+                self.origin_presence(hash, ns).await,
+                OriginPresence::Present(_)
+            ) {
+                out.push(ns);
+            }
+        }
+        out
+    }
+
+    /// Whether an origin root that serves `ns` holds `hash`, and its proven
+    /// size, distinguishing a genuine negative from a backend fault (#1766).
     /// Callers must NOT treat a fault as an authoritative absence.
     ///
-    /// The `origin_held` index covers fs enumeration ∪ pins only — http/s3 do
-    /// not list — so this is the answer for a non-pinned bucket object.
+    /// A non-zero `ns` walks only the roots whose namespaces list it;
+    /// [`ANY_NAMESPACE`] walks every root.
+    ///
+    /// The `origin_held` index covers fs enumeration ∪ pins only (http/s3 do
+    /// not list), so this is the answer for a non-pinned bucket object.
     /// Callers consult [`Self::origin_held_size`] first (zero I/O) and fall
     /// back here on its miss.
     ///
-    /// The answer is the origin's `{H}.sizeproof` object, which states the
-    /// size beside its proof: the live walk reads at most one such object per
-    /// origin and nothing else — no data object, no outboard. A verified proof
-    /// is kept in the engine's size-proof memo, so [`Self::size_proof`] then
-    /// answers that size with no further origin read. A refused hash
+    /// The answer is each root's `.meta` header, which states the size beside
+    /// its proof: the live walk reads at most one header prefix per root and
+    /// nothing else (no data object, no outboard). A verified proof is kept
+    /// in the engine's size-proof memo, so [`Self::size_proof`] then answers
+    /// that size with no further origin read. A refused hash
     /// ([`Self::refuses`]) is `Absent` with no read.
     ///
     /// A memo hit returns with no I/O. On a miss one live walk runs per hash
-    /// at a time — a concurrent caller waits for it and takes its memoised
-    /// answer — under a `cache.origin_probe_timeout_ms` ceiling, and this
-    /// layer decides what to remember:
+    /// at a time (a concurrent caller waits for it and takes its memoised
+    /// answer) under a `cache.origin_probe_timeout_ms` ceiling. Each root's
+    /// answer is memoised per `(hash, root)` too, so a walk in another
+    /// namespace reads no root twice. This layer decides what to remember:
     ///
     /// - `Present(size)` is memoised under the positive TTL;
-    /// - `Fault` — a transport error, an object that does not parse or
-    ///   verify, or the walk overrunning its ceiling — is memoised under the
-    ///   fault TTL (#1789 item 6). The memo is keyed per hash, so this bounds
-    ///   repeat reads OF THE SAME HASH to one live walk per fault TTL — the
+    /// - `Fault` (a transport error, a header that does not parse or verify,
+    ///   or the walk overrunning its ceiling) is memoised under the fault TTL
+    ///   (#1789 item 6). The memo is keyed per hash, so this bounds repeat
+    ///   reads OF THE SAME HASH to one live walk per fault TTL: the
     ///   common shape when a client retries a request against a failing
     ///   origin. It does not bound namespace-wide load: during an outage, N
     ///   distinct hashes still cost N live walks per window. The TTL is graded
@@ -2428,46 +2674,55 @@ impl CacheEngine {
     ///   is not re-read as often as an absence, eager enough that a recovered
     ///   origin is noticed soon — a memoised fault costs client-visible
     ///   availability for as long as it stands.
-    /// - `Absent` — every configured origin answered `Ok(None)`, or none is
-    ///   configured at all (a node with nothing configured genuinely holds
-    ///   nothing, which is not transient) — is memoised under the short
-    ///   negative TTL. Every adapter reserves `Ok(None)` for an authoritative
-    ///   absence (a genuine 404) — an outage or a permission decline is an
-    ///   `Err`, which reaches the `Fault` arm instead — so this arm never
-    ///   caches a 5xx as an absence.
+    /// - `Absent` (every routed root answered `Ok(None)`, or none serves the
+    ///   namespace: a node with nothing configured genuinely holds nothing,
+    ///   which is not transient) is memoised under the short negative TTL.
+    ///   Every adapter reserves `Ok(None)` for an authoritative absence (a
+    ///   genuine 404): an outage or a permission decline is an `Err`, which
+    ///   reaches the `Fault` arm instead, so this arm never caches a 5xx as
+    ///   an absence.
     ///
-    /// A ranged read that faults after a `Present` answer (a missing or
-    /// broken `{H}.obao4` or `{H}`) replaces the memoised `Present` with
-    /// `Fault` ([`Self::origin_range_wire`]), so a broken publish costs one
-    /// refused stream per fault TTL, not one per open.
+    /// A ranged read that faults after a `Present` answer (an outboard cut
+    /// short, a missing or stale source) marks the root's header memo
+    /// `Fault` and drops the memoised presence answers of the hash
+    /// ([`Self::origin_range_wire`]), so the next walk answers `Fault` from
+    /// that root with no read, and a broken publish costs one refused stream
+    /// per fault TTL, not one per open.
     ///
-    /// Each origin's read runs once under its circuit breaker, inside the
-    /// ceiling. Only the first origin's overrun counts against its breaker.
-    pub async fn origin_presence(&self, hash: Hash) -> OriginPresence {
-        self.origin_presence_with_proof(hash, false).await
+    /// Each root's read runs once under its circuit breaker, inside the
+    /// ceiling. Only the first live read's overrun counts against its breaker.
+    pub async fn origin_presence(&self, hash: Hash, ns: NamespaceId) -> OriginPresence {
+        self.origin_presence_with_proof(hash, ns, false).await
     }
 
     /// [`Self::origin_presence`]. With `need_proof`, a memoised `Present`
     /// whose proof the size-proof memo no longer keeps runs the live walk
     /// again, so the caller finds the proof kept on return.
-    async fn origin_presence_with_proof(&self, hash: Hash, need_proof: bool) -> OriginPresence {
+    async fn origin_presence_with_proof(
+        &self,
+        hash: Hash,
+        ns: NamespaceId,
+        need_proof: bool,
+    ) -> OriginPresence {
         if self.refuses(hash) {
             return OriginPresence::Absent;
         }
-        if let Some(presence) = self.memoised_presence(hash, need_proof) {
+        if let Some(presence) = self.memoised_presence(hash, ns, need_proof) {
             return presence;
         }
         // One live walk per hash: a concurrent caller waits here, then finds
         // the walk's answer in the memo.
         let flight = self.presence_flight(hash);
         let _walking = flight.lock().await;
-        if let Some(presence) = self.memoised_presence(hash, need_proof) {
+        if let Some(presence) = self.memoised_presence(hash, ns, need_proof) {
             return presence;
         }
         let now = Instant::now();
         let timeout = self.probe_memo_lock().timeout();
-        // Live walk off the memo lock (never hold it across the await).
-        let probe = self.probe_origin_chain(hash, timeout).await;
+        // Live walk off the memo lock (never hold it across the await). A
+        // root's memoised `Present` carries its proof, so the walk reads the
+        // header memo even when the caller needs the proof.
+        let probe = self.probe_origin_chain(hash, ns, timeout, true).await;
         let presence = probe.presence;
         if let (OriginPresence::Present(size), Some(proof)) = (presence, probe.proof) {
             // Into the memo before the presence answer, so a caller that sees
@@ -2493,19 +2748,25 @@ impl CacheEngine {
                 fault_ttl_secs = self.probe_memo_lock().fault_ttl().as_secs(),
                 transient = probe.transient,
                 cause = probe.cause.as_deref().unwrap_or("unknown"),
-                "origin presence read faulted; memoising the fault — serves for this hash \
+                "origin presence read faulted; memoising the fault: serves for this hash \
                  answer InternalError and opens answer not-held until it expires"
             );
         }
-        self.probe_memo_lock().insert(hash, memo_presence, now);
+        self.probe_memo_lock()
+            .insert((hash, ns), memo_presence, now);
         presence
     }
 
-    /// The memoised presence of `hash`, or `None` to run the live walk: no
-    /// live memo entry, or (with `need_proof`) a `Present` whose proof the
-    /// size-proof memo no longer keeps.
-    fn memoised_presence(&self, hash: Hash, need_proof: bool) -> Option<OriginPresence> {
-        let presence = self.probe_memo_lock().get(hash, Instant::now())?;
+    /// The memoised presence of `hash` in `ns`, or `None` to run the live
+    /// walk: no live memo entry, or (with `need_proof`) a `Present` whose
+    /// proof the size-proof memo no longer keeps.
+    fn memoised_presence(
+        &self,
+        hash: Hash,
+        ns: NamespaceId,
+        need_proof: bool,
+    ) -> Option<OriginPresence> {
+        let presence = self.probe_memo_lock().get((hash, ns), Instant::now())?;
         if need_proof
             && let Presence::Present(size) = presence
             && self
@@ -2529,7 +2790,7 @@ impl CacheEngine {
     /// panicking (the anti-panic policy) — a poisoned memo only means a prior
     /// holder panicked mid-update, and a best-effort existence cache is safe to
     /// keep using.
-    fn probe_memo_lock(&self) -> std::sync::MutexGuard<'_, OriginProbeMemo> {
+    fn probe_memo_lock(&self) -> std::sync::MutexGuard<'_, OriginProbeMemo<(Hash, NamespaceId)>> {
         self.inner
             .origin_probe_memo
             .lock()
@@ -2538,10 +2799,12 @@ impl CacheEngine {
 
     /// Install the live-origin-probe configuration at runtime bring-up (#1130
     /// pt3). `cache.*` is restart-required, so this is called once from the
-    /// runtime wiring and swaps the memo wholesale (dropping any warm entries),
-    /// so the value need not thread through every test constructor.
+    /// runtime wiring and swaps the presence memo and the per-root header
+    /// memo wholesale (dropping any warm entries), so the value need not
+    /// thread through every test constructor.
     pub fn set_origin_probe_config(&self, policy: OriginProbePolicy) {
         *self.probe_memo_lock() = OriginProbeMemo::new(policy);
+        *self.root_memo_lock() = OriginProbeMemo::new(policy);
     }
 
     /// Swap in the live *local* denied set from `[content] denied_hashes` (ADR
@@ -3236,7 +3499,12 @@ impl CacheEngine {
             u64::try_from(inst.elapsed().as_micros()).unwrap_or(u64::MAX)
         });
 
-        let origin_kinds = self.inner.origins.iter().map(|o| o.kind()).collect();
+        let origin_kinds = self
+            .inner
+            .origins
+            .iter()
+            .map(|root| root.origin.kind())
+            .collect();
 
         Ok(EvictionPreview {
             size_bytes,
@@ -3449,8 +3717,8 @@ impl CacheEngine {
         }
     }
 
-    /// Set the time budget for each origin read of the range-pull path — one
-    /// `{H}.obao4` fetch or one data window (ADR 037). Called once by the
+    /// Set the time budget for each origin read of the range-pull path: one
+    /// outboard fetch or one data window (ADR 037). Called once by the
     /// runtime at bring-up, from `cache.node_pull_stall_window_sec` and
     /// `cache.node_pull_min_throughput_bps`. A read of `len` bytes gets
     /// `head_start + len / min_bps`, so the budget scales with the read and
@@ -3516,12 +3784,13 @@ impl CacheEngine {
     }
 
     /// [`Self::fetch_gated_outboard`] under `hash`'s flight lock: a concurrent
-    /// draw that already cached this origin's copy answers from the cache.
+    /// draw that already cached this root's copy answers from the cache.
     async fn flighted_outboard(
         &self,
         origin_ix: usize,
         origin: &Arc<dyn Origin>,
         hash: Hash,
+        meta: &RootMeta,
         expected_len: u64,
     ) -> CacheResult<GatedOutboard> {
         let flight = self.outboard_flight(hash);
@@ -3529,30 +3798,39 @@ impl CacheEngine {
         match self.inner.outboards.get(hash, expected_len) {
             Some(c) if c.origin_ix == origin_ix => Ok(GatedOutboard::Found(c.bytes)),
             _ => {
-                self.fetch_gated_outboard(origin_ix, origin, hash, expected_len)
+                self.fetch_gated_outboard(origin_ix, origin, hash, meta, expected_len)
                     .await
             }
         }
     }
 
-    /// Read `hash`'s outboard from the origin at `origin_ix` under the read
-    /// budget and gate it on `expected_len`. A copy of that exact length is
-    /// cached, tagged with `origin_ix`. Meters every outboard byte the origin
-    /// sends as `pull_through_bytes`, before the gate, because that egress is
-    /// paid either way. Logs an origin fault or timeout at `warn`.
+    /// Read `hash`'s outboard from behind the `.meta` header `meta` of the
+    /// root at `origin_ix`, under the read budget, and gate it on
+    /// `expected_len`. A copy of that exact length is cached, tagged with
+    /// `origin_ix`. An empty outboard (a blob of one chunk group) needs no
+    /// read. Meters every outboard byte the origin sends as
+    /// `pull_through_bytes`, before the gate, because that egress is paid
+    /// either way. Logs an origin fault or timeout at `warn`.
     ///
     /// # Errors
     ///
-    /// [`CacheError::OriginError`] for an origin fault or a read past the
-    /// budget.
+    /// [`CacheError::OriginError`] for an origin fault (a `.meta` cut short
+    /// of its outboard among them) or a read past the budget.
     async fn fetch_gated_outboard(
         &self,
         origin_ix: usize,
         origin: &Arc<dyn Origin>,
         hash: Hash,
+        meta: &RootMeta,
         expected_len: u64,
     ) -> CacheResult<GatedOutboard> {
-        let outboard_max = expected_len.saturating_add(64);
+        if expected_len == 0 {
+            return Ok(GatedOutboard::Found(Bytes::new()));
+        }
+        let req = OriginRangeRequest {
+            fetch_start: meta.header_len,
+            fetch_end: meta.header_len.saturating_add(expected_len),
+        };
         let fetched = guarded_origin_read(
             &self.read_guard(origin_ix),
             self.origin_read_budget(),
@@ -3560,12 +3838,12 @@ impl CacheEngine {
             hash,
             "outboard fetch",
             self.inner.metrics.as_deref(),
-            || origin.fetch_outboard(hash, outboard_max),
+            || origin.read_range(&meta.key, req),
         )
         .await;
         let ob = match fetched {
-            Ok(OutboardFetch::Found(ob)) => ob,
-            Ok(OutboardFetch::NotFound) => return Ok(GatedOutboard::Declined),
+            Ok(OriginRangeFetch::Ranged { data }) => data,
+            Ok(OriginRangeFetch::NotFound) => return Ok(GatedOutboard::Declined),
             Err(e) => {
                 tracing::warn!(
                     %hash,
@@ -3580,9 +3858,9 @@ impl CacheEngine {
             m.pull_through_bytes
                 .inc_by(u64::try_from(ob.len()).unwrap_or(u64::MAX));
         }
-        // Exact-length gate. A wrong-length `{H}.obao4` (a truncated upload, an
-        // HTML error body under the cap) can never verify against `H`, and a
-        // broken origin here must not shadow a healthy later one.
+        // Exact-length gate. A wrong-length outboard (an origin that ignores
+        // `Range`) can never verify against `H`, and a broken root here must
+        // not shadow a healthy later one.
         if u64::try_from(ob.len()).unwrap_or(u64::MAX) != expected_len {
             tracing::warn!(
                 %hash,
@@ -3744,19 +4022,24 @@ impl CacheEngine {
     }
 
     /// Stream the header-less interleaved bao **wire** (ADR 038) for
-    /// `aligned`'s span out of the configured origins, verified against the
-    /// root `H` — the raw-fetch half of a range pull WITHOUT the import (the
-    /// node's [`crate::CacheStore`] sink admits, fed by
+    /// `aligned`'s span out of the origin roots that serve `ns`, verified
+    /// against the root `H`: the raw-fetch half of a range pull WITHOUT the
+    /// import (the node's [`crate::CacheStore`] sink admits, fed by
     /// `decdn_client::BlobSource`).
     ///
-    /// Each origin serves both halves of its own attempt: the outboard and the
-    /// data. The origin whose outboard is cached goes first and reuses that copy,
-    /// so a draw reads no outboard from the origin while the hash stays cached.
-    /// Every other origin, in chain order, reads its own outboard through the
-    /// exact-length gate and caches it. The first origin that serves the first
-    /// window wins; a per-origin decline or transport fault advances the chain.
-    /// Each origin read runs under [`Self::set_origin_read_budget`]'s budget. A
-    /// verify fault evicts the copy the draw used, so the next draw reads the
+    /// Each root serves both halves of its own attempt: the outboard behind
+    /// its `.meta` header and the data at one of the source paths the header
+    /// names. A root's header comes from the per-root memo a presence walk
+    /// filled, or one prefix read. The root whose outboard is cached goes
+    /// first and reuses that copy, so a draw reads no outboard from the
+    /// origin while the hash stays cached. Every other routed root, in order,
+    /// reads its own outboard through the exact-length gate and caches it.
+    /// The data comes from the first source whose first window the origin
+    /// serves; later windows of the draw read the same path. A missing source
+    /// advances to the next source, and a root with no source left, a
+    /// decline or a transport fault advances to the next root. Each origin
+    /// read runs under [`Self::set_origin_read_budget`]'s budget. A verify
+    /// fault evicts the copy the draw used, so the next draw reads the
     /// outboard again. The wire is produced
     /// window by window ([`crate::RANGE_PULL_WINDOW_BYTES`]) by a background
     /// encode that holds a permit from the engine-wide pool of
@@ -3773,45 +4056,53 @@ impl CacheEngine {
     ///
     /// # Errors
     ///
-    /// - [`CacheError::VerifyFailed`] — no origin opened the range, and an origin
-    ///   served a wrong-length outboard or a wrong-length first window; neither
-    ///   can verify against `H`.
-    /// - [`CacheError::OriginError`] — no origin opened the range: at least one
-    ///   failed with a transport fault or a timeout (the last such fault), or
-    ///   every origin is missing the outboard or the data.
+    /// - [`CacheError::VerifyFailed`]: no root opened the range, and a root
+    ///   served a wrong-length outboard, a wrong-length first window or a
+    ///   first window whose first chunk group fails verification, or its
+    ///   header states another size; none can verify against `H`.
+    /// - [`CacheError::OriginError`]: no root opened the range: at least one
+    ///   failed with a transport fault or a timeout, or its `.meta` does not
+    ///   parse or verify (the last such fault), or every routed root is
+    ///   missing the `.meta`, the outboard or every source.
     pub async fn origin_range_wire(
         &self,
         hash: Hash,
+        ns: NamespaceId,
         aligned: &AlignedRange,
     ) -> CacheResult<OriginRangeWire> {
         let permit = self.range_pull_permit().await?;
-        let wire = match self.open_range_cursor(hash, aligned).await {
-            Ok(cursor) => {
-                OriginRangeWire::spawn(cursor, aligned, permit, self.inner.outboards.clone())
+        let (ix, cursor) = match self.open_range_cursor(hash, ns, aligned).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.memoise_range_fault(hash, None, &e);
+                return Err(e);
             }
-            Err(e) => Err(e),
         };
-        match wire {
+        match OriginRangeWire::spawn(cursor, aligned, permit, self.inner.outboards.clone()) {
             Ok(wire) => {
                 let engine = self.clone();
-                Ok(wire.on_fault(move |fault| engine.memoise_range_fault(hash, fault)))
+                Ok(wire.on_fault(move |fault| engine.memoise_range_fault(hash, Some(ix), fault)))
             }
             Err(e) => {
-                self.memoise_range_fault(hash, &e);
+                self.memoise_range_fault(hash, Some(ix), &e);
                 Err(e)
             }
         }
     }
 
-    /// Remember a fault that a ranged read of `hash` found in the origin's
-    /// objects after a `Present` presence answer: a missing or broken
-    /// `{H}.obao4` or `{H}`, an origin that ignores `Range`, or a read that
-    /// failed past its retries. The presence memo then holds `Fault` for the
-    /// fault TTL ([`Self::origin_presence`]), so a later open refuses at open
-    /// and pulls through from a peer instead of answering `ok: true` and
-    /// refusing after the payer's first proof. A [`CacheError::Internal`] is
-    /// this process's fault, not the origin's, and changes nothing.
-    fn memoise_range_fault(&self, hash: Hash, fault: &CacheError) {
+    /// Remember a fault that a ranged read of `hash` found in an origin
+    /// root's objects after a `Present` presence answer: an outboard cut
+    /// short, a missing or stale source, an origin that ignores `Range`, or a
+    /// read that failed past its retries. The root at `root` (the one the
+    /// draw read, when one opened) holds `Fault` in the per-root header memo
+    /// for the fault TTL, and the presence answers of `hash` are dropped, so
+    /// the next [`Self::origin_presence`] walk answers `Fault` from that root
+    /// with no read. A later open then refuses at open and pulls through
+    /// from a peer instead of answering `ok: true` and refusing after the
+    /// payer's first proof. A root that failed before a draw opened is marked
+    /// by the open itself. A [`CacheError::Internal`] is this process's
+    /// fault, not the origin's, and changes nothing.
+    fn memoise_range_fault(&self, hash: Hash, root: Option<usize>, fault: &CacheError) {
         if !matches!(
             fault,
             CacheError::OriginError { .. } | CacheError::VerifyFailed { .. }
@@ -3821,15 +4112,31 @@ impl CacheEngine {
         if let Some(m) = &self.inner.metrics {
             m.origin_range_faults.inc();
         }
+        if let Some(ix) = root {
+            self.mark_root_fault(hash, ix, fault.display_chain().to_string());
+        }
         let mut memo = self.probe_memo_lock();
         tracing::warn!(
             %hash,
             fault_ttl_secs = memo.fault_ttl().as_secs(),
             error = %fault.display_chain(),
-            "origin range read faulted after a present size proof; memoising the fault — \
+            "origin range read faulted after a present `.meta`; memoising the fault: \
              opens for this hash answer not-held until it expires"
         );
-        memo.insert(hash, Presence::Fault, Instant::now());
+        memo.forget(|(h, _)| *h == hash);
+    }
+
+    /// Hold `Fault` for the root at `ix` in the per-root header memo, for the
+    /// fault TTL: a range read of it failed. `cause` names the failure.
+    fn mark_root_fault(&self, hash: Hash, ix: usize, cause: String) {
+        self.root_memo_lock().insert(
+            (hash, ix),
+            RootRead::Fault {
+                transient: false,
+                cause,
+            },
+            Instant::now(),
+        );
     }
 
     /// The size proof that `hash` is `size` bytes long, or `None` when the
@@ -3842,11 +4149,11 @@ impl CacheEngine {
     /// 2. the proof it keeps in its store;
     /// 3. the last chunk group in its own store, for a complete blob or a
     ///    partial blob that holds its tail;
-    /// 4. the origins, through [`Self::origin_presence`]: its walk reads each
-    ///    origin's `{H}.sizeproof` once and keeps the verified proof in
-    ///    memory, so a lookup after a presence answer reads no origin. An
-    ///    origin blob with no such object has no provable size here:
-    ///    `decdn origin import` writes it beside the outboard.
+    /// 4. the origin roots, through [`Self::origin_presence`] in
+    ///    [`ANY_NAMESPACE`]: its walk reads each root's `.meta` header once
+    ///    and keeps the verified proof in memory, so a lookup after a
+    ///    presence answer reads no origin. An origin blob with no `.meta` has
+    ///    no provable size here: `decdn origin index` writes it.
     ///
     /// Every proof it finds is verified against `hash` and `size` before it
     /// is kept and returned. A proof that does not verify is skipped, so a
@@ -4049,7 +4356,10 @@ impl CacheEngine {
         if self.inner.origins.is_empty() {
             return None;
         }
-        match self.origin_presence_with_proof(hash, true).await {
+        match self
+            .origin_presence_with_proof(hash, ANY_NAMESPACE, true)
+            .await
+        {
             OriginPresence::Present(proven) if proven == size => {}
             OriginPresence::Present(_) | OriginPresence::Fault => return None,
             OriginPresence::Absent => {
@@ -4059,7 +4369,7 @@ impl CacheEngine {
                 tracing::debug!(
                     %hash,
                     size,
-                    "no origin serves a `{{H}}.sizeproof` for this blob, so the node states \
+                    "no origin root serves a `.meta` for this blob, so the node states \
                      no size for it and does not serve it from its origin"
                 );
                 return None;
@@ -4071,18 +4381,24 @@ impl CacheEngine {
             .and_then(|kept| (kept.size == size).then_some(kept.proof))
     }
 
-    /// Open a cursor on the first origin that serves both the outboard and a
-    /// first window of `aligned` of the right length. The origin whose outboard
-    /// is cached goes first and reuses the cached copy. Every other origin, in
-    /// chain order, reads its own outboard through the exact-length gate. A
-    /// per-origin miss, transport fault, wrong-length outboard or wrong-length
-    /// first window advances the chain, so a broken origin never shadows a
-    /// healthy later one. Errors as [`Self::origin_range_wire`].
+    /// Open a cursor on the first root routing `ns` that serves both the
+    /// outboard and a first window of `aligned` of the right length, whose
+    /// first chunk group verifies, from one of its sources, with that root's
+    /// index. The root whose outboard is
+    /// cached goes first and reuses the cached copy. Every other routed root,
+    /// in order, reads its own outboard through the exact-length gate. A
+    /// per-root miss, transport fault, `.meta` that does not parse or verify,
+    /// wrong-length outboard, or first window that cannot verify advances to the
+    /// next root, so a broken root never shadows a healthy later one. A root
+    /// whose `.meta` is present but serves no range is held `Fault` in the
+    /// per-root header memo, and roots held `Fault` are tried after every
+    /// other routed root. Errors as [`Self::origin_range_wire`].
     async fn open_range_cursor(
         &self,
         hash: Hash,
+        ns: NamespaceId,
         aligned: &AlignedRange,
-    ) -> CacheResult<OriginRangeCursor> {
+    ) -> CacheResult<(usize, OriginRangeCursor)> {
         let expected_len = expected_outboard_len(aligned.blob_size());
         let cached = self
             .inner
@@ -4090,75 +4406,170 @@ impl CacheEngine {
             .get(hash, expected_len)
             .map(|c| (c.origin_ix, c.bytes));
         let first = cached.as_ref().map(|(ix, _)| *ix);
-        let order = first
+        // Roots whose header memo holds a range fault go last: a stale root
+        // must not keep failing draws a healthy later root would serve. They
+        // stay as a last resort, read live, so a lone root still gets retried.
+        let (healthy, faulted): (Vec<usize>, Vec<usize>) = first
             .into_iter()
-            .chain((0..self.inner.origins.len()).filter(|ix| Some(*ix) != first));
-        let budget = self.origin_read_budget();
+            .chain((0..self.inner.origins.len()).filter(|ix| Some(*ix) != first))
+            .partition(|ix| !matches!(self.memoised_root(hash, *ix), Some(RootRead::Fault { .. })));
+        let order = healthy.into_iter().chain(faulted);
         let mut last_err: Option<CacheError> = None;
         let mut wrong_length = false;
         for ix in order {
-            let Some(origin) = self.inner.origins.get(ix) else {
+            let Some(root) = self.inner.origins.get(ix).filter(|r| r.routes(&ns)) else {
                 continue;
             };
+            let origin = &root.origin;
+            let meta = match self.root_meta_for_range(hash, ix, origin).await {
+                RootRead::Present(meta) => meta,
+                RootRead::Absent => continue,
+                RootRead::Fault { cause, .. } => {
+                    last_err = Some(CacheError::OriginError {
+                        hash,
+                        source: anyhow::anyhow!("{:?} origin: {cause}", origin.kind()),
+                    });
+                    continue;
+                }
+            };
+            // A verified size proof binds the size to `H`, so a header that
+            // reaches here states the size `aligned` was built from; this arm
+            // only guards a caller that aligned against some other size.
+            if meta.header.size != aligned.blob_size() {
+                tracing::warn!(
+                    %hash,
+                    kind = ?origin.kind(),
+                    stated = meta.header.size,
+                    expected = aligned.blob_size(),
+                    "own origin `.meta` states another size; trying next origin",
+                );
+                wrong_length = true;
+                continue;
+            }
             let outboard = match &cached {
                 Some((cached_ix, bytes)) if *cached_ix == ix => bytes.clone(),
-                _ => match self.flighted_outboard(ix, origin, hash, expected_len).await {
+                _ => match self
+                    .flighted_outboard(ix, origin, hash, &meta, expected_len)
+                    .await
+                {
                     Ok(GatedOutboard::Found(ob)) => ob,
-                    Ok(GatedOutboard::Declined) => continue,
+                    Ok(GatedOutboard::Declined) => {
+                        let e = no_range(hash, "its `.meta` was gone when the outboard was read");
+                        self.mark_root_fault(hash, ix, e.display_chain().to_string());
+                        last_err = Some(e);
+                        continue;
+                    }
                     Ok(GatedOutboard::WrongLength) => {
+                        self.mark_root_fault(hash, ix, "a wrong-length outboard".to_owned());
                         wrong_length = true;
                         continue;
                     }
                     Err(e) => {
+                        self.mark_root_fault(hash, ix, e.display_chain().to_string());
                         last_err = Some(e);
                         continue;
                     }
                 },
             };
-            let opened = OriginRangeCursor::open(
-                Arc::clone(origin),
-                hash,
-                aligned,
-                outboard,
-                budget,
-                self.read_guard(ix),
-                self.inner.metrics.clone(),
-            )
-            .await;
-            match opened {
-                Ok(Some(cursor)) if cursor.first_is_wrong_length() => {
-                    tracing::warn!(
-                        %hash,
-                        kind = ?origin.kind(),
-                        "own origin served a wrong-length first range window; it cannot \
-                         verify against H, trying next origin",
+            match self
+                .open_source_cursor(ix, origin, hash, &meta, aligned, outboard.clone())
+                .await
+            {
+                SourceOpen::Opened(cursor) => return Ok((ix, cursor)),
+                SourceOpen::Failed { err, wrong } => {
+                    if wrong {
+                        // No source verified, so the outboard may be the bad
+                        // half: the next draw reads it from the origin again.
+                        self.inner.outboards.evict_if_same(hash, &outboard);
+                    }
+                    wrong_length |= wrong;
+                    let cause = err.as_ref().map_or_else(
+                        || "every source served a first window that cannot verify".to_owned(),
+                        |e| e.display_chain().to_string(),
                     );
-                    wrong_length = true;
-                }
-                Ok(Some(cursor)) => return Ok(cursor),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        %hash,
-                        kind = ?origin.kind(),
-                        error = %e.display_chain(),
-                        "own origin range open failed; trying next origin",
-                    );
-                    last_err = Some(e);
+                    self.mark_root_fault(hash, ix, cause);
+                    if err.is_some() {
+                        last_err = err;
+                    }
                 }
             }
         }
         match (last_err, wrong_length) {
             (Some(e), _) => Err(e),
             (None, true) => Err(CacheError::VerifyFailed { expected: hash }),
-            (None, false) => Err(CacheError::OriginError {
+            (None, false) => Err(no_range(
                 hash,
-                source: anyhow::anyhow!(
-                    "no configured origin serves both the `{{H}}.obao4` outboard and the data \
-                     of {hash}; run `decdn origin import` for the object"
-                ),
-            }),
+                "no origin root in the namespace holds its `.meta`",
+            )),
         }
+    }
+
+    /// Open a cursor on the first source of `meta` whose first window the
+    /// root at `ix` serves at the right length and whose first chunk group
+    /// verifies against `H` through `outboard`. A missing source, a source
+    /// that faults, a wrong-length first window and a first chunk group that
+    /// fails verification each advance to the next source. A source that
+    /// changed only past its first chunk group opens here, and its draw
+    /// faults mid-stream.
+    async fn open_source_cursor(
+        &self,
+        ix: usize,
+        origin: &Arc<dyn Origin>,
+        hash: Hash,
+        meta: &RootMeta,
+        aligned: &AlignedRange,
+        outboard: Bytes,
+    ) -> SourceOpen {
+        let budget = self.origin_read_budget();
+        let mut err: Option<CacheError> = None;
+        let mut wrong = false;
+        for source in &meta.header.sources {
+            let opened = OriginRangeCursor::open(
+                Arc::clone(origin),
+                hash,
+                source.path.as_str().to_owned(),
+                aligned,
+                outboard.clone(),
+                budget,
+                self.read_guard(ix),
+                self.inner.metrics.clone(),
+            )
+            .await;
+            match opened {
+                Ok(Some(cursor)) => match first_window_fault(&cursor, aligned.blob_size()) {
+                    None => return SourceOpen::Opened(cursor),
+                    Some(why) => {
+                        tracing::warn!(
+                            %hash,
+                            kind = ?origin.kind(),
+                            source = %source.path,
+                            why,
+                            "own origin source's first range window cannot verify against \
+                             H; trying next source",
+                        );
+                        wrong = true;
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        %hash,
+                        kind = ?origin.kind(),
+                        source = %source.path,
+                        error = %e.display_chain(),
+                        "own origin source range open failed; trying next source",
+                    );
+                    err = Some(e);
+                }
+            }
+        }
+        if err.is_none() && !wrong {
+            err = Some(no_range(
+                hash,
+                "no source its `.meta` names exists; re-run `decdn origin index` for the object",
+            ));
+        }
+        SourceOpen::Failed { err, wrong }
     }
 
     /// Import an already-encoded interleaved bao range for `hash`, verified
@@ -5237,7 +5648,7 @@ impl CacheEngine {
         )
     }
 
-    /// The guard of the `{H}.sizeproof` read of the origin at `ix`: its
+    /// The guard of the `.meta` header read of the origin root at `ix`: its
     /// circuit breaker with no retry. The presence memo is the retry: a fault
     /// stands for the fault TTL and the next open reads again. A read that
     /// fails fast also leaves the walk its time for the next origin.
@@ -5294,12 +5705,11 @@ fn classify_admit_decode_error(hash: Hash, e: std::io::Error) -> CacheError {
 
 /// Exact byte length a correct pre-order bao outboard for a `blob_size`-byte
 /// blob has, under iroh-blobs' canonical `IROH_BLOCK_SIZE` (#823). Used to
-/// bound the untrusted `{H}.obao4` read on the range-pull path before
-/// `encode_verified_range`'s authoritative length check rejects a malformed
-/// one. Saturates to `u64::MAX` only if the upstream `outboard_size` ever
+/// size the untrusted outboard read behind a `.meta` header on the
+/// range-pull path and gate its length. Saturates to `u64::MAX` only if the upstream `outboard_size` ever
 /// exceeds `u64` (it cannot for any real blob).
 pub(crate) fn expected_outboard_len(blob_size: u64) -> u64 {
-    bao_tree::BaoTree::new(blob_size, crate::range_pull::IROH_BLOCK_SIZE).outboard_size()
+    decdn_bao_range::expected_outboard_len(blob_size)
 }
 
 /// Name prefix of every size proof tag. A tag is
@@ -5308,13 +5718,24 @@ pub(crate) fn expected_outboard_len(blob_size: u64) -> u64 {
 /// keeps no content from GC.
 const SIZE_PROOF_TAG_PREFIX: &str = "decdn-sizeproof-";
 
-/// The size and proof a `{H}.sizeproof` object holds, when the proof verifies
-/// against `hash` at the size the object states. `None` for an object that
-/// does not parse or does not verify.
-fn verified_size_proof(hash: Hash, object: &Bytes) -> Option<(u64, Bytes)> {
-    let (size, proof) = decdn_bao_range::parse_size_proof_object(object)?;
-    decdn_bao_range::verify_size_proof(*hash.as_bytes(), size, proof)
-        .then(|| (size, object.slice_ref(proof)))
+/// The `.meta` header at the front of `prefix`, read from `key`, when it
+/// parses and its size proof verifies against `hash` at the size it states.
+/// `Err` names what is wrong, for the presence fault's cause.
+fn parse_root_meta(hash: Hash, key: String, prefix: &[u8]) -> Result<RootMeta, String> {
+    let (header, header_len) = decdn_bao_range::MetaHeader::parse(prefix).map_err(|e| {
+        format!("its `{key}` does not parse ({e}); re-run `decdn origin index` for the object")
+    })?;
+    if !decdn_bao_range::verify_size_proof(*hash.as_bytes(), header.size, &header.size_proof) {
+        return Err(format!(
+            "the size proof in its `{key}` does not verify against the hash; re-run \
+             `decdn origin index` for the object"
+        ));
+    }
+    Ok(RootMeta {
+        header,
+        header_len: u64::try_from(header_len).unwrap_or(u64::MAX),
+        key,
+    })
 }
 
 /// The blob hash a size proof tag names, from its 64 hex characters.
@@ -5364,3 +5785,11 @@ mod tests;
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)] // test blob bytes are `i % 251`
 mod size_proof_tests;
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)] // tests; test blob bytes are `i % 251`
+mod meta_tests;

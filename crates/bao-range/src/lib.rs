@@ -16,13 +16,13 @@
 //! | Know how many wire bytes a range costs, proof included | [`bao_encoded_size`], [`AlignedRange::wire_len`] |
 //! | Implement a range-aware blob backend | [`RangedStore`] |
 //! | Let a paid pull fill that backend, or read it back as it fills | [`IngestStore`], [`StreamStore`] ([`ingest`]) |
-//! | Write or find a blob's outboard in a filesystem origin | [`encode_outboard`], [`OBAO4_SUFFIX`], [`shard_prefix`] |
+//! | Encode a blob's outboard and size proof for its origin `.meta` | [`encode_outboard`], [`encode_meta`], [`meta_key`] |
 //!
 //! # Verifying an origin range
 //!
 //! An origin backend (S3, R2, B2, HTTP, or a filesystem) serves raw bytes by
 //! hash, with no bao tree. When the origin also stores the blob's pre-order
-//! bao outboard at the sibling key `{H}.obao4`, a node fetches only the range
+//! bao outboard in its `.decdn/{hh}/{H}.meta` object, a node fetches only the range
 //! `[a, b)` it wants and verifies it against the root `H` with that outboard
 //! ([ADR 037 § Origin-tier pull-through]). The result is the bao interleaved
 //! encoding, which the node imports as a verified partial blob.
@@ -44,6 +44,7 @@ use positioned_io::ReadAt;
 #[cfg(feature = "test-util")]
 pub mod conformance;
 pub mod ingest;
+pub mod origin_meta;
 pub mod origin_seed;
 pub mod ranged_store;
 pub mod size_proof;
@@ -51,10 +52,12 @@ pub use ingest::{
     BaoRangeReader, HashMismatch, IngestEnd, IngestFuture, IngestStore, SourceFuture, StashedFault,
     StreamStore,
 };
-pub use origin_seed::{
-    EncodedOutboard, MAX_SIZE_PROOF_OBJECT_BYTES, OBAO4_SUFFIX, SIZE_PROOF_SUFFIX, encode_outboard,
-    parse_size_proof_object, shard_prefix, size_proof_object,
+pub use origin_meta::{
+    Fingerprint, MAX_ETAG_BYTES, MAX_META_HEADER_BYTES, MAX_SOURCE_PATH_BYTES, MAX_SOURCES,
+    META_DIR, META_SUFFIX, MetaError, MetaHeader, Source, SourcePath, Version, encode_meta,
+    hash_from_meta_name, meta_key,
 };
+pub use origin_seed::{EncodedOutboard, encode_outboard, shard_prefix};
 pub use ranged_store::{RangedFuture, RangedStore, RangedStoreError};
 pub use size_proof::{
     MAX_SIZE_PROOF_BYTES, ProvenSize, SizeProofError, encode_size_proof, size_proof_from_tail_wire,
@@ -229,7 +232,7 @@ pub enum RangeVerifyError {
         blob_size: u64,
     },
     /// The supplied outboard is not the length a `blob_size`-byte blob's
-    /// pre-order outboard must be — the origin served a malformed `{H}.obao4`.
+    /// pre-order outboard must be: the origin served a malformed outboard.
     #[error("outboard is {got} bytes, expected {expected} for a {blob_size}-byte blob")]
     OutboardSize {
         /// Length a correct pre-order outboard would have.
@@ -542,6 +545,57 @@ pub fn encode_verified_range(
     encode_ranges_validated(&reader, &ob, aligned.chunk_ranges.as_ref(), &mut encoded)
         .map_err(|source| RangeVerifyError::Verification { source })?;
     Ok(Bytes::from(encoded))
+}
+
+/// The exact byte length of the pre-order bao outboard of a `blob_size`-byte
+/// blob under [`IROH_BLOCK_SIZE`]. A `.meta` object is its header followed by
+/// exactly this many bytes.
+#[must_use]
+pub fn expected_outboard_len(blob_size: u64) -> u64 {
+    BaoTree::new(blob_size, IROH_BLOCK_SIZE).outboard_size()
+}
+
+/// Whether the first chunk group of `window` verifies against `root` through
+/// the untrusted pre-order `outboard` of a `blob_size`-byte blob. `window`
+/// holds the blob bytes from `start`, a chunk-group boundary. This is one
+/// chunk-group verify and reads no other data, so a caller checks that a
+/// source still holds the blob before it commits to the source. An empty
+/// `window` verifies: it holds no bytes to check.
+///
+/// It is `false` when `outboard` has the wrong length for `blob_size`, or the
+/// group or its path to `root` does not hash to `root`.
+pub fn first_group_verifies(
+    root: [u8; 32],
+    blob_size: u64,
+    outboard: Bytes,
+    start: u64,
+    window: &[u8],
+) -> bool {
+    if window.is_empty() {
+        return true;
+    }
+    let tree = BaoTree::new(blob_size, IROH_BLOCK_SIZE);
+    if u64::try_from(outboard.len()).ok() != Some(tree.outboard_size()) {
+        return false;
+    }
+    let held = u64::try_from(window.len()).unwrap_or(u64::MAX);
+    let end = start
+        .saturating_add(held.min(CHUNK_GROUP_BYTES))
+        .min(blob_size);
+    if end <= start {
+        return false;
+    }
+    let ranges = ChunkRanges::from(ChunkNum::full_chunks(start)..ChunkNum::chunks(end));
+    let ob = PreOrderMemOutboard {
+        root: bao_tree::blake3::Hash::from(root),
+        tree,
+        data: outboard,
+    };
+    let reader = OffsetReadAt {
+        base: start,
+        data: window,
+    };
+    encode_ranges_validated(&reader, &ob, ranges.as_ref(), std::io::sink()).is_ok()
 }
 
 #[cfg(test)]

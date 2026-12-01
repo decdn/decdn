@@ -572,7 +572,7 @@ impl ClientHandler {
         // Backend and chain work only for a request that names a lane. A
         // request with no verified binding can name none, so it can never be
         // served; the lane gate below would refuse it `OwnerMismatch`. Refuse it
-        // here instead, before an origin-only node's `{H}.sizeproof` read and before
+        // here instead, before an origin-only node's `.meta` read and before
         // an unseen pool costs it a `getPool`: a stream of unbound requests for
         // fresh hashes or random `pool_id`s would otherwise spend one of each.
         // A bound request reads the chain once, at admission on its first
@@ -595,8 +595,9 @@ impl ClientHandler {
         // Origin-only policy (#1759). When the operator opts out of foreign
         // relay, the own/foreign decision is backend-authoritative: the request's
         // `namespace_id` is a routing hint, not a trust anchor (ADR 002), so the
-        // node asks its OWN backend whether it publishes a verifying
-        // `{H}.sizeproof` for this content hash. The probe is memoized
+        // node asks its OWN backend whether a root that serves the request's
+        // namespace (any root, for the zero namespace) publishes a verifying
+        // `.meta` for this content hash. The probe is memoized
         // (short negative TTL), so a foreign-hash flood costs at most one
         // backend round-trip per hash per negative-TTL window. Above the
         // cache-hit branch on purpose: a foreign blob already sitting in this
@@ -614,7 +615,7 @@ impl ClientHandler {
         // path below. Both sign `Declined`: this node will not serve the hash
         // during this fetch.
         if !self.relay_foreign_namespaces {
-            match self.cache.origin_presence(hash).await {
+            match self.cache.origin_presence(hash, req.namespace_id).await {
                 decdn_cache::OriginPresence::Present(_) => {}
                 decdn_cache::OriginPresence::Absent => {
                     // The probe reads a withdrawn hash as absent. Keep the
@@ -695,7 +696,9 @@ impl ClientHandler {
             self.partial_hit_size(hash, req.byte_offset, req.byte_len)
                 .await
         };
-        if (audit.is_serveable() || partial_size.is_some()) && !self.attested(hash).await {
+        if (audit.is_serveable() || partial_size.is_some())
+            && !self.attested(hash, req.namespace_id).await
+        {
             return self
                 .respond_error(&mut send, &req, ServeRejectReason::Unattested, rate_per_mb)
                 .await;
@@ -735,9 +738,10 @@ impl ClientHandler {
             // tier's `CacheError::Store` lands in it.
             let mut fault_seen = false;
 
-            // Own-origin serve-miss via the two decoupled legs. When the node's
-            // OWN configured fs/http/s3 origin publishes a `{H}.sizeproof` that
-            // verifies, the node holds the blob for the network's purposes: it
+            // Own-origin serve-miss via the two decoupled legs. When a root of the
+            // node's OWN configured fs/http/s3 origins that serves the request's
+            // namespace publishes a `.meta` that verifies, the node holds the
+            // blob for the network's purposes: it
             // answers `ok: true` with full coverage, for any requester (serving
             // its own backend is not a miss path), and admits at the first
             // proof. Then the local
@@ -752,21 +756,20 @@ impl ClientHandler {
             // in origin egress.
             //
             // Before the response is signed, the node reads one object per
-            // hash, memoised for the probe TTL: the origin's `{H}.sizeproof`
-            // (ADR 005 § Pull-through). It states the size and proves
+            // hash and root, memoised for the probe TTL: the root's `.meta`
+            // header (ADR 005 § Pull-through). It states the size and proves
             // it, and the engine keeps the proof for the response. The outboard
-            // and the range windows are read only after admission, in
-            // `serve_via_backend_origin`. The origin publishes `{H}`,
-            // `{H}.obao4` and `{H}.sizeproof` (ADR 037 § Origin-tier
-            // pull-through), so a missing or broken object there is an origin
-            // fault: a `StreamError` before any `ChunkData`.
+            // behind the header and the range windows of a source are read only
+            // after admission, in `serve_via_backend_origin`. A missing or
+            // broken object there is an origin fault: a `StreamError` before
+            // any `ChunkData`.
             //
             // `serve_via_backend_origin` claims the fill itself
             // (`CacheEngine::claim_fill`) after admission: the first same-hash miss
             // OWNS the local origin pull; a concurrent one ATTACHES as an observer
             // and streams the same filling cache to its own client (no double
             // origin egress).
-            match self.cache.origin_presence(hash).await {
+            match self.cache.origin_presence(hash, req.namespace_id).await {
                 // The memo says present but the kept proof cannot be read
                 // back: an origin fault, latched like any other (#1129).
                 decdn_cache::OriginPresence::Present(total)
@@ -781,7 +784,9 @@ impl ClientHandler {
                     self.metrics.node_pull_through_error();
                     fault_seen = true;
                 }
-                decdn_cache::OriginPresence::Present(_) if !self.attested(hash).await => {
+                decdn_cache::OriginPresence::Present(_)
+                    if !self.attested(hash, req.namespace_id).await =>
+                {
                     // The own backend holds the blob, but this node holds no
                     // origin seat to attest it with, and no live attestation
                     // from another origin (ADR 022 § Origin Attestation).

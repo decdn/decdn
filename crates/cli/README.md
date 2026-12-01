@@ -10,7 +10,10 @@ The user-facing `decdn` binary: `get`, `probe`, `node` administration, `key-gen`
 loopback, or with `--public-url` to anyone at a public origin, paid with the
 capabilities pool owners register to its delegate key; `dashboard` serves one local
 page of the host's `get` pulls, its gateway and its node; `publish point` gives a namespace
-a stable host on such a gateway by signing a pointer to a bundle. `self-update` replaces the binary with the latest release whose
+a stable host on such a gateway by signing a pointer to a bundle. `origin index <root>`
+indexes a directory or `s3://` bucket in place, one `.decdn/{hh}/{hash}.meta` per distinct
+file, and `origin bundle <root> <folder>` writes a folder's bundle manifest to
+`<folder>/.decdn-bundle`. `self-update` replaces the binary with the latest release whose
 `SHA256SUMS.minisig` verifies against one of the maintainers' minisign keys
 embedded from the
 [`minisign-*.pub`](https://github.com/decdn/decdn/tree/main/crates/cli) files.

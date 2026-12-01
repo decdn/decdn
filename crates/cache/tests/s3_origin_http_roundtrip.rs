@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use decdn_cache::{
-    CacheEngine, Hash, Origin, OriginPresence, OriginPullError, OriginRangeFetch,
+    ANY_NAMESPACE, CacheEngine, Origin, OriginPresence, OriginPullError, OriginRangeFetch,
     OriginRangeRequest, S3Credentials, S3Origin, S3OriginConfig, parse_origin_url,
 };
 use wiremock::matchers::{header_exists, method, path};
@@ -32,14 +32,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// path (`GET /{bucket}/{key}`), which is what wiremock matches on.
 const BUCKET: &str = "decdn-blobs";
 
-/// The sharded S3 key for `hash`: `{hex[0..2]}/{hex}` (no prefix). Mirrors
-/// `S3Origin`'s internal `key_for` so the wiremock path matcher tracks the
-/// adapter's real request shape.
-fn key_for(hash: Hash) -> String {
-    let hex = hash.to_hex();
-    let shard = hex.get(..2).unwrap_or("");
-    format!("{shard}/{}", hex.as_str())
-}
+/// The source key every range test reads (no prefix).
+const SOURCE: &str = "media/blob.bin";
 
 /// Build a real `S3Origin` pointed at `endpoint` (path-style, dummy static
 /// creds, `us-east-1`). Goes through `S3Origin::new`, so the live hyper +
@@ -73,11 +67,10 @@ fn make_blob(len: usize) -> Vec<u8> {
 #[tokio::test]
 async fn s3_origin_reads_a_range_over_http() -> anyhow::Result<()> {
     let blob = make_blob(64 * 1024);
-    let hash = Hash::new(&blob);
     let span = blob.get(..16 * 1024).unwrap_or_default().to_vec();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{BUCKET}/{}", key_for(hash))))
+        .and(path(format!("/{BUCKET}/{SOURCE}")))
         .and(header_exists("range"))
         .respond_with(ResponseTemplate::new(206).set_body_bytes(span.clone()))
         .expect(1)
@@ -89,7 +82,7 @@ async fn s3_origin_reads_a_range_over_http() -> anyhow::Result<()> {
         fetch_start: 0,
         fetch_end: 16 * 1024,
     };
-    match origin.fetch_range_data(hash, req).await? {
+    match origin.read_range(SOURCE, req).await? {
         OriginRangeFetch::Ranged { data } => {
             anyhow::ensure!(data.as_ref() == span.as_slice(), "span mismatch");
         }
@@ -103,10 +96,9 @@ async fn s3_origin_reads_a_range_over_http() -> anyhow::Result<()> {
 /// anchors on.
 #[tokio::test]
 async fn s3_origin_refuses_an_encoded_range_over_http() -> anyhow::Result<()> {
-    let hash = Hash::new(b"encoded-range");
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/{BUCKET}/{}", key_for(hash))))
+        .and(path(format!("/{BUCKET}/{SOURCE}")))
         .respond_with(
             ResponseTemplate::new(206)
                 .insert_header("Content-Encoding", "gzip")
@@ -120,7 +112,7 @@ async fn s3_origin_refuses_an_encoded_range_over_http() -> anyhow::Result<()> {
         fetch_start: 0,
         fetch_end: 1024,
     };
-    match origin.fetch_range_data(hash, req).await {
+    match origin.read_range(SOURCE, req).await {
         Err(OriginPullError::Permanent(e)) => anyhow::ensure!(
             format!("{e:#}").contains("Content-Encoding"),
             "the fault must name the encoding: {e:#}"
@@ -131,41 +123,37 @@ async fn s3_origin_refuses_an_encoded_range_over_http() -> anyhow::Result<()> {
 }
 
 /// Full round-trip through the cache engine over the real HTTP path: the
-/// engine's presence walk reads the S3 origin's `{key}.sizeproof` once, the
+/// engine's presence walk reads the S3 origin's `.meta` header once, the
 /// proof verifies, and a later presence and size proof lookup reads nothing
 /// more.
 #[tokio::test]
-async fn cache_engine_reads_the_size_proof_over_http_once() -> anyhow::Result<()> {
+async fn cache_engine_reads_the_meta_over_http_once() -> anyhow::Result<()> {
     let blob = make_blob(40 * 1024);
-    let hash = Hash::new(&blob);
-    let size = u64::try_from(blob.len())?;
-    let encoded = decdn_bao_range::encode_outboard(blob.as_slice(), size)?;
+    let meta = decdn_cache::test_util::meta_object(&blob, &[SOURCE])?;
+    let (hash, size) = (meta.hash, meta.size);
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!(
-            "/{BUCKET}/{}{}",
-            key_for(hash),
-            decdn_bao_range::SIZE_PROOF_SUFFIX
-        )))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(encoded.size_proof_object()))
+        .and(path(format!("/{BUCKET}/{}", meta.key)))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(meta.bytes.to_vec()))
         .expect(1)
         .mount(&server)
         .await;
 
     let origin: Arc<dyn Origin> = Arc::new(s3_origin_at(&server.uri()).await?);
     let tmp = tempfile::tempdir()?;
-    let engine = CacheEngine::open(tmp.path(), vec![origin], 16).await?;
+    let engine =
+        CacheEngine::open(tmp.path(), vec![decdn_cache::test_util::root(origin)], 16).await?;
 
     anyhow::ensure!(
-        engine.origin_presence(hash).await == OriginPresence::Present(size),
-        "a verifying size proof must answer Present(size)"
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size),
+        "a verifying `.meta` must answer Present(size)"
     );
     anyhow::ensure!(
         engine.size_proof(hash, size).await.is_some(),
         "the presence walk keeps the proof"
     );
     anyhow::ensure!(
-        engine.origin_presence(hash).await == OriginPresence::Present(size),
+        engine.origin_presence(hash, ANY_NAMESPACE).await == OriginPresence::Present(size),
         "the memoised answer must stand"
     );
     // `expect(1)` on the mock asserts the single HTTP dispatch on drop.

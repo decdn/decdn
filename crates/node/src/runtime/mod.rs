@@ -16,11 +16,12 @@ use std::time::Duration;
 
 use anyhow::Context;
 use decdn_cache::{
-    CacheEngine, FilesystemOrigin, HttpOrigin, Origin, S3Credentials, S3Origin, S3OriginConfig,
+    CacheEngine, FilesystemOrigin, HttpOrigin, Origin, OriginRoot, S3Credentials, S3Origin,
+    S3OriginConfig,
 };
 use decdn_client::Connections;
 use decdn_common::config::{
-    ResolvedDiscovery, ResolvedNetwork, ResolvedOrigin, ResolvedS3Credentials,
+    ResolvedDiscovery, ResolvedNetwork, ResolvedOrigin, ResolvedOriginEntry, ResolvedS3Credentials,
 };
 use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher};
 use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig, VarInt, presets};
@@ -3210,12 +3211,13 @@ fn wire_cache_policies(
 }
 
 /// Construct the cache engine from resolved config. The
-/// `[cache.origins]` array picks an ordered list of backends — HTTP,
-/// filesystem, or S3 (#437, #284). The singular `[cache.origin]` TOML
-/// form is collapsed by the resolver into a single-element vec, so
-/// this function sees one canonical representation. An empty vec means
-/// no origin is configured; the engine then serves only already-cached
-/// content.
+/// `[cache.origins]` array picks an ordered list of origin roots (HTTP,
+/// filesystem, or S3; #437, #284), each with the namespaces it serves,
+/// which the engine keys as big-endian 32-byte ids. The singular
+/// `[cache.origin]` TOML form is collapsed by the resolver into a
+/// single-element vec, so this function sees one canonical representation.
+/// An empty vec means no origin is configured; the engine then serves only
+/// already-cached content.
 ///
 /// Init failure is fail-fast: if origin #i can't be constructed (bad
 /// path, S3 auth failure, etc.) the node refuses to start and the
@@ -3232,9 +3234,9 @@ async fn build_cache(
     // HTTP and S3 origins capture the runtime they are built on and run every
     // request send there, so their pooled connections outlive the pull-leg
     // runtimes that call them. This runs on the node's main runtime.
-    let mut origins: Vec<Arc<dyn Origin>> = Vec::with_capacity(cfg.cache.origins.len());
+    let mut origins: Vec<OriginRoot> = Vec::with_capacity(cfg.cache.origins.len());
     for (idx, resolved) in cfg.cache.origins.iter().enumerate() {
-        let backend: Arc<dyn Origin> = match resolved {
+        let backend: Arc<dyn Origin> = match &resolved.backend {
             ResolvedOrigin::Http { url } => Arc::new(
                 HttpOrigin::new_with_user_agent(url.clone(), &cfg.cache.user_agent).with_context(
                     || format!("failed to build HTTP origin client for cache.origins[{idx}]"),
@@ -3257,7 +3259,14 @@ async fn build_cache(
                     })?,
             ),
         };
-        origins.push(backend);
+        origins.push(OriginRoot {
+            origin: backend,
+            namespaces: resolved
+                .namespaces
+                .iter()
+                .map(alloy::primitives::U256::to_be_bytes::<32>)
+                .collect(),
+        });
     }
     let engine = CacheEngine::open_full(
         &cfg.cache.cache_dir,
@@ -3331,13 +3340,13 @@ fn s3_origin_config_from_resolved(cfg: &decdn_common::config::ResolvedS3Config) 
 /// without parsing the structured fields back out. Returns `"none"`
 /// when the chain is empty (rather than emitting an empty string) so
 /// the field is always present and machine-parseable.
-fn origin_kinds_label(origins: &[ResolvedOrigin]) -> String {
+fn origin_kinds_label(origins: &[ResolvedOriginEntry]) -> String {
     if origins.is_empty() {
         return "none".to_string();
     }
     origins
         .iter()
-        .map(|o| match o {
+        .map(|o| match &o.backend {
             ResolvedOrigin::Http { .. } => "http",
             ResolvedOrigin::Fs { .. } => "fs",
             ResolvedOrigin::S3(_) => "s3",

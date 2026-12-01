@@ -24,7 +24,7 @@ use alloy::signers::local::PrivateKeySigner;
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use bytes::BytesMut;
 use decdn_cache::range_pull::{IROH_BLOCK_SIZE, align_range, encode_verified_range};
-use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, Hash, HttpOrigin, Origin};
+use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, Hash, HttpOrigin};
 use decdn_incentive::{
     LaneState, MemoryPoolStateStore, PoolStateStore, Voucher, binding_signing_hash,
     capacity_bond_domain, signed_to_wire_voucher, voucher_domain,
@@ -439,21 +439,30 @@ async fn partial_serve_mixed_range_pulls_only_the_missing_group() -> anyhow::Res
 
     let cache_dir = tempfile::tempdir()?;
     let server = MockServer::start().await;
-    // sibling outboard: a GET after admission.
+    // The `.meta` (one source, at `{hex}`): its header proves the size before
+    // the node states it, and the outboard behind it is a ranged GET after
+    // admission. Every read is a `Range` the responder slices out.
+    let meta = decdn_cache::test_util::meta_object(&plaintext, &[hex.as_str()])?;
+    let meta_bytes = meta.bytes.clone();
     Mock::given(method("GET"))
-        .and(path(format!("/{hex}.obao4")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(outboard.to_vec()))
-        .mount(&server)
-        .await;
-    // sibling size proof GET: the node proves the size before it states it.
-    let proof_object =
-        decdn_bao_range::encode_outboard(plaintext.as_slice(), total)?.size_proof_object();
-    Mock::given(method("GET"))
-        .and(path(format!(
-            "/{hex}{}",
-            decdn_bao_range::SIZE_PROOF_SUFFIX
-        )))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(proof_object))
+        .and(path(format!("/{}", meta.key)))
+        .respond_with(move |req: &wiremock::Request| {
+            let range = req
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split_once('-'))
+                .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+            match range {
+                Some((start, end)) => {
+                    let end = end.saturating_add(1).min(meta_bytes.len());
+                    ResponseTemplate::new(206)
+                        .set_body_bytes(meta_bytes.get(start..end).unwrap_or_default().to_vec())
+                }
+                None => ResponseTemplate::new(200).set_body_bytes(meta_bytes.to_vec()),
+            }
+        })
         .mount(&server)
         .await;
     // The requested span is group 0 + group 1. Group 0 is already cached, group 1
@@ -475,7 +484,12 @@ async fn partial_serve_mixed_range_pulls_only_the_missing_group() -> anyhow::Res
         .await;
 
     let origin = Arc::new(HttpOrigin::parse(&server.uri())?);
-    let cache = CacheEngine::open(cache_dir.path(), vec![origin as Arc<dyn Origin>], 16).await?;
+    let cache = CacheEngine::open(
+        cache_dir.path(),
+        vec![decdn_cache::test_util::root(origin)],
+        16,
+    )
+    .await?;
     // Pre-admit ONLY group 0 locally — the node genuinely holds part of the
     // blob, but the requested span reaches past it into an absent group.
     let (g0_ranges, g0_bao) = bao_for(hash, &plaintext, outboard.clone(), 0, group, total)?;

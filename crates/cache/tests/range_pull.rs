@@ -1,7 +1,7 @@
 //! Tests for the origin range-pull verify/encode helper (#823, ADR 037
 //! §Origin-tier pull-through). The helper turns a raw origin byte range plus the
-//! published `{H}.obao4` outboard into a bao-encoded stream verified against the
-//! root `H`, ready for `iroh-blobs`' `import_bao_bytes`.
+//! blob's published pre-order outboard into a bao-encoded stream verified
+//! against the root `H`, ready for `iroh-blobs`' `import_bao_bytes`.
 
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use decdn_cache::range_pull::{
@@ -275,7 +275,7 @@ fn encode_verified_range_rejects_wrong_root() -> anyhow::Result<()> {
 
 #[test]
 fn encode_verified_range_rejects_wrong_length_outboard() -> anyhow::Result<()> {
-    // A malformed/foreign `{H}.obao4` from an untrusted origin must be rejected
+    // A malformed/foreign outboard from an untrusted origin must be rejected
     // by the cheap length check before any crypto — a declared error variant.
     let blob = make_blob(200 * 1024);
     let ob = PreOrderMemOutboard::create(&blob, IROH_BLOCK_SIZE);

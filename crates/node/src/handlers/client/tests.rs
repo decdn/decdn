@@ -2513,7 +2513,7 @@ async fn sign_served_carries_the_live_attestation_or_refuses_unattested() -> any
             .await?,
         wire::Served::Unattested
     ));
-    assert!(!handler.attested_now(hash));
+    assert!(!handler.attested_now(hash, [0; 32]));
 
     let attestation = attest(*hash.as_bytes());
     assert!(store.keep(*hash.as_bytes(), attestation.clone()));
@@ -2524,7 +2524,7 @@ async fn sign_served_carries_the_live_attestation_or_refuses_unattested() -> any
     )?;
     assert!(resp.body.ok);
     assert_eq!(ext.origin_attestation, Some(attestation));
-    assert!(handler.attested_now(hash));
+    assert!(handler.attested_now(hash, [0; 32]));
 
     // The empty blob carries no content to attest: it serves with none.
     let empty = decdn_bao_range::encode_outboard(&[][..], 0)?.size_proof;
@@ -2536,8 +2536,72 @@ async fn sign_served_carries_the_live_attestation_or_refuses_unattested() -> any
     )?;
     assert!(resp.body.ok);
     assert_eq!(ext.origin_attestation, None);
-    assert!(handler.attested_now(Hash::EMPTY));
-    assert!(handler.attested(Hash::EMPTY).await);
+    assert!(handler.attested_now(Hash::EMPTY, [0; 32]));
+    assert!(handler.attested(Hash::EMPTY, [0; 32]).await);
+    Ok(())
+}
+
+/// A hash attested in namespaces 7 and 9 still serves a namespace 7 request
+/// once its origin is unseated from 7: the served answer carries the
+/// namespace 9 attestation (#3038).
+#[tokio::test]
+async fn a_suspended_namespace_serves_under_another_namespaces_attestation() -> anyhow::Result<()> {
+    use crate::dht::attestation::sign_attestation;
+    use crate::dht::attestation::test_support::{ORIGIN, domain, registered};
+    use crate::dht::seated_origins::SeatedOriginSet;
+
+    let (ns7, ns9) = (U256::from(7), U256::from(9));
+    let seats = Arc::new(SeatedOriginSet::from_seats([
+        (ns7, ORIGIN.address()),
+        (ns9, ORIGIN.address()),
+    ]));
+    let verifier = crate::dht::AttestationVerifier::new(
+        Arc::clone(&seats) as Arc<dyn crate::dht::seated_origins::SeatedOrigins>,
+        registered([ORIGIN.address()]),
+        domain(),
+    );
+    let metrics = Arc::new(Metrics::new());
+    let store = Arc::new(crate::attestations::Attestations::in_memory(verifier, None));
+    let (handler, _dir) =
+        handler_for_tests_with(&metrics, U256::ZERO, Some(Arc::clone(&store))).await;
+    let data = vec![7u8; 1024];
+    let proof = decdn_bao_range::encode_outboard(data.as_slice(), 1024)?.size_proof;
+    let hash = Hash::new(&data);
+    assert!(handler.cache.keep_size_proof(hash, 1024, &proof).await);
+    let now = crate::handlers::timestamp_skew::now_us();
+    let sign = |ns| {
+        sign_attestation(
+            &*ORIGIN,
+            &domain(),
+            *hash.as_bytes(),
+            ns,
+            now,
+            decdn_protocol::DEFAULT_ATTESTATION_TTL_SEC,
+        )
+    };
+    let in9 = sign(ns9)?;
+    assert!(store.keep(*hash.as_bytes(), sign(ns7)?));
+    assert!(store.keep(*hash.as_bytes(), in9.clone()));
+    seats.unseat(ns7, ORIGIN.address());
+
+    let req = decdn_protocol::client::StreamRequest {
+        hash: *hash.as_bytes(),
+        namespace_id: ns7.to_be_bytes(),
+        payment_pool: decdn_protocol::PoolAccount::eip155(421_614, [0x34; 20]),
+        pool_id: [0; 32],
+        byte_offset: 0,
+        byte_len: 0,
+        timestamp_us: now,
+    };
+    assert!(handler.attested_now(hash, ns7.to_be_bytes()));
+    assert!(handler.attested(hash, ns7.to_be_bytes()).await);
+    let (resp, ext) = signed(
+        handler
+            .sign_served(&req, 1, 1024, decdn_protocol::Coverage::full(1))
+            .await?,
+    )?;
+    assert!(resp.body.ok);
+    assert_eq!(ext.origin_attestation, Some(in9));
     Ok(())
 }
 
@@ -2555,7 +2619,7 @@ async fn an_unattested_hash_is_refused_and_wanted() {
     let (handler, _dir) =
         handler_for_tests_with(&metrics, U256::ZERO, Some(Arc::clone(&store))).await;
     let hash = Hash::new(b"held with no attestation");
-    assert!(!handler.attested(hash).await);
+    assert!(!handler.attested(hash, [0; 32]).await);
     let now = crate::handlers::timestamp_skew::now_us();
     assert_eq!(store.wanted_due(now, 8), vec![*hash.as_bytes()]);
 }

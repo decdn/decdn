@@ -570,8 +570,9 @@ impl ClientHandler {
     /// and no payment on the ingest side, so no discovery, no `PeerSource`, no
     /// `NodeFunder`, and no upstream counterparty.
     ///
-    /// `total_bytes` is the size the origin's `{H}.sizeproof` proves, read
-    /// by the caller through [`decdn_cache::CacheEngine::origin_presence`]. The
+    /// `total_bytes` is the size an origin root's `.meta` header proves, read
+    /// by the caller through [`decdn_cache::CacheEngine::origin_presence`] in
+    /// the request's namespace. The
     /// request may be whole-blob, bounded, or resumed: the serve leg clamps delivery
     /// to `[byte_offset, end)` and the local pull leg fills only that span's missing
     /// chunk groups, so a bounded request pulls exactly its aligned span from
@@ -758,10 +759,13 @@ impl ClientHandler {
             let ledger = Arc::new(decdn_client::PoolLedger::new(
                 decdn_client::Cumulative::default(),
             ));
+            // The pull reads the roots of the owning request's namespace; a
+            // serve that attaches to this fill streams what it lands.
             let source = crate::node_origin::BackendSource::new(
                 engine.clone(),
                 *hash.as_bytes(),
                 total_bytes,
+                req.namespace_id,
                 ledger,
             );
             // The pull runs on its own thread and runtime, which starts with no

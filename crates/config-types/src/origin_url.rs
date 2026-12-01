@@ -46,8 +46,8 @@ fn redact_raw_for_log(raw: &str) -> String {
 /// [`OriginUrl`], the following invariants are guaranteed by the type:
 ///
 /// 1. Scheme is `http` or `https`.
-/// 2. Path ends with a trailing `/`, so `{base}.join(&hex)` produces
-///    `{base}/{hex}` rather than overwriting the final path component.
+/// 2. Path ends with a trailing `/`, so `{base}.join(&key)` produces
+///    `{base}/{key}` rather than overwriting the final path component.
 /// 3. No query string or fragment — both silently get dropped by
 ///    `Url::join` and would turn into invisible footguns.
 #[derive(Debug, Clone)]

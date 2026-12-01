@@ -286,11 +286,13 @@ bonds, registers the node, and prints a go/no-go summary
   set `[network] external_addrs = ["<public-ip>:<port>"]`: `decdn setup` registers it when no
   `--multiaddr` is given, and the node advertises it to peers. `--region` is an ISO 3166-1 alpha-2
   country code ([ADR 030](adr/030-node-region-self-attestation.md)).
-- **Your own content.** Import it into a local origin store with
-  `decdn origin import --input <path> --to <dir>`, then write the node config with
-  `decdn config init --origin file://<absolute-dir>` (`--force` replaces an existing one).
-  For an S3 origin, import to a local directory and `aws s3 sync` it to the bucket: the
-  two layouts are identical.
+- **Your own content.** Your files stay where they are. Index them in place with
+  `decdn origin index <dir>`, which writes one `.decdn/{hh}/{H}.meta` per distinct file, then
+  write the node config with `decdn config init --origin file://<absolute-dir>` (`--force`
+  replaces an existing one) and set the origin's `namespaces` to the namespace ids it serves.
+  For an S3 origin, run `decdn origin index s3://<bucket>/<prefix>`, or index a local
+  directory and sync it, `.decdn/` included, to the bucket. Run `decdn origin index` again
+  after every change to the files.
 
 </details>
 

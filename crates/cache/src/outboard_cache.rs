@@ -1,5 +1,6 @@
-//! A byte-bounded, least-recently-used memory cache of origin `{H}.obao4`
-//! outboards (ADR 037 § Range-scoped origin pull).
+//! A byte-bounded, least-recently-used memory cache of origin outboards, each
+//! read from behind a blob's `.meta` header (ADR 037 § Range-scoped origin
+//! pull).
 //!
 //! An outboard is content-derived and `blob / 256` bytes. Every draw of a fill
 //! reads it from this cache, so the origin serves it once per hash while the
@@ -31,14 +32,14 @@ pub(crate) const OUTBOARD_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 /// `O(n)` eviction scan, grow very large.
 pub(crate) const OUTBOARD_CACHE_ENTRIES: usize = 4096;
 
-/// A cached outboard and the index, in the engine's origin chain, of the origin
+/// A cached outboard and the index, in the engine's origin roots, of the root
 /// that served it.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedOutboard {
     /// The outboard bytes, of the exact length for the blob size they were
     /// gated against.
     pub(crate) bytes: Bytes,
-    /// Position of the serving origin in the engine's origin chain.
+    /// Position of the serving root in the engine's origin roots.
     pub(crate) origin_ix: usize,
 }
 

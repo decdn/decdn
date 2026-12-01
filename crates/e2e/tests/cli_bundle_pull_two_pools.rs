@@ -107,7 +107,7 @@ async fn run() -> anyhow::Result<()> {
         "holder A seeded blob hashes mismatch: {hashes_a:?}"
     );
     let (holder_b, hashes_b) =
-        NodeFixture::launch_with_blobs_on_payment_pool(&chain, pool2, "US", &[b.as_slice()])
+        NodeFixture::launch_with_blobs_on_payment_pool(&chain, pool2, "US", &[b.as_slice()], &[])
             .await?;
     anyhow::ensure!(
         hashes_b == vec![b_hash],

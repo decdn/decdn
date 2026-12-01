@@ -579,7 +579,10 @@ pub(crate) async fn holder_snapshot(
                     hashes.insert(hash);
                     continue;
                 }
-                match cache.origin_presence(hash).await {
+                match cache
+                    .origin_presence(hash, decdn_cache::ANY_NAMESPACE)
+                    .await
+                {
                     decdn_cache::OriginPresence::Present(_) => {
                         hashes.insert(hash);
                     }
@@ -1318,25 +1321,20 @@ async fn fetch_coverage(cache: &decdn_cache::CacheEngine, hash: ContentHash) -> 
 }
 
 /// The origin attestation to publish `hash` with (ADR 022 § Origin
-/// Attestation): the live one the node holds, else its own when its operator
-/// holds an origin seat and its own backend holds the hash. `None` when it has
-/// neither.
+/// Attestation): the live one the node holds that expires last, else its own
+/// when its operator holds an origin seat, signed in each namespace whose
+/// origin roots hold the hash. `None` when it has neither.
 async fn attestation_for(
     cache: &decdn_cache::CacheEngine,
     attestations: &Attestations,
     hash: ContentHash,
 ) -> Option<OriginAttestation> {
-    let mut attestation = attestations.live(hash.as_bytes());
-    if attestation.is_none()
-        && attestations.can_attest_own()
-        && matches!(
-            cache
-                .origin_presence(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
-                .await,
-            decdn_cache::OriginPresence::Present(_)
-        )
-    {
-        attestation = attestations.attest_own(*hash.as_bytes());
+    let mut attestation = attestations.live(hash.as_bytes(), decdn_cache::ANY_NAMESPACE);
+    if attestation.is_none() && attestations.can_attest_own() {
+        let holding = cache
+            .origin_namespaces_holding(iroh_blobs::Hash::from_bytes(*hash.as_bytes()))
+            .await;
+        attestation = attestations.attest_own(*hash.as_bytes(), &holding);
     }
     if attestation.is_none() {
         tracing::debug!(

@@ -1,6 +1,6 @@
 //! Serve-side stream-while-store e2e (#1130).
 //!
-//! A cache miss whose origin publishes `{H}`, `{H}.obao4` and `{H}.sizeproof`
+//! A cache miss whose origin publishes a blob and its `.decdn/{hh}/{H}.meta`
 //! is served by streaming straight from the origin into the paying client
 //! while teeing the bytes into the local store (`serve_via_backend_origin`).
 //! Three journeys prove the whole tier end to end, against a real anvil
@@ -11,10 +11,10 @@
 //!    exact bytes on the first attempt, and the node ends up holding the blob
 //!    in its cache (teed) — proven by a second fetch that no longer needs the
 //!    origin at all.
-//! 2. **Faults (no outboard).** The size proof admits the open, and the
-//!    missing `{H}.obao4` is an origin fault: the fetch fails and the node
-//!    stays healthy.
-//! 3. **Corrupt-safe.** A tampered `{H}.obao4` (a flipped byte in the middle,
+//! 2. **Faults (outboard cut short).** The `.meta` header admits the open,
+//!    and the outboard cut short is an origin fault: the fetch fails and the
+//!    node stays healthy.
+//! 3. **Corrupt-safe.** A tampered outboard (a flipped byte in the middle,
 //!    so the outboard's length is unchanged and the tamper is only caught by
 //!    bao verification, not a length pre-check) must fail the client's fetch
 //!    without panicking the daemon or leaving it unhealthy — only a
@@ -160,9 +160,9 @@ async fn run_streams() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Test B — the origin publishes `{H}` and `{H}.sizeproof` but no `{H}.obao4`.
-/// The size proof admits the open to the stream-while-store tier, and the
-/// missing outboard is an ordinary origin fault (ADR 037 § Origin-tier
+/// Test B: the origin publishes the blob and a `.meta` whose outboard is cut
+/// short. The header admits the open to the stream-while-store tier, and the
+/// short outboard is an ordinary origin fault (ADR 037 § Origin-tier
 /// pull-through): the fetch fails, the node commits no copy and stays
 /// healthy.
 async fn run_missing_outboard_fault() -> anyhow::Result<()> {
@@ -174,7 +174,7 @@ async fn run_missing_outboard_fault() -> anyhow::Result<()> {
     let node = NodeFixture::launch_pull_through_cache(&chain, "US", &[]).await?;
 
     let blob = make_blob(20 * CHUNK_GROUP + 321);
-    // `seed_origin_blob` writes `{H}` and `{H}.sizeproof`, not `{H}.obao4`.
+    // `seed_origin_blob` writes a `.meta` whose outboard is cut short.
     let hash = node.seed_origin_blob(&blob)?;
 
     let client = ClientFixture::new(&chain).await?;
@@ -218,27 +218,9 @@ async fn run_corrupt_outboard() -> anyhow::Result<()> {
     let blob = make_blob(20 * CHUNK_GROUP + 999);
     let hash = node.seed_origin_blob_with_outboard(&blob)?;
 
-    // Corrupt the sibling `{H}.obao4` in place: flip one byte in the middle so
-    // the file's length is unchanged. `{root}/{hex[..2]}/{hex}.obao4` mirrors
-    // the fs-origin shard layout `NodeFixture::seed_origin_blob_with_outboard`
-    // writes into.
-    let hex = hash.to_hex();
-    let shard = hex.as_str().get(..2).context("blob hex too short")?;
-    let outboard_path = node
-        .origin_root()
-        .join(shard)
-        .join(format!("{}.obao4", hex.as_str()));
-    let mut outboard_bytes =
-        std::fs::read(&outboard_path).context("read seeded outboard before corrupting it")?;
-    anyhow::ensure!(
-        !outboard_bytes.is_empty(),
-        "seeded outboard must be non-empty to corrupt its middle byte"
-    );
-    let mid = outboard_bytes.len() / 2;
-    if let Some(byte) = outboard_bytes.get_mut(mid) {
-        *byte ^= 0xFF;
-    }
-    std::fs::write(&outboard_path, &outboard_bytes).context("write corrupted outboard")?;
+    // Corrupt the outboard behind the `.meta` header in place: flip one byte
+    // in the middle so the object's length is unchanged.
+    node.corrupt_origin_outboard(&hash)?;
 
     let client = ClientFixture::new(&chain).await?;
 
@@ -264,13 +246,14 @@ async fn run_corrupt_outboard() -> anyhow::Result<()> {
     // ADR 037 AC 13 / ADR 038 AC 4: the bytes teed before the tamper was caught
     // must NOT have been committed as a local copy. Prove it the way test A
     // proves the opposite — by taking the origin away and asking again. Delete
-    // both the data object and the corrupt outboard, so a second fetch has no
-    // origin left to stream from; it can only succeed if the node kept a copy
-    // of the partial, unverified bytes. A fresh client keeps the first buyer's
-    // lane state from masking the answer.
-    let data_path = node.origin_root().join(shard).join(hex.as_str());
-    std::fs::remove_file(&data_path).context("remove seeded origin data object")?;
-    std::fs::remove_file(&outboard_path).context("remove corrupted origin outboard")?;
+    // both the data object and the `.meta` with the corrupt outboard, so a
+    // second fetch has no origin left to stream from; it can only succeed if
+    // the node kept a copy of the partial, unverified bytes. A fresh client
+    // keeps the first buyer's lane state from masking the answer.
+    std::fs::remove_file(node.origin_source_path(&hash))
+        .context("remove seeded origin data object")?;
+    std::fs::remove_file(node.origin_meta_path(&hash))
+        .context("remove corrupted origin `.meta`")?;
 
     let second_client = ClientFixture::new(&chain).await?;
     let after_origin_removed = second_client

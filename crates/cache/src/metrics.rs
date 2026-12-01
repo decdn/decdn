@@ -89,7 +89,8 @@ pub struct CacheMetrics {
     /// the moment bytes are received from origin, regardless of whether
     /// they pass BLAKE3 verification or land in the store — origin
     /// egress is paid either way. On the range-pull path this includes each
-    /// `{H}.obao4` outboard the origin serves, wrong-length copies too; a
+    /// outboard the origin serves from behind a `.meta` header, wrong-length
+    /// copies too; a
     /// cached outboard is not re-counted. Distinguishes 'serving from cache'
     /// vs. 'paying origin egress' when paired with the node's
     /// `decdn_bytes_served_total`.
@@ -163,7 +164,7 @@ pub struct CacheMetrics {
 
     /// Origin size probes that faulted during an origin rescan — a transport
     /// error, a permanent fault (an HTTP 403, a symlink escape), an open
-    /// breaker or a `{H}.sizeproof` that does not verify from one or more
+    /// breaker or a `.meta` that does not parse or verify from one or more
     /// configured origins with none of them confirming the object, or the
     /// probe walk overrunning its ceiling — rather than answering "held" or
     /// "not held".
@@ -225,7 +226,7 @@ pub struct CacheMetrics {
     pub circuit_breaker_recoveries: Counter,
     /// Origin reads fast-failed by an OPEN circuit-breaker before the
     /// retry/backoff loop ran (#963): a node-to-node `pull_through` fetch, a
-    /// `{H}.sizeproof` read, an outboard read or a range-window read. Each
+    /// `.meta` header read, an outboard read or a range-window read. Each
     /// bump is one read that would
     /// otherwise have incurred up to the full
     /// `max_retries`-worth of exponential backoff against a dead origin;
@@ -319,13 +320,13 @@ pub struct CacheMetrics {
     /// `decdn_cache_recency_seed_failures_total`.
     pub recency_seed_failures: Counter,
     /// Size lookups that the local store could not prove and that every
-    /// origin answered with no `{H}.sizeproof`
+    /// origin root answered with no `.meta`
     /// (`decdn_cache_size_proof_origin_missing_total`). The node states no
     /// size for such a blob and does not serve it from its origin. A nonzero
-    /// rate for content the origin holds means its objects lack the proof
-    /// `decdn origin import` writes. Each lookup counts, including one the
-    /// presence memo answers, and so does each listed object an origin
-    /// rescan finds with no size proof.
+    /// rate for content the origin holds means its objects lack the `.meta`
+    /// `decdn origin index` writes. Each lookup counts, including one the
+    /// presence memo answers, and so does each listed `.meta` an origin
+    /// rescan finds gone when it reads it.
     ///
     /// Field name omits `_total`: the emitted name is
     /// `decdn_cache_size_proof_origin_missing_total`.
@@ -366,7 +367,7 @@ pub struct CacheMetrics {
     /// Field name omits `_total`: the emitted name is
     /// `decdn_cache_held_corruption_quarantined_total`.
     pub held_corruption_quarantined: Counter,
-    /// Origin reads on the range-pull path (an `{H}.obao4` fetch or one data
+    /// Origin reads on the range-pull path (an outboard fetch or one data
     /// window) that ran past their time budget (ADR 037). The budget is
     /// `cache.node_pull_stall_window_sec` plus the read size at
     /// `cache.node_pull_min_throughput_bps`. Each timeout is also an origin
@@ -380,14 +381,15 @@ pub struct CacheMetrics {
     /// `decdn_cache_origin_range_timeouts_total`.
     pub origin_range_timeouts: Counter,
     /// Ranged origin reads (the outboard or a data window) that faulted after
-    /// a `{H}.sizeproof` proved the blob present: a missing or broken `{H}` or
-    /// `{H}.obao4`, an origin that ignores `Range`, a window that fails
-    /// verification, or a read that failed past its retries or budget. Each
-    /// one memoises an origin fault for the hash, so the next open does not
-    /// serve it from the origin until the fault TTL expires.
+    /// a `.meta` header proved the blob present: an outboard cut short, a
+    /// missing or stale source, an origin that ignores `Range`, a window that
+    /// fails verification, or a read that failed past its retries or budget.
+    /// Each one memoises an origin fault for the root and the hash, so the
+    /// next open does not serve it from that root until the fault TTL
+    /// expires.
     ///
     /// Operator-actionable: a nonzero rate means a broken origin publish (run
-    /// `decdn origin import` for the object) or an origin that fails ranged
+    /// `decdn origin index` for the object) or an origin that fails ranged
     /// reads. A store or process fault on the same serve does not count here.
     ///
     /// Field name omits `_total`: the emitted name is

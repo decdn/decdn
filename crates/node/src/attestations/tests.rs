@@ -13,6 +13,11 @@ use crate::dht::seated_origins::SeatedOriginSet;
 
 const HOUR_US: u64 = 3_600_000_000;
 
+/// The fixture origin's namespace, as the store keys it.
+fn ns1() -> NamespaceId {
+    NAMESPACE.to_be_bytes()
+}
+
 fn origin(signer: PrivateKeySigner) -> SelfOrigin {
     SelfOrigin {
         signer: Arc::new(signer),
@@ -34,8 +39,8 @@ fn keep_refuses_an_attestation_no_seated_origin_signed() {
     )
     .unwrap();
     assert!(!store.keep([1; 32], att));
-    assert_eq!(store.held(&[1; 32]), None);
-    assert_eq!(store.live(&[1; 32]), None);
+    assert_eq!(store.held(&[1; 32], ns1()), None);
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), None);
 }
 
 #[test]
@@ -43,7 +48,7 @@ fn keep_refuses_an_expired_attestation() {
     let store = Attestations::in_memory(verifier(), None);
     let stale = attest_at([1; 32], now_us() - 13 * HOUR_US);
     assert!(!store.keep([1; 32], stale));
-    assert_eq!(store.live(&[1; 32]), None);
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), None);
 }
 
 #[test]
@@ -51,7 +56,7 @@ fn a_kept_attestation_is_live() {
     let store = Attestations::in_memory(verifier(), None);
     let att = attest([1; 32]);
     assert!(store.keep([1; 32], att.clone()));
-    assert_eq!(store.live(&[1; 32]), Some(att));
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), Some(att));
 }
 
 #[test]
@@ -62,10 +67,14 @@ fn keep_holds_the_attestation_that_expires_last() {
     let newer = attest_at([1; 32], now);
     assert!(store.keep([1; 32], newer.clone()));
     assert!(store.keep([1; 32], older), "an older one is still valid");
-    assert_eq!(store.held(&[1; 32]), Some(newer.clone()), "but not kept");
+    assert_eq!(
+        store.held(&[1; 32], ns1()),
+        Some(newer.clone()),
+        "but not kept"
+    );
     let newest = attest_at([1; 32], now + 1);
     assert!(store.keep([1; 32], newest.clone()));
-    assert_eq!(store.held(&[1; 32]), Some(newest));
+    assert_eq!(store.held(&[1; 32], ns1()), Some(newest));
 }
 
 #[test]
@@ -96,23 +105,23 @@ fn a_held_attestation_stops_being_live_once_its_origin_is_unseated() {
     let store = Attestations::in_memory(v, None);
     assert!(store.keep([1; 32], attest([1; 32])));
     seated.unseat(NAMESPACE, ORIGIN.address());
-    assert_eq!(store.live(&[1; 32]), None);
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), None);
 }
 
 #[test]
 fn a_seated_node_signs_its_own_attestation_in_its_seat_namespace() {
     let store = Attestations::in_memory(verifier(), Some(origin(ORIGIN.clone())));
     assert!(store.can_attest_own());
-    let att = store.attest_own([2; 32]).expect("self-signed");
+    let att = store.attest_own([2; 32], &[ns1()]).expect("self-signed");
     assert_eq!(att.namespace_id, NAMESPACE.to_be_bytes());
     assert_eq!(att.ttl_sec, MIN_ATTESTATION_TTL_SEC);
     assert_eq!(
         store.verifier().verify([2; 32], &att),
         Some(ORIGIN.address())
     );
-    assert_eq!(store.live(&[2; 32]), Some(att.clone()));
+    assert_eq!(store.live(&[2; 32], ANY_NAMESPACE), Some(att.clone()));
     assert_eq!(
-        store.attest_own([2; 32]),
+        store.attest_own([2; 32], &[ns1()]),
         Some(att),
         "a fresh one is not re-signed"
     );
@@ -129,17 +138,17 @@ fn a_seated_node_re_signs_past_half_life() {
     );
     let aged = attest_at([2; 32], now_us() - 7 * HOUR_US);
     assert!(store.keep([2; 32], aged.clone()));
-    let fresh = store.attest_own([2; 32]).expect("re-signed");
+    let fresh = store.attest_own([2; 32], &[ns1()]).expect("re-signed");
     assert!(fresh.timestamp_us > aged.timestamp_us);
-    assert_eq!(store.held(&[2; 32]), Some(fresh));
+    assert_eq!(store.held(&[2; 32], ns1()), Some(fresh));
 }
 
 #[test]
 fn an_unseated_node_does_not_self_sign() {
     let store = Attestations::in_memory(verifier(), Some(origin(PrivateKeySigner::random())));
     assert!(!store.can_attest_own());
-    assert_eq!(store.attest_own([2; 32]), None);
-    assert_eq!(store.live(&[2; 32]), None);
+    assert_eq!(store.attest_own([2; 32], &[ns1()]), None);
+    assert_eq!(store.live(&[2; 32], ANY_NAMESPACE), None);
 }
 
 #[test]
@@ -156,6 +165,7 @@ fn refresh_is_due_between_half_life_and_three_quarters() {
         due,
         vec![RefreshDue {
             hash: [4; 32],
+            namespace: ns1(),
             attestation: att,
         }]
     );
@@ -167,7 +177,10 @@ fn a_failed_refresh_waits_for_its_retry() {
     let now = now_us();
     assert!(store.keep([4; 32], attest_at([4; 32], now)));
     let late = now + u64::from(DEFAULT_ATTESTATION_TTL_SEC) * 1_000_000 * 3 / 4;
-    assert_eq!(store.refresh_failed([4; 32], late), RefreshFailed::Live);
+    assert_eq!(
+        store.refresh_failed([4; 32], ns1(), late),
+        RefreshFailed::Live
+    );
     assert!(store.refresh_due(late).is_empty());
     assert_eq!(store.refresh_due(late + REFRESH_RETRY_US).len(), 1);
 }
@@ -182,17 +195,25 @@ fn a_lapsed_attestation_stays_held_and_reports_its_lapse_once() {
     assert!(store.keep([4; 32], att.clone()));
     let expired = att.expires_at_us() + 1;
     assert_eq!(
-        store.refresh_failed([4; 32], expired),
+        store.refresh_failed([4; 32], ns1(), expired),
         RefreshFailed::Lapsed { first: true }
     );
     let retry = expired + REFRESH_RETRY_US;
     assert_eq!(store.refresh_due(retry).len(), 1, "still due");
     assert_eq!(
-        store.refresh_failed([4; 32], retry),
+        store.refresh_failed([4; 32], ns1(), retry),
         RefreshFailed::Lapsed { first: false }
     );
-    assert_eq!(store.held(&[4; 32]), Some(att));
-    assert_eq!(store.refresh_failed([5; 32], retry), RefreshFailed::Gone);
+    assert_eq!(store.held(&[4; 32], ns1()), Some(att));
+    assert_eq!(
+        store.refresh_failed([5; 32], ns1(), retry),
+        RefreshFailed::Gone
+    );
+    assert_eq!(
+        store.refresh_failed([4; 32], ANY_NAMESPACE, retry),
+        RefreshFailed::Gone,
+        "no entry in that namespace"
+    );
 }
 
 /// `forget_if_held` removes only the attestation the caller read, so a
@@ -206,9 +227,9 @@ fn forget_if_held_keeps_a_replaced_entry() {
     assert!(store.keep([4; 32], old.clone()));
     assert!(store.keep([4; 32], fresh.clone()));
     assert!(!store.forget_if_held(&[4; 32], &old));
-    assert_eq!(store.held(&[4; 32]), Some(fresh.clone()));
+    assert_eq!(store.held(&[4; 32], ns1()), Some(fresh.clone()));
     assert!(store.forget_if_held(&[4; 32], &fresh));
-    assert_eq!(store.held(&[4; 32]), None);
+    assert_eq!(store.held(&[4; 32], ns1()), None);
 }
 
 /// A held attestation that is no longer valid is replaced by a valid one,
@@ -239,9 +260,9 @@ fn keep_replaces_a_later_expiring_attestation_whose_signer_lost_its_seat() {
     .unwrap();
     assert!(store.keep([4; 32], later));
     seats.unseat(NAMESPACE, ORIGIN.address());
-    assert_eq!(store.live(&[4; 32]), None);
+    assert_eq!(store.live(&[4; 32], ANY_NAMESPACE), None);
     assert!(store.keep([4; 32], earlier.clone()));
-    assert_eq!(store.live(&[4; 32]), Some(earlier));
+    assert_eq!(store.live(&[4; 32], ANY_NAMESPACE), Some(earlier));
 }
 
 /// A wanted hash comes due once, then waits for its retry. Keeping an
@@ -280,12 +301,12 @@ fn a_leftover_temporary_file_is_removed_at_load() {
         assert!(store.keep([3; 32], att.clone()));
     }
     let files = dir.path().join(ATTESTATIONS_DIR);
-    let real = files.join(file_name(&[3; 32]));
+    let real = files.join(file_name(&[3; 32], &ns1()));
     let tmp = real.with_extension("tmp");
     std::fs::copy(&real, &tmp).unwrap();
     std::fs::remove_file(&real).unwrap();
     let store = Attestations::open(verifier(), dir.path(), None);
-    assert_eq!(store.held(&[3; 32]), None);
+    assert_eq!(store.held(&[3; 32], ns1()), None);
     assert!(!tmp.exists());
 }
 
@@ -333,10 +354,10 @@ fn concurrent_keeps_hold_the_attestation_that_expires_last() {
             scope.spawn(move || assert!(store.keep([6; 32], offer.clone())));
         }
     });
-    assert_eq!(store.held(&[6; 32]), Some(newest.clone()));
+    assert_eq!(store.held(&[6; 32], ns1()), Some(newest.clone()));
     drop(store);
     let reopened = Attestations::open(verifier(), dir.path(), None);
-    assert_eq!(reopened.held(&[6; 32]), Some(newest));
+    assert_eq!(reopened.held(&[6; 32], ns1()), Some(newest));
 }
 
 /// A file whose recorded signer is not the one its signature recovers to is
@@ -353,12 +374,12 @@ fn a_file_with_a_forged_signer_is_skipped_at_load() {
     let files = dir.path().join(ATTESTATIONS_DIR);
     std::fs::create_dir_all(&files).unwrap();
     std::fs::write(
-        files.join(file_name(&[3; 32])),
+        files.join(file_name(&[3; 32], &ns1())),
         postcard::to_allocvec(&forged).unwrap(),
     )
     .unwrap();
     let store = Attestations::open(verifier(), dir.path(), None);
-    assert_eq!(store.held(&[3; 32]), None);
+    assert_eq!(store.held(&[3; 32], ns1()), None);
 }
 
 #[test]
@@ -370,10 +391,191 @@ fn attestations_survive_a_restart_and_forget_removes_them() {
         assert!(store.keep([3; 32], att.clone()));
     }
     let store = Attestations::open(verifier(), dir.path(), None);
-    assert_eq!(store.live(&[3; 32]), Some(att));
+    assert_eq!(store.live(&[3; 32], ANY_NAMESPACE), Some(att));
     store.forget(&[3; 32]);
     let store = Attestations::open(verifier(), dir.path(), None);
-    assert_eq!(store.held(&[3; 32]), None);
+    assert_eq!(store.held(&[3; 32], ns1()), None);
+}
+
+const NS7: U256 = U256::from_limbs([7, 0, 0, 0]);
+const NS9: U256 = U256::from_limbs([9, 0, 0, 0]);
+
+/// A verifier that admits [`ORIGIN`] in namespaces 7 and 9, with the seat set
+/// so a test can unseat one of them.
+fn seated_in_7_and_9() -> (Arc<SeatedOriginSet>, AttestationVerifier) {
+    let seats = Arc::new(SeatedOriginSet::from_seats([
+        (NS7, ORIGIN.address()),
+        (NS9, ORIGIN.address()),
+    ]));
+    let v = AttestationVerifier::new(
+        Arc::clone(&seats) as Arc<dyn crate::dht::seated_origins::SeatedOrigins>,
+        registered([ORIGIN.address()]),
+        domain(),
+    );
+    (seats, v)
+}
+
+fn attest_in(hash: [u8; 32], ns: U256, timestamp_us: u64) -> OriginAttestation {
+    sign_attestation(
+        &*ORIGIN,
+        &domain(),
+        hash,
+        ns,
+        timestamp_us,
+        DEFAULT_ATTESTATION_TTL_SEC,
+    )
+    .unwrap()
+}
+
+#[test]
+fn keeps_one_per_namespace() {
+    let (_seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let now = now_us();
+    let in7 = attest_in([1; 32], NS7, now);
+    let in9 = attest_in([1; 32], NS9, now - HOUR_US);
+    assert!(store.keep([1; 32], in7.clone()));
+    assert!(store.keep([1; 32], in9.clone()));
+    assert_eq!(store.live(&[1; 32], NS7.to_be_bytes()), Some(in7.clone()));
+    assert_eq!(store.live(&[1; 32], NS9.to_be_bytes()), Some(in9.clone()));
+    assert_eq!(store.held(&[1; 32], NS7.to_be_bytes()), Some(in7.clone()));
+    assert_eq!(store.held(&[1; 32], NS9.to_be_bytes()), Some(in9));
+    assert_eq!(
+        store.live(&[1; 32], ANY_NAMESPACE),
+        Some(in7),
+        "any namespace: the live one that expires last"
+    );
+}
+
+/// Suspending one namespace leaves the content's attestation in another
+/// namespace serving, for a request in either.
+#[test]
+fn suspended_namespace_falls_back() {
+    let (seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let now = now_us();
+    let in7 = attest_in([1; 32], NS7, now);
+    let in9 = attest_in([1; 32], NS9, now - HOUR_US);
+    assert!(store.keep([1; 32], in7));
+    assert!(store.keep([1; 32], in9.clone()));
+    seats.unseat(NS7, ORIGIN.address());
+    assert_eq!(store.live(&[1; 32], NS7.to_be_bytes()), Some(in9.clone()));
+    assert_eq!(store.live(&[1; 32], ANY_NAMESPACE), Some(in9.clone()));
+    assert!(
+        store.keep_offered([1; 32], None),
+        "a ns 7 pull still serves"
+    );
+}
+
+#[test]
+fn attest_own_signs_only_admitted_listed_namespaces() {
+    let (seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, Some(origin(ORIGIN.clone())));
+    assert!(store.can_attest_own());
+    let att = store
+        .attest_own([2; 32], &[NS9.to_be_bytes()])
+        .expect("signed in 9");
+    assert_eq!(att.namespace_id, NS9.to_be_bytes());
+    assert_eq!(store.held(&[2; 32], NS9.to_be_bytes()), Some(att));
+    assert_eq!(store.held(&[2; 32], NS7.to_be_bytes()), None);
+
+    // A listed namespace the operator holds no seat in is not signed.
+    seats.unseat(NS7, ORIGIN.address());
+    store.attest_own([3; 32], &[NS7.to_be_bytes(), NS9.to_be_bytes()]);
+    assert_eq!(store.held(&[3; 32], NS7.to_be_bytes()), None);
+    assert!(store.held(&[3; 32], NS9.to_be_bytes()).is_some());
+    assert_eq!(store.attest_own([4; 32], &[NS7.to_be_bytes()]), None);
+}
+
+#[test]
+fn persist_round_trip_per_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_us();
+    let in7 = attest_in([3; 32], NS7, now);
+    let in9 = attest_in([3; 32], NS9, now);
+    {
+        let (_seats, v) = seated_in_7_and_9();
+        let store = Attestations::open(v, dir.path(), None);
+        assert!(store.keep([3; 32], in7.clone()));
+        assert!(store.keep([3; 32], in9.clone()));
+    }
+    let files = dir.path().join(ATTESTATIONS_DIR);
+    assert!(files.join(file_name(&[3; 32], &NS7.to_be_bytes())).exists());
+    let (_seats, v) = seated_in_7_and_9();
+    let store = Attestations::open(v.clone(), dir.path(), None);
+    assert_eq!(store.held(&[3; 32], NS7.to_be_bytes()), Some(in7));
+    assert_eq!(store.held(&[3; 32], NS9.to_be_bytes()), Some(in9));
+    store.forget(&[3; 32]);
+    let store = Attestations::open(v, dir.path(), None);
+    assert_eq!(
+        store.live(&[3; 32], ANY_NAMESPACE),
+        None,
+        "forget drops both"
+    );
+}
+
+/// A file named for its hash alone does not load, and the load removes it.
+#[test]
+fn a_hash_only_file_name_is_removed_at_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let att = attest([3; 32]);
+    {
+        let store = Attestations::open(verifier(), dir.path(), None);
+        assert!(store.keep([3; 32], att));
+    }
+    let files = dir.path().join(ATTESTATIONS_DIR);
+    let real = files.join(file_name(&[3; 32], &NAMESPACE.to_be_bytes()));
+    let name = file_name(&[3; 32], &NAMESPACE.to_be_bytes());
+    let hash_only = files.join(name.get(..64).unwrap());
+    std::fs::rename(&real, &hash_only).unwrap();
+    let store = Attestations::open(verifier(), dir.path(), None);
+    assert_eq!(store.held(&[3; 32], NAMESPACE.to_be_bytes()), None);
+    assert!(!hash_only.exists());
+}
+
+#[test]
+fn refresh_due_is_per_namespace() {
+    let (_seats, v) = seated_in_7_and_9();
+    let store = Attestations::in_memory(v, None);
+    let now = now_us();
+    let in7 = attest_in([4; 32], NS7, now);
+    let in9 = attest_in([4; 32], NS9, now - HOUR_US);
+    assert!(store.keep([4; 32], in7.clone()));
+    assert!(store.keep([4; 32], in9.clone()));
+    let late = now + u64::from(DEFAULT_ATTESTATION_TTL_SEC) * 1_000_000 * 3 / 4;
+    let due = store.refresh_due(late);
+    assert_eq!(
+        due,
+        vec![
+            RefreshDue {
+                hash: [4; 32],
+                namespace: NS9.to_be_bytes(),
+                attestation: in9.clone(),
+            },
+            RefreshDue {
+                hash: [4; 32],
+                namespace: NS7.to_be_bytes(),
+                attestation: in7.clone(),
+            },
+        ]
+    );
+    assert_eq!(
+        store.refresh_failed([4; 32], NS9.to_be_bytes(), late),
+        RefreshFailed::Live
+    );
+    let due: Vec<_> = store
+        .refresh_due(late)
+        .into_iter()
+        .map(|d| d.namespace)
+        .collect();
+    assert_eq!(due, vec![NS7.to_be_bytes()], "ns 9 waits for its retry");
+    // `forget_if_held` matches in the attestation's own namespace.
+    let mut refiled = in9.clone();
+    refiled.namespace_id = NS7.to_be_bytes();
+    assert!(!store.forget_if_held(&[4; 32], &refiled));
+    assert!(store.forget_if_held(&[4; 32], &in9));
+    assert_eq!(store.held(&[4; 32], NS9.to_be_bytes()), None);
+    assert_eq!(store.held(&[4; 32], NS7.to_be_bytes()), Some(in7));
 }
 
 #[test]
@@ -387,6 +589,8 @@ fn another_namespaces_seat_does_not_self_sign_here() {
         domain(),
     );
     let store = Attestations::in_memory(v, Some(origin(ORIGIN.clone())));
-    let att = store.attest_own([6; 32]).expect("seated in 5");
+    let five = U256::from(5).to_be_bytes();
+    assert_eq!(store.attest_own([6; 32], &[ns1()]), None, "no seat in 1");
+    let att = store.attest_own([6; 32], &[five]).expect("seated in 5");
     assert_eq!(att.namespace_id, U256::from(5).to_be_bytes());
 }

@@ -337,7 +337,13 @@ fn cfg_with_origins(origins: Vec<ResolvedOrigin>) -> (tempfile::TempDir, Resolve
             disk_headroom_mb: 8192,
             max_blob_size_mb: 128,
             max_rate_per_mb: 0,
-            origins,
+            origins: origins
+                .into_iter()
+                .map(|backend| decdn_common::config::ResolvedOriginEntry {
+                    backend,
+                    namespaces: vec![alloy::primitives::U256::from(1)],
+                })
+                .collect(),
             pinned_hashes: decdn_cache::PinnedHashes::empty(),
             origin_retry: decdn_cache::RetryPolicy::default(),
             circuit_breaker: decdn_cache::CircuitBreakerPolicy::default(),

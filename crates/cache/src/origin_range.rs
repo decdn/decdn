@@ -1,8 +1,9 @@
-//! Windowed origin range pulls (#2065): the requested span is fetched in bounded
-//! windows of [`RANGE_PULL_WINDOW_BYTES`] against an `{H}.obao4` outboard that
-//! the engine caches per hash, so a range pull holds `O(window + outboard)`
-//! bytes whatever its length. Each origin read runs under a time budget
-//! (see [`crate::CacheEngine::set_origin_read_budget`]).
+//! Windowed origin range pulls (#2065): the requested span of a source path is
+//! fetched in bounded windows of [`RANGE_PULL_WINDOW_BYTES`] against the
+//! outboard behind the blob's `.meta` header, which the engine caches per
+//! hash, so a range pull holds `O(window + outboard)` bytes whatever its
+//! length. Each origin read runs under a time budget (see
+//! [`crate::CacheEngine::set_origin_read_budget`]).
 //!
 //! [`crate::CacheEngine::origin_range_wire`] (the own-origin serve-miss spine's
 //! pull leg) builds on the `OriginRangeCursor` here. It needs ONE coherent
@@ -60,7 +61,7 @@ impl OriginReadBudget {
 }
 use crate::range_pull::{AlignedRange, IROH_BLOCK_SIZE};
 
-/// Largest data span one [`Origin::fetch_range_data`] call fetches. A multiple
+/// Largest data span one [`Origin::read_range`] call of a source fetches. A multiple
 /// of the 16 KiB chunk group, and windows start on the group-aligned
 /// `fetch_start`, so no bao leaf straddles two windows. A range pull holds about
 /// two windows (the fetched span and its encoding) plus the outboard, whatever
@@ -190,12 +191,14 @@ pub(crate) enum WindowFetch {
     WrongLength { start: u64, end: u64, got: usize },
 }
 
-/// One origin serving the data of `hash`, walking the windows of the span it was
-/// opened for, in order. The outboard is UNTRUSTED until a window verifies
-/// against the root `H`.
+/// One origin source serving the data of `hash`, walking the windows of the
+/// span it was opened for, in order. The outboard is UNTRUSTED until a window
+/// verifies against the root `H`.
 pub(crate) struct OriginRangeCursor {
     origin: Arc<dyn Origin>,
     hash: Hash,
+    /// The source path every window reads.
+    key: String,
     outboard: Bytes,
     /// Time budget for each window fetch; `None` is unbounded.
     budget: Option<OriginReadBudget>,
@@ -209,10 +212,10 @@ pub(crate) struct OriginRangeCursor {
 }
 
 impl OriginRangeCursor {
-    /// Open a cursor on `origin` for `aligned` against the already-read
-    /// `outboard`, and fetch the first window. `Ok(None)` when this origin
-    /// declines the first window, so the caller can advance the origin chain
-    /// before it commits to this origin. Each window fetch runs under `budget`
+    /// Open a cursor on the source `key` of `origin` for `aligned` against the
+    /// already-read `outboard`, and fetch the first window. `Ok(None)` when
+    /// the source is missing, so the caller can try the next source or root
+    /// before it commits to this one. Each window fetch runs under `budget`
     /// and under `guard`, which retries a transient fault within the budget
     /// ([`guarded_origin_read`]).
     ///
@@ -223,9 +226,11 @@ impl OriginRangeCursor {
     ///
     /// [`CacheError::OriginError`] for an origin transport fault or a window
     /// fetch past its budget.
+    #[allow(clippy::too_many_arguments)] // one per cursor part
     pub(crate) async fn open(
         origin: Arc<dyn Origin>,
         hash: Hash,
+        key: String,
         aligned: &AlignedRange,
         outboard: Bytes,
         budget: Option<OriginReadBudget>,
@@ -235,6 +240,7 @@ impl OriginRangeCursor {
         let mut cursor = Self {
             origin,
             hash,
+            key,
             outboard,
             budget,
             guard,
@@ -266,6 +272,25 @@ impl OriginRangeCursor {
         matches!(self.pending, Some(WindowFetch::WrongLength { .. }))
     }
 
+    /// Whether the first chunk group of the first window verifies against
+    /// `H` through the cursor's outboard, for a `blob_size`-byte blob. One
+    /// chunk-group verify, CPU only: a source whose first chunk group changed
+    /// since it was indexed fails here, so the caller tries the next source
+    /// before it commits. A change past the first chunk group passes here and
+    /// faults the draw.
+    pub(crate) fn first_window_verifies(&self, blob_size: u64) -> bool {
+        match &self.pending {
+            Some(WindowFetch::Window(w)) => decdn_bao_range::first_group_verifies(
+                *self.hash.as_bytes(),
+                blob_size,
+                self.outboard.clone(),
+                w.start,
+                &w.data,
+            ),
+            _ => false,
+        }
+    }
+
     /// The next window of the span, in order. `Ok(None)` once every window has
     /// been handed out.
     ///
@@ -294,7 +319,7 @@ impl OriginRangeCursor {
             self.hash,
             "range window fetch",
             self.metrics.as_deref(),
-            || self.origin.fetch_range_data(self.hash, req),
+            || self.origin.read_range(&self.key, req),
         )
         .await?
         {

@@ -11,7 +11,7 @@
 //!
 //! [`verify_size_proof`] is the stock `bao-tree` decoder over the last chunk.
 //! [`encode_size_proof`] builds the proof from what an origin holds: the
-//! group-level `{hex}.obao4` outboard and the bytes of the last chunk group.
+//! group-level pre-order outboard and the bytes of the last chunk group.
 //! The outboard stores no hash below a chunk group, so the encoder computes
 //! the pairs inside the last group from its bytes.
 
@@ -166,7 +166,7 @@ fn subtree_cv(offset: u64, input: &[u8]) -> [u8; 32] {
 /// Build the size proof of a `size`-byte blob with BLAKE3 hash `root`.
 ///
 /// `outboard` is the blob's pre-order outboard at [`IROH_BLOCK_SIZE`], the
-/// bytes of its `{hex}.obao4` object. `tail` is the blob's bytes from
+/// bytes of the outboard in its `.meta` object. `tail` is the blob's bytes from
 /// [`size_proof_tail_start`] to its end: the last chunk group, at most 16 KiB.
 ///
 /// Neither input is trusted. The proof is verified against `root` before it

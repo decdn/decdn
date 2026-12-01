@@ -30,9 +30,8 @@ pub trait SeatedOrigins: Send + Sync + std::fmt::Debug {
     /// Whether `operator` holds an origin seat in `namespace`.
     fn is_seated_in(&self, namespace: U256, operator: &Address) -> bool;
 
-    /// The lowest namespace `operator` holds a seat in, or `None` when it
-    /// holds none. A seated node signs its own attestations in it.
-    fn first_namespace(&self, operator: &Address) -> Option<U256>;
+    /// Whether `operator` holds a seat in at least one non-zero namespace.
+    fn holds_seat(&self, operator: &Address) -> bool;
 
     /// Every operator seated in `namespace`, in no particular order. Empty
     /// when the namespace has no seat, which asks for an early re-read.
@@ -165,13 +164,13 @@ impl SeatedOrigins for SeatedOriginSet {
         seated
     }
 
-    fn first_namespace(&self, operator: &Address) -> Option<U256> {
+    fn holds_seat(&self, operator: &Address) -> bool {
         self.seats
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .by_operator
             .get(operator)
-            .and_then(|namespaces| namespaces.iter().min().copied())
+            .is_some_and(|namespaces| namespaces.iter().any(|ns| !ns.is_zero()))
     }
 
     fn origins_in(&self, namespace: U256) -> Vec<Address> {

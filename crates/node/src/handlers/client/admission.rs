@@ -351,7 +351,7 @@ impl ClientHandler {
             );
             return Err(ServeRejectReason::InsufficientDeposit);
         }
-        let guards = self.send_guards(&lane).await;
+        let guards = self.send_guards(&lane, adm.req.namespace_id).await;
         Ok(Admitted {
             lane_key,
             lane,

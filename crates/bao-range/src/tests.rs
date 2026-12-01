@@ -157,6 +157,52 @@ fn rejects_overlong_range_data() {
     );
 }
 
+/// The first chunk group of a window verifies against the root when it holds
+/// the blob's bytes, at the start and at a later group, and fails when one
+/// byte differs or the outboard is short.
+#[test]
+fn first_group_verifies_only_the_blob_bytes() {
+    let data: Vec<u8> = (0..BLOB_SIZE)
+        .map(|i| u8::try_from(i % 251).expect("fits"))
+        .collect();
+    let encoded = encode_outboard(data.as_slice(), BLOB_SIZE).expect("encode");
+    let root = *bao_tree::blake3::hash(&data).as_bytes();
+    let outboard = Bytes::from(encoded.outboard);
+    let from = |offset: u64| {
+        data.get(usize::try_from(offset).expect("fits")..)
+            .expect("in range")
+    };
+    assert!(first_group_verifies(
+        root,
+        BLOB_SIZE,
+        outboard.clone(),
+        0,
+        &data
+    ));
+    for start in [2 * CHUNK_GROUP_BYTES, 5 * CHUNK_GROUP_BYTES] {
+        assert!(first_group_verifies(
+            root,
+            BLOB_SIZE,
+            outboard.clone(),
+            start,
+            from(start)
+        ));
+    }
+    let mut stale = data.clone();
+    if let Some(byte) = stale.get_mut(7) {
+        *byte ^= 1;
+    }
+    assert!(!first_group_verifies(
+        root,
+        BLOB_SIZE,
+        outboard.clone(),
+        0,
+        &stale
+    ));
+    let short = outboard.slice(..outboard.len() - 1);
+    assert!(!first_group_verifies(root, BLOB_SIZE, short, 0, &data));
+}
+
 // The mirror case: a truncated 206 body is a typed error, not an opaque
 // verification short-read.
 #[test]

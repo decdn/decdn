@@ -18,21 +18,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use decdn_cache::{Hash, HttpOrigin, Origin, OriginRangeFetch, OriginRangeRequest, OutboardFetch};
+use decdn_cache::{HttpOrigin, Origin, OriginRangeFetch, OriginRangeRequest};
 #[cfg(feature = "s3")]
 use decdn_cache::{S3Credentials, S3Origin, S3OriginConfig, parse_origin_url};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-/// The object every data or outboard response serves, in full or as the
-/// requested range. Large enough that a held response can split its body
-/// across two writes.
+/// The object every response serves, in full or as the requested range.
+/// Large enough that a held response can split its body across two writes.
 const BODY: &[u8] = &[0x5A; 64 * 1024];
-
-/// The object every `.sizeproof` request gets: small enough to pass the size
-/// proof read's cap.
-const SIZE_PROOF_BODY: &[u8] = &[0x5A; 64];
 
 /// How long to let a finished leg hand its connection back to the pool
 /// before the next leg checks one out. hyper-util returns the connection on
@@ -45,9 +40,8 @@ const POOL_SETTLE: Duration = Duration::from_secs(1);
 /// headers timeout of its own.
 const LEG_DEADLINE: Duration = Duration::from_secs(10);
 
-/// A keep-alive HTTP/1.1 server. A `.sizeproof` path reads
-/// [`SIZE_PROOF_BODY`]; every other path reads the same object, [`BODY`]: a
-/// `Range: bytes=a-b` request gets `206` and that slice, any other GET gets
+/// A keep-alive HTTP/1.1 server. Every path reads the same object, [`BODY`]:
+/// a `Range: bytes=a-b` request gets `206` and that slice, any other GET gets
 /// `200` and the whole object.
 struct KeepAliveServer {
     url: String,
@@ -131,12 +125,7 @@ async fn serve_connection(
         let head = String::from_utf8_lossy(buf.get(..head_end).unwrap_or(&[])).into_owned();
         buf.drain(..head_end);
         let index = requests.fetch_add(1, Ordering::SeqCst);
-        let request_line = head.lines().next().unwrap_or("");
-        let object = if request_line.contains(".sizeproof") {
-            SIZE_PROOF_BODY
-        } else {
-            BODY
-        };
+        let object = BODY;
         let (status, extra, body) = match requested_range(&head) {
             Some((start, end)) => match object.get(start..=end) {
                 Some(slice) => (
@@ -196,15 +185,19 @@ async fn s3_origin(server: &KeepAliveServer) -> anyhow::Result<Arc<dyn Origin>> 
 /// Every origin operation that sends a request.
 #[derive(Debug, Clone, Copy)]
 enum Op {
-    /// [`Origin::fetch_range_data`]: a ranged GET, body buffered. The
-    /// own-origin serve-miss pull leg reads through this.
+    /// [`Origin::read_range`]: a ranged GET, body buffered. The own-origin
+    /// serve-miss pull leg reads the outboard and the data through this.
     Range,
-    /// [`Origin::fetch_outboard`]: a GET of the sibling outboard, buffered.
-    Outboard,
-    /// [`Origin::fetch_size_proof`]: a GET of the sibling size proof,
-    /// buffered. The presence walk reads through this.
-    SizeProof,
+    /// [`Origin::read_prefix`]: a ranged GET of an object's front, buffered.
+    /// The presence walk reads a `.meta` header through this.
+    Prefix,
 }
+
+/// The `.meta` key [`Op::Prefix`] reads.
+const META_KEY: &str = ".decdn/ab/x.meta";
+
+/// The source key [`Op::Range`] reads.
+const SOURCE_KEY: &str = "media/blob.bin";
 
 /// The range [`Op::Range`] asks for: most of the object, so a held response
 /// still splits its body across two writes.
@@ -214,10 +207,10 @@ const RANGE: OriginRangeRequest = OriginRangeRequest {
 };
 
 /// Run `op` to completion and check what it returned.
-async fn run_op(origin: &dyn Origin, op: Op, hash: Hash) -> anyhow::Result<()> {
+async fn run_op(origin: &dyn Origin, op: Op) -> anyhow::Result<()> {
     match op {
         Op::Range => {
-            let OriginRangeFetch::Ranged { data } = origin.fetch_range_data(hash, RANGE).await?
+            let OriginRangeFetch::Ranged { data } = origin.read_range(SOURCE_KEY, RANGE).await?
             else {
                 anyhow::bail!("the origin declined the range");
             };
@@ -228,17 +221,13 @@ async fn run_op(origin: &dyn Origin, op: Op, hash: Hash) -> anyhow::Result<()> {
                 data.len()
             );
         }
-        Op::Outboard => {
-            let OutboardFetch::Found(data) = origin.fetch_outboard(hash, 1 << 20).await? else {
-                anyhow::bail!("fetch_outboard did not find the outboard");
-            };
-            anyhow::ensure!(data.as_ref() == BODY, "outboard got {} bytes", data.len());
-        }
-        Op::SizeProof => {
-            let proof = origin.fetch_size_proof(hash).await?;
+        Op::Prefix => {
+            let max = u64::try_from(BODY.len())?;
+            let data = origin.read_prefix(META_KEY, max).await?;
             anyhow::ensure!(
-                proof.as_deref() == Some(SIZE_PROOF_BODY),
-                "size proof {proof:?}"
+                data.as_deref() == Some(BODY),
+                "prefix got {:?} bytes",
+                data.as_ref().map(bytes::Bytes::len)
             );
         }
     }
@@ -252,14 +241,9 @@ fn pull_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 /// Run `op` on `rt` within [`LEG_DEADLINE`].
-fn run_leg(
-    rt: &tokio::runtime::Runtime,
-    origin: &dyn Origin,
-    op: Op,
-    hash: Hash,
-) -> anyhow::Result<()> {
+fn run_leg(rt: &tokio::runtime::Runtime, origin: &dyn Origin, op: Op) -> anyhow::Result<()> {
     rt.block_on(async {
-        tokio::time::timeout(LEG_DEADLINE, run_op(origin, op, hash))
+        tokio::time::timeout(LEG_DEADLINE, run_op(origin, op))
             .await
             .map_err(|_| anyhow::anyhow!("{op:?} hung"))?
     })
@@ -267,14 +251,10 @@ fn run_leg(
 
 /// Run `op` on a new current-thread runtime on its own thread, then drop
 /// that runtime: one whole pull leg.
-async fn leg_on_throwaway_runtime(
-    origin: Arc<dyn Origin>,
-    op: Op,
-    hash: Hash,
-) -> anyhow::Result<()> {
+async fn leg_on_throwaway_runtime(origin: Arc<dyn Origin>, op: Op) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || {
         let rt = pull_runtime()?;
-        let outcome = run_leg(&rt, &*origin, op, hash);
+        let outcome = run_leg(&rt, &*origin, op);
         drop(rt);
         outcome
     })
@@ -291,10 +271,9 @@ async fn keep_alive_survives_a_dropped_pull_runtime(
 ) -> anyhow::Result<()> {
     let server = KeepAliveServer::start(None).await?;
     let origin = origin_for.build(&server).await?;
-    let hash = Hash::new(b"keep-alive-marker");
-    leg_on_throwaway_runtime(Arc::clone(&origin), opener, hash).await?;
+    leg_on_throwaway_runtime(Arc::clone(&origin), opener).await?;
     tokio::time::sleep(POOL_SETTLE).await;
-    leg_on_throwaway_runtime(origin, Op::Range, hash).await?;
+    leg_on_throwaway_runtime(origin, Op::Range).await?;
     anyhow::ensure!(
         server.accepts() == 1,
         "the second leg dialled a new connection instead of reusing the one {opener:?} \
@@ -313,7 +292,6 @@ async fn in_flight_request_survives_its_connection_openers_runtime_drop(
 ) -> anyhow::Result<()> {
     let server = KeepAliveServer::start(Some(1)).await?;
     let origin = origin_for.build(&server).await?;
-    let hash = Hash::new(b"in-flight-marker");
 
     // Leg A: read a range on its own runtime, report, then keep the runtime
     // alive until told to drop it.
@@ -322,7 +300,7 @@ async fn in_flight_request_survives_its_connection_openers_runtime_drop(
     let origin_a = Arc::clone(&origin);
     let leg_a = std::thread::spawn(move || -> anyhow::Result<()> {
         let rt = pull_runtime()?;
-        let _ = a_done_tx.send(run_leg(&rt, &*origin_a, Op::Range, hash));
+        let _ = a_done_tx.send(run_leg(&rt, &*origin_a, Op::Range));
         let _ = drop_a_rx.recv();
         drop(rt);
         Ok(())
@@ -333,7 +311,7 @@ async fn in_flight_request_survives_its_connection_openers_runtime_drop(
     // Leg B: run `op`; the server holds its response mid-body.
     let origin_b = Arc::clone(&origin);
     let leg_b = std::thread::spawn(move || -> anyhow::Result<()> {
-        run_leg(&pull_runtime()?, &*origin_b, op, hash)
+        run_leg(&pull_runtime()?, &*origin_b, op)
     });
     let join_b = || async move {
         tokio::task::spawn_blocking(move || leg_b.join())
@@ -412,12 +390,11 @@ macro_rules! in_flight_tests {
 
 keep_alive_tests! {
     http_keep_alive_survives_a_dropped_range_runtime: Http, Range;
-    http_keep_alive_survives_a_dropped_outboard_runtime: Http, Outboard;
-    http_keep_alive_survives_a_dropped_size_proof_runtime: Http, SizeProof;
+    http_keep_alive_survives_a_dropped_prefix_runtime: Http, Prefix;
 }
 
 in_flight_tests! {
-    http_in_flight_outboard_survives_its_connection_openers_runtime_drop: Http, Outboard;
+    http_in_flight_prefix_survives_its_connection_openers_runtime_drop: Http, Prefix;
     http_in_flight_range_survives_its_connection_openers_runtime_drop: Http, Range;
 }
 
@@ -430,12 +407,11 @@ mod s3 {
 
     keep_alive_tests! {
         s3_keep_alive_survives_a_dropped_range_runtime: S3, Range;
-        s3_keep_alive_survives_a_dropped_outboard_runtime: S3, Outboard;
-        s3_keep_alive_survives_a_dropped_size_proof_runtime: S3, SizeProof;
+        s3_keep_alive_survives_a_dropped_prefix_runtime: S3, Prefix;
     }
 
     in_flight_tests! {
-        s3_in_flight_outboard_survives_its_connection_openers_runtime_drop: S3, Outboard;
+        s3_in_flight_prefix_survives_its_connection_openers_runtime_drop: S3, Prefix;
         s3_in_flight_range_survives_its_connection_openers_runtime_drop: S3, Range;
     }
 }

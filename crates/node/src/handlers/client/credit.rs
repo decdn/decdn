@@ -19,10 +19,14 @@ use super::{
     MAX_PROOFS_PER_CHUNK, Mutex, RecvStream, SendStream, U256, VoucherRejectReason, VoucherStop,
 };
 
-/// What a stream holds for the checks that run before each send: the signer's
-/// held cap for the signer re-check, and the clock of the wall-clock re-checks.
+/// What a stream holds for the checks that run before each send: the request's
+/// namespace for the attestation check, the signer's held cap for the signer
+/// re-check, and the clock of the wall-clock re-checks.
 #[derive(Debug)]
 pub(super) struct SendGuards {
+    /// The namespace the stream's request names, which the attestation check
+    /// prefers ([`crate::attestations::Attestations::live`]).
+    namespace: [u8; 32],
     /// The cap the node holds on the lane, or `None` when no re-check applies.
     held_signer_cap: Option<U256>,
     /// When the pool and signer re-checks last ran.
@@ -42,10 +46,16 @@ pub(super) enum Acquired {
 }
 
 impl ClientHandler {
-    /// The checks state for one stream. The clock starts now, because
-    /// admission already verified solvency once.
-    pub(super) async fn send_guards(&self, lane: &Arc<Mutex<LaneDeliveryState>>) -> SendGuards {
+    /// The checks state for one stream. `namespace` is the request's
+    /// namespace. The clock starts now, because admission already verified
+    /// solvency once.
+    pub(super) async fn send_guards(
+        &self,
+        lane: &Arc<Mutex<LaneDeliveryState>>,
+        namespace: [u8; 32],
+    ) -> SendGuards {
         SendGuards {
+            namespace,
             held_signer_cap: Some(lane.lock().await.state.cap),
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
@@ -85,7 +95,7 @@ impl ClientHandler {
             Self::terminate_for_takedown(send, recv, hash);
             return Ok(Some(ServeStop::Takedown));
         }
-        if !self.attested_now(hash) {
+        if !self.attested_now(hash, guards.namespace) {
             Self::terminate_unattested(send, recv, hash);
             return Ok(Some(ServeStop::Unattested));
         }

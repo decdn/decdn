@@ -207,6 +207,11 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # walkdir for stable directory traversal, globset for `--exclude` patterns,
 # blake3 direct so the publisher CLI doesn't have to pull iroh-blobs.
 walkdir = "2"
+# Sans-IO S3 request signing for `decdn origin index`/`bundle` against a bucket:
+# it yields presigned URLs the CLI sends with `reqwest`, and parses list XML.
+# `default-features = false` keeps the crate to HMAC/SHA-2 (`rustcrypto`) and the
+# list parser (`xml`); no `aws-*` crate is linked.
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
 globset = "0.4"
 blake3 = "1"
 

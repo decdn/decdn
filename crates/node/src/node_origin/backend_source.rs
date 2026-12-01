@@ -44,7 +44,7 @@ use std::sync::Arc;
 use alloy::primitives::U256;
 use bytes::Bytes;
 use decdn_bao_range::AlignedRange;
-use decdn_cache::{CacheEngine, CacheError, CacheResult, Hash, OriginRangeWire};
+use decdn_cache::{CacheEngine, CacheError, CacheResult, Hash, NamespaceId, OriginRangeWire};
 use decdn_client::sink::StashedFault;
 use decdn_client::source::SourceFuture;
 use decdn_client::{BlobSource, PoolLedger, UpstreamPullHeader, VoucherProgress};
@@ -53,32 +53,38 @@ use iroh_io::AsyncStreamReader;
 /// The node's unpaid [`BlobSource`] for the own-origin serve-miss flow.
 ///
 /// One `BackendSource` serves one gap-driven fetch of the blob `root` (a
-/// `total_bytes`-byte blob) out of `engine`'s configured origins. `self_pay` is a
-/// LOCAL completion counter only — see the module docs and
-/// [`BlobSource::finish`].
+/// `total_bytes`-byte blob) out of the origin roots of `engine` that serve
+/// `ns`. `self_pay` is a LOCAL completion counter only: see the module docs
+/// and [`BlobSource::finish`].
 pub(crate) struct BackendSource {
     engine: CacheEngine,
     root: [u8; 32],
     total_bytes: u64,
-    /// Local completion bookkeeping ONLY — no lane, no chain, no counterparty.
+    /// The namespace of the request that opened the fill: every draw reads
+    /// only the origin roots that serve it ([`CacheEngine::origin_range_wire`]).
+    ns: NamespaceId,
+    /// Local completion bookkeeping ONLY: no lane, no chain, no counterparty.
     self_pay: Arc<PoolLedger>,
 }
 
 impl BackendSource {
     /// Build an unpaid own-origin source for `root` (a `total_bytes`-byte blob)
-    /// over `engine`, whose `self_pay` ledger the caller also drives the
-    /// completion frontier off (the SAME `Arc` the driver is handed). See the
-    /// module docs for why the ledger is local bookkeeping, not payment.
+    /// over the roots of `engine` that serve `ns`, whose `self_pay` ledger the
+    /// caller also drives the completion frontier off (the SAME `Arc` the
+    /// driver is handed). See the module docs for why the ledger is local
+    /// bookkeeping, not payment.
     pub(crate) const fn new(
         engine: CacheEngine,
         root: [u8; 32],
         total_bytes: u64,
+        ns: NamespaceId,
         self_pay: Arc<PoolLedger>,
     ) -> Self {
         Self {
             engine,
             root,
             total_bytes,
+            ns,
             self_pay,
         }
     }
@@ -118,7 +124,7 @@ impl BlobSource for BackendSource {
             // `?`.
             let wire = self
                 .engine
-                .origin_range_wire(Hash::from(hash), &range)
+                .origin_range_wire(Hash::from(hash), self.ns, &range)
                 .await?;
             let header = UpstreamPullHeader {
                 total_bytes: self.total_bytes,

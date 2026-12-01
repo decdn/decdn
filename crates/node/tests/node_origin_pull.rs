@@ -28,7 +28,7 @@ use alloy::signers::local::PrivateKeySigner;
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::BytesMut;
-use decdn_cache::origin::{FilesystemOrigin, Origin};
+use decdn_cache::origin::FilesystemOrigin;
 use decdn_cache::{
     CacheEngine, CacheMetrics, CircuitBreakerPolicy, Hash, PinnedHashes, RetryPolicy,
 };
@@ -1186,7 +1186,7 @@ async fn cache_with_blobs(payloads: &[&[u8]]) -> Result<(CacheEngine, tempfile::
 }
 
 /// Build a cache whose local store is EMPTY but whose filesystem origin holds
-/// `payload` as `decdn origin import` publishes it, wired with an
+/// `payload` as `decdn origin index` publishes it, wired with an
 /// `Arc<CacheMetrics>` so a caller can assert `pull_through_bytes`, the origin
 /// egress the node spent. Both temp dirs are returned so the
 /// caller keeps the origin alive across a pull. Used by the #1117 chained-pull
@@ -1209,7 +1209,7 @@ async fn cache_with_fs_origin_only(
     let metrics = Arc::new(CacheMetrics::default());
     let cache = CacheEngine::open_full(
         cache_dir.path(),
-        vec![origin as Arc<dyn Origin>],
+        vec![decdn_cache::test_util::root(origin)],
         16,
         PinnedHashes::empty(),
         RetryPolicy::default(),

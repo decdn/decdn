@@ -6,9 +6,10 @@ use std::time::Duration;
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use bytes::Bytes;
 use decdn_bao_range::IROH_BLOCK_SIZE;
+use decdn_cache::test_util::{MetaObject, meta_object, object_prefix, object_range, root};
 use decdn_cache::{
-    CacheEngine, FillError, FillSession, Hash, Origin, OriginKind, OriginPullError,
-    OriginRangeFetch, OriginRangeRequest, OutboardFetch,
+    ANY_NAMESPACE, CacheEngine, FillError, FillSession, Hash, Origin, OriginKind, OriginPullError,
+    OriginRangeFetch, OriginRangeRequest,
 };
 use decdn_client::{Cumulative, PoolLedger};
 use tokio_util::sync::CancellationToken;
@@ -21,8 +22,8 @@ use super::run_local_pull_leg;
 enum Mode {
     /// Serve the genuine bytes for `H` — a healthy own origin.
     Serve,
-    /// Return a transport error from `fetch_range_data` — an origin the node cannot
-    /// reach (the no-hang-on-fault case).
+    /// Return a transport error from every source read: an origin the node
+    /// cannot reach (the no-hang-on-fault case).
     Fault,
     /// Serve a multi-window blob's first window, then return a transport error
     /// — an origin that fails after the wire has started streaming.
@@ -32,15 +33,17 @@ enum Mode {
     Corrupt,
 }
 
-/// A minimal own-origin double serving one blob's aligned ranges + its
-/// `{H}.obao4` outboard, parameterized by [`Mode`]. Twin of the `FakeOrigin` in
-/// `backend_source.rs`'s tests (kept local — test doubles don't cross module
-/// test boundaries).
+/// The one source path a [`FakeOrigin`]'s `.meta` names.
+const SOURCE: &str = "blob";
+
+/// A minimal own-origin double serving one genuine blob's `.meta` (one source,
+/// [`SOURCE`]) and `data` at that source, parameterized by [`Mode`]. Twin of
+/// the `FakeOrigin` in `backend_source.rs`'s tests (kept local: test doubles
+/// don't cross module test boundaries).
 #[derive(Debug)]
 struct FakeOrigin {
-    hash: Hash,
+    meta: MetaObject,
     data: Bytes,
-    outboard: Bytes,
     mode: FakeMode,
 }
 
@@ -54,7 +57,8 @@ enum FakeMode {
 }
 
 impl FakeOrigin {
-    fn new(hash: Hash, data: &[u8], outboard: Bytes, mode: Mode) -> Self {
+    /// An origin that indexes `genuine` and serves `data` at its source.
+    fn new(genuine: &[u8], data: &[u8], mode: Mode) -> Self {
         // `Corrupt` is expressed by feeding mismatched `data` under `Serve`; only
         // `Fault` needs distinct fetch behaviour, so the stored mode is binary.
         let fake_mode = match mode {
@@ -63,9 +67,8 @@ impl FakeOrigin {
             Mode::FaultMidStream => FakeMode::FaultFrom(decdn_cache::RANGE_PULL_WINDOW_BYTES),
         };
         Self {
-            hash,
+            meta: meta_object(genuine, &[SOURCE]).expect("index the blob"),
             data: Bytes::from(data.to_vec()),
-            outboard,
             mode: fake_mode,
         }
     }
@@ -76,24 +79,27 @@ impl Origin for FakeOrigin {
         OriginKind::Http
     }
 
-    fn fetch_outboard(
+    fn read_prefix(
         &self,
-        hash: Hash,
-        _outboard_max_bytes: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<OutboardFetch, OriginPullError>> + Send + '_>> {
-        let result = if hash == self.hash {
-            OutboardFetch::Found(self.outboard.clone())
-        } else {
-            OutboardFetch::NotFound
-        };
-        Box::pin(async move { Ok(result) })
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let object = (key == self.meta.key).then(|| object_prefix(&self.meta.bytes, max));
+        Box::pin(async move { Ok(object) })
     }
 
-    fn fetch_range_data(
+    fn read_range(
         &self,
-        hash: Hash,
+        key: &str,
         req: OriginRangeRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        if key == self.meta.key {
+            let result = object_range(&self.meta.bytes, req);
+            return Box::pin(async move { result });
+        }
+        if key != SOURCE {
+            return Box::pin(async { Ok(OriginRangeFetch::NotFound) });
+        }
         let faults = match self.mode {
             FakeMode::Serve => false,
             FakeMode::Fault => true,
@@ -106,19 +112,8 @@ impl Origin for FakeOrigin {
                 )))
             });
         }
-        let result = if hash == self.hash {
-            let s = req.fetch_start as usize;
-            let e = req.fetch_end as usize;
-            match self.data.get(s..e) {
-                Some(span) => OriginRangeFetch::Ranged {
-                    data: Bytes::copy_from_slice(span),
-                },
-                None => OriginRangeFetch::NotFound,
-            }
-        } else {
-            OriginRangeFetch::NotFound
-        };
-        Box::pin(async move { Ok(result) })
+        let result = object_range(&self.data, req);
+        Box::pin(async move { result })
     }
 }
 
@@ -150,20 +145,17 @@ async fn engine_with_origin(
         Mode::Serve | Mode::Fault | Mode::Corrupt => test_blob(),
     };
     let ob = PreOrderMemOutboard::create(&data, IROH_BLOCK_SIZE);
-    let root: [u8; 32] = *ob.root.as_bytes();
-    let outboard = Bytes::from(ob.data.clone());
-    let hash = Hash::from(root);
+    let root_hash: [u8; 32] = *ob.root.as_bytes();
     let total = data.len() as u64;
 
     let served: Vec<u8> = match mode {
-        Mode::Serve | Mode::Fault | Mode::FaultMidStream => data,
+        Mode::Serve | Mode::Fault | Mode::FaultMidStream => data.clone(),
         Mode::Corrupt => data.iter().map(|b| b ^ 0xFF).collect(),
     };
-    let origin = FakeOrigin::new(hash, &served, outboard, mode);
+    let origin = FakeOrigin::new(&data, &served, mode);
     let tmp = tempfile::tempdir()?;
-    let engine =
-        CacheEngine::open(tmp.path(), vec![Arc::new(origin) as Arc<dyn Origin>], 64).await?;
-    Ok((engine, root, total, tmp))
+    let engine = CacheEngine::open(tmp.path(), vec![root(Arc::new(origin))], 64).await?;
+    Ok((engine, root_hash, total, tmp))
 }
 
 /// Drive `run_local_pull_leg` to termination under a hard timeout — a hang (the
@@ -184,7 +176,7 @@ async fn run_to_termination(
     total: u64,
 ) -> anyhow::Result<Option<Result<(), FillError>>> {
     let hash = Hash::from(root);
-    let source = BackendSource::new(engine.clone(), root, total, fresh_ledger());
+    let source = BackendSource::new(engine.clone(), root, total, ANY_NAMESPACE, fresh_ledger());
     // The downstream stream has credit for the whole blob, so the `CreditPacer`
     // never gates the pull (this test exercises the completion path, not the
     // credit pacing).

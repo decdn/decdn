@@ -12,7 +12,7 @@ fn ns(n: u64) -> U256 {
 fn an_empty_set_seats_nobody() {
     let set = SeatedOriginSet::new();
     assert!(!set.is_seated_in(ns(1), &op(1)));
-    assert_eq!(set.first_namespace(&op(1)), None);
+    assert!(!set.holds_seat(&op(1)));
     assert!(set.is_empty());
 }
 
@@ -40,11 +40,14 @@ fn unseating_one_namespace_keeps_the_others() {
 }
 
 #[test]
-fn first_namespace_is_the_lowest_seat() {
-    let set = SeatedOriginSet::from_seats([(ns(7), op(1)), (ns(3), op(1)), (ns(5), op(1))]);
-    assert_eq!(set.first_namespace(&op(1)), Some(ns(3)));
+fn holds_seat_until_the_last_non_zero_seat_goes() {
+    let set = SeatedOriginSet::from_seats([(ns(7), op(1)), (ns(3), op(1)), (ns(0), op(2))]);
+    assert!(set.holds_seat(&op(1)));
+    assert!(!set.holds_seat(&op(2)), "namespace 0 is no seat");
     set.unseat(ns(3), op(1));
-    assert_eq!(set.first_namespace(&op(1)), Some(ns(5)));
+    assert!(set.holds_seat(&op(1)));
+    set.unseat(ns(7), op(1));
+    assert!(!set.holds_seat(&op(1)));
 }
 
 #[test]

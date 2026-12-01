@@ -34,6 +34,36 @@ impl Origin for StubOrigin {
     fn kind(&self) -> decdn_cache::OriginKind {
         decdn_cache::OriginKind::Http
     }
+
+    fn read_prefix(
+        &self,
+        _key: &str,
+        _max: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Option<bytes::Bytes>, decdn_cache::OriginPullError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn read_range(
+        &self,
+        _key: &str,
+        _req: decdn_cache::OriginRangeRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<decdn_cache::OriginRangeFetch, decdn_cache::OriginPullError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(decdn_cache::OriginRangeFetch::NotFound) })
+    }
 }
 
 async fn state_with() -> (AdminState, tempfile::TempDir) {
@@ -88,7 +118,8 @@ async fn admin_evict_blocks_subsequent_serve() -> anyhow::Result<()> {
     let payload = b"admin evict";
     let tmp = tempfile::tempdir()?;
     let origin = Arc::new(StubOrigin) as Arc<dyn Origin>;
-    let cache = CacheEngine::open(tmp.path(), vec![origin], 1).await?;
+    let cache =
+        CacheEngine::open(tmp.path(), vec![decdn_cache::test_util::root(origin)], 1).await?;
 
     // Prime the cache with the blob so the evict has something to remove.
     let hash = cache.insert_blob(payload.to_vec()).await?;
@@ -180,7 +211,8 @@ async fn admin_evict_dry_run_does_not_mutate() -> anyhow::Result<()> {
     let payload = b"dry-run preview";
     let tmp = tempfile::tempdir()?;
     let origin = Arc::new(StubOrigin) as Arc<dyn Origin>;
-    let cache = CacheEngine::open(tmp.path(), vec![origin], 1).await?;
+    let cache =
+        CacheEngine::open(tmp.path(), vec![decdn_cache::test_util::root(origin)], 1).await?;
     let hash = cache.insert_blob(payload.to_vec()).await?;
 
     let state = AdminState::new(
@@ -257,7 +289,8 @@ async fn admin_evict_dry_run_after_real_evict_reports_already_evicted() -> anyho
     let payload = b"already-evicted preview";
     let tmp = tempfile::tempdir()?;
     let origin = Arc::new(StubOrigin) as Arc<dyn Origin>;
-    let cache = CacheEngine::open(tmp.path(), vec![origin], 1).await?;
+    let cache =
+        CacheEngine::open(tmp.path(), vec![decdn_cache::test_util::root(origin)], 1).await?;
     let hash = cache.insert_blob(payload.to_vec()).await?;
     cache.evict(hash).await?;
 
