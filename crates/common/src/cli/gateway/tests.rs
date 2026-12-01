@@ -87,6 +87,31 @@ fn the_publisher_registry_address_needs_the_public_url() {
     );
 }
 
+/// `--namespace` serves one namespace on a public gateway's bare host: it
+/// needs `--public-url`, and namespace 0 is reserved.
+#[test]
+fn the_bare_host_namespace_needs_the_public_url() {
+    let args = parse(&[
+        "--public-url",
+        "https://downloads.example.com",
+        "--namespace",
+        "7",
+    ])
+    .unwrap();
+    assert_eq!(args.public.namespace, Some(7));
+    assert!(parse(&[]).unwrap().public.namespace.is_none());
+    assert!(parse(&["--namespace", "7"]).is_err());
+    assert!(
+        parse(&[
+            "--public-url",
+            "https://downloads.example.com",
+            "--namespace",
+            "0"
+        ])
+        .is_err()
+    );
+}
+
 /// The listener serves the operator with no token, so it takes a loopback
 /// address only, refused at parse time.
 #[test]
