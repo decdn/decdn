@@ -368,6 +368,107 @@ async fn sources_beyond_sixteen_are_left_out_with_a_warning() {
 }
 
 #[tokio::test]
+async fn a_path_pushed_past_the_cap_counts_as_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for i in 1..=16 {
+        write(root, &format!("copy{i:02}.bin"), b"popular");
+    }
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    // `copy00.bin` sorts first, so `copy16.bin` leaves the full header.
+    write(root, "copy00.bin", b"popular");
+    let report = run_index(&store, false).await.unwrap();
+    assert_eq!(paths(&report.added), ["copy00.bin"]);
+    assert_eq!(report.removed, [SourcePath::new("copy16.bin").unwrap()]);
+    assert_eq!(report.unchanged, 15);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("copy16.bin")),
+        "{:?}",
+        report.warnings
+    );
+    let json = render_json("r", &report);
+    assert_eq!(json["removed"], serde_json::json!(["copy16.bin"]));
+    let (header, _) = read_meta(root, b"popular");
+    assert!(source_paths(&header).contains(&"copy00.bin"));
+    assert!(!source_paths(&header).contains(&"copy16.bin"));
+}
+
+#[tokio::test]
+async fn a_path_two_metas_list_heals_to_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"current");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+    let current_fp = store
+        .list_objects()
+        .await
+        .unwrap()
+        .objects
+        .into_iter()
+        .next()
+        .unwrap()
+        .fingerprint;
+
+    // A stale `.meta` for other content also lists `a.bin`.
+    let stale = b"stale content";
+    let encoded = encode_outboard(&stale[..], stale.len() as u64).unwrap();
+    let header = MetaHeader {
+        size: encoded.size,
+        size_proof: encoded.size_proof,
+        sources: vec![Source {
+            path: SourcePath::new("a.bin").unwrap(),
+            fingerprint: Fingerprint {
+                size: stale.len() as u64,
+                version: decdn_bao_range::Version::MtimeNs(1),
+            },
+        }],
+    };
+    write(
+        root,
+        &meta_key(&encoded.hash_hex),
+        &encode_meta(&header, &encoded.outboard).unwrap(),
+    );
+
+    let report = run_index(&store, false).await.unwrap();
+    assert!(report.added.is_empty(), "{:?}", report.added);
+    let listing: Vec<(PathBuf, MetaHeader)> = meta_files(root)
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, MetaHeader::parse(&bytes).unwrap().0)
+        })
+        .collect();
+    let listing_a: Vec<&MetaHeader> = listing
+        .iter()
+        .map(|(_, h)| h)
+        .filter(|h| source_paths(h).contains(&"a.bin"))
+        .collect();
+    assert_eq!(listing_a.len(), 1, "{listing:?}");
+    let source = listing_a.first().unwrap().sources.first().unwrap();
+    assert_eq!(source.fingerprint, current_fp);
+    let (header, _) = read_meta(root, b"current");
+    assert_eq!(source_paths(&header), ["a.bin"]);
+    assert!(!root.join(meta_key(&encoded.hash_hex)).exists());
+
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let metas = meta_files(root);
+    for m in &metas {
+        let f = std::fs::OpenOptions::new().write(true).open(m).unwrap();
+        f.set_modified(past).unwrap();
+    }
+    let again = run_index(&store, false).await.unwrap();
+    assert_eq!(again.unchanged, 1);
+    assert!(again.added.is_empty() && again.modified.is_empty() && again.removed.is_empty());
+    assert_eq!(meta_files(root), metas);
+    for m in &metas {
+        assert_eq!(std::fs::metadata(m).unwrap().modified().unwrap(), past);
+    }
+}
+
+#[tokio::test]
 async fn scan_meta_maps_each_source_to_its_hash() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

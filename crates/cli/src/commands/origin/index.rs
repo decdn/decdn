@@ -108,7 +108,10 @@ struct Scan {
 /// # Errors
 ///
 /// The listing or a header read fails.
-#[allow(dead_code, reason = "decdn origin bundle reads the index through this")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "decdn origin bundle reads the index through this")
+)]
 pub(crate) async fn scan_meta(
     store: &OriginStore,
 ) -> anyhow::Result<HashMap<SourcePath, ([u8; 32], Fingerprint)>> {
@@ -294,13 +297,16 @@ pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Res
         .map(|o| (o.path, o.fingerprint))
         .collect();
     let mut to_hash: Vec<(SourcePath, Fingerprint, bool)> = Vec::new();
+    let mut unchanged: BTreeSet<SourcePath> = BTreeSet::new();
     for (path, hash) in &indexed {
         let Some(entry) = entries.get_mut(hash) else {
             continue;
         };
         let stored = entry.sources.get(path);
         match listed.get(path) {
-            Some(fp) if Some(fp) == stored => report.unchanged += 1,
+            Some(fp) if Some(fp) == stored => {
+                unchanged.insert(path.clone());
+            }
             Some(fp) => {
                 entry.sources.remove(path);
                 to_hash.push((path.clone(), fp.clone(), true));
@@ -329,8 +335,17 @@ pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Res
     let dropped: BTreeSet<&SourcePath> = left_out.values().flatten().collect();
     report.added.retain(|e| !dropped.contains(&e.path));
     report.modified.retain(|e| !dropped.contains(&e.path));
+    // A left-out path that a stored header listed is no longer indexed.
+    for path in dropped {
+        unchanged.remove(path);
+        if indexed.contains_key(path) {
+            report.removed.push(path.clone());
+        }
+    }
+    report.unchanged = unchanged.len();
     report.added.sort_by(|a, b| a.path.cmp(&b.path));
     report.modified.sort_by(|a, b| a.path.cmp(&b.path));
+    report.removed.sort();
 
     if !dry_run {
         shrink(store, &entries).await?;
