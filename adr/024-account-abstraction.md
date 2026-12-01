@@ -15,16 +15,16 @@ Three independent design pressures bear on wallet choice and signature verificat
 
 deCDN resolves these as follows:
 
-- **On-chain (problems 2 and 3):** every contract verifies call-time signatures through OpenZeppelin's `SignatureChecker`, so a Safe — or any ERC-1271 account — works as `msg.sender` or a pool `owner` on every on-chain path with no further feature work. This is the one piece whose omission would force a coordinated retrofit of every deployed contract later. The redemption voucher is the one exception: `redeem` recovers the voucher `signer` with plain ECDSA, so a voucher signer is an EOA ([ADR 003 § Voucher signatures are compact, and their signers are EOAs](003-payments.md#voucher-signatures-are-compact-and-their-signers-are-eoas)).
+- **On-chain (problems 2 and 3):** every owner and operator action checks `msg.sender`, so a Safe — or any ERC-1271 account — works as `msg.sender` or a pool `owner` on every on-chain path with no further feature work. Signatures that a contract verifies for a third party go through OpenZeppelin's `SignatureChecker`. `PaymentPool` is the exception: it verifies the capability and the voucher with plain ECDSA, so a capability signer and a voucher signer are EOAs ([ADR 003 § Voucher signatures are compact, and their signers are EOAs](003-payments.md#voucher-signatures-are-compact-and-their-signers-are-eoas)). A Safe pool owner names an EOA issuer with one `setIssuer` call, and that issuer signs its capabilities ([ADR 003 § Capability delegation](003-payments.md#capability-delegation)).
 - **Off-chain hot signing (problem 1):** the signing host holds a software EOA (the same trust posture as an `eth_keystore` today) and signs `operator_sig`, vouchers, and `BindNodeId` bindings with it. Off-chain verifiers recover the signer from the fixed 65-byte secp256k1 form and compare it against the expected address.
 
-The buyer side needs nothing more. A pool owner — EOA or Safe — funds a pool and issues a capped, expiring capability to a hot EOA `signer` ([ADR 003 § PaymentPool](003-payments.md#paymentpool)); only that EOA is ever recovered, so a Safe funder is servable today with no account-abstraction machinery. What remains open is one operator-side residual — a node whose *serving* identity is a smart account — recorded in [§ Unimplemented — Operator Custody While Serving](#unimplemented--operator-custody-while-serving).
+The buyer side needs nothing more. A pool owner — EOA or Safe — funds a pool and issues a capped, expiring capability to a hot EOA `signer` ([ADR 003 § PaymentPool](003-payments.md#paymentpool)). A Safe owner signs those capabilities through an EOA issuer that it names on-chain. Only EOAs are ever recovered, so a Safe funder is servable today with no account-abstraction machinery. What remains open is one operator-side residual — a node whose *serving* identity is a smart account — recorded in [§ Unimplemented — Operator Custody While Serving](#unimplemented--operator-custody-while-serving).
 
 ## Decision
 
 ### Universal `SignatureChecker` in All Contracts
 
-Every signature verification site across all deCDN contracts uses OpenZeppelin's [`SignatureChecker`](https://docs.openzeppelin.com/contracts/5.x/api/utils#SignatureChecker) library instead of direct `ECDSA.recover` or `ecrecover`, except the redemption voucher. The voucher check is a plain `ecrecover` over a compact signature. This keeps lane calldata static and skips an `EXTCODESIZE` per lane, so a lane stays cheap to redeem at small balances ([ADR 003 § Voucher signatures are compact, and their signers are EOAs](003-payments.md#voucher-signatures-are-compact-and-their-signers-are-eoas)).
+Every signature verification site across all deCDN contracts uses OpenZeppelin's [`SignatureChecker`](https://docs.openzeppelin.com/contracts/5.x/api/utils#SignatureChecker) library instead of direct `ECDSA.recover` or `ecrecover`, except the two `PaymentPool` signatures: the capability and the voucher. Both are a plain `ecrecover` over a compact signature. This keeps registration and lane calldata static and skips an `EXTCODESIZE` per check, so a first-time claim and a small lane stay cheap to redeem ([ADR 003 § Voucher signatures are compact, and their signers are EOAs](003-payments.md#voucher-signatures-are-compact-and-their-signers-are-eoas)). It also keeps capability intake at nodes to recovery plus one cached issuer read, with no `eth_call` into owner code.
 
 `SignatureChecker.isValidSignatureNow(signer, digest, signature)` transparently handles both:
 
@@ -40,9 +40,9 @@ The EIP-712 domain separators, typed data hashes, and voucher formats are the sa
 | Function | Verification |
 | --- | --- |
 | `redeem` — voucher signature | `ECDSA.tryRecover(voucherDigest, r, vs) == signer` (EOA only) |
-| `redeem` — capability signature (first redemption per signer) | `ECDSA.tryRecover(capabilityDigest, capability) == pool.owner`, else `SignatureChecker.isValidERC1271SignatureNow(pool.owner, capabilityDigest, capability)` |
+| `redeem` — capability signature (first redemption per signer) | `ECDSA.tryRecover(capabilityDigest, r, vs)` is `pool.owner` or an issuer within its `issuerValidUntil` (EOA only) |
 
-`signer` is the capability-authorized voucher key; `pool.owner` is the address that signs the capability ([ADR 003 § PaymentPool](003-payments.md#paymentpool)). A pool has no single pinned `voucherSigner` — it authorizes many capped signers off-chain, registered lazily on first redemption.
+`signer` is the capability-authorized voucher key; `pool.owner` or one of its issuers is the key that signs the capability ([ADR 003 § Capability delegation](003-payments.md#capability-delegation)). A pool has no single pinned `voucherSigner` — it authorizes many capped signers off-chain, registered lazily on first redemption.
 
 **Signature validation and the accounting layer are separate concerns.** Account abstraction operates on signature *validation* — *who* counts as a valid signer, under what on-chain policy. It does not, on its own, give one pool multiple concurrent independent signers: that is a property of the payment *accounting* layer, and it is provided by the two-dimensional sharded register in [ADR 003](003-payments.md#redemption-and-close) (`authorized[poolId][signer]` plus `watermark[poolId][signer][provider]`), not by any signature scheme. `SignatureChecker` improves the *key*; the sharded register is what lets many keys draw from one pool with independent ordering and per-signer caps. The two compose: each valid signer is one `signer`, and the register runs many such signers in parallel on a single deposit.
 
@@ -53,12 +53,14 @@ The EIP-712 domain separators, typed data hashes, and voucher formats are the sa
 | Signer Type | Additional Gas vs `ecrecover` | Acceptable? |
 | --- | --- | --- |
 | EOA | +2,600 (EXTCODESIZE check) | Yes — negligible |
-| Safe (1-of-1) | +~12,000 (external call + `checkSignatures`) | Yes — on-chain verification happens only at redemption and pool close — not per off-chain voucher |
+| Safe (1-of-1) | +~12,000 (external call + `checkSignatures`) | Yes — `SignatureChecker` runs only at cold paths, never per off-chain voucher |
 | Safe (2-of-3) | +~15,000 | Yes — same rationale |
+
+`PaymentPool` pays none of these: both of its checks are a plain `ecrecover`.
 
 ### Wallet Support — EOA Default, Safe Supported
 
-The encrypted EOA keystore is deCDN's documented default wallet for both node operators and clients. Safe — and any other ERC-1271-compliant smart account — is **supported**: because `SignatureChecker` is wired at every verification site but the voucher, a Safe works as `msg.sender` or the pool `owner` on every on-chain path with no deCDN feature work, no config surface, and no setup tooling. A voucher `signer` is an EOA.
+The encrypted EOA keystore is deCDN's documented default wallet for both node operators and clients. Safe — and any other ERC-1271-compliant smart account — is **supported**: every owner and operator action checks `msg.sender`, so a Safe works as `msg.sender` or the pool `owner` on every on-chain path with no deCDN feature work, no config surface, and no setup tooling. A capability signer and a voucher `signer` are EOAs.
 
 deCDN recommends none of them. A 1-of-1 Safe carries the same trust posture as the single software-held key that owns it, and the multi-owner threshold that would buy real security cannot be reached on the hot path (below). The choice is the operator's, and the contract-level `SignatureChecker` is what makes it free.
 
@@ -73,9 +75,10 @@ deCDN recommends none of them. A 1-of-1 Safe carries the same trust posture as t
 
 **An EOA keystore is the default.**
 
-- **Pool operations:** The EOA (or Safe) deposits USDC into `PaymentPool.openPool()`. That address is the pool `owner` — the funder — and `SignatureChecker` makes the choice transparent to every contract.
+- **Pool operations:** The EOA (or Safe) deposits USDC into `PaymentPool.openPool()`. That address is the pool `owner` — the funder. Every owner action checks `msg.sender`, so the choice is transparent to the contract. Any address can `topUp` an open pool, so a hot wallet refills it while the owner stays cold.
+- **Capability signing:** The owner signs capabilities itself, or names an EOA issuer with `setIssuer`. A Safe owner must name an issuer, because `PaymentPool` recovers capabilities with plain ECDSA.
 - **Voucher signing:** EIP-712 vouchers are signed by a capability-authorized `signer`, which the owner delegates (and which defaults to the owner itself). On-chain, `redeem` recovers the voucher signature with plain ECDSA and compares it against that signer. Off-chain, nodes verify vouchers and `BindNodeId` ephemeral bindings by recovery only, against that signer — so the signer is an EOA.
-- **A smart-account funder is servable today, with no residual.** Because the owner and the signer are separate roles, a Safe funds a pool and issues a capability to a plain EOA `signer`. The Safe custodies the deposit and receives the reclaim; the vouchers recover by `ecrecover` and clear the off-chain path unchanged. This is the capability delegation of [ADR 003](003-payments.md#paymentpool) doing exactly what a smart-account client needs — scope-limiting, a spending bound, and expiry-based revocation — without any account-abstraction machinery. The buyer side has no open residual.
+- **A smart-account funder is servable today, with no residual.** Because the owner, the issuer and the signer are separate roles, a Safe funds a pool, names an EOA issuer, and the issuer issues capabilities to plain EOA `signer`s. The Safe custodies the deposit and receives the reclaim; the capabilities and vouchers recover by `ecrecover` and clear the off-chain path unchanged. This is the capability delegation of [ADR 003](003-payments.md#paymentpool) doing exactly what a smart-account client needs — scope-limiting, a spending bound, and expiry-based revocation — without any account-abstraction machinery. The buyer side has no open residual.
 
 ### Off-Chain Signature Verification — EOA Recovery Only
 
@@ -97,8 +100,10 @@ ERC-1271 validity is not a property of a keypair; it is `isValidSignature(digest
 
 | Class | Signatures | ERC-1271 safe? | Why |
 | --- | --- | --- | --- |
-| **Consumed at call time** | `redeem` capability, pool close, buyer capability grant | Yes — this is what `SignatureChecker` already does | The question is "is it valid *now*?", answered and consumed in the same transaction |
-| **Re-verified later as evidence** | `operator_sig` on `StreamResponse` | **No** | The signer controls validity in the gap between taking payment and the later check |
+| **Consumed at call time** | Vote delegation (`delegateBySig`) | Yes — this is what `SignatureChecker` already does | The question is "is it valid *now*?", answered and consumed in the same transaction |
+| **Re-verified later as evidence** | `operator_sig` on `StreamResponse`, `PaymentPool` capability | **No** | The signer controls validity in the gap between taking payment and the later check |
+
+A capability is verified when a node takes it and again when the node registers it on-chain, often much later. Under ERC-1271 the owner could void it in between, after the node served against it, and the node would need an `eth_call` per new capability at intake. So a capability recovers by ECDSA only. Its signer is the owner or an issuer, and an issuer's revocation waits out the dispute window, so the owner cannot void a capability that a node already served against.
 
 A `StreamResponse` signature is evidence of a serve. The requester checks it before it pays ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). A pull receipt keeps it, so that any party can check it again later, with no network access ([Appendix: Pull Receipts](appendix-pull-receipts.md#verification)). Both checks assume that the signature that authorized the paid action stays provably valid after the payment. Smart-account signers break this assumption. `operator_sig` sits in the second class, so it cannot move to ERC-1271.
 
@@ -122,7 +127,7 @@ A 1-of-1 Safe and any EOA are served by the stock `CompatibilityFallbackHandler`
 
 - All deCDN contracts support smart account wallets, eliminating a future retrofit across every verification site.
 - deCDN ships no bespoke Safe modules or custom fallback handlers — stock `CompatibilityFallbackHandler` + `SignatureChecker` are sufficient for 1-of-1 Safes and EOAs.
-- No contract-level changes beyond the mechanical `SignatureChecker` verification at every site but the voucher.
+- No contract-level changes beyond the mechanical `SignatureChecker` verification at every site but the two `PaymentPool` signatures.
 - EOA users are unaffected — `SignatureChecker` is a transparent superset of `ECDSA.recover`.
 - The approach is wallet-agnostic at the contract level. Any ERC-1271-compliant smart account, Safe included, works without contract changes — deCDN recommends and tools none of them.
 - Operator onboarding is one `decdn key-gen` keystore. No wallet-choice decision and no Safe deployment sit on the critical path to serving traffic.
@@ -131,6 +136,6 @@ A 1-of-1 Safe and any EOA are served by the stock `CompatibilityFallbackHandler`
 ### Negative
 
 - Hot-signing parties (nodes, clients) hold a single software-held EOA key. Multisig protection of the high-frequency signing path is not available; a multi-owner Safe is viable only on the infrequent stake / withdraw / pool-open paths, for parties who choose that split themselves.
-- A voucher `signer` must be an EOA. A smart account that pays per voucher delegates a capability to an EOA signer.
+- A voucher `signer` and a capability signer must be EOAs. A smart account that pays per voucher delegates a capability to an EOA signer, and a smart-account pool owner names an EOA issuer to sign its capabilities.
 - A node whose serving identity is a smart account cannot participate off-chain. The contracts accept it; the node's off-chain verifiers do not, and reject anything but the 65-byte recovery form fail-closed. Closing that gap is unimplemented, and the ERC-1271 route that looks obvious is unsound for signatures that serve as evidence ([§ Unimplemented — Operator Custody While Serving](#unimplemented--operator-custody-while-serving)).
 - Gas overhead for smart account signature verification is higher than pure `ecrecover` (+10–15k gas per verification). Applies only to on-chain operations (redemption, pool close, registration), not the high-frequency off-chain signing path.

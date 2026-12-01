@@ -1548,39 +1548,37 @@ impl ClientHandler {
         outcome
     }
 
-    /// Verify an owner-signed capability presented at session start (ADR 003
-    /// §Capability delegation) against the on-chain pool owner, and return the
-    /// lane it authorizes, or `None` when the grant drops. The caller registers
-    /// the lane ([`Self::register_grant`]) once the request passes its funding
-    /// gates, so the voucher path serves it and the redeemer can register the
-    /// signer on its first on-chain redemption. `signer` is the request's bound
-    /// Ethereum address; `deployment` is the routed pool deployment with
-    /// [`StreamRequest::pool_id`]; `pool_owner` is `getPool.owner` from the
-    /// cached pool-view. The capability verifies against that deployment's
-    /// EIP-712 domain.
+    /// Verify a capability presented at session start (ADR 003 §Capability
+    /// delegation) against the on-chain pool owner and its issuers, and return
+    /// the lane it authorizes, or `None` when the grant drops. The caller
+    /// registers the lane ([`Self::register_grant`]) once the request passes its
+    /// funding gates, so the voucher path serves it and the redeemer can
+    /// register the signer on its first on-chain redemption. `signer` is the
+    /// request's bound Ethereum address; `deployment` is the routed pool
+    /// deployment with [`StreamRequest::pool_id`]; `pool_owner` is
+    /// `getPool.owner` from the cached pool-view. The capability verifies against
+    /// that deployment's EIP-712 domain.
     ///
-    /// The owner check is authoritative here, not deferred: the on-chain
-    /// `PaymentPool.redeemMany` verifies every capability's owner signature
-    /// against `pools[poolId].owner` and reverts the WHOLE batch on one bad
-    /// grant, which would strand every other lane's redemption in an
-    /// indefinite-retry tick. So a grant whose owner signature does not verify
-    /// against the pool owner is DROPPED — never persisted, never lane-registered.
+    /// The check is authoritative here, not deferred: the on-chain
+    /// `PaymentPool.redeemMany` reverts the WHOLE batch on a capability signed by
+    /// neither the owner nor an issuer, which would strand every other lane's
+    /// redemption in an indefinite-retry tick. So a grant whose signature does
+    /// not verify is DROPPED — never persisted, never lane-registered.
     ///
-    /// The verification recovers the 65-byte EOA signature via
-    /// [`Self::recover_capability_owner`] (canonical-`s` ecrecover, matching the
-    /// contract's verifiable set) and compares it to `pool_owner` — the confirmed
-    /// on-chain owner the admit path already resolved (the dispatcher calls this
-    /// only past the refuse-on-unknown-pool gate). A non-65-byte (contract-wallet /
-    /// ERC-1271-shaped) owner signature drops rather than persists: it cannot be
-    /// recovered off-chain, and this design does not accept contract wallets as
-    /// pool owners.
+    /// Capability signatures are ECDSA only, as on-chain. The verification
+    /// recovers the 65-byte signature via [`Self::recover_capability_owner`]
+    /// (canonical-`s` ecrecover, matching the contract's verifiable set) and
+    /// accepts it when the recovered key is `pool_owner` — the confirmed on-chain
+    /// owner the admit path already resolved (the dispatcher calls this only past
+    /// the refuse-on-unknown-pool gate) — or an issuer the pool view confirms
+    /// ([`Self::is_issuer`]). A signature of any other length drops.
     ///
     /// Each drop logs and counts on one `reason` of
     /// `decdn_capability_intake_dropped_total`: to the client, a drop is an
     /// unknown-lane refusal, the same as an ordinary miss. A peer can present a
     /// wrong-owner grant at any rate, so that `warn!` line is throttled.
     #[allow(clippy::cognitive_complexity)] // linear decode → recover → compare sequence.
-    fn verify_capability(
+    async fn verify_capability(
         &self,
         deployment: Deployment,
         pool_id: B256,
@@ -1633,8 +1631,11 @@ impl ClientHandler {
         // client-side signing bug, while a well-formed signature recovering to
         // the wrong address is operator-actionable — usually a client still
         // signing against an owner the pool has since transferred away.
-        match self.recover_capability_owner(&grant, route.voucher_domain()) {
+        let recovered = self.recover_capability_owner(&grant, route.voucher_domain());
+        match recovered {
             CapabilityVerifyOutcome::Owner(owner) if owner == pool_owner => {}
+            CapabilityVerifyOutcome::Owner(recovered)
+                if self.is_issuer(deployment, pool_id, recovered).await => {}
             CapabilityVerifyOutcome::Owner(recovered) => {
                 if let Some(suppressed) = self.wrong_owner_warn.admit() {
                     tracing::warn!(
@@ -1697,6 +1698,25 @@ impl ClientHandler {
         );
         lane.owner_sig = Some(signature.as_bytes());
         Some(lane)
+    }
+
+    /// Whether `key` may sign capabilities for `pool_id` now: the pool view's
+    /// `issuerValidUntil` read is at or after the node's clock. A key never
+    /// set, a revoked key past its deadline, a read fault, or no pool view all
+    /// answer `false`, so the grant drops rather than sink a later batch.
+    ///
+    /// A revoked issuer's capability stays registrable on-chain until its
+    /// deadline, and the contract skips one registered later without
+    /// reverting, so a lane accepted here costs at most its own value if the
+    /// node misses that deadline.
+    async fn is_issuer(&self, deployment: Deployment, pool_id: B256, key: Address) -> bool {
+        let Some(view) = self.pool_view(deployment) else {
+            return false;
+        };
+        let now = self.coarse_clock.unix_seconds();
+        view.issuer_valid_until(pool_id, key)
+            .await
+            .is_some_and(|valid_until| now <= valid_until)
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the

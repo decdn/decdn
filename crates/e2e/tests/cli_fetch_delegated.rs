@@ -754,11 +754,18 @@ async fn run_raise() -> anyhow::Result<()> {
     let receipt = pool_contract
         .redeemMany(vec![PaymentPool::PoolBatch {
             poolId: pool_id,
-            capabilities: vec![PaymentPool::CapabilityReg {
-                signer: delegate_addr,
-                spendingCap: grant_a.spending_cap,
-                expiry: grant_a.expiry,
-                ownerSig: grant_a.owner_signature.clone().into(),
+            capabilities: vec![{
+                let compact = alloy::primitives::Signature::from_raw(&grant_a.owner_signature)
+                    .context("parse capability A's owner signature")?
+                    .as_erc2098();
+                let (r, vs) = compact.split_at(32);
+                PaymentPool::CapabilityReg {
+                    signer: delegate_addr,
+                    spendingCap: grant_a.spending_cap,
+                    expiry: grant_a.expiry,
+                    r: B256::from_slice(r),
+                    vs: B256::from_slice(vs),
+                }
             }],
             vouchers: vec![],
         }])

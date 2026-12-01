@@ -342,11 +342,46 @@ fn redeem_call_struct_layouts_match_contract() {
 
     assert_eq!(
         PaymentPool::CapabilityReg::eip712_encode_type(),
-        "CapabilityReg(address signer,uint64 spendingCap,uint64 expiry,bytes ownerSig)"
+        "CapabilityReg(address signer,uint64 spendingCap,uint64 expiry,bytes32 r,bytes32 vs)"
     );
     assert_eq!(
         PaymentPool::LaneVoucher::eip712_encode_type(),
         "LaneVoucher(address signer,uint64 cumulative,uint64 bytesDelivered,bytes32 r,bytes32 vs,bytes32 chainRoot,bytes32 preimage,uint256 chainMeter)"
+    );
+}
+
+/// The issuer surface (`setIssuer`, `revokeIssuer`, the reads and events)
+/// matches `contracts/src/PaymentPoolBase.sol`.
+#[test]
+fn issuer_signatures_match_contract() {
+    use alloy::sol_types::{SolCall, SolEvent};
+    assert_eq!(
+        PaymentPool::setIssuerCall::SIGNATURE,
+        "setIssuer(bytes32,address)"
+    );
+    assert_eq!(
+        PaymentPool::revokeIssuerCall::SIGNATURE,
+        "revokeIssuer(bytes32,address)"
+    );
+    assert_eq!(
+        PaymentPool::isIssuerCall::SIGNATURE,
+        "isIssuer(bytes32,address)"
+    );
+    assert_eq!(
+        PaymentPool::getIssuersCall::SIGNATURE,
+        "getIssuers(bytes32[],address[])"
+    );
+    assert_eq!(
+        PaymentPool::issuerValidUntilCall::SIGNATURE,
+        "issuerValidUntil(bytes32,address)"
+    );
+    assert_eq!(
+        PaymentPool::IssuerSet::SIGNATURE,
+        "IssuerSet(bytes32,address)"
+    );
+    assert_eq!(
+        PaymentPool::IssuerRevoked::SIGNATURE,
+        "IssuerRevoked(bytes32,address,uint64)"
     );
 }
 

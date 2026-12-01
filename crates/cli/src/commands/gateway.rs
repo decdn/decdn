@@ -194,7 +194,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
 
 use decdn_cache::{CacheEngine, CacheMetrics, Flights};
 
-use super::capability_pool::{CapabilityPoolError, capability_pool, read_pool_owner};
+use super::capability_pool::{CapabilityPoolError, capability_pool, read_pool_signer};
 use super::fetch::{
     BlobFetch, CacheStores, Credential, MALFORMED_MANIFEST, MAX_MANIFEST_BYTES, manifest_cap_mb,
     resolve_chain,
@@ -1622,10 +1622,11 @@ impl Gateway {
         json(StatusCode::CREATED, &response)
     }
 
-    /// The configured `PaymentPool` contract whose on-chain owner of
-    /// `grant`'s pool signed it, and signed its `scope` when it has one
-    /// ([`capability_pool`]), or the status and text to answer with: 422 for
-    /// a malformed signature, a scope no candidate pool's owner signed, or no
+    /// The configured `PaymentPool` contract on which `grant`'s pool owner or
+    /// one of its issuers signed it, with the same key signing its `scope`
+    /// when it has one ([`capability_pool`]), or the status and text to answer
+    /// with: 422 for a malformed signature, a scope the capability's key did
+    /// not sign, or no
     /// matching pool; 502 when no pool matches and a read failed. The scope
     /// is checked against each pool's domains before any chain read. Whether
     /// the pool can pay shows only when a pull draws on it: a funding stop
@@ -1658,16 +1659,17 @@ impl Gateway {
                 }
                 if agree.is_empty() {
                     return Err(unprocessable(
-                        "the scope is not signed by the capability's pool owner\n".to_owned(),
+                        "the scope is not signed by the key that signed the capability\n"
+                            .to_owned(),
                     ));
                 }
                 agree
             }
         };
-        capability_pool(grant, &candidates, |pool, pool_id| {
+        capability_pool(grant, &candidates, |pool, pool_id, key| {
             let pool = pool.clone();
             async move {
-                read_pool_owner(&pool, pool_id)
+                read_pool_signer(&pool, pool_id, key)
                     .await
                     .map_err(|e| sanitize_err_chain(&e))
             }

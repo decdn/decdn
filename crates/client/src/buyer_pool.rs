@@ -499,7 +499,7 @@ pub enum WatermarkRow {
         owner: Address,
     },
     /// The delegate lanes on this deployment: a lane a key signs under an
-    /// owner-signed capability on a pool another owner funds
+    /// capability on a pool another owner funds
     /// ([`BuyerPoolStore::delegate_lanes`]).
     Delegated(Deployment),
 }

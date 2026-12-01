@@ -2,14 +2,33 @@ use alloy::signers::local::PrivateKeySigner;
 
 use super::*;
 
+/// The chain state of a pool owned by `owner`, for a key that is no issuer.
+const fn owned_by(owner: Address) -> PoolSigner {
+    PoolSigner {
+        owner,
+        issuer: false,
+    }
+}
+
 #[test]
-fn a_capability_must_be_signed_by_its_pools_on_chain_owner() {
+fn a_capability_must_be_signed_by_its_pools_owner_or_an_issuer() {
     let owner = PrivateKeySigner::random().address();
     let other = PrivateKeySigner::random().address();
     let pool = alloy::primitives::B256::ZERO;
-    assert!(owner_matches(owner, owner, pool).is_ok());
-    assert!(owner_matches(owner, other, pool).is_err());
-    assert!(owner_matches(Address::ZERO, owner, pool).is_err());
+    assert!(signer_matches(owned_by(owner), owner, pool).is_ok());
+    assert!(signer_matches(owned_by(owner), other, pool).is_err());
+    assert!(
+        signer_matches(
+            PoolSigner {
+                owner,
+                issuer: true
+            },
+            other,
+            pool
+        )
+        .is_ok()
+    );
+    assert!(signer_matches(owned_by(Address::ZERO), owner, pool).is_err());
 }
 
 /// Two configured pools on two payment chains, the capability's pool id, and
@@ -52,24 +71,46 @@ async fn a_capability_resolves_to_the_pool_whose_domain_it_was_signed_under() {
     let grant = grant_on(&owner, pool_id, second);
     let first_owner = PrivateKeySigner::random().address();
     let owner_address = owner.address();
-    let resolved = capability_pool(&grant, &pools, |pool, id| {
+    let resolved = capability_pool(&grant, &pools, |pool, id, _| {
         assert_eq!(id, pool_id);
         let on_chain = if pool.deployment == second {
             owner_address
         } else {
             first_owner
         };
-        async move { Ok(on_chain) }
+        async move { Ok(owned_by(on_chain)) }
     })
     .await;
     assert_eq!(resolved, Ok(second));
 }
 
-/// A capability no configured pool's owner signed resolves to no pool,
-/// naming a pool that exists as not signed by its owner; one whose pool
+/// A capability an issuer signed resolves to the pool where that key is an
+/// issuer, and the reader is asked about the key the grant recovers to.
+#[tokio::test]
+async fn an_issuer_signed_capability_resolves_to_its_pool() {
+    let (pools, pool_id, issuer) = two_pools();
+    let first = pools[0].deployment;
+    let grant = grant_on(&issuer, pool_id, first);
+    let issuer_address = issuer.address();
+    let owner = PrivateKeySigner::random().address();
+    let resolved = capability_pool(&grant, &pools, |_, _, key| {
+        assert_eq!(key, issuer_address);
+        async move {
+            Ok(PoolSigner {
+                owner,
+                issuer: true,
+            })
+        }
+    })
+    .await;
+    assert_eq!(resolved, Ok(first));
+}
+
+/// A capability no configured pool's owner or issuer signed resolves to no
+/// pool, naming a pool that exists as not signed by its keys; one whose pool
 /// exists on no configured contract is named as missing.
 #[tokio::test]
-async fn a_capability_no_configured_pool_owner_signed_is_refused() {
+async fn a_capability_no_configured_pool_key_signed_is_refused() {
     let (pools, pool_id, owner) = two_pools();
     let elsewhere = Deployment {
         chain_id: 1,
@@ -77,16 +118,20 @@ async fn a_capability_no_configured_pool_owner_signed_is_refused() {
     };
     let grant = grant_on(&owner, pool_id, elsewhere);
     let owner_address = owner.address();
-    let err = capability_pool(&grant, &pools, |_, _| async move { Ok(owner_address) })
-        .await
-        .unwrap_err();
+    let err = capability_pool(&grant, &pools, |_, _, _| async move {
+        Ok(owned_by(owner_address))
+    })
+    .await
+    .unwrap_err();
     assert!(
-        matches!(&err, CapabilityPoolError::NoMatch(text) if text.contains("not signed by the owner")),
+        matches!(&err, CapabilityPoolError::NoMatch(text) if text.contains("signed by neither")),
         "{err}"
     );
-    let err = capability_pool(&grant, &pools, |_, _| async { Ok(Address::ZERO) })
-        .await
-        .unwrap_err();
+    let err = capability_pool(&grant, &pools, |_, _, _| async {
+        Ok(owned_by(Address::ZERO))
+    })
+    .await
+    .unwrap_err();
     assert!(
         matches!(&err, CapabilityPoolError::NoMatch(text) if text.contains("does not exist")),
         "{err}"
@@ -101,9 +146,9 @@ async fn an_unreadable_pool_fails_the_resolution_only_when_no_pool_matches() {
     let second = pools[1].deployment;
     let grant = grant_on(&owner, pool_id, second);
     let owner_address = owner.address();
-    let resolved = capability_pool(&grant, &pools, |pool, _| {
+    let resolved = capability_pool(&grant, &pools, |pool, _, _| {
         let read = if pool.deployment == second {
-            Ok(owner_address)
+            Ok(owned_by(owner_address))
         } else {
             Err("connection refused".to_owned())
         };
@@ -111,7 +156,7 @@ async fn an_unreadable_pool_fails_the_resolution_only_when_no_pool_matches() {
     })
     .await;
     assert_eq!(resolved, Ok(second));
-    let err = capability_pool(&grant, &pools, |_, _| async {
+    let err = capability_pool(&grant, &pools, |_, _, _| async {
         Err("connection refused".to_owned())
     })
     .await
