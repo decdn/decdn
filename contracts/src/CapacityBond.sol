@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { SunsettingPausable } from "./SunsettingPausable.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -37,14 +37,13 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 ///                                    `declareMbps` / `unbond` /
 ///                                    `registerNode`, with `k`/`α`
 ///                                    governance-tunable via `setK` / `setAlpha`
-contract CapacityBond is ICapacityBond, ICapacityBondEpoch, AccessControl, ReentrancyGuard, SunsettingPausable {
+contract CapacityBond is ICapacityBond, ICapacityBondEpoch, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
 
     // -----------------------------------------------------------------
     // Roles
     // -----------------------------------------------------------------
 
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
 
     // -----------------------------------------------------------------

@@ -6,6 +6,7 @@ import { Test } from "forge-std/Test.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 
 /// @title ContentBlacklist tests
 /// @notice ADR 011 § Regional notice lists: body authority per region, tag
@@ -367,5 +368,22 @@ contract ContentBlacklistTest is Test {
         assertEq(m.at, at, "at");
         assertEq(m.region, region, "region");
         assertEq(m.key, key, "key");
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        bytes32 gov = blacklist.GOVERNANCE_ROLE();
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        blacklist.renounceRole(gov, admin);
+        assertTrue(blacklist.hasRole(gov, admin), "admin keeps governance");
+    }
+
+    /// @dev Every other role stays renounceable: the deploy renounces
+    ///      `DEFAULT_ADMIN_ROLE` this way.
+    function test_renounceRole_adminRoleSucceeds() public {
+        bytes32 role = blacklist.DEFAULT_ADMIN_ROLE();
+        vm.prank(admin);
+        blacklist.renounceRole(role, admin);
+        assertFalse(blacklist.hasRole(role, admin), "admin renounced");
     }
 }

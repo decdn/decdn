@@ -63,6 +63,19 @@ pub struct PublicArgs {
     /// in the config file, else the built-in testnet's on that chain.
     #[arg(long, value_name = "ADDR", requires = "public_url")]
     pub publisher_registry_address: Option<String>,
+
+    /// Serve this namespace on the bare host of `--public-url`, for a
+    /// publisher's gateway on its own hostname: every path outside the
+    /// gateway API (`/_delegate`, `/_capability`, `/_pointer`, `/_status`)
+    /// is the bundle the namespace's pointer names, as on `<ns>.<host>`. The
+    /// bare host then serves no `/<hash>`.
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "public_url",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub namespace: Option<u64>,
 }
 
 /// Parse a socket address on a loopback interface: what `--metrics-listen`

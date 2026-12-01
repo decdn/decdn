@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { AccessControl } from "@openzeppelin/contracts/access/AccessControl.sol";
 import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
+
+import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 
 /// @title ContentBlacklist
 /// @notice Regional notice lists (ADR 011 § Regional notice lists). Each list
@@ -13,14 +14,8 @@ import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableS
 /// @dev    Only the body registered for a region writes that region's list.
 ///         Governance registers and deregisters bodies. The contract holds no
 ///         funds, makes no external calls and has no pause.
-contract ContentBlacklist is AccessControl {
+contract ContentBlacklist is GovernedAccessControl {
     using EnumerableSet for EnumerableSet.Bytes32Set;
-
-    // -----------------------------------------------------------------
-    // Roles
-    // -----------------------------------------------------------------
-
-    bytes32 public constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
     // -----------------------------------------------------------------
     // Types

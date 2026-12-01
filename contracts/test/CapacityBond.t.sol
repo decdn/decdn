@@ -5,6 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { Vm } from "forge-std/Vm.sol";
 
 import { CapacityBond } from "../src/CapacityBond.sol";
+import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { SunsettingPausable } from "../src/SunsettingPausable.sol";
 import { BondMath } from "../src/BondMath.sol";
 import { Token } from "../src/Token.sol";
@@ -1640,5 +1641,13 @@ contract CapacityBondTest is Test {
 
         assertEq(bond.declaredMbpsAtEpoch(operator, 110), 0, "epoch110 released to 0");
         assertEq(bond.declaredMbpsAtEpoch(operator, 109), 500, "epoch109 keeps 500");
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        bytes32 gov = bond.GOVERNANCE_ROLE();
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        bond.renounceRole(gov, admin);
+        assertTrue(bond.hasRole(gov, admin), "admin keeps governance");
     }
 }

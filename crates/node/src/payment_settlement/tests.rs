@@ -1585,7 +1585,8 @@ fn closing_funded_before_the_landing_slack_is_redeemable() {
 }
 
 /// A funded `Closing` pool whose deadline falls within the landing slack is
-/// dropped: the batch could land past the deadline and revert `PoolClosed`.
+/// dropped: the batch could land past the deadline, where the pool rejects
+/// the lanes as `PoolClosed`.
 #[test]
 fn closing_funded_within_the_landing_slack_is_dropped() {
     assert!(!pool_is_redeemable(
@@ -3291,8 +3292,8 @@ async fn a_failed_strict_flush_skips_the_submit_without_a_chain_fault() -> Resul
 
 /// #2692: after a restart the projection does not hold a pool opened before it.
 /// The cycle reads that pool before it submits, and a pool closing past its
-/// deadline keeps its lanes out of the `redeemMany`, which would revert
-/// `PoolClosed`. The read seeds the projection, so the next cycle drops the
+/// deadline keeps its lanes out of the `redeemMany`, which would reject them
+/// as `PoolClosed`. The read seeds the projection, so the next cycle drops the
 /// lanes without reading the pool again.
 #[tokio::test]
 async fn a_lane_on_an_unknown_pool_past_its_close_deadline_is_not_submitted() -> Result<()> {
