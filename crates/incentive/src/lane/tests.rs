@@ -765,7 +765,7 @@ fn a_non_advancing_voucher_replaces_a_chain_that_proved_nothing() -> anyhow::Res
     // The root and the signature MUST come from the same voucher: the
     // contract rebuilds the digest from both, so a claim pairing a fresh
     // root with the previous voucher's signature recovers the wrong signer
-    // and reverts `InvalidVoucherSignature` on-chain.
+    // and is rejected as `InvalidVoucherSignature` on-chain.
     let claim = adopted
         .live_claim()
         .ok_or_else(|| anyhow::anyhow!("an adopted anchor is a claim"))?;
@@ -804,10 +804,9 @@ fn a_non_advancing_voucher_replaces_a_chain_that_proved_nothing() -> anyhow::Res
 /// check and signature recovery, and lands on the already-satisfied path. If
 /// the price were refreshed in place, the lane would then pair the OLD
 /// voucher's signature with the NEW price — and redemption rebuilds the
-/// EIP-712 digest from both, so it recovers the wrong signer and reverts
-/// `InvalidVoucherSignature`. That is a revert, not a zero-pay skip, so every
-/// `redeemMany` batch carrying this lane fails wholesale and the node can
-/// never collect the anchor at all.
+/// EIP-712 digest from both, so it recovers the wrong signer and is rejected
+/// as `InvalidVoucherSignature` on every `redeemMany`, and the node can never
+/// collect the anchor at all.
 #[test]
 fn a_re_asserting_voucher_cannot_reprice_the_lane() -> anyhow::Result<()> {
     let (signer, mut state, domain) = fixture();

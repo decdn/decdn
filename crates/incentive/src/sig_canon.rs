@@ -11,7 +11,7 @@
 
 use alloy::primitives::Signature;
 
-/// `true` when `s` is non-canonical (high-`s`) and would revert on-chain.
+/// `true` when `s` is non-canonical (high-`s`) and would fail on-chain recovery.
 ///
 /// [`Signature::normalize_s`] returns `Some(_)` exactly when `s` exceeds
 /// `secp256k1n / 2`, i.e. the signature is in malleable high-`s` form.
