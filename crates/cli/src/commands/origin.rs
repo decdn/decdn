@@ -29,6 +29,12 @@ use decdn_client::bundle::BundleManifest;
 use decdn_common::cli::{OriginArgs, OriginCommand, OriginImportArgs};
 use serde::Serialize;
 
+#[allow(
+    dead_code,
+    reason = "the origin index and bundle commands call this client"
+)]
+mod store;
+
 use super::manifest::{
     BundleEntry, b3_hex_str, build_excluder, hash_file_at, serialize_canonical, validate_relpath,
     walk_and_collect, write_bundle,

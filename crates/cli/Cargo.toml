@@ -104,7 +104,12 @@ decdn-cache = { workspace = true }
 bao-tree = { workspace = true }
 iroh = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+# `io-util` provides `SyncIoBridge` (an S3 source read through a blocking
+# `Read`) and `StreamReader` (a response body as an `AsyncRead`).
+tokio-util = { workspace = true, features = ["io-util"] }
+# The origin store client signs S3 requests with presigned URLs and sends them
+# with `reqwest`; no AWS SDK crate is linked.
+rusty-s3 = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
