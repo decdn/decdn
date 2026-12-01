@@ -291,8 +291,10 @@ bonds, registers the node, and prints a go/no-go summary
   write the node config with `decdn config init --origin file://<absolute-dir>` (`--force`
   replaces an existing one) and set the origin's `namespaces` to the namespace ids it serves.
   For an S3 origin, run `decdn origin index s3://<bucket>/<prefix>`, or index a local
-  directory and sync it, `.decdn/` included, to the bucket. Run `decdn origin index` again
-  after every change to the files.
+  directory and sync it, `.decdn/` included, to the bucket. After an upload,
+  `decdn origin index <root> <path>...` indexes only the files you name, at a cost that does
+  not grow with the root. Run `decdn origin index <root>` from time to time to drop the
+  sources of files you changed or deleted.
 
 </details>
 

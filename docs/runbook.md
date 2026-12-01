@@ -644,8 +644,10 @@ fault, and the root is tried last until the fault memo expires. When no named
 path still holds the content, every draw from that root faults.
 
 **Remediate:** check that `namespaces` names the namespaces the operator is
-seated in, then `decdn node reload`. Run `decdn origin index <root>` after every
-change to the files under the root.
+seated in, then `decdn node reload`. After an upload, run
+`decdn origin index <root> <path>...` on the paths it wrote: it indexes the new
+content without reading the rest of the root. Run `decdn origin index <root>`
+with no path to drop the sources of files changed or deleted since.
 
 ## Delivery hash mismatch — metered on the pull leg only
 
