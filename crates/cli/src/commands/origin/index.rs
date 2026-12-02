@@ -21,6 +21,17 @@
 //! A fingerprint is local to the store that listed it: a file's mtime never
 //! equals an object's `ETag`, so indexing a bucket after indexing the
 //! directory it was uploaded from hashes every object once more.
+//!
+//! `decdn origin index <root> <path>...` is a scoped run (#3067). It lists only
+//! the given files and folders, hashes every file there, and reads and writes
+//! only the `.meta` of each hash it finds, so its cost does not grow with the
+//! root. A path new to its hash's `.meta` is added; a path the `.meta` already
+//! lists with another fingerprint is modified; a path it lists with the same
+//! fingerprint is unchanged. A scoped run cannot find the `.meta` of a file's
+//! previous content, so a modified file's old hash keeps the path as a stale
+//! source, and a deleted file keeps its source, until a run over the whole
+//! root drops them. A node never serves a wrong byte from a stale source:
+//! bao verification against the hash rejects it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -34,7 +45,7 @@ use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::cli::OriginIndexArgs;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 
-use super::store::{MetaInfo, ObjectListing, OriginStore, S3Opts};
+use super::store::{MetaInfo, ObjectListing, OriginStore, S3Opts, is_at_or_under};
 
 /// `.meta` header reads in flight while scanning.
 const HEADER_READS_IN_FLIGHT: usize = 32;
@@ -258,8 +269,13 @@ impl Entry {
 ///
 /// The root cannot be opened, listed or written, or a source cannot be hashed.
 pub(crate) async fn origin_index(args: &OriginIndexArgs) -> anyhow::Result<()> {
+    let scopes = parse_scopes(&args.paths)?;
     let store = OriginStore::open(&args.root, &S3Opts::from_env(args.s3_path_style)?).await?;
-    let report = run_index(&store, args.dry_run).await?;
+    let report = if scopes.is_empty() {
+        run_index(&store, args.dry_run).await?
+    } else {
+        run_scoped(&store, &scopes, args.dry_run).await?
+    };
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
@@ -390,6 +406,154 @@ pub(crate) async fn run_index(store: &OriginStore, dry_run: bool) -> anyhow::Res
     Ok(report)
 }
 
+/// The scope paths of a scoped run, each relative to the root, with one
+/// trailing `/` allowed. A path inside another one is dropped.
+///
+/// # Errors
+///
+/// A path is not a valid relative path under the root.
+pub(crate) fn parse_scopes(raw: &[String]) -> anyhow::Result<Vec<SourcePath>> {
+    let mut scopes: Vec<SourcePath> = raw
+        .iter()
+        .map(|p| {
+            let trimmed = p.strip_suffix('/').unwrap_or(p);
+            SourcePath::new(trimmed).with_context(|| format!("{p} is not a path under the root"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    scopes.sort();
+    let mut out: Vec<SourcePath> = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        if !out
+            .iter()
+            .any(|kept| is_at_or_under(scope.as_str(), kept.as_str()))
+        {
+            out.push(scope);
+        }
+    }
+    Ok(out)
+}
+
+/// Indexes only the files at or below `scopes`. Each file is hashed, and the
+/// `.meta` of each hash found is read once and written back with the file as a
+/// source. No other `.meta` is read or written. A dry run writes nothing.
+///
+/// A `.meta` already holding [`MAX_SOURCES`] other sources is left as it is,
+/// with a warning: any of its sources serves the hash.
+///
+/// # Errors
+///
+/// A scope cannot be listed, or a header read or a write fails. A file that
+/// cannot be hashed is a warning and is listed in [`IndexReport::failed`].
+pub(crate) async fn run_scoped(
+    store: &OriginStore,
+    scopes: &[SourcePath],
+    dry_run: bool,
+) -> anyhow::Result<IndexReport> {
+    let mut report = IndexReport::default();
+    let mut listed: BTreeMap<SourcePath, Fingerprint> = BTreeMap::new();
+    for scope in scopes {
+        let listing = store.list_objects_under(scope).await?;
+        if let Some((place, reason)) = listing.errors.first() {
+            anyhow::bail!("cannot list {place} ({reason}); nothing was written");
+        }
+        for (name, reason) in &listing.skipped {
+            report.warnings.push(format!("skipped {name}: {reason}"));
+        }
+        if listing.objects.is_empty() {
+            report.warnings.push(format!("{scope} holds no file"));
+        }
+        listed.extend(listing.objects.into_iter().map(|o| (o.path, o.fingerprint)));
+    }
+
+    let max = u64::try_from(MAX_META_HEADER_BYTES).unwrap_or(u64::MAX);
+    let mut results = futures_util::stream::iter(listed)
+        .map(|(path, fp)| async move {
+            let encoded = hash_source(store, &path, fp.size).await;
+            (path, fp, encoded)
+        })
+        .buffer_unordered(HASHES_IN_FLIGHT);
+    // Results are applied one at a time, so a hash's entry has one writer.
+    let mut entries: HashMap<[u8; 32], Entry> = HashMap::new();
+    while let Some((path, fp, encoded)) = results.next().await {
+        let encoded = match encoded {
+            Ok(e) => e,
+            Err(e) => {
+                let error = format!("{e:#}");
+                report.warnings.push(format!("cannot hash {path}: {error}"));
+                report.failed.push((path, error));
+                continue;
+            }
+        };
+        let hash: [u8; 32] = blake3::Hash::from_hex(&encoded.hash_hex)
+            .map_err(|e| anyhow!("encoder returned a bad hash: {e}"))?
+            .into();
+        // The first file of a hash reads its stored header, once; a later one
+        // finds the entry this run already holds.
+        let entry = match entries.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(held) => held.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let key = meta_key(&encoded.hash_hex);
+                let stored = store
+                    .read_prefix(&key, max)
+                    .await
+                    .with_context(|| format!("read {key}"))?;
+                slot.insert(scoped_entry(hash, stored, &mut report.warnings))
+            }
+        };
+        entry.size = encoded.size;
+        entry.size_proof = encoded.size_proof.clone();
+        let indexed = Indexed {
+            path: path.clone(),
+            uri: uri(&hash),
+        };
+        match entry.sources.get(&path) {
+            Some(stored_fp) if *stored_fp == fp => {
+                report.unchanged = report.unchanged.saturating_add(1);
+                continue;
+            }
+            Some(_) => report.modified.push(indexed),
+            None if entry.sources.len() >= MAX_SOURCES => {
+                report.warnings.push(format!(
+                    "{} already has {MAX_SOURCES} sources; left out: {path}",
+                    uri(&hash)
+                ));
+                continue;
+            }
+            None => report.added.push(indexed),
+        }
+        entry.sources.insert(path, fp);
+        let (bytes, len) = entry.encode(&encoded.outboard)?;
+        if !dry_run {
+            store.put(&meta_key(&encoded.hash_hex), bytes).await?;
+        }
+        entry.stored = Some(entry.sources.clone());
+        entry.header_len = Some(len);
+        entry.exists = true;
+    }
+    report.added.sort_by(|a, b| a.path.cmp(&b.path));
+    report.modified.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(report)
+}
+
+/// The entry of `hash` as its stored `.meta` holds it: the parsed header, or an
+/// empty entry when there is none. A `.meta` a node cannot serve from is
+/// rewritten with this run's sources only, with a warning.
+fn scoped_entry(hash: [u8; 32], stored: Option<Bytes>, warnings: &mut Vec<String>) -> Entry {
+    let Some(prefix) = stored else {
+        return Entry::absent(false);
+    };
+    match check_header(&MetaInfo { hash, len: None }, &prefix) {
+        Ok((header, len)) => Entry::from_header(header, len),
+        Err(why) => {
+            warnings.push(format!(
+                "{} {why}: rewritten with the sources this run finds",
+                meta_key(&hex(&hash))
+            ));
+            Entry::absent(true)
+        }
+    }
+}
+
 /// The places under the root that `listing` could not read, with one warning
 /// each in `warnings`. Files under such a place are unknown, not gone, so the
 /// run keeps their stored sources as they are.
@@ -418,11 +582,9 @@ fn unreadable_places(
 
 /// Whether `path` is one of `places` or lies below one.
 fn under_any(places: &[String], path: &SourcePath) -> bool {
-    places.iter().any(|place| {
-        path.as_str()
-            .strip_prefix(place.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    places
+        .iter()
+        .any(|place| is_at_or_under(path.as_str(), place))
 }
 
 /// Hashes each path, [`HASHES_IN_FLIGHT`] at a time, adds it as a source of its

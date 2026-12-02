@@ -181,8 +181,25 @@ impl OriginStore {
     /// The listing request or walk fails as a whole.
     pub(crate) async fn list_objects(&self) -> anyhow::Result<ObjectListing> {
         match self {
-            Self::Fs(s) => s.list_objects().await,
-            Self::S3(s) => s.list_objects().await,
+            Self::Fs(s) => s.list_objects(None).await,
+            Self::S3(s) => s.list_objects(None).await,
+        }
+    }
+
+    /// Lists the regular file or object at `scope` and every one below it, as
+    /// [`Self::list_objects`] does for the whole root. Nothing outside `scope`
+    /// is read: an S3 root lists only keys under the scope's prefix.
+    ///
+    /// # Errors
+    ///
+    /// The listing request or walk fails as a whole.
+    pub(crate) async fn list_objects_under(
+        &self,
+        scope: &SourcePath,
+    ) -> anyhow::Result<ObjectListing> {
+        match self {
+            Self::Fs(s) => s.list_objects(Some(scope)).await,
+            Self::S3(s) => s.list_objects(Some(scope)).await,
         }
     }
 
@@ -295,9 +312,18 @@ impl FsStore {
         Ok(self.root.join(key))
     }
 
-    async fn list_objects(&self) -> anyhow::Result<ObjectListing> {
+    /// Walks the whole root, or only `scope` under it. A scope that does not
+    /// exist lists nothing, as a bucket prefix with no key does.
+    async fn list_objects(&self, scope: Option<&SourcePath>) -> anyhow::Result<ObjectListing> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || walk_objects(&root))
+        let start = scope.map_or_else(|| root.clone(), |s| root.join(s.as_str()));
+        if scope.is_some()
+            && let Err(e) = std::fs::symlink_metadata(&start)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            return Ok(ObjectListing::default());
+        }
+        tokio::task::spawn_blocking(move || walk_objects(&root, &start))
             .await
             .context("directory walk panicked")
     }
@@ -394,15 +420,17 @@ fn open_ctx(path: &Path) -> String {
     format!("open {}", path.display())
 }
 
-/// Walks `root` without following symlinks, skipping `.decdn/` and everything
-/// that is not a regular file.
-fn walk_objects(root: &Path) -> ObjectListing {
+/// Walks `start`, a directory or file at or under `root`, without following
+/// symlinks, skipping the root's `.decdn/` and everything that is not a
+/// regular file. Names are relative to `root`.
+fn walk_objects(root: &Path, start: &Path) -> ObjectListing {
     let mut listing = ObjectListing::default();
-    let walker = WalkDir::new(root)
+    let meta_dir = root.join(META_DIR);
+    let walker = WalkDir::new(start)
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| !(e.depth() == 1 && e.file_name() == META_DIR));
+        .filter_entry(|e| e.path() != meta_dir);
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,
@@ -443,6 +471,12 @@ fn walk_objects(root: &Path) -> ObjectListing {
         }
     }
     listing
+}
+
+/// Whether the `/`-separated `path` is `scope` itself or lies below it.
+pub(crate) fn is_at_or_under(path: &str, scope: &str) -> bool {
+    path.strip_prefix(scope)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// `rel` as a `/`-separated string; `None` when a component is not UTF-8.
@@ -633,8 +667,13 @@ impl S3Store {
         }
     }
 
-    async fn list_objects(&self) -> anyhow::Result<ObjectListing> {
-        let contents = self.list_keys(&self.prefix).await?;
+    /// Lists every object under the root, or only those at or below `scope`.
+    async fn list_objects(&self, scope: Option<&SourcePath>) -> anyhow::Result<ObjectListing> {
+        let key_prefix = scope.map_or_else(
+            || self.prefix.clone(),
+            |s| format!("{}{}", self.prefix, s.as_str()),
+        );
+        let contents = self.list_keys(&key_prefix).await?;
         let mut listing = ObjectListing::default();
         let meta_dir = format!("{META_DIR}/");
         for item in contents {
@@ -642,6 +681,10 @@ impl S3Store {
                 continue;
             };
             if rel.is_empty() || rel.ends_with('/') || rel.starts_with(&meta_dir) {
+                continue;
+            }
+            // The key prefix also matches siblings such as `{scope}x`.
+            if scope.is_some_and(|s| !is_at_or_under(rel, s.as_str())) {
                 continue;
             }
             let (Some(size), Some(etag)) = (item.size, item.etag.as_deref()) else {

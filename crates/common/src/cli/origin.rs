@@ -26,7 +26,8 @@ pub enum OriginCommand {
     /// Index the files under an origin root in place: write one
     /// `.decdn/{hh}/{H}.meta` per distinct content, naming every path that
     /// holds it. A rerun hashes only added and modified files and writes
-    /// nothing when the tree is unchanged.
+    /// nothing when the tree is unchanged. Given paths, it indexes only the
+    /// files at or below them, at a cost that does not grow with the root.
     Index(OriginIndexArgs),
     /// Write the bundle manifest of a folder under an origin root at
     /// `<folder>/.decdn-bundle` and print its `decdn:<hex>` URI, so one URI
@@ -42,6 +43,17 @@ pub struct OriginIndexArgs {
     /// `AWS_SESSION_TOKEN`; `AWS_REGION` and `AWS_ENDPOINT_URL` pick the endpoint.
     #[arg(value_name = "ROOT")]
     pub root: String,
+
+    /// Files or folders under the root to index, relative to it. With none,
+    /// the run covers the whole root: it reads every `.meta`, and it is the
+    /// run that drops the sources of files modified or deleted since. With
+    /// some, the run lists only them, hashes every file there, and reads and
+    /// writes only the `.meta` of each hash it finds, so its cost does not
+    /// grow with the root. Pass the paths an upload just wrote. A modified
+    /// file's old hash keeps the path as a stale source, and a deleted file
+    /// keeps its source, until a run over the whole root.
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<String>,
 
     /// Print one JSON object instead of the human report. Shape:
     /// `{"root":"<root>","added":[{"path":"<p>","uri":"decdn:<hex>"}],"modified":[{"path":"<p>","uri":"decdn:<hex>"}],"removed":["<p>"],"unchanged":<n>,"warnings":["<text>"],"failed":[{"path":"<p>","error":"<text>"}]}`.

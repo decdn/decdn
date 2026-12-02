@@ -650,3 +650,252 @@ async fn index_writes_nothing_when_the_root_cannot_be_read() {
     }
     assert_eq!(meta_files(&root), before);
 }
+
+fn scopes(raw: &[&str]) -> Vec<SourcePath> {
+    parse_scopes(&raw.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
+}
+
+/// Pushes every `.meta` mtime into the past, so a rewrite shows as a fresh
+/// mtime. Returns the files and that time.
+fn age_metas(root: &Path) -> (Vec<PathBuf>, SystemTime) {
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let metas = meta_files(root);
+    for m in &metas {
+        let f = std::fs::OpenOptions::new().write(true).open(m).unwrap();
+        f.set_modified(past).unwrap();
+    }
+    (metas, past)
+}
+
+#[test]
+fn scopes_trim_a_trailing_slash_and_drop_nested_paths() {
+    let got = scopes(&["b/", "a/x", "a", "a/y/z.bin", "ab"]);
+    let names: Vec<&str> = got.iter().map(SourcePath::as_str).collect();
+    assert_eq!(names, ["a", "ab", "b"]);
+    for bad in ["../x", "/abs", ".decdn/00", ""] {
+        assert!(
+            parse_scopes(&[bad.to_owned()]).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_run_indexes_only_its_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "new/a.bin", b"alpha");
+    write(root, "new/sub/b.bin", b"beta");
+    write(root, "newer.bin", b"not in scope");
+    write(root, "old/c.bin", b"gamma");
+
+    let report = run_scoped(&fs_store(root), &scopes(&["new"]), false)
+        .await
+        .unwrap();
+    assert_eq!(paths(&report.added), ["new/a.bin", "new/sub/b.bin"]);
+    assert_eq!(report.added.first().unwrap().uri, uri_of(b"alpha"));
+    assert_eq!(meta_files(root).len(), 2);
+    let (header, outboard) = read_meta(root, b"alpha");
+    assert_eq!(source_paths(&header), ["new/a.bin"]);
+    assert_eq!(outboard, outboard_of(b"alpha"));
+    assert!(!root.join(meta_key(&hex_of(b"gamma"))).exists());
+    assert!(!root.join(meta_key(&hex_of(b"not in scope"))).exists());
+}
+
+#[tokio::test]
+async fn scoped_run_adds_a_source_and_leaves_every_other_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "v1/model.bin", b"weights");
+    write(root, "v1/config.json", b"config v1");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+    let config_meta = root.join(meta_key(&hex_of(b"config v1")));
+    let (_, past) = age_metas(root);
+
+    // A new revision: one file shares the old weights, one file is new.
+    write(root, "v2/model.bin", b"weights");
+    write(root, "v2/config.json", b"config v2");
+    let report = run_scoped(&store, &scopes(&["v2"]), false).await.unwrap();
+
+    assert_eq!(paths(&report.added), ["v2/config.json", "v2/model.bin"]);
+    let (header, outboard) = read_meta(root, b"weights");
+    assert_eq!(source_paths(&header), ["v1/model.bin", "v2/model.bin"]);
+    assert_eq!(outboard, outboard_of(b"weights"));
+    let (header, _) = read_meta(root, b"config v2");
+    assert_eq!(source_paths(&header), ["v2/config.json"]);
+    assert_eq!(
+        std::fs::metadata(&config_meta).unwrap().modified().unwrap(),
+        past,
+        "a `.meta` no scoped file hashes to is not touched"
+    );
+}
+
+#[tokio::test]
+async fn scoped_rerun_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "up/a.bin", b"alpha");
+    write(root, "up/b.bin", b"beta");
+    let store = fs_store(root);
+    run_scoped(&store, &scopes(&["up"]), false).await.unwrap();
+    let (metas, past) = age_metas(root);
+
+    let report = run_scoped(&store, &scopes(&["up"]), false).await.unwrap();
+    assert!(report.added.is_empty() && report.modified.is_empty());
+    assert_eq!(report.unchanged, 2);
+    for m in &metas {
+        assert_eq!(std::fs::metadata(m).unwrap().modified().unwrap(), past);
+    }
+}
+
+/// A modified file serves its new content at once; its old hash keeps the
+/// path as a stale source until a run over the whole root drops it.
+#[tokio::test]
+async fn scoped_run_adds_new_content_now_and_a_full_run_drops_the_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "track.mp3", b"take one");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    rewrite(root, "track.mp3", b"take two");
+    let report = run_scoped(&store, &scopes(&["track.mp3"]), false)
+        .await
+        .unwrap();
+    assert_eq!(paths(&report.added), ["track.mp3"]);
+    assert_eq!(report.added.first().unwrap().uri, uri_of(b"take two"));
+    let (header, _) = read_meta(root, b"take two");
+    assert_eq!(source_paths(&header), ["track.mp3"]);
+    let (stale, _) = read_meta(root, b"take one");
+    assert_eq!(source_paths(&stale), ["track.mp3"], "the old hash is stale");
+
+    let full = run_index(&store, false).await.unwrap();
+    assert_eq!(full.unchanged, 1);
+    assert!(!root.join(meta_key(&hex_of(b"take one"))).exists());
+}
+
+#[tokio::test]
+async fn scoped_run_updates_a_touched_file_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+
+    rewrite(root, "a.bin", b"alpha");
+    let report = run_scoped(&store, &scopes(&["a.bin"]), false)
+        .await
+        .unwrap();
+    assert_eq!(paths(&report.modified), ["a.bin"]);
+    let rerun = run_index(&store, false).await.unwrap();
+    assert_eq!(rerun.unchanged, 1, "the new fingerprint is stored");
+}
+
+#[tokio::test]
+async fn scoped_run_warns_on_a_missing_path_and_writes_nothing_on_a_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "a.bin", b"alpha");
+    let store = fs_store(root);
+
+    let report = run_scoped(&store, &scopes(&["gone", "a.bin"]), true)
+        .await
+        .unwrap();
+    assert_eq!(paths(&report.added), ["a.bin"]);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("gone holds no file")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(meta_files(root).is_empty(), "a dry run writes nothing");
+}
+
+#[tokio::test]
+async fn scoped_run_leaves_a_full_meta_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for i in 0..MAX_SOURCES {
+        write(root, &format!("copies/{i:02}"), b"common");
+    }
+    let store = fs_store(root);
+    run_index(&store, false).await.unwrap();
+    let (_, past) = age_metas(root);
+
+    write(root, "late/copy", b"common");
+    let report = run_scoped(&store, &scopes(&["late"]), false).await.unwrap();
+    assert!(report.added.is_empty());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("left out: late/copy")),
+        "{:?}",
+        report.warnings
+    );
+    let meta = root.join(meta_key(&hex_of(b"common")));
+    assert_eq!(std::fs::metadata(meta).unwrap().modified().unwrap(), past);
+}
+
+/// On a bucket, a scoped run lists only its prefix and reads and writes only
+/// the `.meta` of the hashes it finds: its requests do not grow with the
+/// bucket.
+#[tokio::test]
+async fn scoped_run_on_s3_touches_only_its_prefix_and_hashes() {
+    let objects: Objects = Arc::default();
+    {
+        let mut map = objects.lock().unwrap();
+        for i in 0..50 {
+            map.insert(
+                format!("pre/old/{i}.bin"),
+                (format!("seed-{i}"), format!("old {i}").into_bytes()),
+            );
+        }
+        map.insert("pre/new/a.bin".into(), ("seed-a".into(), b"alpha".to_vec()));
+        map.insert("pre/new/b.bin".into(), ("seed-b".into(), b"alpha".to_vec()));
+        map.insert("pre/newer.bin".into(), ("seed-n".into(), b"other".to_vec()));
+    }
+    let (endpoint, log) = serve(bucket_handler(Arc::clone(&objects))).await;
+    let store = s3_store(endpoint, "pre/", None);
+
+    let report = run_scoped(&store, &scopes(&["new"]), false).await.unwrap();
+    assert_eq!(paths(&report.added), ["new/a.bin", "new/b.bin"]);
+
+    let seen = log.lock().unwrap().clone();
+    let lists: Vec<&str> = seen
+        .iter()
+        .filter(|s| s.query.contains("list-type=2"))
+        .map(|s| s.query.as_str())
+        .collect();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(
+        lists.iter().all(|q| q.contains("prefix=pre%2Fnew")),
+        "{lists:?}"
+    );
+    let meta = format!("/bkt/pre/{}", meta_key(&hex_of(b"alpha")));
+    let touched: Vec<String> = seen
+        .iter()
+        .filter(|s| s.path.contains(".decdn"))
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect();
+    // Two files share the hash: its `.meta` is read once, then written as
+    // each file joins it.
+    assert_eq!(
+        touched,
+        [
+            format!("GET {meta}"),
+            format!("PUT {meta}"),
+            format!("PUT {meta}")
+        ]
+    );
+    let metas = objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("pre/.decdn/"))
+        .count();
+    assert_eq!(metas, 1);
+}
