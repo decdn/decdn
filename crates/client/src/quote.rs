@@ -24,7 +24,7 @@ use crate::discovery::{self, NodeCandidate};
 use crate::session::{ChainConfig, DiscoveryOptions, ProxyWarmingParams, PullSite};
 use crate::targets::{
     Dropouts, OpenOutcome, OpenSpec, candidate_target, classify_open, failover_order,
-    no_serve_target_error, open_at, pinned_target, select_up_to, spawn_harvest,
+    no_serve_target_error, open_at, pinned_target, spawn_harvest,
 };
 use crate::{Connections, PoolContext};
 
@@ -227,20 +227,10 @@ pub async fn census_nodes(
             outage_fallback: false,
         });
     }
-    let (registry, outage_fallback) = crate::bundle::registry_nodes(chain, site, discovery).await?;
-    let allow: &[decdn_protocol::Region] = if outage_fallback {
-        &[]
-    } else {
-        site.region_allowlist.as_slice()
-    };
-    let selected = select_up_to(
-        registry,
-        site.region.as_deref(),
-        allow,
-        &crate::StoreConfig::default(),
-        usize::MAX,
-    );
-    let nodes = selected
+    let registry = crate::bundle::registry_nodes(chain, site, discovery).await?;
+    let outage_fallback = registry.outage_fallback;
+    let nodes = registry
+        .allowed(site, usize::MAX)
         .into_iter()
         .map(|c| {
             let target = candidate_target(&c, relay.clone());

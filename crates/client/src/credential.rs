@@ -50,25 +50,14 @@ pub struct Credential {
 
 /// A voucher key that is not the signer its capability names. Every voucher
 /// it signed would be refused, so a slot never holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("voucher key {key} is not the signer {capability_signer} its capability names")]
 pub struct CredentialMismatch {
     /// The voucher-signing key.
     pub key: Address,
     /// The signer the capability names.
     pub capability_signer: Address,
 }
-
-impl std::fmt::Display for CredentialMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "voucher key {} is not the signer {} its capability names",
-            self.key, self.capability_signer
-        )
-    }
-}
-
-impl std::error::Error for CredentialMismatch {}
 
 impl Credential {
     /// `signer` with `capability`, when the capability names `signer`.
@@ -313,11 +302,12 @@ impl std::fmt::Display for CapabilityCause {
 
 /// The typed end of a delegated fetch that no node serves at its funding.
 /// It is fatal to the command ([`crate::classify`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FundingNeeded {
     /// The capability no longer pays, and no swap came within the slot's
     /// wait. The pool owner issues a new capability for a new signer key.
+    #[error("funding needed: the capability for pool {pool} {cause}, and no new credential came")]
     NewCapability {
         /// The pool the capability draws from.
         pool: B256,
@@ -328,30 +318,15 @@ pub enum FundingNeeded {
     /// `Unfunded`. Only the pool owner can fix it: by a top-up, or, when the
     /// signer's registered on-chain terms are spent (a node refuses those the
     /// same way), by a capability for a new signer key.
+    #[error(
+        "funding needed: the capability covers the work, but the nodes refuse the funding of \
+         pool {pool}; its owner must top it up"
+    )]
     PublisherPool {
         /// The pool that cannot pay.
         pool: B256,
     },
 }
-
-impl std::fmt::Display for FundingNeeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NewCapability { pool, cause } => write!(
-                f,
-                "funding needed: the capability for pool {pool} {cause}, and no new credential \
-                 came"
-            ),
-            Self::PublisherPool { pool } => write!(
-                f,
-                "funding needed: the capability covers the work, but the nodes refuse the \
-                 funding of pool {pool}; its owner must top it up"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FundingNeeded {}
 
 /// What a run of several fetches still needs, shared by every fetch of the
 /// run, so a delegated credential's running-low signal prices the run as one:

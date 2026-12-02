@@ -145,7 +145,11 @@ pub trait BlobSource: Send + Sync {
 /// The caller runs the remaining work again against it, resuming the partial
 /// data it holds, so the second pass pays only for missing bytes. The closed
 /// pool keeps whatever balance it held until its owner reclaims it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "pool {closed} no longer accepts funds, so new pool {opened} replaces it; the remaining \
+     work runs again against the new pool"
+)]
 pub struct PoolReplaced {
     /// The pool that refused the top-up (`Closing` or `Closed`). It may still
     /// hold a balance to reclaim.
@@ -153,19 +157,6 @@ pub struct PoolReplaced {
     /// The new pool, now the current pool in the local pool store.
     pub opened: PoolId,
 }
-
-impl std::fmt::Display for PoolReplaced {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "pool {} no longer accepts funds, so new pool {} replaces it; the remaining work \
-             runs again against the new pool",
-            self.closed, self.opened
-        )
-    }
-}
-
-impl std::error::Error for PoolReplaced {}
 
 /// What one funding recovery step did ([`Funder::recover`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,7 +239,7 @@ fn micros_now() -> u64 {
 }
 
 /// The paid `BlobSource` (#1608): wraps
-/// [`crate::open_progressive_pull`] behind [`BlobSource`], scoping every
+/// the crate's dial-and-open pull behind [`BlobSource`], scoping every
 /// [`open`](BlobSource::open) to exactly the requested [`AlignedRange`] via the
 /// `byte_len`-bounded pull: the wire `StreamRequest` carries the field and the
 /// OPEN-side plumbing scopes each pull to the requested range.
@@ -306,8 +297,7 @@ impl std::fmt::Debug for PeerSource<'_> {
 impl<'a> PeerSource<'a> {
     /// Build a source for one gap-driven fetch against `target`, paid out of
     /// `ledger` over `ctx`'s lane. `namespace_id` and `deadlines` are the same
-    /// buyer-side policy knobs [`crate::open_progressive_pull`] takes directly
-    /// — see its docs. `rate_ceiling` is the target's ceiling in this fetch:
+    /// buyer-side policy knobs every paid pull's open takes. `rate_ceiling` is the target's ceiling in this fetch:
     /// every stream that quotes above it is refused unpaid, and a clone of it
     /// held by another source of the same node shares its first quote.
     /// `max_blob_size_bytes` is the cap on bytes held for one blob (#1895): each

@@ -121,20 +121,9 @@ pub struct RunFunding {
 /// acquire loop classifies it as fatal to the command
 /// ([`crate::Fault::Fatal`]): the run cannot fund a lane without escrowing
 /// again.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("refusing an openPool or topUp: an earlier escrow of this command is untracked: {0}")]
 pub(crate) struct RefusedAfterUntracked(String);
-
-impl std::fmt::Display for RefusedAfterUntracked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "refusing an openPool or topUp: an earlier escrow of this command is untracked: {}",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for RefusedAfterUntracked {}
 
 /// The refusal of an `openPool` or `topUp` that a lane build reaches after the
 /// fetch it serves has ended, or of a build still queued on the open or
@@ -142,16 +131,9 @@ impl std::error::Error for RefusedAfterUntracked {}
 /// would never run, so the escrow would fund nothing this fetch needs. The
 /// refused call escrows nothing. The build fails, and the drain of late lane
 /// builds logs it at `debug`.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the fetch ended before this lane build's openPool or topUp; it sends none")]
 pub(crate) struct FetchEnded;
-
-impl std::fmt::Display for FetchEnded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the fetch ended before this lane build's openPool or topUp; it sends none")
-    }
-}
-
-impl std::error::Error for FetchEnded {}
 
 /// Refuse an `openPool` or `topUp` once `ended` fires ([`FetchEnded`]).
 /// `None` is a caller outside any lane build, such as the funding recovery

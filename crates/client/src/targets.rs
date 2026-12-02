@@ -1051,7 +1051,6 @@ pub(crate) fn failover_order(
 /// ordered candidate list `fetch` tries in turn (#1174).
 async fn discover_provider(
     (chain, site): (&ChainConfig, &PullSite),
-    capacity_bond: Address,
     relay_hint: Option<&RelayUrl>,
     hash: [u8; 32],
     opts: &DiscoveryOptions,
@@ -1085,13 +1084,11 @@ async fn discover_provider(
     // identities are fresh. `--rediscover` forces the read (checked above
     // alongside the fast path).
     if !opts.rediscover {
-        let cached = identity_fresh_candidates(&peer_store, &store_cfg, now_secs());
-        let selected = select_with_widening(
-            cached,
-            site.region.as_deref(),
-            site.region_allowlist.as_slice(),
-            &store_cfg,
-        );
+        let cached = Registry {
+            nodes: identity_fresh_candidates(&peer_store, &store_cfg, now_secs()),
+            outage_fallback: false,
+        };
+        let selected = cached.allowed(site, discovery::SELECT_K);
         if selected.len() >= store_cfg.min_fresh_candidates {
             let stream_dom =
                 capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
@@ -1113,36 +1110,9 @@ async fn discover_provider(
             .await;
         }
     }
-    let bootstrap = discovery::bootstrap_nodes(
-        &chain.governance.rpc_url,
-        capacity_bond,
-        &site.data_dir,
-        opts.registry_timeout,
-    )
-    .await?;
-    // Captured before `bootstrap` is consumed: the registry-outage fallback
-    // (`Bootstrap::Cached`, the peer store's surviving identities) must
-    // IGNORE `site.region_allowlist` — the client is already
-    // degraded to whatever the store still has, and narrowing that further
-    // by region risks starving the fetch entirely over data that is already
-    // possibly stale.
-    let is_live_registry = matches!(bootstrap, discovery::Bootstrap::Live { .. });
-    // `decdn-client` returns the provenance rather than logging it itself; a
-    // silently stale peer list is exactly what the operator needs told, so
-    // surface it here at `warn`.
-    if let Some(warning) = bootstrap.warning() {
-        tracing::warn!("{warning}");
-    }
-    let all = bootstrap.into_peers();
-    if all.is_empty() {
-        anyhow::bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
-    }
-    let allow: &[decdn_protocol::Region] = if is_live_registry {
-        site.region_allowlist.as_slice()
-    } else {
-        &[]
-    };
-    let selected = select_with_widening(all, site.region.as_deref(), allow, &store_cfg);
+    let selected = read_registry(chain, site, opts.registry_timeout)
+        .await?
+        .allowed(site, discovery::SELECT_K);
     let stream_dom =
         capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
     mark_round_start();
@@ -1249,24 +1219,83 @@ pub fn identity_fresh_candidates(
         .collect()
 }
 
-/// Region-filter a candidate set to at most [`discovery::SELECT_K`], then
-/// progressively widen: a too-thin region allowlist must never starve the fetch,
-/// so re-run unfiltered over the same set when the filtered pool falls below the
-/// store's freshness floor. Shared by the live registry path, the
-/// registry-read-skip path and a bundle pull's per-entry sample
-/// ([`crate::bundle`]), so all three rank identically.
-pub(crate) fn select_with_widening(
-    candidates: Vec<NodeCandidate>,
-    region: Option<&str>,
-    allow: &[decdn_protocol::Region],
-    cfg: &crate::StoreConfig,
-) -> Vec<NodeCandidate> {
-    select_up_to(candidates, region, allow, cfg, discovery::SELECT_K)
+/// A discovery's candidate list, and where it came from.
+#[derive(Debug, Clone)]
+pub(crate) struct Registry {
+    /// Every active registered node.
+    pub(crate) nodes: Vec<NodeCandidate>,
+    /// The list is the registry-outage fallback
+    /// ([`discovery::Bootstrap::Cached`]), which the region allowlist leaves
+    /// alone: the client is already down to what the peer store kept, and
+    /// narrowing that further by region risks starving the fetch. A live
+    /// registry read, or the peer store's identity-fresh records that stand in
+    /// for one, is narrowed.
+    pub(crate) outage_fallback: bool,
 }
 
-/// [`select_with_widening`] capped at `k` candidates instead of
-/// [`discovery::SELECT_K`]. A price census ([`crate::quote::census`]) passes
-/// `usize::MAX`, so it keeps every node the allowlist keeps.
+impl Registry {
+    /// At most `k` of the list, same-region nodes first, kept to
+    /// `site.region_allowlist` with the widening rule ([`select_up_to`]); a
+    /// cached-outage list ignores the allowlist.
+    pub(crate) fn allowed(&self, site: &PullSite, k: usize) -> Vec<NodeCandidate> {
+        let allow: &[decdn_protocol::Region] = if self.outage_fallback {
+            &[]
+        } else {
+            site.region_allowlist.as_slice()
+        };
+        select_up_to(
+            self.nodes.clone(),
+            site.region.as_deref(),
+            allow,
+            &crate::StoreConfig::default(),
+            k,
+        )
+    }
+}
+
+/// Read the `CapacityBond` registry of `chain` once, bounded by `timeout`,
+/// falling back to the peer store's surviving identities on an outage
+/// ([`discovery::bootstrap_nodes`]). A degraded read is logged at `warn`: the
+/// client returns the provenance rather than logging it, and a silently stale
+/// peer list is exactly what the operator needs told.
+///
+/// # Errors
+///
+/// The registry read fails with no usable peer store, or the registry lists
+/// no node.
+pub(crate) async fn read_registry(
+    chain: &ChainConfig,
+    site: &PullSite,
+    timeout: Duration,
+) -> anyhow::Result<Registry> {
+    let capacity_bond = chain.governance.capacity_bond;
+    let bootstrap = discovery::bootstrap_nodes(
+        &chain.governance.rpc_url,
+        capacity_bond,
+        &site.data_dir,
+        timeout,
+    )
+    .await?;
+    if let Some(warning) = bootstrap.warning() {
+        tracing::warn!("{warning}");
+    }
+    let outage_fallback = matches!(bootstrap, discovery::Bootstrap::Cached { .. });
+    let nodes = bootstrap.into_peers();
+    if nodes.is_empty() {
+        anyhow::bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
+    }
+    Ok(Registry {
+        nodes,
+        outage_fallback,
+    })
+}
+
+/// Region-filter a candidate set to at most `k`, then progressively widen: a
+/// too-thin region allowlist must never starve the fetch, so re-run unfiltered
+/// over the same set when the filtered pool falls below the store's freshness
+/// floor. Shared by every [`Registry::allowed`] (a single fetch, a bundle
+/// pull's per-entry sample, and a price census, which passes `usize::MAX`), so
+/// all three rank identically.
 pub(crate) fn select_up_to(
     candidates: Vec<NodeCandidate>,
     region: Option<&str>,
@@ -1371,16 +1400,9 @@ pub fn now_secs() -> u64 {
 /// A holder resolution that only the user's configuration can fix: a missing
 /// `capacity_bond_address`, a malformed `--node-id` or `--provider-address`,
 /// or answers whose signatures do not recover to their operators.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct ResolveConfigFault(pub String);
-
-impl std::fmt::Display for ResolveConfigFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ResolveConfigFault {}
 
 /// The holders a command starts from. A resolution the configuration breaks
 /// ([`ResolveConfigFault`]) ends the command. Any other failure, such as a
@@ -1583,25 +1605,15 @@ pub async fn resolve_target_node(
     }
 
     chain.verify().await?;
-    let capacity_bond = chain.governance.capacity_bond;
-    // `--timeout-ms` bounds the registry read (#1349). Nothing did before: its
-    // retry schedule alone can burn 36 s, so `decdn get --timeout-ms 5000`
-    // could sit far longer than 5 s before the transfer it caps had started.
+    // `--timeout-ms` bounds the registry read (#1349): its retry schedule alone
+    // can burn 36 s, far past a `decdn get --timeout-ms 5000` cap.
     //
     // The bound is applied INSIDE `bootstrap_nodes` (around the read alone)
     // rather than wrapped around discovery from out here. Wrapping from out
     // here also cancels the ADR 012 § Bootstrap step 4 peer-store fallback,
     // so a client with a usable peer store would be handed a hard failure
     // instead of the degraded-but-working fetch the store exists to provide.
-    let mut order = discover_provider(
-        (chain, site),
-        capacity_bond,
-        relays.first(),
-        hash,
-        opts,
-        open,
-    )
-    .await?;
+    let mut order = discover_provider((chain, site), relays.first(), hash, opts, open).await?;
     if order.size_hint.is_none() {
         order.size_hint = open.known_size;
     }

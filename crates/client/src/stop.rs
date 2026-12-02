@@ -169,7 +169,7 @@ impl StopPolicy {
 }
 
 /// The command made no progress for `idle` and stopped. A rerun resumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub struct GaveUp {
     /// How long the command went without a verified byte.
     pub idle: Duration,
@@ -186,21 +186,12 @@ impl std::fmt::Display for GaveUp {
     }
 }
 
-impl std::error::Error for GaveUp {}
-
 /// A sibling entry ended the pull, so this entry's fetch stopped
 /// ([`StopPolicy::halt`]). The pull ends with the sibling's error, so this
 /// one reaches a caller only as the text a late lane build's escrow folds in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("another entry ended the pull")]
 pub(crate) struct Halted;
-
-impl std::fmt::Display for Halted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("another entry ended the pull")
-    }
-}
-
-impl std::error::Error for Halted {}
 
 #[cfg(test)]
 mod tests;

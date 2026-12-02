@@ -74,19 +74,12 @@ pub(crate) fn store_dir_for(dest: &Path) -> anyhow::Result<PathBuf> {
 /// complete, but the file the blob was exported to is gone, so its bytes
 /// cannot be read and a fresh import into the entry is ignored. Only a new
 /// store fetches the blob again.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the download store holds a lost export of this file; the store is removed when the run \
+     ends, and the next run fetches the file again"
+)]
 pub(crate) struct StaleStoreEntry;
-
-impl std::fmt::Display for StaleStoreEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "the download store holds a lost export of this file; the store is removed \
-             when the run ends, and the next run fetches the file again",
-        )
-    }
-}
-
-impl std::error::Error for StaleStoreEntry {}
 
 /// An iroh-blobs file store opened in one directory. One download, or one
 /// bundle run, holds one, so no two processes open the same directory. The

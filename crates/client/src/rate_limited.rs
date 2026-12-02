@@ -32,7 +32,7 @@ use iroh::endpoint::{ApplicationClose, ConnectionError, ReadError, VarInt, Write
 ///
 /// Built only by `rate_limit_shed`; the fields are public so a consumer can
 /// log which layer shed and a test can assert on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct UpstreamRateLimited {
     /// The layer label the node put in its `CONNECTION_CLOSE` reason bytes
     /// (`global-full`, `per_peer`, …), lossily decoded. `None`
@@ -52,8 +52,6 @@ impl fmt::Display for UpstreamRateLimited {
     }
 }
 
-impl std::error::Error for UpstreamRateLimited {}
-
 /// Typed sentinel for a peer refusing this request's timestamp with
 /// `APP_ERR_TIMESTAMP_SKEW` (`0x04`): the request's `timestamp_us` sat more
 /// than 30 seconds from the node's clock, so it refused before signing
@@ -61,24 +59,17 @@ impl std::error::Error for UpstreamRateLimited {}
 /// machine's clock. If only one peer refuses, that peer's clock is wrong. So
 /// the `Display` text says to check the clock, and the failure does not read
 /// as a dead peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "upstream rejected this request's timestamp as too far from its clock; \
+     check this machine's clock"
+)]
 pub struct UpstreamTimestampRejected {
     /// The reason label from a `CONNECTION_CLOSE` frame that carries the
     /// code, lossily decoded. `None` for a `RESET_STREAM`, the shape the
     /// `cdn/client/v1` skew gate sends, which carries no reason bytes.
     pub label: Option<String>,
 }
-
-impl fmt::Display for UpstreamTimestampRejected {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "upstream rejected this request's timestamp as too far from its clock; \
-             check this machine's clock",
-        )
-    }
-}
-
-impl std::error::Error for UpstreamTimestampRejected {}
 
 /// Recover a `0x10` shed from anywhere in `err`'s source chain.
 ///

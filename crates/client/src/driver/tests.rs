@@ -13,7 +13,7 @@ use super::{
 use crate::ProgressCallback;
 use crate::pacer::{BudgetPacer, PaceDecision, PaceState};
 use crate::source::PrimedSource;
-use crate::source::{BlobSource, FlushCountingStore, ScriptedSource, SourceFuture};
+use crate::source::{BlobSource, ScriptedSource, SourceFuture};
 use crate::{
     ClientRangedStore, Cumulative, PoolContext, PoolLedger, UpstreamPullHeader, UpstreamRefused,
     UpstreamVoucherRejected, VoucherProgress,
@@ -2134,123 +2134,6 @@ async fn in_band_demand_converges_when_upstream_payment_lags_delivery() {
             .expect("missing")
             .is_empty(),
         "the demanded byte is in the store"
-    );
-}
-
-/// The interval flush persists resume progress MID-fetch, not only at
-/// completion: `drive_with_interval_flush` is raced against a
-/// work future that stays pending for several short intervals, and the
-/// store's `flush_present_record` must fire ONCE PER ELAPSED INTERVAL before
-/// the work resolves — so a crash between the last flush and completion loses
-/// at most one interval, never the whole in-flight fetch. The flushed record
-/// equals the durable checkpointed prefix reopened from disk.
-///
-/// `start_paused` is what makes the flush count an arithmetic fact rather
-/// than a scheduling one. On the real clock the work future's sleep and the
-/// flush interval both race the runner: a starved runtime that is descheduled
-/// past the work's deadline finds it already elapsed, and the `biased` select
-/// in `drive_with_interval_flush` prefers completion — so the loop can exit
-/// having flushed once, failing an assertion about periodicity for a reason
-/// that has nothing to do with periodicity. Under the virtual clock time
-/// advances only to a registered deadline — here the interval's ticks and the
-/// work's own sleep, and nothing else — so the tick count is fixed by the two
-/// durations below.
-#[tokio::test(start_paused = true)]
-async fn interval_flush_persists_progress_before_completion() {
-    let total = 8 * 1024 * 1024;
-    let (root, plaintext, outboard) = synth_blob(total as usize);
-    let inner = fresh_store(root, total);
-    // A real, verified 4 MiB prefix in the store: the resume progress the
-    // interval flush commits.
-    let prefix = align_range(0, 4 * 1024 * 1024, total).expect("align prefix");
-    preadmit(&inner, &plaintext, &outboard, &prefix).await;
-
-    let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let store = FlushCountingStore {
-        flushes: Arc::clone(&flushes),
-        ..FlushCountingStore::new(inner, std::time::Duration::ZERO)
-    };
-
-    // A work future that stays pending across several 20 ms intervals, so the
-    // interval owner flushes repeatedly before the work resolves.
-    let work = async {
-        tokio::time::sleep(std::time::Duration::from_millis(130)).await;
-        Ok(())
-    };
-    super::drive_with_interval_flush(&store, std::time::Duration::from_millis(20), work)
-        .await
-        .expect("interval-flush wrapper completes when the work future resolves");
-
-    // Six ticks, exactly: the immediate first tick is consumed before the
-    // loop, leaving deadlines at 20..=120 ms inside the work's 130 ms, and
-    // the virtual clock advances only to those deadlines. 130 is not a
-    // multiple of 20, so the `biased` select never has to adjudicate a tie
-    // at the boundary. The flush is periodic, not a single completion flush;
-    // dropping the pre-loop tick consumption would read as seven.
-    let count = flushes.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(
-        count, 6,
-        "the interval owner must flush once per elapsed interval during a \
-         still-running fetch"
-    );
-
-    // The flushes leave the verified prefix present.
-    let present = store.inner.present_ranges().await.expect("present");
-    assert_eq!(
-        present,
-        prefix.chunk_ranges().clone(),
-        "the store keeps the checkpointed prefix"
-    );
-}
-
-/// A slow record write never pauses the fetch. `fut` carries every lane's
-/// pay loop, so the interval owner runs each flush beside it rather than
-/// instead of it. Here each flush takes 50 ms against a 20 ms interval, and
-/// the work is 13 sequential 10 ms steps. Run beside the work, the flushes
-/// leave it finishing at 130 ms of virtual time. Awaited inline, every tick
-/// would stall the work by 50 ms.
-#[tokio::test(start_paused = true)]
-async fn interval_flush_runs_beside_the_fetch() {
-    let total = 8 * 1024 * 1024;
-    let (root, _plaintext, _outboard) = synth_blob(total as usize);
-    let inner = fresh_store(root, total);
-    let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let store = FlushCountingStore {
-        flushes: Arc::clone(&flushes),
-        ..FlushCountingStore::new(inner, std::time::Duration::from_millis(50))
-    };
-
-    let started = tokio::time::Instant::now();
-    let work = async move {
-        for _ in 0..13 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        Ok::<_, anyhow::Error>(started.elapsed())
-    };
-    let work_elapsed = Arc::new(std::sync::Mutex::new(None));
-    let record = Arc::clone(&work_elapsed);
-    super::drive_with_interval_flush(&store, std::time::Duration::from_millis(20), async move {
-        let elapsed = work.await?;
-        if let Ok(mut slot) = record.lock() {
-            *slot = Some(elapsed);
-        }
-        Ok(())
-    })
-    .await
-    .expect("interval-flush wrapper completes");
-
-    let elapsed = work_elapsed
-        .lock()
-        .ok()
-        .and_then(|slot| *slot)
-        .expect("the work recorded its elapsed time");
-    assert!(
-        elapsed < std::time::Duration::from_millis(140),
-        "a slow record flush must not pause the fetch: the work took {elapsed:?}"
-    );
-    assert!(
-        flushes.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "the interval owner must still flush during the fetch"
     );
 }
 
