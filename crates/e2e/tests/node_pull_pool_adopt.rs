@@ -329,27 +329,9 @@ async fn assert_operator_can_read_the_adopted_pool(
     let adopted_hex = format!("{adopted:#x}");
     let client_store = server.data_dir().join("buyer-pools.redb");
 
-    // `decdn node pools` reports the pool the daemon actually adopted.
-    let out = tokio::process::Command::from(decdn_command(server.data_dir(), KEYSTORE_PASSWORD)?)
-        .args(["node", "pools", "--config"])
-        .arg(server.config_path())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("spawn decdn node pools")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "decdn node pools failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    anyhow::ensure!(
-        stdout.contains("pools=1"),
-        "decdn node pools must report the adopted pool, got: {stdout}"
-    );
-
-    // `decdn pool list` against the node's config routes to the same place,
-    // names `buyer.redb`, and — the regression — leaves no client store behind.
+    // `decdn pool list` against the node's config asks the daemon, reports the
+    // pool it actually adopted, names `buyer.redb`, and — the regression —
+    // leaves no client store behind.
     let out = tokio::process::Command::from(decdn_command(server.data_dir(), KEYSTORE_PASSWORD)?)
         .args(["pool", "list", "--config"])
         .arg(server.config_path())

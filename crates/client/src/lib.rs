@@ -824,7 +824,11 @@ pub(crate) fn reject_empty_claim_for_nonempty_root(
 /// would hold once the gap lands, against `max_blob_size_bytes`, and ends before
 /// it opens a leg that could only add bytes past the cap. [`acquire`] meters the
 /// CONTENT bytes the store holds against [`AcquireEnv::max_blob_bytes`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "reached {reached} bytes, past the {ceiling}-byte cap on bytes held for one blob \
+     (max_blob_size: --max-blob-mb or cache.max_blob_size_mb) (BlobTooLarge)"
+)]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct BlobTooLarge {
     /// The byte count past `ceiling` — wire bytes one stream would carry (open,
@@ -854,7 +858,8 @@ pub struct BlobTooLarge {
 /// must not score it. The acquire loop classifies it as a
 /// [`Fault::Source`]: the source cools and its range
 /// moves to other sources.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("cannot resume at byte {byte_offset}: the blob is only {total_bytes} bytes")]
 #[doc(hidden)]
 pub struct ResumeOffsetPastEnd {
     /// Whole-blob size the node signed for.
@@ -862,18 +867,6 @@ pub struct ResumeOffsetPastEnd {
     /// The offset we asked to resume from.
     pub byte_offset: u64,
 }
-
-impl std::fmt::Display for ResumeOffsetPastEnd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "cannot resume at byte {}: the blob is only {} bytes",
-            self.byte_offset, self.total_bytes
-        )
-    }
-}
-
-impl std::error::Error for ResumeOffsetPastEnd {}
 
 /// A node stated a blob size it did not prove (ADR 005 § Bounded byte
 /// ranges): the size proof of a `StreamResponse` with `ok = true` does not
@@ -883,23 +876,12 @@ impl std::error::Error for ResumeOffsetPastEnd {}
 /// it plans nothing, allocates nothing and pays nothing against the size. The
 /// acquire loop classifies it as a [`Fault::Source`], so the source cools and
 /// its ranges move to other sources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the node's size proof does not prove a {total_bytes}-byte blob")]
 pub struct UnprovenSize {
     /// The size the proof states.
     pub total_bytes: u64,
 }
-
-impl std::fmt::Display for UnprovenSize {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the node's size proof does not prove a {}-byte blob",
-            self.total_bytes
-        )
-    }
-}
-
-impl std::error::Error for UnprovenSize {}
 
 /// A blob size whose size proof verified against the blob's hash (ADR 005 §
 /// Bounded byte ranges); [`check_size_proof`] makes one from a node's proof.
@@ -920,26 +902,18 @@ pub fn check_size_proof(
     ProvenSize::verify(hash, total_bytes, proof.as_bytes()).ok_or(UnprovenSize { total_bytes })
 }
 
-impl std::fmt::Display for BlobTooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "reached {} bytes, past the {}-byte cap on bytes held for one blob \
-             (max_blob_size: --max-blob-mb or cache.max_blob_size_mb) (BlobTooLarge)",
-            self.reached, self.ceiling
-        )
-    }
-}
-
-impl std::error::Error for BlobTooLarge {}
-
 /// Typed sentinel for a node that signed an open-stage `StreamResponse`
 /// (`ok == true`) quoting a per-MB `rate_per_mb` above the payer's ceiling: the
 /// absolute `max_rate_per_mb` (#1375), or the node's first verified quote in the
 /// fetch ([`RateCeiling`]). The payer refuses the stream **before paying**: the
 /// quote rides the signed answer, so the payer sees it before any byte, and
 /// every voucher signs the rate it pays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "node quoted {quoted_rate_per_mb} per MB, above this lane's ceiling of \
+     {ceiling_rate_per_mb} per MB: its first quote in this fetch, or --max-rate-per-mb \
+     (RateAboveCeiling)"
+)]
 pub struct RateAboveCeiling {
     quoted_rate_per_mb: u64,
     ceiling_rate_per_mb: u64,
@@ -968,19 +942,6 @@ impl RateAboveCeiling {
     }
 }
 
-impl std::fmt::Display for RateAboveCeiling {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "node quoted {} per MB, above this lane's ceiling of {} per MB: its first \
-             quote in this fetch, or --max-rate-per-mb (RateAboveCeiling)",
-            self.quoted_rate_per_mb, self.ceiling_rate_per_mb
-        )
-    }
-}
-
-impl std::error::Error for RateAboveCeiling {}
-
 /// Typed sentinel for the buyer's own per-candidate pull deadline firing (#857).
 /// Returned (not a bare string) so the pull orchestrator can `downcast_ref` and
 /// recognize that the timeout is OUR local deadline — a possibly mis-sized
@@ -1008,20 +969,13 @@ impl std::error::Error for RateAboveCeiling {}
 /// still recovers the sentinel through it — pinned by
 /// `buyer_side_sentinels_survive_anyhow_downcast` in `decdn-node`'s `node_origin.rs`,
 /// not in this crate.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("upstream pull timed out after {after:?}")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct PullTimeout {
     /// How long the pull ran before the budget elapsed.
     pub after: Duration,
 }
-
-impl std::fmt::Display for PullTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upstream pull timed out after {:?}", self.after)
-    }
-}
-
-impl std::error::Error for PullTimeout {}
 
 /// Typed sentinel for the upstream rejecting a voucher we presented mid-stream
 /// (#857) — e.g. a cumulative amount regression (#852), deposit exhaustion, or
@@ -1048,7 +1002,12 @@ impl std::error::Error for PullTimeout {}
 /// than loop. `CapabilityExpired` and `PoolExhausted` are never
 /// watermark-gated (no bundle is ever attached) and are always terminal —
 /// the fix is a fresh capability or an owner top-up, not a resync.
-#[derive(Debug)]
+// The `{:?}` rendering of the reason is load-bearing: the loopback tests assert
+// `.contains("CapExceeded")` / `.contains("Expired")`-style substrings on this
+// string. A custom `Display` for `VoucherRejectReason` would have to reproduce the
+// variant names verbatim, so the Debug rendering stays.
+#[derive(Debug, thiserror::Error)]
+#[error("voucher rejected: {reason:?}")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct UpstreamVoucherRejected {
     /// Why the seller refused the voucher.
@@ -1063,18 +1022,6 @@ pub struct UpstreamVoucherRejected {
     /// anything; [`PoolLedger::rebase`] treats it as current.
     pub proof_generation: Option<u64>,
 }
-
-impl std::fmt::Display for UpstreamVoucherRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The `{:?}` rendering of the reason is load-bearing: the loopback tests
-        // assert `.contains("CapExceeded")` / `.contains("Expired")`-style substrings
-        // on this string. A custom `Display` for `VoucherRejectReason` would have to
-        // reproduce the variant names verbatim, so keep the Debug rendering here.
-        write!(f, "voucher rejected: {:?}", self.reason)
-    }
-}
-
-impl std::error::Error for UpstreamVoucherRejected {}
 
 /// Typed sentinel for an upstream *refusing* delivery up front — a
 /// `StreamResponse` with `body.ok == false` (#1144). Carries the wire
@@ -1114,7 +1061,14 @@ impl std::error::Error for UpstreamVoucherRejected {}
 /// keeps the only paths to a value the two constructors, so the "present response
 /// ⇒ open-stage, verified" invariant is a property of the type rather than a
 /// convention.
-#[derive(Clone)]
+// The `{:?}` rendering is load-bearing, exactly as in `UpstreamVoucherRejected`:
+// the loopback tests assert `.contains("NotFound")` on this string, and
+// `StreamError` has no `Display`. What renders here is always a WIRE code, never a
+// node-side `ServeRejectReason` such as `UnknownLane`, which collapses to
+// `NotFound` before it leaves the server (see `wire_error`). Matching on a
+// reject-reason name would therefore never fire.
+#[derive(Clone, thiserror::Error)]
+#[error("delivery refused: {:?}", self.error())]
 pub struct UpstreamRefused {
     kind: Kind,
 }
@@ -1147,7 +1101,7 @@ impl UpstreamRefused {
     /// Build the open-stage refusal for a `body.ok == false` response, deriving
     /// the wire `error` *from* the response's trailing [`StreamResponseExt`] so
     /// the two can never disagree (#1377 invariant 2). The one construction site
-    /// [`open_progressive_pull`]'s open stage uses, so every caller classifies a
+    /// [`open_dialled_pull`]'s open stage uses, so every caller classifies a
     /// refusal the same way.
     ///
     /// Returns `anyhow::Error` rather than `Self` because the `None`-error arm is
@@ -1313,21 +1267,6 @@ impl std::fmt::Debug for UpstreamRefused {
     }
 }
 
-impl std::fmt::Display for UpstreamRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The `{:?}` rendering is load-bearing, exactly as in
-        // `UpstreamVoucherRejected`: the loopback tests assert
-        // `.contains("NotFound")` on this string, and `StreamError` has no
-        // `Display`. What renders here is always a WIRE code — never a node-side
-        // `ServeRejectReason` such as `UnknownLane`, which collapses to
-        // `NotFound` before it leaves the server (see `wire_error`). Matching on a
-        // reject-reason name would therefore never fire.
-        write!(f, "delivery refused: {:?}", self.error())
-    }
-}
-
-impl std::error::Error for UpstreamRefused {}
-
 /// Typed sentinel for an upstream that went SILENT mid-stream — bytes were flowing, and
 /// then no byte of progress for the stall budget (#1134). Distinct from [`PullTimeout`],
 /// which is a bound of OURS elapsing, and the distinction is load-bearing:
@@ -1360,20 +1299,13 @@ impl std::error::Error for UpstreamRefused {}
 /// elapses at `cumulative == 0`, and this sentinel only once bytes have flowed (#1145
 /// review). Without that split, a 1 GiB blob off a cold disk would score an honest server as
 /// unreachable for the crime of being big.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("upstream stalled: no progress for {after:?}")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct PullStalled {
     /// The inactivity budget that elapsed after bytes had been flowing.
     pub after: Duration,
 }
-
-impl std::fmt::Display for PullStalled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upstream stalled: no progress for {:?}", self.after)
-    }
-}
-
-impl std::error::Error for PullStalled {}
 
 /// Marker for a pull failure that is OURS, not the upstream's — a broken local
 /// signer, an encode fault, a bad range computation (#1145 review).
@@ -1407,17 +1339,10 @@ impl std::error::Error for PullStalled {}
 /// clean miss, because the node can serve every other request perfectly well.
 ///
 /// It is a marker, so it composes: `.context(LocalPullFault)` on any error.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("local buyer-side fault (not attributable to the upstream)")]
 #[doc(hidden)]
 pub struct LocalPullFault;
-
-impl std::fmt::Display for LocalPullFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("local buyer-side fault (not attributable to the upstream)")
-    }
-}
-
-impl std::error::Error for LocalPullFault {}
 
 /// The bounds on a pull, each matched to the stage it governs (#1134, #1797).
 ///
@@ -1446,7 +1371,7 @@ impl std::error::Error for LocalPullFault {}
 ///
 /// Every stage must carry a bound of its own. It is not enough for a caller to
 /// wrap the whole pull in a timeout and call the open "bounded": the handshake
-/// happens *inside* [`open_progressive_pull`], and the production callers run
+/// happens *inside* the pull's open, and the production callers run
 /// with no overall cap, so leaving the bound to the caller would leave the
 /// `StreamResponse` read with no bound at all — a peer that accepts a connection
 /// and then says nothing would hang the pull forever. `open` exists so that
@@ -1484,14 +1409,21 @@ pub struct PullDeadlines {
 
 /// A [`PullDeadlines`] whose bounds cannot do their job. Carries the values so a CLI
 /// can render the arithmetic back to the user rather than just saying "invalid".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DeadlineError {
     /// A zero budget elapses on its first poll, so the stage it bounds can never run.
+    #[error("a deadline of zero elapses before any work can run")]
     ZeroBudget,
     /// The cap does not outlast `open + window`, so it always fires first and the
     /// throughput floor — the signal that a healthy stream is still making progress —
     /// can never fire.
+    #[error(
+        "the overall cap ({hard_cap:?}) must exceed the open bound ({open:?}) plus the \
+         throughput-floor window ({window:?}): both run inside it and in the worst case \
+         consecutively, so below that the cap always elapses first and a stalled \
+         provider can never be detected"
+    )]
     CapCannotOutlastItsStages {
         /// The open-stage budget.
         open: Duration,
@@ -1501,27 +1433,6 @@ pub enum DeadlineError {
         hard_cap: Duration,
     },
 }
-
-impl std::fmt::Display for DeadlineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ZeroBudget => write!(f, "a deadline of zero elapses before any work can run"),
-            Self::CapCannotOutlastItsStages {
-                open,
-                window,
-                hard_cap,
-            } => write!(
-                f,
-                "the overall cap ({hard_cap:?}) must exceed the open bound ({open:?}) plus the \
-                 throughput-floor window ({window:?}): both run inside it and in the worst case \
-                 consecutively, so below that the cap always elapses first and a stalled \
-                 provider can never be detected"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for DeadlineError {}
 
 impl PullDeadlines {
     /// The recommended shape: a wall clock on the open, inactivity on the stream,
@@ -1629,7 +1540,7 @@ impl PullDeadlines {
     /// deadlines explicitly.
     ///
     /// That is a statement about the `test-util` `stream_fetch*` wrappers, where
-    /// `with_hard_cap` wraps the whole exchange. [`open_progressive_pull`] and
+    /// `with_hard_cap` wraps the whole exchange. The production pull open and
     /// [`driver::drive`] never consult `hard_cap` at all, so a `whole_transfer` used there
     /// would leave `PullStalled` perfectly able to fire — which is not a reprieve, just a
     /// different reason not to reach for this (#1145 review).
@@ -2142,7 +2053,7 @@ pub const MAX_RESUME_ATTEMPTS: u32 = 3;
 /// exhausted or the reason/bundle isn't eligible).
 ///
 /// The production callers do not use this wrapper: the gap-driven
-/// [`driver::drive`] reaches the same reseed loop around [`open_progressive_pull`].
+/// [`driver::drive`] reaches the same reseed loop around [`open_dialled_pull`].
 ///
 /// A bundle-less rejection, a non-gated reason, or a bundle that fails
 /// [`WatermarkBundle::validate`] (malformed `last_signature` length) is
@@ -2228,7 +2139,7 @@ async fn fetch_inner(
 ///
 /// # Errors
 ///
-/// Everything [`open_progressive_pull`] raises, plus [`HashMismatch`] for a
+/// Everything [`open_dialled_pull`] raises, plus [`HashMismatch`] for a
 /// paid-but-corrupt delivery (including a non-empty root claimed against an empty
 /// blob, #1054), the typed pull faults [`PullReader`] stashes (stall, refusal,
 /// voucher rejection), a truncated stream, or a short delivery at `finish`.
@@ -2923,7 +2834,7 @@ fn log_proof_stall(
 }
 
 /// Header fields from the upstream `StreamResponse`, surfaced by
-/// [`open_progressive_pull`] before the first chunk so the fused serve path
+/// [`open_dialled_pull`] before the first chunk so the fused serve path
 /// (#856) knows `total_bytes` up front — it must sign its OWN downstream
 /// `StreamResponse` (which commits to a `total_bytes`) before forwarding a byte.
 #[derive(Debug, Clone)]
@@ -2967,7 +2878,7 @@ impl UpstreamPullHeader {
 }
 
 /// A live, progressive `cdn/client/v1` pull (#856) — the ONE receive loop for
-/// paid delivery. Opened by [`open_progressive_pull`] (which has already done the
+/// paid delivery. Opened by [`open_dialled_pull`] (which has already done the
 /// handshake and verified the response), driven chunk-by-chunk via
 /// [`Self::next_chunk`], and closed by [`Self::finish`] (a wire-completeness
 /// check — integrity is verified per bao chunk group by the consumer's decoder
@@ -2991,7 +2902,7 @@ impl UpstreamPullHeader {
 /// stands.
 ///
 /// **Deadlines.** The *open* (handshake) phase is bounded inside
-/// [`open_progressive_pull`] by `PullDeadlines::open`, via the shared `exchange`
+/// [`open_dialled_pull`] by `PullDeadlines::open`, via the shared `exchange`
 /// helper — NOT by the caller (#1134). `decdn-node` does additionally wrap the open
 /// in its per-candidate budget, but that is belt-and-braces: a bound left to the
 /// caller is a bound a caller can forget.
@@ -3140,45 +3051,6 @@ impl std::fmt::Debug for UpstreamPull {
 /// `byte_offset`, `peer` and `local_node_id` fields match the serving node's
 /// `serve_stream` span, with `peer` and `local_node_id` swapped.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)]
-pub async fn open_progressive_pull(
-    endpoint: &Endpoint,
-    target: EndpointAddr,
-    ctx: &PoolContext,
-    ledger: Arc<PoolLedger>,
-    stream_domain: &Eip712Domain,
-    expected_signer: Address,
-    hash: [u8; 32],
-    namespace_id: [u8; 32],
-    byte_offset: u64,
-    timestamp_us: u64,
-    max_blob_size_bytes: u64,
-    max_rate_per_mb: u64,
-    deadlines: PullDeadlines,
-    byte_len: u64,
-) -> anyhow::Result<(UpstreamPullHeader, UpstreamPull)> {
-    open_dialled_pull(
-        endpoint,
-        target,
-        ctx,
-        ledger,
-        stream_domain,
-        expected_signer,
-        hash,
-        namespace_id,
-        byte_offset,
-        timestamp_us,
-        max_blob_size_bytes,
-        &RateCeiling::new(max_rate_per_mb),
-        deadlines,
-        byte_len,
-    )
-    .await
-}
-
-/// [`open_progressive_pull`] under a lane's `rate_ceiling`
-/// ([`RateCeiling`]) in place of an absolute `max_rate_per_mb`.
-#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     name = "open_progressive_pull",
     skip_all,
@@ -3230,7 +3102,47 @@ pub(crate) async fn open_dialled_pull(
     .await
 }
 
-/// Like [`open_progressive_pull`], but opens the pull on the warm connection
+/// [`open_dialled_pull`] under an absolute `max_rate_per_mb` ceiling, for the
+/// in-memory `test-util` fetch helpers and the loopback tests.
+#[cfg(any(test, feature = "test-util"))]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub async fn open_progressive_pull(
+    endpoint: &Endpoint,
+    target: EndpointAddr,
+    ctx: &PoolContext,
+    ledger: Arc<PoolLedger>,
+    stream_domain: &Eip712Domain,
+    expected_signer: Address,
+    hash: [u8; 32],
+    namespace_id: [u8; 32],
+    byte_offset: u64,
+    timestamp_us: u64,
+    max_blob_size_bytes: u64,
+    max_rate_per_mb: u64,
+    deadlines: PullDeadlines,
+    byte_len: u64,
+) -> anyhow::Result<(UpstreamPullHeader, UpstreamPull)> {
+    open_dialled_pull(
+        endpoint,
+        target,
+        ctx,
+        ledger,
+        stream_domain,
+        expected_signer,
+        hash,
+        namespace_id,
+        byte_offset,
+        timestamp_us,
+        max_blob_size_bytes,
+        &RateCeiling::new(max_rate_per_mb),
+        deadlines,
+        byte_len,
+    )
+    .await
+}
+
+/// Like [`open_dialled_pull`], but opens the pull on the warm connection
 /// `conn` instead of dialling a fresh one (#1848). `owner` names where `conn`
 /// comes from: a caller-owned [`WarmConnection`]. The warm connection is
 /// reused across many hashes (one dial, a fresh bi-stream per hash: one
@@ -3238,7 +3150,7 @@ pub(crate) async fn open_dialled_pull(
 /// the pull never closes it. A lane on a [`Connections`] map opens through
 /// [`PeerSource`] instead.
 ///
-/// Every other argument behaves exactly as on [`open_progressive_pull`]; see its
+/// Every other argument behaves exactly as on [`open_dialled_pull`]; see its
 /// docs. There is no `endpoint`/`target` pair — the warm connection already names
 /// its peer.
 #[allow(clippy::too_many_arguments)]
@@ -3297,8 +3209,8 @@ pub(crate) async fn open_progressive_pull_on(
     opened
 }
 
-/// The shared body behind [`open_progressive_pull`] (dial) and
-/// [`open_progressive_pull_on`] (reuse): open the stream and verify its answer
+/// The shared body behind [`open_dialled_pull`] (dial) and
+/// `open_progressive_pull_on` (reuse): open the stream and verify its answer
 /// ([`opened::open_answer`]), then adopt it ([`OpenedStream::into_pull`]).
 /// `owner` records what the pull owns of its connection, so the returned
 /// [`UpstreamPull`] knows whether its terminal method closes the connection
@@ -4173,23 +4085,12 @@ async fn send_voucher(
 /// `StreamEnd` read afterwards confirms that voucher and no other
 /// ([`PoolLedger::confirm_armed_stamped`]). Carried as error context: it composes with,
 /// and still downcasts through, the send error it wraps.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("voucher for cumulative amount {amount} did not confirm")]
 struct UnconfirmedVoucher {
     /// The cumulative amount the armed voucher signs.
     amount: U256,
 }
-
-impl std::fmt::Display for UnconfirmedVoucher {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "voucher for cumulative amount {} did not confirm",
-            self.amount
-        )
-    }
-}
-
-impl std::error::Error for UnconfirmedVoucher {}
 
 /// Sign one voucher over `next`/`chain` with the pool context's key and write it
 /// to `send` — the body both [`send_voucher`] and [`PoolLedger::reanchor`] hand to
@@ -4650,7 +4551,7 @@ const fn variant_name(msg: &ClientMessage) -> &'static str {
     }
 }
 
-/// Record a failed [`open_progressive_pull`] on its span once: the error text
+/// Record a failed [`open_dialled_pull`] on its span once: the error text
 /// and an error status, so a failed dial or handshake is not exported as a
 /// slow success.
 pub(crate) fn record_open_result<T>(span: &tracing::Span, result: &anyhow::Result<T>) {

@@ -644,8 +644,6 @@ enum MissPath {
     /// The requester is an active staker, so this node runs no network miss
     /// path for it (ADR 005 § Discovery opens).
     StakerRequester,
-    /// The request names [`decdn_protocol::LATENCY_PROBE_HASH`].
-    LatencyProbe,
     /// The pull leg opened, but its ranked candidates do not cover part of the
     /// range this node does not hold (#2195).
     CoverageGate(CoverageShortfall),
@@ -673,10 +671,7 @@ impl MissPath {
     /// Whether the exit runs no network miss path, so any remote peer reaches
     /// it at will with a free discovery open, and its log line is throttled.
     const fn is_peer_reachable(self) -> bool {
-        matches!(
-            self,
-            Self::NoPullThrough | Self::StakerRequester | Self::LatencyProbe
-        )
+        matches!(self, Self::NoPullThrough | Self::StakerRequester)
     }
 
     /// The `path` value the refusal's log line records.
@@ -684,7 +679,6 @@ impl MissPath {
         match self {
             Self::NoPullThrough => "no_pull_through",
             Self::StakerRequester => "staker_requester",
-            Self::LatencyProbe => "latency_probe",
             Self::UnprovenSize => "unproven_size",
             Self::CoverageGate(_) => "coverage_gate",
             Self::PullLegMiss(_) => "pull_leg_miss",
@@ -1139,7 +1133,7 @@ pub struct ClientHandler {
     wrong_owner_warn: WarnThrottle,
     /// Throttle for the serve-miss refusal line on a miss this node runs no
     /// network miss path for ([`MissPath::NoPullThrough`],
-    /// [`MissPath::StakerRequester`], [`MissPath::LatencyProbe`]). A remote
+    /// [`MissPath::StakerRequester`]). A remote
     /// peer triggers it at will, with a free discovery open.
     no_miss_path_log: WarnThrottle,
     /// Throttle for the `warn!` on a mid-stream pool re-check that reads the

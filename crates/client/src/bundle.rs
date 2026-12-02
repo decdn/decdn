@@ -401,16 +401,9 @@ pub enum ForeignReason {
 
 /// Bytes that are not a v1 bundle manifest: [`BundleManifest::parse`]'s error,
 /// so a caller can tell a blob that is not a manifest from a failed fetch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct NotAManifest(String);
-
-impl std::fmt::Display for NotAManifest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotAManifest {}
 
 /// A v1 bundle manifest with an entry hash that does not parse, an
 /// entry path segment that is not a portable file name
@@ -419,16 +412,9 @@ impl std::error::Error for NotAManifest {}
 /// [`BundleManifest::parse`]'s error for a manifest its publisher wrote wrong.
 /// Fetching the raw blob only returns the same manifest bytes; only a fixed
 /// manifest, under a new hash, serves the entries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct MalformedManifest(String);
-
-impl std::fmt::Display for MalformedManifest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for MalformedManifest {}
 
 /// One file of a [`BundleManifest`].
 #[derive(Debug, Clone)]
@@ -572,7 +558,7 @@ enum Selection {
     Pinned(PinnedNode),
     /// Every active registered node, and whether the list is the
     /// registry-outage fallback.
-    Registry(engine::Registry),
+    Registry(crate::targets::Registry),
 }
 
 /// Resolve where a pull's entries find their holders, once for the run.
@@ -605,16 +591,14 @@ pub async fn select_nodes(
     })
 }
 
-/// The unpinned run's candidate list of [`select_nodes`], and whether it is
-/// the registry-outage fallback, which the region allowlist leaves alone.
+/// The unpinned run's candidate list of [`select_nodes`].
 pub(crate) async fn registry_nodes(
     chain: &ChainConfig,
     site: &PullSite,
     discovery: &DiscoveryOptions,
-) -> anyhow::Result<(Vec<crate::discovery::NodeCandidate>, bool)> {
+) -> anyhow::Result<crate::targets::Registry> {
     chain.verify().await?;
-    let registry = engine::discover_candidates(chain, site, discovery).await?;
-    Ok((registry.nodes, registry.outage_fallback))
+    engine::discover_candidates(chain, site, discovery).await
 }
 
 /// One distinct blob of a manifest and the bytes a fresh pull of it pays for

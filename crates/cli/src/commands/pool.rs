@@ -4,7 +4,7 @@
 //! (ADR 003) — there is no per-provider pool. `open` escrows a fresh deposit,
 //! `top-up` adds funds to a pool the caller owns, `close` starts the
 //! grace-window close, and `reclaim` refunds the residual once that window has
-//! elapsed. `list`/`status` is a read-only dump of the tracked buyer pools and
+//! elapsed. `list` is a read-only dump of the tracked buyer pools and
 //! their per-lane voucher watermark.
 
 use std::io::Write;
@@ -23,13 +23,12 @@ use decdn_client::buyer_pool::{
 use decdn_common::admin::{AdminRpcClient as _, BuyerPoolsResponse};
 use decdn_common::cli::{self, common::expand_tilde};
 use decdn_common::config::{
-    DEFAULT_CHAIN_ID, DEFAULT_REDEEM_INTERVAL_SECS, FileConfig, capability_expiry_margin_secs,
-    load_file_config,
+    DEFAULT_REDEEM_INTERVAL_SECS, FileConfig, capability_expiry_margin_secs, load_file_config,
 };
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
 use decdn_incentive::buyer_pool::{BuyerLoad, BuyerPoolState, BuyerPoolStore};
 use decdn_incentive::buyer_pool_redb::{ReadOnlyBuyerPoolStore, RedbBuyerPoolStore};
-use decdn_incentive::eth_identity::{self, PasswordUse, load_signer};
+use decdn_incentive::eth_identity::{PasswordUse, load_signer};
 use decdn_incentive::payment_pool::{PaymentPool, enumerate_owned_pools};
 use decdn_incentive::tx::{RECEIPT_TIMEOUT, await_receipt};
 use decdn_incentive::{
@@ -46,6 +45,7 @@ use super::buyer_store::{
 use super::chain_ctx;
 use super::gateway::scope::{Scope, SignedScope, scope_domain};
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
+use super::node::format_usdc;
 
 /// Dispatch `decdn pool <subcommand>`.
 pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -89,14 +89,8 @@ impl Resolved {
 /// Resolve the buyer-store data dir: flag > `[identity]` config > client-scoped
 /// `~/.decdn/client` default. Shared by the read-only `list` path (which needs
 /// nothing else) and [`resolve_chain`].
-fn resolve_data_dir(data_dir: Option<PathBuf>, file: &FileConfig) -> anyhow::Result<PathBuf> {
-    data_dir
-        .or_else(|| file.identity.as_ref().and_then(|i| i.data_dir.clone()))
-        .map(|p| expand_tilde(&p))
-        .or_else(cli::default_client_data_dir)
-        .ok_or_else(|| {
-            anyhow::anyhow!("data_dir not set and no default available (pass --data-dir)")
-        })
+fn resolve_data_dir(data_dir: Option<&Path>, file: &FileConfig) -> anyhow::Result<PathBuf> {
+    chain_ctx::resolve_data_dir(data_dir, file, cli::default_client_data_dir).map(|(dir, _)| dir)
 }
 
 /// Every pool the command may act on: `--pool`, else every configured pool.
@@ -104,15 +98,7 @@ fn resolve_pools(
     args: &cli::PoolChainArgs,
     file: &FileConfig,
 ) -> anyhow::Result<Vec<decdn_client::session::PaymentPoolChain>> {
-    let bc = file.blockchain.as_ref();
-    super::pool_select::resolve_pools(
-        &args.payment,
-        bc.map(|b| b.payment_chains.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(Into::into),
-        bc.and_then(|b| b.chain_id).unwrap_or(DEFAULT_CHAIN_ID),
-    )
+    chain_ctx::resolve_payment_pools(&args.payment, file, chain_ctx::resolve_chain_id(None, file))
 }
 
 /// The command's coordinates on one `pool`: the keystore and data dir resolve
@@ -122,19 +108,11 @@ fn resolve_chain_for(
     file: &FileConfig,
     pool: &decdn_client::session::PaymentPoolChain,
 ) -> anyhow::Result<Resolved> {
-    let bc = file.blockchain.as_ref();
     let rpc_url = pool.rpc_url.clone();
     let payment_pool = pool.deployment.payment_pool;
     let chain_id = pool.deployment.chain_id;
-    let data_dir = resolve_data_dir(args.data_dir.clone(), file)?;
-    let keystore = args
-        .keystore
-        .clone()
-        .or_else(|| bc.and_then(|b| b.eth_keystore.clone()))
-        .map_or_else(
-            || eth_identity::keystore_path(&data_dir),
-            |p| expand_tilde(&p),
-        );
+    let data_dir = resolve_data_dir(args.data_dir.as_deref(), file)?;
+    let keystore = chain_ctx::resolve_keystore(args.keystore.as_deref(), file, &data_dir);
     Ok(Resolved {
         rpc_url,
         payment_pool,
@@ -226,7 +204,7 @@ async fn open(args: &cli::PoolOpenArgs, config_path: Option<&Path>) -> anyhow::R
     // Before chain coordinates are even resolved, and so before the keystore
     // prompt: escrowing into a store the daemon never reads is the failure,
     // not a degraded outcome, and the answer depends only on the data dir.
-    let data_dir = resolve_data_dir(args.chain.data_dir.clone(), &file)?;
+    let data_dir = resolve_data_dir(args.chain.data_dir.as_deref(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "open a pool")?;
     let chain = resolve_verified_chain(&args.chain, &file).await?;
     let signer = Arc::new(load_buyer_signer(&chain)?);
@@ -334,7 +312,7 @@ struct PoolOpenJson {
 /// `decdn pool top-up`: add funds to a pool the caller owns (`topUp`).
 async fn top_up_cmd(args: &cli::PoolTopUpArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
-    let data_dir = resolve_data_dir(args.chain.data_dir.clone(), &file)?;
+    let data_dir = resolve_data_dir(args.chain.data_dir.as_deref(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "top up a pool")?;
     let pool_id = parse_pool_id(&args.pool_id)?;
     let chain = resolve_verified_chain(&args.chain, &file).await?;
@@ -589,7 +567,7 @@ impl LocalBookkeeping<'_> {
         eprintln!(
             "warning: pool {pool_id} {verb} on-chain, but the daemon's row in {} was NOT \
              cleared — `decdn pool` writes only the client store, and a running decdn-node holds \
-             its own exclusively. Run `decdn node pools`: if that pool is listed, the daemon is \
+             its own exclusively. Run `decdn pool list`: if that pool is listed, the daemon is \
              still using it — restart decdn-node so its bootstrap reconciles against the chain.",
             buyer_db.display()
         );
@@ -1280,7 +1258,8 @@ async fn close(args: &cli::PoolCloseArgs, config_path: Option<&Path>) -> anyhow:
     // the `--all` sweep (clap's arg group guarantees exactly one of the two).
     let target = args.pool_id.as_deref().map(parse_pool_id).transpose()?;
 
-    let store_owner = classify_buyer_store(&resolve_data_dir(args.chain.data_dir.clone(), &file)?)?;
+    let store_owner =
+        classify_buyer_store(&resolve_data_dir(args.chain.data_dir.as_deref(), &file)?)?;
     if target.is_none() {
         // `--all` enumerates from chain, not from the store, so on a node data
         // dir it would close the pool the daemon is paying from right now.
@@ -1408,7 +1387,8 @@ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> any
     // the `--all` sweep (clap's arg group guarantees exactly one of the two).
     let target = args.pool_id.as_deref().map(parse_pool_id).transpose()?;
 
-    let store_owner = classify_buyer_store(&resolve_data_dir(args.chain.data_dir.clone(), &file)?)?;
+    let store_owner =
+        classify_buyer_store(&resolve_data_dir(args.chain.data_dir.as_deref(), &file)?)?;
     if target.is_none() {
         store_owner.refuse_sweep("reclaim")?;
     }
@@ -1773,7 +1753,7 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     println!("delegate:     {signer_addr} (the voucher-signing key this authorizes)");
     println!(
         "spending cap: {} USDC ({} µUSDC)",
-        format_usdc_u256(U256::from(spending_cap)),
+        format_usdc(U256::from(spending_cap)),
         args.cap_micro_usdc
     );
     println!("expiry:       {}", format_expiry(expiry, now));
@@ -2241,12 +2221,12 @@ async fn daemon_pool_ids(
         );
         return None;
     }
-    let url =
-        crate::commands::node::resolve_admin_url(args.admin_url.as_deref(), config_path).ok()?;
-    let client = jsonrpsee::http_client::HttpClientBuilder::default()
-        .request_timeout(std::time::Duration::from_millis(args.timeout_ms))
-        .build(&url)
-        .ok()?;
+    let (client, _url) = crate::commands::node::admin_client(
+        args.admin_url.as_deref(),
+        config_path,
+        args.timeout_ms,
+    )
+    .ok()?;
     let resp: BuyerPoolsResponse = client.pools().await.ok()?;
     let tracked = TrackedPools::from_wire(&resp);
     if tracked.is_none() {
@@ -2332,16 +2312,11 @@ async fn list_from_daemon(
     data_dir: &Path,
 ) -> anyhow::Result<()> {
     let buyer_db = node_buyer_db(data_dir);
-    anyhow::ensure!(
-        args.timeout_ms > 0,
-        "--timeout-ms must be > 0 (jsonrpsee treats Duration::ZERO as \
-         'never' rather than 'sub-millisecond deadline')"
-    );
-    let url = crate::commands::node::resolve_admin_url(args.admin_url.as_deref(), config_path)?;
-    let client = jsonrpsee::http_client::HttpClientBuilder::default()
-        .request_timeout(std::time::Duration::from_millis(args.timeout_ms))
-        .build(&url)
-        .with_context(|| format!("failed to build admin JSON-RPC client for {url}"))?;
+    let (client, url) = crate::commands::node::admin_client(
+        args.admin_url.as_deref(),
+        config_path,
+        args.timeout_ms,
+    )?;
 
     let resp: BuyerPoolsResponse = match client.pools().await {
         Ok(resp) => resp,
@@ -2587,8 +2562,8 @@ fn write_chain_pools(
             "{:<14} {:<8} {:>14} {:>14} {:>7} {}",
             short_hex(&format!("{:#x}", row.pool_id)),
             status_label(row.status),
-            format_usdc_u256(row.deposit),
-            format_usdc_u256(row.total_redeemed),
+            format_usdc(row.deposit),
+            format_usdc(row.total_redeemed),
             tracked_label(row.tracked),
             reclaimable_label(row, now),
         )?;
@@ -2712,8 +2687,8 @@ fn write_pools(
             short_hex(&format!("{:#x}", p.pool_id)),
             short_hex(&format!("{:#x}", p.owner)),
             short_hex(&format!("{:#x}", p.token)),
-            format_usdc_u256(p.deposit),
-            format_usdc_u256(p.pool_spend()),
+            format_usdc(p.deposit),
+            format_usdc(p.pool_spend()),
             p.lane_count(),
         )?;
     }
@@ -2732,8 +2707,7 @@ fn write_pools(
 /// [`write_skipped_buyer_pools`], as they do on the client path, so a script
 /// capturing stdout does not find warning lines ahead of `pools=`.
 ///
-/// Shared by `decdn node pools` and by `decdn pool list` when it routes to a
-/// running daemon.
+/// Used by `decdn pool list` when it routes to a running daemon.
 pub(crate) fn write_buyer_pools(
     w: &mut impl Write,
     resp: &BuyerPoolsResponse,
@@ -2757,8 +2731,8 @@ pub(crate) fn write_buyer_pools(
             short_hex(&p.pool_id),
             short_hex(&p.owner),
             short_hex(&p.token),
-            format_usdc_u256(U256::from(p.deposit_micro_usdc)),
-            format_usdc_u256(U256::from(p.spent_micro_usdc)),
+            format_usdc(U256::from(p.deposit_micro_usdc)),
+            format_usdc(U256::from(p.spent_micro_usdc)),
             p.lanes.len(),
         )?;
     }
@@ -2840,28 +2814,18 @@ impl From<&BuyerPoolState> for PoolJson {
             payment_pool: format!("{:#x}", p.deployment.payment_pool),
             owner: format!("{:#x}", p.owner),
             token: format!("{:#x}", p.token),
-            deposit_usdc: format_usdc_u256(p.deposit),
+            deposit_usdc: format_usdc(p.deposit),
             lanes: p
                 .lanes()
                 .map(|(lane, progress)| LaneJson {
                     signer: format!("{:#x}", lane.signer),
                     provider: format!("{:#x}", lane.provider),
-                    last_amount_usdc: format_usdc_u256(progress.last_amount),
+                    last_amount_usdc: format_usdc(progress.last_amount),
                     last_bytes_delivered: progress.last_bytes.to_string(),
                 })
                 .collect(),
         }
     }
-}
-
-/// Format a `U256` micro-USDC amount as `"N.NNNNNN"`. USDC has 6 decimals
-/// (ADR 003), so 1 USDC == `1_000_000` micro-USDC.
-fn format_usdc_u256(micro: U256) -> String {
-    let scale = U256::from(1_000_000u64);
-    let whole = micro / scale;
-    // `micro % scale < 1_000_000`, so the `u64` narrowing is always exact.
-    let frac = (micro % scale).to::<u64>();
-    format!("{whole}.{frac:06}")
 }
 
 /// Abbreviate a `0x`-prefixed hex string to `0x` + the first 10 nibbles + `…`

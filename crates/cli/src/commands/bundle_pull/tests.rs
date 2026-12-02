@@ -234,8 +234,8 @@ fn the_summary_counts_entries_the_pull_did_not_run() {
 fn human_bytes_scales_units() {
     assert_eq!(human_bytes(0), "0 B");
     assert_eq!(human_bytes(512), "512 B");
-    assert_eq!(human_bytes(1_500), "1.5 KB");
-    assert_eq!(human_bytes(27_600_000_000), "27.6 GB");
+    assert_eq!(human_bytes(1_500), "1.50 kB");
+    assert_eq!(human_bytes(27_600_000_000), "27.60 GB");
 }
 
 #[test]
@@ -243,12 +243,12 @@ fn transfer_line_shows_arrow_only_when_they_differ() {
     // Equal → a single figure, no "→ reconstructed" clause.
     assert_eq!(
         transfer_line(27_600_000_000, 27_700_000_000, 27_600_000_000),
-        "downloaded 27.6 GB (paid 27.7 GB)"
+        "downloaded 27.60 GB (paid 27.70 GB)"
     );
     // Differ (dedup saved bytes) → both figures with the arrow.
     assert_eq!(
         transfer_line(13_800_000_000, 13_900_000_000, 27_600_000_000),
-        "downloaded 13.8 GB (paid 13.9 GB) → reconstructed 27.6 GB"
+        "downloaded 13.80 GB (paid 13.90 GB) → reconstructed 27.60 GB"
     );
 }
 
@@ -259,16 +259,16 @@ fn transfer_line_shows_arrow_only_when_they_differ() {
 fn transfer_line_shows_paid_unless_nothing_moved() {
     assert_eq!(
         transfer_line(45_700_000_000, 52_100_000_000, 76_900_000_000),
-        "downloaded 45.7 GB (paid 52.1 GB) → reconstructed 76.9 GB"
+        "downloaded 45.70 GB (paid 52.10 GB) → reconstructed 76.90 GB"
     );
     // Every file reused from an on-disk donor: nothing paid.
     assert_eq!(
         transfer_line(0, 0, 4_000),
-        "downloaded 0 B → reconstructed 4.0 KB"
+        "downloaded 0 B → reconstructed 4.00 kB"
     );
     assert_eq!(transfer_line(0, 0, 0), "downloaded 0 B");
     // A run whose every fetch failed after paying still shows what it paid.
-    assert_eq!(transfer_line(0, 2_000, 0), "downloaded 0 B (paid 2.0 KB)");
+    assert_eq!(transfer_line(0, 2_000, 0), "downloaded 0 B (paid 2.00 kB)");
 }
 
 /// #2444: the wire bytes received beyond those paid for get their own line,
@@ -280,7 +280,7 @@ fn unpaid_wire_line_shows_only_wire_bytes_above_paid() {
     assert_eq!(unpaid_wire_line(0, 0), None);
     assert_eq!(
         unpaid_wire_line(3_500, 2_000).as_deref(),
-        Some("received 3.5 KB on the wire, 1.5 KB more than paid for")
+        Some("received 3.50 kB on the wire, 1.50 kB more than paid for")
     );
 }
 
@@ -563,17 +563,19 @@ async fn dry_run_reads_a_cached_manifest() {
     }
 }
 
-/// A dry run with no cached manifest has no entries to list, and still
-/// finishes with no endpoint, chain, or keystore.
+/// A dry run with no cached manifest fetches it, a paid pull that needs the
+/// chain: with none configured it fails at chain resolution, before any
+/// keystore, payment or cache write.
 #[tokio::test]
-async fn dry_run_has_no_manifest_for_an_uncached_hash() {
+async fn dry_run_of_an_uncached_hash_needs_the_chain() {
     let tmp = tempfile::tempdir().expect("tmp");
     let out = tmp.path().to_str().expect("utf-8 tmp path");
+    let hash = [0xab; 32];
     let (args, uri) = get_args(
         &format!("decdn:{}/", "ab".repeat(32)),
         &["-o", out, "--dry-run"],
     );
-    super::bundle_pull(
+    let err = super::bundle_pull(
         &args,
         &Destination::of(&args, &uri),
         &uri,
@@ -581,7 +583,9 @@ async fn dry_run_has_no_manifest_for_an_uncached_hash() {
         (&Arc::new(ReceiptEvidence::new()), None),
     )
     .await
-    .unwrap();
+    .expect_err("an uncached manifest needs a chain to pay for its fetch");
+    assert!(format!("{err:#}").contains("rpc_url not set"), "{err:#}");
+    assert!(!BundleManifest::cache_path(tmp.path(), hash).exists());
 }
 
 /// The full dry run reads the cached manifest: a cached blob that hashes to
@@ -1204,8 +1208,9 @@ async fn a_hidden_path_is_refused_before_a_foreign_file() {
 
 /// A file at a whole bundle's default `./<hash>` blocks its directory: a
 /// default pull, dry or live, is refused before any network call, naming
-/// the file. A live run here has no chain to pay on, so reaching the
-/// refusal proves it comes first. With `-o`, the check does not run.
+/// the file. Neither run here has a chain to pay on, so reaching the refusal
+/// proves it comes first. With `-o`, the check does not run, and the dry run
+/// goes on to its manifest fetch, which stops at chain resolution.
 #[tokio::test]
 async fn a_file_at_the_default_bundle_directory_is_refused_before_the_network() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1229,9 +1234,12 @@ async fn a_file_at_the_default_bundle_directory_is_refused_before_the_network() 
         &format!("decdn:{hex}/"),
         &["--dry-run", "-o", out.to_str().unwrap()],
     );
-    dry_run_into(&args, &Destination::of(&args, &parsed), &parsed)
+    let err = dry_run_into(&args, &Destination::of(&args, &parsed), &parsed)
         .await
-        .unwrap();
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("is not a directory"), "{msg}");
+    assert!(msg.contains("rpc_url not set"), "{msg}");
 }
 
 /// Write the skip-cache record a pull of `decdn:<bundle_hex>/<manifest_path>`

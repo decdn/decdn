@@ -76,7 +76,7 @@ payment_pools = ["0x0000000000000000000000000000000000000043"]
 /// governance chain; `--pool` narrows it to one.
 #[test]
 fn every_configured_pool_is_a_scan_target() {
-    let file: chain_ctx::FileConfig = toml::from_str(TWO_CHAINS).expect("parses");
+    let file: FileConfig = toml::from_str(TWO_CHAINS).expect("parses");
     let targets = scan_targets(&select(None, None), Some(9), &file).expect("resolves");
     let got: Vec<_> = targets
         .iter()
@@ -116,11 +116,10 @@ fn every_configured_pool_is_a_scan_target() {
 /// With no known target, the first block must be spelled out.
 #[test]
 fn an_unknown_chain_needs_from_block() {
-    let file: chain_ctx::FileConfig = toml::from_str(TWO_CHAINS).expect("parses");
+    let file: FileConfig = toml::from_str(TWO_CHAINS).expect("parses");
     let err = scan_targets(&select(None, None), None, &file).expect_err("no from block");
     assert!(err.to_string().contains("--from-block"), "{err}");
-    let empty: chain_ctx::FileConfig =
-        toml::from_str("[blockchain]\nchain_id = 31337\n").expect("parses");
+    let empty: FileConfig = toml::from_str("[blockchain]\nchain_id = 31337\n").expect("parses");
     let err = scan_targets(&select(None, None), Some(1), &empty).expect_err("no pool");
     assert!(err.to_string().contains("--pool"), "{err}");
 }

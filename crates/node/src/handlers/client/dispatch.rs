@@ -890,8 +890,8 @@ impl ClientHandler {
             // The network miss path (ADR 005 § Discovery opens) runs only for a
             // requester that is not an active staker: a node that pulls for
             // another node would chain proxies and close pull loops among
-            // partial holders. A staker, a latency probe, and any requester of a
-            // node with no pull-through wired get a refusal at once, with no
+            // partial holders. A staker, and any requester of a node with no
+            // pull-through wired, get a refusal at once, with no
             // pool, chain or upstream work: `NotFound`, or `InternalError` when
             // the own-origin probe above hit a fault (#1129). The refusal
             // advertises the blocks the store holds whole, so a partial holder
@@ -899,9 +899,6 @@ impl ClientHandler {
             // blocks.
             let no_miss_path = match self.pull_through_origin.as_ref() {
                 None => Err(MissPath::NoPullThrough),
-                Some(_) if req.hash == decdn_protocol::LATENCY_PROBE_HASH => {
-                    Err(MissPath::LatencyProbe)
-                }
                 Some(origin) if origin.is_active_staker(client_node_id.0) => {
                     Err(MissPath::StakerRequester)
                 }

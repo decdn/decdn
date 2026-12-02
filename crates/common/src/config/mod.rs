@@ -46,53 +46,30 @@ pub fn configured_bind_port(file_bind_port: Option<u16>) -> u16 {
         .unwrap_or(DEFAULT_BIND_PORT)
 }
 
-/// The configured external addresses from `raw`, the config file's
-/// `network.external_addrs` read without `${VAR}` expansion, for a command
-/// that does not run [`resolve_config`]. Each entry follows the same rule as
-/// in [`resolve_config`] ([`crate::net::parse_external_addr`]), in order, each
-/// address kept once. Unlike [`resolve_config`], it refuses an entry that
-/// holds `${VAR}`.
+/// The configured external addresses from `raw`, the `network.external_addrs`
+/// list of a [`load_file_config`] result, for a command that does not run
+/// [`resolve_config`]. Each entry follows the same rule as in
+/// [`resolve_config`] ([`crate::net::parse_external_addr`]), in order, each
+/// address kept once.
 ///
 /// # Errors
 ///
 /// Returns one error that names every bad entry, each under
 /// `network.external_addrs[i]`.
 pub fn configured_external_addrs(raw: &[String]) -> anyhow::Result<Vec<std::net::SocketAddr>> {
-    one_section(|bag| resolve_external_addrs_into(raw, VarRefs::Refuse, bag))
-}
-
-/// How [`resolve_external_addrs_into`] treats an entry that holds `${VAR}`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VarRefs {
-    /// The entries are already expanded, so `${` is plain text for the parser.
-    Expanded,
-    /// The caller does not expand the entries, so a `${VAR}` entry is a problem.
-    Refuse,
+    one_section(|bag| resolve_external_addrs_into(raw, bag))
 }
 
 /// The `network.external_addrs` list rule: parse each entry with
 /// [`crate::net::parse_external_addr`], record every bad entry under
 /// `network.external_addrs[i]`, and keep each good address once, in order.
-/// Under [`VarRefs::Refuse`], a `${VAR}` entry is recorded as a problem
-/// without being parsed.
 fn resolve_external_addrs_into(
     raw: &[String],
-    var_refs: VarRefs,
     bag: &mut ConfigDiagnostics,
 ) -> Vec<std::net::SocketAddr> {
     let mut out = Vec::with_capacity(raw.len());
     for (i, entry) in raw.iter().enumerate() {
         let label = format!("network.external_addrs[{i}]");
-        if var_refs == VarRefs::Refuse && entry.contains("${") {
-            bag.push(
-                label,
-                format!(
-                    "{entry:?} holds a ${{VAR}} reference, which this command does not \
-                     expand; pass the address with --multiaddr"
-                ),
-            );
-            continue;
-        }
         if let Some(addr) = bag.try_with(label, crate::net::parse_external_addr(entry))
             && !out.contains(&addr)
         {
@@ -883,7 +860,6 @@ pub fn resolve_network_into(
     let external_addrs = resolve_external_addrs_into(
         file.and_then(|n| n.external_addrs.as_deref())
             .unwrap_or_default(),
-        VarRefs::Expanded,
         bag,
     );
 
@@ -2183,8 +2159,8 @@ fn resolve_cache_into(
 /// node with no origin is a cache node and fills its misses from peers; an
 /// origin node serves its own content. An explicit value overrides either way.
 ///
-/// `pub` so `decdn setup`, which reads a partial config rather than resolving
-/// the whole file, derives pull-through by the same rule as the daemon.
+/// `pub` so `decdn setup`, which reads the config file without resolving it,
+/// derives pull-through by the same rule as the daemon.
 #[must_use]
 pub const fn role_derived_pull_through(explicit: Option<bool>, has_origin: bool) -> bool {
     match explicit {

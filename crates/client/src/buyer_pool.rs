@@ -138,7 +138,8 @@ pub fn escrowed_but_untracked(
 /// does not account for it. A retry escrows again, so the acquire
 /// loop classifies it as fatal to the command ([`crate::Fault::Fatal`]) instead
 /// of retrying the lane build.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{text}")]
 pub struct EscrowUntracked {
     /// The `openPool` or `topUp` transaction that escrowed.
     tx: TxHash,
@@ -153,14 +154,6 @@ impl EscrowUntracked {
         self.tx
     }
 }
-
-impl std::fmt::Display for EscrowUntracked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
-impl std::error::Error for EscrowUntracked {}
 
 /// The `effect` clause for a landed `topUp`, in the past-tense shape
 /// [`escrowed_but_untracked`] expects.
@@ -963,7 +956,7 @@ pub const SELF_CAPABILITY_CAP: u64 = u64::MAX;
 /// transaction may still mine and escrow the deposit, so a caller must
 /// resolve it before it sends another `openPool`. Recover it with
 /// `err.downcast_ref::<OpenUnconfirmed>()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub struct OpenUnconfirmed {
     /// The broadcast `openPool` transaction. `None` when the submit returned
     /// no hash (its send request failed in transport, the RPC node gave an
@@ -998,8 +991,6 @@ impl std::fmt::Display for OpenUnconfirmed {
         }
     }
 }
-
-impl std::error::Error for OpenUnconfirmed {}
 
 /// An `openPool` or `topUp` a command submitted that no local record credits
 /// yet: its receipt was not read, or it mined and its record has not
@@ -1402,19 +1393,9 @@ pub async fn send_open_pool<P: Provider + Clone>(
 /// allowance is below the transfer amount. The node's `fund_pool` downcasts
 /// on it to run a just-in-time `approve` and retry once; every other revert
 /// stays terminal. CLI callers never downcast it, so it is invisible to them.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("topUp reverted: PaymentPool USDC allowance is below the transfer amount")]
 pub struct AllowanceShortfall;
-
-impl std::fmt::Display for AllowanceShortfall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "topUp reverted: PaymentPool USDC allowance is below the transfer amount"
-        )
-    }
-}
-
-impl std::error::Error for AllowanceShortfall {}
 
 /// Typed marker on a [`top_up`] error raised when the `topUp` may have been
 /// broadcast but is not known to have mined: its send request failed in
@@ -1427,7 +1408,7 @@ impl std::error::Error for AllowanceShortfall {}
 /// the escrow may have moved while no local record credits it. A caller must
 /// not treat it as "nothing escrowed"; the acquire loop classifies it as fatal
 /// to the command ([`crate::Fault::Fatal`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub struct TopUpUnconfirmed {
     /// The broadcast `topUp` transaction, which an operator reconciles
     /// against. `None` when the submit returned no hash (it failed in
@@ -1462,37 +1443,21 @@ impl std::fmt::Display for TopUpUnconfirmed {
     }
 }
 
-impl std::error::Error for TopUpUnconfirmed {}
-
 /// Typed marker on a failed top-up whose funder found the buyer's wallet
 /// holding too little USDC for it. No retry fixes that, so the acquire loop
 /// classifies it [`crate::Fault::Unaffordable`], and a funding recovery step
 /// that fails with it ends the fetch "funding needed".
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the wallet holds too little USDC to top up the pool")]
 pub struct WalletShortfall;
-
-impl std::fmt::Display for WalletShortfall {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the wallet holds too little USDC to top up the pool")
-    }
-}
-
-impl std::error::Error for WalletShortfall {}
 
 /// Typed marker on a [`top_up`] error whose gas estimate reverted
 /// `PoolNotOpen`: the pool is `Closing` or `Closed`, so it accepts no funds and
 /// is never reopened. The funding recovery step opens a new pool instead (ADR
 /// 003 § Funding recovery).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("topUp reverted PoolNotOpen: the pool is closing or closed")]
 pub struct PoolNotOpen;
-
-impl std::fmt::Display for PoolNotOpen {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("topUp reverted PoolNotOpen: the pool is closing or closed")
-    }
-}
-
-impl std::error::Error for PoolNotOpen {}
 
 /// Whether `pool_id` still accepts funds: the gas estimate of a one-unit
 /// `topUp` from `owner`, with no transaction sent. A `PoolNotOpen` revert says

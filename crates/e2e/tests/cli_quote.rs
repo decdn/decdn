@@ -1,31 +1,30 @@
-//! Live anvil-backed e2e for `decdn quote` (#2600): the shipped `decdn` binary
-//! prices a blob and a bundle from the rates two real nodes sign in their
-//! answers to voucher-less `cdn/client/v1` opens.
+//! Live anvil-backed e2e for the `decdn get --dry-run` quote (#2600): the
+//! shipped `decdn` binary prices a blob and a bundle from the rates two real
+//! nodes sign in their answers to voucher-less `cdn/client/v1` opens.
 //!
 //! The unit tests in `decdn-client` and the CLI prove the ranking and the
 //! price math against hand-built answers. What only the real wire proves is
 //! that the census reaches every registered node, verifies each signed rate
 //! against the operator the registry names, and reads the rate a daemon was
-//! configured with; and that a bundle quote's paid manifest fetch caches the
+//! configured with; and that a bundle dry run's paid manifest fetch caches the
 //! manifest for the `get` that follows.
 //!
 //! Two nodes hold the same blob, one at 8 and one at 12 micro-USDC per MiB.
 //! The cheap node also holds a small blob and a bundle manifest naming both.
 //! What this test asserts:
-//!   1. `decdn quote --json` sees both holders, both rates, and prices the
-//!      blob's wire bytes at each.
+//!   1. `decdn get --dry-run --json` sees both holders, both rates, and
+//!      prices the blob's wire bytes at each.
 //!   2. `--max-rate-per-mb 10` leaves the more expensive node out of the
 //!      price.
-//!   3. A pinned `--node-id` quote opens that node alone.
-//!   4. `decdn get --dry-run` prints the quote block, and under `--json`
-//!      carries the quote, and writes no output file.
-//!   5. A bundle quote with no cached manifest and no open pool stops
+//!   3. A pinned `--node-id` dry run opens that node alone.
+//!   4. `decdn get --dry-run` prints the quote block, and writes no output
+//!      file.
+//!   5. A bundle dry run with no cached manifest and no open pool stops
 //!      before any transaction and names `--open-pool` (#2675). With
 //!      `--open-pool`, it says it fetches the manifest, opens a pool, pays
-//!      for the manifest, caches it, and prices both entries; a second quote
-//!      and `get --dry-run --json` read the cache. A quote into a fresh
-//!      directory then fetches the manifest from that pool with no flag, and
-//!      sends no transaction.
+//!      for the manifest, caches it, and prices both entries; a second dry
+//!      run reads the cache. A dry run into a fresh directory then fetches
+//!      the manifest from that pool with no flag, and sends no transaction.
 //!   6. `decdn get` of the blob prints exactly one `Estimate:` line before
 //!      its pull.
 //!
@@ -135,6 +134,22 @@ impl Journey {
     fn uri(&self) -> String {
         format!("decdn:{}", self.blob_hash.to_hex())
     }
+
+    /// The `quote` object of `decdn get <blob URI> --dry-run --json <extra>`,
+    /// into a file the dry run never writes.
+    fn blob_quote(&self, extra: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let uri = self.uri();
+        let out = self
+            .client_dir
+            .path()
+            .join("blob.bin")
+            .display()
+            .to_string();
+        let mut argv = vec!["get", uri.as_str(), "--dry-run", "--json", "-o", &out];
+        argv.extend_from_slice(extra);
+        let plan = json(&self.decdn(&argv)?)?;
+        Ok(plan["quote"].clone())
+    }
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -213,10 +228,9 @@ async fn launch() -> anyhow::Result<Journey> {
 
 /// Steps 1–3: the blob's quote, capped, and pinned.
 fn blob_quotes(j: &Journey) -> anyhow::Result<()> {
-    let uri = j.uri();
     let wire = decdn_client::quote::wire_bytes(u64::try_from(j.blob.len())?)?;
     // (1) Both holders, both signed rates, priced at each.
-    let quote = json(&j.decdn(&["quote", &uri, "--json"])?)?;
+    let quote = j.blob_quote(&[])?;
     assert_eq!(quote["target"], "blob");
     assert_eq!(quote["content_bytes"], j.blob.len());
     assert_eq!(quote["nodes_opened"], 2, "{quote}");
@@ -236,7 +250,7 @@ fn blob_quotes(j: &Journey) -> anyhow::Result<()> {
     );
 
     // (2) A ceiling between the two rates leaves the more expensive node out.
-    let capped = json(&j.decdn(&["quote", &uri, "--json", "--max-rate-per-mb", "10"])?)?;
+    let capped = j.blob_quote(&["--max-rate-per-mb", "10"])?;
     assert_eq!(capped["rate_max_per_mib"], CHEAP_RATE, "{capped}");
     assert_eq!(capped["above_ceiling"], 1, "{capped}");
     assert_eq!(
@@ -249,17 +263,14 @@ fn blob_quotes(j: &Journey) -> anyhow::Result<()> {
     let node_id = j.cheap.node_id().to_string();
     let provider = j.cheap.operator_addr().to_string();
     let addr = format!("127.0.0.1:{}", j.cheap.bind_port());
-    let pinned = json(&j.decdn(&[
-        "quote",
-        &uri,
-        "--json",
+    let pinned = j.blob_quote(&[
         "--node-id",
         &node_id,
         "--provider-address",
         &provider,
         "--addr",
         &addr,
-    ])?)?;
+    ])?;
     assert_eq!(pinned["nodes_opened"], 1, "{pinned}");
     assert_eq!(pinned["rate_max_per_mib"], CHEAP_RATE, "{pinned}");
 
@@ -289,21 +300,22 @@ fn dry_runs(j: &Journey) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Step 5: a bundle quote opens no pool without `--open-pool`, pays for the
-/// manifest once and caches it, and reuses the pool it opened.
+/// Step 5: a bundle dry run opens no pool without `--open-pool`, pays for
+/// the manifest once and caches it, and reuses the pool it opened.
 async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
     let bundle_dir = j.client_dir.path().join("bundle");
     let bundle_arg = bundle_dir.display().to_string();
     let bundle_uri = format!("decdn:{}/", j.manifest_hash.to_hex());
     let cached = BundleManifest::cache_path(&bundle_dir, *j.manifest_hash.as_bytes());
+    let dry = ["--dry-run", "--json"];
 
-    // (5a) No open pool and no `--open-pool`: the quote stops before any
+    // (5a) No open pool and no `--open-pool`: the dry run stops before any
     // transaction, and says what opening one costs.
     anyhow::ensure!(
         j.buyer_nonce().await? == 0,
         "the buyer has sent nothing yet"
     );
-    let refused = j.decdn_failing(&["quote", &bundle_uri, "-o", &bundle_arg, "--json"])?;
+    let refused = j.decdn_failing(&["get", &bundle_uri, "-o", &bundle_arg, dry[0], dry[1]])?;
     for part in [
         "no open pool pays for the manifest fetch",
         "escrows the working deposit (10.00 USDC)",
@@ -321,18 +333,19 @@ async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
     assert_eq!(
         j.buyer_nonce().await?,
         0,
-        "the refused quote sent a transaction"
+        "the refused dry run sent a transaction"
     );
-    assert!(!cached.exists(), "the refused quote cached a manifest");
+    assert!(!cached.exists(), "the refused dry run cached a manifest");
 
-    // (5b) `--open-pool`: the quote opens a pool, pays for the manifest once
-    // and caches it.
+    // (5b) `--open-pool`: the dry run opens a pool, pays for the manifest
+    // once and caches it.
     let first = j.decdn(&[
-        "quote",
+        "get",
         &bundle_uri,
         "-o",
         &bundle_arg,
-        "--json",
+        dry[0],
+        dry[1],
         "--open-pool",
     ])?;
     assert!(
@@ -340,7 +353,9 @@ async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
         "{}",
         first.stderr
     );
-    let bundle = json(&first)?;
+    let plan = json(&first)?;
+    assert_eq!(plan["count"], 2, "{plan}");
+    let bundle = &plan["quote"];
     assert_eq!(bundle["target"], "bundle", "{bundle}");
     assert_eq!(bundle["entries"], 2, "{bundle}");
     assert_eq!(
@@ -356,36 +371,41 @@ async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
         cached.display()
     );
     let opened = j.buyer_nonce().await?;
-    anyhow::ensure!(opened > 0, "the quote opened no pool");
-    let second = j.decdn(&["quote", &bundle_uri, "-o", &bundle_arg, "--json"])?;
+    anyhow::ensure!(opened > 0, "the dry run opened no pool");
+    let second = j.decdn(&["get", &bundle_uri, "-o", &bundle_arg, dry[0], dry[1]])?;
     assert!(
         !second.stderr.contains("no cached manifest"),
         "{}",
         second.stderr
     );
-    let plan = json(&j.decdn(&["get", &bundle_uri, "-o", &bundle_arg, "--dry-run", "--json"])?)?;
+    let plan = json(&second)?;
     assert_eq!(plan["count"], 2, "{plan}");
     assert_eq!(plan["quote"]["target"], "bundle", "{plan}");
 
-    // (5c) An open pool and no flag: a quote into a fresh directory fetches
-    // the manifest from that pool, and sends no transaction.
+    // (5c) An open pool and no flag: a dry run into a fresh directory
+    // fetches the manifest from that pool, and sends no transaction.
     let fresh_dir = j.client_dir.path().join("bundle-again");
     let fresh_arg = fresh_dir.display().to_string();
-    let from_pool = j.decdn(&["quote", &bundle_uri, "-o", &fresh_arg, "--json"])?;
+    let from_pool = j.decdn(&["get", &bundle_uri, "-o", &fresh_arg, dry[0], dry[1]])?;
     assert!(
         from_pool.stderr.contains("no cached manifest"),
         "{}",
         from_pool.stderr
     );
-    assert_eq!(json(&from_pool)?["entries"], 2, "{}", from_pool.stdout);
+    assert_eq!(
+        json(&from_pool)?["quote"]["entries"],
+        2,
+        "{}",
+        from_pool.stdout
+    );
     assert!(
         BundleManifest::cache_path(&fresh_dir, *j.manifest_hash.as_bytes()).exists(),
-        "the quote cached no manifest in {fresh_arg}"
+        "the dry run cached no manifest in {fresh_arg}"
     );
     assert_eq!(
         j.buyer_nonce().await?,
         opened,
-        "the quote sent a transaction with an open pool"
+        "the dry run sent a transaction with an open pool"
     );
 
     Ok(())

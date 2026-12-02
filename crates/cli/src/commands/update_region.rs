@@ -36,23 +36,17 @@ use crate::commands::chain_ctx;
 
 /// Entry point for `decdn node update-region`.
 pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
-
     // Validate + normalize before any keystore decrypt or chain read: an invalid
     // code is a local error, and the contract only length-checks, so a garbage
     // string would be stored verbatim and read back as "no locality" by every
     // downstream consumer.
-    let region = validate_region(&args.region)?;
+    let (session, region) = chain_ctx::operator_session(&args.chain, global_config, |_| {
+        validate_region(&args.region)
+    })
+    .await?;
     let new_region = region.as_str().to_string();
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond = CapacityBond::new(cb_addr, &provider);
+    let (operator, cb_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let bond = session.capacity_bond();
 
     let plan = build_plan(&bond, operator, cb_addr, new_region.clone()).await?;
 

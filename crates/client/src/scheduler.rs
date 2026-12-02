@@ -138,7 +138,7 @@ use crate::credential::{
     CredentialSlot, CredentialView, FundingNeeded, QuoteMax, RunDemand, unix_now,
 };
 use crate::driver::{
-    DriveCounters, PRESENT_RECORD_FLUSH_INTERVAL, PacingWait, SharedPool, UnitProgress, WaitReason,
+    CREDENTIAL_REPORT_INTERVAL, DriveCounters, PacingWait, SharedPool, UnitProgress, WaitReason,
     contiguous_byte_ranges, fill_gap, ranges_content_len,
 };
 use crate::fault::{Fault, LaneBuildFault, escrow_untracked};
@@ -2956,19 +2956,6 @@ impl Growth {
     }
 }
 
-/// Flush the present record so the bytes that landed stay recorded for a
-/// resume, then hand back `err`. A flush failure is logged: `err` is the
-/// reason the acquire ends.
-async fn flushed<St>(store: &St, err: anyhow::Error) -> anyhow::Error
-where
-    St: IngestStore,
-{
-    if let Err(flush) = store.flush_present_record().await {
-        tracing::warn!("flushing the present record failed: {flush:#}");
-    }
-    err
-}
-
 /// The pool deposit as the loop sees it: the larger of the deposit watch and
 /// every started lane's context. A bundle entry's lanes share their contexts
 /// with sibling entries through the run's `LaneLedgers`, so a top-up a
@@ -3115,9 +3102,8 @@ where
 /// settle window after a top-up, a source's funding refusal holds it briefly
 /// instead of pricing it out again.
 ///
-/// Finalization is the caller's job: this only flushes the present record
-/// (its single-writer flush point), periodically and once more when it
-/// returns. A lane with a [`LaneWiden`] releases its [`LaneLease`] when its
+/// Finalization is the caller's job; the store's own database keeps the
+/// verified bytes for a resume. A lane with a [`LaneWiden`] releases its [`LaneLease`] when its
 /// own worker ends, and starts again only on a stream its `grow` grants.
 /// Every started lane's lease is released at the latest when it returns or
 /// is dropped. Before it returns, it stops every lane and awaits each lane
@@ -3371,15 +3357,10 @@ where
     let mut charged: HashSet<Address> = HashSet::new();
     let mut ready: Vec<(Address, Arc<StreamCandidate<P::Source>>)> = Vec::new();
     let mut seeded = false;
-    let mut flush = tokio::time::interval_at(
-        Instant::now() + PRESENT_RECORD_FLUSH_INTERVAL,
-        PRESENT_RECORD_FLUSH_INTERVAL,
+    let mut report = tokio::time::interval_at(
+        Instant::now() + CREDENTIAL_REPORT_INTERVAL,
+        CREDENTIAL_REPORT_INTERVAL,
     );
-    // The record write in flight, if any. It runs beside the workers, never
-    // instead of them: awaited inline, a slow record fsync would leave every
-    // lane unpolled for as long as it takes (#2211). A tick that finds a write
-    // still in flight skips, which keeps this loop the single record writer.
-    let mut record: Option<SourceFuture<'_, ()>> = None;
     // Fires as the fetch ends: a lane build that reaches its `openPool` or
     // `topUp` after it sends none.
     let ended = CancellationToken::new();
@@ -3408,18 +3389,6 @@ where
                     };
                     return Err(anyhow::Error::new(too_large));
                 }
-                // Land the write in flight first, so it cannot rename an
-                // older snapshot over the final one. Its failure is only
-                // logged: the final write below supersedes it, and its own
-                // result decides.
-                if let Some(pending) = record.take()
-                    && let Err(err) = pending.await
-                {
-                    tracing::warn!(
-                        "a periodic present-record write failed before the final one: {err:#}"
-                    );
-                }
-                store.flush_present_record().await?;
                 return Ok(());
             }
             // A sibling entry ended the pull: start nothing more. A build
@@ -3951,11 +3920,7 @@ where
                 Ok(()) = deposit_rx.changed() => {}
                 // A swapped credential: the loop top rebuilds the lanes.
                 () = swap_after(env.credentials, generation_seen) => {}
-                flushed = poll_opt(&mut record), if record.is_some() => {
-                    record = None;
-                    flushed?;
-                }
-                _ = flush.tick() => {
+                _ = report.tick() => {
                     if let Some(slot) = env.credentials {
                         let view = credential_view(
                             slot,
@@ -3967,15 +3932,6 @@ where
                         )
                         .await?;
                         slot.report(view.event());
-                    }
-                    if record.is_none() {
-                        record = Some(store.flush_present_record());
-                    } else {
-                        tracing::debug!(
-                            hash = %blake3::Hash::from_bytes(hash).to_hex(),
-                            "a present-record write is still in flight; this tick skips its \
-                             write"
-                        );
                     }
                 }
                 gave_up = env.stop.expired() => {
@@ -3993,18 +3949,6 @@ where
     drop(workers);
     drop(discovering);
     drop(arrivals);
-    // An error exit can leave a record write in flight: land it before the
-    // flush below, so it cannot rename an older snapshot over that one.
-    if let Some(pending) = record.take()
-        && let Err(err) = pending.await
-    {
-        tracing::warn!("a periodic present-record write failed as the fetch ended: {err:#}");
-    }
-    // Every error exit keeps the bytes that landed recorded for a resume.
-    let result = match result {
-        Err(err) => Err(flushed(store, err).await),
-        ok => ok,
-    };
     let late = drain_builds(&mut connecting, batch_late).await;
     fold_late_escrow(result, late)
 }

@@ -35,16 +35,9 @@ use crate::{
 /// fields, its size proof, or its coverage. A discovery open tags its
 /// verification fault with this, so the caller can tell a node that answered
 /// wrongly from one that did not answer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the node's answer did not verify")]
 pub struct UnverifiedAnswer;
-
-impl std::fmt::Display for UnverifiedAnswer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the node's answer did not verify")
-    }
-}
-
-impl std::error::Error for UnverifiedAnswer {}
 
 /// One `cdn/client/v1` stream with its verified answer and no voucher sent.
 ///

@@ -176,35 +176,30 @@ fn cached_manifest_warns_unmatched_include_on_stderr() {
     );
 }
 
-/// Without a cached manifest there are no entries to match, so the dry run
-/// reports that the patterns apply only once a pull caches the manifest — on
-/// stdout, with no unmatched-pattern warning on stderr.
+/// Without a cached manifest the dry run fetches it with a paid pull, which
+/// needs the chain the sealed environment does not configure: the run fails
+/// at chain resolution with nothing on stdout, no manifest cached, and no
+/// unmatched-pattern warning, since no entry was matched against.
 #[test]
-fn no_cached_manifest_notes_deferred_filters_without_warning() {
+fn no_cached_manifest_needs_the_chain_to_fetch_it() {
     let home = TempDir::new().unwrap();
     let out = home.path().join("out");
     fs::create_dir(&out).unwrap();
-    let hex = blake3::hash(&manifest_json()).to_hex().to_string();
+    let hash = blake3::hash(&manifest_json());
+    let hex = hash.to_hex().to_string();
 
     let run = dry_run(home.path(), &out, &hex, &["--exclude", "metal/*"]);
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(run.status.success(), "stderr: {stderr}");
+    assert!(!run.status.success(), "stdout: {stdout}");
 
-    assert!(
-        stdout.contains(
-            "no cached manifest: entries are listed once a pull into this directory caches it"
-        ),
-        "stdout: {stdout}"
-    );
-    assert!(
-        stdout.contains("; the include/exclude patterns are matched against them then"),
-        "stdout: {stdout}"
-    );
+    assert!(stderr.contains("rpc_url not set"), "stderr: {stderr}");
+    assert!(stdout.trim().is_empty(), "stdout: {stdout}");
     assert!(
         !stderr.contains("matched no entries"),
         "no entries were matched against, so no unmatched-pattern warning: {stderr}"
     );
+    assert!(!BundleManifest::cache_path(&out, *hash.as_bytes()).exists());
 }
 
 /// Without `-o`, the dry run of a whole bundle reads the manifest cached in
@@ -269,10 +264,10 @@ fn a_default_dry_run_plans_into_the_bundles_own_directory() {
 }
 
 /// A file at the bundle's default `./<hex>` (what `decdn get decdn:<hex>`
-/// writes) blocks its directory: a default dry run and a `decdn quote` both
-/// refuse before any network call, naming the file and the trailing `/` it
-/// most likely lacked. The sealed environment has no chain, so a quote that
-/// went on would fail on chain resolution instead.
+/// writes) blocks its directory: a default dry run refuses before any
+/// network call, naming the file and the trailing `/` it most likely lacked.
+/// The sealed environment has no chain, so a dry run that went on would fail
+/// on chain resolution instead.
 #[test]
 fn a_blob_file_at_the_bundles_directory_is_refused_up_front() {
     let home = TempDir::new().unwrap();
@@ -281,23 +276,13 @@ fn a_blob_file_at_the_bundles_directory_is_refused_up_front() {
     let hex = blake3::hash(&manifest_json()).to_hex().to_string();
     fs::write(cwd.join(&hex), manifest_json()).unwrap();
 
-    let dry = default_dry_run(home.path(), &cwd, &hex);
-    let quote = common::decdn_command(home.path())
-        .current_dir(&cwd)
-        .args(["quote", &format!("decdn:{hex}/")])
-        .output()
-        .expect("run decdn binary");
-    for (what, run) in [("get --dry-run", dry), ("quote", quote)] {
-        let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success(), "{what}: {stderr}");
-        assert!(
-            stderr.contains(&format!("./{hex} exists and is not a directory")),
-            "{what}: {stderr}"
-        );
-        assert!(
-            stderr.contains("(without the trailing `/`)"),
-            "{what}: {stderr}"
-        );
-    }
+    let run = default_dry_run(home.path(), &cwd, &hex);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("./{hex} exists and is not a directory")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(without the trailing `/`)"), "{stderr}");
     assert_eq!(names_in(&cwd), [hex]);
 }

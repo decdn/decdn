@@ -186,15 +186,15 @@ USDC.
 ```bash
 decdn config init --client --output ~/.decdn/client.toml
 decdn key-gen --output-dir ~/.decdn/client
-decdn --config ~/.decdn/client.toml quote decdn:<blake3-hash>
+decdn --config ~/.decdn/client.toml get decdn:<blake3-hash> --dry-run
 decdn --config ~/.decdn/client.toml get decdn:<blake3-hash> -o ./blob.bin --receipt ./blob.receipt.json
 decdn receipt verify ./blob.receipt.json
 ```
 
-`quote` prices the pull from the rates the nodes sign when it opens an unpaid stream to
-each, and pays nothing for a blob. It unlocks your keystore, because each open names your
-pool; a bundle with no cached manifest costs one small paid pull for it,
-from your open pool. With no open pool, `quote` stops before it opens one: add
+`get --dry-run` prices the pull from the rates the nodes sign when it opens an unpaid
+stream to each, and pays nothing for a blob. It unlocks your keystore, because each open
+names your pool; a bundle with no cached manifest costs one small paid pull for it,
+from your open pool. With no open pool, the dry run stops before it opens one: add
 `--open-pool` to let it, which escrows the working deposit (10 USDC by default) and pays
 gas, or fund a pool first with `decdn pool open`. With or without the flag, an open pool
 that runs low gets a top-up, which also escrows USDC and pays gas.
@@ -378,10 +378,9 @@ subcommand, `run`; **`decdn`** is every command a human types. Run
 | `key-gen`, `whoami` | Generate, then inspect, the Ed25519 node key and Ethereum keystore |
 | `config {init,validate}` | Write a config file; check one before the daemon reads it |
 | `setup` | Guided operator onboarding over `key-gen`, `node bond`, and `node register` |
-| `node {…}` | Admin of a running daemon (`health`, `status`, `lanes`, `pools`, `top`, `evict`, `reload`, `drain`); the on-chain lifecycle (`bond`, `unbond`, `register`, `deregister`, `rotate-key`, `update-multiaddrs`, `update-region`); diagnostics (`doctor`, `lookup`) |
+| `node {…}` | Admin of a running daemon (`health`, `status`, `lanes`, `top`, `evict`, `reload`, `drain`); the on-chain lifecycle (`bond`, `unbond`, `register`, `deregister`, `rotate-key`, `update-multiaddrs`, `update-region`); diagnostics (`doctor`, `lookup`) |
 | `probe` | Open one unpaid `cdn/client/v1` stream to a node and print its signed answer: the quote, the proven size and the coverage |
-| `get` | Paid pull over `cdn/client/v1` of what a `decdn:` URI names: a blob, a directory bundle, or one file of a bundle ([appendix](adr/appendix-bundles.md)) |
-| `quote` | Price a pull of a `decdn:` URI from the rates the nodes sign in their answers to unpaid stream opens, before any paid byte |
+| `get` | Paid pull over `cdn/client/v1` of what a `decdn:` URI names: a blob, a directory bundle, or one file of a bundle ([appendix](adr/appendix-bundles.md)); `--dry-run` prices it from the rates the nodes sign, before any paid byte |
 | `receipt {verify,settle}` | Check the pull receipt `get --receipt` wrote, offline; add the on-chain redemptions that settle it ([appendix](adr/appendix-pull-receipts.md#appendix-pull-receipts)) |
 | `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up`, `close`, `reclaim`, `assign` |
 | `sponsor` | Sign capabilities on a pool you own over HTTP, for your backend to hand to its users ([docs](docs/sponsor.md)) |
@@ -392,7 +391,7 @@ subcommand, `run`; **`decdn`** is every command a human types. Run
 The global `--config <path>` selects the config file, and every `decdn-node run` flag also
 reads a `DECDN_*` environment variable (`decdn-node run --help`). Every chain endpoint and
 contract address comes from the config file, and each command also accepts it as a flag
-(`--rpc-url`, `--*-address`). The payment commands (`get`, `gateway`, `quote`, `pool`, `node
+(`--rpc-url`, `--*-address`). The payment commands (`get`, `gateway`, `pool`, `node
 earnings`, `node sweep`, `node receive-sweeps`) name the governance chain with
 `--governance-rpc-url` / `--governance-chain-id` and one `PaymentPool` with
 `--pool eip155:<chainId>:<address>` and `--pool-rpc-url`. Operator terms accepted at registration live in
