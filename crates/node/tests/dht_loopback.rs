@@ -1694,7 +1694,7 @@ mod batch_store_client {
         let (server_ep, target, _sid, _metrics, accept_task) =
             spin_up_looping_staked_server(holder).await?;
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         let hashes: Vec<[u8; 32]> = (1u8..=4).map(|i| [i; 32]).collect();
         let ack = client::batch_store(
             &conns,
@@ -1725,7 +1725,7 @@ mod pooled_client {
         let (server_ep, target, _sid, _metrics, accept_task) =
             super::batch_store_client::spin_up_looping_staked_server(*client_id.as_bytes()).await?;
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         for i in 1u8..=3 {
             client::find_node(
                 &conns,
@@ -1751,7 +1751,7 @@ mod pooled_client {
         let (server_ep, target, _sid, _metrics, accept_task) =
             super::batch_store_client::spin_up_looping_staked_server(*client_id.as_bytes()).await?;
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         find_node_via(&conns, &target, client_id, 1).await?;
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         find_node_via(&conns, &target, client_id, 2).await?;
@@ -1879,7 +1879,7 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
 
         let err = find_node_via(&conns, &target, client_id, 1)
             .await
@@ -1908,7 +1908,7 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
 
         find_node_via(&conns, &target, client_id, 1).await?;
         assert_eq!(conns.dials(), 1);
@@ -1940,7 +1940,7 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
 
         let err = find_node_via(&conns, &target, client_id, 1)
             .await
@@ -1970,7 +1970,7 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
 
         let in_flight = tokio::spawn({
             let conns = conns.clone();
@@ -2008,7 +2008,7 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
 
         let first = client::find_node(
             &conns,
@@ -2043,7 +2043,7 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None);
+        let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         // A bound-then-dropped socket: nothing answers on it.
         let dead_addr = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
         let target = EndpointAddr::new(fresh_key().public()).with_ip_addr(dead_addr);

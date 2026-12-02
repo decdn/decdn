@@ -2037,6 +2037,7 @@ async fn exchange(
                     target,
                     decdn_protocol::ALPN_CLIENT,
                     None,
+                    None,
                     tracing::Span::current(),
                     "connect failed",
                 )

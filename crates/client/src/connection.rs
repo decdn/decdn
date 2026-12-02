@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{ConnectError, ConnectOptions, Connection, QuicTransportConfig};
 use iroh::{Endpoint, EndpointAddr, PublicKey};
 use tokio::runtime::Handle;
 use tokio_util::task::AbortOnDropHandle;
@@ -49,6 +49,11 @@ use crate::{LocalPullFault, PullTimeout, rate_limited};
 /// never holds that caller's span open, at any log level. Dropping the returned
 /// future mid-dial aborts the spawned dial.
 ///
+/// `transport` sets the QUIC transport config of this one connection; `None`
+/// uses the endpoint's. A node passes its pull config here, so its own pulls
+/// get receive windows sized for bulk data while the endpoint keeps the small
+/// windows that bound what an inbound peer can park.
+///
 /// # Errors
 ///
 /// A connect or transport fault, as `stage: {err}` (a rate-limit shed keeps its
@@ -60,6 +65,7 @@ pub(crate) async fn dial(
     target: EndpointAddr,
     alpn: &'static [u8],
     runtime: Option<&Handle>,
+    transport: Option<&QuicTransportConfig>,
     span: tracing::Span,
     stage: &'static str,
 ) -> anyhow::Result<Connection> {
@@ -70,7 +76,14 @@ pub(crate) async fn dial(
         })?,
     };
     let endpoint = endpoint.clone();
-    let connect = async move { endpoint.connect(target, alpn).await }.instrument(span);
+    let options = transport.map_or_else(ConnectOptions::new, |transport| {
+        ConnectOptions::new().with_transport_config(transport.clone())
+    });
+    let connect = async move {
+        let connecting = endpoint.connect_with_opts(target, alpn, options).await?;
+        Ok::<_, ConnectError>(connecting.await?)
+    }
+    .instrument(span);
     AbortOnDropHandle::new(runtime.spawn(connect))
         .await
         .map_err(|e| {
@@ -126,6 +139,7 @@ impl WarmConnection {
                 target,
                 ALPN_CLIENT,
                 dial_runtime,
+                None,
                 tracing::Span::current(),
                 "warm connect failed",
             ),
@@ -226,6 +240,9 @@ struct ConnectionsInner {
     /// The runtime every dial and connection driver runs on; `None` runs them
     /// on the caller's.
     dial_runtime: Option<Handle>,
+    /// The QUIC transport config of every connection this map dials; `None`
+    /// uses the endpoint's.
+    transport: Option<QuicTransportConfig>,
     slots: Mutex<HashMap<PublicKey, Slot>>,
     /// How many dials this map has made.
     #[cfg(any(test, feature = "test-util"))]
@@ -237,24 +254,27 @@ impl Connections {
     /// caller's runtime.
     #[must_use]
     pub fn new(endpoint: Endpoint) -> Self {
-        Self::with_options(endpoint, ALPN_CLIENT, None)
+        Self::with_options(endpoint, ALPN_CLIENT, None, None)
     }
 
     /// An empty map that dials `alpn` from `endpoint`, running every dial
     /// and connection driver on `dial_runtime` (the caller's runtime when
-    /// `None`).
+    /// `None`), with `transport` as each connection's QUIC transport config
+    /// (the endpoint's when `None`).
     #[must_use]
     #[doc(hidden)]
     pub fn with_options(
         endpoint: Endpoint,
         alpn: &'static [u8],
         dial_runtime: Option<Handle>,
+        transport: Option<QuicTransportConfig>,
     ) -> Self {
         Self {
             inner: Arc::new(ConnectionsInner {
                 endpoint,
                 alpn,
                 dial_runtime,
+                transport,
                 slots: Mutex::new(HashMap::new()),
                 #[cfg(any(test, feature = "test-util"))]
                 dials: std::sync::atomic::AtomicU64::new(0),
@@ -333,6 +353,7 @@ impl Connections {
             target.clone(),
             self.inner.alpn,
             self.inner.dial_runtime.as_ref(),
+            self.inner.transport.as_ref(),
             span,
             "connect failed",
         )

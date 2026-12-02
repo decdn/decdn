@@ -41,11 +41,15 @@ The sizes use 65-byte EOA signatures, full-width varints, 200-byte coverage bitm
 
 **DoS note:** `read_frame` allocates `len` bytes. A peer can send a length prefix, send most of the payload, and then stall. The receiver holds the buffer until the read timeout. The ceiling bounds this buffer for each stream.
 
-The transport also buffers stream data below the reader. A peer can send the later bytes of a stream and hold back its first bytes. The transport keeps the out-of-order bytes until the stream ends. QUIC flow control bounds these bytes. The node sets a connection receive window of 8 MiB (`QUIC_CONNECTION_RECEIVE_WINDOW`). This window bounds the unread stream data of one connection, across all of its streams and on every ALPN. The window for each stream stays at the transport default of 1.25 MB.
+The transport also buffers stream data below the reader. A peer can send the later bytes of a stream and hold back its first bytes. The transport keeps the out-of-order bytes until the stream ends. QUIC flow control bounds these bytes. A peer never sends bulk data on a connection that it opens to a node. The largest frame that the node reads on such a connection is one `MAX_DHT_FRAME`. Thus the endpoint sets small receive windows: 128 KiB for each stream (`QUIC_INBOUND_STREAM_RECEIVE_WINDOW`) and 1 MiB for each connection (`QUIC_INBOUND_RECEIVE_WINDOW`). The connection window bounds the unread stream data of one connection, across all of its streams and on every ALPN.
+
+The node receives bulk data only on the `cdn/client/v1` connections that it dials to pull from an upstream. Each of these connections sets its own receive windows: 16 MiB for each stream (`QUIC_PULL_STREAM_RECEIVE_WINDOW`) and 64 MiB for each connection (`QUIC_PULL_RECEIVE_WINDOW`). All pull legs to one upstream share one connection, so the connection window sets their total throughput. The node selects the upstream. A leg that stalls ends its stream, and this releases the bytes that the upstream parked on it.
+
+The node keeps at most 64 MiB of sent and unacknowledged data on one connection (`QUIC_SEND_WINDOW`). This value is equal to the stream window of the client, so one client stream can fill its window. The congestion window keeps the bytes in flight to the measured capacity of the path, so this memory follows the delivered throughput.
 
 The node bounds the number of connections with `security.max_concurrent_handlers` (default 256). Each `cdn/client/v1` connection admits at most 100 streams (`MAX_CLIENT_STREAMS`, [ADR 005 § Concurrent stream limits](005-protocol.md#concurrent-stream-limits)). The node refuses an over-cap stream before it reads the request. `cdn/dht/v1` serves one stream at a time on each connection. At the default handler cap, stalled peers can hold at most:
 
-- 2 GiB of unread transport data (256 connections × 8 MiB).
+- 256 MiB of unread transport data (256 connections × 1 MiB).
 - 200 MiB of `cdn/client/v1` reader buffers (256 × 100 streams × 8 KiB). Each stream holds a request of at most one ceiling, or a partial proof frame of at most one ceiling plus one 4 KiB read.
 - 18 MiB of `cdn/dht/v1` reader buffers (256 × 72 KiB).
 

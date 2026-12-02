@@ -60,7 +60,7 @@ async fn bucket_refresh_stamps_clock_after_first_pass() {
     assert_eq!(clock.load(Ordering::Relaxed), 0);
 
     let join = tokio::spawn(run_bucket_refresh(
-        decdn_client::Connections::with_options(endpoint, decdn_protocol::ALPN_DHT, None),
+        decdn_client::Connections::with_options(endpoint, decdn_protocol::ALPN_DHT, None, None),
         public,
         Arc::clone(&routing),
         Arc::new(decdn_node::dht::ConfigStakerSet::empty()),
