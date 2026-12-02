@@ -88,12 +88,15 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 
 - The node reads chain state with `eth_call` refresh loops only; it reads no
   event logs. A dead governance-chain endpoint stops every refresh on that
-  chain at once: `decdn_blacklist_watcher_last_tick_timestamp_seconds` and
-  `decdn_capacity_bond_registry_last_resync_timestamp_seconds` stop advancing,
-  and `decdn_blacklist_ledger_poll_failures_total` and
-  `decdn_capacity_bond_registry_resync_failures_total` rise together.
-  Both rising together points at the RPC endpoint rather than at any one
-  loop. A stale watcher timestamp matters most: the node may serve a hash
+  chain at once: `decdn_blacklist_watcher_last_tick_timestamp_seconds`,
+  `decdn_capacity_bond_registry_last_resync_timestamp_seconds` and (when
+  `blockchain.origin_assignment_address` is set)
+  `decdn_origin_seat_last_reseed_timestamp_seconds` stop advancing, and
+  `decdn_blacklist_ledger_poll_failures_total`,
+  `decdn_capacity_bond_registry_resync_failures_total` and
+  `decdn_origin_seat_reseed_failures_total` rise together.
+  All of them rising together points at the RPC endpoint rather than at any
+  one loop. A stale watcher timestamp matters most: the node may serve a hash
   whose tag a followed list added since its last poll; see
   [ContentBlacklist compliance](#contentblacklist-compliance). Each failed
   refresh keeps the projection the node already has and retries on its next
@@ -124,6 +127,8 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   `decdn_origin_seat_reseed_failures_total`. Such a provider usually cannot
   serve the `safe` block either, so the boot then fails at the notice-list
   read (see above).
+- A stale `decdn_origin_seat_last_reseed_timestamp_seconds`: see
+  [Origin-seat set repair not running](#origin-seat-set-repair-not-running).
 - Direct probe:
 
   ```bash
@@ -585,6 +590,40 @@ gauge with a flat counter means the refresh loop itself stopped.
 **Remediate:** check the RPC provider's `eth_call` path. The refresh runs on
 its own when the provider recovers. A restart reads the snapshot at bootstrap
 and is the fallback if the provider is healthy and the gauge stays stale.
+
+## Origin-seat set repair not running
+
+**Symptoms:** none directly visible. The node keeps serving while its
+seated-origin set drifts from chain state. DHT records of an origin that lost
+its seat stay valid here. Records of a newly seated origin stay invalid: this
+node rejects their `Store`s (`decdn_dht_store_rejected_unattested_total`) and
+drops them from its lookups (`decdn_dht_lookup_provider_unattested_total`), so
+that origin's content is not discoverable through it.
+
+**Detect:** `(decdn_origin_seat_last_reseed_timestamp_seconds > 0) and
+(time() - decdn_origin_seat_last_reseed_timestamp_seconds > 30m)`, or
+`increase(decdn_origin_seat_reseed_failures_total[1h]) > 0`, with
+`origin seats: re-read failed; keeping the current set` at `WARN`. The gauge
+reads `0` until the boot read completes, and stays `0` when
+`blockchain.origin_assignment_address` is not set.
+
+**What it means:** the node reads every origin seat as one snapshot every 10
+minutes, and again (at most once a minute) when an attestation names an
+operator the set does not hold. A failed read keeps the set the node already
+has and bumps the counter. Read the gauge with the counter over the same
+window, for example `increase(decdn_origin_seat_reseed_failures_total[30m])`:
+the counter moves at most once per interval, so a short window shows a failing
+loop as flat. A stale gauge with a rising counter means the reads fail. A stale
+gauge with a flat counter means the refresh loop stopped (usually a panic: the
+daemon's stderr carries a `panicked at` line) or one read pages for longer than
+the window.
+
+**Remediate:** with a rising counter, check the RPC provider's `eth_call`
+path. The refresh recovers on its own when the provider recovers. Do not
+restart while the provider fails: the boot read cannot finish either, and the
+daemon exits once its 10-minute boot budget is spent. With a flat counter and a
+healthy provider, save the `panicked at` line from the daemon's log, report it,
+and restart the daemon. The boot read refills the set.
 
 ## Origin rescan probes faulting
 
