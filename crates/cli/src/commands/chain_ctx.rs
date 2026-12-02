@@ -1,10 +1,10 @@
 //! Shared plumbing for the on-chain `node` subcommands (`register`, `bond`).
 //!
 //! Resolves the blockchain coordinates (flag > `[blockchain]`/`[identity]`
-//! TOML config > default) and loads the operator's keystore signer. Commands
-//! then build a wallet-filled provider with
-//! [`decdn_client::provider::build_provider`] and construct their
-//! `CapacityBond` instance against it.
+//! TOML config > default) and loads the operator's keystore signer.
+//! [`operator_session`] runs that setup for the operator commands and builds a
+//! wallet-filled provider with [`decdn_client::provider::build_provider`], over
+//! which [`OperatorSession::capacity_bond`] reaches the `CapacityBond`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use anyhow::Context;
 use decdn_common::cli;
 use decdn_common::cli::common::expand_tilde;
 use decdn_common::config::DEFAULT_CHAIN_ID;
+use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::eth_identity::{self, PasswordSource, PasswordUse, ResolvedPassword};
 use serde::Deserialize;
 
@@ -354,6 +355,57 @@ pub async fn load_operator_signer(
     keystore: &Path,
 ) -> anyhow::Result<PrivateKeySigner> {
     load_signer_with_password_file(chain.keystore_password_file.as_deref(), keystore).await
+}
+
+/// An operator command's chain context: the resolved coordinates, the
+/// unlocked operator signer, and a provider that signs as it.
+#[derive(Debug)]
+pub struct OperatorSession<P> {
+    /// Coordinates resolved from flags, the config file and defaults.
+    pub resolved: Resolved,
+    /// The operator's keystore signer.
+    pub signer: PrivateKeySigner,
+    /// The operator's address (`signer.address()`).
+    pub operator: Address,
+    /// Wallet-filled provider for `resolved.rpc_url`, signing as `signer`.
+    pub provider: P,
+}
+
+impl<P: Provider + Clone> OperatorSession<P> {
+    /// The `CapacityBond` contract at `resolved.capacity_bond_address`, over
+    /// this session's provider.
+    pub const fn capacity_bond(&self) -> CapacityBond::CapacityBondInstance<&P> {
+        CapacityBond::new(self.resolved.capacity_bond_address, &self.provider)
+    }
+}
+
+/// Set up an operator command (`register`, `bond`, `unbond`, `deregister`,
+/// `update-multiaddrs`, `update-region`): read the config (`--config`, else
+/// `global_config`, else the default path), resolve the chain coordinates,
+/// run `prepare`, then unlock the operator keystore and build its provider.
+///
+/// `prepare` holds the command's local checks, so a bad argument fails before
+/// the keystore password prompt. Its value comes back beside the session.
+pub async fn operator_session<T>(
+    chain: &cli::ChainArgs,
+    global_config: Option<&Path>,
+    prepare: impl FnOnce(&FileConfig) -> anyhow::Result<T>,
+) -> anyhow::Result<(OperatorSession<impl Provider + Clone>, T)> {
+    let config_path = chain.common.config.as_deref().or(global_config);
+    let file = load_optional_config(config_path)?;
+    let resolved = resolve(chain, &file)?;
+    let prepared = prepare(&file)?;
+    let signer = load_operator_signer(&chain.common, &resolved.keystore).await?;
+    let operator = signer.address();
+    let provider =
+        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
+    let session = OperatorSession {
+        resolved,
+        signer,
+        operator,
+        provider,
+    };
+    Ok((session, prepared))
 }
 
 /// CLI-boundary wrapper over [`decdn_incentive::eth_identity::standard_sources`],

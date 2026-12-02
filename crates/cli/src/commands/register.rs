@@ -34,18 +34,15 @@ use crate::commands::{chain_ctx, terms, update_multiaddrs};
 
 /// Entry point for `decdn node register`.
 pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
     // Chosen before the signer loads, so a bad `network.external_addrs` entry
     // fails before any password prompt.
-    let multiaddrs = registration_multiaddrs(&args.multiaddrs, &file, None)?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond = CapacityBond::new(cb_addr, &provider);
+    let (session, multiaddrs) = chain_ctx::operator_session(&args.chain, global_config, |file| {
+        registration_multiaddrs(&args.multiaddrs, file, None)
+    })
+    .await?;
+    let resolved = &session.resolved;
+    let cb_addr = resolved.capacity_bond_address;
+    let bond = session.capacity_bond();
 
     // An oversized set fails here, before the terms prompt, and on `--dry-run`
     // too: the signatures a dry run prints would only revert on submission.
@@ -64,8 +61,8 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     // report to print, so the slot is only consulted through the error message.
     let mut tx_slot = None;
     let outcome = submit_registration(
-        &provider,
-        &signer,
+        &session.provider,
+        &session.signer,
         &resolved.data_dir,
         cb_addr,
         resolved.chain_id,
