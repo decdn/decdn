@@ -105,16 +105,16 @@ pub struct HealthResponse {
     /// Purely diagnostic. The daemon does **not** gate delivery on it — a node
     /// policing its own registration constrains only operators who were never
     /// the threat (see ADR 019 §How criterion 1 is enforced). What `false`
-    /// means is that the two EXTERNAL constraints are in force: the operator
-    /// accrues no governance weight, because its declared capacity caps
-    /// credited bytes at zero, and peers route only to nodes in the active
-    /// set.
+    /// means is that the two EXTERNAL constraints are in force: `FeeRouter`
+    /// credits the operator no vote weight while it does not participate, and
+    /// peers admit only participating nodes to the DHT.
     ///
-    /// Unlike [`Self::binding`], this is read LIVE on every poll — it is a
-    /// lookup in the registry projection the daemon already keeps current off
-    /// `OperatorRegistry` events, not a chain round trip — so an operator who has
-    /// just run `decdn setup` watches it flip to `true` without restarting the
-    /// daemon.
+    /// Unlike [`Self::binding`], this is read LIVE on every poll: it is a
+    /// lookup in the registry projection the daemon keeps current with
+    /// `getRegisteredNodes` reads (every 5 minutes and just after each epoch
+    /// boundary), not a chain round trip per poll. An operator whose deposit
+    /// joins it from the next epoch watches it flip to `true` without
+    /// restarting the daemon.
     ///
     /// `false` is the answer to "my node is up and healthy, why is it earning
     /// nothing". Nothing on the wire says so; the traffic simply does not
