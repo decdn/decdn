@@ -284,6 +284,9 @@ pub mod stream_cap;
 pub mod streamer;
 #[doc(hidden)]
 pub mod targets;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_util;
 // Docs live in `sink.rs` as `//!`. Deliberately NOT documented here as well:
 // rustdoc resolves intra-doc links on a `mod` item in THIS file's scope, so the
 // module's own links (`content_paid_frontier`, …) would go unresolved
