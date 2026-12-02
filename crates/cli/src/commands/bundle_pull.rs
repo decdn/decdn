@@ -1714,26 +1714,10 @@ fn counts_line(rep: &PullReport) -> String {
     )
 }
 
-/// Format a byte count as a short decimal-unit label (`13.8 GB`). SI (1000-based)
-/// units match how file and model sizes are usually quoted.
+/// Format a byte count as a short decimal-unit label (`13.80 GB`). SI
+/// (1000-based) units match how file and model sizes are usually quoted.
 pub(crate) fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if n < 1000 {
-        return format!("{n} B");
-    }
-    // Precision loss is irrelevant here: the result is a one-decimal human label.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "display-only size label; exact integer value is not needed"
-    )]
-    let mut value = n as f64;
-    let mut unit = 0usize;
-    while value >= 1000.0 && unit + 1 < UNITS.len() {
-        value /= 1000.0;
-        unit += 1;
-    }
-    let label = UNITS.get(unit).copied().unwrap_or("B");
-    format!("{value:.1} {label}")
+    indicatif::DecimalBytes(n).to_string()
 }
 
 /// The end-of-pull transfer line. `downloaded X` carries the wire bytes the

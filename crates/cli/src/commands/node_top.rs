@@ -170,32 +170,8 @@ pub(crate) fn hit_rate(hits: u64, misses: u64) -> Option<f64> {
     }
 }
 
-/// Compact byte size for display: largest binary unit at which the
-/// value is < 1024, one decimal of precision. Mirrors how `du -h`
-/// renders sizes — operators are used to that. Strict binary units
-/// (KiB/MiB/...) so the displayed value matches the raw counter
-/// when divided by the obvious power of two.
-#[allow(clippy::cast_precision_loss)]
-pub(crate) fn format_bytes(b: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = KIB * 1024;
-    const GIB: u64 = MIB * 1024;
-    const TIB: u64 = GIB * 1024;
-    if b < KIB {
-        return format!("{b} B");
-    }
-    let (val, unit) = if b < MIB {
-        (b as f64 / KIB as f64, "KiB")
-    } else if b < GIB {
-        (b as f64 / MIB as f64, "MiB")
-    } else if b < TIB {
-        (b as f64 / GIB as f64, "GiB")
-    } else {
-        (b as f64 / TIB as f64, "TiB")
-    };
-    format!("{val:.1} {unit}")
-}
-
+/// A byte rate in binary units (KiB/MiB/...), so the displayed value matches
+/// the raw counter divided by the obvious power of two: `1.00 KiB/s`.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -210,8 +186,7 @@ pub(crate) fn format_rate_bytes(per_sec: f64) -> String {
     } else {
         per_sec as u64
     };
-    let s = format_bytes(b);
-    format!("{s}/s")
+    format!("{}/s", indicatif::BinaryBytes(b))
 }
 
 /// Render a raw micro-USDC amount (6 decimals, the on-chain base unit) as a
@@ -311,7 +286,7 @@ pub(crate) fn write_top_table(
         w,
         "{:<35} {:>14} {:>12}",
         "bytes_served_total",
-        format_bytes(now.bytes_served),
+        indicatif::BinaryBytes(now.bytes_served).to_string(),
         bytes_rate,
     )?;
     // Pending redemption: refreshed once per redeemer self-tick, so no

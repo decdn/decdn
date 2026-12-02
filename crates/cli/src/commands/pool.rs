@@ -46,6 +46,7 @@ use super::buyer_store::{
 use super::chain_ctx;
 use super::gateway::scope::{Scope, SignedScope, scope_domain};
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
+use super::node::format_usdc;
 
 /// Dispatch `decdn pool <subcommand>`.
 pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -1773,7 +1774,7 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     println!("delegate:     {signer_addr} (the voucher-signing key this authorizes)");
     println!(
         "spending cap: {} USDC ({} µUSDC)",
-        format_usdc_u256(U256::from(spending_cap)),
+        format_usdc(U256::from(spending_cap)),
         args.cap_micro_usdc
     );
     println!("expiry:       {}", format_expiry(expiry, now));
@@ -2582,8 +2583,8 @@ fn write_chain_pools(
             "{:<14} {:<8} {:>14} {:>14} {:>7} {}",
             short_hex(&format!("{:#x}", row.pool_id)),
             status_label(row.status),
-            format_usdc_u256(row.deposit),
-            format_usdc_u256(row.total_redeemed),
+            format_usdc(row.deposit),
+            format_usdc(row.total_redeemed),
             tracked_label(row.tracked),
             reclaimable_label(row, now),
         )?;
@@ -2707,8 +2708,8 @@ fn write_pools(
             short_hex(&format!("{:#x}", p.pool_id)),
             short_hex(&format!("{:#x}", p.owner)),
             short_hex(&format!("{:#x}", p.token)),
-            format_usdc_u256(p.deposit),
-            format_usdc_u256(p.pool_spend()),
+            format_usdc(p.deposit),
+            format_usdc(p.pool_spend()),
             p.lane_count(),
         )?;
     }
@@ -2752,8 +2753,8 @@ pub(crate) fn write_buyer_pools(
             short_hex(&p.pool_id),
             short_hex(&p.owner),
             short_hex(&p.token),
-            format_usdc_u256(U256::from(p.deposit_micro_usdc)),
-            format_usdc_u256(U256::from(p.spent_micro_usdc)),
+            format_usdc(U256::from(p.deposit_micro_usdc)),
+            format_usdc(U256::from(p.spent_micro_usdc)),
             p.lanes.len(),
         )?;
     }
@@ -2835,28 +2836,18 @@ impl From<&BuyerPoolState> for PoolJson {
             payment_pool: format!("{:#x}", p.deployment.payment_pool),
             owner: format!("{:#x}", p.owner),
             token: format!("{:#x}", p.token),
-            deposit_usdc: format_usdc_u256(p.deposit),
+            deposit_usdc: format_usdc(p.deposit),
             lanes: p
                 .lanes()
                 .map(|(lane, progress)| LaneJson {
                     signer: format!("{:#x}", lane.signer),
                     provider: format!("{:#x}", lane.provider),
-                    last_amount_usdc: format_usdc_u256(progress.last_amount),
+                    last_amount_usdc: format_usdc(progress.last_amount),
                     last_bytes_delivered: progress.last_bytes.to_string(),
                 })
                 .collect(),
         }
     }
-}
-
-/// Format a `U256` micro-USDC amount as `"N.NNNNNN"`. USDC has 6 decimals
-/// (ADR 003), so 1 USDC == `1_000_000` micro-USDC.
-fn format_usdc_u256(micro: U256) -> String {
-    let scale = U256::from(1_000_000u64);
-    let whole = micro / scale;
-    // `micro % scale < 1_000_000`, so the `u64` narrowing is always exact.
-    let frac = (micro % scale).to::<u64>();
-    format!("{whole}.{frac:06}")
 }
 
 /// Abbreviate a `0x`-prefixed hex string to `0x` + the first 10 nibbles + `…`

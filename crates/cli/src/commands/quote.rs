@@ -8,7 +8,7 @@
 //! prints:
 //!
 //! ```text
-//! bundle   29.0 GB in 4 entries
+//! bundle   29.00 GB in 4 entries
 //! nodes    6 of 8 hold it   rates 0.0095–0.0114 USDC/GB   (ceiling: 0.0191 USDC/GB)
 //! estimate 0.28–0.33 USDC   likely 0.31 USDC
 //! ```

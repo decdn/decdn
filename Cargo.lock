@@ -2772,6 +2772,7 @@ dependencies = [
  "futures-util",
  "globset",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "indicatif",

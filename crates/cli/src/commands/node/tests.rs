@@ -1220,14 +1220,14 @@ mod earnings {
         let day = lines.get(2).copied().unwrap_or_default();
         assert!(day.starts_with("last 24h "), "{day}");
         assert!(
-            day.contains("4.120000") && day.contains("412.3 GB") && day.trim_end().ends_with('9'),
+            day.contains("4.120000") && day.contains("412.30 GB") && day.trim_end().ends_with('9'),
             "{day}"
         );
         let week = lines.get(3).copied().unwrap_or_default();
         assert!(
             week.starts_with("last 7d ")
                 && week.contains("29.070000")
-                && week.contains("2.9 TB")
+                && week.contains("2.90 TB")
                 && week.contains("61"),
             "{week}"
         );
@@ -1235,7 +1235,7 @@ mod earnings {
         assert!(
             all.starts_with("since 2026-05-28 ")
                 && all.contains("121.410000")
-                && all.contains("12.4 TB")
+                && all.contains("12.40 TB")
                 && all.contains("1160"),
             "{all}"
         );

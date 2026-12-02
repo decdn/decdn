@@ -93,7 +93,7 @@ fn a_blob_quote_prices_its_holders() {
     assert_eq!(price.high, decdn_incentive::rate::min_payment(wire, 11));
     assert_eq!(
         text(&view),
-        "blob     15.0 GB\n\
+        "blob     15.00 GB\n\
          nodes    2 of 8 hold it   rates 0.0095–0.0105 USDC/GB   (ceiling: 0.0191 USDC/GB)\n\
          estimate 0.14–0.16 USDC   likely 0.15 USDC\n"
     );
@@ -193,7 +193,7 @@ fn a_bundle_quote_samples_its_largest_blobs() {
     );
     assert_eq!(view.unsized_blobs, 1);
     let out = text(&view);
-    assert!(out.starts_with("bundle   21.0 GB in 8 entries\n"), "{out}");
+    assert!(out.starts_with("bundle   21.00 GB in 8 entries\n"), "{out}");
     assert!(out.contains("2 of 3 hold it"), "{out}");
     assert!(
         out.contains("the 4 largest of 6 blobs (85% of the bytes)"),
@@ -374,11 +374,11 @@ fn the_json_quote_is_exact() {
 fn the_estimate_line_reads_one_figure_or_a_range() {
     assert_eq!(
         estimate_line((29 * GB, wire_bytes(29 * GB).unwrap()), &[10, 10], 4).unwrap(),
-        "Estimate: 0.28 USDC (29.0 GB at 0.0095 USDC/GB)"
+        "Estimate: 0.28 USDC (29.00 GB at 0.0095 USDC/GB)"
     );
     assert_eq!(
         estimate_line((29 * GB, wire_bytes(29 * GB).unwrap()), &[10, 12], 4).unwrap(),
-        "Estimate: 0.28–0.33 USDC, likely 0.31 USDC (29.0 GB at 0.0095–0.0114 USDC/GB)"
+        "Estimate: 0.28–0.33 USDC, likely 0.31 USDC (29.00 GB at 0.0095–0.0114 USDC/GB)"
     );
     assert_eq!(estimate_line((GB, GB), &[], 4), None);
 }

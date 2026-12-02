@@ -72,41 +72,45 @@ fn parse_http_date_rejects_garbage() {
 
 #[test]
 fn parse_http_date_boundary_fields() {
-    // Leap second (sec=60) is deliberately accepted.
-    assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:60 GMT"), Some(60));
-    // Out-of-range fields are rejected.
-    assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:61 GMT"), None);
+    // Out-of-range fields, a leap second included, are rejected.
+    assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:60 GMT"), None);
     assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:60:00 GMT"), None);
     assert_eq!(parse_http_date("Thu, 01 Jan 1970 24:00:00 GMT"), None);
     assert_eq!(parse_http_date("Thu, 00 Jan 1970 00:00:00 GMT"), None);
     assert_eq!(parse_http_date("Thu, 32 Jan 1970 00:00:00 GMT"), None);
-    // Out-of-band years are rejected so `days * 86_400` can't overflow i64.
+    // Years outside 1970..=9999 are rejected.
     assert_eq!(parse_http_date("Thu, 01 Jan 1969 00:00:00 GMT"), None);
     assert_eq!(parse_http_date("Thu, 01 Jan 10000 00:00:00 GMT"), None);
     assert_eq!(
         parse_http_date("Thu, 01 Jan 292471210647 00:00:00 GMT"),
         None
     );
-    // In-band edges still parse (guards against an off-by-one in `..=9999`;
-    // the 1970 lower edge is covered by `parse_http_date_epoch`).
+    // The upper edge still parses (the 1970 lower edge is covered by
+    // `parse_http_date_epoch`).
     assert!(parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT").is_some());
 }
 
 #[test]
 fn parse_http_date_rejects_short_token_strings() {
-    // Missing the time token entirely → None (no panic on `tokens.get(4)`).
     assert_eq!(parse_http_date("Sun, 06 Nov 1994"), None);
     assert_eq!(parse_http_date("Sun 06"), None);
-    // Missing seconds in the time token → None.
     assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49 GMT"), None);
 }
 
 #[test]
-fn parse_http_date_trusts_zone_label_as_gmt() {
-    // The zone token is ignored (trusted as GMT), by deliberate design —
-    // a non-GMT label parses identically rather than erroring.
+fn parse_http_date_requires_gmt_and_a_matching_weekday() {
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"), None);
+    assert_eq!(parse_http_date("Mon, 06 Nov 1994 08:49:37 GMT"), None);
+}
+
+#[test]
+fn parse_http_date_reads_the_obsolete_forms() {
     assert_eq!(
-        parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"),
+        parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+        Some(784_111_777)
+    );
+    assert_eq!(
+        parse_http_date("Sun Nov  6 08:49:37 1994"),
         Some(784_111_777)
     );
 }

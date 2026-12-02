@@ -8,7 +8,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use alloy::primitives::Address;
+use alloy::primitives::ruint::UintTryFrom;
+use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use iroh::{EndpointAddr, PublicKey};
 use jsonrpsee::core::client::Error as JsonRpcClientError;
@@ -1113,9 +1114,15 @@ fn pull_through_line(pull_through: Option<&decdn_common::admin::PullThroughStatu
 /// decimals (ADR 003), so 1 USDC == `1_000_000` micro-USDC. Trailing
 /// fractional zeros are kept fixed-width (six places) so columns align and
 /// a script parsing the value sees a stable shape.
-pub(crate) fn format_usdc(micro: u64) -> String {
-    let whole = micro / 1_000_000;
-    let frac = micro % 1_000_000;
+pub(crate) fn format_usdc<T>(micro: T) -> String
+where
+    U256: UintTryFrom<T>,
+{
+    let micro = U256::from(micro);
+    let scale = U256::from::<u64>(1_000_000);
+    let whole = micro / scale;
+    // `micro % scale < 1_000_000`, so the `u64` narrowing is always exact.
+    let frac = (micro % scale).to::<u64>();
     format!("{whole}.{frac:06}")
 }
 

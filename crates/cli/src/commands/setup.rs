@@ -30,7 +30,6 @@ use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::eth_identity;
 use decdn_incentive::payment_pool::PaymentPool;
 
-use crate::commands::civil_time::days_from_civil;
 use crate::commands::node::format_usdc;
 use crate::commands::{bond, chain_ctx, key_gen, node, register, terms};
 use crate::known_chains;
@@ -1120,54 +1119,14 @@ async fn fetch_date_header(client: &reqwest::Client, url: &str, head: bool) -> O
         .map(str::to_string)
 }
 
-/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) to a Unix
-/// timestamp (seconds). Returns `None` if the day/month/year/time fields are
-/// missing or out of range. Deliberately lenient rather than a strict format
-/// check: the leading weekday token is ignored and the trailing zone token is
-/// trusted as GMT (neither is validated). The obsolete RFC 850 / asctime forms
-/// still fail because their field layout differs — good enough for a
-/// best-effort skew probe against a server that should emit IMF-fixdate.
+/// Parse an RFC 9110 HTTP date (IMF-fixdate, RFC 850 or asctime) to a Unix
+/// timestamp (seconds). Returns `None` for anything `httpdate` rejects: a
+/// zone other than `GMT`, a weekday that does not match the date, an invalid
+/// calendar day, a leap second, or a year outside 1970..=9999.
 fn parse_http_date(s: &str) -> Option<i64> {
-    let tokens: Vec<&str> = s.split_whitespace().collect();
-    let day: i64 = tokens.get(1)?.parse().ok()?;
-    let month = month_num(tokens.get(2)?)?;
-    let year: i64 = tokens.get(3)?.parse().ok()?;
-    let mut hms = tokens.get(4)?.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let min: i64 = hms.next()?.parse().ok()?;
-    let sec: i64 = hms.next()?.parse().ok()?;
-    if !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-        || !(1..=31).contains(&day)
-        // Bound the year so `days_from_civil(...) * 86_400` can't overflow i64
-        // from a malformed/adversarial Date header. IMF-fixdate years are
-        // 4-digit, so this rejects nothing valid.
-        || !(1970..=9999).contains(&year)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
-/// Three-letter English month → 1..=12.
-fn month_num(m: &str) -> Option<i64> {
-    Some(match m {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
+    let at = httpdate::parse_http_date(s).ok()?;
+    let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    i64::try_from(secs).ok()
 }
 
 /// Prompt `[y/N]` for the bond submission. Returns `false` on EOF / a

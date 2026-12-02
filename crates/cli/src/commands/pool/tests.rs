@@ -561,9 +561,9 @@ fn write_pools_renders_deposit_spend_and_lane_count() {
 }
 
 #[test]
-fn format_usdc_u256_pads_fractional_digits() {
-    assert_eq!(format_usdc_u256(U256::from(1_000_000u64)), "1.000000");
-    assert_eq!(format_usdc_u256(U256::from(500_000u64)), "0.500000");
+fn format_usdc_pads_fractional_digits() {
+    assert_eq!(format_usdc(U256::from(1_000_000u64)), "1.000000");
+    assert_eq!(format_usdc(500_000u64), "0.500000");
 }
 
 #[test]
