@@ -228,7 +228,7 @@ pub async fn census_nodes(
         });
     }
     let registry = crate::bundle::registry_nodes(chain, site, discovery).await?;
-    let outage_fallback = registry.outage_fallback;
+    let outage_fallback = registry.is_outage_fallback();
     let nodes = registry
         .allowed(site, usize::MAX)
         .into_iter()

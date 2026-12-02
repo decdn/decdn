@@ -277,10 +277,13 @@ fn locked_deposit(ctx: &Mutex<PoolContext>) -> anyhow::Result<U256> {
 /// chunk-range boundaries scaled by this.
 const CHUNK_BYTES: u64 = 1024;
 
-/// How often the acquire loop wakes on its own while sources are delivering:
-/// it re-checks its lanes and stores, and a delegated fetch reports what it
-/// still needs to its credential slot ([`crate::CredentialSlot::report`]).
-pub(crate) const CREDENTIAL_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the acquire loop wakes on its own, for every fetch: it
+/// re-checks its lanes and stores, which is how a lone source that cooled
+/// after a stall comes back, and a delegated fetch reports what it still
+/// needs to its credential slot ([`crate::CredentialSlot::report`]). Gating
+/// the wake on the slot leaves a cooled lone source idle until its stall
+/// ends.
+pub(crate) const ACQUIRE_WAKE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A multi-source unit's live progress across its gaps, which [`fill_gap`]
 /// writes as each verified leaf lands, before the store's checkpoint makes it
@@ -482,10 +485,11 @@ where
 ///    finishes the pull. A mid-gap fault re-enters with the checkpointed prefix
 ///    already held, so the re-open covers only the un-checkpointed tail.
 /// 3. When the request's gaps are all filled AND the whole blob is present,
-///    [`finalize`](decdn_bao_range::RangedStore::finalize) it (promoting `.partial` to its
-///    final path). For a partial `R` that does not complete the blob, `drive`
-///    returns `Ok(())` and leaves finalization to a later whole-blob fetch — the
-///    store cannot promote a blob that is still missing bytes outside `R`.
+///    [`finalize`](decdn_bao_range::RangedStore::finalize) it (verify it
+///    complete, and promote it on a backend that needs that). For a partial `R`
+///    that does not complete the blob, `drive` returns `Ok(())` and leaves
+///    finalization to a later whole-blob fetch — the store cannot finalize a
+///    blob that is still missing bytes outside `R`.
 ///
 /// # Errors
 ///
@@ -583,10 +587,10 @@ where
         .await?;
     }
 
-    // Promote only when the WHOLE blob is present — `finalize` verifies and
-    // renames the whole `.partial`, which it cannot do while bytes outside `R`
-    // are still missing. A whole-blob `R` reaches this complete; a partial `R`
-    // leaves the `.partial` in place for a later fetch to finish.
+    // Finalize only when the WHOLE blob is present — `finalize` verifies the
+    // whole blob, which it cannot do while bytes outside `R` are still
+    // missing. A whole-blob `R` reaches this complete; a partial `R` leaves
+    // the held ranges in the store for a later fetch to finish.
     if store.is_complete().await.map_err(store_query_fault)? {
         store.finalize().await?;
     }

@@ -511,6 +511,38 @@ async fn dry_run_still_rejects_a_dangling_provider_address() {
     );
 }
 
+/// A malformed `--node-id` fails a bundle dry run with no cached manifest,
+/// as it fails one with a cached manifest at its quote: the pins are parsed
+/// before the dry run looks for the manifest.
+#[tokio::test]
+async fn an_uncached_dry_run_rejects_a_malformed_node_id() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let out = tmp.path().to_str().expect("utf-8 tmp path");
+    let provider = "0x0000000000000000000000000000000000000001";
+    let (args, uri) = get_args(
+        &format!("decdn:{}/", "ab".repeat(32)),
+        &[
+            "-o",
+            out,
+            "--dry-run",
+            "--node-id",
+            "garbage",
+            "--provider-address",
+            provider,
+        ],
+    );
+    let err = super::bundle_pull(
+        &args,
+        &Destination::of(&args, &uri),
+        &uri,
+        Some(&offline_config()),
+        (&Arc::new(ReceiptEvidence::new()), None),
+    )
+    .await
+    .expect_err("a malformed --node-id fails the dry run");
+    assert!(format!("{err:#}").contains("invalid --node-id"), "{err:#}");
+}
+
 /// `--dry-run` reads the bundle's cached manifest, even under `--overwrite`,
 /// so the entry selection runs against its entries (#2327): an entry URI
 /// naming a cached entry plans it, and one naming no entry fails.
@@ -563,29 +595,38 @@ async fn dry_run_reads_a_cached_manifest() {
     }
 }
 
-/// A dry run with no cached manifest fetches it, a paid pull that needs the
-/// chain: with none configured it fails at chain resolution, before any
-/// keystore, payment or cache write.
+/// A dry run with no cached manifest has no entries to list, and still
+/// finishes with no endpoint, chain, or keystore. Under `--fetch-manifest` it
+/// fetches the manifest, a paid pull that needs the chain: with none
+/// configured it fails at chain resolution, before any keystore, payment or
+/// cache write.
 #[tokio::test]
-async fn dry_run_of_an_uncached_hash_needs_the_chain() {
+async fn dry_run_of_an_uncached_hash_fetches_only_under_the_flag() {
     let tmp = tempfile::tempdir().expect("tmp");
     let out = tmp.path().to_str().expect("utf-8 tmp path");
     let hash = [0xab; 32];
-    let (args, uri) = get_args(
-        &format!("decdn:{}/", "ab".repeat(32)),
-        &["-o", out, "--dry-run"],
-    );
-    let err = super::bundle_pull(
-        &args,
-        &Destination::of(&args, &uri),
-        &uri,
-        Some(&offline_config()),
-        (&Arc::new(ReceiptEvidence::new()), None),
-    )
-    .await
-    .expect_err("an uncached manifest needs a chain to pay for its fetch");
-    assert!(format!("{err:#}").contains("rpc_url not set"), "{err:#}");
-    assert!(!BundleManifest::cache_path(tmp.path(), hash).exists());
+    for fetch in [false, true] {
+        let mut extra = vec!["-o", out, "--dry-run"];
+        if fetch {
+            extra.push("--fetch-manifest");
+        }
+        let (args, uri) = get_args(&format!("decdn:{}/", "ab".repeat(32)), &extra);
+        let run = super::bundle_pull(
+            &args,
+            &Destination::of(&args, &uri),
+            &uri,
+            Some(&offline_config()),
+            (&Arc::new(ReceiptEvidence::new()), None),
+        )
+        .await;
+        if fetch {
+            let err = run.expect_err("an uncached manifest needs a chain to pay for its fetch");
+            assert!(format!("{err:#}").contains("rpc_url not set"), "{err:#}");
+        } else {
+            run.expect("a plain dry run fetches nothing");
+        }
+        assert!(!BundleManifest::cache_path(tmp.path(), hash).exists());
+    }
 }
 
 /// The full dry run reads the cached manifest: a cached blob that hashes to
@@ -1208,9 +1249,8 @@ async fn a_hidden_path_is_refused_before_a_foreign_file() {
 
 /// A file at a whole bundle's default `./<hash>` blocks its directory: a
 /// default pull, dry or live, is refused before any network call, naming
-/// the file. Neither run here has a chain to pay on, so reaching the refusal
-/// proves it comes first. With `-o`, the check does not run, and the dry run
-/// goes on to its manifest fetch, which stops at chain resolution.
+/// the file. A live run here has no chain to pay on, so reaching the
+/// refusal proves it comes first. With `-o`, the check does not run.
 #[tokio::test]
 async fn a_file_at_the_default_bundle_directory_is_refused_before_the_network() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1234,12 +1274,9 @@ async fn a_file_at_the_default_bundle_directory_is_refused_before_the_network() 
         &format!("decdn:{hex}/"),
         &["--dry-run", "-o", out.to_str().unwrap()],
     );
-    let err = dry_run_into(&args, &Destination::of(&args, &parsed), &parsed)
+    dry_run_into(&args, &Destination::of(&args, &parsed), &parsed)
         .await
-        .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(!msg.contains("is not a directory"), "{msg}");
-    assert!(msg.contains("rpc_url not set"), "{msg}");
+        .unwrap();
 }
 
 /// Write the skip-cache record a pull of `decdn:<bundle_hex>/<manifest_path>`

@@ -15,9 +15,9 @@
 //! A blob's size is the nearest holder's report. A bundle's size is its
 //! manifest's planned download for a fresh pull: a blob two paths name
 //! counts once, and a file already on disk still counts. The manifest comes
-//! from the output directory's cache, or from a small paid pull that caches
-//! it ([`dry_run_manifest`]). That pull opens no pool unless `--open-pool`
-//! lets it.
+//! from the output directory's cache, or, under `--fetch-manifest`, from a
+//! small paid pull that caches it ([`dry_run_manifest`]). That pull opens no
+//! pool unless `--open-pool` lets it.
 //!
 //! `decdn get --dry-run` prints the block for a blob ([`dry_run_blob`]) or a
 //! bundle ([`dry_run_quote`]), and `decdn get` prints a one-line estimate
@@ -54,13 +54,15 @@ fn fetch_note(out: &Path, pays: &str) -> String {
 }
 
 /// `decdn get --dry-run`'s manifest of the bundle `uri` names: the one cached
-/// in `out`, else a paid fetch that caches it there. A cache that does not
-/// verify or parse fails the dry run, as it fails the pull that would fetch
-/// the same content-addressed bytes. The fetch opens a pool only under
-/// `--open-pool`; without it, a buyer with no open pool gets
-/// [`open_refused`]'s error before any transaction. Returns the host the
-/// fetch opened, which the quote reuses, or `None` when the cache served the
-/// manifest.
+/// in `out`, else, under `--fetch-manifest`, a paid fetch that caches it
+/// there. A cache that does not verify or parse fails the dry run, as it
+/// fails the pull that would fetch the same content-addressed bytes. The
+/// fetch opens a pool only under `--open-pool`; without it, a buyer with no
+/// open pool gets [`open_refused`]'s error before any transaction. Returns
+/// the manifest with the host the fetch opened, which the quote reuses, or
+/// with `None` when the cache served it. Returns `None` when nothing caches
+/// the manifest and `--fetch-manifest` is not given: the dry run then pays
+/// nothing.
 ///
 /// # Errors
 ///
@@ -71,11 +73,14 @@ pub(crate) async fn dry_run_manifest(
     out: &Path,
     uri: &DecdnUri,
     config_path: Option<&Path>,
-) -> anyhow::Result<(BundleManifest, Option<QuoteHost>)> {
+) -> anyhow::Result<Option<(BundleManifest, Option<QuoteHost>)>> {
     if let Some(manifest) =
         BundleManifest::cached(out, uri.hash).map_err(bundle_pull::not_a_manifest_hint)?
     {
-        return Ok((manifest, None));
+        return Ok(Some((manifest, None)));
+    }
+    if !args.fetch_manifest {
+        return Ok(None);
     }
     let (open, pays) = if args.open_pool {
         (PoolOpen::Allowed, "that opens a pool if you have none")
@@ -85,7 +90,7 @@ pub(crate) async fn dry_run_manifest(
     let host = QuoteHost::open(&args.common, config_path).await?;
     eprintln!("{}", fetch_note(out, pays));
     match host.fetch_manifest(&args.common, out, uri, open).await {
-        Ok(manifest) => Ok((manifest, Some(host))),
+        Ok(manifest) => Ok(Some((manifest, Some(host)))),
         Err(err) => {
             host.close().await;
             let Some(refused) = PoolOpenRefused::find(&err).map(open_refused) else {
@@ -706,7 +711,9 @@ pub(crate) fn print_estimate(
 /// is none, to print in its place. It prices on `host` when the dry run
 /// already opened one for its manifest fetch, else on a host of its own. A
 /// dry run lists a cached plan with no chain configured, so a quote it
-/// cannot set up is a reason, not an error.
+/// cannot set up is a reason, not an error, unless `required`: a
+/// `--fetch-manifest` dry run asks for the price and may pay for it, so it
+/// fails when it gets none.
 ///
 /// # Errors
 ///
@@ -715,14 +722,15 @@ pub(crate) fn print_estimate(
 /// `--node-id` or `--provider-address`, both checked before any chain is
 /// resolved, or nodes that answered but whose answer signatures did not
 /// recover to their operators ([`ResolveConfigFault`]), because the
-/// configured chain is not theirs. A keystore that does not unlock, or any
-/// other quote failure, is a reason.
+/// configured chain is not theirs. When `required`, any other quote failure
+/// too. Otherwise a keystore that does not unlock, or any other quote
+/// failure, is a reason.
 pub(crate) async fn dry_run_quote(
     common: &ClientFetchArgs,
     config_path: Option<&Path>,
     plan: &Plan,
     namespace: Option<u64>,
-    host: Option<&QuoteHost>,
+    (host, required): (Option<&QuoteHost>, bool),
 ) -> anyhow::Result<Result<QuoteView, String>> {
     common.validate()?;
     fetch::discovery_options(common)?;
@@ -741,8 +749,9 @@ pub(crate) async fn dry_run_quote(
     match quoted {
         Ok(view) => Ok(Ok(view)),
         Err(e)
-            if e.chain()
-                .any(<dyn std::error::Error>::is::<ResolveConfigFault>) =>
+            if required
+                || e.chain()
+                    .any(<dyn std::error::Error>::is::<ResolveConfigFault>) =>
         {
             Err(e)
         }
@@ -769,7 +778,7 @@ pub(crate) async fn dry_run_blob(
         config_path,
         &Plan::Blob(uri.hash),
         uri.namespace,
-        None,
+        (None, false),
     )
     .await?;
     let hash = blake3::Hash::from_bytes(uri.hash).to_hex();

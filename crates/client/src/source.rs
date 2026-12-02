@@ -297,9 +297,10 @@ impl std::fmt::Debug for PeerSource<'_> {
 impl<'a> PeerSource<'a> {
     /// Build a source for one gap-driven fetch against `target`, paid out of
     /// `ledger` over `ctx`'s lane. `namespace_id` and `deadlines` are the same
-    /// buyer-side policy knobs every paid pull's open takes. `rate_ceiling` is the target's ceiling in this fetch:
-    /// every stream that quotes above it is refused unpaid, and a clone of it
-    /// held by another source of the same node shares its first quote.
+    /// buyer-side policy knobs every paid pull's open takes. `rate_ceiling` is
+    /// the target's ceiling in this fetch: every stream that quotes above it is
+    /// refused unpaid, and a clone of it held by another source of the same
+    /// node shares its first quote.
     /// `max_blob_size_bytes` is the cap on bytes held for one blob (#1895): each
     /// stream carries at most that much content, and the driver reads it back via
     /// [`BlobSource::max_blob_size_bytes`] to end a fill that would hold more;

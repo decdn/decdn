@@ -840,7 +840,8 @@ pub(crate) async fn bundle_pull(
         super::get::refuse_file_at_bundle_dir(uri, &dest.path)?;
     }
 
-    // Dry-run short-circuits before any payment or transaction.
+    // Dry-run short-circuits before the pull. Its only payment is the
+    // `--fetch-manifest` manifest fetch.
     if args.dry_run {
         // Boxed: the quote's discovery round would otherwise grow every
         // pull's future past the `large_futures` limit.
@@ -1485,11 +1486,12 @@ fn json_plan(out: &str, entries: &[ManifestEntry]) -> serde_json::Value {
 /// the peer store cannot supply it, and sends one round of voucher-less
 /// opens, each cancelled once it has answered, whose samples it records in
 /// the peer store. The plan lists the entries of the bundle's manifest as
-/// cached in the output root by an earlier pull or dry run. With no usable
-/// cache, the dry run fetches the manifest with a small paid pull from the
-/// caller's open pool and caches it there; that fetch is the only payment a
-/// dry run makes, and it opens a pool only under `--open-pool`
-/// ([`price::dry_run_manifest`]). The cache is read even under
+/// cached in the output root by an earlier pull or dry run. With no cache,
+/// the dry run prints no entries and no price, and names `--fetch-manifest`,
+/// unless that flag is given: then it fetches the manifest with a small paid
+/// pull from the caller's open pool and caches it there. That fetch is the
+/// only payment a dry run makes, and it opens a pool only under
+/// `--open-pool` ([`price::dry_run_manifest`]). The cache is read even under
 /// `--overwrite`, which makes a real pull fetch the manifest again: the cache
 /// is content-addressed, so its bytes are exactly what that fetch returns.
 /// The entry selection `filter` applies to those entries, so the plan is the
@@ -1503,7 +1505,7 @@ fn json_plan(out: &str, entries: &[ManifestEntry]) -> serde_json::Value {
 /// `quote_error` under `--json`, except a fault the real run fails on too (an
 /// invalid or malformed `--node-id`/`--provider-address`, or answer
 /// signatures that do not recover to their operators), which fails the dry
-/// run ([`price::dry_run_quote`]).
+/// run, and any failure under `--fetch-manifest` ([`price::dry_run_quote`]).
 async fn dry_run(
     args: &GetArgs,
     dest: &Destination,
@@ -1511,8 +1513,16 @@ async fn dry_run(
     filters: (&EntryFilter, bool),
     config_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let (manifest, host) =
-        price::dry_run_manifest(args, dest.path.as_path(), uri, config_path).await?;
+    // Parse the discovery pins first, as the quote does: a malformed
+    // `--node-id` or `--provider-address` fails every dry run, with or
+    // without a cached manifest, before any network or keystore.
+    fetch::discovery_options(&args.common)?;
+    let Some((manifest, host)) =
+        price::dry_run_manifest(args, dest.path.as_path(), uri, config_path).await?
+    else {
+        dry_run_uncached(args, dest, uri, filters.1);
+        return Ok(());
+    };
     let result = dry_run_plan(
         args,
         dest,
@@ -1527,6 +1537,43 @@ async fn dry_run(
     }
     result
 }
+
+/// [`dry_run`] with no cached manifest and no `--fetch-manifest`: no entries
+/// and no price, and the flag that fetches the manifest. Under `--json`,
+/// `count` and `entries` are `null`.
+fn dry_run_uncached(args: &GetArgs, dest: &Destination, uri: &DecdnUri, filters_given: bool) {
+    let out = dest.path.display();
+    let h = blake3::Hash::from_bytes(uri.hash).to_hex();
+    if args.json {
+        let plan = serde_json::json!({
+            "output": out.to_string(),
+            "hash": h.as_str(),
+            "count": null,
+            "entries": null,
+            "quote": null,
+            "quote_error": "no cached manifest",
+        });
+        println!("{plan}");
+        return;
+    }
+    let filter_note = if filters_given {
+        "; the include/exclude patterns are matched against them then"
+    } else {
+        ""
+    };
+    println!(
+        "--dry-run: would fetch bundle {h} then its entries into {out} \
+         (no cached manifest: entries are listed once a pull into this directory \
+         caches it{filter_note})"
+    );
+    println!("{FETCH_MANIFEST_HINT}");
+}
+
+/// What an uncached dry run prints after its plan: the flag that prices the
+/// bundle, and what that costs.
+const FETCH_MANIFEST_HINT: &str = "rerun with `--fetch-manifest` to list the \
+     entries and price them (a small paid pull from your open pool fetches the manifest; with \
+     no open pool, add `--open-pool` to open one)";
 
 /// [`dry_run`] once the manifest is in hand: filter, check and print the plan
 /// and its quote, priced on `host` when the manifest fetch opened one.
@@ -1547,7 +1594,16 @@ async fn dry_run_plan(
         None
     } else {
         let plan = price::Plan::of_target(&manifest, &uri.target)?;
-        Some(price::dry_run_quote(&args.common, config_path, &plan, uri.namespace, host).await?)
+        Some(
+            price::dry_run_quote(
+                &args.common,
+                config_path,
+                &plan,
+                uri.namespace,
+                (host, args.fetch_manifest),
+            )
+            .await?,
+        )
     };
     if let Some(Err(warning)) = &quoted {
         eprintln!("warning: {warning}");

@@ -193,11 +193,12 @@ decdn receipt verify ./blob.receipt.json
 
 `get --dry-run` prices the pull from the rates the nodes sign when it opens an unpaid
 stream to each, and pays nothing for a blob. It unlocks your keystore, because each open
-names your pool; a bundle with no cached manifest costs one small paid pull for it,
-from your open pool. With no open pool, the dry run stops before it opens one: add
-`--open-pool` to let it, which escrows the working deposit (10 USDC by default) and pays
-gas, or fund a pool first with `decdn pool open`. With or without the flag, an open pool
-that runs low gets a top-up, which also escrows USDC and pays gas.
+names your pool. A bundle with no cached manifest lists no entries until you add
+`--fetch-manifest`, which fetches the manifest with one small paid pull from your open
+pool. With no open pool, that fetch stops before it opens one: add `--open-pool` to let
+it, which escrows the working deposit (10 USDC by default) and pays gas, or fund a pool
+first with `decdn pool open`. With or without the flag, an open pool that runs low gets
+a top-up, which also escrows USDC and pays gas.
 `get` prints the same estimate on one line before it starts. It ends with a receipt: the
 bytes it verified, the nodes that served them, and the USDC it paid. `--receipt` writes
 the nodes' signed answers and your vouchers to a file that `decdn receipt verify` checks

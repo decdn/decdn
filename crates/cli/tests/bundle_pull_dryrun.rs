@@ -176,12 +176,12 @@ fn cached_manifest_warns_unmatched_include_on_stderr() {
     );
 }
 
-/// Without a cached manifest the dry run fetches it with a paid pull, which
-/// needs the chain the sealed environment does not configure: the run fails
-/// at chain resolution with nothing on stdout, no manifest cached, and no
-/// unmatched-pattern warning, since no entry was matched against.
+/// Without a cached manifest there are no entries to match, so the dry run
+/// reports that the patterns apply only once a pull caches the manifest, and
+/// names `--fetch-manifest`: on stdout, with no unmatched-pattern warning on
+/// stderr, and nothing paid or cached.
 #[test]
-fn no_cached_manifest_needs_the_chain_to_fetch_it() {
+fn no_cached_manifest_notes_deferred_filters_without_warning() {
     let home = TempDir::new().unwrap();
     let out = home.path().join("out");
     fs::create_dir(&out).unwrap();
@@ -189,6 +189,42 @@ fn no_cached_manifest_needs_the_chain_to_fetch_it() {
     let hex = hash.to_hex().to_string();
 
     let run = dry_run(home.path(), &out, &hex, &["--exclude", "metal/*"]);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "stderr: {stderr}");
+    for part in [
+        "no cached manifest: entries are listed once a pull into this directory caches it",
+        "; the include/exclude patterns are matched against them then",
+        "rerun with `--fetch-manifest`",
+    ] {
+        assert!(stdout.contains(part), "{part:?} missing from: {stdout}");
+    }
+    assert!(
+        !stderr.contains("matched no entries"),
+        "no entries were matched against, so no unmatched-pattern warning: {stderr}"
+    );
+    assert!(!BundleManifest::cache_path(&out, *hash.as_bytes()).exists());
+}
+
+/// Under `--fetch-manifest`, the dry run fetches the uncached manifest with a
+/// paid pull, which needs the chain the sealed environment does not
+/// configure: the run fails at chain resolution with nothing on stdout, no
+/// manifest cached, and no unmatched-pattern warning, since no entry was
+/// matched against.
+#[test]
+fn fetch_manifest_needs_the_chain_to_fetch_it() {
+    let home = TempDir::new().unwrap();
+    let out = home.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let hash = blake3::hash(&manifest_json());
+    let hex = hash.to_hex().to_string();
+
+    let run = dry_run(
+        home.path(),
+        &out,
+        &hex,
+        &["--exclude", "metal/*", "--fetch-manifest"],
+    );
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(!run.status.success(), "stdout: {stdout}");

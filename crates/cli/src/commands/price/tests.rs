@@ -430,11 +430,41 @@ async fn a_dry_run_quote_rejects_bad_pin_flags_first() {
         ),
     ] {
         let common = parse(&extra);
-        let err = dry_run_quote(&common, Some(&config), &Plan::Blob([1; 32]), None, None)
-            .await
-            .expect_err("a bad pin flag fails the dry run");
+        let err = dry_run_quote(
+            &common,
+            Some(&config),
+            &Plan::Blob([1; 32]),
+            None,
+            (None, false),
+        )
+        .await
+        .expect_err("a bad pin flag fails the dry run");
         assert!(format!("{err:#}").contains(want), "{err:#}");
     }
+}
+
+/// A quote that cannot set up is a reason on a plain dry run, which lists a
+/// cached plan with no chain configured, and fails a `--fetch-manifest` dry
+/// run, which asked for the price and may have paid for its manifest.
+#[tokio::test]
+async fn a_required_quote_fails_where_a_plain_one_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let common = get_args(&["decdn:00", "--dry-run"]).common;
+    let plan = Plan::Blob([1; 32]);
+    let reason = dry_run_quote(&common, Some(&config), &plan, None, (None, false))
+        .await
+        .expect("a plain dry run warns")
+        .expect_err("no chain is configured");
+    assert!(reason.starts_with("quote unavailable: "), "{reason}");
+    let err = dry_run_quote(&common, Some(&config), &plan, None, (None, true))
+        .await
+        .expect_err("a required quote fails the dry run");
+    assert!(
+        reason.ends_with(&format!("{err:#}")),
+        "the same failure: {reason} / {err:#}"
+    );
 }
 
 /// The `GetArgs` of `decdn get <argv>`.
@@ -472,21 +502,46 @@ fn a_refused_open_names_the_cost_and_both_ways_on() {
         assert!(msg.contains(part), "{part:?} missing from: {msg}");
     }
     assert!(!msg.contains("decdn get '"), "{msg}");
-    assert!(get_args(&["decdn:ab/", "--dry-run", "--open-pool"]).open_pool);
+    assert!(get_args(&["decdn:ab/", "--dry-run", "--fetch-manifest", "--open-pool"]).open_pool);
     assert!(!get_args(&["decdn:ab/", "--dry-run"]).open_pool);
 }
 
-/// `--open-pool` takes effect only on a dry run's manifest fetch, so clap
-/// refuses it without `--dry-run`.
+/// `--fetch-manifest` takes effect only on a dry run, and `--open-pool` only
+/// on its manifest fetch, so clap refuses each without the flag it needs. A
+/// capability opens no pool, so clap refuses `--open-pool` beside one.
 #[test]
-fn open_pool_requires_a_dry_run() {
-    let err = decdn_common::cli::Cli::try_parse_from(["decdn", "get", "decdn:ab/", "--open-pool"])
-        .unwrap_err();
-    assert_eq!(
-        err.kind(),
-        clap::error::ErrorKind::MissingRequiredArgument,
-        "{err}"
-    );
+fn the_manifest_fetch_flags_need_a_dry_run() {
+    let parse = |extra: &[&str]| {
+        decdn_common::cli::Cli::try_parse_from(
+            ["decdn", "get", "decdn:ab/"].iter().chain(extra).copied(),
+        )
+    };
+    for extra in [
+        &["--open-pool"][..],
+        &["--fetch-manifest"],
+        &["--dry-run", "--open-pool"],
+    ] {
+        let err = parse(extra).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{extra:?}: {err}"
+        );
+    }
+    for capability in [&["--capability", "x"][..], &["--capability-file", "x"]] {
+        let argv = [
+            &["--dry-run", "--fetch-manifest", "--open-pool"][..],
+            capability,
+        ]
+        .concat();
+        let err = parse(&argv).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{argv:?}: {err}"
+        );
+    }
+    assert!(parse(&["--dry-run", "--fetch-manifest", "--open-pool"]).is_ok());
 }
 
 const HEX: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
@@ -523,7 +578,8 @@ async fn a_dry_run_reads_its_manifest_from_the_cache() {
     let args = get_args(&[&good, "-o", out_arg, "--dry-run"]);
     let (manifest, host) = dry_run_manifest(&args, out, &uri(&good), None)
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the cache serves the manifest");
     assert!(manifest.entries.is_empty());
     assert!(host.is_none(), "a cached manifest opens no host");
 
@@ -534,5 +590,23 @@ async fn a_dry_run_reads_its_manifest_from_the_cache() {
     let Err(err) = dry_run_manifest(&args, out, &corrupt, None).await else {
         panic!("a cache that does not verify fails the dry run");
     };
-    assert!(!format!("{err:#}").is_empty());
+    assert!(
+        format!("{err:#}").contains("does not hash to the bundle"),
+        "{err:#}"
+    );
+}
+
+/// With no cached manifest and no `--fetch-manifest`, the dry run fetches
+/// nothing: no host opens, so no keystore, payment or transaction.
+#[tokio::test]
+async fn an_uncached_dry_run_fetches_only_under_the_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path();
+    let target = format!("decdn:{HEX}/");
+    let args = get_args(&[&target, "-o", out.to_str().unwrap(), "--dry-run"]);
+    let fetched = dry_run_manifest(&args, out, &uri(&target), None)
+        .await
+        .unwrap();
+    assert!(fetched.is_none(), "no manifest without --fetch-manifest");
+    assert!(!BundleManifest::cache_path(out, uri(&target).hash).exists());
 }

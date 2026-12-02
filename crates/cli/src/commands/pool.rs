@@ -567,8 +567,9 @@ impl LocalBookkeeping<'_> {
         eprintln!(
             "warning: pool {pool_id} {verb} on-chain, but the daemon's row in {} was NOT \
              cleared — `decdn pool` writes only the client store, and a running decdn-node holds \
-             its own exclusively. Run `decdn pool list`: if that pool is listed, the daemon is \
-             still using it — restart decdn-node so its bootstrap reconciles against the chain.",
+             its own exclusively. Run `decdn pool list` with this command's `--config` or \
+             `--data-dir`: if that pool is listed, the daemon is still using it — restart \
+             decdn-node so its bootstrap reconciles against the chain.",
             buyer_db.display()
         );
     }
@@ -1895,7 +1896,7 @@ impl OwnerVerdict {
     }
 }
 
-/// `decdn pool list` / `status`: read-only dump of the tracked buyer pools and
+/// `decdn pool list`: read-only dump of the tracked buyer pools and
 /// their per-lane voucher watermark.
 ///
 /// Names the store it read, always. There are two, in the same directory and

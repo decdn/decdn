@@ -83,9 +83,12 @@ impl LoopbackPort {
     /// 3. `observability.<config_key>` from the TOML config file, loaded by
     ///    [`chain_ctx::load_config`] — either the caller's explicit path or
     ///    the default `~/.decdn/node.toml`. An explicit path that doesn't
-    ///    exist is an error; a missing default path falls through. A `0` port
-    ///    in the file is an operator opt-out and errors here rather than
-    ///    silently probing the default.
+    ///    exist is an error; a missing default path falls through. The whole
+    ///    file is read strictly, so an unknown key, a wrong type or an unset
+    ///    `${VAR}` anywhere in it is an error too; the error names the flag
+    ///    and the env var that skip the file. A `0` port in the file is an
+    ///    operator opt-out and errors here rather than silently probing the
+    ///    default.
     /// 4. The default port on `127.0.0.1`.
     ///
     /// The host is always `127.0.0.1`: the daemon can bind `0.0.0.0` / `::`,
@@ -102,7 +105,13 @@ impl LoopbackPort {
         if let Some(url) = self.url_from_env(std::env::var(self.env).ok())? {
             return Ok(url);
         }
-        let loaded = chain_ctx::load_config(config_path)?;
+        let loaded = chain_ctx::load_config(config_path).with_context(|| {
+            format!(
+                "read observability.{} from the config; pass {} or set {} to skip the \
+                 config file",
+                self.config_key, self.flag, self.env
+            )
+        })?;
         let port = self.port_from_config(&loaded)?.unwrap_or(self.default);
         Ok(format!("http://127.0.0.1:{port}"))
     }

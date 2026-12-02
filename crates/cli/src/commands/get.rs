@@ -60,8 +60,9 @@ pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<(
     if args.dry_run && uri.target == UriTarget::Blob {
         return super::price::dry_run_blob(args, &dest.path, &uri, config_path).await;
     }
-    // A dry run pays nothing and writes nothing: no receipt either way, and a
-    // file at `--receipt` stays as it is.
+    // A dry run writes no receipt, and a file at `--receipt` stays as it is.
+    // Its only payment is a `--fetch-manifest` manifest fetch, which no
+    // receipt records.
     let receipt = args.receipt.as_deref().filter(|_| !args.dry_run);
     if let Some(path) = receipt {
         super::receipt::check_receipt_path(path)?;
@@ -299,6 +300,7 @@ fn bundle_flags_given(args: &GetArgs) -> Vec<&'static str> {
         (args.max_lane_streams.is_some(), "--max-lane-streams"),
         (args.overwrite, "--overwrite"),
         (args.dry_run, "--dry-run"),
+        (args.fetch_manifest, "--fetch-manifest"),
         (args.open_pool, "--open-pool"),
         (args.json, "--json"),
     ] {
