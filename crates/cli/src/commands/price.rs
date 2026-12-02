@@ -1,11 +1,10 @@
-//! `decdn quote <URI>` (#2600): what a pull of a `decdn:` URI costs, from the
-//! rates the nodes sign, before any paid byte.
+//! What a pull of a `decdn:` URI costs, from the rates the nodes sign, before
+//! any paid byte: the quote `decdn get --dry-run` prints (#2600).
 //!
-//! The command plans what a `decdn get` of the URI downloads, unlocks the
-//! keystore and names the pool as `decdn get` does, runs one round of
-//! voucher-less stream opens ([`decdn_client::quote::census`]) over every node
-//! the pull can draw from, cancels each stream once it has answered, and
-//! prints:
+//! A dry run plans what the pull downloads, unlocks the keystore and names
+//! the pool as `decdn get` does, runs one round of voucher-less stream opens
+//! ([`decdn_client::quote::census`]) over every node the pull can draw from,
+//! cancels each stream once it has answered, and prints:
 //!
 //! ```text
 //! bundle   29.00 GB in 4 entries
@@ -15,20 +14,20 @@
 //!
 //! A blob's size is the nearest holder's report. A bundle's size is its
 //! manifest's planned download for a fresh pull: a blob two paths name
-//! counts once, and a file already on disk still counts. The manifest comes from the output directory's cache, or from a
-//! small paid pull that caches it. That pull opens no pool unless
-//! `--open-pool` lets it.
+//! counts once, and a file already on disk still counts. The manifest comes
+//! from the output directory's cache, or from a small paid pull that caches
+//! it ([`dry_run_manifest`]). That pull opens no pool unless `--open-pool`
+//! lets it.
 //!
-//! `decdn get --dry-run` prints the same block for a blob, or for a bundle
-//! from a cached manifest (`dry_run_quote`), and `decdn get` prints a
-//! one-line estimate before it pulls (`estimate_line`).
+//! `decdn get --dry-run` prints the block for a blob ([`dry_run_blob`]) or a
+//! bundle ([`dry_run_quote`]), and `decdn get` prints a one-line estimate
+//! before it pulls ([`estimate_line`]).
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use alloy::primitives::U256;
-use anyhow::Context as _;
 use decdn_client::PoolOpenRefused;
 use decdn_client::bundle::{BundleManifest, PlannedBlob, planned_downloads};
 use decdn_client::quote::{
@@ -38,149 +37,72 @@ use decdn_client::quote::{
 use decdn_client::session::{PoolOpen, ProxyWarmingParams};
 use decdn_client::targets::ResolveConfigFault;
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_common::cli::{ClientFetchArgs, QuoteArgs};
+use decdn_common::cli::{ClientFetchArgs, GetArgs};
 
-use super::bundle_pull::{self, human_bytes};
+use super::bundle_pull;
+use super::bundle_pull::human_bytes;
 use super::fetch;
 use super::interrupt::UnreconciledEscrows;
 
-/// Run `decdn quote`: plan the pull `args.uri` names, open its nodes, and
-/// print the quote.
+/// The note a dry run prints before it fetches the manifest that `out` does
+/// not cache, with a small paid pull that `pays`.
+fn fetch_note(out: &Path, pays: &str) -> String {
+    format!(
+        "note: no cached manifest in {}; fetching it, a small paid pull {pays}",
+        out.display()
+    )
+}
+
+/// `decdn get --dry-run`'s manifest of the bundle `uri` names: the one cached
+/// in `out`, else a paid fetch that caches it there. A cache that does not
+/// verify or parse fails the dry run, as it fails the pull that would fetch
+/// the same content-addressed bytes. The fetch opens a pool only under
+/// `--open-pool`; without it, a buyer with no open pool gets
+/// [`open_refused`]'s error before any transaction. Returns the host the
+/// fetch opened, which the quote reuses, or `None` when the cache served the
+/// manifest.
 ///
 /// # Errors
 ///
-/// The URI does not parse, a flag combination is invalid, the chain
-/// coordinates or relays do not resolve, the keystore does not unlock, the
-/// manifest fetch fails, or no node answers an open.
-pub async fn quote(args: &QuoteArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
-    let uri: DecdnUri = args
-        .uri
-        .parse()
-        .with_context(|| format!("parse URI {:?}", args.uri))?;
-    // A file at the default `./<hash>` blocks the bundle's directory, as it
-    // does for `decdn get`: refuse before anything binds or pays.
-    if args.output.is_none() {
-        super::get::refuse_file_at_bundle_dir(&uri, &quote_out(args, &uri))?;
+/// The cache does not verify or parse, the host does not open, the keystore
+/// does not unlock, or the fetch fails.
+pub(crate) async fn dry_run_manifest(
+    args: &GetArgs,
+    out: &Path,
+    uri: &DecdnUri,
+    config_path: Option<&Path>,
+) -> anyhow::Result<(BundleManifest, Option<QuoteHost>)> {
+    if let Some(manifest) =
+        BundleManifest::cached(out, uri.hash).map_err(bundle_pull::not_a_manifest_hint)?
+    {
+        return Ok((manifest, None));
     }
-    let host = QuoteHost::open(&args.common, config_path).await?;
-    let result = quote_on(&host, args, &uri).await;
-    host.close().await;
-    let view = result?;
-    let mut stdout = std::io::stdout().lock();
-    if args.json {
-        writeln!(stdout, "{}", json_quote(&args.uri, &view))?;
+    let (open, pays) = if args.open_pool {
+        (PoolOpen::Allowed, "that opens a pool if you have none")
     } else {
-        write_quote(&mut stdout, &view)?;
-    }
-    Ok(())
-}
-
-/// The output directory of the `decdn get` that `args` prices: `-o`, or
-/// `get`'s default for `uri` ([`super::get::default_path`]).
-fn quote_out(args: &QuoteArgs, uri: &DecdnUri) -> PathBuf {
-    args.output
-        .clone()
-        .unwrap_or_else(|| super::get::default_path(uri))
-}
-
-/// The manifest of `uri` cached in `out`, or the note to print before a
-/// paid fetch of it, which a small paid pull `pays`. A cache that cannot be
-/// read is fetched over, as `get` does, and the note says why.
-fn cached_manifest(out: &Path, uri: &DecdnUri, pays: &str) -> Result<BundleManifest, String> {
-    let dir = out.display();
-    match BundleManifest::cached(out, uri.hash) {
-        Ok(Some(manifest)) => Ok(manifest),
-        Ok(None) => Err(format!(
-            "note: no cached manifest in {dir}; fetching it, a small paid pull {pays}"
-        )),
-        Err(e) => Err(format!(
-            "note: the cached manifest in {dir} is unusable: {e:#}; fetching it, a small paid \
-             pull {pays}"
-        )),
-    }
-}
-
-/// The warning for a quote without `-o` whose plan a `decdn get` without
-/// `-o` refuses: a landed path is hidden ([`bundle_pull::is_hidden`]). A
-/// whole bundle lands at its manifest paths, and an entry URI at the last
-/// segment of its path. `None` when no landed path is hidden.
-fn hidden_warning(uri: &DecdnUri, manifest: &BundleManifest) -> Option<String> {
-    let entry_name = super::get::default_entry_name(uri);
-    let landed: Vec<&str> = match &entry_name {
-        Some(name) => vec![name.as_str()],
-        None => manifest.entries.iter().map(|e| e.path.as_str()).collect(),
+        (PoolOpen::Refused, "from your open pool")
     };
-    let hidden: Vec<&str> = landed
-        .into_iter()
-        .filter(|p| bundle_pull::is_hidden(p))
-        .collect();
-    let named = bundle_pull::first_and_more(&hidden)?;
-    let remedy = match &entry_name {
-        Some(_) => "pass `-o <dir>` to `decdn get` to pull it, at its full manifest path \
-                    `<dir>/<path>`"
-            .to_owned(),
-        None => format!(
-            "pass `-o {}` to `decdn get` to pull it into the bundle's own directory, not \
-             `-o .` or your home directory",
-            super::get::default_path(uri).display()
-        ),
-    };
-    Some(format!(
-        "warning: a `decdn get` of this URI without `-o` refuses hidden path {named}; {remedy}"
-    ))
-}
-
-/// The plan of `uri` on `host`, priced. A bundle's manifest comes from the
-/// cache in the output directory (`args.output`, or `get`'s default,
-/// [`super::get::default_path`]), or from a paid fetch that caches it there.
-/// The fetch opens a pool only under `--open-pool`; without it, a buyer with
-/// no open pool gets [`open_refused`]'s error before any transaction. Without
-/// `-o`, a plan a default `decdn get` refuses gets a warning
-/// ([`hidden_warning`]).
-async fn quote_on(host: &QuoteHost, args: &QuoteArgs, uri: &DecdnUri) -> anyhow::Result<QuoteView> {
-    let out = quote_out(args, uri);
-    let plan = match uri.target {
-        UriTarget::Blob => Plan::Blob(uri.hash),
-        UriTarget::Bundle | UriTarget::BundleEntry(_) => {
-            let (open, pays) = if args.open_pool {
-                (PoolOpen::Allowed, "that opens a pool if you have none")
+    let host = QuoteHost::open(&args.common, config_path).await?;
+    eprintln!("{}", fetch_note(out, pays));
+    match host.fetch_manifest(&args.common, out, uri, open).await {
+        Ok(manifest) => Ok((manifest, Some(host))),
+        Err(err) => {
+            host.close().await;
+            let Some(refused) = PoolOpenRefused::find(&err).map(open_refused) else {
+                return Err(err);
+            };
+            // An escrow the fetch still holds keeps its note, which names
+            // the transaction to reconcile.
+            if err.downcast_ref::<UnreconciledEscrows>().is_some() {
+                Err(err.context(refused))
             } else {
-                (PoolOpen::Refused, "from your open pool")
-            };
-            let manifest = match cached_manifest(&out, uri, pays) {
-                Ok(manifest) => manifest,
-                Err(note) => {
-                    eprintln!("{note}");
-                    host.fetch_manifest(&args.common, &out, uri, open)
-                        .await
-                        .map_err(|err| {
-                            let Some(refused) = PoolOpenRefused::find(&err).map(open_refused)
-                            else {
-                                return err;
-                            };
-                            // An escrow the fetch still holds keeps its note,
-                            // which names the transaction to reconcile.
-                            if err.downcast_ref::<UnreconciledEscrows>().is_some() {
-                                err.context(refused)
-                            } else {
-                                anyhow::Error::msg(refused)
-                            }
-                        })?
-                }
-            };
-            if args.output.is_none()
-                && let Some(warning) = hidden_warning(uri, &manifest)
-            {
-                eprintln!("{warning}");
+                Err(anyhow::Error::msg(refused))
             }
-            Plan::of_target(&manifest, &uri.target)?
         }
-        _ => anyhow::bail!("unsupported URI target in {:?}", args.uri),
-    };
-    host.price(&args.common, &plan, uri.namespace).await
+    }
 }
 
-/// The error of a quote whose manifest fetch would open a pool without
+/// The error of a dry run whose manifest fetch would open a pool without
 /// `--open-pool`: what opening one costs, the flag that allows it, and
 /// `decdn pool open` to fund a pool first. The rerun keeps every other flag,
 /// since they choose the wallet, the chain and the deposit.
@@ -188,8 +110,8 @@ pub(crate) fn open_refused(refused: &PoolOpenRefused) -> String {
     format!(
         "no open pool pays for the manifest fetch, and opening one escrows the working deposit \
          ({} USDC) and pays gas for the openPool (and an approve when the allowance is short); \
-         this openPool and its approve were not sent. Rerun the same `decdn quote` command with \
-         `--open-pool` added to open it, or fund a pool first with \
+         this openPool and its approve were not sent. Rerun the same `decdn get --dry-run` \
+         command with `--open-pool` added to open it, or fund a pool first with \
          `decdn pool open --deposit-micro-usdc <amount>`",
         usdc_short(refused.deposit),
     )
@@ -781,8 +703,10 @@ pub(crate) fn print_estimate(
 }
 
 /// `decdn get --dry-run`'s quote of `plan`: the view, or the reason there
-/// is none, to print in its place. A dry run lists its plan with no chain
-/// configured, so a quote it cannot set up is a reason, not an error.
+/// is none, to print in its place. It prices on `host` when the dry run
+/// already opened one for its manifest fetch, else on a host of its own. A
+/// dry run lists a cached plan with no chain configured, so a quote it
+/// cannot set up is a reason, not an error.
 ///
 /// # Errors
 ///
@@ -798,16 +722,22 @@ pub(crate) async fn dry_run_quote(
     config_path: Option<&Path>,
     plan: &Plan,
     namespace: Option<u64>,
+    host: Option<&QuoteHost>,
 ) -> anyhow::Result<Result<QuoteView, String>> {
     common.validate()?;
     fetch::discovery_options(common)?;
-    let quoted = async {
-        let host = QuoteHost::open(common, config_path).await?;
-        let view = host.price(common, plan, namespace).await;
-        host.close().await;
-        view
-    }
-    .await;
+    let quoted = match host {
+        Some(host) => host.price(common, plan, namespace).await,
+        None => {
+            async {
+                let host = QuoteHost::open(common, config_path).await?;
+                let view = host.price(common, plan, namespace).await;
+                host.close().await;
+                view
+            }
+            .await
+        }
+    };
     match quoted {
         Ok(view) => Ok(Ok(view)),
         Err(e)
@@ -829,7 +759,7 @@ pub(crate) async fn dry_run_quote(
 /// Writing to stdout fails, or a fault [`dry_run_quote`] ends on. Any other
 /// quote failure prints a warning instead, and `quote_error` under `--json`.
 pub(crate) async fn dry_run_blob(
-    args: &decdn_common::cli::GetArgs,
+    args: &GetArgs,
     output: &Path,
     uri: &DecdnUri,
     config_path: Option<&Path>,
@@ -839,6 +769,7 @@ pub(crate) async fn dry_run_blob(
         config_path,
         &Plan::Blob(uri.hash),
         uri.namespace,
+        None,
     )
     .await?;
     let hash = blake3::Hash::from_bytes(uri.hash).to_hex();
@@ -865,12 +796,6 @@ pub(crate) async fn dry_run_blob(
         write_quote(&mut stdout, &view)?;
     }
     Ok(())
-}
-
-/// `arg` quoted for a POSIX shell: in single quotes, each `'` closed, escaped
-/// and reopened.
-pub(crate) fn shell_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
 /// A rate range in USDC per GB, one figure when both ends agree.

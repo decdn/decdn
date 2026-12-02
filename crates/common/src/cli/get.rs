@@ -39,7 +39,8 @@ pub const DEFAULT_MAX_LANE_STREAMS: u16 = 4;
 #[derive(Args, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent CLI flags (--overwrite/--dry-run/--json/--select), not a state machine"
+    reason = "independent CLI flags (--overwrite/--dry-run/--open-pool/--json/--select), not a \
+              state machine"
 )]
 pub struct GetArgs {
     /// The `decdn:` URI to pull: `decdn:<hash>[/<path>][?ns=<id>]`.
@@ -140,18 +141,40 @@ pub struct GetArgs {
     #[arg(long)]
     pub overwrite: bool,
 
-    /// Print what the run would pull and its price, then exit. Nothing is
-    /// paid and no transaction is sent. The price comes from `decdn quote`:
-    /// it unlocks the keystore and names the pool as a pull does, opens one
-    /// stream to each node and cancels it before any voucher, and reads the
-    /// node registry when the peer store cannot supply it. For a
-    /// bundle, the plan lists the entries (paths + sizes, after the entry
-    /// filters; files already present are still listed) and the price only
-    /// when an earlier pull or `decdn quote` into the same output directory
-    /// cached the bundle manifest; otherwise it names the `decdn quote`
-    /// command to run.
+    /// Print what the run would pull and its price, then exit. The price
+    /// comes from the rates the nodes sign: the dry run unlocks the keystore
+    /// and names the pool as a pull does, opens one stream to every node a
+    /// pull can draw from and cancels it before any voucher, and reads the
+    /// node registry when the peer store cannot supply it. It prints the
+    /// size, the nodes that hold the content and their rates, the
+    /// `--max-rate-per-mb` ceiling, and the cost of a fresh pull (files
+    /// already on disk still count): on the cheapest node, on the most
+    /// expensive, and the likely cost over the nodes the pull would use.
+    ///
+    /// For a bundle, the plan lists the entries (paths + sizes, after the
+    /// entry filters; files already present are still listed). The manifest
+    /// comes from the output directory's cache, which an earlier pull or dry
+    /// run left there. With no cached manifest, the dry run fetches it with a
+    /// small paid pull from your open pool and caches it for the pull that
+    /// follows. That manifest fetch is the only payment a dry run makes: it
+    /// sends no other voucher, and it opens no pool unless `--open-pool` is
+    /// given. An open pool of your own still gets a `topUp` back to the
+    /// working deposit when it runs low or a node refuses it for funds, which
+    /// escrows USDC and pays gas.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// With `--dry-run`, and no open pool, let the bundle manifest fetch
+    /// open one. Opening escrows the working deposit
+    /// (`--working-deposit-micro-usdc` or
+    /// `blockchain.buyer_working_deposit_micro_usdc`, 10 USDC by default) and
+    /// pays gas for the `openPool`, and for an approve when the allowance is
+    /// short. Without the flag, a dry run that must fetch a manifest and has
+    /// no open pool stops before either. `decdn pool open` is the other way to
+    /// fund a pool first. The flag has no effect with a capability
+    /// (`--capability` or `--capability-file`), which opens no pool.
+    #[arg(long, requires = "dry_run")]
+    pub open_pool: bool,
 
     /// Emit one line of JSON instead of human-readable output: the run's
     /// summary for a bundle, or the plan with its quote under `--dry-run`.

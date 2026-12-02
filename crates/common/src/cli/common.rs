@@ -83,7 +83,7 @@ pub struct CommonChainArgs {
 }
 
 /// The governance-chain coordinates of a command that reads both the
-/// governance chain and a payment chain (`get`, `gateway`, `quote`,
+/// governance chain and a payment chain (`get`, `gateway`,
 /// `node receive-sweeps`). Each overrides its `[blockchain]` key.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct GovernanceChainArgs {

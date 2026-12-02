@@ -36,7 +36,7 @@ use super::civil_time::{format_rfc3339, parse_rfc3339};
 use super::node::earnings_chain::{
     block_at_or_after, bounded, print_retry, scan_failed, scan_span,
 };
-use super::quote::usdc_short;
+use super::price::usdc_short;
 use crate::known_chains;
 
 /// How far before a receipt's start `settle` begins its scan by default, for

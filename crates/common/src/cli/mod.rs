@@ -18,7 +18,6 @@ pub mod origin;
 pub mod pool;
 pub mod probe;
 pub mod publish;
-pub mod quote;
 pub mod receipt;
 pub mod run;
 pub mod self_update;
@@ -52,7 +51,6 @@ pub use publish::{
     AssignArgs, NamespaceArgs, NamespaceCommand, NamespaceCreateArgs, PointArgs, PublishArgs,
     PublishChainArgs, PublishCommand, RevokeArgs, VetArgs,
 };
-pub use quote::QuoteArgs;
 pub use receipt::{ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyArgs};
 pub use run::RunArgs;
 pub use self_update::SelfUpdateArgs;
@@ -133,9 +131,6 @@ pub enum Command {
     /// (`decdn:<hash>/`), or one bundle entry (`decdn:<hash>/<path>`), over the
     /// paid `cdn/client/v1` path, paying per-MB from a `PaymentPool`.
     Get(Box<GetArgs>),
-    /// Price a pull of what a `decdn:` URI names from the rates the nodes
-    /// sign in their answers to stream opens, before any paid byte.
-    Quote(Box<QuoteArgs>),
     /// Check a pull receipt `decdn get --receipt` wrote (`verify`), or add the
     /// on-chain redemptions that settle it (`settle`).
     Receipt(ReceiptArgs),

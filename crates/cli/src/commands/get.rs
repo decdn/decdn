@@ -5,7 +5,7 @@
 //! flags against the URI's target, and runs the route for that target:
 //!
 //! - `decdn:<hash>` runs the blob fetch, `fetch::fetch`. With `--dry-run` it
-//!   prints the blob's quote instead (`quote::dry_run_blob`).
+//!   prints the blob's quote instead (`price::dry_run_blob`).
 //! - `decdn:<hash>/` runs the bundle pull, `bundle_pull::bundle_pull`, over
 //!   every entry.
 //! - `decdn:<hash>/<path>` runs the bundle pull for exactly that entry. With
@@ -58,7 +58,7 @@ pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<(
         eprintln!("Downloading to {}", shown.display());
     }
     if args.dry_run && uri.target == UriTarget::Blob {
-        return super::quote::dry_run_blob(args, &dest.path, &uri, config_path).await;
+        return super::price::dry_run_blob(args, &dest.path, &uri, config_path).await;
     }
     // A dry run pays nothing and writes nothing: no receipt either way, and a
     // file at `--receipt` stays as it is.
@@ -126,7 +126,7 @@ fn resume_dir(args: &GetArgs) -> Option<PathBuf> {
 /// The path a `decdn get` of `uri` without `-o` writes to: `./<hash>` for
 /// a blob (the file) and for a whole bundle (its own directory), and `.` for
 /// an entry (the directory its file lands in, at its name). A bundle's
-/// manifest cache and resume state live in this directory, so `decdn quote`
+/// manifest cache and resume state live in this directory, so a dry run
 /// reads and caches a manifest at the same default.
 pub(crate) fn default_path(uri: &DecdnUri) -> PathBuf {
     match &uri.target {
@@ -299,6 +299,7 @@ fn bundle_flags_given(args: &GetArgs) -> Vec<&'static str> {
         (args.max_lane_streams.is_some(), "--max-lane-streams"),
         (args.overwrite, "--overwrite"),
         (args.dry_run, "--dry-run"),
+        (args.open_pool, "--open-pool"),
         (args.json, "--json"),
     ] {
         if set {

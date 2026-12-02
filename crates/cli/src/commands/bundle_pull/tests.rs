@@ -563,17 +563,19 @@ async fn dry_run_reads_a_cached_manifest() {
     }
 }
 
-/// A dry run with no cached manifest has no entries to list, and still
-/// finishes with no endpoint, chain, or keystore.
+/// A dry run with no cached manifest fetches it, a paid pull that needs the
+/// chain: with none configured it fails at chain resolution, before any
+/// keystore, payment or cache write.
 #[tokio::test]
-async fn dry_run_has_no_manifest_for_an_uncached_hash() {
+async fn dry_run_of_an_uncached_hash_needs_the_chain() {
     let tmp = tempfile::tempdir().expect("tmp");
     let out = tmp.path().to_str().expect("utf-8 tmp path");
+    let hash = [0xab; 32];
     let (args, uri) = get_args(
         &format!("decdn:{}/", "ab".repeat(32)),
         &["-o", out, "--dry-run"],
     );
-    super::bundle_pull(
+    let err = super::bundle_pull(
         &args,
         &Destination::of(&args, &uri),
         &uri,
@@ -581,7 +583,9 @@ async fn dry_run_has_no_manifest_for_an_uncached_hash() {
         (&Arc::new(ReceiptEvidence::new()), None),
     )
     .await
-    .unwrap();
+    .expect_err("an uncached manifest needs a chain to pay for its fetch");
+    assert!(format!("{err:#}").contains("rpc_url not set"), "{err:#}");
+    assert!(!BundleManifest::cache_path(tmp.path(), hash).exists());
 }
 
 /// The full dry run reads the cached manifest: a cached blob that hashes to
@@ -1204,8 +1208,9 @@ async fn a_hidden_path_is_refused_before_a_foreign_file() {
 
 /// A file at a whole bundle's default `./<hash>` blocks its directory: a
 /// default pull, dry or live, is refused before any network call, naming
-/// the file. A live run here has no chain to pay on, so reaching the
-/// refusal proves it comes first. With `-o`, the check does not run.
+/// the file. Neither run here has a chain to pay on, so reaching the refusal
+/// proves it comes first. With `-o`, the check does not run, and the dry run
+/// goes on to its manifest fetch, which stops at chain resolution.
 #[tokio::test]
 async fn a_file_at_the_default_bundle_directory_is_refused_before_the_network() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1229,9 +1234,12 @@ async fn a_file_at_the_default_bundle_directory_is_refused_before_the_network() 
         &format!("decdn:{hex}/"),
         &["--dry-run", "-o", out.to_str().unwrap()],
     );
-    dry_run_into(&args, &Destination::of(&args, &parsed), &parsed)
+    let err = dry_run_into(&args, &Destination::of(&args, &parsed), &parsed)
         .await
-        .unwrap();
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("is not a directory"), "{msg}");
+    assert!(msg.contains("rpc_url not set"), "{msg}");
 }
 
 /// Write the skip-cache record a pull of `decdn:<bundle_hex>/<manifest_path>`

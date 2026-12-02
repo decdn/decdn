@@ -158,7 +158,7 @@ impl ResolvedChain {
     /// opens no pool, so it adopts none either. A self-owned one adopts the
     /// wallet's live pool only when neither the data dir nor the keystore
     /// belongs to a node ([`chain_adoption_for_buy`]), and opens a pool when
-    /// it has none; `decdn quote` narrows that ([`PoolOpen::Refused`]).
+    /// it has none; `decdn get --dry-run` narrows that ([`PoolOpen::Refused`]).
     ///
     /// # Errors
     ///
@@ -1560,7 +1560,7 @@ pub(crate) async fn fetch_on(
                 // its size; an unencodable size prints no estimate.
                 let size = claim.total_bytes.get();
                 if let Ok(wire) = decdn_client::quote::wire_bytes(size) {
-                    super::quote::print_estimate((size, wire), hints, common);
+                    super::price::print_estimate((size, wire), hints, common);
                 }
             }
             let total_bytes = claim.total_bytes;

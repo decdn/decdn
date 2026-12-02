@@ -43,8 +43,8 @@ use super::fetch;
 use super::get::Destination;
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
 use super::manifest::build_glob_set;
+use super::price;
 use super::pull_progress::{self, PullProgress};
-use super::quote;
 
 /// A manifest cut down to the entries this run pulls, and how many entries
 /// the `--include`/`--exclude` filter and the `--select` editor dropped.
@@ -1066,9 +1066,9 @@ async fn open_puller(
 /// The manifest of the bundle `uri` names, read from `out`'s manifest cache
 /// or fetched and cached there: a paid pull from the caller's pool, which it
 /// tops up as `decdn get` does, and opens only under `open`
-/// ([`decdn_client::PoolOpenRefused`] when it may not). `decdn quote` calls it
-/// for a bundle with no cached manifest, paid as `buyer`. A Ctrl-C ends the fetch
-/// [`Interrupted`].
+/// ([`decdn_client::PoolOpenRefused`] when it may not). `decdn get --dry-run`
+/// calls it for a bundle with no cached manifest, paid as `buyer`. A Ctrl-C
+/// ends the fetch [`Interrupted`].
 pub(crate) async fn fetch_manifest_paid(
     common: &ClientFetchArgs,
     out: &Path,
@@ -1192,7 +1192,7 @@ fn print_estimate(puller: &BundlePuller, manifest: &BundleManifest, common: &Cli
                     wire.saturating_add(b.wire),
                 )
             });
-    quote::print_estimate((download, wire), &puller.rate_hints(), common);
+    price::print_estimate((download, wire), &puller.rate_hints(), common);
 }
 
 /// `fetch`'s result, or [`Interrupted`] when the first Ctrl-C arrives first.
@@ -1450,7 +1450,7 @@ fn report_nothing_to_fetch(reason: NothingReason) {
 /// the trailing `/` asked for a bundle, and dropping it fetches the raw blob.
 /// A malformed manifest gets no such hint: its raw blob is the same manifest
 /// bytes. Every other error passes through unchanged.
-fn not_a_manifest_hint(err: anyhow::Error) -> anyhow::Error {
+pub(crate) fn not_a_manifest_hint(err: anyhow::Error) -> anyhow::Error {
     if chain_has::<NotAManifest>(&err) {
         err.context(
             "the URI's trailing `/` names a bundle, but this blob is not a bundle manifest; \
@@ -1480,73 +1480,65 @@ fn json_plan(out: &str, entries: &[ManifestEntry]) -> serde_json::Value {
     })
 }
 
-/// Print the would-fetch plan and its quote, and exit. Nothing is paid and no
-/// transaction is sent. The quote unlocks the keystore and names the pool as
-/// a pull does, reads the node registry when the peer store cannot supply
-/// it, and sends one round of voucher-less opens, each cancelled once it has
-/// answered, whose samples it records in the peer store. The plan lists the
-/// entries of the bundle's manifest as cached in the output root by an
-/// earlier pull or `decdn quote`. The cache is read even under `--overwrite`,
-/// which makes a real pull fetch the manifest again: the cache is
-/// content-addressed, so its bytes are exactly what that fetch returns. The
-/// entry selection `filter` applies to those entries, so the plan is the
+/// Print the would-fetch plan and its quote, and exit. The quote unlocks the
+/// keystore and names the pool as a pull does, reads the node registry when
+/// the peer store cannot supply it, and sends one round of voucher-less
+/// opens, each cancelled once it has answered, whose samples it records in
+/// the peer store. The plan lists the entries of the bundle's manifest as
+/// cached in the output root by an earlier pull or dry run. With no usable
+/// cache, the dry run fetches the manifest with a small paid pull from the
+/// caller's open pool and caches it there; that fetch is the only payment a
+/// dry run makes, and it opens a pool only under `--open-pool`
+/// ([`price::dry_run_manifest`]). The cache is read even under
+/// `--overwrite`, which makes a real pull fetch the manifest again: the cache
+/// is content-addressed, so its bytes are exactly what that fetch returns.
+/// The entry selection `filter` applies to those entries, so the plan is the
 /// entry set a real run starts from and the unmatched-pattern warnings are
 /// the ones it prints. A real run then skips files already present in the
-/// output root (unless `--overwrite`); the dry run does not, and its quote prices a fresh pull. It does refuse a
-/// hidden entry path into a default destination ([`refuse_hidden`]) and a
-/// default destination that holds a file the pull may replace
-/// ([`refuse_foreign`]), as a real run does. A bundle with no cached manifest
-/// reports only the bundle and the output root, with `entries: null` and
-/// `quote: null` under `--json`, since the quote needs the manifest's sizes.
-/// A quote that fails prints a warning, and `quote: null` with its
+/// output root (unless `--overwrite`); the dry run does not, and its quote
+/// prices a fresh pull. It does refuse a hidden entry path into a default
+/// destination ([`refuse_hidden`]) and a default destination that holds a
+/// file the pull may replace ([`refuse_foreign`]), as a real run does. A
+/// quote that fails prints a warning, and `quote: null` with its
 /// `quote_error` under `--json`, except a fault the real run fails on too (an
 /// invalid or malformed `--node-id`/`--provider-address`, or answer
 /// signatures that do not recover to their operators), which fails the dry
-/// run ([`quote::dry_run_quote`]).
+/// run ([`price::dry_run_quote`]).
 async fn dry_run(
     args: &GetArgs,
     dest: &Destination,
     uri: &DecdnUri,
-    (filter, filters_given): (&EntryFilter, bool),
+    filters: (&EntryFilter, bool),
     config_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let output = dest.path.as_path();
-    let out = output.display();
-    let cached = BundleManifest::cached(output, uri.hash).map_err(not_a_manifest_hint)?;
-    let Some(mut manifest) = cached else {
-        let h = blake3::Hash::from_bytes(uri.hash).to_hex();
-        if args.json {
-            let plan = serde_json::json!({
-                "output": out.to_string(),
-                "hash": h.as_str(),
-                "count": null,
-                "entries": null,
-                "quote": null,
-                "quote_error": "no cached manifest",
-            });
-            println!("{plan}");
-            return Ok(());
-        }
-        let filter_note = if filters_given {
-            "; the include/exclude patterns are matched against them then"
-        } else {
-            ""
-        };
-        println!(
-            "--dry-run: would fetch bundle {h} then its entries into {out} \
-             (no cached manifest: entries are listed once a pull into this directory \
-             caches it{filter_note})"
-        );
-        let out_flag = args.output.as_ref().map_or_else(String::new, |o| {
-            format!(" -o {}", quote::shell_quote(&o.display().to_string()))
-        });
-        println!(
-            "run `decdn quote {}{out_flag}` to price it (a small paid pull from your open pool \
-             fetches the manifest; with no open pool, add `--open-pool` to open one)",
-            quote::shell_quote(&args.uri)
-        );
-        return Ok(());
-    };
+    let (manifest, host) =
+        price::dry_run_manifest(args, dest.path.as_path(), uri, config_path).await?;
+    let result = dry_run_plan(
+        args,
+        dest,
+        uri,
+        manifest,
+        filters,
+        (config_path, host.as_ref()),
+    )
+    .await;
+    if let Some(host) = host {
+        host.close().await;
+    }
+    result
+}
+
+/// [`dry_run`] once the manifest is in hand: filter, check and print the plan
+/// and its quote, priced on `host` when the manifest fetch opened one.
+async fn dry_run_plan(
+    args: &GetArgs,
+    dest: &Destination,
+    uri: &DecdnUri,
+    mut manifest: BundleManifest,
+    (filter, filters_given): (&EntryFilter, bool),
+    (config_path, host): (Option<&Path>, Option<&price::QuoteHost>),
+) -> anyhow::Result<()> {
+    let out = dest.path.display();
     let raw_empty = manifest.entries.is_empty();
     manifest.entries = filter.apply_and_warn(manifest.entries)?.0;
     refuse_hidden(dest, &manifest)?;
@@ -1554,16 +1546,15 @@ async fn dry_run(
     let quoted = if manifest.entries.is_empty() {
         None
     } else {
-        let plan = quote::Plan::of_target(&manifest, &uri.target)?;
-        Some(quote::dry_run_quote(&args.common, config_path, &plan, uri.namespace).await?)
+        let plan = price::Plan::of_target(&manifest, &uri.target)?;
+        Some(price::dry_run_quote(&args.common, config_path, &plan, uri.namespace, host).await?)
     };
     if let Some(Err(warning)) = &quoted {
         eprintln!("warning: {warning}");
     }
     if args.json {
         // The `--json` plan stays machine-readable — an empty set is
-        // `count: 0` with an empty `entries` array, no prose line. A bundle
-        // with no cached manifest gives `count`/`entries` of `null`.
+        // `count: 0` with an empty `entries` array, no prose line.
         let plan = json_plan(&out.to_string(), &manifest.entries);
         println!("{}", with_quote(plan, quoted.as_ref(), &args.uri));
         return Ok(());
@@ -1590,7 +1581,7 @@ async fn dry_run(
         }
         if let Some(view) = view {
             let mut stdout = std::io::stdout().lock();
-            quote::write_quote(&mut stdout, &view)?;
+            price::write_quote(&mut stdout, &view)?;
         }
     }
     Ok(())
@@ -1600,11 +1591,11 @@ async fn dry_run(
 /// the quote and `null`, or `null` and why there is no quote.
 fn with_quote(
     mut plan: serde_json::Value,
-    quoted: Option<&Result<quote::QuoteView, String>>,
+    quoted: Option<&Result<price::QuoteView, String>>,
     uri: &str,
 ) -> serde_json::Value {
     let (quoted, error) = match quoted {
-        Some(Ok(view)) => (Some(quote::json_quote(uri, view)), None),
+        Some(Ok(view)) => (Some(price::json_quote(uri, view)), None),
         Some(Err(error)) => (None, Some(error.clone())),
         None => (None, Some("nothing to fetch".to_owned())),
     };

@@ -403,13 +403,6 @@ fn amounts_show_two_significant_figures_at_least() {
     assert_eq!(usdc(2_994_999), "2.99");
 }
 
-/// A shell-quoted argument survives a single quote of its own.
-#[test]
-fn shell_quote_escapes_single_quotes() {
-    assert_eq!(shell_quote("decdn:ab/?ns=1"), "'decdn:ab/?ns=1'");
-    assert_eq!(shell_quote("it's"), r"'it'\''s'");
-}
-
 /// A dry run rejects flags the real run rejects before any quote set-up,
 /// with or without a chain configured: a dangling `--provider-address`, and
 /// a malformed `--node-id`.
@@ -420,16 +413,11 @@ async fn a_dry_run_quote_rejects_bad_pin_flags_first() {
     std::fs::write(&config, "").unwrap();
     let provider = "0x0000000000000000000000000000000000000001";
     let parse = |extra: &[&str]| {
-        let argv = ["decdn", "quote", "decdn:00"]
+        let argv = ["decdn:00", "--dry-run"]
             .into_iter()
-            .chain(extra.iter().copied());
-        match decdn_common::cli::Cli::try_parse_from(argv)
-            .unwrap()
-            .command
-        {
-            decdn_common::cli::Command::Quote(quote) => quote.common,
-            other => panic!("parsed {other:?}"),
-        }
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>();
+        get_args(&argv).common
     };
     for (extra, want) in [
         (
@@ -442,26 +430,26 @@ async fn a_dry_run_quote_rejects_bad_pin_flags_first() {
         ),
     ] {
         let common = parse(&extra);
-        let err = dry_run_quote(&common, Some(&config), &Plan::Blob([1; 32]), None)
+        let err = dry_run_quote(&common, Some(&config), &Plan::Blob([1; 32]), None, None)
             .await
             .expect_err("a bad pin flag fails the dry run");
         assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 }
 
-/// The `QuoteArgs` of `decdn quote <argv>`.
-fn quote_args(argv: &[&str]) -> QuoteArgs {
-    let argv = ["decdn", "quote"].into_iter().chain(argv.iter().copied());
+/// The `GetArgs` of `decdn get <argv>`.
+fn get_args(argv: &[&str]) -> GetArgs {
+    let argv = ["decdn", "get"].into_iter().chain(argv.iter().copied());
     match decdn_common::cli::Cli::try_parse_from(argv)
         .unwrap()
         .command
     {
-        decdn_common::cli::Command::Quote(quote) => *quote,
+        decdn_common::cli::Command::Get(get) => *get,
         other => panic!("parsed {other:?}"),
     }
 }
 
-/// #2675: a quote that would open a pool without `--open-pool` names what
+/// #2675: a dry run that would open a pool without `--open-pool` names what
 /// opening one costs, says the refused `openPool` and its approve were not
 /// sent (a `topUp` of the run may have sent an approve before it), and names both
 /// ways on: the same command with `--open-pool` added, and `decdn pool open`.
@@ -478,14 +466,27 @@ fn a_refused_open_names_the_cost_and_both_ways_on() {
         "escrows the working deposit (1.00 USDC)",
         "pays gas for the openPool (and an approve when the allowance is short)",
         "this openPool and its approve were not sent",
-        "Rerun the same `decdn quote` command with `--open-pool` added",
+        "Rerun the same `decdn get --dry-run` command with `--open-pool` added",
         "`decdn pool open --deposit-micro-usdc <amount>`",
     ] {
         assert!(msg.contains(part), "{part:?} missing from: {msg}");
     }
-    assert!(!msg.contains("decdn quote '"), "{msg}");
-    assert!(quote_args(&["decdn:ab/", "--open-pool"]).open_pool);
-    assert!(!quote_args(&["decdn:ab/"]).open_pool);
+    assert!(!msg.contains("decdn get '"), "{msg}");
+    assert!(get_args(&["decdn:ab/", "--dry-run", "--open-pool"]).open_pool);
+    assert!(!get_args(&["decdn:ab/", "--dry-run"]).open_pool);
+}
+
+/// `--open-pool` takes effect only on a dry run's manifest fetch, so clap
+/// refuses it without `--dry-run`.
+#[test]
+fn open_pool_requires_a_dry_run() {
+    let err = decdn_common::cli::Cli::try_parse_from(["decdn", "get", "decdn:ab/", "--open-pool"])
+        .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument,
+        "{err}"
+    );
 }
 
 const HEX: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
@@ -494,98 +495,44 @@ fn uri(s: &str) -> DecdnUri {
     s.parse().unwrap()
 }
 
-/// A quote reads and caches a bundle's manifest where the `decdn get` it
-/// prices does: `-o` when given, and otherwise `get`'s default — the whole
-/// bundle's own `./<hash>` directory, and `.` for one entry.
+/// The note before a paid manifest fetch names the directory with no cached
+/// manifest and who pays.
 #[test]
-fn the_quote_directory_is_the_gets() {
-    let bundle = format!("decdn:{HEX}/");
-    let entry = format!("decdn:{HEX}/models/a.bin");
+fn the_fetch_note_names_the_directory_and_the_payer() {
+    let note = fetch_note(Path::new("/out"), "from your open pool");
     assert_eq!(
-        quote_out(&quote_args(&[&bundle]), &uri(&bundle)),
-        PathBuf::from(format!("./{HEX}"))
+        note,
+        "note: no cached manifest in /out; fetching it, a small paid pull from your open pool"
     );
-    assert_eq!(
-        quote_out(&quote_args(&[&entry]), &uri(&entry)),
-        PathBuf::from(".")
-    );
-    for target in [&bundle, &entry] {
-        assert_eq!(
-            quote_out(&quote_args(&[target, "-o", "dir"]), &uri(target)),
-            PathBuf::from("dir"),
-            "{target}"
-        );
-    }
 }
 
-/// The note before a paid manifest fetch says why there is no manifest to
-/// use: none is cached, or the cached one is unusable, with the reason.
-#[test]
-fn the_fetch_note_tells_a_missing_cache_from_an_unusable_one() {
+/// A cached manifest serves the dry run with no host and no payment; a cache
+/// that does not verify fails it, before any host opens.
+#[tokio::test]
+async fn a_dry_run_reads_its_manifest_from_the_cache() {
     let tmp = tempfile::tempdir().unwrap();
     let out = tmp.path();
-    let parsed = uri(&format!("decdn:{HEX}/"));
-    let note = cached_manifest(out, &parsed, "from your open pool").unwrap_err();
-    assert!(note.contains("no cached manifest in"), "{note}");
-    assert!(
-        note.ends_with("a small paid pull from your open pool"),
-        "{note}"
-    );
-
-    let path = BundleManifest::cache_path(out, parsed.hash);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"not this manifest").unwrap();
-    let note = cached_manifest(out, &parsed, "from your open pool").unwrap_err();
-    assert!(
-        note.contains(&format!(
-            "the cached manifest in {} is unusable: ",
-            out.display()
-        )),
-        "{note}"
-    );
-    assert!(!note.contains("no cached manifest"), "{note}");
-    assert!(note.contains("fetching it"), "{note}");
+    let out_arg = out.to_str().unwrap();
 
     let bytes = br#"{"version":1,"entries":[]}"#;
     let hash = *blake3::hash(bytes).as_bytes();
     let path = BundleManifest::cache_path(out, hash);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, bytes).unwrap();
-    let good = uri(&format!(
-        "decdn:{}/",
-        blake3::Hash::from_bytes(hash).to_hex()
-    ));
-    assert!(cached_manifest(out, &good, "x").is_ok());
-}
+    let good = format!("decdn:{}/", blake3::Hash::from_bytes(hash).to_hex());
+    let args = get_args(&[&good, "-o", out_arg, "--dry-run"]);
+    let (manifest, host) = dry_run_manifest(&args, out, &uri(&good), None)
+        .await
+        .unwrap();
+    assert!(manifest.entries.is_empty());
+    assert!(host.is_none(), "a cached manifest opens no host");
 
-/// Without `-o`, a quote whose plan holds a hidden landed path warns that a
-/// default `decdn get` refuses it, and names the `-o` that pulls it: the
-/// bundle's own directory for a whole bundle. An entry URI is checked at its
-/// landing name, the last segment of its path, alone.
-#[test]
-fn a_hidden_landed_path_warns_that_a_default_get_refuses_it() {
-    let manifest = BundleManifest::new(
-        [0xab; 32],
-        vec![
-            entry("model.bin", 1, Some(3)),
-            entry("a/.git/config", 2, Some(3)),
-            entry(".env", 3, Some(3)),
-        ],
-    );
-    let bundle = uri(&format!("decdn:{HEX}/"));
-    let warning = hidden_warning(&bundle, &manifest).unwrap();
-    assert!(
-        warning.contains(r#""a/.git/config" (and 1 more)"#),
-        "{warning}"
-    );
-    assert!(warning.contains(&format!("`-o ./{HEX}`")), "{warning}");
-
-    let clean = BundleManifest::new([0xab; 32], vec![entry("model.bin", 1, Some(3))]);
-    assert_eq!(hidden_warning(&bundle, &clean), None);
-
-    let hidden_entry = uri(&format!("decdn:{HEX}/conf/.env"));
-    let warning = hidden_warning(&hidden_entry, &manifest).unwrap();
-    assert!(warning.contains(r#"".env""#), "{warning}");
-    assert!(warning.contains("`<dir>/<path>`"), "{warning}");
-    let plain_name = uri(&format!("decdn:{HEX}/.conf/env.toml"));
-    assert_eq!(hidden_warning(&plain_name, &manifest), None);
+    let corrupt = uri(&format!("decdn:{HEX}/"));
+    let path = BundleManifest::cache_path(out, corrupt.hash);
+    std::fs::write(&path, b"not this manifest").unwrap();
+    let args = get_args(&[&format!("decdn:{HEX}/"), "-o", out_arg, "--dry-run"]);
+    let Err(err) = dry_run_manifest(&args, out, &corrupt, None).await else {
+        panic!("a cache that does not verify fails the dry run");
+    };
+    assert!(!format!("{err:#}").is_empty());
 }
