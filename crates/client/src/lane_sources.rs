@@ -1107,20 +1107,26 @@ where
     /// A fault whose cause blames the source stamps a failure in its
     /// peer-store record. This side's own faults, policy refusals and a
     /// source's load refusals stamp nothing.
-    fn on_outcome(&self, holder: &Holder, outcome: crate::source_set::LaneOutcome<'_>) {
+    fn on_outcome(
+        &self,
+        holder: &Holder,
+        outcome: crate::source_set::LaneOutcome<'_>,
+    ) -> crate::source_set::OutcomeAction {
+        let keep = crate::source_set::OutcomeAction::Keep;
         let crate::source_set::LaneOutcome::Failed { verdict, .. } = outcome else {
-            return;
+            return keep;
         };
         if verdict.fault != crate::Fault::Source || !verdict.cause.blames_source() {
-            return;
+            return keep;
         }
         let Some(node_id) = self.lock_nodes().get(&holder.provider).map(|n| n.node_id) else {
-            return;
+            return keep;
         };
         self.file(PeerEvent::Failure {
             node_id,
             at_secs: now_secs(),
         });
+        keep
     }
 }
 

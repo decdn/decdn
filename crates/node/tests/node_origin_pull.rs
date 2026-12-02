@@ -4880,7 +4880,7 @@ async fn node_origin_a_wedged_provider_is_skipped_for_other_hashes() -> Result<(
 /// assertion against `classify_pull_failure`'s ladder alone would pass with the bug restored,
 /// because the classifier was never the thing that was broken. The counter that proves the
 /// remedy ran is `node_pull_pool_wedged_total` — reachable only if the code survived the
-/// receive loop AND `pull_verdict` unwrapped it back out of the refusal.
+/// receive loop AND the client's verdict unwrapped it back out of the refusal.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // multi-node fixture setup, like its siblings above
 async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remedy() -> Result<()> {
@@ -4949,7 +4949,7 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
     );
 
     // The remedy ran: this is reachable only if the receive loop kept the wire code AND
-    // `pull_verdict` routed it to `voucher_verdict` rather than leaving it a bare refusal.
+    // the client's verdict judged it by its voucher reason rather than as a bare refusal.
     // With the bug, it is `node_pull_refused_total` that ticks and this stays 0 — the
     // lane is left in the store to be handed back on every subsequent miss.
     assert_counter(&b_metrics, "node_pull_pool_wedged_total", 1)?;
@@ -14166,21 +14166,20 @@ async fn attack_b_dud_flood_is_bounded_and_vindication_works() -> Result<()> {
 }
 
 // ===========================================================================
-// #1506 — two-holder ranged assembly over the REAL paid path (`PeerRunSink`).
+// #1506 — two-holder assembly over the REAL paid path (`run_pull_leg`).
 //
-// Every other multi-holder test in the tree drives `node_origin::ranged_pull`'s
-// pure loop through the `FakeSink` (which scripts run outcomes and never opens a
-// lane). This one drives the PAID half: node S serve-misses a blob held only as
-// A:{block 0} + B:{block 1}, so `run_pull_leg`'s `PeerRunSink` opens a real
-// buyer lane to EACH holder in turn — voucher payment, settle/watermark
-// hand-off, and cross-run shared-pool solvency — the surface where shared-pool
-// accounting, per-run range clamping, and run cancel can go wrong (#1506). The blob is
+// The acquire loop's own multi-holder tests script their sources and never open
+// a paid lane. This one drives the PAID path: node S serve-misses a blob held only
+// as A:{block 0} + B:{block 1}, so `run_pull_leg` opens a real buyer lane to EACH
+// holder — voucher payment, settle/watermark hand-off, and shared-pool solvency
+// across lanes — the surface where shared-pool accounting, per-lane range
+// clamping, and cancel can go wrong (#1506). The blob is
 // two DISCOVERY-block-sized slices; the block size is overridden to 16 KiB
 // (`override_discovery_block_bytes_for_test`) so "two blocks" is a 32 KiB blob,
 // not the 128 MiB a real two-block blob would need — the whole point of the
 // test-support seam. Both holders hold the whole (tiny) blob but ADVERTISE
-// partial coverage, so the planner concentrates each block onto its sole coverer
-// and the two lanes run sequentially on one shared pool.
+// partial coverage, so the covered-only pull asks each holder only for its
+// block, one lane at a time on one shared pool.
 // ===========================================================================
 
 /// Two providers for `NodeOrigin`'s discovery: `(dht, operator)` for each of A
@@ -15800,10 +15799,6 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
         "the refused run must have been waited on, not dropped"
     );
     anyhow::ensure!(
-        counter_value(&s_metrics, "node_pull_backpressure_exhausted_total")? == 0,
-        "the refusal cleared inside the wait budget"
-    );
-    anyhow::ensure!(
         counter_value(&s_metrics, "node_pull_leg_no_progress_total")? == 0,
         "every leg of the retried assembly made progress (#2194)"
     );
@@ -15921,10 +15916,6 @@ async fn a_refusal_at_admission_of_the_adopted_stream_is_backpressure() -> Resul
     anyhow::ensure!(
         counter_value(&s_metrics, "node_pull_backpressure_backoffs_total")? >= 1,
         "the refusal at admission must be waited on as backpressure"
-    );
-    anyhow::ensure!(
-        counter_value(&s_metrics, "node_pull_backpressure_exhausted_total")? == 0,
-        "the refusal cleared inside the wait budget"
     );
     anyhow::ensure!(
         !origin_s.is_suppressed(h_id, hash),

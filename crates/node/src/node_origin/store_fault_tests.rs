@@ -9,7 +9,7 @@ use decdn_bao_range::{
 use decdn_cache::{CacheEngine, CacheStore};
 use iroh_io::AsyncStreamReader;
 
-use super::{PullVerdict, pull_verdict};
+use decdn_client::{Cause, FatalScope, Fault, verdict};
 
 /// Deterministic pseudo-random blob, matching the generator the cache
 /// crate's own `admit_bao_stream` tests use (`crates/cache/src/engine.rs`).
@@ -119,7 +119,13 @@ async fn a_store_that_cannot_write_is_a_local_fault_not_the_peers() {
     .err();
     chmod_dirs(tmp.path(), 0o755);
     let err = err.expect("a store that cannot create its data file fails the ingest");
-    assert_eq!(pull_verdict(&err), PullVerdict::OurLocalFault, "{err:#}");
+    let judged = verdict(&err);
+    assert_eq!(judged.cause, Cause::OurFault, "{err:#}");
+    assert_eq!(
+        judged.fault,
+        Fault::Fatal(FatalScope::Command),
+        "every holder's bytes land in the same store, so the pull ends: {err:#}"
+    );
 }
 
 /// A wire the peer cut short fails the same ingest, and that is the peer's
@@ -143,5 +149,5 @@ async fn a_truncated_wire_is_the_peers_fault() {
     .await
     .err()
     .expect("a truncated wire fails the ingest");
-    assert_eq!(pull_verdict(&err), PullVerdict::Unreachable, "{err:#}");
+    assert_eq!(verdict(&err).cause, Cause::Unreachable, "{err:#}");
 }

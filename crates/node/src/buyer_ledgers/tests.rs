@@ -97,8 +97,8 @@ fn distinct_providers_get_distinct_ledgers() {
     assert!(!Arc::ptr_eq(&a, &b));
 }
 
-/// The pool-wide accounting the node's ranged-drive loop gates on (#1506): the
-/// spend a later run subtracts from the shared deposit is the WHOLE pool's
+/// The pool-wide accounting the node's miss pull gates on (#1506): the
+/// spend a later lane subtracts from the shared deposit is the WHOLE pool's
 /// committed amount, summed across every provider's lane — not this one lane's.
 ///
 /// Run 1 pays provider A (its lane committed 700). Run 2 opens a FRESH lane to

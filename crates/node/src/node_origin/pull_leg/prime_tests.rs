@@ -76,13 +76,13 @@ fn the_predicted_leg_cuts_the_request_like_the_first_drive_leg() {
     assert_eq!(past.predicted_leg(total, &full, 0), None);
 }
 
-/// `predicted_leg` is the leg the pull leg's first run opens: for each case,
-/// plan the fresh gap over the candidates as `assemble` does, then compare the
-/// first run's source's prediction with `first_leg` over that run.
+/// `predicted_leg` is the leg the pull's first lane opens: for each case, take
+/// the holder the pull starts first, its run as the covered-only pull plans it
+/// (its contiguous covered blocks from the request's first block, cut to the
+/// request), and compare its prediction with `first_leg` over that run.
 #[tokio::test]
 async fn the_predicted_leg_is_the_first_runs_first_leg() {
-    use decdn_bao_range::RangedStore as _;
-    use decdn_client::{ClientRangedStore, SourceCoverage, first_leg, plan_covered_runs};
+    use decdn_client::{ClientRangedStore, first_leg};
 
     let total = 3 * DISCOVERY_BLOCK_BYTES - 5 * CHUNK_GROUP_BYTES - 7;
     let blocks = num_blocks(total);
@@ -105,28 +105,28 @@ async fn the_predicted_leg_is_the_first_runs_first_leg() {
     for (offset, len, ceiling, coverages) in cases {
         let store = ClientRangedStore::in_memory([7; 32], total);
         let prime = PrimeLeg::new(offset, len);
-        let gap = store.missing_ranges(offset, len).await.unwrap();
-        let sources: Vec<SourceCoverage> = coverages
-            .iter()
-            .enumerate()
-            .map(|(source_ix, coverage)| SourceCoverage {
-                source_ix,
-                coverage: coverage.clone(),
-            })
-            .collect();
-        let rank: Vec<usize> = (0..sources.len()).collect();
-        let (runs, _) = plan_covered_runs(&gap, total, &sources, &rank);
-        let run = runs.first().unwrap();
+        let source = prime.first_run_source(&coverages).unwrap();
+        let coverage = coverages.get(source).unwrap();
+        let request_end = if len == 0 {
+            total
+        } else {
+            (offset + len).min(total)
+        };
+        let mut block = u32::try_from(offset / DISCOVERY_BLOCK_BYTES).unwrap();
+        while block + 1 < blocks && coverage.covers(block + 1) {
+            block += 1;
+        }
+        let run_end = (u64::from(block + 1) * DISCOVERY_BLOCK_BYTES).min(request_end);
         let start = offset - offset % group;
         let want = first_leg(
             &store,
-            &[(run.offset, run.len)],
+            &[(offset, run_end - offset)],
             PrimeLeg::first_draw(start, total),
             ceiling,
         )
         .await
         .unwrap();
-        let got = prime.predicted_leg(total, coverages.get(run.source_ix).unwrap(), ceiling);
+        let got = prime.predicted_leg(total, coverage, ceiling);
         assert_eq!(got, want, "offset {offset}, len {len}, ceiling {ceiling}");
     }
 }
@@ -140,24 +140,17 @@ fn the_handshake_visits_the_first_runs_holder_first() {
     let later = Coverage::from_block_indices(blocks, [1, 2].into_iter());
     let head = Coverage::from_block_indices(blocks, [0].into_iter());
     let prime = PrimeLeg::new(0, 0);
-    assert_eq!(
-        handshake_order(&[later, head], Some(total), Some(prime)),
-        vec![1, 0]
-    );
+    assert_eq!(handshake_order(&[later, head], Some(prime)), vec![1, 0]);
 }
 
-/// Without a prime, or without a size to plan over, the handshake walks
-/// the rank order.
+/// Without a prime, the handshake walks the rank order.
 #[test]
 fn without_a_prime_the_handshake_walks_the_rank_order() {
     let total = 3 * DISCOVERY_BLOCK_BYTES;
     let blocks = num_blocks(total);
     let later = Coverage::from_block_indices(blocks, [1, 2].into_iter());
     let head = Coverage::from_block_indices(blocks, [0].into_iter());
-    let coverages = [later, head];
-    assert_eq!(handshake_order(&coverages, Some(total), None), vec![0, 1]);
-    let prime = PrimeLeg::new(0, 0);
-    assert_eq!(handshake_order(&coverages, None, Some(prime)), vec![0, 1]);
+    assert_eq!(handshake_order(&[later, head], None), vec![0, 1]);
 }
 
 /// When no candidate covers the prime's first block, the handshake walks
@@ -169,45 +162,32 @@ fn with_no_holder_of_the_first_block_the_handshake_walks_the_rank_order() {
     let last = Coverage::from_block_indices(blocks, [2].into_iter());
     let middle = Coverage::from_block_indices(blocks, [1].into_iter());
     let prime = PrimeLeg::new(0, 0);
-    assert_eq!(
-        handshake_order(&[last, middle], Some(total), Some(prime)),
-        vec![0, 1]
-    );
+    assert_eq!(handshake_order(&[last, middle], Some(prime)), vec![0, 1]);
 }
 
-/// A run adopts the pull only on its own source, pool, and lane ledger,
-/// opening exactly its range. The pull's age is `PrimedSource`'s to check.
+/// The pull parks only on the lane it was paid through: its pool and its
+/// lane ledger. Which range it serves is `PrimedSource`'s to match.
 #[test]
-fn a_run_adopts_only_its_own_leg() {
-    let total = 8 * CHUNK_GROUP_BYTES;
-    let range = align_range(0, 2 * CHUNK_GROUP_BYTES, total).unwrap();
+fn a_primed_pull_parks_only_on_its_own_lane() {
     let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
     let pool = B256::repeat_byte(7);
     let key = PrimeKey {
         candidate_ix: 1,
         pool_id: pool,
         ledger: Arc::clone(&ledger),
-        range: range.clone(),
+        range: align_range(0, CHUNK_GROUP_BYTES, 8 * CHUNK_GROUP_BYTES).unwrap(),
         opened_at: tokio::time::Instant::now(),
     };
-    assert!(key.answers(1, pool, &ledger, Some(&range)));
-
+    assert!(key.paid_through(pool, &ledger));
     assert!(
-        !key.answers(0, pool, &ledger, Some(&range)),
-        "another source"
-    );
-    assert!(
-        !key.answers(1, B256::repeat_byte(8), &ledger, Some(&range)),
+        !key.paid_through(B256::repeat_byte(8), &ledger),
         "another pool"
     );
     let other_ledger = Arc::new(PoolLedger::new(Cumulative::default()));
     assert!(
-        !key.answers(1, pool, &other_ledger, Some(&range)),
+        !key.paid_through(pool, &other_ledger),
         "another lane ledger"
     );
-    let other = align_range(0, CHUNK_GROUP_BYTES, total).unwrap();
-    assert!(!key.answers(1, pool, &ledger, Some(&other)), "another leg");
-    assert!(!key.answers(1, pool, &ledger, None), "nothing to open");
 }
 
 /// The span every discovery open asks for is the pull's own range from its

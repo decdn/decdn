@@ -5716,13 +5716,18 @@ impl crate::SourceProvider for FaultLog<'_> {
         self.inner.connect(holder, ended)
     }
 
-    fn on_outcome(&self, holder: &crate::Holder, outcome: crate::source_set::LaneOutcome<'_>) {
+    fn on_outcome(
+        &self,
+        holder: &crate::Holder,
+        outcome: crate::source_set::LaneOutcome<'_>,
+    ) -> crate::OutcomeAction {
         if let crate::source_set::LaneOutcome::Failed { verdict, .. } = outcome
             && verdict.cause.blames_source()
             && let Ok(mut f) = self.faulted.lock()
         {
             f.push(holder.provider);
         }
+        crate::OutcomeAction::Keep
     }
 }
 

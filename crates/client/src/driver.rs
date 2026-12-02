@@ -665,11 +665,9 @@ where
                 pacing_wait,
                 downstream,
                 // `None` on the single-source path: this one lane IS the pool,
-                // so its own ledger already holds the spend. The node's
-                // ranged-drive loop injects a shared spend view across its
-                // per-provider lanes here instead (#1506); the client's
-                // multi-source scheduler calls `fill_gap` directly with the
-                // same view.
+                // so its own ledger already holds the spend. The multi-source
+                // acquire loop calls `fill_gap` directly with a shared spend
+                // view across its per-provider lanes (#1506).
                 pool,
                 // No steal on the single-source path.
                 None,

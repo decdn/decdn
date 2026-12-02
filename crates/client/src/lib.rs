@@ -174,10 +174,8 @@ pub mod config;
 /// ([`connection::Connections`]), shared by a CLI command or by a node's
 /// outbound pull legs and DHT calls.
 pub mod connection;
-/// Range-keyed discovery coverage-map primitive plus the two
-/// objective-specific planners over it (#1506): [`coverage_plan::plan_covered_runs`]
-/// (node — concentrate + sticky) and `coverage_plan::spread_segments` (client —
-/// spread for parallelism). Pure, no I/O.
+/// Range-keyed discovery coverage-map helpers and the acquire loop's planner
+/// over them, `coverage_plan::spread_segments` (#1506). Pure, no I/O.
 pub(crate) mod coverage_plan;
 /// A delegated fetch's voucher credential, which the application swaps when
 /// the capability runs low, and the funding signal that says when.
@@ -329,8 +327,6 @@ pub use streamer::{
 #[doc(hidden)]
 pub use connection::{Lease, WarmConnection};
 #[doc(hidden)]
-pub use coverage_plan::{CoveredRun, SourceCoverage, plan_covered_runs};
-#[doc(hidden)]
 pub use credential::{QuoteMax, RunDemand};
 #[doc(hidden)]
 pub use decdn_bao_range::RangedStore;
@@ -372,7 +368,7 @@ pub use source::{
     BaoRangeReader, BlobSource, IngestEnd, IngestFuture, IngestStore, PrimedSource, SourceStream,
 };
 #[doc(hidden)]
-pub use source_set::{LaneOutcome, LaneRange, SourceProvider, SourceSet};
+pub use source_set::{LaneOutcome, LaneRange, OutcomeAction, SourceProvider, SourceSet};
 
 pub(crate) use ledger::StreamProof;
 

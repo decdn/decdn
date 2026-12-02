@@ -3803,8 +3803,10 @@ where
                     // extra stream that the lane outlives is the exception
                     // below.
                     growth.wanted = true;
-                    if delivered > 0 {
+                    if delivered > 0 && !matches!(end, LaneEnd::Faulted { .. }) {
                         sources.record_delivered(provider, delivered, worker_started.elapsed());
+                    }
+                    if delivered > 0 {
                         sources.record_progress(provider);
                         sources.record_covered_served(provider, &covered_served);
                         charged.remove(&provider);

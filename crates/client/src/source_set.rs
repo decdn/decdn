@@ -181,10 +181,27 @@ pub trait SourceProvider: Send + Sync {
     }
 
     /// Called once for each lane outcome of `holder`'s: each worker that
-    /// verified bytes, and each lane fault the set records, with its
-    /// [`crate::Verdict`]. A caller that scores its sources reads who is at
-    /// fault from the verdict's cause ([`crate::Cause::blames_source`]).
-    fn on_outcome(&self, _holder: &Holder, _outcome: LaneOutcome<'_>) {}
+    /// verified bytes and ended without a fault, and each lane fault the set
+    /// records, with its [`crate::Verdict`]. A caller that scores its sources
+    /// reads who is at fault from the verdict's cause
+    /// ([`crate::Cause::blames_source`]). For a fault of the
+    /// [`crate::Fault::Source`] class, [`OutcomeAction::Drop`] takes the source
+    /// out of this fetch instead of cooling it for another try.
+    fn on_outcome(&self, _holder: &Holder, _outcome: LaneOutcome<'_>) -> OutcomeAction {
+        OutcomeAction::Keep
+    }
+}
+
+/// What a [`SourceProvider::on_outcome`] asks of the set after a lane fault.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeAction {
+    /// The set's own handling: a faulted source cools, and is asked again.
+    Keep,
+    /// A source fault takes the source out of this fetch. The set looks for
+    /// other sources, and ends with [`NoSourceHasBlob`] once a discovery
+    /// finds none.
+    Drop,
 }
 
 /// One lane outcome, reported to [`SourceProvider::on_outcome`].
@@ -231,8 +248,8 @@ impl<P: SourceProvider> SourceProvider for &P {
         (**self).built(provider)
     }
 
-    fn on_outcome(&self, holder: &Holder, outcome: LaneOutcome<'_>) {
-        (**self).on_outcome(holder, outcome);
+    fn on_outcome(&self, holder: &Holder, outcome: LaneOutcome<'_>) -> OutcomeAction {
+        (**self).on_outcome(holder, outcome)
     }
 }
 
@@ -403,6 +420,10 @@ pub struct SourceSet<'p, P: SourceProvider> {
     /// ([`Self::start_refused`]).
     start_retry: HashMap<Address, Instant>,
     absent: HashSet<Address>,
+    /// Sources the provider dropped from this fetch after a fault
+    /// ([`OutcomeAction::Drop`]). None starts again; once a discovery finds no
+    /// other source, the fetch ends as if each lacked the blob.
+    dropped: HashSet<Address>,
     /// Each non-holder's `NotFound` answers since its last verified byte.
     not_found: HashMap<Address, u32>,
     /// Each discovered partial holder's `NotFound` answers for ranges outside its
@@ -509,6 +530,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             build_retry: HashMap::new(),
             start_retry: HashMap::new(),
             absent: HashSet::new(),
+            dropped: HashSet::new(),
             not_found: HashMap::new(),
             pull_through_not_found: HashMap::new(),
             pull_through_refused_at: HashMap::new(),
@@ -587,6 +609,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             .iter()
             .filter(|h| !running.contains(&h.provider))
             .filter(|h| !self.declined.contains(&h.provider))
+            .filter(|h| !self.dropped.contains(&h.provider))
             .filter(|h| {
                 self.build_retry
                     .get(&h.provider)
@@ -753,10 +776,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             verdict.cause = crate::Cause::Unreachable;
         }
         let fault = verdict.fault;
-        if let Some(holder) = self.holder(provider) {
+        let action = self.holder(provider).map_or(OutcomeAction::Keep, |holder| {
             self.provider
-                .on_outcome(holder, LaneOutcome::Failed { err, verdict });
-        }
+                .on_outcome(holder, LaneOutcome::Failed { err, verdict })
+        });
         let hash = blake3::Hash::from_bytes(self.hash).to_hex();
         let (discovered_holder, coverage) = self.holder(provider).map_or_else(
             || (false, "unknown".to_owned()),
@@ -813,6 +836,14 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             );
         }
         let left_the_hash = match fault {
+            // The provider dropped the source for this fetch: it leaves the
+            // hash, and a fresh discovery looks for other sources.
+            Fault::Source if action == OutcomeAction::Drop => {
+                if self.dropped.insert(provider) {
+                    self.mark_epoch = self.mark_epoch.saturating_add(1);
+                }
+                true
+            }
             // This client's voucher, not the node's delivery: the node declines
             // this fetch, and its peer-store record keeps no failure stamp.
             // A clock refusal is no fault of the node's delivery either: the
@@ -964,7 +995,8 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// `elapsed` ([`LaneOutcome::Delivered`]).
     pub(crate) fn record_delivered(&self, provider: Address, bytes: u64, elapsed: Duration) {
         if let Some(holder) = self.holder(provider) {
-            self.provider
+            let _ = self
+                .provider
                 .on_outcome(holder, LaneOutcome::Delivered { bytes, elapsed });
         }
     }
@@ -1465,6 +1497,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                     .get(&provider)
                     .is_some_and(|bars| *bars >= 2));
         self.absent.contains(&provider)
+            || self.dropped.contains(&provider)
             || self.declined.contains(&provider)
             || (only_uncovered_left && barred_for_good)
     }

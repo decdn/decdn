@@ -32,6 +32,8 @@ fn non_holder(provider: Address, rtt_ms: f64) -> Holder {
 struct FakeProvider {
     discover: Mutex<Vec<anyhow::Result<Vec<Holder>>>>,
     faults: Mutex<Vec<Address>>,
+    /// What `on_outcome` answers a fault with.
+    action: super::OutcomeAction,
 }
 
 impl SourceProvider for FakeProvider {
@@ -52,13 +54,14 @@ impl SourceProvider for FakeProvider {
     ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async { anyhow::bail!("tests call lane_built directly") })
     }
-    fn on_outcome(&self, holder: &Holder, outcome: super::LaneOutcome<'_>) {
+    fn on_outcome(&self, holder: &Holder, outcome: super::LaneOutcome<'_>) -> super::OutcomeAction {
         if let super::LaneOutcome::Failed { verdict, .. } = outcome
             && verdict.cause.blames_source()
             && let Ok(mut f) = self.faults.lock()
         {
             f.push(holder.provider);
         }
+        self.action
     }
 }
 
@@ -66,7 +69,63 @@ fn provider(discover: Vec<anyhow::Result<Vec<Holder>>>) -> FakeProvider {
     FakeProvider {
         discover: Mutex::new(discover),
         faults: Mutex::new(Vec::new()),
+        action: super::OutcomeAction::Keep,
     }
+}
+
+/// A provider that drops a faulted source takes it out of the fetch at once,
+/// instead of cooling it for another try. A fetch whose every source was
+/// dropped looks for others first, and ends `NoSourceHasBlob` once a
+/// discovery finds none. A non-source fault (a funding refusal) keeps the
+/// source whatever the provider answers.
+#[test]
+fn a_dropped_source_leaves_the_fetch() -> anyhow::Result<()> {
+    let p = FakeProvider {
+        action: super::OutcomeAction::Drop,
+        ..provider(vec![])
+    };
+    let mut set = SourceSet::new(
+        &p,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 10.0), holder(B, 20.0)],
+    );
+    let now = Instant::now();
+    let dead = anyhow::anyhow!("connection lost");
+    assert_eq!(
+        set.record_fault(A, &dead, None, now, U256::ZERO),
+        Fault::Source
+    );
+    assert!(
+        set.next_to_start(now, U256::ZERO, &HashSet::new())
+            .is_some_and(|h| h.provider == B),
+        "a dropped source never starts again"
+    );
+    let unfunded = anyhow::Error::new(crate::UpstreamRefused::mid_stream(
+        decdn_protocol::client::StreamError::Unfunded,
+    ));
+    assert_eq!(
+        set.record_fault(B, &unfunded, None, now, U256::ZERO),
+        Fault::Unaffordable
+    );
+    assert!(
+        !set.dropped.contains(&B),
+        "only a source fault drops a source"
+    );
+    set.record_fault(B, &dead, None, now, U256::ZERO);
+    assert!(
+        set.exhausted(U256::ZERO, false).is_none(),
+        "the fetch looks for other sources before it ends"
+    );
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("every source was dropped"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoSourceHasBlob>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
 }
 
 fn candidate() -> anyhow::Result<StreamCandidate<ScriptedSource>> {

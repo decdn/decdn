@@ -20,7 +20,7 @@ fn a_huge_blob_plans_only_the_blocks_the_gap_touches() {
         source_ix: 0,
         coverage: cov(8, &[3]),
     }];
-    let (runs, uncovered) = plan_covered_runs(&gap, total, &sources, &[0]);
+    let (runs, uncovered) = spread_segments(&gap, total, &sources, &[0]);
     assert!(uncovered.is_empty());
     assert_eq!(
         runs,
@@ -30,9 +30,6 @@ fn a_huge_blob_plans_only_the_blocks_the_gap_touches() {
             source_ix: 0,
         }]
     );
-    let (runs, uncovered) = spread_segments(&gap, total, &sources, &[0]);
-    assert!(uncovered.is_empty());
-    assert_eq!(runs.len(), 1);
     assert_eq!(
         covered_part(&sources[0].coverage, &gap, total),
         gap,
@@ -49,23 +46,6 @@ fn touched_blocks_spans_the_gap_and_stops_at_the_blob() {
     assert_eq!(touched_blocks(&gap, 2), 1..2);
     let open = ChunkRanges::from(ChunkNum(2 * per)..);
     assert_eq!(touched_blocks(&open, 5), 2..5);
-}
-
-#[test]
-fn covering_sources_picks_best_ranked() {
-    let sources = vec![
-        SourceCoverage {
-            source_ix: 0,
-            coverage: cov(2, &[0, 1]),
-        },
-        SourceCoverage {
-            source_ix: 1,
-            coverage: cov(2, &[0, 1]),
-        },
-    ];
-    // Rank B (1) ahead of A (0): B wins even though A is index 0.
-    assert_eq!(covering_sources(0, &sources, &[1, 0]), Some(1));
-    assert_eq!(covering_sources(0, &sources, &[0, 1]), Some(0));
 }
 
 #[test]
@@ -141,16 +121,7 @@ fn covered_suffix_start_is_the_start_of_the_trailing_covered_run() {
 }
 
 #[test]
-fn covering_sources_none_when_nobody_covers() {
-    let sources = vec![SourceCoverage {
-        source_ix: 0,
-        coverage: cov(2, &[0]),
-    }];
-    assert_eq!(covering_sources(1, &sources, &[0]), None);
-}
-
-#[test]
-fn concentrate_forces_one_flip_at_the_coverage_boundary() {
+fn spread_planner_forces_one_flip_at_the_coverage_boundary() {
     let total = 2 * DISCOVERY_BLOCK_BYTES;
     let sources = vec![
         SourceCoverage {
@@ -162,7 +133,7 @@ fn concentrate_forces_one_flip_at_the_coverage_boundary() {
             coverage: cov(2, &[1]),
         },
     ];
-    let (runs, uncovered) = plan_covered_runs(&whole_gap(total), total, &sources, &[0, 1]);
+    let (runs, uncovered) = spread_segments(&whole_gap(total), total, &sources, &[0, 1]);
     assert_eq!(
         runs,
         vec![
@@ -182,13 +153,13 @@ fn concentrate_forces_one_flip_at_the_coverage_boundary() {
 }
 
 #[test]
-fn concentrate_single_source_covering_three_blocks_is_one_run() {
+fn spread_planner_single_source_covering_three_blocks_is_one_run() {
     let total = 3 * DISCOVERY_BLOCK_BYTES;
     let sources = vec![SourceCoverage {
         source_ix: 0,
         coverage: cov(3, &[0, 1, 2]),
     }];
-    let (runs, uncovered) = plan_covered_runs(&whole_gap(total), total, &sources, &[0]);
+    let (runs, uncovered) = spread_segments(&whole_gap(total), total, &sources, &[0]);
     assert_eq!(
         runs,
         vec![CoveredRun {
@@ -201,40 +172,13 @@ fn concentrate_single_source_covering_three_blocks_is_one_run() {
 }
 
 #[test]
-fn concentrate_stays_sticky_even_when_a_higher_ranked_source_also_covers() {
-    let total = 2 * DISCOVERY_BLOCK_BYTES;
-    let sources = vec![
-        // A covers both blocks; B covers only block 1 but is ranked higher.
-        SourceCoverage {
-            source_ix: 0,
-            coverage: cov(2, &[0, 1]),
-        },
-        SourceCoverage {
-            source_ix: 1,
-            coverage: cov(2, &[1]),
-        },
-    ];
-    let (runs, uncovered) = plan_covered_runs(&whole_gap(total), total, &sources, &[1, 0]);
-    // A single run on A: no flip to B at block 1, even though B ranks first.
-    assert_eq!(
-        runs,
-        vec![CoveredRun {
-            offset: 0,
-            len: 2 * DISCOVERY_BLOCK_BYTES,
-            source_ix: 0,
-        }]
-    );
-    assert!(uncovered.is_empty());
-}
-
-#[test]
-fn concentrate_uncovered_block_lands_in_uncovered_set() {
+fn spread_planner_uncovered_block_lands_in_uncovered_set() {
     let total = 2 * DISCOVERY_BLOCK_BYTES;
     let sources = vec![SourceCoverage {
         source_ix: 0,
         coverage: cov(2, &[0]),
     }];
-    let (runs, uncovered) = plan_covered_runs(&whole_gap(total), total, &sources, &[0]);
+    let (runs, uncovered) = spread_segments(&whole_gap(total), total, &sources, &[0]);
     assert_eq!(
         runs,
         vec![CoveredRun {
@@ -258,7 +202,7 @@ fn gap_of_blocks(blocks: &[u32]) -> ChunkRanges {
 }
 
 #[test]
-fn concentrate_a_gap_skipped_block_breaks_run_contiguity() {
+fn spread_planner_a_gap_skipped_block_breaks_run_contiguity() {
     // 3-block blob; gap covers blocks 0 and 2 only — block 1 is already
     // held, so its chunks are NOT in the gap and the walk skips it. A
     // single source covers all three blocks. Even though the same
@@ -273,7 +217,7 @@ fn concentrate_a_gap_skipped_block_breaks_run_contiguity() {
         coverage: cov(3, &[0, 1, 2]),
     }];
     let gap = gap_of_blocks(&[0, 2]);
-    let (runs, uncovered) = plan_covered_runs(&gap, total, &sources, &[0]);
+    let (runs, uncovered) = spread_segments(&gap, total, &sources, &[0]);
     assert_eq!(
         runs,
         vec![
@@ -294,7 +238,7 @@ fn concentrate_a_gap_skipped_block_breaks_run_contiguity() {
 }
 
 #[test]
-fn concentrate_gap_of_a_single_middle_block_yields_one_run() {
+fn spread_planner_gap_of_a_single_middle_block_yields_one_run() {
     // gap covers only block 1 (blocks 0 and 2 already held); a source
     // covering all three blocks yields exactly one run, for block 1.
     let total = 3 * DISCOVERY_BLOCK_BYTES;
@@ -303,7 +247,7 @@ fn concentrate_gap_of_a_single_middle_block_yields_one_run() {
         coverage: cov(3, &[0, 1, 2]),
     }];
     let gap = gap_of_blocks(&[1]);
-    let (runs, uncovered) = plan_covered_runs(&gap, total, &sources, &[0]);
+    let (runs, uncovered) = spread_segments(&gap, total, &sources, &[0]);
     assert_eq!(
         runs,
         vec![CoveredRun {
@@ -364,28 +308,6 @@ fn spread_assigns_a_block_only_one_source_covers_to_that_source_regardless_of_ra
 /// for 63 MiB no one asked for, including bytes an attached sibling owns.
 fn slice_gap(from: u64, to: u64) -> ChunkRanges {
     ChunkRanges::from(ChunkNum(from / BAO_CHUNK_BYTES)..ChunkNum(to / BAO_CHUNK_BYTES))
-}
-
-#[test]
-fn concentrate_clamps_a_run_to_a_partial_in_block_gap() {
-    let mib = 1024 * 1024;
-    let total = 2 * DISCOVERY_BLOCK_BYTES;
-    let sources = vec![SourceCoverage {
-        source_ix: 0,
-        coverage: cov(2, &[0, 1]),
-    }];
-    let gap = slice_gap(65 * mib, 66 * mib);
-    let (runs, uncovered) = plan_covered_runs(&gap, total, &sources, &[0]);
-    assert_eq!(
-        runs,
-        vec![CoveredRun {
-            offset: 65 * mib,
-            len: mib,
-            source_ix: 0,
-        }],
-        "run clamped to the gap slice, not the whole 64 MiB block"
-    );
-    assert!(uncovered.is_empty());
 }
 
 #[test]

@@ -1224,30 +1224,17 @@ pub struct DecdnMetrics {
     /// wrong. A value that one upstream alone causes means that upstream's
     /// clock is wrong. The matching `warn!` line is throttled.
     pub node_upstream_timestamp_rejected: Counter,
-    /// `decdn_node_pull_backpressure_backoffs_total` (#2178): a ranged run's
+    /// `decdn_node_pull_backpressure_backoffs_total` (#2178): a pull lane's
     /// upstream refused the stream open for backpressure (`NotFound` or a
-    /// transport rate-limit), no other candidate covered the
-    /// still-missing gap, and the assembly waited to ask the same upstream again
+    /// transport rate-limit), and the pull cooled the upstream to ask it again
     /// instead of dropping it. The common cause is a load shed at the upstream:
     /// the refusal clears as its load drains.
     ///
-    /// Each tick is one completed wait, and each wait follows one refusal already
-    /// counted in `node_pull_refused_unattributable` or
-    /// `node_upstream_rate_limited`. A sustained rate most often means an
-    /// upstream too loaded for the concurrency this node's clients drive
-    /// through it.
+    /// Each tick is one backoff, and each follows one refusal already counted
+    /// in `node_pull_refused_unattributable` or `node_upstream_rate_limited`. A
+    /// sustained rate most often means an upstream too loaded for the
+    /// concurrency this node's clients drive through it.
     pub node_pull_backpressure_backoffs: Counter,
-    /// `decdn_node_pull_backpressure_exhausted_total` (#2178): the only holder of
-    /// a still-missing range kept refusing for backpressure through the whole
-    /// wait budget, so the assembly ended short and every serve stream attached
-    /// to it was truncated. The holder is then suppressed for the hash for the
-    /// short refusal TTL, and a `warn!` names it.
-    ///
-    /// Zero is the expected value. A non-zero rate means a refusal that waiting
-    /// does not clear: a holder whose overload never drains, or one of the
-    /// refusals the seller collapses onto `NotFound` that is not backpressure
-    /// at all.
-    pub node_pull_backpressure_exhausted: Counter,
     /// `decdn_node_pull_leg_no_progress_total` (#2194): a pull leg streamed and
     /// finished cleanly, yet moved neither the gap's paid frontier nor the store's
     /// delivered frontier. The drive ends the gap rather than re-open and re-pay the
@@ -3115,14 +3102,9 @@ recorders! {
     /// `APP_ERR_TIMESTAMP_SKEW`. Never scored — see the counter's docs.
     node_upstream_timestamp_rejected => node_upstream_timestamp_rejected.inc();
 
-    /// A ranged run completed one wait on an upstream's backpressure refusal
-    /// instead of dropping the sole covering source (#2178) — see the counter's
-    /// docs.
+    /// A pull lane cooled an upstream on its backpressure refusal instead of
+    /// dropping it (#2178) — see the counter's docs.
     node_pull_backpressure_backoffs => node_pull_backpressure_backoffs.inc();
-
-    /// The sole covering source outlasted the backpressure wait budget and the
-    /// assembly ended short (#2178) — see the counter's docs.
-    node_pull_backpressure_exhausted => node_pull_backpressure_exhausted.inc();
 
     /// A clean upstream leg moved neither frontier and the run dropped its source
     /// (#2194) — see the counter's docs.
