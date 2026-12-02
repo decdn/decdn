@@ -636,8 +636,7 @@ the current rate, `registry_active: false`, or `decdn node status`, which
 shows the projected deposit and the epochs it covers.
 
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
-`max(declaredMbps, floor) × k × totalSupply` from the operator's deposit
-([ADR 042 § The burn](../adr/042-participation-and-capacity-burn.md#the-burn)).
+`max(declaredMbps, floor) × k × totalSupply` from the operator's deposit.
 An operator participates in an epoch only when its deposit paid it. At the
 first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
 earns no vote credit. A lapse is sticky. The operator stays out until it acts,
