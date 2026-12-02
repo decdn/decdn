@@ -1642,10 +1642,26 @@ mod batch_store_client {
         Arc<Metrics>,
         tokio::task::JoinHandle<()>,
     )> {
+        spin_up_looping_staked_server_with_cap(client_id, u32::MAX).await
+    }
+
+    /// [`spin_up_looping_staked_server`] with a dispatch limiter of
+    /// `max_concurrent_handlers = cap`.
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn spin_up_looping_staked_server_with_cap(
+        client_id: [u8; 32],
+        cap: u32,
+    ) -> anyhow::Result<(
+        Endpoint,
+        EndpointAddr,
+        iroh::PublicKey,
+        Arc<Metrics>,
+        tokio::task::JoinHandle<()>,
+    )> {
         let server_sk = fresh_key();
         let server_id = server_sk.public();
         let metrics = Arc::new(Metrics::new());
-        let limiter = permissive_limiter(&metrics);
+        let limiter = support::capped_limiter(&metrics, cap);
         let rate_limiter = permissive_dht_rate_limiter(&metrics);
         let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
             *server_id.as_bytes(),
@@ -1762,6 +1778,117 @@ mod pooled_client {
         );
         drop(conns);
         shutdown([accept_task], [&client_ep, &server_ep]).await?;
+        Ok(())
+    }
+
+    /// Poll `cond` every 20 ms for up to 10 s.
+    async fn wait_until(what: &str, cond: impl Fn() -> bool) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cond() {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting: {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// A warm connection waiting between streams holds no work slot (#2541):
+    /// at `max_concurrent_handlers = 1`, a second peer is served while the
+    /// first peer's connection waits parked. The second peer finds the idle
+    /// pool full, so the server closes its connection once the answer is
+    /// delivered, and its next call redials. The first peer's next call
+    /// still rides its parked connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_connection_frees_its_work_slot() -> anyhow::Result<()> {
+        let a_sk = fresh_key();
+        let a_id = NodeId::from_bytes(*a_sk.public().as_bytes());
+        let (server_ep, target, _sid, metrics, accept_task) =
+            super::batch_store_client::spin_up_looping_staked_server_with_cap(*a_id.as_bytes(), 1)
+                .await?;
+        let (a_ep, _) = local_endpoint(a_sk, vec![]).await?;
+        let a_conns = Connections::with_options(a_ep.clone(), ALPN_DHT, None, None);
+        find_node_via(&a_conns, &target, a_id, 1).await?;
+        wait_until("A parks", || {
+            metrics.dispatch_parked_value() == 1 && metrics.dispatch_in_flight_value() == 0
+        })
+        .await?;
+
+        let b_sk = fresh_key();
+        let b_id = NodeId::from_bytes(*b_sk.public().as_bytes());
+        let (b_ep, _) = local_endpoint(b_sk, vec![]).await?;
+        let b_conns = Connections::with_options(b_ep.clone(), ALPN_DHT, None, None);
+        find_node_via(&b_conns, &target, b_id, 2)
+            .await
+            .map_err(|e| e.context("B is served while A is parked"))?;
+        wait_until("B's connection closes", || {
+            metrics.dispatch_in_flight_value() == 0
+        })
+        .await?;
+        let text = metrics.encode()?;
+        assert!(
+            text.contains("decdn_dispatch_park_refused_total 1"),
+            "B finds the idle pool full: {text}"
+        );
+        find_node_via(&b_conns, &target, b_id, 3).await?;
+        assert_eq!(b_conns.dials(), 2, "B's closed connection costs one redial");
+
+        wait_until("B's second connection closes", || {
+            metrics.dispatch_in_flight_value() == 0
+        })
+        .await?;
+        find_node_via(&a_conns, &target, a_id, 4).await?;
+        assert_eq!(a_conns.dials(), 1, "A wakes its parked connection");
+        assert_eq!(metrics.dispatch_parked_value(), 1, "A parks again");
+
+        drop(a_conns);
+        drop(b_conns);
+        shutdown([accept_task], [&a_ep, &b_ep, &server_ep]).await?;
+        Ok(())
+    }
+
+    /// A stream that arrives on a parked connection while every work slot is
+    /// taken closes the connection with `global-full`, the signal a fresh
+    /// dial gets; the requester's one redial is refused too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_wake_closes_with_global_full() -> anyhow::Result<()> {
+        let a_sk = fresh_key();
+        let a_id = NodeId::from_bytes(*a_sk.public().as_bytes());
+        let (server_ep, target, _sid, metrics, accept_task) =
+            super::batch_store_client::spin_up_looping_staked_server_with_cap(*a_id.as_bytes(), 1)
+                .await?;
+        let (a_ep, _) = local_endpoint(a_sk, vec![]).await?;
+        let a_conns = Connections::with_options(a_ep.clone(), ALPN_DHT, None, None);
+        find_node_via(&a_conns, &target, a_id, 1).await?;
+        wait_until("A parks", || metrics.dispatch_parked_value() == 1).await?;
+
+        // B dials and sends nothing: it holds the only work slot for the
+        // server's first-stream window.
+        let (b_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+        let b_conn = b_ep.connect(target.clone(), ALPN_DHT).await?;
+        wait_until("B holds the work slot", || {
+            metrics.dispatch_in_flight_value() == 1
+        })
+        .await?;
+
+        let err = find_node_via(&a_conns, &target, a_id, 2)
+            .await
+            .expect_err("no work slot for A's stream or its redial");
+        assert!(format!("{err:#}").contains("global-full"), "{err:#}");
+        let text = metrics.encode()?;
+        assert!(
+            text.contains("decdn_dispatch_wake_refused_total 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("decdn_dispatch_rejected_global_total 1"),
+            "the redial is refused as a new connection: {text}"
+        );
+
+        drop(b_conn);
+        drop(a_conns);
+        shutdown([accept_task], [&a_ep, &b_ep, &server_ep]).await?;
         Ok(())
     }
 

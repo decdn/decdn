@@ -112,9 +112,18 @@ impl ClientHandler {
     /// connection that has never carried a voucher closes after
     /// [`UNPAID_IDLE_TIMEOUT`](super::UNPAID_IDLE_TIMEOUT) instead (ADR 005
     /// § Unpaid streams).
-    #[allow(clippy::cognitive_complexity)] // linear accept/select loop; splitting obscures it.
+    ///
+    /// The connection holds a dispatch work slot while it has a stream in
+    /// flight. A paid connection with none parks in the dispatch idle pool
+    /// ([`Permit::park`](crate::dispatch::Permit::park)), so a warm upstream or
+    /// client connection takes no work slot from a paying client (#2541), and
+    /// takes a work slot back when its next stream arrives. With the idle pool
+    /// full it keeps its work slot for the unpaid idle only, then closes with
+    /// `idle-full`; with the work pool full when a stream arrives, it closes
+    /// with `global-full`.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)] // linear accept/select loop; splitting obscures it.
     pub(super) async fn serve(self: Arc<Self>, conn: Connection) -> anyhow::Result<()> {
-        let _permit = match self.limiter.acquire(&conn) {
+        let mut permit = match self.limiter.acquire(&conn) {
             Ok(p) => p,
             Err(reason) => {
                 conn.close(
@@ -150,7 +159,15 @@ impl ClientHandler {
         let unpaid_idle = paid_idle.min(super::UNPAID_IDLE_TIMEOUT);
         let mut inflight: JoinSet<()> = JoinSet::new();
         loop {
-            let idle_timeout = if voucher_seen.get() {
+            // A paid connection with no stream in flight waits in the idle
+            // pool (a no-op when already parked). An unpaid one closes within
+            // the unpaid idle anyway, so it keeps its work slot rather than
+            // crowd paid warm connections out of the idle pool.
+            let idle_full =
+                inflight.is_empty() && voucher_seen.get() && permit.park(&self.limiter).is_err();
+            // Only a parked connection waits the paid idle; a refused park
+            // keeps the work slot for the unpaid idle, then closes.
+            let idle_timeout = if permit.is_parked() {
                 paid_idle
             } else {
                 unpaid_idle
@@ -159,7 +176,18 @@ impl ClientHandler {
                 biased;
                 accepted = conn.accept_bi() => match accepted {
                     Ok((send, recv)) => {
-                        let permit = Arc::clone(&stream_sem).try_acquire_owned().ok();
+                        // A parked connection takes a work slot back for this
+                        // stream. With the work pool full it closes with the
+                        // `global-full` signal a fresh dial would get;
+                        // dropping the stream resets it.
+                        if let Err(reason) = permit.wake(&self.limiter) {
+                            conn.close(
+                                VarInt::from_u32(APP_ERR_RATE_LIMITED),
+                                reason.as_str().as_bytes(),
+                            );
+                            break;
+                        }
+                        let stream_permit = Arc::clone(&stream_sem).try_acquire_owned().ok();
                         let bound = Arc::clone(&bound_addr);
                         let this = Arc::clone(&self);
                         // Boxed: the serve future is large (clippy::large_futures),
@@ -170,7 +198,7 @@ impl ClientHandler {
                             conn.clone(),
                             send,
                             recv,
-                            permit,
+                            stream_permit,
                             bound,
                             voucher_seen.clone(),
                             peer,
@@ -232,8 +260,9 @@ impl ClientHandler {
                     // code. Metered + logged so the reaper's firing rate (the
                     // streamless-keep-alive abuse pattern) is visible to operators.
                     self.metrics.client_idle_close();
-                    tracing::debug!(?idle_timeout, "client connection idle-closed");
-                    conn.close(VarInt::from_u32(APP_ERR_NO_ERROR), b"idle");
+                    tracing::debug!(?idle_timeout, idle_full, "client connection idle-closed");
+                    let reason: &[u8] = if idle_full { b"idle-full" } else { b"idle" };
+                    conn.close(VarInt::from_u32(APP_ERR_NO_ERROR), reason);
                     break;
                 }
                 Some(joined) = inflight.join_next(), if !inflight.is_empty() => {

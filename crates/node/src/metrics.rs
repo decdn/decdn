@@ -503,13 +503,25 @@ pub struct DecdnMetrics {
     /// `check_rpc_reachability` probe so dashboards/alerts can fire on
     /// a sustained outage rather than relying on a one-shot startup line.
     pub rpc_healthy: Gauge,
-    /// Connections rejected because the global concurrency semaphore was
+    /// New connections rejected because the dispatch work pool was
     /// exhausted. Field has no `_total` suffix because the `OpenMetrics`
     /// encoder appends it automatically; the operator-visible name is
     /// `decdn_dispatch_rejected_global_total`.
     pub dispatch_rejected_global: Counter,
-    /// Currently in-flight QUIC handler tasks holding a dispatch permit.
+    /// QUIC connections holding a dispatch work slot. A connection parked
+    /// between streams is not counted here; see `dispatch_parked`.
     pub dispatch_in_flight: Gauge,
+    /// QUIC connections a handler keeps open between streams, parked in the
+    /// dispatch idle pool with no work slot (#2541).
+    pub dispatch_parked: Gauge,
+    /// Parks refused because the dispatch idle pool was exhausted; the
+    /// handler closes the connection once its last answer is delivered.
+    /// Operator-visible name: `decdn_dispatch_park_refused_total`.
+    pub dispatch_park_refused: Counter,
+    /// Parked connections whose next stream found the dispatch work pool
+    /// exhausted; the handler closes the connection with `global-full`.
+    /// Operator-visible name: `decdn_dispatch_wake_refused_total`.
+    pub dispatch_wake_refused: Counter,
     /// Inbound connections (all ALPNs) that arrived with a direct IP path.
     /// Operator-visible name: `decdn_inbound_connections_direct_total`.
     pub inbound_connections_direct: Counter,
@@ -2547,8 +2559,9 @@ impl Metrics {
 
     /// Current value of the `dispatch_in_flight` gauge as a `u64`. Read
     /// by `admin_v1_health.in_flight_streams` (issue #604) so the
-    /// `decdn node drain --wait` client can observe in-flight client
-    /// streams reach 0 during a graceful drain.
+    /// `decdn node drain --wait` client can observe working connections
+    /// reach 0 during a graceful drain. A connection parked between streams
+    /// carries no stream, so the drain does not wait on it.
     ///
     /// A negative gauge reading is forbidden by the `Permit`
     /// acquire/release RAII pair: `dispatch_permit_acquired` runs once
@@ -2576,6 +2589,12 @@ impl Metrics {
              underlying accounting bug is fixed."
         );
         0
+    }
+
+    /// Current value of the `dispatch_parked` gauge, clamped at 0.
+    #[must_use]
+    pub fn dispatch_parked_value(&self) -> u64 {
+        u64::try_from(self.decdn.dispatch_parked.get()).unwrap_or(0)
     }
 
     /// Read the current value of the `rpc_healthy` gauge. Test-only —
@@ -3221,6 +3240,18 @@ recorders! {
 
     /// Decrement the in-flight dispatch permit gauge.
     dispatch_permit_released => dispatch_in_flight.dec();
+
+    /// Increment the parked-connection gauge.
+    dispatch_parked_inc => dispatch_parked.inc();
+
+    /// Decrement the parked-connection gauge.
+    dispatch_parked_dec => dispatch_parked.dec();
+
+    /// Record a park refused by a full idle pool.
+    dispatch_park_refused => dispatch_park_refused.inc();
+
+    /// Record a wake refused by a full work pool.
+    dispatch_wake_refused => dispatch_wake_refused.inc();
 
     /// Record an inbound connection that arrived with a direct IP path.
     inbound_connection_direct => inbound_connections_direct.inc();

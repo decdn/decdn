@@ -8,9 +8,21 @@
 //!
 //! # Solution
 //!
-//! [`ConnectionLimiter`] holds a **global semaphore** at the top of every
-//! deCDN-authored `ProtocolHandler::accept` implementation: a hard cap on total
-//! in-flight handler tasks.
+//! [`ConnectionLimiter`] holds two pools of `security.max_concurrent_handlers`
+//! slots each, taken at the top of every deCDN-authored
+//! `ProtocolHandler::accept` implementation:
+//!
+//! - the **work** pool: a connection holds a work slot while it has work (its
+//!   first-stream window, a stream in service);
+//! - the **idle** pool: a handler that keeps a connection open between streams
+//!   parks it there ([`Permit::park`]) and takes a work slot back when the next
+//!   stream arrives ([`Permit::wake`]).
+//!
+//! A live connection holds exactly one slot, so at most twice the cap of
+//! connections are live (ADR 013 § Wire Framing). Warm connections that wait
+//! between streams never take the work slots a paying client needs (#2541). A
+//! full idle pool costs only warmth: the handler closes the connection and the
+//! requester redials.
 //!
 //! The limiter keeps no per-source state. A source-address key binds no
 //! attacker: a relay-routed connection carries no client address, so an
@@ -28,15 +40,20 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::metrics::Metrics;
 use decdn_common::config::ResolvedSecurity;
 
-/// Reason a connection was rejected.
+/// Reason the limiter refused a slot.
 ///
-/// The rejection increments the unlabeled counter
-/// `decdn_dispatch_rejected_global_total`, per the sibling-counter convention
-/// settled in #1475.
+/// Each refusal increments one unlabeled sibling counter, per the convention
+/// settled in #1475: `decdn_dispatch_rejected_global_total` for a new
+/// connection ([`ConnectionLimiter::acquire`]),
+/// `decdn_dispatch_wake_refused_total` for a parked connection
+/// ([`Permit::wake`]), and `decdn_dispatch_park_refused_total` for a park
+/// ([`Permit::park`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
-    /// Global concurrency semaphore exhausted.
+    /// The work pool is exhausted.
     GlobalFull,
+    /// The idle pool is exhausted.
+    IdleFull,
 }
 
 impl RejectReason {
@@ -47,21 +64,25 @@ impl RejectReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GlobalFull => "global-full",
+            Self::IdleFull => "idle-full",
         }
     }
 }
 
-/// RAII permit that holds a semaphore slot for the lifetime of a handler task.
+/// RAII permit that holds one connection's slot for the lifetime of its
+/// handler task: a work slot, or an idle slot while the connection is parked.
 ///
-/// On the success path of [`ConnectionLimiter::acquire`] (`acquire_inner`),
-/// the limiter calls `Metrics::dispatch_permit_acquired()` immediately before
-/// constructing this struct; `Drop` calls `Metrics::dispatch_permit_released()`
-/// unconditionally. The two calls must remain paired: every successful
-/// construction is matched by exactly one drop, and the gauge stays balanced.
+/// The gauges follow the slot. On the success path of
+/// [`ConnectionLimiter::acquire`] (`acquire_inner`), the limiter calls
+/// `Metrics::dispatch_permit_acquired()` immediately before constructing this
+/// struct. [`Self::park`] and [`Self::wake`] move the count between
+/// `decdn_dispatch_in_flight` and `decdn_dispatch_parked`, and `Drop` lowers
+/// the gauge of the slot it holds. So `decdn_dispatch_in_flight` counts working
+/// connections and `decdn_dispatch_parked` counts parked ones.
 ///
-/// `_sem` is `Option` so the `max_concurrent_handlers = 0` disabled-cap mode
-/// can return a `Permit` without holding a semaphore slot — the in-flight
-/// gauge still tracks the handler, and `Drop` releases nothing (the
+/// `sem` is `Option` so the `max_concurrent_handlers = 0` disabled-cap mode
+/// can return a `Permit` without holding a semaphore slot — the gauges still
+/// track the handler, and `Drop` releases nothing (the
 /// `OwnedSemaphorePermit` is `None`).
 ///
 /// `#[must_use]`: dropping the permit immediately (`let _ = limiter.acquire(&conn);`)
@@ -69,54 +90,140 @@ impl RejectReason {
 /// handler runs, so the cap fails to bound concurrency.
 #[must_use = "drop the Permit at end of handler scope; otherwise the in-flight slot is released immediately"]
 pub struct Permit {
-    _sem: Option<OwnedSemaphorePermit>,
+    sem: Option<OwnedSemaphorePermit>,
+    /// `true` while `sem` is an idle-pool slot.
+    parked: bool,
     metrics: Arc<Metrics>,
 }
 
 impl std::fmt::Debug for Permit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Permit").finish_non_exhaustive()
+        f.debug_struct("Permit")
+            .field("parked", &self.parked)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Permit {
+    /// Whether the connection waits in the idle pool.
+    #[must_use]
+    pub const fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    /// Move the connection from its work slot to an idle slot: the handler
+    /// keeps it open between streams and it holds no work slot meanwhile.
+    /// A no-op when already parked.
+    ///
+    /// # Errors
+    ///
+    /// [`RejectReason::IdleFull`] when the idle pool has no free slot. The
+    /// permit keeps its work slot; the handler closes the connection once its
+    /// last answer is delivered.
+    pub fn park(&mut self, limiter: &ConnectionLimiter) -> Result<(), RejectReason> {
+        if self.parked {
+            return Ok(());
+        }
+        let idle = limiter.take(|pools| &pools.idle).map_err(|Exhausted| {
+            self.metrics.dispatch_park_refused();
+            tracing::debug!(
+                reason = RejectReason::IdleFull.as_str(),
+                "dispatch park refused: idle pool exhausted"
+            );
+            RejectReason::IdleFull
+        })?;
+        // New slot first, then release the old one: the connection never
+        // holds neither, which keeps the live-connection bound.
+        self.metrics.dispatch_parked_inc();
+        let work = std::mem::replace(&mut self.sem, idle);
+        self.parked = true;
+        self.metrics.dispatch_permit_released();
+        drop(work);
+        Ok(())
+    }
+
+    /// Move a parked connection back to a work slot when its next stream
+    /// arrives. A no-op when already working.
+    ///
+    /// # Errors
+    ///
+    /// [`RejectReason::GlobalFull`] when the work pool has no free slot. The
+    /// permit keeps its idle slot; the handler closes the connection with the
+    /// same `global-full` signal a fresh dial gets.
+    pub fn wake(&mut self, limiter: &ConnectionLimiter) -> Result<(), RejectReason> {
+        if !self.parked {
+            return Ok(());
+        }
+        let work = limiter.take(|pools| &pools.work).map_err(|Exhausted| {
+            self.metrics.dispatch_wake_refused();
+            tracing::debug!(
+                reason = RejectReason::GlobalFull.as_str(),
+                "dispatch wake refused: work pool exhausted"
+            );
+            RejectReason::GlobalFull
+        })?;
+        self.metrics.dispatch_permit_acquired();
+        let idle = std::mem::replace(&mut self.sem, work);
+        self.parked = false;
+        self.metrics.dispatch_parked_dec();
+        drop(idle);
+        Ok(())
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.metrics.dispatch_permit_released();
+        if self.parked {
+            self.metrics.dispatch_parked_dec();
+        } else {
+            self.metrics.dispatch_permit_released();
+        }
     }
 }
 
-/// Build an `Arc<Semaphore>` of `cap` permits, or `None` when the global
-/// cap is disabled (`cap == 0`). Used both at construction and on every
-/// reload — the `Arc` is swapped wholesale so already-held permits keep
-/// the previous semaphore alive until they drop.
-fn build_semaphore(cap: u32) -> Option<Arc<Semaphore>> {
+/// The pool [`ConnectionLimiter::take`] asked has no free slot.
+struct Exhausted;
+
+/// The two slot pools of one `max_concurrent_handlers` value. Reload swaps
+/// the pair wholesale.
+struct Pools {
+    work: Arc<Semaphore>,
+    idle: Arc<Semaphore>,
+}
+
+/// Build both pools of `cap` slots, or `None` when the cap is disabled
+/// (`cap == 0`). Used both at construction and on every reload — the `Arc`
+/// is swapped wholesale so already-held permits keep the previous semaphores
+/// alive until they drop.
+fn build_pools(cap: u32) -> Option<Arc<Pools>> {
     if cap == 0 {
         return None;
     }
-    Some(Arc::new(Semaphore::new(
-        usize::try_from(cap).unwrap_or(usize::MAX),
-    )))
+    let size = usize::try_from(cap).unwrap_or(usize::MAX);
+    Some(Arc::new(Pools {
+        work: Arc::new(Semaphore::new(size)),
+        idle: Arc::new(Semaphore::new(size)),
+    }))
 }
 
 /// Shared connection limiter used by all deCDN-authored `ProtocolHandler`
 /// implementations.
 ///
 /// `reload(&self, &ResolvedSecurity)` applies a new resolved-security
-/// snapshot in place: a fresh `Arc<Semaphore>` of the new capacity is built
-/// and atomically swapped into the [`ArcSwapOption`] cell, so the next acquire
-/// hits the new semaphore. Already-acquired `OwnedSemaphorePermit`s hold a
-/// clone of the old `Arc<Semaphore>` and continue to drain into it on `Drop` —
-/// they're dropped harmlessly once the last permit goes away.
+/// snapshot in place: fresh work and idle pools of the new capacity are built
+/// and atomically swapped into the [`ArcSwapOption`] cell, so the next acquire,
+/// park or wake hits the new pools. Already-held `OwnedSemaphorePermit`s hold a
+/// clone of an old semaphore and drain into it on `Drop` — they're dropped
+/// harmlessly once the last permit goes away.
 ///
-/// `semaphore = None` encodes "global cap disabled"
-/// (`max_concurrent_handlers == 0`) and the acquire path skips the
-/// semaphore entirely.
+/// `pools = None` encodes "cap disabled" (`max_concurrent_handlers == 0`):
+/// acquire, park and wake skip the semaphores entirely.
 #[allow(missing_debug_implementations)]
 pub struct ConnectionLimiter {
     /// `None` when the layer is disabled (`max_concurrent_handlers ==
     /// 0`), `Some(arc)` otherwise. Reload swaps the whole `Arc` in;
-    /// the acquire path loads it lock-free.
-    semaphore: ArcSwapOption<Semaphore>,
+    /// every take loads it lock-free.
+    pools: ArcSwapOption<Pools>,
     metrics: Arc<Metrics>,
 }
 
@@ -124,28 +231,42 @@ impl ConnectionLimiter {
     /// Construct a limiter from the resolved security configuration.
     pub fn new(cfg: &ResolvedSecurity, metrics: Arc<Metrics>) -> Self {
         Self {
-            semaphore: ArcSwapOption::from(build_semaphore(cfg.max_concurrent_handlers)),
+            pools: ArcSwapOption::from(build_pools(cfg.max_concurrent_handlers)),
             metrics,
         }
     }
 
-    /// Apply a new `ResolvedSecurity` to the live limiter: build a fresh
-    /// `Arc<Semaphore>` (or `None` when `max_concurrent_handlers == 0`) and
-    /// atomically swap it into the [`ArcSwapOption`] cell. Already-acquired
-    /// permits hold a clone of the previous `Arc<Semaphore>` and drop it
-    /// harmlessly on permit release; new acquires hit the new cell.
+    /// Apply a new `ResolvedSecurity` to the live limiter: build fresh work
+    /// and idle pools (or `None` when `max_concurrent_handlers == 0`) and
+    /// atomically swap them into the [`ArcSwapOption`] cell. Already-held
+    /// permits hold a clone of a previous semaphore and drop it harmlessly
+    /// on release; new acquires, parks and wakes hit the new pools.
     ///
     /// Infallible. Caller (`RuntimeReloadState::reload`) has already
     /// validated the values via `resolve_security`.
     pub fn reload(&self, cfg: &ResolvedSecurity) {
-        self.semaphore
-            .store(build_semaphore(cfg.max_concurrent_handlers));
+        self.pools.store(build_pools(cfg.max_concurrent_handlers));
     }
 
-    /// Try to acquire a permit for `conn`.
+    /// Take one slot from the pool `pick` names: `Ok(None)` when the cap is
+    /// disabled (no semaphore to hold).
+    fn take(
+        &self,
+        pick: fn(&Pools) -> &Arc<Semaphore>,
+    ) -> Result<Option<OwnedSemaphorePermit>, Exhausted> {
+        match self.pools.load_full() {
+            Some(pools) => Arc::clone(pick(&pools))
+                .try_acquire_owned()
+                .map(Some)
+                .map_err(|_| Exhausted),
+            None => Ok(None),
+        }
+    }
+
+    /// Try to acquire a work permit for `conn`.
     ///
-    /// On success returns a [`Permit`] that holds the semaphore slot and
-    /// updates the in-flight gauge. On failure returns the [`RejectReason`],
+    /// On success returns a [`Permit`] that holds a work slot and updates the
+    /// in-flight gauge. On failure returns the [`RejectReason`],
     /// records the appropriate metric counter, and emits a `tracing::debug!`
     /// breadcrumb with `reason`/`ip` so operators investigating a counter
     /// spike have something to grep for.
@@ -178,20 +299,15 @@ impl ConnectionLimiter {
             self.metrics.inbound_connection_relayed();
         }
 
-        // Load the current semaphore. `None` means the global cap is
-        // administratively disabled — skip the layer entirely.
-        let sem_permit = match self.semaphore.load_full() {
-            Some(sem) => Some(sem.try_acquire_owned().map_err(|_| {
-                self.metrics.dispatch_rejected_global();
-                tracing::debug!(
-                    reason = RejectReason::GlobalFull.as_str(),
-                    ip = ?peer_ip,
-                    "dispatch rejected: global semaphore exhausted"
-                );
-                RejectReason::GlobalFull
-            })?),
-            None => None,
-        };
+        let sem_permit = self.take(|pools| &pools.work).map_err(|Exhausted| {
+            self.metrics.dispatch_rejected_global();
+            tracing::debug!(
+                reason = RejectReason::GlobalFull.as_str(),
+                ip = ?peer_ip,
+                "dispatch rejected: work pool exhausted"
+            );
+            RejectReason::GlobalFull
+        })?;
 
         // Increment the in-flight gauge before constructing the Permit
         // so the "incremented on success" / "Drop decrements
@@ -199,7 +315,8 @@ impl ConnectionLimiter {
         // is split or the assignment is reordered.
         self.metrics.dispatch_permit_acquired();
         Ok(Permit {
-            _sem: sem_permit,
+            sem: sem_permit,
+            parked: false,
             metrics: Arc::clone(&self.metrics),
         })
     }

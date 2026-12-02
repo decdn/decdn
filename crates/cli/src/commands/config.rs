@@ -1109,7 +1109,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # otlp_endpoint = "http://localhost:4317"  # OTLP gRPC collector (http:// only); enables span export
 
 [security]
-# max_concurrent_handlers = 256             # global cap on in-flight QUIC handler tasks; 0 disables the cap
+# max_concurrent_handlers = 256             # cap on working connections, and on idle warm ones; 0 disables both
 
 [load_shed]
 # policy = "resource-pressure"              # "resource-pressure" (default) or "always-admit"

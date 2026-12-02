@@ -390,6 +390,7 @@ Implementation constraint: the payer must have a single voucher-signing and chai
 
 - Connections remain open while any stream is active (on-chain pool closure does not affect connection lifetime).
 - **Idle timeout:** 30 seconds after the last stream closes and no unacknowledged vouchers remain in flight. A connection that has never carried a voucher closes 3 seconds after its last stream closes ([§ Unpaid streams](#unpaid-streams)). Endpoints SHOULD send periodic QUIC PING frames when otherwise idle, with a default interval of 10 seconds (below the idle timeout) to prevent NAT middleboxes from dropping the mapping.
+- **Idle pool:** A paid connection with no active stream waits in the node's idle pool. It holds no slot of the connection cap, so warm connections do not refuse new clients ([ADR 013 § Wire Framing](013-schema-evolution.md#wire-framing)). When the idle pool is full, the connection closes 3 seconds after its last stream closes, with the reason `idle-full`. When a stream arrives on an idle connection and the connection cap is full, the node closes the connection with `RATE_LIMITED` and the reason `global-full`.
 
 ### Error Handling and Retry Semantics
 

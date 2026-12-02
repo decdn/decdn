@@ -2,7 +2,7 @@ use super::*;
 
 // These tests call the real `accept_budget_reached` gate the `serve`
 // loop checks at the top of its body, so a future edit to the predicate
-// or either const can't silently disable the dispatch-permit-hygiene
+// or either const can't silently disable the dispatch-slot-hygiene
 // guard (#845). They do NOT exercise the loop wiring end-to-end: the
 // loopback harness in `tests/dht_loopback.rs` proves the accept loop
 // serves multiple streams on one connection (the store→find roundtrip),
@@ -52,7 +52,7 @@ fn accept_timeout_is_short_for_first_stream_and_idle_window_after() {
 }
 
 /// A warm DHT connection never idles longer than a `cdn/client/v1`
-/// connection does, so a parked DHT peer holds its dispatch permit no
+/// connection does, so a parked DHT peer holds its idle slot no
 /// longer than an idle client.
 #[test]
 fn idle_window_never_exceeds_client_reaper() {

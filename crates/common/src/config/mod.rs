@@ -3020,7 +3020,7 @@ fn validate_otlp_endpoint(endpoint: &str) -> anyhow::Result<()> {
 /// Resolve the connection concurrency cap.
 ///
 /// `max_concurrent_handlers = 0` is the "disable this layer" sentinel: it
-/// skips the global semaphore acquire.
+/// skips both dispatch pools.
 #[cfg(test)]
 pub fn resolve_security(file: Option<&types::SecurityConfig>) -> anyhow::Result<ResolvedSecurity> {
     one_section(|bag| resolve_security_into(file, bag))
