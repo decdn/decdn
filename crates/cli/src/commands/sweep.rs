@@ -25,8 +25,7 @@ use alloy::sol_types::{SolEvent, SolValue};
 use anyhow::Context as _;
 use decdn_client::session::PaymentPoolChain;
 use decdn_common::cli;
-use decdn_common::config::DEFAULT_CHAIN_ID;
-use decdn_incentive::eth_identity;
+use decdn_common::config::FileConfig;
 use decdn_incentive::log_scan::scan_logs;
 use decdn_incentive::payment_pool::{CctpSweepReceiver, MessageTransmitterV2, PaymentPool};
 use decdn_incentive::tx::{SendOutcome, send_for_receipt};
@@ -183,7 +182,7 @@ pub(crate) fn destination_caller(message: &[u8]) -> Option<Address> {
 
 /// The operator key, data dir and config file of a sweep command.
 struct Operator {
-    file: chain_ctx::FileConfig,
+    file: FileConfig,
     keystore: PathBuf,
     password_file: Option<PathBuf>,
 }
@@ -194,22 +193,10 @@ fn resolve_operator(
     args: &cli::OperatorKeyArgs,
     global_config: Option<&Path>,
 ) -> anyhow::Result<Operator> {
-    let file = chain_ctx::load_optional_config(args.config.as_deref().or(global_config))?;
-    let data_dir = args
-        .data_dir
-        .clone()
-        .or_else(|| file.data_dir().map(Path::to_path_buf))
-        .map(|p| cli::common::expand_tilde(&p))
-        .or_else(cli::default_data_dir)
-        .context("data_dir not set and no default available (pass --data-dir)")?;
-    let keystore = args
-        .keystore
-        .clone()
-        .or_else(|| file.eth_keystore().map(Path::to_path_buf))
-        .map_or_else(
-            || eth_identity::keystore_path(&data_dir),
-            |p| cli::common::expand_tilde(&p),
-        );
+    let file = chain_ctx::load_config(args.config.as_deref().or(global_config))?.file;
+    let (data_dir, _) =
+        chain_ctx::resolve_data_dir(args.data_dir.as_deref(), &file, cli::default_data_dir)?;
+    let keystore = chain_ctx::resolve_keystore(args.keystore.as_deref(), &file, &data_dir);
     Ok(Operator {
         file,
         keystore,
@@ -399,7 +386,7 @@ async fn sweep_pool(
 /// else the known target's.
 fn chain_pools(
     select: &cli::PoolSelectArgs,
-    file: &chain_ctx::FileConfig,
+    file: &FileConfig,
 ) -> anyhow::Result<Vec<PaymentPoolChain>> {
     // The first block only matters to a scan; `0` keeps a pool whose chain
     // has no known first block.
@@ -469,17 +456,15 @@ pub async fn receive_sweeps(
     global_config: Option<&Path>,
 ) -> anyhow::Result<()> {
     let op = resolve_operator(&args.operator, global_config)?;
-    let governance_chain_id = args
-        .governance
-        .governance_chain_id
-        .or_else(|| op.file.chain_id())
-        .unwrap_or(DEFAULT_CHAIN_ID);
+    let governance_chain_id =
+        chain_ctx::resolve_chain_id(args.governance.governance_chain_id, &op.file);
     let known = crate::known_chains::by_chain_id(governance_chain_id);
+    let bc = op.file.blockchain.as_ref();
     let governance_rpc = args
         .governance
         .governance_rpc_url
         .clone()
-        .or_else(|| op.file.rpc_url().map(str::to_owned))
+        .or_else(|| bc.and_then(|b| b.rpc_url.clone()))
         .or_else(|| known.map(|k| k.public_rpc.to_owned()))
         .context(
             "governance rpc_url not set (--governance-rpc-url or blockchain.rpc_url): sweeps \
@@ -488,7 +473,7 @@ pub async fn receive_sweeps(
     let receiver_raw = match args
         .cctp_sweep_receiver_address
         .clone()
-        .or_else(|| op.file.cctp_sweep_receiver_address().map(str::to_owned))
+        .or_else(|| bc.and_then(|b| b.cctp_sweep_receiver_address.clone()))
     {
         Some(raw) => raw,
         None => known
@@ -503,7 +488,7 @@ pub async fn receive_sweeps(
     let iris = args
         .iris
         .clone()
-        .or_else(|| op.file.cctp_iris_url().map(str::to_owned))
+        .or_else(|| bc.and_then(|b| b.cctp_iris_url.clone()))
         .or_else(|| known.map(|k| k.cctp_iris_url.to_owned()))
         .context(
             "the CCTP attestation service is not set (--iris or blockchain.cctp_iris_url), such \
@@ -607,7 +592,7 @@ pub(crate) fn distinct(sweeps: Vec<SweepTx>) -> Vec<SweepTx> {
 async fn find_sweeps(
     select: &cli::PoolSelectArgs,
     from_block: Option<u64>,
-    file: &chain_ctx::FileConfig,
+    file: &FileConfig,
     operator: Address,
 ) -> anyhow::Result<Vec<SweepTx>> {
     let span = scan_span(file)?;

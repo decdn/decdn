@@ -23,13 +23,12 @@ use decdn_client::buyer_pool::{
 use decdn_common::admin::{AdminRpcClient as _, BuyerPoolsResponse};
 use decdn_common::cli::{self, common::expand_tilde};
 use decdn_common::config::{
-    DEFAULT_CHAIN_ID, DEFAULT_REDEEM_INTERVAL_SECS, FileConfig, capability_expiry_margin_secs,
-    load_file_config,
+    DEFAULT_REDEEM_INTERVAL_SECS, FileConfig, capability_expiry_margin_secs, load_file_config,
 };
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
 use decdn_incentive::buyer_pool::{BuyerLoad, BuyerPoolState, BuyerPoolStore};
 use decdn_incentive::buyer_pool_redb::{ReadOnlyBuyerPoolStore, RedbBuyerPoolStore};
-use decdn_incentive::eth_identity::{self, PasswordUse, load_signer};
+use decdn_incentive::eth_identity::{PasswordUse, load_signer};
 use decdn_incentive::payment_pool::{PaymentPool, enumerate_owned_pools};
 use decdn_incentive::tx::{RECEIPT_TIMEOUT, await_receipt};
 use decdn_incentive::{
@@ -90,14 +89,8 @@ impl Resolved {
 /// Resolve the buyer-store data dir: flag > `[identity]` config > client-scoped
 /// `~/.decdn/client` default. Shared by the read-only `list` path (which needs
 /// nothing else) and [`resolve_chain`].
-fn resolve_data_dir(data_dir: Option<PathBuf>, file: &FileConfig) -> anyhow::Result<PathBuf> {
-    data_dir
-        .or_else(|| file.identity.as_ref().and_then(|i| i.data_dir.clone()))
-        .map(|p| expand_tilde(&p))
-        .or_else(cli::default_client_data_dir)
-        .ok_or_else(|| {
-            anyhow::anyhow!("data_dir not set and no default available (pass --data-dir)")
-        })
+fn resolve_data_dir(data_dir: Option<&Path>, file: &FileConfig) -> anyhow::Result<PathBuf> {
+    chain_ctx::resolve_data_dir(data_dir, file, cli::default_client_data_dir).map(|(dir, _)| dir)
 }
 
 /// Every pool the command may act on: `--pool`, else every configured pool.
@@ -105,15 +98,7 @@ fn resolve_pools(
     args: &cli::PoolChainArgs,
     file: &FileConfig,
 ) -> anyhow::Result<Vec<decdn_client::session::PaymentPoolChain>> {
-    let bc = file.blockchain.as_ref();
-    super::pool_select::resolve_pools(
-        &args.payment,
-        bc.map(|b| b.payment_chains.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(Into::into),
-        bc.and_then(|b| b.chain_id).unwrap_or(DEFAULT_CHAIN_ID),
-    )
+    chain_ctx::resolve_payment_pools(&args.payment, file, chain_ctx::resolve_chain_id(None, file))
 }
 
 /// The command's coordinates on one `pool`: the keystore and data dir resolve
@@ -123,19 +108,11 @@ fn resolve_chain_for(
     file: &FileConfig,
     pool: &decdn_client::session::PaymentPoolChain,
 ) -> anyhow::Result<Resolved> {
-    let bc = file.blockchain.as_ref();
     let rpc_url = pool.rpc_url.clone();
     let payment_pool = pool.deployment.payment_pool;
     let chain_id = pool.deployment.chain_id;
-    let data_dir = resolve_data_dir(args.data_dir.clone(), file)?;
-    let keystore = args
-        .keystore
-        .clone()
-        .or_else(|| bc.and_then(|b| b.eth_keystore.clone()))
-        .map_or_else(
-            || eth_identity::keystore_path(&data_dir),
-            |p| expand_tilde(&p),
-        );
+    let data_dir = resolve_data_dir(args.data_dir.as_deref(), file)?;
+    let keystore = chain_ctx::resolve_keystore(args.keystore.as_deref(), file, &data_dir);
     Ok(Resolved {
         rpc_url,
         payment_pool,
@@ -227,7 +204,7 @@ async fn open(args: &cli::PoolOpenArgs, config_path: Option<&Path>) -> anyhow::R
     // Before chain coordinates are even resolved, and so before the keystore
     // prompt: escrowing into a store the daemon never reads is the failure,
     // not a degraded outcome, and the answer depends only on the data dir.
-    let data_dir = resolve_data_dir(args.chain.data_dir.clone(), &file)?;
+    let data_dir = resolve_data_dir(args.chain.data_dir.as_deref(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "open a pool")?;
     let chain = resolve_verified_chain(&args.chain, &file).await?;
     let signer = Arc::new(load_buyer_signer(&chain)?);
@@ -335,7 +312,7 @@ struct PoolOpenJson {
 /// `decdn pool top-up`: add funds to a pool the caller owns (`topUp`).
 async fn top_up_cmd(args: &cli::PoolTopUpArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
-    let data_dir = resolve_data_dir(args.chain.data_dir.clone(), &file)?;
+    let data_dir = resolve_data_dir(args.chain.data_dir.as_deref(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "top up a pool")?;
     let pool_id = parse_pool_id(&args.pool_id)?;
     let chain = resolve_verified_chain(&args.chain, &file).await?;
@@ -1281,7 +1258,8 @@ async fn close(args: &cli::PoolCloseArgs, config_path: Option<&Path>) -> anyhow:
     // the `--all` sweep (clap's arg group guarantees exactly one of the two).
     let target = args.pool_id.as_deref().map(parse_pool_id).transpose()?;
 
-    let store_owner = classify_buyer_store(&resolve_data_dir(args.chain.data_dir.clone(), &file)?)?;
+    let store_owner =
+        classify_buyer_store(&resolve_data_dir(args.chain.data_dir.as_deref(), &file)?)?;
     if target.is_none() {
         // `--all` enumerates from chain, not from the store, so on a node data
         // dir it would close the pool the daemon is paying from right now.
@@ -1409,7 +1387,8 @@ async fn reclaim(args: &cli::PoolReclaimArgs, config_path: Option<&Path>) -> any
     // the `--all` sweep (clap's arg group guarantees exactly one of the two).
     let target = args.pool_id.as_deref().map(parse_pool_id).transpose()?;
 
-    let store_owner = classify_buyer_store(&resolve_data_dir(args.chain.data_dir.clone(), &file)?)?;
+    let store_owner =
+        classify_buyer_store(&resolve_data_dir(args.chain.data_dir.as_deref(), &file)?)?;
     if target.is_none() {
         store_owner.refuse_sweep("reclaim")?;
     }

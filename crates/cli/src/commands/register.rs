@@ -120,9 +120,9 @@ pub(crate) async fn ensure_multiaddrs_fit<P: Provider>(
 ///    source is not dialable; its operator sets `network.external_addrs` or
 ///    passes the forwarded address with `--multiaddr` instead.
 ///
-/// `external` is the list [`chain_ctx::FileConfig::external_addrs`] already
-/// returned for this `file`, when the caller parsed it earlier; `None` parses
-/// it here. It is ignored when `explicit` is non-empty.
+/// `external` is the list [`chain_ctx::external_addrs`] already returned for
+/// `loaded`, when the caller parsed it earlier; `None` parses it here. It is
+/// ignored when `explicit` is non-empty.
 ///
 /// The chosen default is reported on stderr, so `--json` stdout stays
 /// machine-readable. Each note names the config file it read; a fallback note
@@ -135,7 +135,7 @@ pub(crate) async fn ensure_multiaddrs_fit<P: Provider>(
 /// when no `explicit` multiaddr is given.
 pub(crate) fn registration_multiaddrs(
     explicit: &[String],
-    file: &chain_ctx::FileConfig,
+    loaded: &chain_ctx::LoadedConfig,
     external: Option<Vec<std::net::SocketAddr>>,
 ) -> anyhow::Result<Vec<String>> {
     if !explicit.is_empty() {
@@ -143,7 +143,7 @@ pub(crate) fn registration_multiaddrs(
     }
     let external = match external {
         Some(external) => external,
-        None => file.external_addrs()?,
+        None => chain_ctx::external_addrs(&loaded.file)?,
     };
     if !external.is_empty() {
         let chosen: Vec<String> = external
@@ -152,12 +152,12 @@ pub(crate) fn registration_multiaddrs(
             .collect();
         eprintln!(
             "note: no --multiaddr given; registering network.external_addrs{}: {}",
-            read_from(file.source()),
+            read_from(&loaded.source),
             chosen.join(", ")
         );
         return Ok(chosen);
     }
-    let bind_port = file.bind_port();
+    let bind_port = chain_ctx::bind_port(&loaded.file);
     let chosen = default_multiaddrs(&decdn_common::net::route_public_ips(), bind_port);
     if chosen.is_empty() {
         eprintln!(
@@ -165,12 +165,12 @@ pub(crate) fn registration_multiaddrs(
              (behind NAT); registering none. Peers reach the node through the relay and its pkarr \
              record. If UDP {bind_port} is forwarded to this host, set the forwarded address \
              in network.external_addrs or pass it with --multiaddr.",
-            no_external_addrs(file.source()),
+            no_external_addrs(&loaded.source),
         );
     } else {
         eprintln!(
             "note: no --multiaddr given ({}); registering this host's public address: {}",
-            no_external_addrs(file.source()),
+            no_external_addrs(&loaded.source),
             chosen.join(", ")
         );
     }

@@ -4,7 +4,9 @@ use alloy::signers::local::PrivateKeySigner;
 use decdn_client::NoSourceHasBlob;
 use decdn_client::ProvenSize;
 use decdn_client::bundle::parse_hash;
+use decdn_common::config::DEFAULT_CHAIN_ID;
 use decdn_incentive::capacity_bond_domain;
+use decdn_incentive::eth_identity;
 use std::assert_matches;
 
 fn common() -> cli::ClientFetchArgs {

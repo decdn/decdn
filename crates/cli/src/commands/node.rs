@@ -24,8 +24,7 @@ use decdn_common::admin::{
     LanesResponse, PendingRedeem, ReloadResponse, StatusResponse,
 };
 use decdn_common::cli;
-use decdn_common::cli::ConfigPathSource;
-use decdn_common::cli::common::expand_tilde;
+use decdn_common::config::types::ObservabilityConfig;
 use decdn_common::config::{DEFAULT_ADMIN_PORT, DEFAULT_METRICS_PORT};
 use decdn_protocol::Region;
 
@@ -46,6 +45,8 @@ pub(crate) struct LoopbackPort {
     env: &'static str,
     /// The key under `[observability]` that holds the port.
     config_key: &'static str,
+    /// Reads that key from a parsed `[observability]` table.
+    from_config: fn(&ObservabilityConfig) -> Option<u16>,
     /// The server's name, as error messages spell it.
     server: &'static str,
     /// The port when nothing else names one.
@@ -57,6 +58,7 @@ pub(crate) const ADMIN_PORT: LoopbackPort = LoopbackPort {
     flag: "--admin-url",
     env: "DECDN_ADMIN_PORT",
     config_key: "admin_port",
+    from_config: |o| o.admin_port,
     server: "admin",
     default: DEFAULT_ADMIN_PORT,
 };
@@ -66,6 +68,7 @@ pub(crate) const METRICS_PORT: LoopbackPort = LoopbackPort {
     flag: "--metrics-url",
     env: "DECDN_METRICS_PORT",
     config_key: "metrics_port",
+    from_config: |o| o.metrics_port,
     server: "metrics",
     default: DEFAULT_METRICS_PORT,
 };
@@ -78,11 +81,12 @@ impl LoopbackPort {
     ///    file) would otherwise be unreachable: the CLI would dial the default
     ///    and report "is the node running?" (#864). A malformed or `0` value
     ///    errors rather than silently falling through.
-    /// 3. `observability.<config_key>` from the TOML config file — either the
-    ///    caller's explicit path or the default `~/.decdn/node.toml`. An
-    ///    explicit path that doesn't exist is an error; a missing default path
-    ///    falls through. A `0` port in the file is an operator opt-out and
-    ///    errors here rather than silently probing the default.
+    /// 3. `observability.<config_key>` from the TOML config file, loaded by
+    ///    [`chain_ctx::load_config`] — either the caller's explicit path or
+    ///    the default `~/.decdn/node.toml`. An explicit path that doesn't
+    ///    exist is an error; a missing default path falls through. A `0` port
+    ///    in the file is an operator opt-out and errors here rather than
+    ///    silently probing the default.
     /// 4. The default port on `127.0.0.1`.
     ///
     /// The host is always `127.0.0.1`: the daemon can bind `0.0.0.0` / `::`,
@@ -99,16 +103,8 @@ impl LoopbackPort {
         if let Some(url) = self.url_from_env(std::env::var(self.env).ok())? {
             return Ok(url);
         }
-        let (resolved_path, source) = match config_path {
-            Some(p) => (Some(expand_tilde(p)), ConfigPathSource::Explicit),
-            None => (
-                cli::common::default_config_path(),
-                ConfigPathSource::Default,
-            ),
-        };
-        let port = self
-            .port_from_config_file(resolved_path.as_deref(), source)?
-            .unwrap_or(self.default);
+        let loaded = chain_ctx::load_config(config_path)?;
+        let port = self.port_from_config(&loaded)?.unwrap_or(self.default);
         Ok(format!("http://127.0.0.1:{port}"))
     }
 
@@ -135,54 +131,20 @@ impl LoopbackPort {
         Ok(Some(format!("http://127.0.0.1:{port}")))
     }
 
-    /// Read `observability.<config_key>` from a TOML config file. Returns:
-    /// - `Ok(None)` when `path` is `None`, or when `path` is the *default*
-    ///   path and the file doesn't exist (operator hasn't set up a config
-    ///   file yet — fall through to the built-in default).
+    /// Read `observability.<config_key>` from a loaded config. Returns:
+    /// - `Ok(None)` when no file was read or the file sets no port: the
+    ///   caller falls through to the built-in default.
     /// - `Ok(Some(port))` for a positive port value.
-    /// - `Err` if the file exists but can't be parsed, if the port is not a
-    ///   `u16`, if the operator explicitly set it to `0` (which disables the
-    ///   server), or if `source` is `Explicit` and the file is
-    ///   missing/unreadable.
-    ///
-    /// The file is read as a bare TOML table rather than the full
-    /// `FileConfig`, so an operator's typo in an unrelated section can't make
-    /// these commands unusable.
-    fn port_from_config_file(
-        &self,
-        path: Option<&Path>,
-        source: ConfigPathSource,
-    ) -> anyhow::Result<Option<u16>> {
-        let Some(path) = path else { return Ok(None) };
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(err) => {
-                return match (err.kind(), source) {
-                    // Default path not yet created: fall through to the built-in.
-                    (io::ErrorKind::NotFound, ConfigPathSource::Default) => Ok(None),
-                    // Permission problems usually point at file mode / ownership,
-                    // not a wrong path — give the operator that nudge rather than
-                    // a generic "failed to read".
-                    (io::ErrorKind::PermissionDenied, _) => Err(anyhow::anyhow!(
-                        "cannot read config file {}: permission denied; check file mode and \
-                         ownership",
-                        path.display()
-                    )),
-                    _ => Err(anyhow::anyhow!(
-                        "failed to read config file {}: {err}",
-                        path.display()
-                    )),
-                };
-            }
+    /// - `Err` if the operator set it to `0`, which disables the server.
+    fn port_from_config(&self, loaded: &chain_ctx::LoadedConfig) -> anyhow::Result<Option<u16>> {
+        let chain_ctx::ConfigSource::Read(path) = &loaded.source else {
+            return Ok(None);
         };
-        let parse_err = || format!("failed to parse config file {}", path.display());
-        let table: toml::Table = toml::from_str(&contents).with_context(parse_err)?;
-        let port = table
-            .get("observability")
-            .and_then(|o| o.get(self.config_key))
-            .map(|v| v.clone().try_into::<u16>())
-            .transpose()
-            .with_context(parse_err)?;
+        let port = loaded
+            .file
+            .observability
+            .as_ref()
+            .and_then(|o| (self.from_config)(o));
         match port {
             Some(0) => anyhow::bail!(
                 "config {} disables the {} server (observability.{} = 0); pass {} or enable \
@@ -1483,7 +1445,7 @@ fn format_interval(secs: u64) -> String {
 /// without it, candidates are printed as listed, with no RTT.
 pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
 
     let node_id = args

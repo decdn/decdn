@@ -183,7 +183,7 @@ fn read_error(reason: &str) -> BuyerBalance {
     BuyerBalance::ReadError(reason.to_owned())
 }
 
-fn file(body: &str) -> chain_ctx::FileConfig {
+fn file(body: &str) -> decdn_common::config::FileConfig {
     toml::from_str(body).unwrap()
 }
 
@@ -399,7 +399,7 @@ fn plan_error(plan: &BuyerUsdcPlan) -> Option<&str> {
 
 /// A `[blockchain]` table whose first payment chain lists `pools`, followed
 /// by `extra` `[blockchain]` keys.
-fn with_pools(pools: &[&str], extra: &str) -> chain_ctx::FileConfig {
+fn with_pools(pools: &[&str], extra: &str) -> decdn_common::config::FileConfig {
     let pools = pools
         .iter()
         .map(|pool| format!("\"{pool}\""))

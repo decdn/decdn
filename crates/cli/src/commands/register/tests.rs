@@ -4,13 +4,16 @@ use super::*;
 fn explicit_multiaddrs_win_over_the_default() {
     let explicit = vec!["/ip4/198.51.100.7/udp/5000/quic-v1".to_string()];
     assert_eq!(
-        registration_multiaddrs(&explicit, &chain_ctx::FileConfig::default(), None).unwrap(),
+        registration_multiaddrs(&explicit, &chain_ctx::LoadedConfig::default(), None).unwrap(),
         explicit
     );
 }
 
-fn file(toml_src: &str) -> chain_ctx::FileConfig {
-    toml::from_str(toml_src).unwrap()
+fn file(toml_src: &str) -> chain_ctx::LoadedConfig {
+    chain_ctx::LoadedConfig {
+        file: toml::from_str(toml_src).unwrap(),
+        source: chain_ctx::ConfigSource::NoPath,
+    }
 }
 
 #[test]
@@ -75,7 +78,7 @@ fn explicit_multiaddrs_win_over_a_parsed_list() {
     let explicit = vec!["/ip4/198.51.100.7/udp/5000/quic-v1".to_string()];
     let parsed = vec!["8.8.8.8:4433".parse().unwrap()];
     assert_eq!(
-        registration_multiaddrs(&explicit, &chain_ctx::FileConfig::default(), Some(parsed))
+        registration_multiaddrs(&explicit, &chain_ctx::LoadedConfig::default(), Some(parsed))
             .unwrap(),
         explicit
     );
@@ -86,14 +89,14 @@ fn notes_name_the_config_file_read() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("node.toml");
     std::fs::write(&path, "[network]\nbind_port = 4433\n").unwrap();
-    let file = chain_ctx::load_optional_config(Some(&path)).unwrap();
-    assert_eq!(file.source(), &chain_ctx::ConfigSource::Read(path.clone()));
+    let loaded = chain_ctx::load_config(Some(&path)).unwrap();
+    assert_eq!(loaded.source, chain_ctx::ConfigSource::Read(path.clone()));
     assert_eq!(
-        no_external_addrs(file.source()),
+        no_external_addrs(&loaded.source),
         format!("{} sets no network.external_addrs address", path.display())
     );
     assert_eq!(
-        read_from(file.source()),
+        read_from(&loaded.source),
         format!(" from {}", path.display())
     );
 }

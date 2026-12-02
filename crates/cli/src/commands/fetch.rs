@@ -63,9 +63,9 @@ use decdn_client::{
     StopPolicy, StreamStores, Streamer, UpstreamRefused, UpstreamVoucherRejected,
 };
 use decdn_common::cli::{self, common::expand_tilde};
-use decdn_common::config::{DEFAULT_CHAIN_ID, FileConfig, load_file_config};
+use decdn_common::config::{FileConfig, load_file_config};
 use decdn_incentive::buyer_pool::BuyerPoolStore;
-use decdn_incentive::eth_identity::{self, PasswordUse, load_signer};
+use decdn_incentive::eth_identity::{PasswordUse, load_signer};
 use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::rate::min_payment;
 use decdn_incentive::{CapabilityGrant, PoolId, capacity_bond_domain};
@@ -77,6 +77,7 @@ use decdn_client::provider;
 
 use super::activity::ActivityRecorder;
 use super::buyer_store::{DataDirSource, chain_adoption_for_buy, open_client_store_for_buy};
+use super::chain_ctx;
 use super::fetch_timings::{FetchTimings, Mark};
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
 use super::tab_progress::TabProgress;
@@ -212,18 +213,15 @@ fn parse_region_allowlist(file: &FileConfig) -> Vec<decdn_protocol::Region> {
 /// # Errors
 ///
 /// No governance RPC endpoint is named.
-pub(crate) fn resolve_governance(
+fn resolve_governance(
     args: &cli::GovernanceChainArgs,
-    bc: Option<&decdn_common::config::types::BlockchainConfig>,
+    file: &FileConfig,
 ) -> anyhow::Result<(u64, String)> {
-    let chain_id = args
-        .governance_chain_id
-        .or_else(|| bc.and_then(|b| b.chain_id))
-        .unwrap_or(DEFAULT_CHAIN_ID);
+    let chain_id = chain_ctx::resolve_chain_id(args.governance_chain_id, file);
     let rpc_url = args
         .governance_rpc_url
         .clone()
-        .or_else(|| bc.and_then(|b| b.rpc_url.clone()))
+        .or_else(|| file.blockchain.as_ref().and_then(|b| b.rpc_url.clone()))
         .context(
             "governance rpc_url not set (--governance-rpc-url or blockchain.rpc_url): the \
              node registry and the signature domains live on the governance chain",
@@ -236,15 +234,8 @@ pub(crate) fn resolve_chain(
     file: &FileConfig,
 ) -> anyhow::Result<ResolvedChain> {
     let bc = file.blockchain.as_ref();
-    let (governance_chain_id, governance_rpc_url) = resolve_governance(&args.governance, bc)?;
-    let payment_pools = super::pool_select::resolve_pools(
-        &args.payment,
-        bc.map(|b| b.payment_chains.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(Into::into),
-        governance_chain_id,
-    )?;
+    let (governance_chain_id, governance_rpc_url) = resolve_governance(&args.governance, file)?;
+    let payment_pools = chain_ctx::resolve_payment_pools(&args.payment, file, governance_chain_id)?;
 
     // Required: every answer's signature verifies under the `CapacityBond`
     // domain, and auto-discovery reads its registry.
@@ -274,32 +265,12 @@ pub(crate) fn resolve_chain(
     // Which step won is carried forward: on a node host `identity.data_dir`
     // points at the daemon's dir, and buying from there under the node's own
     // keystore is a refusal unless the operator asked for it by name (#2082).
-    let (data_dir, data_dir_source) = args
-        .data_dir
-        .clone()
-        .map(|p| (p, DataDirSource::Flag))
-        .or_else(|| {
-            file.identity
-                .as_ref()
-                .and_then(|i| i.data_dir.clone())
-                .map(|p| (p, DataDirSource::Config))
-        })
-        .map(|(p, source)| (expand_tilde(&p), source))
-        .or_else(|| cli::default_client_data_dir().map(|p| (p, DataDirSource::Default)))
-        .ok_or_else(|| {
-            anyhow::anyhow!("data_dir not set and no default available (pass --data-dir)")
-        })?;
+    let (data_dir, data_dir_source) =
+        chain_ctx::resolve_data_dir(args.data_dir.as_deref(), file, cli::default_client_data_dir)?;
 
     // Keystore: an explicit `--keystore`/`blockchain.eth_keystore` wins; otherwise
     // `keystore.json` under the (client-scoped) data dir.
-    let keystore = args
-        .keystore
-        .clone()
-        .or_else(|| bc.and_then(|b| b.eth_keystore.clone()))
-        .map_or_else(
-            || eth_identity::keystore_path(&data_dir),
-            |p| expand_tilde(&p),
-        );
+    let keystore = chain_ctx::resolve_keystore(args.keystore.as_deref(), file, &data_dir);
 
     // The deposit knob carries the same invariant the daemon resolver
     // (`resolve_blockchain_into`) enforces, and it must be checked HERE too: this

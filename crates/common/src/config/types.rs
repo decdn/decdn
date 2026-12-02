@@ -111,9 +111,8 @@ pub struct NetworkConfig {
     /// addresses as public in place of the host's own. When the list
     /// holds any address, `decdn setup` and `decdn node register` register
     /// these addresses if no `--multiaddr` is given; an empty list counts as
-    /// unset. The daemon expands `${VAR}` in an entry; `decdn setup` and
-    /// `decdn node register` read the file raw and refuse such an entry. A
-    /// change takes effect on restart.
+    /// unset. The daemon and the CLI expand `${VAR}` in an entry. A change
+    /// takes effect on restart.
     pub external_addrs: Option<Vec<String>>,
     /// Operator-configurable address discovery (#818 scope 1). Absent => the
     /// node uses the n0-hosted pkarr/DNS discovery (`presets::N0`, unchanged).

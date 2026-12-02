@@ -472,85 +472,44 @@ fn admin_url_from_env_zero_and_malformed_error() {
     assert!(ADMIN_PORT.url_from_env(Some("70000".to_string())).is_err());
 }
 
-/// No path reads nothing, whatever the source. Tested at the helper rather
-/// than the resolver because `resolve_url(None, None)` reads
+/// The port `port` reads from a config file holding `body`.
+fn port_in(port: &LoopbackPort, body: &str) -> anyhow::Result<Option<u16>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("node.toml");
+    std::fs::write(&path, body)?;
+    port.port_from_config(&chain_ctx::load_config(Some(&path))?)
+}
+
+/// No file read means no port, whatever the reason. Tested at the helper
+/// rather than the resolver because `resolve_url(None, None)` reads
 /// `~/.decdn/node.toml` if it exists, which is non-hermetic on a developer
 /// machine with a real config file.
 #[test]
-fn port_from_config_file_returns_none_when_path_is_none() -> anyhow::Result<()> {
+fn port_from_config_is_none_without_a_file() -> anyhow::Result<()> {
     assert_eq!(
-        ADMIN_PORT.port_from_config_file(None, ConfigPathSource::Default)?,
+        ADMIN_PORT.port_from_config(&chain_ctx::LoadedConfig::default())?,
         None
     );
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(None, ConfigPathSource::Explicit)?,
-        None
-    );
+    let missing = chain_ctx::LoadedConfig {
+        source: chain_ctx::ConfigSource::Missing("/nonexistent/node.toml".into()),
+        ..chain_ctx::LoadedConfig::default()
+    };
+    assert_eq!(ADMIN_PORT.port_from_config(&missing)?, None);
     Ok(())
 }
 
 #[test]
-fn port_from_config_file_missing_default_returns_none() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("absent.toml");
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Default)?,
-        None
-    );
+fn port_from_config_reads_each_listener_port() -> anyhow::Result<()> {
+    let body = "[observability]\nadmin_port = 7777\nmetrics_port = 9999\n";
+    assert_eq!(port_in(&ADMIN_PORT, body)?, Some(7777));
+    assert_eq!(port_in(&METRICS_PORT, body)?, Some(9999));
+    assert_eq!(port_in(&ADMIN_PORT, "")?, None);
     Ok(())
 }
 
 #[test]
-fn port_from_config_file_missing_explicit_errors() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("absent.toml");
-    let err = ADMIN_PORT
-        .port_from_config_file(Some(&path), ConfigPathSource::Explicit)
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected explicit-missing error"))?
-        .to_string();
-    assert!(
-        err.contains("failed to read config file"),
-        "missing context: {err}"
-    );
-    Ok(())
-}
-
-#[test]
-fn port_from_config_file_reads_admin_port_default_path() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    std::fs::write(&path, b"[observability]\nadmin_port = 12345\n")?;
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Default)?,
-        Some(12345)
-    );
-    Ok(())
-}
-
-#[test]
-fn port_from_config_file_reads_admin_port_explicit_path() -> anyhow::Result<()> {
-    // Explicit-source + valid file must succeed the same way as the
-    // default-source case. Without this test, a regression that
-    // broadened the explicit-source error arm to swallow successes
-    // would still pass CI.
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    std::fs::write(&path, b"[observability]\nadmin_port = 7777\n")?;
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Explicit)?,
-        Some(7777)
-    );
-    Ok(())
-}
-
-#[test]
-fn port_from_config_file_errors_on_explicit_zero() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    std::fs::write(&path, b"[observability]\nadmin_port = 0\n")?;
-    let err = ADMIN_PORT
-        .port_from_config_file(Some(&path), ConfigPathSource::Default)
+fn port_from_config_errors_on_explicit_zero() -> anyhow::Result<()> {
+    let err = port_in(&ADMIN_PORT, "[observability]\nadmin_port = 0\n")
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected error for explicit 0"))?
         .to_string();
@@ -562,40 +521,28 @@ fn port_from_config_file_errors_on_explicit_zero() -> anyhow::Result<()> {
 }
 
 #[test]
-fn port_from_config_file_errors_on_invalid_toml() -> anyhow::Result<()> {
+fn resolve_url_errors_on_a_missing_or_invalid_explicit_file() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("broken.toml");
-    std::fs::write(&path, b"not = valid = toml")?;
-    let err = ADMIN_PORT
-        .port_from_config_file(Some(&path), ConfigPathSource::Default)
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected parse error"))?
-        .to_string();
-    assert!(err.contains("parse"), "missing context: {err}");
-    Ok(())
-}
-
-// Locks in the partial-deserializer choice: a wrong type in some
-// unrelated section (here, a malformed `[network]` field that the
-// full FileConfig would reject) must not stop these commands from
-// resolving the admin port. If a future refactor reverts to
-// parsing FileConfig, this test fails.
-#[test]
-fn port_from_config_file_ignores_unrelated_field_errors() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    // `network.bind_addr` would be a string in the real schema;
-    // making it an integer is a guaranteed type-mismatch for the
-    // full FileConfig, but the bare-table read never looks at
-    // `network` so it must round-trip fine.
-    std::fs::write(
-        &path,
-        b"[observability]\nadmin_port = 4242\n[network]\nbind_addr = 7\n",
-    )?;
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Default)?,
-        Some(4242)
+    let missing = dir.path().join("absent.toml");
+    let err = format!(
+        "{:#}",
+        ADMIN_PORT
+            .resolve_url(None, Some(&missing))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected explicit-missing error"))?
     );
+    assert!(err.contains("failed to read config file"), "{err}");
+
+    let broken = dir.path().join("broken.toml");
+    std::fs::write(&broken, b"not = valid = toml")?;
+    let err = format!(
+        "{:#}",
+        ADMIN_PORT
+            .resolve_url(None, Some(&broken))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected parse error"))?
+    );
+    assert!(err.contains("parse"), "missing context: {err}");
     Ok(())
 }
 

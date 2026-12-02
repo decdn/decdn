@@ -27,14 +27,15 @@ use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::cli::{
     GetArgs, ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyArgs,
 };
-use decdn_common::config::DEFAULT_GET_LOGS_MAX_BLOCK_SPAN;
 use decdn_incentive::log_scan::{ScanEvent, scan_logs};
 use decdn_incentive::payment_pool::PaymentPool;
 
 use super::bundle_pull::human_bytes;
 use super::chain_ctx;
 use super::civil_time::{format_rfc3339, parse_rfc3339};
-use super::node::earnings_chain::{block_at_or_after, bounded, print_retry, scan_failed};
+use super::node::earnings_chain::{
+    block_at_or_after, bounded, print_retry, scan_failed, scan_span,
+};
 use super::quote::usdc_short;
 use crate::known_chains;
 
@@ -621,12 +622,12 @@ fn settle_coordinates(
     known: Option<&known_chains::PaymentChainAddresses>,
     config_path: Option<&Path>,
 ) -> anyhow::Result<(String, NonZeroU64)> {
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let rpc_url = args
         .rpc_url
         .clone()
         .or_else(|| {
-            file.payment_chains()
+            chain_ctx::payment_chains(&file)
                 .iter()
                 .find(|entry| entry.chain_id == Some(chain_id))
                 .and_then(|entry| entry.rpc_url.clone())
@@ -635,16 +636,7 @@ fn settle_coordinates(
         .ok_or_else(|| {
             anyhow::anyhow!("no RPC is known for payment chain {chain_id}; pass --rpc-url")
         })?;
-    let span = NonZeroU64::new(
-        file.get_logs_max_block_span()
-            .unwrap_or(DEFAULT_GET_LOGS_MAX_BLOCK_SPAN),
-    )
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "blockchain.get_logs_max_block_span = 0 would scan one block per request; use at \
-             least 1"
-        )
-    })?;
+    let span = scan_span(&file)?;
     Ok((rpc_url, span))
 }
 

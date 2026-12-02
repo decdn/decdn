@@ -1,4 +1,6 @@
 use super::*;
+use decdn_common::config::DEFAULT_CHAIN_ID;
+use decdn_incentive::eth_identity;
 use std::assert_matches;
 
 #[test]

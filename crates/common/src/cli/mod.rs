@@ -27,8 +27,8 @@ pub mod sponsor;
 pub mod whoami;
 
 pub use common::{
-    CommonChainArgs, ConfigPathSource, GovernanceChainArgs, LogFormat, PoolSelectArgs,
-    default_client_data_dir, default_config_path, default_data_dir,
+    CommonChainArgs, GovernanceChainArgs, LogFormat, PoolSelectArgs, default_client_data_dir,
+    default_config_path, default_data_dir,
 };
 pub use config_cmd::{ConfigArgs, ConfigCommand, ConfigInitArgs, ConfigValidateArgs};
 pub use dashboard::DashboardArgs;

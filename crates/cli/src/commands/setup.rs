@@ -223,8 +223,8 @@ enum BuyerUsdcPlan {
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
+    let loaded = chain_ctx::load_config(config_path)?;
+    let resolved = chain_ctx::resolve(&args.chain, &loaded.file)?;
     let cb_addr = resolved.capacity_bond_address;
     let json = args.chain.common.json;
     let dry_run = args.chain.common.dry_run;
@@ -237,7 +237,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     // due. Either way the chosen multiaddrs are checked against the on-chain
     // size ceiling before the terms prompt and any transaction.
     let clean_slate_external = (args.multiaddrs.is_empty() && !key_path.exists())
-        .then(|| file.external_addrs())
+        .then(|| chain_ctx::external_addrs(&loaded.file))
         .transpose()?;
     let default_keystore = eth_identity::keystore_path(&resolved.data_dir);
     let mut keys_generated = false;
@@ -256,7 +256,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                 );
                 return dry_run_without_keys(
                     &resolved,
-                    &file,
+                    &loaded,
                     cb_addr,
                     args.mbps,
                     &args.multiaddrs,
@@ -317,7 +317,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         .await
         .context("failed to read gas price")?;
     let clock_skew = measure_clock_skew(&resolved.rpc_url).await;
-    let buyer_usdc = match buyer_usdc_plan(&file) {
+    let buyer_usdc = match buyer_usdc_plan(&loaded.file) {
         BuyerUsdcPlan::Off => None,
         BuyerUsdcPlan::Settled(row) => Some(row),
         BuyerUsdcPlan::Read {
@@ -396,7 +396,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
             match registration_status(readiness.node_id, readiness.active, local_node_id) {
                 RegistrationStatus::Due => {
                     let multiaddrs =
-                        register::registration_multiaddrs(&args.multiaddrs, &file, None)?;
+                        register::registration_multiaddrs(&args.multiaddrs, &loaded, None)?;
                     register::ensure_multiaddrs_fit(&bond_contract, cb_addr, &multiaddrs).await?;
                     multiaddrs.len()
                 }
@@ -467,7 +467,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         None
     } else {
         let multiaddrs =
-            register::registration_multiaddrs(&args.multiaddrs, &file, clean_slate_external)?;
+            register::registration_multiaddrs(&args.multiaddrs, &loaded, clean_slate_external)?;
         register::ensure_multiaddrs_fit(&bond_contract, cb_addr, &multiaddrs).await?;
         let terms_hash = accept_current_terms(&bond_contract, cb_addr, args.accept_terms).await?;
         Some((terms_hash, multiaddrs))
@@ -808,7 +808,7 @@ async fn read_readiness<P: Provider + Clone>(
 /// read.
 async fn dry_run_without_keys(
     resolved: &chain_ctx::Resolved,
-    file: &chain_ctx::FileConfig,
+    loaded: &chain_ctx::LoadedConfig,
     cb_addr: Address,
     mbps: u64,
     explicit_multiaddrs: &[String],
@@ -853,9 +853,9 @@ async fn dry_run_without_keys(
         .await
         .context("failed to read minBond")?;
     let target = min_bond.max(required);
-    let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, file, external)?;
+    let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, loaded, external)?;
     register::ensure_multiaddrs_fit(&bond_contract, cb_addr, &multiaddrs).await?;
-    let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(file));
+    let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(&loaded.file));
     if json {
         let value = serde_json::json!({
             "dry_run": true,
@@ -937,11 +937,11 @@ fn clock_detail(skew: Option<i64>) -> String {
 /// `PaymentPool` the node buys on, the first pool of the first
 /// `[[blockchain.payment_chains]]` entry. A value the daemon refuses to start
 /// with settles the row as a config error.
-fn buyer_usdc_plan(file: &chain_ctx::FileConfig) -> BuyerUsdcPlan {
-    if !file.pull_through() {
+fn buyer_usdc_plan(file: &decdn_common::config::FileConfig) -> BuyerUsdcPlan {
+    if !chain_ctx::pull_through(file) {
         return BuyerUsdcPlan::Off;
     }
-    let working_deposit = file.buyer_working_deposit_micro_usdc();
+    let working_deposit = chain_ctx::buyer_working_deposit_micro_usdc(file);
     let config_error = |reason: String| {
         BuyerUsdcPlan::Settled(BuyerUsdc {
             working_deposit,
@@ -951,8 +951,7 @@ fn buyer_usdc_plan(file: &chain_ctx::FileConfig) -> BuyerUsdcPlan {
     if working_deposit == 0 {
         return config_error("blockchain.buyer_working_deposit_micro_usdc must be > 0".to_owned());
     }
-    let Some((chain, raw)) = file
-        .payment_chains()
+    let Some((chain, raw)) = chain_ctx::payment_chains(file)
         .iter()
         .find_map(|chain| chain.payment_pools.first().map(|raw| (chain, raw)))
     else {
