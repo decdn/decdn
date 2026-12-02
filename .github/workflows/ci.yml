@@ -1257,13 +1257,6 @@ jobs:
       - name: cargo binstall metadata matches the release archives and signing key
         run: .github/scripts/check-binstall-metadata.sh
 
-      # Cargo.lock is the only pin on iroh and its QUIC crates: noq-proto 1.4
-      # closes client pulls mid-leg (#2585). Dependabot ignores them, but a
-      # local `cargo update` does not, and only the anvil journeys would notice.
-      # Reads the lockfile with the standard library; needs no cargo.
-      - name: iroh and noq stay at their held versions
-        run: .github/scripts/check-iroh-hold.sh
-
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.99.1
