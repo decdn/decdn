@@ -1101,8 +1101,9 @@ impl UpstreamRefused {
     /// Build the open-stage refusal for a `body.ok == false` response, deriving
     /// the wire `error` *from* the response's trailing [`StreamResponseExt`] so
     /// the two can never disagree (#1377 invariant 2). The one construction site
-    /// [`open_dialled_pull`]'s open stage uses, so every caller classifies a
-    /// refusal the same way.
+    /// the pull's open stage (`open_progressive_pull_impl`) uses, on a fresh dial
+    /// ([`open_dialled_pull`]) or a warm connection, so every caller classifies
+    /// a refusal the same way.
     ///
     /// Returns `anyhow::Error` rather than `Self` because the `None`-error arm is
     /// a protocol violation, not a refusal: callers MUST have run
@@ -2878,9 +2879,10 @@ impl UpstreamPullHeader {
 }
 
 /// A live, progressive `cdn/client/v1` pull (#856) — the ONE receive loop for
-/// paid delivery. Opened by [`open_dialled_pull`] (which has already done the
-/// handshake and verified the response), driven chunk-by-chunk via
-/// [`Self::next_chunk`], and closed by [`Self::finish`] (a wire-completeness
+/// paid delivery. Opened by the pull's open stage (`open_progressive_pull_impl`,
+/// on a fresh dial through [`open_dialled_pull`] or on a warm connection, which
+/// has already done the handshake and verified the response), driven
+/// chunk-by-chunk via [`Self::next_chunk`], and closed by [`Self::finish`] (a wire-completeness
 /// check — integrity is verified per bao chunk group by the consumer's decoder
 /// as the bytes land, not by a whole-blob re-hash) or [`Self::abort`].
 ///
@@ -2901,8 +2903,8 @@ impl UpstreamPullHeader {
 /// connection if none ran, but cannot return the watermark, so the obligation
 /// stands.
 ///
-/// **Deadlines.** The *open* (handshake) phase is bounded inside
-/// [`open_dialled_pull`] by `PullDeadlines::open`, via the shared `exchange`
+/// **Deadlines.** The *open* (handshake) phase is bounded inside the pull's
+/// open stage by `PullDeadlines::open`, via the shared `exchange`
 /// helper — NOT by the caller (#1134). `decdn-node` does additionally wrap the open
 /// in its per-candidate budget, but that is belt-and-braces: a bound left to the
 /// caller is a bound a caller can forget.

@@ -44,10 +44,10 @@ fn a_pinned_selection_replaces_the_discovery_pinned_node() {
 #[test]
 fn a_registry_selection_clears_the_discovery_pinned_node() {
     let nodes = NodeSelection {
-        selection: Selection::Registry(crate::targets::Registry {
-            nodes: Vec::new(),
-            outage_fallback: false,
-        }),
+        selection: Selection::Registry(crate::targets::Registry::new(
+            Vec::new(),
+            crate::targets::Provenance::Live,
+        )),
     };
     assert_eq!(nodes.applied_to(tuned(Some(pinned(2)))), tuned(None));
 }

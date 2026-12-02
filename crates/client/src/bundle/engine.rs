@@ -794,10 +794,10 @@ pub(super) async fn discover_candidates(
     if !discovery.rediscover
         && let Some(cached) = cached_registry(&site.data_dir, now_secs())
     {
-        return Ok(Registry {
-            nodes: cached,
-            outage_fallback: false,
-        });
+        return Ok(Registry::new(
+            cached,
+            crate::targets::Provenance::IdentityFresh,
+        ));
     }
     read_registry(chain, site, discovery.registry_timeout).await
 }

@@ -1084,10 +1084,10 @@ async fn discover_provider(
     // identities are fresh. `--rediscover` forces the read (checked above
     // alongside the fast path).
     if !opts.rediscover {
-        let cached = Registry {
-            nodes: identity_fresh_candidates(&peer_store, &store_cfg, now_secs()),
-            outage_fallback: false,
-        };
+        let cached = Registry::new(
+            identity_fresh_candidates(&peer_store, &store_cfg, now_secs()),
+            Provenance::IdentityFresh,
+        );
         let selected = cached.allowed(site, discovery::SELECT_K);
         if selected.len() >= store_cfg.min_fresh_candidates {
             let stream_dom =
@@ -1219,26 +1219,53 @@ pub fn identity_fresh_candidates(
         .collect()
 }
 
+/// Where a [`Registry`] list came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Provenance {
+    /// A live read of the `CapacityBond` registry.
+    Live,
+    /// The peer store's identity-fresh records, which stand in for a live
+    /// read. The list can be empty.
+    IdentityFresh,
+    /// The registry-outage fallback ([`discovery::Bootstrap::Cached`]), which
+    /// the region allowlist leaves alone: the client is already down to what
+    /// the peer store kept, and narrowing that further by region risks
+    /// starving the fetch.
+    OutageFallback,
+}
+
 /// A discovery's candidate list, and where it came from.
 #[derive(Debug, Clone)]
 pub(crate) struct Registry {
-    /// Every active registered node.
-    pub(crate) nodes: Vec<NodeCandidate>,
-    /// The list is the registry-outage fallback
-    /// ([`discovery::Bootstrap::Cached`]), which the region allowlist leaves
-    /// alone: the client is already down to what the peer store kept, and
-    /// narrowing that further by region risks starving the fetch. A live
-    /// registry read, or the peer store's identity-fresh records that stand in
-    /// for one, is narrowed.
-    pub(crate) outage_fallback: bool,
+    /// The candidate nodes.
+    nodes: Vec<NodeCandidate>,
+    /// Where `nodes` came from.
+    provenance: Provenance,
 }
 
 impl Registry {
+    /// The list `nodes`, which came from `provenance`.
+    pub(crate) const fn new(nodes: Vec<NodeCandidate>, provenance: Provenance) -> Self {
+        Self { nodes, provenance }
+    }
+
+    /// The candidate nodes.
+    #[cfg(test)]
+    pub(crate) fn nodes(&self) -> &[NodeCandidate] {
+        &self.nodes
+    }
+
+    /// Whether the list is the registry-outage fallback
+    /// ([`Provenance::OutageFallback`]).
+    pub(crate) fn is_outage_fallback(&self) -> bool {
+        self.provenance == Provenance::OutageFallback
+    }
+
     /// At most `k` of the list, same-region nodes first, kept to
     /// `site.region_allowlist` with the widening rule ([`select_up_to`]); a
     /// cached-outage list ignores the allowlist.
     pub(crate) fn allowed(&self, site: &PullSite, k: usize) -> Vec<NodeCandidate> {
-        let allow: &[decdn_protocol::Region] = if self.outage_fallback {
+        let allow: &[decdn_protocol::Region] = if self.is_outage_fallback() {
             &[]
         } else {
             site.region_allowlist.as_slice()
@@ -1279,23 +1306,24 @@ pub(crate) async fn read_registry(
     if let Some(warning) = bootstrap.warning() {
         tracing::warn!("{warning}");
     }
-    let outage_fallback = matches!(bootstrap, discovery::Bootstrap::Cached { .. });
+    let provenance = if matches!(bootstrap, discovery::Bootstrap::Cached { .. }) {
+        Provenance::OutageFallback
+    } else {
+        Provenance::Live
+    };
     let nodes = bootstrap.into_peers();
     if nodes.is_empty() {
         anyhow::bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
     }
-    Ok(Registry {
-        nodes,
-        outage_fallback,
-    })
+    Ok(Registry::new(nodes, provenance))
 }
 
 /// Region-filter a candidate set to at most `k`, then progressively widen: a
 /// too-thin region allowlist must never starve the fetch, so re-run unfiltered
 /// over the same set when the filtered pool falls below the store's freshness
 /// floor. Shared by every [`Registry::allowed`] (a single fetch, a bundle
-/// pull's per-entry sample, and a price census, which passes `usize::MAX`), so
-/// all three rank identically.
+/// pull's per-entry sample and its rate hints, and a price census, the last
+/// two with `usize::MAX`), so every caller ranks identically.
 pub(crate) fn select_up_to(
     candidates: Vec<NodeCandidate>,
     region: Option<&str>,

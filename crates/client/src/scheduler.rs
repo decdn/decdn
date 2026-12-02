@@ -138,7 +138,7 @@ use crate::credential::{
     CredentialSlot, CredentialView, FundingNeeded, QuoteMax, RunDemand, unix_now,
 };
 use crate::driver::{
-    CREDENTIAL_REPORT_INTERVAL, DriveCounters, PacingWait, SharedPool, UnitProgress, WaitReason,
+    ACQUIRE_WAKE_INTERVAL, DriveCounters, PacingWait, SharedPool, UnitProgress, WaitReason,
     contiguous_byte_ranges, fill_gap, ranges_content_len,
 };
 use crate::fault::{Fault, LaneBuildFault, escrow_untracked};
@@ -3357,9 +3357,9 @@ where
     let mut charged: HashSet<Address> = HashSet::new();
     let mut ready: Vec<(Address, Arc<StreamCandidate<P::Source>>)> = Vec::new();
     let mut seeded = false;
-    let mut report = tokio::time::interval_at(
-        Instant::now() + CREDENTIAL_REPORT_INTERVAL,
-        CREDENTIAL_REPORT_INTERVAL,
+    let mut acquire_wake = tokio::time::interval_at(
+        Instant::now() + ACQUIRE_WAKE_INTERVAL,
+        ACQUIRE_WAKE_INTERVAL,
     );
     // Fires as the fetch ends: a lane build that reaches its `openPool` or
     // `topUp` after it sends none.
@@ -3920,7 +3920,7 @@ where
                 Ok(()) = deposit_rx.changed() => {}
                 // A swapped credential: the loop top rebuilds the lanes.
                 () = swap_after(env.credentials, generation_seen) => {}
-                _ = report.tick() => {
+                _ = acquire_wake.tick() => {
                     if let Some(slot) = env.credentials {
                         let view = credential_view(
                             slot,
