@@ -606,6 +606,13 @@ pub struct DecdnMetrics {
     /// no DHT record is valid here. Operator-visible name:
     /// `decdn_seated_origins`.
     pub seated_origins: Gauge,
+    /// Origin-seat re-reads that could not read chain state and kept the set
+    /// the node already had. A persistently failing re-read leaves the set
+    /// stale, so an unseated origin's records stay valid and a newly seated
+    /// origin's records stay invalid. Pairs with the `warn!` in
+    /// [`crate::origin_seat_watcher`]. Operator-visible name:
+    /// `decdn_origin_seat_reseed_failures_total`.
+    pub origin_seat_reseed_failures: Counter,
     /// `Store` rejected because the publisher is at the per-publisher
     /// quota (ADR 022 §Content Records and TTL — 200-record hard cap).
     /// Normal load shouldn't trip this. Operator-visible name:
@@ -1993,6 +2000,13 @@ pub struct DecdnMetrics {
     /// rises while they retry. A rise after a restart points at the RPC
     /// provider.
     pub chain_boot_read_retries: Counter,
+    /// `decdn_chain_snapshot_head_fallbacks_total` (#3073): registry and
+    /// origin-seat snapshot reads, at boot and on refresh, that pinned at the
+    /// head because the RPC kept no state at the lagged snapshot block. A
+    /// head-pinned read has no upstream-lag protection (#2164). A deploy
+    /// inside the lag margin also pins at the head, and does not count. A
+    /// rise on every re-read points at the RPC provider's state window.
+    pub chain_snapshot_head_fallbacks: Counter,
 
     /// `decdn_blacklist_enforcement_failures_total` (#1319): distinct hashes an
     /// enforcement pass could NOT evict (a disk error). They stay refused
@@ -3255,6 +3269,10 @@ recorders! {
     /// Publish how many operators hold an origin seat.
     seated_origins(n: usize) => seated_origins.set(sat(n));
 
+    /// An origin-seat re-read failed and the current set was kept. Pairs with
+    /// the `warn!` in [`crate::origin_seat_watcher`].
+    origin_seat_reseed_failure => origin_seat_reseed_failures.inc();
+
     /// Record a `Store` rejected by the per-publisher quota (ADR 022
     /// §Content Records and TTL — 200-record hard cap).
     dht_store_rejected_quota => dht_store_rejected_quota.inc();
@@ -3293,6 +3311,9 @@ recorders! {
 
     /// Count one boot-time chain read retried after a transient error.
     chain_boot_read_retried => chain_boot_read_retries.inc();
+    /// A snapshot read pinned at the head because the RPC kept no state at the
+    /// lagged block. Pairs with the `warn!` in [`crate::chain_events::snapshot`].
+    chain_snapshot_head_fallback => chain_snapshot_head_fallbacks.inc();
     /// A capacity-bond registry re-read failed and the previous projections
     /// were kept. Bumps `capacity_bond_registry_resync_failures_total`. Pairs
     /// with the `warn!` in [`crate::dht::capacity_bond_registry`].

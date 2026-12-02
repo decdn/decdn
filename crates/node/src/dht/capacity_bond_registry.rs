@@ -144,11 +144,17 @@ pub(crate) struct RegistrySnapshot {
 /// Production [`RegistryChainReads`] over the live contract.
 struct ContractReads<P: Provider + Clone> {
     registry: CapacityBond::CapacityBondInstance<P>,
+    metrics: Arc<Metrics>,
 }
 
 impl<P: Provider + Clone> RegistryChainReads for ContractReads<P> {
     async fn snapshot_block(&self) -> Result<u64> {
-        snapshot_block(self.registry.provider(), *self.registry.address()).await
+        snapshot_block(
+            self.registry.provider(),
+            *self.registry.address(),
+            &self.metrics,
+        )
+        .await
     }
 
     async fn full_snapshot(&self, at: u64) -> Result<RegistrySnapshot> {
@@ -313,6 +319,7 @@ where
 {
     let reads = ContractReads {
         registry: CapacityBond::new(registry_addr, provider),
+        metrics: Arc::clone(&metrics),
     };
     let (snapshot_block, snapshot) = boot
         .run("CapacityBond registry snapshot", || async {

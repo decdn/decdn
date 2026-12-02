@@ -58,11 +58,17 @@ pub(crate) trait SeatReads: Send + Sync {
 
 struct ContractReads<P: Provider + Clone> {
     origin: OriginAssignment::OriginAssignmentInstance<P>,
+    metrics: Arc<Metrics>,
 }
 
 impl<P: Provider + Clone> SeatReads for ContractReads<P> {
     async fn snapshot_block(&self) -> Result<u64> {
-        snapshot_block(self.origin.provider(), *self.origin.address()).await
+        snapshot_block(
+            self.origin.provider(),
+            *self.origin.address(),
+            &self.metrics,
+        )
+        .await
     }
 
     async fn seats_at(&self, at: u64) -> Result<Vec<(U256, Address)>> {
@@ -107,7 +113,7 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
 }
 
 /// Re-read every seat at a pinned block and replace the set. A failed read
-/// keeps the current set.
+/// keeps the current set and counts `decdn_origin_seat_reseed_failures_total`.
 async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Metrics) {
     let read = async {
         let at = reads.snapshot_block().await?;
@@ -118,10 +124,13 @@ async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Met
             seated.replace(seats);
             metrics.seated_origins(seated.len());
         }
-        Err(err) => warn!(
-            error = %sanitize_err_chain(&err),
-            "origin seats: re-read failed; keeping the current set"
-        ),
+        Err(err) => {
+            metrics.origin_seat_reseed_failure();
+            warn!(
+                error = %sanitize_err_chain(&err),
+                "origin seats: re-read failed; keeping the current set"
+            );
+        }
     }
 }
 
@@ -145,6 +154,7 @@ where
 {
     let reads = ContractReads {
         origin: OriginAssignment::new(origin_assignment_addr, provider),
+        metrics: Arc::clone(&metrics),
     };
     let (at, seats) = boot
         .run("OriginAssignment seat snapshot", || async {
