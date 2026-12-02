@@ -8,16 +8,15 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use alloy::primitives::U256;
 use alloy::primitives::ruint::UintTryFrom;
-use alloy::primitives::{Address, U256};
 use anyhow::Context;
-use iroh::{EndpointAddr, PublicKey};
+use iroh::PublicKey;
 use jsonrpsee::core::client::Error as JsonRpcClientError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use serde::Serialize;
 
-use decdn_client::discovery::{self, NodeCandidate, SELECT_K, select_candidates};
-use decdn_client::endpoint as client_endpoint;
+use decdn_client::discovery::{self, NodeCandidate};
 use decdn_common::admin::{
     AdminRpcClient, BindingStatus, DrainRequest, DrainResponse, EarningsPeriod, EarningsRequest,
     EarningsResponse, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot, LanesResponse,
@@ -1402,10 +1401,7 @@ fn format_interval(secs: u64) -> String {
 /// so `chain_ctx::resolve`'s `keystore`/`data_dir` outputs are unused here.
 ///
 /// Filters (`--node-id`, `--region`) are applied by the pure, network-free
-/// `filter_candidates`. With `--probe`, the result, sampled down to `SELECT_K`,
-/// is ranked by the path RTT of one voucher-less `cdn/client/v1` open to each
-/// node via `open_and_rank`, under a throwaway key that loads no keystore;
-/// without it, candidates are printed as listed, with no RTT.
+/// `filter_candidates`, and the candidates are printed as listed.
 pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_config(config_path)?.file;
@@ -1436,21 +1432,7 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
                 resolved.capacity_bond_address
             )
         })?;
-    let filtered = filter_candidates(candidates, node_id, region);
-
-    let rows = if args.probe {
-        // Cap the open fan-out the same way the paid discovery path does
-        // (`select_candidates`, `SELECT_K`) — probing every active node on
-        // the network does not scale. The shortlist is a random sample of
-        // `SELECT_K`, not the registry's leading entries. The region sort is
-        // always a no-op here: with `--region` every survivor of
-        // `filter_candidates` already matches, and without it no client
-        // region is passed. Only the shuffle and the cap apply.
-        let shortlisted = select_candidates(filtered, args.region.as_deref(), SELECT_K);
-        open_and_rank(shortlisted, args, &resolved, config_path).await?
-    } else {
-        filtered.into_iter().map(LookupRow::from).collect()
-    };
+    let rows = filter_candidates(candidates, node_id, region);
 
     let mut out = io::stdout().lock();
     if args.chain.common.json {
@@ -1481,170 +1463,6 @@ fn filter_candidates(
         .collect()
 }
 
-/// One row of `decdn node lookup` output: a candidate plus its measured RTT,
-/// with `--probe`. `rtt_ms` is `None` both for the listing path and for a
-/// candidate that did not answer its open.
-struct LookupRow {
-    node_id: PublicKey,
-    eth_address: Address,
-    region_hint: Option<Region>,
-    rtt_ms: Option<f64>,
-}
-
-impl From<NodeCandidate> for LookupRow {
-    fn from(c: NodeCandidate) -> Self {
-        Self {
-            node_id: c.node_id,
-            eth_address: c.eth_address,
-            region_hint: c.region_hint,
-            rtt_ms: None,
-        }
-    }
-}
-
-/// Open each of `candidates` over `cdn/client/v1` for a fixed sentinel hash
-/// and sort ascending by the connection's path RTT ([`rank_by_open`]). The
-/// endpoint is discovery-enabled, as `decdn get`'s is. The answers verify
-/// under the resolved `CapacityBond` domain.
-async fn open_and_rank(
-    candidates: Vec<NodeCandidate>,
-    args: &cli::LookupArgs,
-    resolved: &chain_ctx::Resolved,
-    config_path: Option<&Path>,
-) -> anyhow::Result<Vec<LookupRow>> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let governance = decdn_client::session::GovernanceChain {
-        rpc_url: resolved.rpc_url.clone(),
-        chain_id: resolved.chain_id,
-        capacity_bond: resolved.capacity_bond_address,
-    };
-    let relays = client_endpoint::resolve_relays(None, config_path)?;
-    let discovery_cfg = client_endpoint::client_discovery(config_path)?;
-    let endpoint = client_endpoint::client_endpoint(&relays, &discovery_cfg).await?;
-    let conns = decdn_client::Connections::new(endpoint.clone());
-    let rows = rank_by_open(
-        candidates,
-        &conns,
-        relays.first(),
-        &governance,
-        Duration::from_millis(args.timeout_ms),
-    )
-    .await;
-    endpoint.close().await;
-    rows
-}
-
-/// Open each of `candidates` on `conns` for [`decdn_protocol::LATENCY_PROBE_HASH`]
-/// and sort ascending by the connection's path RTT. A node answers that hash
-/// with a signed `NotFound` at once, with no lookup and no upstream work.
-/// Each open is voucher-less and is cancelled once it has answered, so the
-/// node fetches nothing and nothing is paid.
-///
-/// The opens name a throwaway payer: a key made for this run, an in-memory
-/// buyer store, and a placeholder pool on a zero `PaymentPool` contract. A
-/// node reads no chain before its answer, whatever pool the request names.
-/// The answer is signed, so the lookup needs no keystore, no buyer store
-/// and no `PaymentPool`. The key still signs the identity binding under
-/// `governance`'s `CapacityBond`, as every open carries one. Each answer must
-/// verify against the candidate's registry address under the same
-/// `CapacityBond` domain. A candidate that cannot be reached
-/// (offline, no route, timeout), or whose answer does not verify, is kept at
-/// the end with `rtt_ms: None` and a warning on stderr rather than dropped
-/// or failing the whole lookup — the point of `--probe` is to rank the
-/// reachable subset, not to require every candidate to answer.
-async fn rank_by_open(
-    candidates: Vec<NodeCandidate>,
-    conns: &decdn_client::Connections,
-    relay: Option<&iroh::RelayUrl>,
-    governance: &decdn_client::session::GovernanceChain,
-    timeout: Duration,
-) -> anyhow::Result<Vec<LookupRow>> {
-    let signer = std::sync::Arc::new(alloy::signers::local::PrivateKeySigner::random());
-    let payer = decdn_client::buyer_pool::OwnedPayer::sole(std::sync::Arc::clone(&signer));
-    let store = decdn_incentive::buyer_pool::MemoryBuyerPoolStore::new();
-    // No voucher is sent, so the placeholder contract is never called.
-    let placeholder_pool = decdn_incentive::Deployment {
-        chain_id: governance.chain_id,
-        payment_pool: Address::ZERO,
-    };
-    let contract = decdn_incentive::payment_pool::PaymentPool::new(
-        placeholder_pool.payment_pool,
-        decdn_client::provider::build_provider(&governance.rpc_url, governance.chain_id, &signer)?,
-    );
-    let voucher_dom = placeholder_pool.voucher_domain();
-    // A known pool: the context reads no chain to name one. No node reads it,
-    // so an id drawn from the throwaway key serves.
-    let placeholder = alloy::primitives::keccak256(signer.address());
-    let ctx = decdn_client::funding::discovery_ctx(
-        &store,
-        &contract,
-        decdn_client::lanes::LanePayer::Owned(&payer),
-        (governance, placeholder_pool),
-        conns.endpoint(),
-        &voucher_dom,
-        Some(placeholder),
-    )
-    .await?;
-    let stream_dom =
-        decdn_incentive::capacity_bond_domain(governance.chain_id, governance.capacity_bond);
-    // No node holds the latency probe hash, and every node answers it with a
-    // signed `NotFound` at once.
-    let hash = decdn_protocol::LATENCY_PROBE_HASH;
-    let mut rows = Vec::with_capacity(candidates.len());
-    for c in candidates {
-        let mut target = EndpointAddr::new(c.node_id);
-        if let Some(url) = relay {
-            target = target.with_relay_url(url.clone());
-        }
-        let target = discovery::with_dial_addrs(target, &c);
-        let opened = decdn_client::discovery_open(
-            conns,
-            &target,
-            c.eth_address,
-            &ctx,
-            &stream_dom,
-            hash,
-            decdn_protocol::client::NO_NAMESPACE,
-            (0, 0),
-            timeout,
-        )
-        .await;
-        let rtt_ms = match opened {
-            Ok(opened) => {
-                let rtt = opened.rtt().map(|(ms, _)| ms);
-                opened.cancel();
-                rtt
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: open of node {} failed: {}",
-                    short_node_id(&node_id_hex(&c.node_id)),
-                    decdn_common::redact::sanitize_err_chain(&e)
-                );
-                None
-            }
-        };
-        rows.push(LookupRow {
-            node_id: c.node_id,
-            eth_address: c.eth_address,
-            region_hint: c.region_hint,
-            rtt_ms,
-        });
-    }
-
-    // Ascending by RTT; unreachable candidates (`None`) sort last, ties among
-    // them preserving open order.
-    rows.sort_by(|a, b| match (a.rtt_ms, b.rtt_ms) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    Ok(rows)
-}
-
 /// `0x`-prefixed hex encoding of an iroh node id, matching the `0x…` shape
 /// [`LookupJson::node_id`] emits.
 fn node_id_hex(node_id: &PublicKey) -> String {
@@ -1653,41 +1471,19 @@ fn node_id_hex(node_id: &PublicKey) -> String {
 
 /// Write the `decdn node lookup` result as a human table. Pure (`&mut impl
 /// Write`) so the layout is unit-testable without a chain or network,
-/// mirroring [`write_lanes_table`]. The RTT column
-/// is only rendered when at least one row was probed, so the unprobed listing
-/// path doesn't show a column of nothing.
-fn write_lookup_table(w: &mut impl io::Write, rows: &[LookupRow]) -> io::Result<()> {
+/// mirroring [`write_lanes_table`].
+fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeCandidate]) -> io::Result<()> {
     writeln!(w, "nodes={}", rows.len())?;
     if rows.is_empty() {
         return writeln!(w, "(no matching active nodes)");
     }
-    let probed = rows.iter().any(|r| r.rtt_ms.is_some());
-    if probed {
-        writeln!(
-            w,
-            "{:<14} {:<44} {:<8} {:>12}",
-            "NODE_ID", "ETH_ADDRESS", "REGION", "RTT_MS"
-        )?;
-    } else {
-        writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
-    }
+    writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
     for r in rows {
         let node_preview = short_node_id(&node_id_hex(&r.node_id));
         let region = r
             .region_hint
             .map_or_else(|| "?".to_string(), |x| x.to_string());
-        if probed {
-            let rtt = r
-                .rtt_ms
-                .map_or_else(|| "unreachable".to_string(), |ms| format!("{ms:.1}"));
-            writeln!(
-                w,
-                "{node_preview:<14} {:<44} {region:<8} {rtt:>12}",
-                r.eth_address
-            )?;
-        } else {
-            writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.eth_address)?;
-        }
+        writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.eth_address)?;
     }
     Ok(())
 }
@@ -1695,28 +1491,20 @@ fn write_lookup_table(w: &mut impl io::Write, rows: &[LookupRow]) -> io::Result<
 /// `--json` array element for `decdn node lookup` — mirrors the
 /// `lane list --json` convention (stable string encoding, one Serialize
 /// view per row). `node_id`/`eth_address` are `0x…` hex strings;
-/// `region_hint` is `null` for a node with no (or unparseable) region hint;
-/// `rtt_ms` is omitted entirely from the object whenever it is unknown — both
-/// the unprobed listing path and a probed-but-unreachable candidate leave it
-/// unset, so a consumer cannot distinguish "not probed" from "probed and
-/// didn't answer" from the JSON alone (both print a stderr warning in the
-/// latter case on the human path; there is currently no JSON-side signal).
+/// `region_hint` is `null` for a node with no (or unparseable) region hint.
 #[derive(Serialize)]
 struct LookupJson {
     node_id: String,
     eth_address: String,
     region_hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rtt_ms: Option<f64>,
 }
 
-impl From<&LookupRow> for LookupJson {
-    fn from(r: &LookupRow) -> Self {
+impl From<&NodeCandidate> for LookupJson {
+    fn from(r: &NodeCandidate) -> Self {
         Self {
             node_id: node_id_hex(&r.node_id),
             eth_address: r.eth_address.to_string(),
             region_hint: r.region_hint.map(|region| region.to_string()),
-            rtt_ms: r.rtt_ms,
         }
     }
 }
