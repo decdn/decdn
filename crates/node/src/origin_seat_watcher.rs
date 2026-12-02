@@ -13,8 +13,9 @@
 //!
 //! The boot read and each successful re-read stamp
 //! `decdn_origin_seat_last_reseed_timestamp_seconds`. A failed re-read counts
-//! `decdn_origin_seat_reseed_failures_total`. A stale timestamp with a flat
-//! counter means the refresh loop stopped.
+//! `decdn_origin_seat_reseed_failures_total`. Every chain call is
+//! time-bounded, so a stale timestamp with a flat counter means the refresh
+//! loop stopped (a panic) or one read pages through many calls.
 //!
 //! The set fails closed: a boot read that cannot finish leaves it empty, and an
 //! empty set makes no record valid.

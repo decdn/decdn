@@ -148,7 +148,7 @@ async fn an_empty_page_below_the_count_fails_the_seat_read() {
 /// fallback there counts on the metrics `/metrics` serves. The boot read also
 /// stamps the liveness gauge.
 #[tokio::test]
-async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
+async fn a_boot_read_counts_fallbacks_and_stamps_the_gauge() {
     let (asserter, provider) = mocked();
     asserter.push_success(&U64::from(1_000));
     asserter.push_failure(

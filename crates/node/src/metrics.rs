@@ -1989,9 +1989,10 @@ pub struct DecdnMetrics {
     pub capacity_bond_registry_last_resync_timestamp_seconds: Gauge,
     /// `decdn_origin_seat_last_reseed_timestamp_seconds`: Unix time of the
     /// origin-seat set's last successful read, the boot read included. Reads
-    /// `0` until the boot read lands. A dead, wedged or failing refresh loop
-    /// stops advancing it; alert when it trails `time()` by more than a few
-    /// refresh intervals (10 min each).
+    /// `0` until the boot read lands, and stays `0` on a node with no
+    /// `blockchain.origin_assignment_address`. A dead, wedged or failing
+    /// refresh loop stops advancing it; alert when it trails `time()` by more
+    /// than a few refresh intervals (10 min each).
     pub origin_seat_last_reseed_timestamp_seconds: Gauge,
     /// `decdn_blacklist_watcher_last_tick_timestamp_seconds` (#1316, #1320): Unix
     /// time of the blacklist sync's last successful ledger poll, the boot
