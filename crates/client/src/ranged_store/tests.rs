@@ -1,5 +1,7 @@
 use std::assert_matches;
-use std::sync::atomic::AtomicU64;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bao_tree::{ChunkNum, ChunkRanges};
@@ -8,7 +10,7 @@ use decdn_bao_range::{
     AlignedRange, CHUNK_GROUP_BYTES, IROH_BLOCK_SIZE, RangedStore, RangedStoreError,
 };
 
-use super::{BlobDir, ClientRangedStore, last_group, store_dir_for, whole};
+use super::{BlobDir, ClientRangedStore, WriteGate, last_group, store_dir_for, whole};
 use crate::ProvenSize;
 use crate::source::IngestEnd;
 
@@ -261,8 +263,8 @@ async fn ingest_stream_fault_before_the_first_leaf_marks_nothing_present() -> an
     Ok(())
 }
 
-/// A mid-range fault keeps every verified group before it: the store writes
-/// the batch it holds before it returns, and claims nothing past the fault.
+/// A mid-range fault keeps every verified group before it: the store lands
+/// every batch it holds before it returns, and claims nothing past the fault.
 #[tokio::test]
 async fn ingest_stream_mid_range_fault_keeps_the_verified_prefix() -> anyhow::Result<()> {
     let total: u64 = 8 * 1024 * KIB;
@@ -300,37 +302,61 @@ async fn ingest_stream_mid_range_fault_keeps_the_verified_prefix() -> anyhow::Re
     Ok(())
 }
 
-/// A fault keeps every verified byte the ingest reported: the batch being
-/// written and the batch filling behind it both land before the call
-/// returns, so `present` reaches exactly the last verified leaf.
-#[tokio::test]
+/// A fault lands the batch being written and the batch filling behind it.
+/// The gate holds the seventh batch's write, `[4032, 8128)` KiB, while the
+/// decode reads on to the fault, so both batches are in hand when it
+/// arrives; once the call returns, `present` reaches exactly the last
+/// verified leaf.
+#[tokio::test(start_paused = true)]
 async fn a_fault_lands_the_batch_being_written_and_the_one_filling() -> anyhow::Result<()> {
     let total: u64 = 16 * 1024 * KIB;
     let data = blob(usize::try_from(total)?);
-    // Past the ramp's 4 MiB batches, so one batch is written while the next
-    // fills when the fault arrives.
     let source = crate::source::ScriptedSource::new(data.clone())?
         .with_fault_after(11 * 1024 * 1024 + 4321, || {
             anyhow::anyhow!("scripted reset")
         });
-    let dir = tempfile::tempdir()?;
-    let store = ClientRangedStore::on_disk(dir.path(), source.root(), total).await?;
+    let store = fresh_store(source.root(), total);
+    let gate = WriteGate::closed();
+    // The ramp's first six batches pass: 64 KiB doubling to 2 MiB.
+    gate.permits.add_permits(6);
+    store.gate_writes(Arc::clone(&gate));
     let aligned = decdn_bao_range::align_range(0, 0, total)?;
     let (_claim, reader) = open_leg(&source, &aligned).await?;
     let verified = AtomicU64::new(0);
-    let on_progress = |received: u64| verified.store(received, std::sync::atomic::Ordering::SeqCst);
+    let on_progress = |received: u64| verified.store(received, Ordering::SeqCst);
 
-    let err = store
-        .ingest_stream(&aligned, reader, Some(&on_progress), total)
-        .await
+    // The scripted reader yields on every read, so the clock moves only once
+    // the ingest idles: on the held write.
+    let watch = async {
+        for _ in 0..3600 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if verified.load(Ordering::SeqCst) > 10 * 1024 * KIB {
+                let held = store.present_byte_ranges();
+                gate.permits.add_permits(64);
+                return Ok(held);
+            }
+        }
+        // Let the ingest end, so the join reports this.
+        gate.permits.add_permits(64);
+        anyhow::bail!(
+            "the decode stopped at {} behind the held write",
+            verified.load(Ordering::SeqCst)
+        )
+    };
+    let (ingested, held) = tokio::join!(
+        store.ingest_stream(&aligned, reader, Some(&on_progress), total),
+        watch
+    );
+    assert_eq!(
+        held?,
+        vec![(0, 4032 * KIB)],
+        "the fault arrives while the seventh batch is written"
+    );
+    let err = ingested
         .err()
         .ok_or_else(|| anyhow::anyhow!("the fault must surface as an error"))?;
     assert!(format!("{err:#}").contains("scripted reset"), "{err:#}");
-    let verified = verified.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        verified > 2 * ClientRangedStore::INGEST_CHECKPOINT_BYTES,
-        "the fault lands past two whole batches: {verified}"
-    );
+    let verified = verified.load(Ordering::SeqCst);
     assert_eq!(
         store.present_byte_ranges(),
         vec![(0, verified)],
@@ -340,7 +366,154 @@ async fn a_fault_lands_the_batch_being_written_and_the_one_filling() -> anyhow::
         store.read(0, verified).await?.as_ref(),
         &data[..usize::try_from(verified)?]
     );
-    store.close().await?;
+    Ok(())
+}
+
+/// The decode reads on while a batch is written: with the first batch's
+/// write held, it fills the second batch, and waits only when that one is
+/// handed off. Nothing joins `present` until the write lands.
+#[tokio::test(start_paused = true)]
+async fn the_decode_reads_on_while_a_batch_is_written() -> anyhow::Result<()> {
+    let total = 1024 * KIB;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let store = fresh_store(root, total);
+    let gate = WriteGate::closed();
+    store.gate_writes(Arc::clone(&gate));
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+    let verified = AtomicU64::new(0);
+    let on_progress = |received: u64| verified.store(received, Ordering::SeqCst);
+    let mut ingest = std::pin::pin!(store.ingest_stream(&range, body, Some(&on_progress), total));
+
+    // An in-memory body never waits, so the clock moves only once the ingest
+    // waits on the held write.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut ingest)
+            .await
+            .is_err(),
+        "the ingest waits on the held write"
+    );
+    let first = ClientRangedStore::INGEST_FIRST_CHECKPOINT_BYTES;
+    let second_end = first + ClientRangedStore::next_checkpoint_bytes(first);
+    assert!(
+        verified.load(Ordering::SeqCst) >= second_end,
+        "the decode filled the second batch beside the first one's write: {}",
+        verified.load(Ordering::SeqCst)
+    );
+    assert!(
+        store.present_byte_ranges().is_empty(),
+        "a held write marks nothing present"
+    );
+    gate.permits.add_permits(64);
+    ingest.await?;
+    assert_eq!(store.present_byte_ranges(), vec![(0, total)]);
+    Ok(())
+}
+
+/// A store write that fails on a sound stream is the ingest's error, and
+/// its batch stays missing.
+#[tokio::test]
+async fn a_failed_write_ends_the_ingest() -> anyhow::Result<()> {
+    let total = 1024 * KIB;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let store = fresh_store(root, total);
+    let gate = WriteGate::closed();
+    gate.fail.store(true, Ordering::SeqCst);
+    gate.permits.add_permits(64);
+    store.gate_writes(gate);
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+    let err = store
+        .ingest_stream(&range, body, None, total)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the failed write must surface"))?;
+    assert!(
+        format!("{err:#}").contains("fails the store write"),
+        "{err:#}"
+    );
+    assert!(store.present_byte_ranges().is_empty());
+    Ok(())
+}
+
+/// A wire that, `fault_at` bytes in, fails the gate's held write and parks
+/// a fault, then yields once before it fails the read: the failed write and
+/// the fault are ready to the ingest at once.
+struct FaultBesideFailedWrite {
+    body: Bytes,
+    fault_at: usize,
+    gate: Arc<WriteGate>,
+    yielded: bool,
+    fault: Option<anyhow::Error>,
+}
+
+impl FaultBesideFailedWrite {
+    async fn take(&mut self, len: usize) -> io::Result<Bytes> {
+        if self.fault_at < len {
+            if !self.yielded {
+                self.yielded = true;
+                self.gate.fail.store(true, Ordering::SeqCst);
+                self.gate.permits.add_permits(1);
+                tokio::task::yield_now().await;
+            }
+            self.fault = Some(anyhow::anyhow!("scripted reset beside a failed write"));
+            return Err(io::Error::other("reset"));
+        }
+        self.fault_at -= len;
+        let head = self.body.split_to(len.min(self.body.len()));
+        Ok(head)
+    }
+}
+
+impl iroh_io::AsyncStreamReader for FaultBesideFailedWrite {
+    async fn read_bytes(&mut self, len: usize) -> io::Result<Bytes> {
+        self.take(len).await
+    }
+
+    async fn read<const L: usize>(&mut self) -> io::Result<[u8; L]> {
+        let bytes = self.take(L).await?;
+        <[u8; L]>::try_from(bytes.as_ref()).map_err(|_| io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+impl crate::sink::StashedFault for FaultBesideFailedWrite {
+    fn take_fault(&mut self) -> Option<anyhow::Error> {
+        self.fault.take()
+    }
+}
+
+/// A fault that arrives with a failed store write outranks it: the peer's
+/// fault decides retry and blame. The ingest picks between the two at
+/// random, so the test runs the race many times.
+#[tokio::test]
+async fn a_fault_outranks_a_write_that_fails_with_it() -> anyhow::Result<()> {
+    let total = 1024 * KIB;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+    for round in 0..32 {
+        let store = fresh_store(root, total);
+        let gate = WriteGate::closed();
+        store.gate_writes(Arc::clone(&gate));
+        // Inside the second batch, while the first one's write is held.
+        let reader = FaultBesideFailedWrite {
+            body: body.clone(),
+            fault_at: usize::try_from(150 * KIB)?,
+            gate,
+            yielded: false,
+            fault: None,
+        };
+        let err = store
+            .ingest_stream(&range, reader, None, total)
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("the fault must surface"))?;
+        assert!(
+            format!("{err:#}").contains("scripted reset beside a failed write"),
+            "round {round}: {err:#}"
+        );
+        assert!(store.present_byte_ranges().is_empty(), "round {round}");
+    }
     Ok(())
 }
 
