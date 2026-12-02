@@ -1092,22 +1092,9 @@ async fn loopback_endpoint_with_transport(
     alpns: Vec<Vec<u8>>,
     transport: QuicTransportConfig,
 ) -> (Endpoint, EndpointAddr) {
-    let ep = Endpoint::builder(presets::Minimal)
-        .alpns(alpns)
-        .relay_mode(RelayMode::Disabled)
-        .transport_config(transport)
-        .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .expect("loopback bind address")
-        .bind()
+    decdn_client::test_util::loopback_endpoint(alpns, Some(transport))
         .await
-        .expect("bind loopback endpoint");
-    let socket = *ep
-        .bound_sockets()
-        .iter()
-        .find(|a| a.is_ipv4())
-        .expect("an IPv4 bound socket");
-    let addr = EndpointAddr::new(ep.id()).with_ip_addr(socket);
-    (ep, addr)
+        .expect("bind loopback endpoint")
 }
 
 /// The inbound connection receive window bounds the stream data one peer can
@@ -1294,6 +1281,38 @@ async fn a_pull_dial_takes_the_pull_windows_not_the_inbound_ones() {
     );
 }
 
+/// A pull leg's upstream sends up to the downstream payer's credit ahead of
+/// the leg's reads, so a pull stream must hold its whole receive window
+/// unread and keep its connection: see
+/// [`decdn_client::test_util::assert_unread_backlog_survives`]. The dial goes
+/// through the node's pull map, which is what gives it the pull windows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_stream_keeps_a_whole_window_of_unread_backlog() {
+    const ALPN: &[u8] = b"decdn/test/pull-backlog";
+    let (upstream, target) =
+        loopback_endpoint_with_transport(vec![ALPN.to_vec()], quic_transport_config().unwrap())
+            .await;
+    let (node, _) =
+        loopback_endpoint_with_transport(vec![], quic_transport_config().unwrap()).await;
+    let map = Connections::with_options(
+        node.clone(),
+        ALPN,
+        None,
+        Some(quic_pull_transport_config().unwrap()),
+    );
+    let dial = async {
+        let warm = map.get(&target).await?;
+        Ok(warm.connection().clone())
+    };
+    decdn_client::test_util::assert_unread_backlog_survives(
+        upstream,
+        dial,
+        QUIC_PULL_STREAM_RECEIVE_WINDOW as usize,
+    )
+    .await
+    .expect("an unread pull window of backlog keeps the connection");
+}
+
 #[tokio::test]
 async fn build_endpoint_binds_ipv6_on_bind_port() {
     let port = free_dual_stack_port();
@@ -1474,24 +1493,9 @@ async fn build_endpoint_binds_with_discovery_and_custom_relay() {
 /// Bind a loopback endpoint with relays off, returning it and a dialable
 /// address.
 async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> (Endpoint, iroh::EndpointAddr) {
-    let ep = Endpoint::builder(presets::Minimal)
-        .alpns(alpns)
-        .relay_mode(iroh::RelayMode::Disabled)
-        .bind_addr(std::net::SocketAddrV4::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            0,
-        ))
-        .expect("loopback bind address")
-        .bind()
+    decdn_client::test_util::loopback_endpoint(alpns, None)
         .await
-        .expect("bind loopback endpoint");
-    let socket = *ep
-        .bound_sockets()
-        .iter()
-        .find(|a| a.is_ipv4())
-        .expect("an IPv4 bound socket");
-    let addr = iroh::EndpointAddr::new(ep.id()).with_ip_addr(socket);
-    (ep, addr)
+        .expect("bind loopback endpoint")
 }
 
 /// A router whose endpoint holds one connection to a peer that keeps it open.
