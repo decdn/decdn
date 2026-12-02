@@ -1061,33 +1061,31 @@ async fn a_directory_under_decdn_serves_its_index() {
     assert_eq!(opened.header(header::LOCATION), Some(docs_url.as_str()));
     // A namespace hint rides in the site's one label, up to 10 digits; a
     // longer one fits no DNS label.
+    let max = site::MAX_HINT;
     let longest = request(
         &gateway,
         &host,
-        &format!("/_decdn/{hex}/docs/?ns=9999999999"),
+        &format!("/_decdn/{hex}/docs/?ns={max}"),
         CLICK,
     )
     .await;
     let hinted_site = gateway.sites.site_host(&Site {
         hash: BLOB,
-        namespace: Some(9_999_999_999),
+        namespace: Some(max),
     });
-    assert!(hinted_site.starts_with("9999999999-"), "{hinted_site}");
+    assert!(hinted_site.starts_with(&format!("{max}-")), "{hinted_site}");
     let hinted_url = format!("{}/docs/", gateway.sites.origin(&hinted_site));
     assert_eq!(longest.header(header::LOCATION), Some(hinted_url.as_str()));
     let too_long = request(
         &gateway,
         &host,
-        &format!("/_decdn/{hex}/docs/?ns=10000000000"),
+        &format!("/_decdn/{hex}/docs/?ns={}", max + 1),
         CLICK,
     )
     .await;
     assert_eq!(
         (too_long.status, too_long.body.as_str()),
-        (
-            StatusCode::BAD_REQUEST,
-            "a site host carries a namespace hint of at most 10 digits\n"
-        )
+        (StatusCode::BAD_REQUEST, HINT_TOO_LONG)
     );
     // A directory without an `index.html` has nothing to serve.
     let bare_dir = request(&gateway, &host, &format!("/_decdn/{hex}/css/"), SAME_ORIGIN).await;
@@ -1342,6 +1340,36 @@ async fn a_navigation_on_the_bare_origin_opens_a_bundle_as_its_site() {
         StatusCode::PAYMENT_REQUIRED,
         "a blob has no site"
     );
+    // A hint that fits no site label has no site to open.
+    let path = format!("/{blob}/?ns={}", site::MAX_HINT + 1);
+    let answer = request(&gateway, "127.0.0.1:8484", &path, TYPED).await;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (StatusCode::BAD_REQUEST, HINT_TOO_LONG)
+    );
+}
+
+/// The answer to a redirect whose namespace hint fits no site label.
+const HINT_TOO_LONG: &str = "a site host carries a namespace hint of at most 10 digits\n";
+
+/// A public gateway sends every bundle request to its site, so a hint that
+/// fits no site label answers 400 there, to a client outside a browser too.
+#[tokio::test]
+async fn a_public_bundle_request_with_a_hint_no_label_holds_is_refused() {
+    let (gateway, _logs, _) =
+        public_gateway_serving(HashMap::new(), HashMap::new(), flags(&[]), None).await;
+    let blob = alloy::hex::encode(BLOB);
+    for path in [
+        format!("/{blob}/?ns={}", site::MAX_HINT + 1),
+        format!("/{blob}/a.txt?ns={}", u64::MAX),
+    ] {
+        let answer = request(&gateway, "decdn.test", &path, &[]).await;
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (StatusCode::BAD_REQUEST, HINT_TOO_LONG),
+            "{path}"
+        );
+    }
 }
 
 /// A bundle request that is no navigation is served at the bare origin, as
@@ -4372,6 +4400,30 @@ async fn a_loopback_scoped_capability_pays_for_the_namespace_its_uri_names() {
     for path in [format!("/{other}?ns=8"), format!("/{other}")] {
         let refused = request(&gateway, "127.0.0.1:8484", &path, &[]).await;
         assert_eq!(refused.status, StatusCode::PAYMENT_REQUIRED, "{path}");
+    }
+}
+
+/// On a loopback gateway, a site label's namespace hint selects a capability
+/// scoped to it: `<ns>-<hash32>.localhost:<port>`, the host the SDKs build.
+/// Another hint, or none, finds nothing that can pay.
+#[tokio::test]
+async fn a_loopback_scoped_capability_pays_for_the_namespace_its_site_label_names() {
+    let (gateway, host) = site_gateway().await;
+    {
+        let mut delegates = gateway.delegates();
+        for (pool, pool_id, signer) in delegates.lanes() {
+            delegates.retire(signer, pool, pool_id);
+        }
+        let signer = delegates.pending();
+        delegates
+            .register(grant(signer, 1, u64::MAX), TEST_POOL, Some(vec![7]))
+            .unwrap();
+    }
+    let served = request(&gateway, &format!("7-{host}"), "/css/site.css", SAME_ORIGIN).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    for other in [format!("8-{host}"), host.clone()] {
+        let refused = request(&gateway, &other, "/css/site.css", SAME_ORIGIN).await;
+        assert_eq!(refused.status, StatusCode::PAYMENT_REQUIRED, "{other}");
     }
 }
 

@@ -10,12 +10,14 @@
 //! loopback, and a public domain's wildcard record resolves every label, so
 //! each bundle is its own origin, with its own storage and scripts. The hint
 //! and the hash share one label, so every site is one label under the
-//! domain: one wildcard certificate, `*.<domain>`, covers them all, and no
-//! page can claim a scope over other bundles. Cookies and other site-scoped
-//! state are separate per site only where the suffix is a public suffix, as
-//! `localhost` is: a public domain's operator registers it on the Public
-//! Suffix List, as `github.io` is. On a public domain a namespace alone,
-//! `<ns>.<domain>`, names the bundle the namespace's pointer gives.
+//! domain, and one wildcard certificate, `*.<domain>`, covers them all. The
+//! only domain above a site is the suffix, so where the suffix is a public
+//! suffix, as `localhost` is, no page can claim a scope over other sites:
+//! cookies and other site-scoped state stay separate per site, and
+//! `<hash32>` and `<ns>-<hash32>` are two sites. A public domain's operator
+//! registers it on the Public Suffix List, as `github.io` is. On a public
+//! domain a namespace alone, `<ns>.<domain>`, names the bundle the
+//! namespace's pointer gives.
 //!
 //! The browser's `Sec-Fetch-*` headers and `Origin`, which page scripts
 //! cannot set, decide what a request to a loopback gateway may spend

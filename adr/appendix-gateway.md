@@ -138,9 +138,11 @@ terminates TLS. A request names what it wants by its `Host`:
 | `<ns>.<host>` | The bundle the namespace's [pointer](#namespace-pointer) names, as a website. Without a pointer the answer is 404. |
 
 Every other `Host` is refused. The gateway's own listen address reaches the
-bare host, for a health check. Every site and namespace host is one label
-under `<host>`, so one `*.<host>` certificate covers them all. A request for
-the site of a bundle with a longer hint gets 400.
+bare host, for a health check. Each site host and each namespace host is one
+label under `<host>`. Thus one certificate for `<host>` and `*.<host>` covers
+every host that the gateway answers. A `?ns=` hint of more than 10 digits fits
+no site label. A request that redirects to a site with such a hint gets 400. A
+`Host` with such a hint is refused.
 
 A publisher can run a gateway on its own hostname and keep its paths.
 `decdn gateway --public-url <origin> --namespace <ns>` makes the bare host

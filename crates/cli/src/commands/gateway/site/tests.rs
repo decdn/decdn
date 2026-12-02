@@ -87,7 +87,7 @@ fn a_malformed_site_host_names_no_site() {
         // Nonzero trailing bits: a second spelling of a hash.
         format!("{}b.localhost:8484", &label[..LABEL_LEN - 1]),
         // A namespace of 0, with a leading zero, not decimal, or too long
-        // for one label.
+        // for one label, and a second `-`.
         format!("0-{host}"),
         format!("07-{host}"),
         format!("x-{host}"),
@@ -95,6 +95,7 @@ fn a_malformed_site_host_names_no_site() {
         format!("1.2-{host}"),
         format!("1-2-{host}"),
         format!("{}-{host}", MAX_HINT + 1),
+        format!("{}-{host}", u64::MAX),
         // The hint in a label of its own.
         format!("7.{host}"),
         // On loopback a namespace alone is no site: the gateway's own names
@@ -118,7 +119,20 @@ fn a_public_domain_routes_its_bare_host_sites_and_namespaces() {
         domain.route(&format!("7-{label}.decdn.test")),
         Some(Route::Site(site))
     );
-    assert_eq!(domain.route(&format!("7.{label}.decdn.test")), None);
+    // A public domain also routes a namespace alone, and no malformed hint
+    // falls through to it.
+    for bad in [
+        format!("7.{label}.decdn.test"),
+        format!("0-{label}.decdn.test"),
+        format!("07-{label}.decdn.test"),
+        format!("-{label}.decdn.test"),
+        format!("1-2-{label}.decdn.test"),
+        format!("7-{label}.x.decdn.test"),
+        format!("{}-{label}.decdn.test", MAX_HINT + 1),
+        format!("{}-{label}.decdn.test", u64::MAX),
+    ] {
+        assert_eq!(domain.route(&bad), None, "{bad}");
+    }
     assert_eq!(domain.route("7.decdn.test"), Some(Route::Namespace(7)));
     assert_eq!(
         domain.route("18446744073709551615.decdn.test"),
