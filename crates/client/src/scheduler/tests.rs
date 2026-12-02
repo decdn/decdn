@@ -7805,3 +7805,120 @@ fn a_partial_holders_coverage_steers_its_lanes_pick() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// A funder that records, at each recovery step, whether every leg `source`
+/// opened before the step had ended: finished cleanly or refused.
+struct LegWatchingFunder {
+    inner: FakeFunder,
+    source: ScriptedSource,
+    /// Per step: the legs still streaming, by open index.
+    streaming_at_step: Mutex<Vec<Vec<usize>>>,
+    /// Open indices the source refuses, which never finish.
+    refused: Vec<usize>,
+}
+
+impl Funder for LegWatchingFunder {
+    fn recover(&self, remaining: U256) -> crate::source::SourceFuture<'_, Recovery> {
+        let streaming = self
+            .source
+            .timeline()
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, _, finished))| finished.is_none() && !self.refused.contains(i))
+            .map(|(i, _)| i)
+            .collect();
+        if let Ok(mut steps) = self.streaming_at_step.lock() {
+            steps.push(streaming);
+        }
+        self.inner.recover(remaining)
+    }
+
+    fn pool_spent(&self) -> Option<U256> {
+        self.inner.pool_spent()
+    }
+}
+
+/// A funding recovery step runs on the loop that polls every worker, and it
+/// waits on chain calls. It waits until no extra stream is still open: a
+/// stream left unpolled for the step would pile the node's sent bytes up
+/// unread in the transport's buffer, and the bytes the stream still lands
+/// may make the step unneeded.
+#[tokio::test(start_paused = true)]
+async fn funding_recovery_waits_for_a_running_extra_stream() -> anyhow::Result<()> {
+    let data = blob(16 * MIB as usize);
+    let la = Arc::new(PoolLedger::new(Cumulative::default()));
+    // The own worker's first leg, then the extra stream growth opens beside
+    // it, then the own worker's next leg, which the node refuses as unfunded.
+    let a = ScriptedSource::new(data)?
+        .slow_finish(Duration::from_secs(2))
+        .refusing_open(2, || {
+            anyhow::Error::new(UpstreamRefused::mid_stream(StreamError::Unfunded))
+        })
+        .paying(Arc::clone(&la));
+    let (widen, count) = counting_widen(1);
+    let mut cand_a = candidate(a.clone(), la, 0xA1, None);
+    cand_a.widen = Some(widen);
+    let provider = StaticSources::new(vec![cand_a])?;
+    let (root, total) = (a.root(), a.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let mut set = SourceSet::new(&provider, root, Arc::default(), provider.holders());
+    let stop = StopPolicy::new(false, Some(Duration::from_hours(1)), Arc::default());
+    let gate = recovery_gate();
+    let funder = LegWatchingFunder {
+        inner: FakeFunder::new(Recovery::ToppedUp(U256::MAX)),
+        source: a.clone(),
+        streaming_at_step: Mutex::new(Vec::new()),
+        refused: vec![2],
+    };
+    let runs: Vec<(u64, u64)> = (0..6).map(|i| (i * 2 * MIB, MIB)).collect();
+    acquire(
+        AcquireTarget {
+            store: &store,
+            hash: root,
+            total_bytes: ProvenSize::assume_for_tests(total),
+            ranges: &runs,
+        },
+        &mut set,
+        &AcquireEnv {
+            pacer: &BudgetPacer::new(),
+            funder: &funder,
+            recovery: &gate,
+            credentials: None,
+            max_lanes: 1,
+            stop: &stop,
+            on_progress: None,
+            ledgers: None,
+            pacing: None,
+            max_blob_bytes: 0,
+            run: None,
+        },
+    )
+    .await?;
+    let present = ranges_content_len(&store.present_ranges().await?, total);
+    assert_eq!(present, 6 * MIB, "every queued run landed");
+
+    // Non-vacuous: the node refused the own worker's next leg while the
+    // extra stream, opened before that refusal, had not yet finished.
+    let legs = a.timeline();
+    let (Some(&(_, refused_at, _)), Some(&(_, _, Some(extra_finished)))) =
+        (legs.get(2), legs.get(1))
+    else {
+        anyhow::bail!("expected an extra leg and a refused leg: {legs:?}");
+    };
+    assert!(count.granted() >= 1, "the lane grew an extra stream");
+    assert!(
+        refused_at < extra_finished,
+        "the refusal arrived while the extra stream ran: {legs:?}"
+    );
+    let steps = funder
+        .streaming_at_step
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    assert!(
+        steps.iter().all(Vec::is_empty),
+        "a recovery step ran while legs still streamed: {steps:?}, legs {:?}",
+        a.timeline()
+    );
+    Ok(())
+}

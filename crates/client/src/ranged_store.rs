@@ -251,7 +251,8 @@ impl ClientRangedStore {
     /// many received content bytes apart.
     ///
     /// It also bounds what a dropped ingest loses: the verified items of the
-    /// batch in progress are not in the store yet. It sits four payment quanta
+    /// batch being written and of the batch filling behind it are not in the
+    /// store yet. It sits four payment quanta
     /// (`decdn_protocol::client::CHUNK_BYTES`) wide. The scheduler sizes its
     /// steal floor from it, so a stolen tail keeps at least one batch.
     pub(crate) const INGEST_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -571,7 +572,11 @@ impl ClientRangedStore {
     /// `INGEST_FIRST_CHECKPOINT_BYTES`, and each later one doubles up to
     /// `INGEST_CHECKPOINT_BYTES`. The store writes on its own runtime, so the
     /// decode loop, which pays from inside, never blocks a runtime worker on
-    /// the disk.
+    /// the disk. The decode loop also keeps reading while a batch is written:
+    /// one batch is written while the next one fills, and batches join
+    /// `present` in stream order. A loop that waited on each write would stop
+    /// reading the pull for that long, and the node's sent bytes would pile up
+    /// unread in the transport's receive buffer.
     ///
     /// This is the streaming sibling of [`RangedStore::admit`]: `admit` takes
     /// a whole range's bao bytes already assembled in memory.
@@ -587,7 +592,8 @@ impl ClientRangedStore {
     ///
     /// On a peer fault the call writes the verified batch it holds before it
     /// returns, so a fault re-fetches and re-pays only the bytes past the last
-    /// verified chunk group. Dropping the future loses the batch in progress.
+    /// verified chunk group. Dropping the future loses the batch being written
+    /// and the batch filling.
     ///
     /// # Errors
     ///
@@ -672,9 +678,14 @@ impl ClientRangedStore {
         let mut batch_start = range.fetch_start();
         let mut batch: Vec<BaoContentItem> = Vec::new();
         let mut batch_target = Self::INGEST_FIRST_CHECKPOINT_BYTES;
+        // The batch the store is writing while `batch` fills, if any.
+        let mut writing: Option<BatchWrite<'_>> = None;
 
         loop {
-            match decoder.next().await {
+            match self
+                .beside_write(size, &mut writing, decoder.next())
+                .await?
+            {
                 ResponseDecoderNext::More((rest, Ok(item))) => {
                     let leaf_end = match &item {
                         BaoContentItem::Leaf(leaf) => Some(
@@ -693,8 +704,14 @@ impl ClientRangedStore {
                         cb(received_end.saturating_sub(range.fetch_start()));
                     }
                     if received_end.saturating_sub(batch_start) >= batch_target {
-                        self.commit(size, std::mem::take(&mut batch), batch_start, received_end)
-                            .await?;
+                        // At most one batch is written at a time, so batches
+                        // join `present` in stream order.
+                        self.land(size, writing.take()).await?;
+                        writing = Some(BatchWrite {
+                            import: Box::pin(self.import(size, std::mem::take(&mut batch))),
+                            start: batch_start,
+                            end: received_end,
+                        });
                         batch_start = received_end;
                         batch_target = Self::next_checkpoint_bytes(batch_target);
                     }
@@ -707,7 +724,8 @@ impl ClientRangedStore {
                         && stop_at.is_some_and(|end| received_end >= end.load(Ordering::SeqCst))
                     {
                         let r = rest.finish();
-                        self.commit(size, batch, batch_start, received_end).await?;
+                        self.land_then_commit(size, writing, batch, batch_start, received_end)
+                            .await?;
                         return Ok((r, IngestEnd::Stopped));
                     }
                     decoder = rest;
@@ -716,17 +734,21 @@ impl ClientRangedStore {
                     let mut r = rest.finish();
                     // The decoder yields an item only once it verifies, so the
                     // batch holds verified items of a received prefix. Write
-                    // it so the prefix is not re-paid on resume. The fault is
-                    // the error that matters here.
-                    if let Err(commit_err) =
-                        self.commit(size, batch, batch_start, received_end).await
-                    {
+                    // it, after the batch being written, so the prefix is not
+                    // re-paid on resume. The fault is the error that matters
+                    // here.
+                    let committed = self
+                        .land_then_commit(size, writing, batch, batch_start, received_end)
+                        .await;
+                    if let Err(commit_err) = committed {
                         warn_commit_failed_on_fault(&commit_err, range, received_end);
                     }
                     return Err(decode_failure(&mut r, decode_err));
                 }
                 ResponseDecoderNext::Done(mut r) => {
-                    let committed = self.commit(size, batch, batch_start, received_end).await;
+                    let committed = self
+                        .land_then_commit(size, writing, batch, batch_start, received_end)
+                        .await;
                     // A stashed fault outranks a local store failure: it says
                     // what the peer did, which decides retry and blame.
                     if let Some(fault) = r.take_fault() {
@@ -744,8 +766,7 @@ impl ClientRangedStore {
 
     /// Write `items`, the verified items of `[start, end)` under a `size`-byte
     /// claim, to the store as one import, then mark `[start, end)` present and
-    /// wake the readers. A prefix that reaches `size` holds the claimed tree's
-    /// final chunk, verified, so it also proves `size`.
+    /// wake the readers ([`Self::mark_present`]).
     async fn commit(
         &self,
         size: NonZeroU64,
@@ -756,6 +777,63 @@ impl ClientRangedStore {
         if items.is_empty() {
             return Ok(());
         }
+        self.import(size, items).await?;
+        self.mark_present(size, start, end);
+        Ok(())
+    }
+
+    /// Await `next` while the batch in `writing`, if any, is written. A write
+    /// that lands first joins `present`, and `next` goes on.
+    async fn beside_write<T>(
+        &self,
+        size: NonZeroU64,
+        writing: &mut Option<BatchWrite<'_>>,
+        next: impl Future<Output = T>,
+    ) -> anyhow::Result<T> {
+        let mut next = std::pin::pin!(next);
+        loop {
+            let Some(write) = writing.as_mut() else {
+                return Ok(next.await);
+            };
+            tokio::select! {
+                next = &mut next => return Ok(next),
+                landed = &mut write.import => {
+                    landed?;
+                    if let Some(write) = writing.take() {
+                        self.mark_present(size, write.start, write.end);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Land the batch `write` holds, if any ([`Self::land`]), then commit
+    /// `items`, the verified items of `[start, end)` behind it.
+    async fn land_then_commit(
+        &self,
+        size: NonZeroU64,
+        write: Option<BatchWrite<'_>>,
+        items: Vec<BaoContentItem>,
+        start: u64,
+        end: u64,
+    ) -> anyhow::Result<()> {
+        self.land(size, write).await?;
+        self.commit(size, items, start, end).await
+    }
+
+    /// Wait for the batch `write` holds, if any, to land, then mark its span
+    /// present.
+    async fn land(&self, size: NonZeroU64, write: Option<BatchWrite<'_>>) -> anyhow::Result<()> {
+        if let Some(write) = write {
+            write.import.await?;
+            self.mark_present(size, write.start, write.end);
+        }
+        Ok(())
+    }
+
+    /// Write `items`, verified items under a `size`-byte claim, to the store
+    /// as one import. It marks nothing present.
+    async fn import(&self, size: NonZeroU64, items: Vec<BaoContentItem>) -> anyhow::Result<()> {
         let handle = self
             .store
             .blobs()
@@ -775,6 +853,13 @@ impl ClientRangedStore {
             .await
             .map_err(|e| anyhow::anyhow!("store import of {}: {e}", self.hash))?
             .map_err(|e| anyhow::anyhow!("store import of {}: {e}", self.hash))?;
+        Ok(())
+    }
+
+    /// Mark `[start, end)`, written under a `size`-byte claim, present and
+    /// wake the readers. A prefix that reaches `size` holds the claimed tree's
+    /// final chunk, verified, so it also proves `size`.
+    fn mark_present(&self, size: NonZeroU64, start: u64, end: u64) {
         if end > start {
             let mut state = self.lock_state();
             state.present |= ChunkRanges::from(ChunkNum::full_chunks(start)..ChunkNum::chunks(end));
@@ -791,8 +876,18 @@ impl ClientRangedStore {
             }
         }
         self.present_grew.notify_waiters();
-        Ok(())
     }
+}
+
+/// One ingest batch the store is writing: its import, and the span
+/// `[start, end)` it marks present once the import lands.
+struct BatchWrite<'a> {
+    /// The batch's import.
+    import: std::pin::Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>,
+    /// Where the batch's span starts.
+    start: u64,
+    /// Where the batch's span ends.
+    end: u64,
 }
 
 /// Log a store failure that a stream fault outranks, so it is not lost.

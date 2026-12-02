@@ -3676,12 +3676,20 @@ where
                 growth.passed(now, hash, pass);
             }
 
-            // The exhausted candidate set: no lane runs or builds, and a fresh
-            // discovery found nothing new. With a source priced out, this is the
-            // one place the loop adds funds (ADR 003 § Funding recovery). A
-            // raised deposit makes the priced-out sources usable for one more
-            // pass.
-            if running.is_empty() && connecting.is_empty() && discovering.is_none() {
+            // The exhausted candidate set: no lane runs or builds, no extra
+            // stream is open, and a fresh discovery found nothing new. With a
+            // source priced out, this is the one place the loop adds funds
+            // (ADR 003 § Funding recovery). A raised deposit makes the
+            // priced-out sources usable for one more pass. The step and the
+            // verdicts below wait for every extra stream to end: the step's
+            // chain calls run on this loop, which no worker is polled beside,
+            // and an extra stream may still land the bytes a verdict counts
+            // as missing.
+            if running.is_empty()
+                && extras_running == 0
+                && connecting.is_empty()
+                && discovering.is_none()
+            {
                 let only_uncovered = only_uncovered_left(sources, &*work.lock().await, total_bytes);
                 if let Some(err) = sources.exhausted(deposit, only_uncovered) {
                     if err.downcast_ref::<NoAffordableSource>().is_none() {

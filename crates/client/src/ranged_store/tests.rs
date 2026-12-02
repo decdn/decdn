@@ -300,6 +300,50 @@ async fn ingest_stream_mid_range_fault_keeps_the_verified_prefix() -> anyhow::Re
     Ok(())
 }
 
+/// A fault keeps every verified byte the ingest reported: the batch being
+/// written and the batch filling behind it both land before the call
+/// returns, so `present` reaches exactly the last verified leaf.
+#[tokio::test]
+async fn a_fault_lands_the_batch_being_written_and_the_one_filling() -> anyhow::Result<()> {
+    let total: u64 = 16 * 1024 * KIB;
+    let data = blob(usize::try_from(total)?);
+    // Past the ramp's 4 MiB batches, so one batch is written while the next
+    // fills when the fault arrives.
+    let source = crate::source::ScriptedSource::new(data.clone())?
+        .with_fault_after(11 * 1024 * 1024 + 4321, || {
+            anyhow::anyhow!("scripted reset")
+        });
+    let dir = tempfile::tempdir()?;
+    let store = ClientRangedStore::on_disk(dir.path(), source.root(), total).await?;
+    let aligned = decdn_bao_range::align_range(0, 0, total)?;
+    let (_claim, reader) = open_leg(&source, &aligned).await?;
+    let verified = AtomicU64::new(0);
+    let on_progress = |received: u64| verified.store(received, std::sync::atomic::Ordering::SeqCst);
+
+    let err = store
+        .ingest_stream(&aligned, reader, Some(&on_progress), total)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the fault must surface as an error"))?;
+    assert!(format!("{err:#}").contains("scripted reset"), "{err:#}");
+    let verified = verified.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        verified > 2 * ClientRangedStore::INGEST_CHECKPOINT_BYTES,
+        "the fault lands past two whole batches: {verified}"
+    );
+    assert_eq!(
+        store.present_byte_ranges(),
+        vec![(0, verified)],
+        "every verified byte is present, and nothing past them"
+    );
+    assert_eq!(
+        store.read(0, verified).await?.as_ref(),
+        &data[..usize::try_from(verified)?]
+    );
+    store.close().await?;
+    Ok(())
+}
+
 /// Two disjoint ranges ingested concurrently both land.
 #[tokio::test]
 async fn concurrent_ingest_lands_both_ranges() -> anyhow::Result<()> {
