@@ -724,9 +724,8 @@ async fn a_download_with_no_progress_gives_up() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A download dropped mid-fetch (a caller's Ctrl-C) before any periodic
-/// flush still keeps the bytes that landed in its store, so a resume does
-/// not fetch and pay for them again. On the real clock: the file store runs
+/// A download dropped mid-fetch (a caller's Ctrl-C) keeps the bytes that
+/// landed in its store, so a resume does not fetch and pay for them again. On the real clock: the file store runs
 /// on its own runtime, which a paused clock does not wait for.
 #[tokio::test]
 async fn a_dropped_download_records_the_landed_prefix() -> anyhow::Result<()> {
@@ -747,9 +746,9 @@ async fn a_dropped_download_records_the_landed_prefix() -> anyhow::Result<()> {
         total_bytes: ProvenSize::assume_for_tests(total),
         dest: &dest,
     }];
-    // Well inside the first periodic flush, so only the drop can record.
+    // The drop lands before the fetch ends, so no exit flush runs.
     let dropped = tokio::time::timeout(
-        crate::driver::PRESENT_RECORD_FLUSH_INTERVAL / 5,
+        Duration::from_secs(1),
         downloader.fetch_to_paths(&targets, None),
     )
     .await;

@@ -1616,13 +1616,6 @@ mod doubles {
     }
 }
 
-/// A store double for the record-flush tests of the driver and the scheduler.
-#[cfg(test)]
-mod flush_double;
-
-#[cfg(test)]
-pub(crate) use flush_double::FlushCountingStore;
-
 #[cfg(any(test, feature = "test-util"))]
 pub use doubles::{FakeFunder, ScriptedReader, ScriptedSource};
 

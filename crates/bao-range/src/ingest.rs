@@ -131,9 +131,8 @@ pub trait IngestStore: RangedStore {
     /// durable record. The single-writer flush point: several
     /// `ingest_stream` calls can run concurrently on one store, so no
     /// checkpoint writes the record; callers flush it explicitly instead. A
-    /// single-source pull calls this once after its gap loop, before
-    /// `finalize`, so it keeps its resume durability without per-checkpoint
-    /// fsyncs.
+    /// multi-source fetch calls this once as it ends, on success or error, so
+    /// it keeps its resume durability without per-checkpoint fsyncs.
     ///
     /// The snapshot is taken when this is called; the returned future writes
     /// it. An implementation that touches the disk does so off the runtime

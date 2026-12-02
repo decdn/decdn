@@ -277,12 +277,9 @@ fn locked_deposit(ctx: &Mutex<PoolContext>) -> anyhow::Result<U256> {
 /// chunk-range boundaries scaled by this.
 const CHUNK_BYTES: u64 = 1024;
 
-/// How often the multi-source scheduler persists a store's present record
-/// ([`IngestStore::flush_present_record`]) while sources are still
-/// delivering, which bounds crash-loss of resume progress to one interval: a
-/// killed fetch resumes from the last flushed frontier instead of refetching,
-/// and re-paying for, the whole in-flight download.
-pub(crate) const PRESENT_RECORD_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// How often a delegated fetch reports what it still needs to its credential
+/// slot ([`crate::CredentialSlot::report`]) while sources are delivering.
+pub(crate) const CREDENTIAL_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A multi-source unit's live progress across its gaps, which [`fill_gap`]
 /// writes as each verified leaf lands, before the store's checkpoint makes it
