@@ -938,9 +938,10 @@ pub struct PaymentConfig {
 /// the box.
 ///
 /// **All fields are hot-reloadable** on SIGHUP and via `admin_v1_reload`.
-/// The live `ConnectionLimiter` swaps in fresh work and idle pools of the new
-/// capacity; every held `OwnedSemaphorePermit` keeps draining into the
-/// semaphore it was acquired from.
+/// When `max_concurrent_handlers` changes, the live `ConnectionLimiter` swaps
+/// in fresh work and idle pools of the new capacity; every held
+/// `OwnedSemaphorePermit` keeps draining into the semaphore it was acquired
+/// from. A reload that keeps the value keeps the pools.
 ///
 /// The node keys no limit on the source address: a relay-routed connection
 /// carries no client address, so such a key binds no attacker, while honest
@@ -953,11 +954,11 @@ pub struct SecurityConfig {
     /// connection beyond it is closed immediately with
     /// `APP_ERR_RATE_LIMITED`. The idle pool caps warm connections that a
     /// handler keeps open between streams; with it full, such a connection
-    /// closes once its last answer is delivered. So at most twice this many
+    /// closes soon after its last answer. So at most twice this many
     /// connections are live (ADR 013 § Wire Framing). A reload that changes
-    /// the value builds new pools; until the connections from before it
-    /// close, they hold old slots and do not count against the new pools.
-    /// Default: 256.
+    /// the value builds new pools; a connection from before it holds its old
+    /// slot, uncounted by the new pools, until it closes or next moves between
+    /// pools. Default: 256.
     /// `0` disables both caps (no concurrency limit).
     pub max_concurrent_handlers: Option<u32>,
 }

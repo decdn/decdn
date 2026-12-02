@@ -126,8 +126,9 @@ pub(super) struct Admitted {
 }
 
 /// Whether the node has accepted a payment proof on a connection: set when a
-/// voucher or a preimage reveal on any of its streams commits to the lane. A
-/// proof the node receives but rejects does not set it. The accept loop reads
+/// voucher or a preimage reveal on any of its streams credits the lane. A
+/// proof the node rejects, or accepts but that credits nothing (a replayed
+/// reveal, a voucher with nothing left to claim), does not set it. The accept loop reads
 /// it to decide whether the connection may wait in the dispatch idle pool
 /// with the paid idle close (ADR 005 § Unpaid streams, § Connection lifetime).
 /// Every stream on the connection shares one mark.
@@ -140,7 +141,7 @@ impl ProofAccepted {
         self.0.store(true, Ordering::Release);
     }
 
-    /// Whether the node has accepted a proof on the connection.
+    /// Whether a proof has credited the lane on the connection.
     pub(super) fn get(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }

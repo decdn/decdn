@@ -108,6 +108,16 @@ const APP_ERR_UNSUPPORTED_MESSAGE: u32 = 0x01;
 const APP_ERR_MESSAGE_TOO_LARGE: u32 = 0x02;
 const APP_ERR_MALFORMED_MESSAGE: u32 = 0x03;
 
+/// How [`DhtHandler::handle_one`] ended a stream it served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// A response frame went out and the stream finished.
+    Answered,
+    /// The stream was reset with no response frame (a deliberate protocol
+    /// rejection).
+    Refused,
+}
+
 /// Serves `cdn/dht/v1`. Owns the routing table + the per-request rate
 /// limiter; `accept()` is reentrant — many concurrent streams from
 /// different peers all share the same `Arc<DhtHandler>`.
@@ -324,8 +334,13 @@ impl DhtHandler {
             // A parked connection takes a work slot back for this stream (a
             // no-op on the first stream, which still holds its work slot).
             // With the work pool full it closes with the `global-full` signal
-            // a fresh dial would get; dropping the stream resets it.
+            // a fresh dial would get; the close ends the stream with it.
             if let Err(reason) = permit.wake(&self.dispatch_limiter) {
+                tracing::debug!(
+                    peer = %peer.node_id(),
+                    reason = reason.as_str(),
+                    "dht parked connection found no work slot; closing"
+                );
                 conn.close(
                     VarInt::from_u32(APP_ERR_RATE_LIMITED),
                     reason.as_str().as_bytes(),
@@ -345,7 +360,8 @@ impl DhtHandler {
                 // Table).
                 self.note_peer_seen(peer);
                 match self.handle_one(peer, &mut send, recv).await {
-                    Ok(()) => Some(send),
+                    Ok(Handled::Answered) => Some(send),
+                    Ok(Handled::Refused) => None,
                     Err(e) => {
                         // The per-request error already carries the ADR 013
                         // app error code via the stream reset inside
@@ -365,12 +381,26 @@ impl DhtHandler {
             // Between streams the connection waits in the idle pool, so a
             // warm connection holds no work slot (#2541). With the idle pool
             // full it closes instead, once the peer has acknowledged the
-            // answer (`conn.close` would drop unsent stream data); the
-            // requester redials on its next call.
+            // answer or `CLOSE_TIMEOUT` passes (`conn.close` would drop unsent
+            // stream data); the requester redials on its next call.
             if let Err(reason) = permit.park(&self.dispatch_limiter) {
                 if let Some(send) = answered {
-                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, send.stopped()).await;
+                    match tokio::time::timeout(CLOSE_TIMEOUT, send.stopped()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::debug!(
+                            error = %e,
+                            "dht answer acknowledgement wait failed before an idle-full close"
+                        ),
+                        Err(_) => tracing::debug!(
+                            "dht answer not acknowledged within CLOSE_TIMEOUT; closing idle-full anyway"
+                        ),
+                    }
                 }
+                tracing::debug!(
+                    peer = %peer.node_id(),
+                    reason = reason.as_str(),
+                    "dht idle pool full; closing the kept connection"
+                );
                 conn.close(0u32.into(), reason.as_str().as_bytes());
                 break;
             }
@@ -425,13 +455,14 @@ impl DhtHandler {
     /// request/response pair. The authenticated `peer_node_id` is
     /// threaded in so `Store` / `BatchStore` admission can compare the
     /// wire-level `holder` against the QUIC-bound identity, and the
-    /// `BatchStore` stage-2 rate-limit accounting keys on it.
+    /// `BatchStore` stage-2 rate-limit accounting keys on it. Returns whether
+    /// a response frame went out.
     async fn handle_one(
         &self,
         peer: AuthenticatedNodeId,
         send: &mut SendStream,
         mut recv: RecvStream,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Handled> {
         let req = match read_dht_request(send, &mut recv).await {
             Ok(req) => req,
             Err(DhtReadError { err, app_code }) => {
@@ -447,7 +478,7 @@ impl DhtHandler {
         // accounting step 2) — `dispatch` signals that with `Err(code)`.
         // That is a *deliberate* protocol rejection already counted by its
         // specific counter (`dht_store_rejected_holder_mismatch`), so we
-        // close the stream and return `Ok(())`: returning `Err` would make
+        // close the stream and return `Ok(Refused)`: returning `Err` would make
         // `serve` bump `dht_requests_failed`, which is reserved for
         // post-admission internal failures (decode/write/timeout), not
         // intentional rejections.
@@ -457,7 +488,7 @@ impl DhtHandler {
                 let _ = send.reset(VarInt::from_u32(app_code));
                 let _ = recv.stop(VarInt::from_u32(app_code));
                 tracing::debug!(app_code, "dht request rejected (stream-close-without-ack)");
-                return Ok(());
+                return Ok(Handled::Refused);
             }
         };
         // `FindValueResponse` carries a Tier-1 extension (ADR 013 §Tier 1), so it
@@ -475,7 +506,7 @@ impl DhtHandler {
             .map_err(|e| anyhow::anyhow!("dht response write failed: {e}"))?;
         send.finish()
             .map_err(|e| anyhow::anyhow!("dht stream finish failed: {e}"))?;
-        Ok(())
+        Ok(Handled::Answered)
     }
 
     /// Convert a decoded request into a response. The argument's enum

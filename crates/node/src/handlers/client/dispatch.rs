@@ -109,9 +109,10 @@ impl ClientHandler {
     /// for [`APP_IDLE_TIMEOUT`] is closed (any activity re-arms the clock). This
     /// reclaims a peer that keeps the QUIC connection alive with keep-alive PINGs
     /// but sends no streams — which the transport idle timer never reaps. A
-    /// connection on which the node has accepted no payment proof closes after
+    /// connection on which no payment proof has credited the lane closes after
     /// [`UNPAID_IDLE_TIMEOUT`](super::UNPAID_IDLE_TIMEOUT) instead (ADR 005
-    /// § Unpaid streams); a proof the node rejects does not count.
+    /// § Unpaid streams); a rejected proof, or one that credits nothing, does
+    /// not count.
     ///
     /// The connection holds a dispatch work slot while it has a stream in
     /// flight. A paid connection with none parks in the dispatch idle pool
@@ -160,12 +161,16 @@ impl ClientHandler {
         let mut inflight: JoinSet<()> = JoinSet::new();
         loop {
             // A paid connection with no stream in flight waits in the idle
-            // pool (a no-op when already parked). Paid means the node accepted
-            // a proof: a proof it rejected buys nothing. An unpaid connection
-            // closes within the unpaid idle anyway, so it keeps its work slot
-            // rather than crowd paid warm connections out of the idle pool.
-            let idle_full =
-                inflight.is_empty() && proof_accepted.get() && permit.park(&self.limiter).is_err();
+            // pool (a no-op when already parked). Paid means a proof credited
+            // the lane: a proof that is rejected or credits nothing buys
+            // nothing. An unpaid connection closes within the unpaid idle
+            // anyway, so it keeps its work slot rather than crowd paid warm
+            // connections out of the idle pool.
+            let idle_full = if inflight.is_empty() && proof_accepted.get() {
+                permit.park(&self.limiter).err()
+            } else {
+                None
+            };
             // Only a parked connection waits the paid idle; a refused park
             // keeps the work slot for the unpaid idle, then closes.
             let idle_timeout = if permit.is_parked() {
@@ -179,9 +184,14 @@ impl ClientHandler {
                     Ok((send, recv)) => {
                         // A parked connection takes a work slot back for this
                         // stream. With the work pool full it closes with the
-                        // `global-full` signal a fresh dial would get;
-                        // dropping the stream resets it.
+                        // `global-full` signal a fresh dial would get; the
+                        // close ends the stream with it.
                         if let Err(reason) = permit.wake(&self.limiter) {
+                            tracing::debug!(
+                                %peer,
+                                reason = reason.as_str(),
+                                "client parked connection found no work slot; closing"
+                            );
                             conn.close(
                                 VarInt::from_u32(APP_ERR_RATE_LIMITED),
                                 reason.as_str().as_bytes(),
@@ -259,11 +269,23 @@ impl ClientHandler {
                 () = tokio::time::sleep(idle_timeout), if inflight.is_empty() => {
                     // A clean lifecycle close, not a fault — use the no-error
                     // code. Metered + logged so the reaper's firing rate (the
-                    // streamless-keep-alive abuse pattern) is visible to operators.
-                    self.metrics.client_idle_close();
-                    tracing::debug!(?idle_timeout, idle_full, "client connection idle-closed");
-                    let reason: &[u8] = if idle_full { b"idle-full" } else { b"idle" };
-                    conn.close(VarInt::from_u32(APP_ERR_NO_ERROR), reason);
+                    // streamless-keep-alive abuse pattern) is visible to
+                    // operators. A paid connection the full idle pool refused
+                    // is not that pattern: `decdn_dispatch_park_refused_total`
+                    // already counts it, so it closes `idle-full` unmetered here.
+                    let reason = if let Some(refused) = idle_full {
+                        tracing::debug!(
+                            %peer,
+                            reason = refused.as_str(),
+                            "client idle pool full; closing the paid connection"
+                        );
+                        refused.as_str()
+                    } else {
+                        self.metrics.client_idle_close();
+                        tracing::debug!(?idle_timeout, "client connection idle-closed");
+                        "idle"
+                    };
+                    conn.close(VarInt::from_u32(APP_ERR_NO_ERROR), reason.as_bytes());
                     break;
                 }
                 Some(joined) = inflight.join_next(), if !inflight.is_empty() => {

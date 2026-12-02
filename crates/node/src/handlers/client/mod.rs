@@ -106,9 +106,9 @@ const VOUCHER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// progress extends it. A payer that takes the answer pays about one round
 /// trip after it, so an unpaid stream ends within seconds.
 const FIRST_VOUCHER_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a connection on which the node has accepted no payment proof
+/// How long a connection on which no payment proof has credited the lane
 /// stays open once its last stream ends (ADR 005 § Unpaid streams). A
-/// connection with an accepted proof keeps the [`APP_IDLE_TIMEOUT`] idle
+/// connection with a crediting proof keeps the [`APP_IDLE_TIMEOUT`] idle
 /// close while it waits in the dispatch idle pool.
 const UNPAID_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// After a clean `StreamEnd`, how long the serve waits for the client's FIN while

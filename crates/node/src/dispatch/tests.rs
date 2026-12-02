@@ -26,7 +26,7 @@ fn acquire_counts_inbound_connections_by_path() {
         .expect("direct");
     limiter
         .acquire_inner(None)
-        .expect_err("global cap rejects the relayed one");
+        .expect_err("work pool rejects the relayed one");
 
     let text = metrics.encode().expect("encode");
     assert!(
@@ -61,7 +61,7 @@ fn acquire_global_full_rejects_when_semaphore_exhausted() {
 #[test]
 fn permit_drop_decrements_in_flight_metric() {
     // Dropping a permit lowers the in-flight gauge and frees its slot in a
-    // strictly-bounded global semaphore.
+    // strictly-bounded work pool.
     let metrics = Arc::new(Metrics::new());
     let limiter = ConnectionLimiter::new(&security(2), Arc::clone(&metrics));
     let p1 = limiter.acquire_inner(Some(ip(10, 0, 0, 1))).unwrap();
@@ -78,7 +78,7 @@ fn permit_drop_decrements_in_flight_metric() {
 
 #[test]
 fn connection_limiter_disabled_global_skips_semaphore() {
-    // max_concurrent_handlers=0 disables the global cap. Drop-test verifies
+    // max_concurrent_handlers=0 disables both pools. Drop-test verifies
     // all permits live until the explicit drop at the end.
     let metrics = Arc::new(Metrics::new());
     let limiter = ConnectionLimiter::new(&security(0), Arc::clone(&metrics));
@@ -87,7 +87,7 @@ fn connection_limiter_disabled_global_skips_semaphore() {
         let octet = u8::try_from(i % 200).unwrap_or(0);
         let p = limiter
             .acquire_inner(Some(ip(10, 0, 0, octet)))
-            .expect("disabled global cap must accept all acquires");
+            .expect("disabled cap must accept all acquires");
         held.push(p);
     }
     assert_eq!(held.len(), 256);
@@ -191,7 +191,7 @@ async fn rejection_counter_global_visible_in_scrape_after_reload() {
     let _p = limiter.acquire_inner(Some(ip(10, 0, 0, 1))).unwrap();
     let _err = limiter
         .acquire_inner(Some(ip(10, 0, 0, 2)))
-        .expect_err("global cap exhausted");
+        .expect_err("work pool exhausted");
     let text = metrics.encode().unwrap();
     assert!(
         text.contains("decdn_dispatch_rejected_global_total 1"),

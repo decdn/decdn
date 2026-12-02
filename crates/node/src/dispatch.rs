@@ -9,22 +9,26 @@
 //! # Solution
 //!
 //! [`ConnectionLimiter`] holds two pools of `security.max_concurrent_handlers`
-//! slots each, taken at the top of every deCDN-authored
-//! `ProtocolHandler::accept` implementation:
+//! slots each. Every deCDN-authored `ProtocolHandler::accept` implementation
+//! takes a work slot first thing:
 //!
 //! - the **work** pool: a connection holds a work slot while it has work (its
-//!   first-stream window, a stream in service);
+//!   first-stream window, a stream in service) and for the short idle before
+//!   a close (an unpaid `cdn/client/v1` connection, or one the idle pool
+//!   refused);
 //! - the **idle** pool: a handler that keeps a connection open between streams
 //!   parks it there ([`Permit::park`]) and takes a work slot back when the next
 //!   stream arrives ([`Permit::wake`]).
 //!
-//! A live connection holds exactly one slot, so at most twice the cap of
-//! connections are live (ADR 013 § Wire Framing). The bound is per pool
-//! generation: a reload that changes the cap builds new pools, and the
-//! connections from before it keep their old slots until they close. Warm connections that wait
-//! between streams never take the work slots a paying client needs (#2541). A
-//! full idle pool costs only warmth: the handler closes the connection and the
-//! requester redials.
+//! A live connection always holds at least one slot, and two only for the
+//! instant it moves between pools, so at most twice the cap of connections
+//! are live (ADR 013 § Wire Framing). The bound is per pool generation: a
+//! reload that changes the cap builds new pools, and a connection from before
+//! it keeps its old slot until it closes or next parks or wakes, which takes
+//! the new slot from the new pools. A warm connection that waits in the idle
+//! pool takes no work slot from a paying client (#2541). A full idle pool
+//! costs only warmth: the handler closes the connection soon after its last
+//! answer and the requester redials.
 //!
 //! The limiter keeps no per-source state. A source-address key binds no
 //! attacker: a relay-routed connection carries no client address, so an
@@ -33,12 +37,11 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use arc_swap::ArcSwapOption;
 use iroh::TransportAddr;
 use iroh::endpoint::Connection;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::metrics::Metrics;
 use decdn_common::config::ResolvedSecurity;
@@ -91,7 +94,7 @@ impl RejectReason {
 /// `#[must_use]`: dropping the permit immediately (`let _ = limiter.acquire(&conn);`)
 /// would defeat the purpose of acquiring it — the slot is freed before the
 /// handler runs, so the cap fails to bound concurrency.
-#[must_use = "drop the Permit at end of handler scope; otherwise the in-flight slot is released immediately"]
+#[must_use = "drop the Permit at end of handler scope; otherwise the work slot is released immediately"]
 pub struct Permit {
     sem: Option<OwnedSemaphorePermit>,
     /// `true` while `sem` is an idle-pool slot.
@@ -121,8 +124,10 @@ impl Permit {
     /// # Errors
     ///
     /// [`RejectReason::IdleFull`] when the idle pool has no free slot. The
-    /// permit keeps its work slot; the handler closes the connection once its
-    /// last answer is delivered.
+    /// permit keeps its work slot, so the handler must not hold the connection
+    /// for the long idle: the DHT handler closes it once the peer acknowledges
+    /// its answer, and the client handler closes it after the unpaid idle
+    /// unless a stream arrives first.
     pub fn park(&mut self, limiter: &ConnectionLimiter) -> Result<(), RejectReason> {
         if self.parked {
             return Ok(());
@@ -135,8 +140,8 @@ impl Permit {
             );
             RejectReason::IdleFull
         })?;
-        // New slot first, then release the old one: the connection never
-        // holds neither, which keeps the live-connection bound.
+        // New slot first, then release the old one: the connection always
+        // holds at least one slot, which keeps the live-connection bound.
         self.metrics.dispatch_parked_inc();
         let work = std::mem::replace(&mut self.sem, idle);
         self.parked = true;
@@ -190,6 +195,8 @@ struct Exhausted;
 /// The two slot pools of one `max_concurrent_handlers` value. Reload swaps
 /// the pair wholesale.
 struct Pools {
+    /// The `max_concurrent_handlers` the pools were built for.
+    cap: u32,
     work: Arc<Semaphore>,
     idle: Arc<Semaphore>,
 }
@@ -204,6 +211,7 @@ fn build_pools(cap: u32) -> Option<Arc<Pools>> {
     }
     let size = usize::try_from(cap).unwrap_or(usize::MAX);
     Some(Arc::new(Pools {
+        cap,
         work: Arc::new(Semaphore::new(size)),
         idle: Arc::new(Semaphore::new(size)),
     }))
@@ -218,9 +226,10 @@ fn build_pools(cap: u32) -> Option<Arc<Pools>> {
 /// atomically swaps them into the [`ArcSwapOption`] cell, so the next acquire,
 /// park or wake hits the new pools. Already-held `OwnedSemaphorePermit`s hold a
 /// clone of an old semaphore and drain into it on `Drop` — they're dropped
-/// harmlessly once the last permit goes away. Until then they do not count
-/// against the new pools, so after a cap change live connections can exceed
-/// twice the new cap by the connections from before the change.
+/// harmlessly once the last permit goes away. A permit's next park or wake
+/// takes its new slot from the new pools; until then its old slot does not
+/// count against them. So after a cap change, live connections can exceed
+/// twice the new cap by the connections that still hold an old slot.
 ///
 /// `pools = None` encodes "cap disabled" (`max_concurrent_handlers == 0`):
 /// acquire, park and wake skip the semaphores entirely.
@@ -230,9 +239,6 @@ pub struct ConnectionLimiter {
     /// 0`), `Some(arc)` otherwise. Reload swaps the whole `Arc` in;
     /// every take loads it lock-free.
     pools: ArcSwapOption<Pools>,
-    /// The `max_concurrent_handlers` the pools were built for. Only the
-    /// reload path writes it.
-    cap: AtomicU32,
     metrics: Arc<Metrics>,
 }
 
@@ -241,7 +247,6 @@ impl ConnectionLimiter {
     pub fn new(cfg: &ResolvedSecurity, metrics: Arc<Metrics>) -> Self {
         Self {
             pools: ArcSwapOption::from(build_pools(cfg.max_concurrent_handlers)),
-            cap: AtomicU32::new(cfg.max_concurrent_handlers),
             metrics,
         }
     }
@@ -258,7 +263,8 @@ impl ConnectionLimiter {
     /// validated the values via `resolve_security`.
     pub fn reload(&self, cfg: &ResolvedSecurity) {
         let cap = cfg.max_concurrent_handlers;
-        if self.cap.swap(cap, Ordering::Relaxed) == cap {
+        let current = self.pools.load().as_ref().map_or(0, |pools| pools.cap);
+        if current == cap {
             return;
         }
         self.pools.store(build_pools(cap));
@@ -274,7 +280,15 @@ impl ConnectionLimiter {
             Some(pools) => Arc::clone(pick(&pools))
                 .try_acquire_owned()
                 .map(Some)
-                .map_err(|_| Exhausted),
+                .map_err(|e| match e {
+                    TryAcquireError::NoPermits => Exhausted,
+                    // No code path closes a pool. Refuse the slot, but say
+                    // why: a full-pool refusal would blame capacity.
+                    TryAcquireError::Closed => {
+                        tracing::error!("dispatch pool semaphore is closed; refusing the slot");
+                        Exhausted
+                    }
+                }),
             None => Ok(None),
         }
     }
@@ -325,10 +339,9 @@ impl ConnectionLimiter {
             RejectReason::GlobalFull
         })?;
 
-        // Increment the in-flight gauge before constructing the Permit
-        // so the "incremented on success" / "Drop decrements
-        // unconditionally" pair stays balanced even if the constructor
-        // is split or the assignment is reordered.
+        // Increment the in-flight gauge before constructing the Permit, so
+        // every working Permit that exists has been counted. `park`, `wake`
+        // and `Drop` then keep the count with the slot.
         self.metrics.dispatch_permit_acquired();
         Ok(Permit {
             sem: sem_permit,

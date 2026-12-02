@@ -102,15 +102,21 @@ fn entry(hash: [u8; 32]) -> (ContentHash, Coverage, wire::OriginAttestation) {
     )
 }
 
-fn permissive_dht_rate_limiter(metrics: &Arc<Metrics>) -> Arc<DhtRateLimiter> {
-    let cfg = DhtRateLimitConfig {
+const fn permissive_dht_rate_config() -> DhtRateLimitConfig {
+    DhtRateLimitConfig {
         per_peer_rate_per_sec: 1e6,
         per_peer_burst: u32::MAX,
         global_rate_per_sec: 1e6,
         global_burst: u32::MAX,
         max_tracked_per_peer: 4096,
-    };
-    Arc::new(DhtRateLimiter::new(&cfg, Arc::clone(metrics)))
+    }
+}
+
+fn permissive_dht_rate_limiter(metrics: &Arc<Metrics>) -> Arc<DhtRateLimiter> {
+    Arc::new(DhtRateLimiter::new(
+        &permissive_dht_rate_config(),
+        Arc::clone(metrics),
+    ))
 }
 
 async fn local_endpoint(
@@ -1658,11 +1664,28 @@ mod batch_store_client {
         Arc<Metrics>,
         tokio::task::JoinHandle<()>,
     )> {
+        spin_up_looping_staked_server_with(client_id, cap, &permissive_dht_rate_config()).await
+    }
+
+    /// [`spin_up_looping_staked_server_with_cap`] with the request rate
+    /// limits `rate`.
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn spin_up_looping_staked_server_with(
+        client_id: [u8; 32],
+        cap: u32,
+        rate: &DhtRateLimitConfig,
+    ) -> anyhow::Result<(
+        Endpoint,
+        EndpointAddr,
+        iroh::PublicKey,
+        Arc<Metrics>,
+        tokio::task::JoinHandle<()>,
+    )> {
         let server_sk = fresh_key();
         let server_id = server_sk.public();
         let metrics = Arc::new(Metrics::new());
         let limiter = support::capped_limiter(&metrics, cap);
-        let rate_limiter = permissive_dht_rate_limiter(&metrics);
+        let rate_limiter = Arc::new(DhtRateLimiter::new(rate, Arc::clone(&metrics)));
         let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
             *server_id.as_bytes(),
         ))));
@@ -1798,8 +1821,9 @@ mod pooled_client {
     /// at `max_concurrent_handlers = 1`, a second peer is served while the
     /// first peer's connection waits parked. The second peer finds the idle
     /// pool full, so the server closes its connection once the answer is
-    /// delivered, and its next call redials. The first peer's next call
-    /// still rides its parked connection.
+    /// acknowledged, and each next call redials. Ten calls in a row all
+    /// succeed: a close that dropped an unacknowledged answer would fail one.
+    /// The first peer's next call still rides its parked connection.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_parked_connection_frees_its_work_slot() -> anyhow::Result<()> {
         let a_sk = fresh_key();
@@ -1819,26 +1843,28 @@ mod pooled_client {
         let b_id = NodeId::from_bytes(*b_sk.public().as_bytes());
         let (b_ep, _) = local_endpoint(b_sk, vec![]).await?;
         let b_conns = Connections::with_options(b_ep.clone(), ALPN_DHT, None, None);
-        find_node_via(&b_conns, &target, b_id, 2)
-            .await
-            .map_err(|e| e.context("B is served while A is parked"))?;
-        wait_until("B's connection closes", || {
-            metrics.dispatch_in_flight_value() == 0
-        })
-        .await?;
+        let b_calls: u8 = 10;
+        for probe in 2..2 + b_calls {
+            find_node_via(&b_conns, &target, b_id, probe)
+                .await
+                .map_err(|e| e.context(format!("B's call {probe} is served while A is parked")))?;
+            wait_until("B's connection closes", || {
+                metrics.dispatch_in_flight_value() == 0
+            })
+            .await?;
+        }
         let text = metrics.encode()?;
         assert!(
-            text.contains("decdn_dispatch_park_refused_total 1"),
-            "B finds the idle pool full: {text}"
+            text.contains(&format!("decdn_dispatch_park_refused_total {b_calls}")),
+            "B finds the idle pool full after each call: {text}"
         );
-        find_node_via(&b_conns, &target, b_id, 3).await?;
-        assert_eq!(b_conns.dials(), 2, "B's closed connection costs one redial");
+        assert_eq!(
+            b_conns.dials(),
+            u64::from(b_calls),
+            "each closed connection costs one redial"
+        );
 
-        wait_until("B's second connection closes", || {
-            metrics.dispatch_in_flight_value() == 0
-        })
-        .await?;
-        find_node_via(&a_conns, &target, a_id, 4).await?;
+        find_node_via(&a_conns, &target, a_id, 100).await?;
         assert_eq!(a_conns.dials(), 1, "A wakes its parked connection");
         assert_eq!(metrics.dispatch_parked_value(), 1, "A parks again");
 
@@ -1888,6 +1914,54 @@ mod pooled_client {
 
         drop(b_conn);
         drop(a_conns);
+        shutdown([accept_task], [&a_ep, &b_ep, &server_ep]).await?;
+        Ok(())
+    }
+
+    /// A rate-limited request still parks its connection: the refusal leaves
+    /// the work slot free, so a second peer is served at
+    /// `max_concurrent_handlers = 1`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rate_limited_request_parks_its_connection() -> anyhow::Result<()> {
+        let a_sk = fresh_key();
+        let a_id = NodeId::from_bytes(*a_sk.public().as_bytes());
+        // One request per peer: A's second call is rate-limited.
+        let rate = DhtRateLimitConfig {
+            per_peer_rate_per_sec: 1e-3,
+            per_peer_burst: 1,
+            ..permissive_dht_rate_config()
+        };
+        let (server_ep, target, _sid, metrics, accept_task) =
+            super::batch_store_client::spin_up_looping_staked_server_with(
+                *a_id.as_bytes(),
+                1,
+                &rate,
+            )
+            .await?;
+        let (a_ep, _) = local_endpoint(a_sk, vec![]).await?;
+        let a_conns = Connections::with_options(a_ep.clone(), ALPN_DHT, None, None);
+        find_node_via(&a_conns, &target, a_id, 1).await?;
+        wait_until("A parks", || metrics.dispatch_parked_value() == 1).await?;
+
+        find_node_via(&a_conns, &target, a_id, 2)
+            .await
+            .expect_err("A's second request is rate-limited");
+        wait_until("A parks again after the refusal", || {
+            metrics.dispatch_parked_value() == 1 && metrics.dispatch_in_flight_value() == 0
+        })
+        .await?;
+        assert_eq!(a_conns.dials(), 1, "the refusal keeps A's connection");
+
+        let b_sk = fresh_key();
+        let b_id = NodeId::from_bytes(*b_sk.public().as_bytes());
+        let (b_ep, _) = local_endpoint(b_sk, vec![]).await?;
+        let b_conns = Connections::with_options(b_ep.clone(), ALPN_DHT, None, None);
+        find_node_via(&b_conns, &target, b_id, 3)
+            .await
+            .map_err(|e| e.context("B is served while A is parked"))?;
+
+        drop(a_conns);
+        drop(b_conns);
         shutdown([accept_task], [&a_ep, &b_ep, &server_ep]).await?;
         Ok(())
     }

@@ -475,7 +475,9 @@ pub struct DecdnMetrics {
     /// `cdn/client/v1` connections closed by the application-layer idle reaper
     /// (ADR 005 §Connection lifetime): no stream for `APP_IDLE_TIMEOUT` after the
     /// last one closed, or for `UNPAID_IDLE_TIMEOUT` on a connection with no
-    /// accepted payment proof (ADR 005 § Unpaid streams). A sustained rate flags
+    /// payment proof that credited the lane (ADR 005 § Unpaid streams). A paid connection
+    /// that the full dispatch idle pool refused closes with `idle-full` and
+    /// does not count here: `decdn_dispatch_park_refused_total` covers it. A sustained rate flags
     /// peers parking streamless keep-alive'd connections, or opening streams
     /// they never pay for, invisible in `active_connections` alone.
     /// Operator-visible name: `decdn_client_idle_close_total`.
@@ -514,8 +516,9 @@ pub struct DecdnMetrics {
     /// QUIC connections a handler keeps open between streams, parked in the
     /// dispatch idle pool with no work slot (#2541).
     pub dispatch_parked: Gauge,
-    /// Parks refused because the dispatch idle pool was exhausted; the
-    /// handler closes the connection once its last answer is delivered.
+    /// Parks the dispatch idle pool refused. One connection can count more
+    /// than once: a `cdn/client/v1` connection keeps its work slot for the
+    /// unpaid idle and tries again after any stream that arrives meanwhile.
     /// Operator-visible name: `decdn_dispatch_park_refused_total`.
     pub dispatch_park_refused: Counter,
     /// Parked connections whose next stream found the dispatch work pool
@@ -2563,10 +2566,10 @@ impl Metrics {
     /// reach 0 during a graceful drain. A connection parked between streams
     /// carries no stream, so the drain does not wait on it.
     ///
-    /// A negative gauge reading is forbidden by the `Permit`
-    /// acquire/release RAII pair: `dispatch_permit_acquired` runs once
-    /// before each `Permit` exists and `dispatch_permit_released` runs
-    /// once on `Drop`. If the conversion fails the pair has been
+    /// A negative gauge reading is forbidden by the `Permit` pairing: each
+    /// move onto a work slot (`acquire`, `Permit::wake`) increments the gauge
+    /// once, and each move off it (`Permit::park`, or `Drop` while working)
+    /// decrements it once. If the conversion fails the pairing has been
     /// broken — we both `debug_assert!` (loud failure in tests/dev),
     /// log `tracing::error!` (visible in production), and return 0
     /// rather than wrapping to a huge `u64`. **Returning 0 here would
@@ -3232,13 +3235,13 @@ recorders! {
     /// `runtime::run`, just before the startup banner.
     node_boot_ready => node_boot_ready.set(1);
 
-    /// Record a connection rejected by the global concurrency semaphore.
+    /// Record a new connection rejected by the dispatch work pool.
     dispatch_rejected_global => dispatch_rejected_global.inc();
 
-    /// Increment the in-flight dispatch permit gauge.
+    /// Increment the working-connection gauge.
     dispatch_permit_acquired => dispatch_in_flight.inc();
 
-    /// Decrement the in-flight dispatch permit gauge.
+    /// Decrement the working-connection gauge.
     dispatch_permit_released => dispatch_in_flight.dec();
 
     /// Increment the parked-connection gauge.

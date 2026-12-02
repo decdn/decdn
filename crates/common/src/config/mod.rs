@@ -235,7 +235,7 @@ pub const DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC: u64 = 10_000_000;
 /// Precise sizing per ADR 003 is governance/ops policy, not a build-time
 /// constant.
 pub const DEFAULT_POOL_MIN_REMAINING_DEPOSIT_MICRO_USDC: u64 = 1_000_000;
-/// Default global cap on concurrent in-flight QUIC handler tasks.
+/// Default size of each dispatch pool (work and idle).
 const DEFAULT_MAX_CONCURRENT_HANDLERS: u32 = 256;
 /// Egress ceiling off unless the operator sets one.
 const DEFAULT_LOAD_SHED_EGRESS_BUDGET_MBPS: u64 = 0;
@@ -3055,7 +3055,7 @@ pub fn resolve_security_into(
     if max_concurrent_handlers == 0 {
         bag.note(
             "security.max_concurrent_handlers",
-            "0: global concurrency cap disabled",
+            "0: dispatch concurrency caps disabled",
         );
     }
 

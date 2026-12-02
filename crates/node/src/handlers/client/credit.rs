@@ -215,7 +215,12 @@ impl ClientHandler {
             })?;
             match stop {
                 VoucherStop::Continue { credited_bytes } => {
-                    guards.proof_accepted.mark();
+                    // Only a proof that credits the lane marks the connection
+                    // paid: a replayed reveal or a voucher with nothing left
+                    // to claim buys no idle slot.
+                    if credited_bytes > 0 {
+                        guards.proof_accepted.mark();
+                    }
                     *paid = paid.saturating_add(credited_bytes);
                 }
                 VoucherStop::Rejected => {
