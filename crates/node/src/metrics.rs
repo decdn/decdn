@@ -205,7 +205,7 @@ struct CapabilityIntakeDropLabels {
     reason: CapabilityIntakeDropReason,
 }
 
-/// The `node_region` label on `decdn_staker_set_active_by_region`.
+/// The `node_region` label on `decdn_participating_set_by_region`.
 ///
 /// The label is `node_region`, not `region`: every reference dashboard scopes
 /// its selectors on a scrape-side `region` target label. Under the default
@@ -585,12 +585,12 @@ pub struct DecdnMetrics {
     /// publish records on behalf of someone else's `NodeId`. Operator-
     /// visible name: `decdn_dht_store_rejected_holder_mismatch_total`.
     pub dht_store_rejected_holder_mismatch: Counter,
-    /// `Store` rejected because the holder is not in the active-staker
+    /// `Store` rejected because the holder is not in the participating
     /// set (ADR 022 §STORE Flow line 140). Sustained growth from many
     /// distinct holders without matching `decdn_dht_store_accepted`
     /// growth is a Sybil-attempt indicator. Operator-visible name:
-    /// `decdn_dht_store_rejected_non_staked_total`.
-    pub dht_store_rejected_non_staked: Counter,
+    /// `decdn_dht_store_rejected_non_participating_total`.
+    pub dht_store_rejected_non_participating: Counter,
     /// `Store` rejected because its origin attestation does not recover to a
     /// seated origin (ADR 022 § Origin Attestation): a holder advertising
     /// content no vetted origin served, or a record whose origin lost its
@@ -916,17 +916,17 @@ pub struct DecdnMetrics {
     pub settlement_ledger_skipped_rows: Counter,
     /// `decdn_operator_registry_resync_failures_total`: registry re-reads
     /// of `getRegisteredNodes` that could not read chain state and kept the
-    /// projections they already had. The staker set gates DHT `Store`
+    /// projections they already had. The participating set gates DHT `Store`
     /// admission, so a persistently failing re-read leaves it stale. Pairs
     /// with the liveness gauge below. Field has no `_total` suffix because the
     /// `OpenMetrics` encoder appends it.
     pub operator_registry_resync_failures: Counter,
-    /// `decdn_staker_set_active_count` (#783): current cached active-staker
+    /// `decdn_participating_set_count` (#783): current cached participating
     /// set size, set on every registry read. A count holding flat while
     /// `decdn_operator_registry_last_resync_timestamp_seconds` stops
     /// moving means the cache is frozen, not that the network lost operators.
-    pub staker_set_active_count: Gauge,
-    /// `decdn_staker_set_active_by_region{node_region}`: active-staker set
+    pub participating_set_count: Gauge,
+    /// `decdn_participating_set_by_region{node_region}`: participating set
     /// size per operator-declared region (ADR 030), the source of the
     /// reference network map. Each node's registry holds the whole network, so
     /// one scrape maps every active node; aggregate across nodes with `max`,
@@ -937,14 +937,14 @@ pub struct DecdnMetrics {
     /// never reaches a label. Like `streams_active{direction}`, this labels a
     /// dimension, not a reason split, so the sibling-counter convention does
     /// not apply.
-    staker_set_active_by_region: Family<NodeRegionLabels, Gauge>,
-    /// `decdn_staker_set_active_unknown_region`: active stakers whose
+    participating_set_by_region: Family<NodeRegionLabels, Gauge>,
+    /// `decdn_participating_set_unknown_region`: participating operators whose
     /// `regionHint` is empty or not an accepted region code. With the
-    /// per-region family it sums to `decdn_staker_set_active_count` after each
+    /// per-region family it sums to `decdn_participating_set_count` after each
     /// completed watcher tick. The count moves on each event and the region
     /// split at the end of the tick, so the two can differ between ticks and
     /// while the watcher is in backoff.
-    pub staker_set_active_unknown_region: Gauge,
+    pub participating_set_unknown_region: Gauge,
     /// `decdn_node_address_directory_size` (#831): current count of cached
     /// `NodeId → operator address` bindings the node-to-node pull path resolves
     /// against ([`crate::dht::node_address::ChainNodeAddressDirectory`]).
@@ -990,7 +990,7 @@ pub struct DecdnMetrics {
     /// `decdn_candidate_cache_misses_total` (#1165): cache-miss pulls that had
     /// to run a fresh DHT lookup and discovery. Counts an entry that was
     /// absent, expired, OR fully suppressed (every cached provider
-    /// negative-cached, wedged, no longer an active staker, or otherwise
+    /// negative-cached, wedged, no longer participating, or otherwise
     /// unselectable), and on the ranged pull leg an entry whose providers do
     /// not cover every block of the blob (#2195) — all cost the same network
     /// work, which is what this measures.
@@ -1486,8 +1486,8 @@ pub struct DecdnMetrics {
     /// `decdn_serve_cache_miss_total`: paid serves the gate could not satisfy
     /// from locally-held bytes. Counts the ADMISSION decision and nothing
     /// downstream of it — a fill tier may never run at all, because the bump
-    /// precedes the staker rule and admission (the load-shed gate, the funding
-    /// gates and the deposit gate) that every fill is gated on. A staker
+    /// precedes the participating-requester rule and admission (the load-shed gate, the funding
+    /// gates and the deposit gate) that every fill is gated on. A participating
     /// requester, a shed refusal, a deposit refusal and an unbound request
     /// therefore all count here having filled nothing. Where a tier does run and satisfies the
     /// blob, the request still counts here; the refusal siblings
@@ -2227,9 +2227,9 @@ pub struct Metrics {
     inbound_failed: Arc<Counter>,
     outbound_completed: Arc<Counter>,
     outbound_failed: Arc<Counter>,
-    /// Regions that currently have a `staker_set_active_by_region` child.
+    /// Regions that currently have a `participating_set_by_region` child.
     /// `Family` cannot enumerate its children, so this is what tells
-    /// [`Self::staker_set_active_by_region`] which ones to remove.
+    /// [`Self::participating_set_by_region`] which ones to remove.
     published_regions: Mutex<BTreeSet<Region>>,
     started_at: Instant,
 }
@@ -2515,14 +2515,14 @@ impl Metrics {
         }
     }
 
-    /// Publish the active-staker set size per region: one
-    /// `decdn_staker_set_active_by_region` child per entry in `counts`, plus
-    /// `unknown` on `decdn_staker_set_active_unknown_region`. A region absent
+    /// Publish the participating set size per region: one
+    /// `decdn_participating_set_by_region` child per entry in `counts`, plus
+    /// `unknown` on `decdn_participating_set_unknown_region`. A region absent
     /// from `counts` has its child removed, so the map shows no stale country.
     /// Stale children are removed after the live ones are set, so a concurrent
     /// scrape never sees the family emptied part-way through an update. It can
     /// still see some regions at their new value and others at the old one.
-    pub fn staker_set_active_by_region(&self, counts: &BTreeMap<Region, usize>, unknown: usize) {
+    pub fn participating_set_by_region(&self, counts: &BTreeMap<Region, usize>, unknown: usize) {
         // Held for the whole update so two publishers cannot interleave their
         // set and remove passes. A poisoned lock still holds a whole set, since
         // it is only ever replaced in one assignment; at worst it misses a
@@ -2535,7 +2535,7 @@ impl Metrics {
                 poisoned.into_inner()
             }
         };
-        let family = &self.decdn.staker_set_active_by_region;
+        let family = &self.decdn.participating_set_by_region;
         for (region, count) in counts {
             family
                 .get_or_create(&NodeRegionLabels {
@@ -2550,7 +2550,7 @@ impl Metrics {
         }
         *published = counts.keys().copied().collect();
         self.decdn
-            .staker_set_active_unknown_region
+            .participating_set_unknown_region
             .set(sat(unknown));
     }
 
@@ -2821,11 +2821,11 @@ recorders! {
     /// `warn!`.
     settlement_ledger_skipped_row => settlement_ledger_skipped_rows.inc();
 
-    /// Publish the current cached active-staker set size (#783). Sampled on
+    /// Publish the current cached participating set size (#783). Sampled on
     /// every membership change the watcher applies, so the gauge tracks the
     /// cached view — which under a watcher outage is exactly the (possibly
     /// stale) set that admission decisions read.
-    staker_set_active_count(count: usize) => staker_set_active_count.set(sat(count));
+    participating_set_count(count: usize) => participating_set_count.set(sat(count));
 
     /// Publish the current cached `NodeId → operator address` binding count
     /// (#831). Sampled on every binding change the node-address watcher applies,
@@ -3276,9 +3276,9 @@ recorders! {
     /// check (ADR 022 §STORE Flow line 140 — lying-holder attack).
     dht_store_rejected_holder_mismatch => dht_store_rejected_holder_mismatch.inc();
 
-    /// Record a `Store` rejected by the active-staker filter (ADR 022
-    /// §STORE Flow line 140 — non-staked publisher).
-    dht_store_rejected_non_staked => dht_store_rejected_non_staked.inc();
+    /// Record a `Store` rejected by the participating-set filter (ADR 022
+    /// §STORE Flow line 140 — non-participating publisher).
+    dht_store_rejected_non_participating => dht_store_rejected_non_participating.inc();
 
     /// Record a `Store` whose origin attestation is not valid (ADR 022
     /// § Origin Attestation).

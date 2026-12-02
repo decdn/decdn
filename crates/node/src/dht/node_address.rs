@@ -6,7 +6,7 @@
 //! opens the USDC pool *to* that address, and the pull's open stage
 //! (`open_progressive_pull`) verifies the delivery `operator_sig`
 //! recovers *to* it. This module resolves that binding from the same
-//! `OperatorRegistry` data [`crate::dht::chain_staker_set::ChainStakerSet`] already
+//! `OperatorRegistry` data [`crate::dht::chain_participating_set::ChainParticipatingSet`] already
 //! reads — `getRegisteredNodes()` returns `NodeInfo { nodeId, ethAddress, .. }`
 //! — so no new contract surface is needed.
 //!
@@ -17,7 +17,7 @@
 //!
 //! The binding is set at `registerNode` and cleared at `deregisterNode`; it is
 //! unaffected by deposit / lapse / rejoin transitions (those flip
-//! `isActive`, which the *staker set* tracks separately). The snapshot applies
+//! `isActive`, which the *participating set* tracks separately). The snapshot applies
 //! no `isActive` filter: a lapsed operator is inactive but still payable.
 //!
 //! # Failure model

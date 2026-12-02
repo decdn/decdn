@@ -17,7 +17,7 @@
 //!   deposit fund` brings it back when it does not. Each return starts a run
 //!   in the next epoch, so `participatingSince` names that epoch.
 //!
-//! The peer's set is read from its `decdn_staker_set_active_count` gauge;
+//! The peer's set is read from its `decdn_participating_set_count` gauge;
 //! the driven node's own view from `admin_v1_health.registry_active` and
 //! its `decdn_operator_participating` gauge. Both daemons read the same
 //! registry snapshot the DHT admits records from.
@@ -66,7 +66,7 @@ const LAPSE_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
 const SET_SWITCH_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The peer's participating-set size.
-const ACTIVE_SET: &str = "decdn_staker_set_active_count";
+const ACTIVE_SET: &str = "decdn_participating_set_count";
 
 /// The driven node's own participation, 1 or 0.
 const OWN_PARTICIPATING: &str = "decdn_operator_participating";

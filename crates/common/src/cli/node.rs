@@ -40,7 +40,7 @@ pub enum NodeCommand {
     /// Print a snapshot of the running node's DHT participation health
     /// via `admin_v1_status` (issue #741): Kademlia routing-table bucket
     /// fill rates, the network-wide last bucket-refresh time, the
-    /// active-staker count, provider-record store utilization, and
+    /// participating-set count, provider-record store utilization, and
     /// republish-scheduler depth. Lets operators diagnose cold-start or
     /// routing-table degradation without scraping Prometheus or reading
     /// logs. Beside the USDC earnings it shows the operator's seat in the

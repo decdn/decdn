@@ -99,7 +99,7 @@ pub struct HealthResponse {
     /// `node_id`) and, more usefully, for [`BindingStatus::Mismatch`], where it
     /// names the key to restore. `None` for `Unbound` and `Unknown`.
     pub bound_node_id: Option<String>,
-    /// Whether this node is in the on-chain active-staker set right now
+    /// Whether this node is in the on-chain participating set right now
     /// (ADR 019 §Phase 4, criterion 1; #1030).
     ///
     /// Purely diagnostic. The daemon does **not** gate delivery on it — a node
@@ -340,9 +340,10 @@ pub struct StatusResponse {
     pub node_id: String,
     /// Kademlia routing-table health.
     pub routing: RoutingHealth,
-    /// Active stakers known to this node (the chain-backed `StakerSet`
-    /// cardinality — the set the DHT admits records and routes from).
-    pub known_stakers: u64,
+    /// Participating operators known to this node (the chain-backed
+    /// `ParticipatingSet` cardinality — the set the DHT admits records and
+    /// routes from).
+    pub known_participants: u64,
     /// DHT provider-record store utilization.
     pub record_store: RecordStoreHealth,
     /// Republish-scheduler depth.
@@ -884,7 +885,7 @@ pub trait AdminRpc {
 
     /// Return a snapshot of this node's DHT participation health (issue
     /// #741): routing-table bucket fill rates, the network-wide last
-    /// bucket-refresh timestamp, active-staker count, provider-record
+    /// bucket-refresh timestamp, participating-set count, provider-record
     /// store utilization, and republish-scheduler depth. Intended for
     /// `decdn node status`, giving operators a single human-readable (or
     /// `--json`) view to diagnose cold-start or routing-table

@@ -4036,7 +4036,7 @@ fn resolve_blockchain_names_correct_field_for_bad_address() -> anyhow::Result<()
     };
     let dir = data_dir_with_keystore()?;
     let Err(err) = resolve_blockchain(&cli, None, dir.path()) else {
-        anyhow::bail!("expected resolve_blockchain to fail on bad staking address");
+        anyhow::bail!("expected resolve_blockchain to fail on bad operator registry address");
     };
     let msg = format!("{err:#}");
     assert!(

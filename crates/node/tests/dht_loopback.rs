@@ -8,8 +8,8 @@
 //!   peer + the routing-table poisoning regression guard.
 //! - `FindValue` against an empty store (no providers + closer-nodes
 //!   only).
-//! - `Store` admission: holder/peer mismatch rejection, non-staked
-//!   rejection, and the full Store → `FindValue` round-trip for a staked
+//! - `Store` admission: holder/peer mismatch rejection, non-participating
+//!   rejection, and the full Store → `FindValue` round-trip for a participating
 //!   publisher.
 //! - ADR 013 application error codes on malformed / unsupported /
 //!   rate-limited streams (the `adr_013_error_codes` submodule).
@@ -29,7 +29,8 @@ use decdn_common::config::ResolvedSecurity;
 use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::routing::RoutingTable;
 use decdn_node::dht::{
-    DhtRateLimiter, RecordStore, RecordStoreConfig, StakerSet, rate_limit::DhtRateLimitConfig,
+    DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfig,
+    rate_limit::DhtRateLimitConfig,
 };
 use decdn_node::dispatch::ConnectionLimiter;
 use decdn_node::handlers::dht::DhtHandler;
@@ -54,28 +55,28 @@ fn permissive_limiter(metrics: &Arc<Metrics>) -> Arc<ConnectionLimiter> {
     Arc::new(ConnectionLimiter::new(&cfg, Arc::clone(metrics)))
 }
 
-/// `StakerSet` test stub: every `is_active` returns `true`. The
+/// `ParticipatingSet` test stub: every `is_active` returns `true`. The
 /// `active_nodes` / `len` overrides are intentionally NOT enumerable —
 /// no real test consumer of this helper iterates the set, and faking
 /// an infinite or empty list would lie either way. Tests that *do*
-/// need a concrete active set use the production `ConfigStakerSet`
+/// need a concrete active set use the production `ConfigParticipatingSet`
 /// with an explicit `HashSet`.
 #[derive(Debug)]
-struct AllStaked;
+struct AllParticipating;
 
-impl AllStaked {
+impl AllParticipating {
     const fn new() -> Self {
         Self
     }
 }
 
-impl StakerSet for AllStaked {
+impl ParticipatingSet for AllParticipating {
     fn is_active(&self, _: &NodeId) -> bool {
         true
     }
     /// Returns empty — this helper is not enumerable. Any code that
-    /// reads `active_nodes()` from `AllStaked` is using the wrong
-    /// helper for its test; switch to `ConfigStakerSet` with a real
+    /// reads `active_nodes()` from `AllParticipating` is using the wrong
+    /// helper for its test; switch to `ConfigParticipatingSet` with a real
     /// `HashSet` of peers instead.
     fn active_nodes(&self) -> Vec<NodeId> {
         Vec::new()
@@ -83,7 +84,7 @@ impl StakerSet for AllStaked {
     /// Returns 0 to stay consistent with [`Self::active_nodes`]. A
     /// previous version returned `usize::MAX` to convey "this
     /// effectively admits everyone", but the two views (set length vs.
-    /// set contents) MUST agree per the [`StakerSet`] trait contract.
+    /// set contents) MUST agree per the [`ParticipatingSet`] trait contract.
     fn len(&self) -> usize {
         0
     }
@@ -170,7 +171,7 @@ async fn find_node_returns_closer_peers_from_routing_table() -> anyhow::Result<(
         rate_limiter,
         limiter,
         Arc::clone(&metrics),
-        Arc::new(AllStaked::new()),
+        Arc::new(AllParticipating::new()),
         test_support::verifier(),
         empty_record_store(),
     ));
@@ -294,7 +295,7 @@ async fn find_value_with_empty_store_returns_no_providers_but_closer_nodes() -> 
         rate_limiter,
         limiter,
         Arc::clone(&metrics),
-        Arc::new(AllStaked::new()),
+        Arc::new(AllParticipating::new()),
         test_support::verifier(),
         empty_record_store(),
     ));
@@ -379,7 +380,7 @@ async fn find_node_does_not_insert_attacker_supplied_requester() -> anyhow::Resu
         rate_limiter,
         limiter,
         Arc::clone(&metrics),
-        Arc::new(AllStaked::new()),
+        Arc::new(AllParticipating::new()),
         test_support::verifier(),
         empty_record_store(),
     ));
@@ -485,7 +486,7 @@ mod adr_013_error_codes {
             rate_limiter,
             limiter,
             metrics,
-            Arc::new(AllStaked::new()),
+            Arc::new(AllParticipating::new()),
             test_support::verifier(),
             empty_record_store(),
         ));
@@ -747,7 +748,7 @@ mod adr_013_error_codes {
     /// `MALFORMED_MESSAGE` on a holder mismatch (distinct from the
     /// per-hash `Store` path, which acks `accepted: false`): a batch
     /// claiming an identity the connection cannot prove is malformed.
-    /// `spin_up_dht_server` uses `AllStaked`, so the staker filter would
+    /// `spin_up_dht_server` uses `AllParticipating`, so the participation filter would
     /// pass — the holder check is what fires.
     #[tokio::test(flavor = "multi_thread")]
     async fn batch_store_holder_mismatch_returns_malformed_code() -> anyhow::Result<()> {
@@ -855,7 +856,7 @@ mod adr_013_error_codes {
             rate_limiter,
             limiter,
             metrics,
-            Arc::new(AllStaked::new()),
+            Arc::new(AllParticipating::new()),
             test_support::verifier(),
             empty_record_store(),
         ));
@@ -921,20 +922,20 @@ mod adr_013_error_codes {
 
 // ADR 022 §STORE Flow + §FIND_VALUE Flow — real record-store admission.
 // Admission runs the spec-conformant `(holder == authenticated NodeId) +
-// active-staker filter + per-publisher quota + global LRU + receiver-anchored
+// participating-set filter + per-publisher quota + global LRU + receiver-anchored
 // TTL` pipeline (#320). These tests pin its boundary conditions.
 
 mod store_admission {
     use super::*;
 
-    /// Spin up a DHT server where the client is in the active-staker
+    /// Spin up a DHT server where the client is in the participating
     /// set, then issue one `Store` — advertising a PARTIAL holder (only
     /// discovery block 0 of a 3-block blob) — and one `FindValue`, and
     /// verify the stored holder AND its `Coverage` come back in
     /// `providers` (range-keyed discovery, ADR 039-adjacent).
     #[tokio::test(flavor = "multi_thread")]
     #[allow(clippy::too_many_lines)] // Linear setup → Store → FindValue → assert flow; splitting into helpers loses the readable narrative.
-    async fn store_then_find_value_roundtrip_for_staked_publisher() -> anyhow::Result<()> {
+    async fn store_then_find_value_roundtrip_for_participating_publisher() -> anyhow::Result<()> {
         let server_sk = fresh_key();
         let server_id = server_sk.public();
         let metrics = Arc::new(Metrics::new());
@@ -945,14 +946,14 @@ mod store_admission {
         ))));
         let records = empty_record_store();
 
-        // Need the client NodeId in the active-staker set BEFORE we
+        // Need the client NodeId in the participating set BEFORE we
         // build the handler — capture the client key first.
         let client_sk = fresh_key();
         let client_id = client_sk.public();
         let mut active = std::collections::HashSet::new();
         active.insert(NodeId::from_bytes(*client_id.as_bytes()));
-        let staker_set: Arc<dyn StakerSet> =
-            Arc::new(decdn_node::dht::staker_set::ConfigStakerSet::new(active));
+        let participating_set: Arc<dyn ParticipatingSet> =
+            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
 
         let handler = Arc::new(DhtHandler::with_routing(
             server_id,
@@ -960,7 +961,7 @@ mod store_admission {
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            staker_set,
+            participating_set,
             test_support::verifier(),
             Arc::clone(&records),
         ));
@@ -1015,7 +1016,10 @@ mod store_admission {
                 wire::DhtMessage::StoreAck(a) => a,
                 other => anyhow::bail!("expected StoreAck, got {other:?}"),
             };
-            assert!(ack.accepted, "staked publisher's Store must be accepted");
+            assert!(
+                ack.accepted,
+                "participating publisher's Store must be accepted"
+            );
             assert_eq!(ack.hash, target_hash);
         }
 
@@ -1065,12 +1069,12 @@ mod store_admission {
         Ok(())
     }
 
-    /// `Store` from a non-staked publisher must be rejected — the
-    /// active-staker filter is the load-bearing admission check that
+    /// `Store` from a non-participating publisher must be rejected — the
+    /// participating-set filter is the load-bearing admission check that
     /// stops every randomly-rotating attacker `NodeId` from publishing
     /// records.
     #[tokio::test(flavor = "multi_thread")]
-    async fn store_from_non_staked_publisher_is_rejected() -> anyhow::Result<()> {
+    async fn store_from_non_participating_publisher_is_rejected() -> anyhow::Result<()> {
         let server_sk = fresh_key();
         let server_id = server_sk.public();
         let metrics = Arc::new(Metrics::new());
@@ -1080,10 +1084,10 @@ mod store_admission {
             *server_id.as_bytes(),
         ))));
 
-        // Empty staker set ⇒ EVERY publisher is non-staked ⇒ every
+        // Empty participating set ⇒ EVERY publisher is non-participating ⇒ every
         // Store rejects. This is the "no operator opt-in" default.
-        let staker_set: Arc<dyn StakerSet> =
-            Arc::new(decdn_node::dht::staker_set::ConfigStakerSet::empty());
+        let participating_set: Arc<dyn ParticipatingSet> =
+            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::empty());
         let records = empty_record_store();
 
         let handler = Arc::new(DhtHandler::with_routing(
@@ -1092,7 +1096,7 @@ mod store_admission {
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            staker_set,
+            participating_set,
             test_support::verifier(),
             Arc::clone(&records),
         ));
@@ -1140,7 +1144,7 @@ mod store_admission {
         };
         assert!(
             !ack.accepted,
-            "Store from non-staked publisher must NOT be accepted"
+            "Store from non-participating publisher must NOT be accepted"
         );
         // Record store is still empty post-rejection.
         assert!(records.lock().expect("records lock").is_empty());
@@ -1153,11 +1157,11 @@ mod store_admission {
     }
 
     /// Lying-`holder` attack: an authenticated peer A sends
-    /// `Store { holder: B }` claiming to be a different staked node B.
-    /// The handler MUST reject this even when B is in the staker set,
+    /// `Store { holder: B }` claiming to be a different participating node B.
+    /// The handler MUST reject this even when B is in the participating set,
     /// because the QUIC handshake proves only A's identity, not B's.
-    /// Without this check a single staked Sybil could publish records
-    /// on behalf of every other staker.
+    /// Without this check a single participating Sybil could publish records
+    /// on behalf of every other participating operator.
     #[tokio::test(flavor = "multi_thread")]
     async fn store_with_holder_not_authenticated_is_rejected() -> anyhow::Result<()> {
         let server_sk = fresh_key();
@@ -1169,8 +1173,8 @@ mod store_admission {
             *server_id.as_bytes(),
         ))));
 
-        // Both the client AND the fake `holder` (B) are staked, so the
-        // staker filter alone would let this through — the
+        // Both the client AND the fake `holder` (B) are participating, so the
+        // participation filter alone would let this through — the
         // authenticated-NodeId check is what catches it.
         let client_sk = fresh_key();
         let client_id = client_sk.public();
@@ -1178,8 +1182,8 @@ mod store_admission {
         let mut active = std::collections::HashSet::new();
         active.insert(NodeId::from_bytes(*client_id.as_bytes()));
         active.insert(NodeId::from_bytes(fake_holder));
-        let staker_set: Arc<dyn StakerSet> =
-            Arc::new(decdn_node::dht::staker_set::ConfigStakerSet::new(active));
+        let participating_set: Arc<dyn ParticipatingSet> =
+            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
         let records = empty_record_store();
 
         let handler = Arc::new(DhtHandler::with_routing(
@@ -1188,7 +1192,7 @@ mod store_admission {
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            staker_set,
+            participating_set,
             test_support::verifier(),
             Arc::clone(&records),
         ));
@@ -1251,14 +1255,14 @@ mod store_admission {
 
 // ADR 022 §STORE Flow Batched STORE + §Batch token accounting (#648,
 // ACs 17-18). The handler admits `BatchStore`: a single batch-level
-// holder check, then per-hash admission (rate limit + staker filter +
+// holder check, then per-hash admission (rate limit + participation filter +
 // record-store insert) matching what `n` separate `Store`s would do,
 // with one `bool` per hash in request order.
 mod batch_store_admission {
     use super::*;
 
     /// Drive one `BatchStore` from `client_sk` against a freshly spun-up
-    /// server whose active-staker set is exactly `{client}` and whose
+    /// server whose participating set is exactly `{client}` and whose
     /// rate limiter is `rate_cfg`. Returns the decoded ack plus the
     /// server's record store so the caller can assert on inserted state.
     #[allow(clippy::too_many_lines)]
@@ -1281,8 +1285,8 @@ mod batch_store_admission {
         let client_id = client_sk.public();
         let mut active = std::collections::HashSet::new();
         active.insert(NodeId::from_bytes(*client_id.as_bytes()));
-        let staker_set: Arc<dyn StakerSet> =
-            Arc::new(decdn_node::dht::staker_set::ConfigStakerSet::new(active));
+        let participating_set: Arc<dyn ParticipatingSet> =
+            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
 
         let handler = Arc::new(DhtHandler::with_routing(
             server_id,
@@ -1290,7 +1294,7 @@ mod batch_store_admission {
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            staker_set,
+            participating_set,
             test_support::verifier(),
             Arc::clone(&records),
         ));
@@ -1352,12 +1356,12 @@ mod batch_store_admission {
         }
     }
 
-    /// AC 17: a `BatchStore` of `n` hashes from a staked publisher gets a
+    /// AC 17: a `BatchStore` of `n` hashes from a participating publisher gets a
     /// `BatchStoreAck` with one `true` per hash, in request order, and
     /// every hash lands in the record store (a subsequent `FindValue`
     /// would find the holder).
     #[tokio::test(flavor = "multi_thread")]
-    async fn batch_store_all_admitted_for_staked_publisher() -> anyhow::Result<()> {
+    async fn batch_store_all_admitted_for_participating_publisher() -> anyhow::Result<()> {
         let client_sk = fresh_key();
         let holder = NodeId::from_bytes(*client_sk.public().as_bytes());
         let hashes: Vec<[u8; 32]> = (1u8..=5).map(|i| [i; 32]).collect();
@@ -1366,7 +1370,7 @@ mod batch_store_admission {
         assert_eq!(
             ack.results,
             vec![true; 5],
-            "every hash from a staked publisher under permissive limits must be admitted, in order"
+            "every hash from a participating publisher under permissive limits must be admitted, in order"
         );
         let mut store = records.lock().expect("records lock");
         for h in &hashes {
@@ -1424,7 +1428,7 @@ mod batch_store_admission {
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            Arc::new(AllStaked::new()),
+            Arc::new(AllParticipating::new()),
             test_support::verifier(),
             empty_record_store(),
         ));
@@ -1482,14 +1486,14 @@ mod batch_store_admission {
         Ok(())
     }
 
-    /// AC 17: per-hash admission matches a single `Store` — a non-staked
-    /// publisher's whole batch is acked `false` (the active-staker filter
+    /// AC 17: per-hash admission matches a single `Store` — a non-participating
+    /// publisher's whole batch is acked `false` (the participating-set filter
     /// is applied per-hash; the batch-level holder is valid here).
     #[tokio::test(flavor = "multi_thread")]
-    async fn batch_store_non_staked_publisher_all_rejected() -> anyhow::Result<()> {
-        // Server's staker set is `{a_random_other}` ≠ the publisher, so
+    async fn batch_store_non_participating_publisher_all_rejected() -> anyhow::Result<()> {
+        // Server's participating set is `{a_random_other}` ≠ the publisher, so
         // the publisher (whose holder == its authenticated id) passes the
-        // holder check but fails the per-hash staker filter.
+        // holder check but fails the per-hash participation filter.
         let server_sk = fresh_key();
         let server_id = server_sk.public();
         let metrics = Arc::new(Metrics::new());
@@ -1499,16 +1503,16 @@ mod batch_store_admission {
             *server_id.as_bytes(),
         ))));
         let records = empty_record_store();
-        // Staker set deliberately does NOT contain the client.
-        let staker_set: Arc<dyn StakerSet> =
-            Arc::new(decdn_node::dht::staker_set::ConfigStakerSet::empty());
+        // Participating set deliberately does NOT contain the client.
+        let participating_set: Arc<dyn ParticipatingSet> =
+            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::empty());
         let handler = Arc::new(DhtHandler::with_routing(
             server_id,
             routing,
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            staker_set,
+            participating_set,
             test_support::verifier(),
             Arc::clone(&records),
         ));
@@ -1556,7 +1560,7 @@ mod batch_store_admission {
         assert_eq!(
             ack.results,
             vec![false, false],
-            "a non-staked publisher's batch must be fully rejected per-hash"
+            "a non-participating publisher's batch must be fully rejected per-hash"
         );
         assert!(records.lock().expect("records lock").is_empty());
         conn.close(0u32.into(), b"bye");
@@ -1628,12 +1632,12 @@ mod batch_store_client {
     use decdn_client::Connections;
     use decdn_node::dht::client;
 
-    /// Spin up a staked-publisher DHT server whose accept loop serves an
+    /// Spin up a participating-publisher DHT server whose accept loop serves an
     /// arbitrary number of inbound connections. Returns the server
     /// endpoint, its connect target, the publisher's key, the shared
     /// metrics handle, and the accept-loop join handle.
     #[allow(clippy::type_complexity)]
-    pub(super) async fn spin_up_looping_staked_server(
+    pub(super) async fn spin_up_looping_participating_server(
         client_id: [u8; 32],
     ) -> anyhow::Result<(
         Endpoint,
@@ -1652,15 +1656,15 @@ mod batch_store_client {
         ))));
         let mut active = std::collections::HashSet::new();
         active.insert(NodeId::from_bytes(client_id));
-        let staker_set: Arc<dyn StakerSet> =
-            Arc::new(decdn_node::dht::staker_set::ConfigStakerSet::new(active));
+        let participating_set: Arc<dyn ParticipatingSet> =
+            Arc::new(decdn_node::dht::participating_set::ConfigParticipatingSet::new(active));
         let handler = Arc::new(DhtHandler::with_routing(
             server_id,
             routing,
             rate_limiter,
             limiter,
             Arc::clone(&metrics),
-            staker_set,
+            participating_set,
             test_support::verifier(),
             empty_record_store(),
         ));
@@ -1686,13 +1690,13 @@ mod batch_store_client {
 
     /// AC 17 over the real outbound primitive: `client::batch_store`
     /// against a handler that supports batching returns one `accepted`
-    /// per hash, all `true` for a staked publisher.
+    /// per hash, all `true` for a participating publisher.
     #[tokio::test(flavor = "multi_thread")]
     async fn batch_store_primitive_roundtrip() -> anyhow::Result<()> {
         let client_sk = fresh_key();
         let holder = *client_sk.public().as_bytes();
         let (server_ep, target, _sid, _metrics, accept_task) =
-            spin_up_looping_staked_server(holder).await?;
+            spin_up_looping_participating_server(holder).await?;
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
         let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         let hashes: Vec<[u8; 32]> = (1u8..=4).map(|i| [i; 32]).collect();
@@ -1723,7 +1727,8 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (server_ep, target, _sid, _metrics, accept_task) =
-            super::batch_store_client::spin_up_looping_staked_server(*client_id.as_bytes()).await?;
+            super::batch_store_client::spin_up_looping_participating_server(*client_id.as_bytes())
+                .await?;
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
         let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         for i in 1u8..=3 {
@@ -1749,7 +1754,8 @@ mod pooled_client {
         let client_sk = fresh_key();
         let client_id = NodeId::from_bytes(*client_sk.public().as_bytes());
         let (server_ep, target, _sid, _metrics, accept_task) =
-            super::batch_store_client::spin_up_looping_staked_server(*client_id.as_bytes()).await?;
+            super::batch_store_client::spin_up_looping_participating_server(*client_id.as_bytes())
+                .await?;
         let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
         let conns = Connections::with_options(client_ep.clone(), ALPN_DHT, None, None);
         find_node_via(&conns, &target, client_id, 1).await?;

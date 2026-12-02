@@ -30,7 +30,7 @@
 //!   above specifies, but does not perform that literal call sequence: the
 //!   `namespace → operators` view comes from the seated-origin snapshot
 //!   ([`crate::dht::seated_origins`]), and the `active` filter is applied from
-//!   the shared `StakerSet` at lookup time rather than taken from the
+//!   the shared `ParticipatingSet` at lookup time rather than taken from the
 //!   `nodeIdOf` tuple. A lookup makes no RPC.
 //! - [`EmptyOriginDirectory`] (this module) — resolves nothing. What the
 //!   runtime installs when the chain contracts aren't configured.
@@ -66,7 +66,7 @@ use crate::dht::routing::NodeId;
 #[async_trait::async_trait]
 pub trait OriginDirectory: Send + Sync + std::fmt::Debug {
     /// Return the operator `NodeId`s authorised as origins for `namespace_id`,
-    /// already filtered to only currently-active stakers (the `active == true`
+    /// already filtered to currently participating operators (the `active == true`
     /// filter from `OperatorRegistry.nodeIdOf` per ADR 022 §FIND\_VALUE Flow "Origin
     /// discovery").
     ///
@@ -76,7 +76,7 @@ pub trait OriginDirectory: Send + Sync + std::fmt::Debug {
     async fn lookup_origins(&self, namespace_id: U256) -> Vec<NodeId>;
 
     /// Resolve origin `operators` — the signers a DHT answer's attestations
-    /// name — to the `NodeId`s of those that are active stakers and not
+    /// name — to the `NodeId`s of those that participate and are not
     /// denied. No RPC: it reads the same projections [`Self::lookup_origins`]
     /// resolves against.
     fn origin_nodes(&self, operators: &[Address]) -> Vec<NodeId>;

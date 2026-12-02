@@ -145,7 +145,7 @@ pub struct ContractAddrs {
     pub payment_pool: Address,
     /// `FeeRouter` — splits redeemed revenue per ADR 026 § FeeRouter split.
     pub fee_router: Address,
-    /// `Token` — the TOKEN ERC-20 used for staking and governance.
+    /// `Token` — the TOKEN ERC-20 used for participation.
     pub token: Address,
     /// `DecdnGovernor` — the on-chain governor that proposes through the
     /// timelock below.

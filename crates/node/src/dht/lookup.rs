@@ -25,9 +25,9 @@
 //! 1. **XOR-distance** — drop `closer_nodes` entries whose distance
 //!    to the target is not strictly less than the responder's own
 //!    distance. Honest Kademlia responders never produce such entries.
-//! 2. **Active-staker** — drop non-staked `NodeId`s from both
+//! 2. **Participating set** — drop non-participating `NodeId`s from both
 //!    `closer_nodes` and `providers`. The DHT routing pool is
-//!    restricted to staked nodes by spec.
+//!    restricted to participating nodes by spec.
 //! 3. **Negative cache** — drop `(provider, target)` pairs the
 //!    requester has already observed answering a discovery open with
 //!    `NotFound` within the cache TTL. Only applies to `providers`, never to
@@ -64,8 +64,8 @@ use tracing::{Instrument as _, debug, warn};
 use crate::dht::attestation::AttestationVerifier;
 use crate::dht::client;
 use crate::dht::negative_cache::{Hash, NegativeCandidateCache};
+use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::{K_BUCKET_SIZE, NODE_ID_LEN, NodeId, RoutingTable, xor_distance_bytes};
-use crate::dht::staker_set::StakerSet;
 
 /// What one lookup found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -196,7 +196,7 @@ impl Default for LookupConfig {
 pub async fn find_providers(
     conns: &Connections,
     routing_table: &Arc<Mutex<RoutingTable>>,
-    staker_set: &Arc<dyn StakerSet>,
+    participating_set: &Arc<dyn ParticipatingSet>,
     verifier: &AttestationVerifier,
     negative_cache: &NegativeCandidateCache,
     requester_id: NodeId,
@@ -210,7 +210,7 @@ pub async fn find_providers(
     let ctx = LookupCtx {
         conns,
         routing_table,
-        staker_set: staker_set.as_ref(),
+        participating_set: participating_set.as_ref(),
         verifier,
         negative_cache,
         requester_id,
@@ -220,7 +220,7 @@ pub async fn find_providers(
     };
     let mut state = LookupState::new(
         routing_table,
-        staker_set.as_ref(),
+        participating_set.as_ref(),
         &target,
         requester_id,
         cfg,
@@ -280,7 +280,7 @@ pub async fn find_providers(
 ///   decode. The bytes already survived the routing-table seed
 ///   (see [`LookupState::new`]) and/or three response filters, so
 ///   reaching this arm implies one of two upstream paths leaked an
-///   invalid id: a corrupt routing table, or a staker-set seeded
+///   invalid id: a corrupt routing table, or a participating set seeded
 ///   with malformed `NodeId` bytes. Either is actionable and gets a
 ///   `warn!`.
 /// - **`Transport(_)`** — a transport-level RPC failure: a dial that
@@ -298,7 +298,7 @@ struct LookupCtx<'a> {
     /// The node's `cdn/dht/v1` connection map.
     conns: &'a Connections,
     routing_table: &'a Arc<Mutex<RoutingTable>>,
-    staker_set: &'a dyn StakerSet,
+    participating_set: &'a dyn ParticipatingSet,
     verifier: &'a AttestationVerifier,
     negative_cache: &'a NegativeCandidateCache,
     requester_id: NodeId,
@@ -437,7 +437,7 @@ fn process_response(
 ) -> bool {
     let unattested = fold_response(
         &ctx.target,
-        ctx.staker_set,
+        ctx.participating_set,
         ctx.verifier,
         ctx.negative_cache,
         resp,
@@ -466,7 +466,7 @@ struct Folded {
 /// over its inputs.
 fn fold_response(
     target: &Hash,
-    staker_set: &dyn StakerSet,
+    participating_set: &dyn ParticipatingSet,
     verifier: &AttestationVerifier,
     negative_cache: &NegativeCandidateCache,
     resp: decdn_protocol::dht::FindValueResponse,
@@ -474,7 +474,7 @@ fn fold_response(
     state: &mut LookupState,
 ) -> Folded {
     let kept_closer = filter_xor_closer(resp.closer_nodes.into_inner(), target, &responder);
-    let kept_closer = filter_active_stakers(kept_closer, staker_set);
+    let kept_closer = filter_participating(kept_closer, participating_set);
 
     // Filters 2 and 3 apply to `providers` exactly as they do to
     // `closer_nodes` above, but `providers` carries `Coverage` alongside
@@ -483,7 +483,7 @@ fn fold_response(
     // survived, so `coverage` rides along to `record_provider` rather than
     // being dropped by a `Vec<NodeId>` round-trip.
     let provider_ids: Vec<NodeId> = resp.providers.iter().map(|p| p.node).collect();
-    let participating: HashSet<NodeId> = filter_active_stakers(provider_ids, staker_set)
+    let participating: HashSet<NodeId> = filter_participating(provider_ids, participating_set)
         .into_iter()
         .collect();
     let openable: HashSet<NodeId> = filter_negative_cache(
@@ -545,15 +545,18 @@ fn filter_xor_closer(closer_nodes: Vec<NodeId>, target: &Hash, responder: &NodeI
         .collect()
 }
 
-/// Filter 2: drop non-staked `NodeId`s. Applies symmetrically to
+/// Filter 2: drop non-participating `NodeId`s. Applies symmetrically to
 /// `closer_nodes` and `providers` (the caller invokes once per
-/// field). The DHT routing pool is restricted to staked nodes per
+/// field). The DHT routing pool is restricted to participating nodes per
 /// ADR 022 § Lookup integrity.
 #[must_use]
-fn filter_active_stakers(nodes: Vec<NodeId>, staker_set: &dyn StakerSet) -> Vec<NodeId> {
+fn filter_participating(
+    nodes: Vec<NodeId>,
+    participating_set: &dyn ParticipatingSet,
+) -> Vec<NodeId> {
     nodes
         .into_iter()
-        .filter(|n| staker_set.is_active(n))
+        .filter(|n| participating_set.is_active(n))
         .collect()
 }
 
@@ -621,7 +624,7 @@ struct LookupState {
 impl LookupState {
     fn new(
         routing_table: &Arc<Mutex<RoutingTable>>,
-        staker_set: &dyn StakerSet,
+        participating_set: &dyn ParticipatingSet,
         target: &Hash,
         requester_id: NodeId,
         cfg: LookupConfig,
@@ -653,12 +656,12 @@ impl LookupState {
         let seed_count = cfg.alpha.get().saturating_mul(4);
         let now = Instant::now();
         let (seed, cooling, skipped) = match routing_table.lock() {
-            Ok(mut t) => Self::seed_from(&mut t, staker_set, target, seed_count, now),
+            Ok(mut t) => Self::seed_from(&mut t, participating_set, target, seed_count, now),
             Err(poisoned) => {
                 warn!("dht lookup: routing table mutex poisoned; recovering inner state");
                 Self::seed_from(
                     &mut poisoned.into_inner(),
-                    staker_set,
+                    participating_set,
                     target,
                     seed_count,
                     now,
@@ -678,14 +681,14 @@ impl LookupState {
     /// peers the seed passed over on its way to that count.
     fn seed_from(
         table: &mut RoutingTable,
-        staker_set: &dyn StakerSet,
+        participating_set: &dyn ParticipatingSet,
         target: &Hash,
         seed_count: usize,
         now: Instant,
     ) -> (Vec<NodeId>, HashSet<NodeId>, u32) {
         let cooling = table.cooling_peers(now);
         let reach = seed_count.saturating_add(cooling.len());
-        let nearest = table.closest_active_unbounded(target.as_bytes(), reach, staker_set);
+        let nearest = table.closest_active_unbounded(target.as_bytes(), reach, participating_set);
         let mut seed = Vec::with_capacity(seed_count);
         let mut skipped: u32 = 0;
         for peer in nearest {

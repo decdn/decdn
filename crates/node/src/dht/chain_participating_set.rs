@@ -1,9 +1,9 @@
-//! Chain-backed [`StakerSet`] implementation.
+//! Chain-backed [`ParticipatingSet`] implementation.
 //!
 //! This module owns the **projection** only: the cached `NodeId → active?` set
 //! and its accessors. The `OperatorRegistry` snapshot that keeps it current lives in
 //! [`crate::dht::operator_registry`], which builds this via
-//! `ChainStakerSet::from_parts` and shares one `getRegisteredNodes` read with
+//! `ChainParticipatingSet::from_parts` and shares one `getRegisteredNodes` read with
 //! the other registry projections.
 //!
 //! The cached set is the parallel `active[]` that
@@ -15,39 +15,39 @@
 //! # Spec mapping
 //!
 //! - ADR 022 §STORE Flow: the receiver checks `holder` is in the cached
-//!   active-staker set populated from `OperatorRegistry.getRegisteredNodes()`.
+//!   participating set populated from `OperatorRegistry.getRegisteredNodes()`.
 //! - ADR 019 § Step 3.3: the registry snapshot pattern.
 //!
 //! # Failure model
 //!
 //! Bootstrap RPC failure → the registry bootstrap propagates the error (the
-//! runtime treats it as fatal; the DHT cannot function without a staker set). A
-//! failed re-read keeps the previous set and counts
+//! runtime treats it as fatal; the DHT cannot function without a participating set).
+//! A failed re-read keeps the previous set and counts
 //! `decdn_operator_registry_resync_failures_total`;
 //! `decdn_operator_registry_last_resync_timestamp_seconds` reports when
-//! the last one succeeded, and `decdn_staker_set_active_count` the set size.
+//! the last one succeeded, and `decdn_participating_set_count` the set size.
 
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use crate::chain_events::refresh::RefreshTrigger;
 use crate::dht::chain_projection::ChainProjection;
+use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::NodeId;
-use crate::dht::staker_set::StakerSet;
 
 /// Names the projection in the poison-recovery `warn!`.
-const LABEL: &str = "ChainStakerSet active set";
+const LABEL: &str = "ChainParticipatingSet active set";
 
-/// Chain-backed staker set. The runtime holds one `Arc<dyn StakerSet>` and
+/// Chain-backed participating set. The runtime holds one `Arc<dyn ParticipatingSet>` and
 /// consumers read the cached set through it.
 #[derive(Debug)]
-pub struct ChainStakerSet {
+pub struct ChainParticipatingSet {
     proj: ChainProjection<HashSet<NodeId>>,
     /// Asks the registry for an early re-read when a lookup misses.
     on_miss: RefreshTrigger,
 }
 
-impl ChainStakerSet {
+impl ChainParticipatingSet {
     /// Assemble from the active-set state owned by `operator_registry`.
     pub(super) const fn from_parts(
         active: Arc<RwLock<HashSet<NodeId>>>,
@@ -60,7 +60,7 @@ impl ChainStakerSet {
     }
 }
 
-impl StakerSet for ChainStakerSet {
+impl ParticipatingSet for ChainParticipatingSet {
     fn is_active(&self, node_id: &NodeId) -> bool {
         let active = self.proj.read(|s| s.contains(node_id));
         if !active {

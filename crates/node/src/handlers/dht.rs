@@ -4,7 +4,7 @@
 //!
 //! - `FindNode` honored against the in-memory routing table.
 //! - `Store` admission runs the full ADR 022 pipeline: holder ==
-//!   authenticated `NodeId`, active-staker filter, origin attestation
+//!   authenticated `NodeId`, participating-set filter, origin attestation
 //!   (ADR 022 § Origin Attestation), per-publisher quota (200), global LRU
 //!   (100k), per-hash provider cap (50), receiver-anchored TTL (1 h).
 //! - `FindValue` consults the record store + the routing table. Its
@@ -12,7 +12,7 @@
 //!   attesting origin lost its seat in the attested namespace;
 //!   its `closer_nodes` name only participating peers (ADR 022 §Routing Table); per
 //!   ADR 022 §Lookup integrity the requester-side filters (XOR-distance,
-//!   active-staker, negative-cache, randomisation) stay the
+//!   participating set, negative-cache, randomisation) stay the
 //!   requester's job and live in the iterative-lookup module
 //!   ([`crate::dht::lookup`]).
 //! - `BatchStore` admission (ADR 022 §Batch token accounting, #648):
@@ -43,7 +43,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use crate::dht::chain_projection::with_lock;
 use crate::dht::{
     AttestationVerifier, AttestedBy, AuthenticatedNodeId, DhtRateLimiter, DhtRejectLayer, NodeId,
-    RecordStore, RoutingTable, StakerSet,
+    ParticipatingSet, RecordStore, RoutingTable,
 };
 use crate::dispatch::ConnectionLimiter;
 use crate::metrics::Metrics;
@@ -122,12 +122,12 @@ pub struct DhtHandler {
     /// critical section is microseconds long (one `HashMap` mutation +
     /// two index updates) with no awaits.
     records: Arc<Mutex<RecordStore>>,
-    /// Cached active-staker set consulted on every `Store` admission
-    /// (ADR 022 §STORE Flow line 140). `Arc<dyn StakerSet>` so the
+    /// Cached participating set consulted on every `Store` admission
+    /// (ADR 022 §STORE Flow line 140). `Arc<dyn ParticipatingSet>` so the
     /// handler is indifferent to the source: the daemon injects the
     /// chain-backed projection of `OperatorRegistry`, tests inject an
     /// in-memory set.
-    staker_set: Arc<dyn StakerSet>,
+    participating_set: Arc<dyn ParticipatingSet>,
     /// Checks each record's origin attestation on `Store` admission and
     /// re-checks its liveness and the signer's seat on every `FindValue`
     /// answer (ADR 022
@@ -152,7 +152,7 @@ impl DhtHandler {
     pub const ALPN: &'static [u8] = ALPN_DHT;
 
     /// Construct a handler. The routing table is empty at construction; the
-    /// runtime's DHT bootstrap fills it from the on-chain staker set, and the
+    /// runtime's DHT bootstrap fills it from the on-chain participating set, and the
     /// handler additionally updates the table from every incoming
     /// request's authenticated `NodeId` once it knows the peer is
     /// rate-limit admitted.
@@ -162,7 +162,7 @@ impl DhtHandler {
         rate_limiter: Arc<DhtRateLimiter>,
         dispatch_limiter: Arc<ConnectionLimiter>,
         metrics: Arc<Metrics>,
-        staker_set: Arc<dyn StakerSet>,
+        participating_set: Arc<dyn ParticipatingSet>,
         verifier: AttestationVerifier,
         records: Arc<Mutex<RecordStore>>,
     ) -> Self {
@@ -173,7 +173,7 @@ impl DhtHandler {
             self_id,
             routing,
             records,
-            staker_set,
+            participating_set,
             verifier,
             rate_limiter,
             dispatch_limiter,
@@ -192,7 +192,7 @@ impl DhtHandler {
         rate_limiter: Arc<DhtRateLimiter>,
         dispatch_limiter: Arc<ConnectionLimiter>,
         metrics: Arc<Metrics>,
-        staker_set: Arc<dyn StakerSet>,
+        participating_set: Arc<dyn ParticipatingSet>,
         verifier: AttestationVerifier,
         records: Arc<Mutex<RecordStore>>,
     ) -> Self {
@@ -200,7 +200,7 @@ impl DhtHandler {
             self_id,
             routing,
             records,
-            staker_set,
+            participating_set,
             verifier,
             rate_limiter,
             dispatch_limiter,
@@ -324,7 +324,7 @@ impl DhtHandler {
             }
             // The requester authenticated its NodeId via QUIC and spent a
             // rate-limit token; `note_peer_seen` adds or refreshes it only if
-            // the staker set holds it as participating (ADR 022 §Routing Table).
+            // the participating set holds it as participating (ADR 022 §Routing Table).
             self.note_peer_seen(peer);
             if let Err(e) = self.handle_one(peer, send, recv).await {
                 // The per-request error already carries the ADR 013 app
@@ -381,7 +381,11 @@ impl DhtHandler {
         // Table): a NodeId costs nothing, so admitting every inbound peer would
         // let a stream of fresh ids displace the participating entries.
         with_lock(&self.routing, "dht routing table", |table| {
-            table.insert_active(peer.node_id(), self.staker_set.as_ref(), Instant::now());
+            table.insert_active(
+                peer.node_id(),
+                self.participating_set.as_ref(),
+                Instant::now(),
+            );
         });
     }
 
@@ -498,7 +502,7 @@ impl DhtHandler {
     ///    `k = 1 + granted` hashes proceed; the `n - k` tail is acked
     ///    `false` without per-hash processing.
     /// 3. **Per-hash admission.** For each of the first `k` hashes: the
-    ///    active-staker filter (batch-level holder, so the result is the
+    ///    participating-set filter (batch-level holder, so the result is the
     ///    same for all hashes) then a receiver-anchored
     ///    [`RecordStore::insert_at`] sharing one `receive_us` for the
     ///    whole batch (ADR 022 §Content Records and TTL — a batch must
@@ -541,21 +545,21 @@ impl DhtHandler {
             );
         }
 
-        // Step 3: per-hash admission. The active-staker filter keys on
+        // Step 3: per-hash admission. The participating-set filter keys on
         // the batch-level holder, so its verdict is identical for every
         // hash — evaluate once. `receive_us` is anchored to a single
         // arrival timestamp for the whole batch.
-        let active = self.staker_set.is_active(&req.holder);
+        let active = self.participating_set.is_active(&req.holder);
         if !active {
             // Mirrors `handle_store` step 2's counter, once per rejected
             // hash so the per-hash dashboards see the same volume a
-            // non-staked publisher's `n` separate `Store`s would produce.
+            // non-participating publisher's `n` separate `Store`s would produce.
             for _ in 0..k {
-                self.metrics.dht_store_rejected_non_staked();
+                self.metrics.dht_store_rejected_non_participating();
             }
             tracing::debug!(
                 holder = ?req.holder,
-                "dht BatchStore: holder not in active-staker set; all admitted hashes rejected"
+                "dht BatchStore: holder not in participating set; all admitted hashes rejected"
             );
         }
         let now_us = now_us();
@@ -579,7 +583,7 @@ impl DhtHandler {
         // `.await`, so per-hash locking would just add 192× lock/unlock
         // churn and, on a poisoned mutex, log the error once per hash.
         // Only the active path inserts, so don't acquire the lock at all
-        // when the staker filter already rejected the batch. A poisoned
+        // when the participation filter already rejected the batch. A poisoned
         // mutex → `None` → every admitted hash is acked `false`.
         let mut store_guard = if active && k > 0 {
             if let Ok(guard) = self.records.lock() {
@@ -616,7 +620,7 @@ impl DhtHandler {
                     self.metrics.dht_store_rejected_unattested();
                     false
                 }
-                // Either the staker filter rejected the batch (`!active`)
+                // Either the participation filter rejected the batch (`!active`)
                 // or the record-store mutex is poisoned — both ack `false`.
                 (None, _) => false,
             };
@@ -674,7 +678,7 @@ impl DhtHandler {
     /// `Store` admission (ADR 022 §STORE Flow):
     /// 1. `holder == authenticated NodeId` (caller invariant; rejects with
     ///    `accepted: false` on mismatch, never inserts).
-    /// 2. `StakerSet::is_active(holder)` (caller's cached set).
+    /// 2. `ParticipatingSet::is_active(holder)` (caller's cached set).
     /// 3. The origin attestation is live and recovers to an origin seated in
     ///    its namespace (ADR 022 § Origin Attestation); a re-publish of the
     ///    same attestation reuses the stored signer.
@@ -683,7 +687,7 @@ impl DhtHandler {
     ///    was newly inserted, refreshed, or hard-rejected at the
     ///    publisher cap — all of which map to `accepted` (refresh +
     ///    new) or `not accepted` (cap) on the wire.
-    // Linear admission sequence (auth check → staker filter → insert →
+    // Linear admission sequence (auth check → participation filter → insert →
     // counter bump per outcome). Splitting would scatter the ADR 022
     // §STORE Flow rule order across helpers.
     #[allow(clippy::cognitive_complexity)]
@@ -708,15 +712,15 @@ impl DhtHandler {
             };
         }
 
-        // Step 2: active-staker filter. A sustained non-zero rate on
+        // Step 2: participating-set filter. A sustained non-zero rate on
         // this counter without matching `dht_store_accepted` growth
         // signals a Sybil-attempt — an attacker rotating fresh NodeIds
         // to spam records.
-        if !self.staker_set.is_active(&req.holder) {
-            self.metrics.dht_store_rejected_non_staked();
+        if !self.participating_set.is_active(&req.holder) {
+            self.metrics.dht_store_rejected_non_participating();
             tracing::debug!(
                 holder = ?req.holder,
-                "dht Store rejected: holder not in active-staker set"
+                "dht Store rejected: holder not in participating set"
             );
             return wire::StoreAck {
                 hash: req.hash,
@@ -789,9 +793,9 @@ impl DhtHandler {
     /// the responder returns its known holders for `hash` plus the
     /// K-closest participating peers from the routing table. Per ADR 022 §Lookup
     /// integrity, requester-side filtering (XOR-distance check, active-
-    /// staker filter, negative-cache consultation, randomisation)
+    /// participation filter, negative-cache consultation, randomisation)
     /// stays the requester's job: this node filters only its own
-    /// `closer_nodes` against its staker set, and does not filter `providers`.
+    /// `closer_nodes` against its participating set, and does not filter `providers`.
     fn handle_find_value(&self, req: wire::FindValueRequest) -> wire::FindValueResponse {
         let now_us = now_us();
         let providers = if let Ok(mut store) = self.records.lock() {
@@ -846,7 +850,7 @@ impl DhtHandler {
             wire::CloserNodes::try_new(table.closest_active(
                 target,
                 MAX_CLOSER_NODES,
-                self.staker_set.as_ref(),
+                self.participating_set.as_ref(),
             ))
             .unwrap_or_default()
         })

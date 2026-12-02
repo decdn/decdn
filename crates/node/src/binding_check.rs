@@ -6,7 +6,7 @@
 //! matching `bindNodeId` therefore serves under an id no client can tie to an
 //! operator. Nothing else in the runtime notices: the node is healthy, its
 //! existing lanes settle, and its peers simply stop routing to an id no longer
-//! in the staker set, which reads like ordinary churn.
+//! in the participating set, which reads like ordinary churn.
 //!
 //! That is the gap this check closes, and the reason it exists on the daemon at
 //! all rather than only in `decdn node rotate-key`. The command is written so

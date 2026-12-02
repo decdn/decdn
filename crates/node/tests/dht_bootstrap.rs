@@ -2,7 +2,7 @@
 //! §STORE Flow).
 //!
 //! Spins up a server endpoint running the full DHT handler stack
-//! (routing table, record store, staker filter), then drives the
+//! (routing table, record store, participation filter), then drives the
 //! *client* side via [`decdn_node::dht::client`] and the bootstrap
 //! orchestrator. The tests pin three contracts:
 //!
@@ -10,8 +10,8 @@
 //!   `FindNodeResponse` and refreshes the requester into the server's
 //!   routing table (the server-side `note_peer_seen`).
 //! - `bootstrap::bootstrap` seeds the requester's routing table from
-//!   the staker set AND populates it with the seed's closer-nodes.
-//! - `client::store` against a staked publisher's server lands a
+//!   the participating set AND populates it with the seed's closer-nodes.
+//! - `client::store` against a participating publisher's server lands a
 //!   record in the server's `RecordStore`.
 
 #![allow(
@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex};
 use decdn_common::config::ResolvedSecurity;
 use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::{
-    ConfigStakerSet, DhtRateLimiter, RecordStore, RecordStoreConfig, RoutingTable, StakerSet,
-    bootstrap, client, rate_limit::DhtRateLimitConfig,
+    ConfigParticipatingSet, DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfig,
+    RoutingTable, bootstrap, client, rate_limit::DhtRateLimitConfig,
 };
 use decdn_node::dispatch::ConnectionLimiter;
 use decdn_node::handlers::dht::DhtHandler;
@@ -105,16 +105,18 @@ struct TestServer {
     accept_task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-/// Spin up a DHT server with the given staker set + an empty routing
+/// Spin up a DHT server with the given participating set + an empty routing
 /// table. Returns a [`TestServer`] handle.
-async fn spin_up_server(staked: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
+async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
     let secret = fresh_key();
     let id = secret.public();
     let metrics = Arc::new(Metrics::new());
     let limiter = permissive_limiter(&metrics);
     let rate_limiter = permissive_dht_rate_limiter(&metrics);
-    let staked: HashSet<NodeId> = staked.into_iter().map(NodeId::from_bytes).collect();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating: HashSet<NodeId> =
+        participating.into_iter().map(NodeId::from_bytes).collect();
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
     let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *id.as_bytes(),
     ))));
@@ -126,7 +128,7 @@ async fn spin_up_server(staked: HashSet<[u8; 32]>) -> anyhow::Result<TestServer>
         rate_limiter,
         limiter,
         Arc::clone(&metrics),
-        staker_set,
+        participating_set,
         test_support::verifier(),
         Arc::clone(&records),
     ));
@@ -160,7 +162,7 @@ async fn spin_up_server(staked: HashSet<[u8; 32]>) -> anyhow::Result<TestServer>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_find_node_roundtrip_via_dht_client_module() -> anyhow::Result<()> {
-    // Server with an empty routing table and the client staked, so the
+    // Server with an empty routing table and the client participating, so the
     // server admits the client into its table; client uses the new
     // `dht::client::find_node` primitive.
     let client_sk = fresh_key();
@@ -243,16 +245,17 @@ async fn bootstrap_seeds_routing_and_runs_self_lookup() -> anyhow::Result<()> {
     // After bootstrap:
     // - C's routing table contains S (step 1 — seed insert).
     // - S's routing table contains C (step 2 — C's FindNode against S
-    //   refreshes C's authenticated NodeId server-side; C is staked at S).
+    //   refreshes C's authenticated NodeId server-side; C is participating at S).
     let client_sk = fresh_key();
     let client_id = client_sk.public();
     let server = spin_up_server(HashSet::from([*client_id.as_bytes()])).await?;
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
 
     // Seed: only the server's NodeId.
-    let mut staked = HashSet::new();
-    staked.insert(NodeId::from_bytes(*server.id.as_bytes()));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let mut participating = HashSet::new();
+    participating.insert(NodeId::from_bytes(*server.id.as_bytes()));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
     let client_routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *client_id.as_bytes(),
     ))));
@@ -278,7 +281,7 @@ async fn bootstrap_seeds_routing_and_runs_self_lookup() -> anyhow::Result<()> {
         &dht_conns(&client_ep),
         client_id,
         &client_routing,
-        &staker_set,
+        &participating_set,
     )
     .await;
     assert_eq!(outcome.seeds_seen, 1);
@@ -304,7 +307,7 @@ async fn bootstrap_seeds_routing_and_runs_self_lookup() -> anyhow::Result<()> {
 }
 
 /// #2708: bootstrap adds only the participating ids a responder names. The seed names
-/// a peer it holds as participating, which this client's staker set does not hold, so
+/// a peer it holds as participating, which this client's participating set does not hold, so
 /// the client's table gets the seed and not the named peer.
 #[tokio::test(flavor = "multi_thread")]
 async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()> {
@@ -314,10 +317,10 @@ async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()>
     let client_sk = fresh_key();
     let client_id = client_sk.public();
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
-    let staker_set: Arc<dyn StakerSet> =
-        Arc::new(ConfigStakerSet::new(HashSet::from([NodeId::from_bytes(
-            *server.id.as_bytes(),
-        )])));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(HashSet::from([
+            NodeId::from_bytes(*server.id.as_bytes()),
+        ])));
     let client_routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *client_id.as_bytes(),
     ))));
@@ -336,7 +339,7 @@ async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()>
         &dht_conns(&client_ep),
         client_id,
         &client_routing,
-        &staker_set,
+        &participating_set,
     )
     .await;
 
@@ -356,13 +359,13 @@ async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
-    // Server admits the client as a staked publisher; client.store
+    // Server admits the client as a participating publisher; client.store
     // should successfully insert into the server's RecordStore.
     let client_sk = fresh_key();
     let client_id = client_sk.public();
-    let mut staked = HashSet::new();
-    staked.insert(*client_id.as_bytes());
-    let server = spin_up_server(staked).await?;
+    let mut participating = HashSet::new();
+    participating.insert(*client_id.as_bytes());
+    let server = spin_up_server(participating).await?;
 
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
     let target = EndpointAddr::new(server.id).with_ip_addr(server.addr);
@@ -376,7 +379,10 @@ async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
         test_support::attest(*hash.as_bytes()),
     )
     .await?;
-    assert!(ack.accepted, "staked publisher's Store must be accepted");
+    assert!(
+        ack.accepted,
+        "participating publisher's Store must be accepted"
+    );
     assert_eq!(ack.hash, hash);
 
     // Server's RecordStore now has the record.
@@ -395,7 +401,7 @@ async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// ADR 022 § Origin Attestation: a staked holder whose record carries an
+/// ADR 022 § Origin Attestation: a participating holder whose record carries an
 /// attestation that does not verify for the hash is refused, and nothing is
 /// stored — a participating node cannot advertise content no seated origin served.
 #[tokio::test(flavor = "multi_thread")]
@@ -472,13 +478,13 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
     use tokio::sync::broadcast;
     use tokio_util::sync::CancellationToken;
 
-    // Server S in `staked` so the publish-driven `Store` from the
+    // Server S in `participating` so the publish-driven `Store` from the
     // republish task lands successfully.
     let publisher_sk = fresh_key();
     let publisher_id = publisher_sk.public();
-    let mut staked = HashSet::new();
-    staked.insert(*publisher_id.as_bytes());
-    let server = spin_up_server(staked).await?;
+    let mut participating = HashSet::new();
+    participating.insert(*publisher_id.as_bytes());
+    let server = spin_up_server(participating).await?;
 
     // Build the publisher endpoint + a routing table that seeds the
     // server as the only known peer (so the republish fan-out targets
@@ -523,9 +529,9 @@ async fn run_republish_publishes_immediately_on_cache_insert() -> anyhow::Result
         dht_conns(&publisher_ep),
         publisher_id,
         Arc::clone(&routing),
-        Arc::new(ConfigStakerSet::new(HashSet::from([NodeId::from_bytes(
-            *server.id.as_bytes(),
-        )]))),
+        Arc::new(ConfigParticipatingSet::new(HashSet::from([
+            NodeId::from_bytes(*server.id.as_bytes()),
+        ]))),
         Arc::clone(&scheduler),
         cache,
         attestations,
@@ -641,7 +647,7 @@ async fn run_republish_lag_sweeps_the_cache_back_into_the_scheduler() -> anyhow:
         Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
             *publisher_id.as_bytes(),
         )))),
-        Arc::new(ConfigStakerSet::empty()),
+        Arc::new(ConfigParticipatingSet::empty()),
         Arc::clone(&scheduler),
         cache,
         test_support::self_signing(),
@@ -754,7 +760,7 @@ async fn sweep_scheduled_count(relay_foreign_namespaces: bool) -> anyhow::Result
         Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
             *publisher_id.as_bytes(),
         )))),
-        Arc::new(ConfigStakerSet::empty()),
+        Arc::new(ConfigParticipatingSet::empty()),
         Arc::clone(&scheduler),
         cache,
         test_support::self_signing(),
@@ -980,7 +986,7 @@ impl TwoBlockBlob {
 }
 
 /// A publisher running the real `run_republish` loop against a real
-/// `CacheEngine`, fed by the cache's own `subscribe_inserts`, with one staked
+/// `CacheEngine`, fed by the cache's own `subscribe_inserts`, with one participating
 /// DHT server as its only peer.
 struct Publisher {
     server: TestServer,
@@ -1032,9 +1038,9 @@ impl Publisher {
             dht_conns(&ep),
             id,
             routing,
-            Arc::new(ConfigStakerSet::new(HashSet::from([NodeId::from_bytes(
-                *server.id.as_bytes(),
-            )]))),
+            Arc::new(ConfigParticipatingSet::new(HashSet::from([
+                NodeId::from_bytes(*server.id.as_bytes()),
+            ]))),
             Arc::clone(&scheduler),
             cache.clone(),
             Arc::clone(&attestations),

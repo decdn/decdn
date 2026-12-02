@@ -287,7 +287,7 @@ async fn the_boot_snapshot_seeds_every_projection() {
         Arc::clone(&metrics),
         snapshot_of(&[1, 2]),
     );
-    assert!(handles.staker_set.is_active(&nid(1)));
+    assert!(handles.participating_set.is_active(&nid(1)));
     assert_eq!(
         handles.node_addresses.as_ref().unwrap().address_of(&nid(2)),
         Some(addr(2))
@@ -299,7 +299,7 @@ async fn the_boot_snapshot_seeds_every_projection() {
     assert_eq!(region_of(&handles.regions, nid(1)).as_deref(), Some("DE"));
     let text = metrics.encode().unwrap();
     assert!(
-        text.lines().any(|l| l == "decdn_staker_set_active_count 2"),
+        text.lines().any(|l| l == "decdn_participating_set_count 2"),
         "{text}"
     );
 }
@@ -326,8 +326,8 @@ async fn a_refresh_replaces_every_projection() {
         snapshot_of(&[1, 2]),
     );
     sync.refresh().await;
-    assert!(!handles.staker_set.is_active(&nid(1)));
-    assert!(handles.staker_set.is_active(&nid(3)));
+    assert!(!handles.participating_set.is_active(&nid(1)));
+    assert!(handles.participating_set.is_active(&nid(3)));
     assert_eq!(handles.operator_to_node.read().unwrap().len(), 1);
     assert_eq!(
         handles.node_addresses.as_ref().unwrap().address_of(&nid(3)),
@@ -346,7 +346,7 @@ async fn a_failed_refresh_keeps_the_previous_projections() {
         snapshot_of(&[1]),
     );
     sync.refresh().await;
-    assert!(handles.staker_set.is_active(&nid(1)));
+    assert!(handles.participating_set.is_active(&nid(1)));
     let text = metrics.encode().unwrap();
     assert!(
         text.lines()
@@ -389,7 +389,7 @@ async fn an_unknown_node_pulls_a_rate_limited_refresh() {
 
     // Many lookups for the new node inside one gap cost one re-read.
     for _ in 0..20 {
-        assert!(!handles.staker_set.is_active(&nid(9)));
+        assert!(!handles.participating_set.is_active(&nid(9)));
     }
     tokio::time::sleep(UNKNOWN_NODE_REFRESH_GAP.saturating_sub(Duration::from_secs(1))).await;
     assert_eq!(
@@ -401,7 +401,7 @@ async fn an_unknown_node_pulls_a_rate_limited_refresh() {
         sync.reads.reads.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
-    assert!(handles.staker_set.is_active(&nid(9)));
+    assert!(handles.participating_set.is_active(&nid(9)));
 
     // Without a miss, the next read waits out the full interval.
     tokio::time::sleep(REGISTRY_REFRESH_INTERVAL.saturating_sub(Duration::from_secs(5))).await;
@@ -524,14 +524,14 @@ async fn an_epoch_boundary_re_reads_at_the_head() {
     let wait = sync.epoch_step().await.unwrap();
     assert_eq!(wait, EPOCH_WATCH_MAX_SLEEP);
     assert!(sync.reads.pinned().is_empty());
-    assert!(handles.staker_set.is_active(&nid(1)));
+    assert!(handles.participating_set.is_active(&nid(1)));
 
     // The head crosses the boundary: read at the head.
     sync.reads.set_head(600, 11 * W + 1);
     sync.epoch_step().await.unwrap();
     assert_eq!(sync.reads.pinned(), vec![600]);
-    assert!(handles.staker_set.is_active(&nid(2)));
-    assert!(!handles.staker_set.is_active(&nid(1)));
+    assert!(handles.participating_set.is_active(&nid(2)));
+    assert!(!handles.participating_set.is_active(&nid(1)));
 
     // A second step in the same epoch reads nothing more.
     sync.epoch_step().await.unwrap();
@@ -553,7 +553,7 @@ async fn a_warped_chain_clock_switches_the_set() {
         assemble_stub(reads, false, Arc::new(Metrics::new()), snapshot_of(&[1]));
     sync.epoch_step().await.unwrap();
     assert_eq!(sync.reads.pinned(), vec![9]);
-    assert!(handles.staker_set.is_active(&nid(2)));
+    assert!(handles.participating_set.is_active(&nid(2)));
 }
 
 /// A snapshot read at an earlier block than the installed one is dropped.
@@ -566,9 +566,9 @@ async fn an_older_snapshot_never_replaces_a_newer_one() {
         snapshot_of(&[1]),
     );
     assert!(!sync.install(5, None, snapshot_of(&[2])));
-    assert!(handles.staker_set.is_active(&nid(1)));
+    assert!(handles.participating_set.is_active(&nid(1)));
     assert!(sync.install(8, None, snapshot_of(&[2])));
-    assert!(handles.staker_set.is_active(&nid(2)));
+    assert!(handles.participating_set.is_active(&nid(2)));
 }
 
 /// The spawned watch re-reads within seconds of a chain-time boundary.
@@ -588,7 +588,7 @@ async fn the_epoch_watch_loop_re_reads_after_the_boundary() {
     sync.reads.set_head(20, 11 * W + 1);
     tokio::time::sleep(Duration::from_secs(35)).await;
     assert_eq!(sync.reads.pinned(), vec![20]);
-    assert!(handles.staker_set.is_active(&nid(2)));
+    assert!(handles.participating_set.is_active(&nid(2)));
     shutdown.cancel();
 }
 

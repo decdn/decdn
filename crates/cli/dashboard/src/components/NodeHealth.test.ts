@@ -31,7 +31,7 @@ describe("nodeTiles", () => {
   it("flag a key the operator is not bound to, and a node outside the active set", () => {
     const shown = nodeTiles(health, null, null);
     expect(value(shown, "Binding")).toBe("⛔ Mismatch");
-    expect(value(shown, "Active staker")).toBe("⚠ No");
+    expect(value(shown, "Participating")).toBe("⚠ No");
     expect(value(shown, "Cache hit rate")).toBeUndefined();
   });
 

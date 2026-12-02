@@ -270,7 +270,7 @@ export interface PullThroughStatus {
 export interface StatusResponse {
   node_id: string;
   routing: RoutingHealth;
-  known_stakers: number;
+  known_participants: number;
   record_store: RecordStoreHealth;
   republish: RepublishHealth;
   chain_deny_tags: number;

@@ -254,7 +254,7 @@ fn mk_status(last_refresh_us: Option<u64>) -> StatusResponse {
             refresh_interval_s: 3_600,
             last_refresh_us,
         },
-        known_stakers: 7,
+        known_participants: 7,
         record_store: RecordStoreHealth {
             records: 50_000,
             capacity: 100_000,
@@ -288,7 +288,7 @@ fn write_status_renders_summary_and_bucket_table() -> anyhow::Result<()> {
         s.contains("operator_address=0x52908400098527886E0F7030069857D2E4169EE7"),
         "{s}"
     );
-    assert!(s.contains("known_stakers=7"), "{s}");
+    assert!(s.contains("known_participants=7"), "{s}");
     assert!(s.contains("total_peers=21"), "{s}");
     assert!(s.contains("non_empty_buckets=2"), "{s}");
     assert!(s.contains("refresh_interval=1h"), "{s}");

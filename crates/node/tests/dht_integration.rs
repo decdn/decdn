@@ -3,7 +3,7 @@
 //! §Lookup integrity). Issue #711.
 //!
 //! `dht_lookup.rs` already pins the single-hop lookup invariants
-//! (happy path, the active-staker and negative-cache response filters,
+//! (happy path, the participating-set and negative-cache response filters,
 //! and empty-table convergence; the XOR-closer filter is unit-tested
 //! in `dht::lookup::tests`). This file covers the behaviours that only
 //! manifest once the routing table and negative cache interact with a
@@ -69,8 +69,8 @@ use decdn_common::config::ResolvedSecurity;
 use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::routing::K_BUCKET_SIZE;
 use decdn_node::dht::{
-    AttestedBy, ConfigStakerSet, DhtRateLimiter, InsertOutcome, LookupConfig,
-    NegativeCandidateCache, RecordStore, RecordStoreConfig, RoutingTable, StakerSet, client,
+    AttestedBy, ConfigParticipatingSet, DhtRateLimiter, InsertOutcome, LookupConfig,
+    NegativeCandidateCache, ParticipatingSet, RecordStore, RecordStoreConfig, RoutingTable, client,
     rate_limit::DhtRateLimitConfig,
 };
 
@@ -80,7 +80,7 @@ use decdn_node::dht::{
 async fn find_providers(
     conns: &decdn_client::Connections,
     routing: &Arc<Mutex<RoutingTable>>,
-    staker_set: &Arc<dyn StakerSet>,
+    participating_set: &Arc<dyn ParticipatingSet>,
     neg: &NegativeCandidateCache,
     requester: NodeId,
     target: ContentHash,
@@ -90,7 +90,7 @@ async fn find_providers(
     decdn_node::dht::find_providers(
         conns,
         routing,
-        staker_set,
+        participating_set,
         &test_support::verifier(),
         neg,
         requester,
@@ -217,17 +217,19 @@ impl TestServer {
     }
 }
 
-/// Spin up a DHT server with the given staker set + an empty routing
+/// Spin up a DHT server with the given participating set + an empty routing
 /// table + empty record store. Tests can mutate `routing` and
 /// `records` via the returned handle.
-async fn spin_up_server(staked: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
+async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
     let secret = fresh_key();
     let id = secret.public();
     let metrics = Arc::new(Metrics::new());
     let limiter = permissive_limiter(&metrics);
     let rate_limiter = permissive_dht_rate_limiter(&metrics);
-    let staked: HashSet<NodeId> = staked.into_iter().map(NodeId::from_bytes).collect();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating: HashSet<NodeId> =
+        participating.into_iter().map(NodeId::from_bytes).collect();
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
     let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *id.as_bytes(),
     ))));
@@ -239,7 +241,7 @@ async fn spin_up_server(staked: HashSet<[u8; 32]>) -> anyhow::Result<TestServer>
         rate_limiter,
         limiter,
         Arc::clone(&metrics),
-        staker_set,
+        participating_set,
         test_support::verifier(),
         Arc::clone(&records),
     ));
@@ -468,7 +470,7 @@ async fn find_providers_converges_after_peer_departs() -> anyhow::Result<()> {
     prime_iroh_cache(&client_ep, client_id.as_bytes(), &provider).await?;
 
     // A second peer departs the network before the lookup. It is
-    // staked and was in the routing table, but is then removed.
+    // participating and was in the routing table, but is then removed.
     let departed_id = NodeId::from_bytes(*fresh_key().public().as_bytes());
 
     let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
@@ -487,16 +489,17 @@ async fn find_providers_converges_after_peer_departs() -> anyhow::Result<()> {
         );
     }
 
-    let mut client_staked = HashSet::new();
-    client_staked.insert(NodeId::from_bytes(*provider.id.as_bytes()));
-    client_staked.insert(departed_id);
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    let mut client_participating = HashSet::new();
+    client_participating.insert(NodeId::from_bytes(*provider.id.as_bytes()));
+    client_participating.insert(departed_id);
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
     let neg = NegativeCandidateCache::new();
 
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -575,10 +578,11 @@ async fn find_providers_tolerates_unreachable_peer() -> anyhow::Result<()> {
         t.insert(dead_id);
     }
 
-    let mut client_staked = HashSet::new();
-    client_staked.insert(NodeId::from_bytes(*provider.id.as_bytes()));
-    client_staked.insert(dead_id);
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    let mut client_participating = HashSet::new();
+    client_participating.insert(NodeId::from_bytes(*provider.id.as_bytes()));
+    client_participating.insert(dead_id);
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
     let neg = NegativeCandidateCache::new();
 
     // Guard against a hang regression. The routing table holds two peers and
@@ -596,7 +600,7 @@ async fn find_providers_tolerates_unreachable_peer() -> anyhow::Result<()> {
         find_providers(
             &support::dht_conns(&client_ep),
             &routing,
-            &staker_set,
+            &participating_set,
             &neg,
             NodeId::from_bytes(*client_id.as_bytes()),
             ContentHash::from_bytes(target),
@@ -650,7 +654,7 @@ async fn find_providers_tolerates_unreachable_peer() -> anyhow::Result<()> {
         find_providers(
             &support::dht_conns(&client_ep),
             &routing,
-            &staker_set,
+            &participating_set,
             &neg,
             NodeId::from_bytes(*client_id.as_bytes()),
             ContentHash::from_bytes(target),
@@ -721,16 +725,17 @@ async fn find_providers_converges_via_closer_nodes_second_round() -> anyhow::Res
     ))));
     routing.lock().unwrap().insert(seed_id);
 
-    let mut client_staked = HashSet::new();
-    client_staked.insert(seed_id);
-    client_staked.insert(holder_id);
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    let mut client_participating = HashSet::new();
+    client_participating.insert(seed_id);
+    client_participating.insert(holder_id);
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
     let neg = NegativeCandidateCache::new();
 
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -788,10 +793,11 @@ async fn find_providers_skips_a_dead_referral_on_the_next_lookup() -> anyhow::Re
     ))));
     routing.lock().unwrap().insert(seed_id);
 
-    let mut client_staked = HashSet::new();
-    client_staked.insert(seed_id);
-    client_staked.insert(holder_id);
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    let mut client_participating = HashSet::new();
+    client_participating.insert(seed_id);
+    client_participating.insert(holder_id);
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
     let neg = NegativeCandidateCache::new();
     let metrics = Metrics::new();
 
@@ -800,7 +806,7 @@ async fn find_providers_skips_a_dead_referral_on_the_next_lookup() -> anyhow::Re
         find_providers(
             &support::dht_conns(&client_ep),
             &routing,
-            &staker_set,
+            &participating_set,
             &neg,
             NodeId::from_bytes(*client_id.as_bytes()),
             ContentHash::from_bytes(target),
@@ -837,7 +843,7 @@ async fn find_providers_skips_a_dead_referral_on_the_next_lookup() -> anyhow::Re
         find_providers(
             &support::dht_conns(&client_ep),
             &routing,
-            &staker_set,
+            &participating_set,
             &neg,
             NodeId::from_bytes(*client_id.as_bytes()),
             ContentHash::from_bytes(target),
@@ -897,9 +903,10 @@ async fn find_providers_stops_suppressing_once_the_negative_entry_expires() -> a
         .unwrap()
         .insert(NodeId::from_bytes(*provider.id.as_bytes()));
 
-    let mut client_staked = HashSet::new();
-    client_staked.insert(NodeId::from_bytes(*provider.id.as_bytes()));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    let mut client_participating = HashSet::new();
+    client_participating.insert(NodeId::from_bytes(*provider.id.as_bytes()));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
 
     // The production defaults: ADR 001 §Candidate cache's 1024 entries and
     // 5-minute TTL. Nothing this test does comes near that window, so the
@@ -913,7 +920,7 @@ async fn find_providers_stops_suppressing_once_the_negative_entry_expires() -> a
     let suppressed = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         target_hash,
@@ -943,7 +950,7 @@ async fn find_providers_stops_suppressing_once_the_negative_entry_expires() -> a
     let recovered = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         target_hash,

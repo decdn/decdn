@@ -240,7 +240,7 @@ async fn freshest_in_dht(
     crate::dht::find_providers(
         &deps.dht_connections,
         &deps.routing_table,
-        &deps.staker_set,
+        &deps.participating_set,
         deps.attestations.verifier(),
         &deps.negative_cache,
         deps.self_id,

@@ -39,7 +39,7 @@
 //! bootstrap paths legitimately learn peers from `FindNode` *responses* and
 //! insert those plain [`NodeId`]s as probe candidates (Kademlia by design,
 //! bounded by `MAX_CLOSER_NODES`-capped `closer_nodes` and the downstream
-//! active-staker filter). The boundary closes the requester/holder-substitution
+//! participating-set filter). The boundary closes the requester/holder-substitution
 //! class specifically.
 
 use iroh::endpoint::Connection;

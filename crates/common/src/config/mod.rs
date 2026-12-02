@@ -1402,7 +1402,7 @@ fn resolve_blockchain_into(
     );
 
     // The all-zero address checksum-validates cleanly but is never a real
-    // deployment; staking against a codeless address surfaces only as an
+    // deployment; registering against a codeless address surfaces only as an
     // opaque on-chain revert, and signing stream responses against it
     // produces `operator_sig`s no verifier accepts (ADR 005 § Signer binding).
     // Reject it here — mirroring `content_blacklist_address` below — so `decdn config check` catches it

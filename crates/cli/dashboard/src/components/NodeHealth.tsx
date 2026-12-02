@@ -50,9 +50,9 @@ export function nodeTiles(
     list.push(
       { label: "Binding", ...BINDING[health.binding] },
       {
-        label: "Active staker",
+        label: "Participating",
         value: health.registry_active ? "Yes" : "⚠ No",
-        hint: "In the on-chain active set: peers route only to active nodes",
+        hint: "In this epoch's participating set: peers route only to participating nodes",
       },
       {
         label: "Uptime",
@@ -103,9 +103,9 @@ export function nodeTiles(
         hint: `In ${status.routing.non_empty_buckets} routing buckets`,
       },
       {
-        label: "Known stakers",
-        value: formatCount(status.known_stakers),
-        hint: "The staker set the DHT admits records from",
+        label: "Known participants",
+        value: formatCount(status.known_participants),
+        hint: "The participating set the DHT admits records from",
       },
     );
   }

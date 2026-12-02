@@ -2,7 +2,7 @@
 //!
 //! When a publisher P sends `StoreRequest { hash: H, holder: P }` and the
 //! handler admits it (rate limit + `holder == authenticated NodeId` +
-//! `StakerSet::is_active(holder)` all pass), the record `(H, P)` is
+//! `ParticipatingSet::is_active(holder)` all pass), the record `(H, P)` is
 //! inserted here with `expiry_us = receive_us + ttl_us` and counted
 //! against P's per-publisher quota.
 //!
@@ -15,7 +15,7 @@
 //! | Per-node global records | 1,000,000 | Evict globally-oldest record (only when inserting publisher is below per-publisher cap) |
 //! | Record TTL | 1 hour | Receiver-anchored; refreshed on re-publish |
 //!
-//! The active-staker filter in the handler is the security boundary: a
+//! The participating-set filter in the handler is the security boundary: a
 //! publisher must be a participating operator to insert at all, so record
 //! spam carries a deposit cost. The per-publisher cap is a fairness bound on top
 //! of that — it keeps one publisher's footprint from dominating a
@@ -231,7 +231,7 @@ impl RecordStore {
     /// receiver-anchored wall-clock at acceptance. Returns the outcome.
     ///
     /// The caller is responsible for the upstream admission checks (rate
-    /// limit, `holder == authenticated NodeId`, `StakerSet::is_active`, a
+    /// limit, `holder == authenticated NodeId`, `ParticipatingSet::is_active`, a
     /// valid origin attestation). This method enforces only the
     /// storage-level invariants (per-publisher quota with hard reject, global
     /// LRU with eviction, per-hash provider cap with oldest-provider eviction).
