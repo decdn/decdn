@@ -236,6 +236,12 @@ where
         self.entries.retain(|k, _| !pred(k));
     }
 
+    /// Number of entries, live or expired, whose key matches `pred`.
+    #[cfg(test)]
+    pub(crate) fn count_where(&self, pred: impl Fn(&K) -> bool) -> usize {
+        self.entries.keys().filter(|k| pred(k)).count()
+    }
+
     /// Drop every entry whose TTL has passed.
     fn sweep_expired(&mut self, now: Instant) {
         self.entries.retain(|_, e| e.expires_at > now);

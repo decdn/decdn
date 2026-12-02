@@ -1,4 +1,4 @@
-//! Cache engine: local iroh-blobs store fronted by an [`Origin`] for misses.
+//! Cache engine: local iroh-blobs store fronted by an [`Origin`](crate::origin::Origin) for misses.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -32,9 +32,10 @@ use crate::error::{CacheError, CacheResult};
 use crate::fill_session::{FillClaim, FillRegistry, FillSession};
 use crate::flights::Flights;
 use crate::metrics::CacheMetrics;
+#[cfg(test)]
+use crate::origin::Origin;
 use crate::origin::{
-    ANY_NAMESPACE, NamespaceId, Origin, OriginKind, OriginRangeFetch, OriginRangeRequest,
-    OriginRoot,
+    ANY_NAMESPACE, NamespaceId, OriginKind, OriginRangeFetch, OriginRangeRequest, OriginRoot,
 };
 use crate::origin_probe::{MemoAnswer, OriginProbeMemo, OriginProbePolicy, Presence};
 use crate::origin_range::{
@@ -239,6 +240,38 @@ impl From<Presence> for OriginPresence {
     }
 }
 
+/// Identity of one origin root for as long as the engine serves it. A root
+/// that [`CacheEngine::set_origins`] keeps keeps its id; a root it adds gets a
+/// fresh one. Ids are never reused, so a per-root memo entry keyed by the id
+/// of a removed root is never read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RootId(pub(crate) u64);
+
+/// One origin root the engine serves, with the state that follows it across
+/// [`CacheEngine::set_origins`] swaps.
+#[derive(Debug)]
+struct LiveRoot {
+    /// The root's identity, the key of its per-root memo and cache entries.
+    id: RootId,
+    /// The backend and the namespaces a miss reaches it in.
+    root: OriginRoot,
+    /// The circuit breaker that fronts every read of the root (#963).
+    breaker: Arc<OriginBreaker>,
+}
+
+/// What one [`CacheEngine::set_origins`] call changed, counted in roots.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OriginSwap {
+    /// Roots whose backend the engine already served. Each keeps its id,
+    /// circuit breaker and memoised headers.
+    pub kept: usize,
+    /// Roots whose backend is new to the engine.
+    pub added: usize,
+    /// Roots the engine served before the swap and does not serve after it.
+    pub removed: usize,
+}
+
 /// Engine bundling a filesystem-backed iroh-blobs store with an optional
 /// origin backend. Lookups hit the store first; on miss and when an origin is
 /// configured, bytes are pulled and BLAKE3-verified before they are stored or
@@ -257,14 +290,25 @@ struct Inner {
     /// tries, in operator-supplied order, the roots that list it (every root
     /// for [`ANY_NAMESPACE`]); the next root is consulted on `NotFound`, a
     /// permanent error, or retry-budget exhaustion.
-    origins: Vec<OriginRoot>,
-    /// Per-origin circuit-breakers (#963), parallel to `origins` by
-    /// index. `breakers[i]` fronts every read of `origins[i]`
-    /// ([`CacheEngine::read_guard`]). A sustained outage on one backend
+    ///
+    /// Each root carries its circuit breaker (#963), which fronts every read
+    /// of it ([`CacheEngine::read_guard`]): a sustained outage on one backend
     /// fast-fails its reads without burning retry/backoff, while the chain
-    /// still advances to the next root. Always the same length as `origins`
-    /// (built together in `open_full`).
-    breakers: Vec<Arc<OriginBreaker>>,
+    /// still advances to the next root.
+    ///
+    /// [`CacheEngine::set_origins`] swaps the list whole. Every walk loads
+    /// one snapshot and reads only it, so a walk never sees half a swap, and
+    /// a fill in progress keeps the backend and breaker it opened with.
+    origins: ArcSwap<Vec<Arc<LiveRoot>>>,
+    /// Serialises [`CacheEngine::set_origins`] calls, each a read of
+    /// `origins` followed by a store of the list built from it.
+    origins_swap: Mutex<()>,
+    /// The source of fresh [`RootId`]s.
+    next_root_id: AtomicU64,
+    /// The policy every root's circuit breaker runs under.
+    breaker_policy: CircuitBreakerPolicy,
+    /// The clock every root's circuit breaker reads.
+    breaker_clock: Arc<dyn Clock>,
     max_blob_bytes: u64,
     /// Per-hash recency for eviction ordering: the instant of the last access,
     /// or the open-time seed.
@@ -353,15 +397,18 @@ struct Inner {
     /// negative AND fault) under the `cache.origin_probe_*` TTLs, so a probe
     /// flood costs at most one origin round-trip per key per TTL window
     /// rather than one per probe. Restart-configured; swapped in wholesale by
-    /// [`CacheEngine::set_origin_probe_config`] at bring-up.
+    /// [`CacheEngine::set_origin_probe_config`] at bring-up. Cleared by any
+    /// [`CacheEngine::set_origins`] that changes the routing, and a walk over
+    /// a snapshot that a swap replaced memoises nothing.
     origin_probe_memo: Mutex<OriginProbeMemo<(Hash, NamespaceId)>>,
-    /// Each origin root's answer for a hash's `.meta`, keyed by hash and root
-    /// index, under the same policy as `origin_probe_memo`. A present answer
-    /// keeps the parsed header, so a range open after a presence answer reads
-    /// no `.meta` prefix again, and walks in several namespaces read a root
-    /// once. A range read that fails after a present answer replaces the
+    /// Each origin root's answer for a hash's `.meta`, keyed by hash and
+    /// [`RootId`], under the same policy as `origin_probe_memo`. A present
+    /// answer keeps the parsed header, so a range open after a presence answer
+    /// reads no `.meta` prefix again, and walks in several namespaces read a
+    /// root once. A range read that fails after a present answer replaces the
     /// root's entry with a fault ([`CacheEngine::origin_range_wire`]).
-    root_meta_memo: Mutex<OriginProbeMemo<(Hash, usize), RootRead>>,
+    /// [`CacheEngine::set_origins`] drops the entries of each root it removes.
+    root_meta_memo: Mutex<OriginProbeMemo<(Hash, RootId), RootRead>>,
     /// Hashes this node refuses to serve, announce, or acquire because the
     /// operator's own `[content] denied_hashes` names them, and which a later
     /// config reload can UN-refuse (ADR 011 § Local Denylist). The governance
@@ -1722,20 +1769,26 @@ impl CacheEngine {
         let evicted_log_path = cache_dir.join("evicted.log");
         let evicted = load_evicted_log(&evicted_log_path)?;
 
-        // One breaker per origin, parallel by index. Each shares the
-        // single injected clock and the cache metrics handle so trip /
-        // recovery / short-circuit counters land in the same encoder
-        // output as the rest of the cache group (#963).
-        let breakers = origins
-            .iter()
-            .map(|_| {
-                Arc::new(OriginBreaker::new(
-                    circuit_breaker,
-                    Arc::clone(&clock),
-                    metrics.clone(),
-                ))
+        // One breaker per root. Each shares the single injected clock and the
+        // cache metrics handle so trip / recovery / short-circuit counters
+        // land in the same encoder output as the rest of the cache group
+        // (#963).
+        let roots: Vec<Arc<LiveRoot>> = origins
+            .into_iter()
+            .zip(0u64..)
+            .map(|(root, id)| {
+                Arc::new(LiveRoot {
+                    id: RootId(id),
+                    root,
+                    breaker: Arc::new(OriginBreaker::new(
+                        circuit_breaker,
+                        Arc::clone(&clock),
+                        metrics.clone(),
+                    )),
+                })
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let next_root_id = u64::try_from(roots.len()).unwrap_or(u64::MAX);
 
         // `checked_sub` fails only within `COLD_SEED_AGE` of the monotonic
         // clock's origin (near boot). Seeding at `opened` then still sorts at or
@@ -1746,8 +1799,11 @@ impl CacheEngine {
         let engine = Self {
             inner: Arc::new(Inner {
                 store,
-                origins,
-                breakers,
+                origins: ArcSwap::from_pointee(roots),
+                origins_swap: Mutex::new(()),
+                next_root_id: AtomicU64::new(next_root_id),
+                breaker_policy: circuit_breaker,
+                breaker_clock: clock,
                 max_blob_bytes,
                 access_times: DashMap::new(),
                 cold_seed_at,
@@ -1995,7 +2051,7 @@ impl CacheEngine {
     /// can serve from a configured origin *before* any pull-through, so the
     /// serve path and DHT-announce can advertise them. The set is the union of
     ///
-    /// - every enumerable origin's [`Origin::enumerate`] listing (the local
+    /// - every enumerable origin's [`Origin::enumerate`](crate::origin::Origin::enumerate) listing (the local
     ///   filesystem walks its `.decdn` tree; HTTP/S3 enumerate to nothing), and
     /// - operator `pinned_hashes` the origin chain actually has (the remote
     ///   discovery path — HTTP has no listing, S3's is deliberately not walked,
@@ -2029,7 +2085,7 @@ impl CacheEngine {
     /// `decdn_cache_origin_enumerate_failures_total` and rides the same
     /// snapshot.
     ///
-    /// Every adapter reserves [`Origin::read_prefix`]'s `Ok(None)` for an
+    /// Every adapter reserves [`Origin::read_prefix`](crate::origin::Origin::read_prefix)'s `Ok(None)` for an
     /// authoritative absence (a genuine 404): an HTTP or S3 5xx/408/429
     /// surfaces as a transient fault and carries forward, a permission decline
     /// as a permanent one, so no outage is dropped here as an absence.
@@ -2212,7 +2268,9 @@ impl CacheEngine {
     async fn rescan_candidates(&self) -> (Vec<RescanCandidate>, u64) {
         let mut candidates: Vec<RescanCandidate> = Vec::new();
         let mut enumerate_failures = 0u64;
-        for OriginRoot { origin, .. } in &self.inner.origins {
+        let roots = self.inner.origins.load_full();
+        for live in roots.iter() {
+            let origin = &live.root.origin;
             match origin.enumerate().await {
                 Ok(hashes) => candidates.extend(
                     hashes
@@ -2410,9 +2468,23 @@ impl CacheEngine {
     /// operator-actionable per-root error ([`ChainProbe::cause`]) for the
     /// caller's log.
     ///
-    /// Reads no data object and no outboard.
+    /// Reads no data object and no outboard. Walks the roots the engine
+    /// serves when it starts.
     async fn probe_origin_chain(
         &self,
+        hash: Hash,
+        ns: NamespaceId,
+        timeout: Duration,
+        memo: bool,
+    ) -> ChainProbe {
+        let roots = self.inner.origins.load_full();
+        self.probe_roots(&roots, hash, ns, timeout, memo).await
+    }
+
+    /// [`Self::probe_origin_chain`] over the snapshot `roots`.
+    async fn probe_roots(
+        &self,
+        roots: &[Arc<LiveRoot>],
         hash: Hash,
         ns: NamespaceId,
         timeout: Duration,
@@ -2426,13 +2498,13 @@ impl CacheEngine {
         let mut kept_permanent_cause = false;
         let mut any_transient = false;
         let mut live_reads = 0usize;
-        for (ix, root) in self.inner.origins.iter().enumerate() {
-            if !root.routes(&ns) {
+        for live in roots {
+            if !live.root.routes(&ns) {
                 continue;
             }
-            let origin = &root.origin;
+            let origin = &live.root.origin;
             let memoised = if memo {
-                self.memoised_root(hash, ix)
+                self.memoised_root(hash, live.id)
             } else {
                 None
             };
@@ -2444,11 +2516,10 @@ impl CacheEngine {
                     charge: live_reads == 0,
                 };
                 live_reads = live_reads.saturating_add(1);
-                match self.live_root_read(hash, ix, origin, deadline).await {
+                match self.live_root_read(hash, live, deadline).await {
                     Ok(read) => {
                         if memo {
-                            self.root_memo_lock()
-                                .insert((hash, ix), read.clone(), Instant::now());
+                            self.memoise_root(hash, live.id, read.clone());
                         }
                         read
                     }
@@ -2512,7 +2583,7 @@ impl CacheEngine {
         }
     }
 
-    /// Read the `.meta` header of `hash` from the root at `ix` once, under
+    /// Read the `.meta` header of `hash` from the root `live` once, under
     /// its circuit breaker with no retry, within `deadline`.
     ///
     /// `Ok(Absent)` for no object; `Ok(Present)` for a header that parses and
@@ -2522,14 +2593,14 @@ impl CacheEngine {
     async fn live_root_read(
         &self,
         hash: Hash,
-        ix: usize,
-        origin: &Arc<dyn Origin>,
+        live: &LiveRoot,
         deadline: Deadline,
     ) -> Result<RootRead, Option<String>> {
         let key = decdn_bao_range::meta_key(&hash.to_hex());
         let max = u64::try_from(decdn_bao_range::MAX_META_HEADER_BYTES).unwrap_or(u64::MAX);
+        let origin = &live.root.origin;
         let read = self
-            .presence_guard(ix)
+            .presence_guard(live)
             .run(hash, Some(deadline), || origin.read_prefix(&key, max))
             .await;
         match read {
@@ -2549,35 +2620,31 @@ impl CacheEngine {
         }
     }
 
-    /// The memoised answer of the root at `ix` for `hash`, or `None` to read
+    /// The memoised answer of the root `root` for `hash`, or `None` to read
     /// it live.
-    fn memoised_root(&self, hash: Hash, ix: usize) -> Option<RootRead> {
-        self.root_memo_lock().get((hash, ix), Instant::now())
+    fn memoised_root(&self, hash: Hash, root: RootId) -> Option<RootRead> {
+        self.root_memo_lock().get((hash, root), Instant::now())
     }
 
     /// Lock the per-root header memo, recovering a poisoned mutex as
     /// [`Self::probe_memo_lock`] does.
     fn root_memo_lock(
         &self,
-    ) -> std::sync::MutexGuard<'_, OriginProbeMemo<(Hash, usize), RootRead>> {
+    ) -> std::sync::MutexGuard<'_, OriginProbeMemo<(Hash, RootId), RootRead>> {
         self.inner
             .root_meta_memo
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The `.meta` header of `hash` at the root `ix`, for a range open: the
+    /// The `.meta` header of `hash` at the root `live`, for a range open: the
     /// memoised `Present` or `Absent`, or one live read under the probe
     /// timeout. A memoised `Fault` reads live too, so a fill already running
     /// tries the root again, and the fault stays memoised for the presence
     /// walk; any other live answer is memoised. A live read that overruns is
     /// a transient fault.
-    async fn root_meta_for_range(
-        &self,
-        hash: Hash,
-        ix: usize,
-        origin: &Arc<dyn Origin>,
-    ) -> RootRead {
+    async fn root_meta_for_range(&self, hash: Hash, live: &LiveRoot) -> RootRead {
+        let ix = live.id;
         let memoised = self.memoised_root(hash, ix);
         if let Some(read @ (RootRead::Present(_) | RootRead::Absent)) = memoised {
             return read;
@@ -2587,7 +2654,7 @@ impl CacheEngine {
             at: tokio::time::Instant::now() + timeout,
             charge: true,
         };
-        let read = match self.live_root_read(hash, ix, origin, deadline).await {
+        let read = match self.live_root_read(hash, live, deadline).await {
             Ok(read) => read,
             Err(last) => RootRead::Fault {
                 transient: true,
@@ -2598,8 +2665,7 @@ impl CacheEngine {
             },
         };
         if memoised.is_none() {
-            self.root_memo_lock()
-                .insert((hash, ix), read.clone(), Instant::now());
+            self.memoise_root(hash, ix, read.clone());
         }
         read
     }
@@ -2611,8 +2677,9 @@ impl CacheEngine {
         let mut out: Vec<NamespaceId> = self
             .inner
             .origins
+            .load()
             .iter()
-            .flat_map(|root| root.namespaces.iter().copied())
+            .flat_map(|live| live.root.namespaces.iter().copied())
             .collect();
         out.sort_unstable();
         out.dedup();
@@ -2722,7 +2789,8 @@ impl CacheEngine {
         // Live walk off the memo lock (never hold it across the await). A
         // root's memoised `Present` carries its proof, so the walk reads the
         // header memo even when the caller needs the proof.
-        let probe = self.probe_origin_chain(hash, ns, timeout, true).await;
+        let roots = self.inner.origins.load_full();
+        let probe = self.probe_roots(&roots, hash, ns, timeout, true).await;
         let presence = probe.presence;
         if let (OriginPresence::Present(size), Some(proof)) = (presence, probe.proof) {
             // Into the memo before the presence answer, so a caller that sees
@@ -2752,8 +2820,15 @@ impl CacheEngine {
                  answer InternalError and opens answer not-held until it expires"
             );
         }
-        self.probe_memo_lock()
-            .insert((hash, ns), memo_presence, now);
+        // A swap during the walk may have changed the routing the answer was
+        // read under, so only an answer over the current roots is memoised.
+        // The check runs under the memo lock, and `set_origins` publishes the
+        // new roots before it clears the memo under the same lock, so a stale
+        // answer is either refused here or cleared there.
+        let mut memo = self.probe_memo_lock();
+        if Arc::ptr_eq(&roots, &*self.inner.origins.load()) {
+            memo.insert((hash, ns), memo_presence, now);
+        }
         presence
     }
 
@@ -2798,13 +2873,102 @@ impl CacheEngine {
     }
 
     /// Install the live-origin-probe configuration at runtime bring-up (#1130
-    /// pt3). `cache.*` is restart-required, so this is called once from the
-    /// runtime wiring and swaps the presence memo and the per-root header
-    /// memo wholesale (dropping any warm entries), so the value need not
-    /// thread through every test constructor.
+    /// pt3). The `cache.origin_probe_*` knobs are restart-required, so this is
+    /// called once from the runtime wiring and swaps the presence memo and the
+    /// per-root header memo wholesale (dropping any warm entries), so the
+    /// value need not thread through every test constructor.
     pub fn set_origin_probe_config(&self, policy: OriginProbePolicy) {
         *self.probe_memo_lock() = OriginProbeMemo::new(policy);
         *self.root_memo_lock() = OriginProbeMemo::new(policy);
+    }
+
+    /// Serve `roots` from now on, in their order, in place of the current
+    /// roots.
+    ///
+    /// A root whose backend (its `origin`, compared by `Arc` identity) the
+    /// engine already serves is kept: it keeps its id, its circuit breaker,
+    /// its memoised headers and its cached outboards, and takes the
+    /// namespaces `roots` gives it. Each current root matches at most one
+    /// entry of `roots`. Every other entry is added, with a fresh id and a
+    /// closed breaker. A current root that no entry matches is removed, and
+    /// its memoised headers and cached outboards are dropped. When the list
+    /// changed at all (a root added, removed or moved, or given other
+    /// namespaces), the presence memo is cleared, because a miss may now
+    /// route to another root. A list equal to the current one changes
+    /// nothing.
+    ///
+    /// The new list applies to every walk that starts after the call. A fill
+    /// in progress keeps the root it opened on: its cursor holds that root's
+    /// backend and breaker, so its outboard and data come from one root. The
+    /// origin-held index stays as it is until the next
+    /// [`Self::rescan_origins`], which the caller runs after the swap.
+    pub fn set_origins(&self, roots: Vec<OriginRoot>) -> OriginSwap {
+        let _swapping = self
+            .inner
+            .origins_swap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.inner.origins.load_full();
+        let mut kept = 0usize;
+        let mut added = 0usize;
+        let mut next: Vec<Arc<LiveRoot>> = Vec::with_capacity(roots.len());
+        for root in roots {
+            let same = current.iter().find(|live| {
+                Arc::ptr_eq(&live.root.origin, &root.origin)
+                    && !next.iter().any(|taken| taken.id == live.id)
+            });
+            let live = if let Some(live) = same {
+                kept = kept.saturating_add(1);
+                LiveRoot {
+                    id: live.id,
+                    root,
+                    breaker: Arc::clone(&live.breaker),
+                }
+            } else {
+                added = added.saturating_add(1);
+                LiveRoot {
+                    id: RootId(self.inner.next_root_id.fetch_add(1, Ordering::Relaxed)),
+                    root,
+                    breaker: Arc::new(OriginBreaker::new(
+                        self.inner.breaker_policy,
+                        Arc::clone(&self.inner.breaker_clock),
+                        self.inner.metrics.clone(),
+                    )),
+                }
+            };
+            next.push(Arc::new(live));
+        }
+        let removed: Vec<RootId> = current
+            .iter()
+            .map(|live| live.id)
+            .filter(|id| !next.iter().any(|live| live.id == *id))
+            .collect();
+        let changed = current.len() != next.len()
+            || current
+                .iter()
+                .zip(next.iter())
+                .any(|(was, now)| was.id != now.id || was.root.namespaces != now.root.namespaces);
+        if !changed {
+            return OriginSwap {
+                kept,
+                added: 0,
+                removed: 0,
+            };
+        }
+        // Publish first, then purge under each memo's lock: a walk over the
+        // old snapshot that finishes in between checks the published roots
+        // under the same lock and memoises nothing for a removed root or a
+        // replaced routing.
+        self.inner.origins.store(Arc::new(next));
+        self.root_memo_lock()
+            .forget(|(_, root)| removed.contains(root));
+        self.inner.outboards.purge_roots(&removed);
+        self.probe_memo_lock().forget(|_| true);
+        OriginSwap {
+            kept,
+            added,
+            removed: removed.len(),
+        }
     }
 
     /// Swap in the live *local* denied set from `[content] denied_hashes` (ADR
@@ -3502,8 +3666,9 @@ impl CacheEngine {
         let origin_kinds = self
             .inner
             .origins
+            .load()
             .iter()
-            .map(|root| root.origin.kind())
+            .map(|live| live.root.origin.kind())
             .collect();
 
         Ok(EvictionPreview {
@@ -3787,8 +3952,7 @@ impl CacheEngine {
     /// draw that already cached this root's copy answers from the cache.
     async fn flighted_outboard(
         &self,
-        origin_ix: usize,
-        origin: &Arc<dyn Origin>,
+        live: &LiveRoot,
         hash: Hash,
         meta: &RootMeta,
         expected_len: u64,
@@ -3796,21 +3960,21 @@ impl CacheEngine {
         let flight = self.outboard_flight(hash);
         let _reading = flight.lock().await;
         match self.inner.outboards.get(hash, expected_len) {
-            Some(c) if c.origin_ix == origin_ix => Ok(GatedOutboard::Found(c.bytes)),
+            Some(c) if c.root == live.id => Ok(GatedOutboard::Found(c.bytes)),
             _ => {
-                self.fetch_gated_outboard(origin_ix, origin, hash, meta, expected_len)
+                self.fetch_gated_outboard(live, hash, meta, expected_len)
                     .await
             }
         }
     }
 
     /// Read `hash`'s outboard from behind the `.meta` header `meta` of the
-    /// root at `origin_ix`, under the read budget, and gate it on
-    /// `expected_len`. A copy of that exact length is cached, tagged with
-    /// `origin_ix`. An empty outboard (a blob of one chunk group) needs no
-    /// read. Meters every outboard byte the origin sends as
-    /// `pull_through_bytes`, before the gate, because that egress is paid
-    /// either way. Logs an origin fault or timeout at `warn`.
+    /// root `live`, under the read budget, and gate it on `expected_len`. A
+    /// copy of that exact length is cached, tagged with the root's id. An
+    /// empty outboard (a blob of one chunk group) needs no read. Meters every
+    /// outboard byte the origin sends as `pull_through_bytes`, before the
+    /// gate, because that egress is paid either way. Logs an origin fault or
+    /// timeout at `warn`.
     ///
     /// # Errors
     ///
@@ -3818,8 +3982,7 @@ impl CacheEngine {
     /// of its outboard among them) or a read past the budget.
     async fn fetch_gated_outboard(
         &self,
-        origin_ix: usize,
-        origin: &Arc<dyn Origin>,
+        live: &LiveRoot,
         hash: Hash,
         meta: &RootMeta,
         expected_len: u64,
@@ -3827,12 +3990,13 @@ impl CacheEngine {
         if expected_len == 0 {
             return Ok(GatedOutboard::Found(Bytes::new()));
         }
+        let origin = &live.root.origin;
         let req = OriginRangeRequest {
             fetch_start: meta.header_len,
             fetch_end: meta.header_len.saturating_add(expected_len),
         };
         let fetched = guarded_origin_read(
-            &self.read_guard(origin_ix),
+            &self.read_guard(live),
             self.origin_read_budget(),
             expected_len,
             hash,
@@ -3871,7 +4035,7 @@ impl CacheEngine {
             );
             return Ok(GatedOutboard::WrongLength);
         }
-        if !self.inner.outboards.insert(hash, ob.clone(), origin_ix) {
+        if !self.inner.outboards.insert(hash, ob.clone(), live.id) {
             tracing::debug!(
                 %hash,
                 len = ob.len(),
@@ -4078,6 +4242,8 @@ impl CacheEngine {
                 return Err(e);
             }
         };
+        // The wire owns the cursor, and with it the root's backend and
+        // breaker: a `set_origins` from here on leaves this draw on its root.
         match OriginRangeWire::spawn(cursor, aligned, permit, self.inner.outboards.clone()) {
             Ok(wire) => {
                 let engine = self.clone();
@@ -4102,7 +4268,7 @@ impl CacheEngine {
     /// payer's first proof. A root that failed before a draw opened is marked
     /// by the open itself. A [`CacheError::Internal`] is this process's
     /// fault, not the origin's, and changes nothing.
-    fn memoise_range_fault(&self, hash: Hash, root: Option<usize>, fault: &CacheError) {
+    fn memoise_range_fault(&self, hash: Hash, root: Option<RootId>, fault: &CacheError) {
         if !matches!(
             fault,
             CacheError::OriginError { .. } | CacheError::VerifyFailed { .. }
@@ -4126,17 +4292,29 @@ impl CacheEngine {
         memo.forget(|(h, _)| *h == hash);
     }
 
-    /// Hold `Fault` for the root at `ix` in the per-root header memo, for the
+    /// Hold `Fault` for the root `root` in the per-root header memo, for the
     /// fault TTL: a range read of it failed. `cause` names the failure.
-    fn mark_root_fault(&self, hash: Hash, ix: usize, cause: String) {
-        self.root_memo_lock().insert(
-            (hash, ix),
+    fn mark_root_fault(&self, hash: Hash, root: RootId, cause: String) {
+        self.memoise_root(
+            hash,
+            root,
             RootRead::Fault {
                 transient: false,
                 cause,
             },
-            Instant::now(),
         );
+    }
+
+    /// Memoise `read` as the answer of the root `root` for `hash`, if the
+    /// engine still serves that root. A read that finishes after
+    /// [`Self::set_origins`] removed its root leaves no entry: the check runs
+    /// under the memo lock, and the swap publishes the new roots before it
+    /// purges the removed ones under the same lock.
+    fn memoise_root(&self, hash: Hash, root: RootId, read: RootRead) {
+        let mut memo = self.root_memo_lock();
+        if self.inner.origins.load().iter().any(|live| live.id == root) {
+            memo.insert((hash, root), read, Instant::now());
+        }
     }
 
     /// The size proof that `hash` is `size` bytes long, or `None` when the
@@ -4353,7 +4531,7 @@ impl CacheEngine {
     /// reads no origin when a presence answer already stands with its proof.
     /// `None` when no origin holds the blob at `size`, or the walk faulted.
     async fn origin_size_proof(&self, hash: Hash, size: u64) -> Option<Bytes> {
-        if self.inner.origins.is_empty() {
+        if self.inner.origins.load().is_empty() {
             return None;
         }
         match self
@@ -4384,44 +4562,38 @@ impl CacheEngine {
     /// Open a cursor on the first root routing `ns` that serves both the
     /// outboard and a first window of `aligned` of the right length, whose
     /// first chunk group verifies, from one of its sources, with that root's
-    /// index. The root whose outboard is
-    /// cached goes first and reuses the cached copy. Every other routed root,
-    /// in order, reads its own outboard through the exact-length gate. A
-    /// per-root miss, transport fault, `.meta` that does not parse or verify,
-    /// wrong-length outboard, or first window that cannot verify advances to the
-    /// next root, so a broken root never shadows a healthy later one. A root
-    /// whose `.meta` is present but serves no range is held `Fault` in the
-    /// per-root header memo, and roots held `Fault` are tried after every
-    /// other routed root. Errors as [`Self::origin_range_wire`].
+    /// id. The walk reads one snapshot of the roots. The root whose outboard
+    /// is cached goes first and reuses the cached copy. Every other routed
+    /// root, in order, reads its own outboard through the exact-length gate.
+    /// A per-root miss, transport fault, `.meta` that does not parse or
+    /// verify, wrong-length outboard, or first window that cannot verify
+    /// advances to the next root, so a broken root never shadows a healthy
+    /// later one. A root whose `.meta` is present but serves no range is held
+    /// `Fault` in the per-root header memo, and roots held `Fault` are tried
+    /// after every other routed root. Errors as [`Self::origin_range_wire`].
     async fn open_range_cursor(
         &self,
         hash: Hash,
         ns: NamespaceId,
         aligned: &AlignedRange,
-    ) -> CacheResult<(usize, OriginRangeCursor)> {
+    ) -> CacheResult<(RootId, OriginRangeCursor)> {
         let expected_len = expected_outboard_len(aligned.blob_size());
+        let roots = self.inner.origins.load_full();
         let cached = self
             .inner
             .outboards
             .get(hash, expected_len)
-            .map(|c| (c.origin_ix, c.bytes));
-        let first = cached.as_ref().map(|(ix, _)| *ix);
-        // Roots whose header memo holds a range fault go last: a stale root
-        // must not keep failing draws a healthy later root would serve. They
-        // stay as a last resort, read live, so a lone root still gets retried.
-        let (healthy, faulted): (Vec<usize>, Vec<usize>) = first
-            .into_iter()
-            .chain((0..self.inner.origins.len()).filter(|ix| Some(*ix) != first))
-            .partition(|ix| !matches!(self.memoised_root(hash, *ix), Some(RootRead::Fault { .. })));
-        let order = healthy.into_iter().chain(faulted);
+            .map(|c| (c.root, c.bytes));
+        let order = self.range_order(&roots, hash, cached.as_ref().map(|(id, _)| *id));
         let mut last_err: Option<CacheError> = None;
         let mut wrong_length = false;
-        for ix in order {
-            let Some(root) = self.inner.origins.get(ix).filter(|r| r.routes(&ns)) else {
+        for live in order {
+            if !live.root.routes(&ns) {
                 continue;
-            };
-            let origin = &root.origin;
-            let meta = match self.root_meta_for_range(hash, ix, origin).await {
+            }
+            let ix = live.id;
+            let origin = &live.root.origin;
+            let meta = match self.root_meta_for_range(hash, live).await {
                 RootRead::Present(meta) => meta,
                 RootRead::Absent => continue,
                 RootRead::Fault { cause, .. } => {
@@ -4449,7 +4621,7 @@ impl CacheEngine {
             let outboard = match &cached {
                 Some((cached_ix, bytes)) if *cached_ix == ix => bytes.clone(),
                 _ => match self
-                    .flighted_outboard(ix, origin, hash, &meta, expected_len)
+                    .flighted_outboard(live, hash, &meta, expected_len)
                     .await
                 {
                     Ok(GatedOutboard::Found(ob)) => ob,
@@ -4472,7 +4644,7 @@ impl CacheEngine {
                 },
             };
             match self
-                .open_source_cursor(ix, origin, hash, &meta, aligned, outboard.clone())
+                .open_source_cursor(live, hash, &meta, aligned, outboard.clone())
                 .await
             {
                 SourceOpen::Opened(cursor) => return Ok((ix, cursor)),
@@ -4504,22 +4676,53 @@ impl CacheEngine {
         }
     }
 
+    /// The order [`Self::open_range_cursor`] tries `roots` in for `hash`: the
+    /// root `cached` (whose outboard is cached) first, then the rest in
+    /// configured order. Roots whose header memo holds a range fault go last:
+    /// a stale root must not keep failing draws a healthy later root would
+    /// serve. They stay as a last resort, read live, so a lone root still
+    /// gets retried.
+    fn range_order<'r>(
+        &self,
+        roots: &'r [Arc<LiveRoot>],
+        hash: Hash,
+        cached: Option<RootId>,
+    ) -> Vec<&'r Arc<LiveRoot>> {
+        let first = cached.and_then(|id| roots.iter().find(|live| live.id == id));
+        let (mut healthy, faulted): (Vec<&Arc<LiveRoot>>, Vec<&Arc<LiveRoot>>) = first
+            .into_iter()
+            .chain(
+                roots
+                    .iter()
+                    .filter(|live| first.is_none_or(|f| f.id != live.id)),
+            )
+            .partition(|live| {
+                !matches!(
+                    self.memoised_root(hash, live.id),
+                    Some(RootRead::Fault { .. })
+                )
+            });
+        healthy.extend(faulted);
+        healthy
+    }
+
     /// Open a cursor on the first source of `meta` whose first window the
-    /// root at `ix` serves at the right length and whose first chunk group
+    /// root `live` serves at the right length and whose first chunk group
     /// verifies against `H` through `outboard`. A missing source, a source
     /// that faults, a wrong-length first window and a first chunk group that
     /// fails verification each advance to the next source. A source that
     /// changed only past its first chunk group opens here, and its draw
-    /// faults mid-stream.
+    /// faults mid-stream. The cursor holds the root's backend and breaker
+    /// itself, so a later [`Self::set_origins`] leaves its draw on this root.
     async fn open_source_cursor(
         &self,
-        ix: usize,
-        origin: &Arc<dyn Origin>,
+        live: &LiveRoot,
         hash: Hash,
         meta: &RootMeta,
         aligned: &AlignedRange,
         outboard: Bytes,
     ) -> SourceOpen {
+        let origin = &live.root.origin;
         let budget = self.origin_read_budget();
         let mut err: Option<CacheError> = None;
         let mut wrong = false;
@@ -4531,7 +4734,7 @@ impl CacheEngine {
                 aligned,
                 outboard.clone(),
                 budget,
-                self.read_guard(ix),
+                self.read_guard(live),
                 self.inner.metrics.clone(),
             )
             .await;
@@ -5637,24 +5840,23 @@ impl CacheEngine {
         Ok(out)
     }
 
-    /// The breaker and retry policy every read of the origin at `ix` runs
-    /// under ([`ReadGuard::run`]). An index past the chain reads with no
-    /// breaker (a construction bug, degraded rather than a panic).
-    fn read_guard(&self, ix: usize) -> ReadGuard {
+    /// The breaker and retry policy every read of the root `live` runs under
+    /// ([`ReadGuard::run`]).
+    fn read_guard(&self, live: &LiveRoot) -> ReadGuard {
         ReadGuard::new(
-            self.inner.breakers.get(ix).cloned(),
+            Some(Arc::clone(&live.breaker)),
             self.inner.retry_policy,
             self.inner.metrics.clone(),
         )
     }
 
-    /// The guard of the `.meta` header read of the origin root at `ix`: its
-    /// circuit breaker with no retry. The presence memo is the retry: a fault
-    /// stands for the fault TTL and the next open reads again. A read that
-    /// fails fast also leaves the walk its time for the next origin.
-    fn presence_guard(&self, ix: usize) -> ReadGuard {
+    /// The guard of the `.meta` header read of the root `live`: its circuit
+    /// breaker with no retry. The presence memo is the retry: a fault stands
+    /// for the fault TTL and the next open reads again. A read that fails
+    /// fast also leaves the walk its time for the next origin.
+    fn presence_guard(&self, live: &LiveRoot) -> ReadGuard {
         ReadGuard::new(
-            self.inner.breakers.get(ix).cloned(),
+            Some(Arc::clone(&live.breaker)),
             RetryPolicy::disabled(),
             self.inner.metrics.clone(),
         )

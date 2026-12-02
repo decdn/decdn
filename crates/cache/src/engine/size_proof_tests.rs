@@ -257,7 +257,12 @@ async fn one_strike_engine(
 
 /// The state of the breaker of the origin at `ix`.
 fn breaker_state(engine: &CacheEngine, ix: usize) -> Option<crate::circuit_breaker::BreakerState> {
-    engine.inner.breakers.get(ix).map(|b| b.state())
+    engine
+        .inner
+        .origins
+        .load()
+        .get(ix)
+        .map(|live| live.breaker.state())
 }
 
 /// A later origin that the walk cuts off at its ceiling had only the time an
