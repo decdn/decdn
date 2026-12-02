@@ -511,6 +511,38 @@ async fn dry_run_still_rejects_a_dangling_provider_address() {
     );
 }
 
+/// A malformed `--node-id` fails a bundle dry run with no cached manifest,
+/// as it fails one with a cached manifest at its quote: the pins are parsed
+/// before the dry run looks for the manifest.
+#[tokio::test]
+async fn an_uncached_dry_run_rejects_a_malformed_node_id() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let out = tmp.path().to_str().expect("utf-8 tmp path");
+    let provider = "0x0000000000000000000000000000000000000001";
+    let (args, uri) = get_args(
+        &format!("decdn:{}/", "ab".repeat(32)),
+        &[
+            "-o",
+            out,
+            "--dry-run",
+            "--node-id",
+            "garbage",
+            "--provider-address",
+            provider,
+        ],
+    );
+    let err = super::bundle_pull(
+        &args,
+        &Destination::of(&args, &uri),
+        &uri,
+        Some(&offline_config()),
+        (&Arc::new(ReceiptEvidence::new()), None),
+    )
+    .await
+    .expect_err("a malformed --node-id fails the dry run");
+    assert!(format!("{err:#}").contains("invalid --node-id"), "{err:#}");
+}
+
 /// `--dry-run` reads the bundle's cached manifest, even under `--overwrite`,
 /// so the entry selection runs against its entries (#2327): an entry URI
 /// naming a cached entry plans it, and one naming no entry fails.

@@ -1513,6 +1513,10 @@ async fn dry_run(
     filters: (&EntryFilter, bool),
     config_path: Option<&Path>,
 ) -> anyhow::Result<()> {
+    // Parse the discovery pins first, as the quote does: a malformed
+    // `--node-id` or `--provider-address` fails every dry run, with or
+    // without a cached manifest, before any network or keystore.
+    fetch::discovery_options(&args.common)?;
     let Some((manifest, host)) =
         price::dry_run_manifest(args, dest.path.as_path(), uri, config_path).await?
     else {
