@@ -49,6 +49,24 @@ fn reseed_failures(metrics: &Metrics) -> u64 {
         .unwrap()
 }
 
+/// The value `decdn_origin_seat_last_reseed_timestamp_seconds` exports.
+fn last_reseed(metrics: &Metrics) -> u64 {
+    let text = metrics.encode().unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("decdn_origin_seat_last_reseed_timestamp_seconds "))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// The wall clock in whole seconds, as the liveness gauge stamps it.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
 impl SeatReads for Arc<Stub> {
     async fn snapshot_block(&self) -> Result<u64> {
         if matches!(self.fail, Some(Fail::SnapshotBlock)) {
@@ -71,14 +89,17 @@ async fn a_reseed_replaces_the_set() {
     let seated = SeatedOriginSet::from_seats([(U256::from(1), Address::repeat_byte(1))]);
     let stub = Arc::new(Stub::new(vec![(U256::from(2), Address::repeat_byte(2))]));
     let metrics = Metrics::new();
+    let before = now_secs();
     reseed(&stub, &seated, &metrics).await;
     assert!(!seated.is_seated_in(U256::from(1), &Address::repeat_byte(1)));
     assert!(seated.is_seated_in(U256::from(2), &Address::repeat_byte(2)));
     assert_eq!(reseed_failures(&metrics), 0);
+    assert!(last_reseed(&metrics) >= before);
 }
 
-/// A failed re-read keeps the current set and counts the failure, whether
-/// the snapshot-block read or the seat read fails.
+/// A failed re-read keeps the current set, counts the failure and leaves the
+/// liveness gauge unstamped, whether the snapshot-block read or the seat read
+/// fails.
 #[tokio::test]
 async fn a_failed_reseed_keeps_the_set_and_counts() {
     for at in [Fail::SnapshotBlock, Fail::Seats] {
@@ -88,6 +109,7 @@ async fn a_failed_reseed_keeps_the_set_and_counts() {
         reseed(&stub, &seated, &metrics).await;
         assert!(seated.is_seated_in(U256::from(1), &Address::repeat_byte(1)));
         assert_eq!(reseed_failures(&metrics), 1);
+        assert_eq!(last_reseed(&metrics), 0);
     }
 }
 
@@ -123,7 +145,8 @@ async fn an_empty_page_below_the_count_fails_the_seat_read() {
 }
 
 /// The boot read passes the node's metrics to the snapshot block, so a head
-/// fallback there counts on the metrics `/metrics` serves.
+/// fallback there counts on the metrics `/metrics` serves. The boot read also
+/// stamps the liveness gauge.
 #[tokio::test]
 async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
     let (asserter, provider) = mocked();
@@ -140,6 +163,7 @@ async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
         OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::ZERO),
     ));
     let metrics = Arc::new(Metrics::new());
+    let before = now_secs();
 
     let _refresh = bootstrap(
         provider,
@@ -159,6 +183,7 @@ async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
             .any(|l| l == "decdn_chain_snapshot_head_fallbacks_total 1"),
         "{text}"
     );
+    assert!(last_reseed(&metrics) >= before);
 }
 
 /// An attestation naming an operator the set does not hold pulls the next

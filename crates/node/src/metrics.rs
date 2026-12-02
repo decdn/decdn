@@ -610,8 +610,10 @@ pub struct DecdnMetrics {
     /// the node already had. A persistently failing re-read leaves the set
     /// stale, so an unseated origin's records stay valid and a newly seated
     /// origin's records stay invalid. Pairs with the `warn!` in
-    /// [`crate::origin_seat_watcher`]. Operator-visible name:
-    /// `decdn_origin_seat_reseed_failures_total`.
+    /// [`crate::origin_seat_watcher`] and with
+    /// [`Self::origin_seat_last_reseed_timestamp_seconds`]: a flat counter
+    /// with a stale timestamp means the refresh loop stopped. Operator-visible
+    /// name: `decdn_origin_seat_reseed_failures_total`.
     pub origin_seat_reseed_failures: Counter,
     /// `Store` rejected because the publisher is at the per-publisher
     /// quota (ADR 022 §Content Records and TTL — 200-record hard cap).
@@ -1985,6 +1987,12 @@ pub struct DecdnMetrics {
     /// refresh loop stops advancing it; alert when it trails `time()` by more
     /// than a few refresh intervals (5 min each).
     pub capacity_bond_registry_last_resync_timestamp_seconds: Gauge,
+    /// `decdn_origin_seat_last_reseed_timestamp_seconds`: Unix time of the
+    /// origin-seat set's last successful read, the boot read included. Reads
+    /// `0` until the boot read lands. A dead, wedged or failing refresh loop
+    /// stops advancing it; alert when it trails `time()` by more than a few
+    /// refresh intervals (10 min each).
+    pub origin_seat_last_reseed_timestamp_seconds: Gauge,
     /// `decdn_blacklist_watcher_last_tick_timestamp_seconds` (#1316, #1320): Unix
     /// time of the blacklist sync's last successful ledger poll, the boot
     /// snapshot included. It is the signal that tells a live blacklist loop from
@@ -3328,6 +3336,10 @@ recorders! {
     /// `> 0` guard.
     capacity_bond_registry_resync =>
         capacity_bond_registry_last_resync_timestamp_seconds.set(unix_now_secs());
+    /// Stamp the origin-seat liveness gauge on a successful seat read, the
+    /// boot read included. Reads `0` until the boot read lands, so any alert
+    /// on it needs a `> 0` guard.
+    origin_seat_reseed => origin_seat_last_reseed_timestamp_seconds.set(unix_now_secs());
     /// Stamp the blacklist sync's liveness gauge (#1316, #1320) on a successful
     /// ledger poll or boot snapshot.
     blacklist_watcher_tick => blacklist_watcher_last_tick_timestamp_seconds.set(unix_now_secs());

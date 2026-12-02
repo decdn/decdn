@@ -1044,11 +1044,13 @@ fn chain_refresh_liveness_gauges_stamp_wall_clock() {
 
     metrics.blacklist_watcher_tick();
     metrics.capacity_bond_registry_resync();
+    metrics.origin_seat_reseed();
 
     let text = metrics.encode().unwrap();
     for name in [
         "decdn_blacklist_watcher_last_tick_timestamp_seconds",
         "decdn_capacity_bond_registry_last_resync_timestamp_seconds",
+        "decdn_origin_seat_last_reseed_timestamp_seconds",
     ] {
         let floor = u64::try_from(before).unwrap();
         assert!(

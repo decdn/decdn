@@ -124,6 +124,13 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   `decdn_origin_seat_reseed_failures_total`. Such a provider usually cannot
   serve the `safe` block either, so the boot then fails at the notice-list
   read (see above).
+- A stale `decdn_origin_seat_last_reseed_timestamp_seconds` means no
+  origin-seat re-read has succeeded for several 10-minute intervals. With
+  `decdn_origin_seat_reseed_failures_total` advancing, the re-reads fail; read
+  the `WARN` lines and check the RPC provider. With the counter flat, the
+  refresh loop itself stopped; restart the daemon. Either way the
+  seated-origin set is stale: records of an unseated origin stay valid, and
+  records of a newly seated origin stay invalid.
 - Direct probe:
 
   ```bash

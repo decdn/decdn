@@ -11,6 +11,11 @@
 //! the set does not hold, at most once per `UNKNOWN_SEAT_REFRESH_GAP`. It
 //! reads no event log.
 //!
+//! The boot read and each successful re-read stamp
+//! `decdn_origin_seat_last_reseed_timestamp_seconds`. A failed re-read counts
+//! `decdn_origin_seat_reseed_failures_total`. A stale timestamp with a flat
+//! counter means the refresh loop stopped.
+//!
 //! The set fails closed: a boot read that cannot finish leaves it empty, and an
 //! empty set makes no record valid.
 
@@ -118,8 +123,9 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
     }
 }
 
-/// Re-read every seat at a pinned block and replace the set. A failed read
-/// keeps the current set and counts `decdn_origin_seat_reseed_failures_total`.
+/// Re-read every seat at a pinned block, replace the set and stamp
+/// `decdn_origin_seat_last_reseed_timestamp_seconds`. A failed read keeps the
+/// current set and counts `decdn_origin_seat_reseed_failures_total`.
 async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Metrics) {
     let read = async {
         let at = reads.snapshot_block().await?;
@@ -129,6 +135,7 @@ async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Met
         Ok(seats) => {
             seated.replace(seats);
             metrics.seated_origins(seated.len());
+            metrics.origin_seat_reseed();
         }
         Err(err) => {
             metrics.origin_seat_reseed_failure();
@@ -174,6 +181,7 @@ where
         .await?;
     seated.replace(seats);
     metrics.seated_origins(seated.len());
+    metrics.origin_seat_reseed();
     info!(
         seated = seated.len(),
         snapshot_block = at,
