@@ -152,28 +152,39 @@ pub struct GetArgs {
     /// expensive, and the likely cost over the nodes the pull would use.
     ///
     /// For a bundle, the plan lists the entries (paths + sizes, after the
-    /// entry filters; files already present are still listed). The manifest
-    /// comes from the output directory's cache, which an earlier pull or dry
-    /// run left there. With no cached manifest, the dry run fetches it with a
-    /// small paid pull from your open pool and caches it for the pull that
-    /// follows. That manifest fetch is the only payment a dry run makes: it
-    /// sends no other voucher, and it opens no pool unless `--open-pool` is
-    /// given. An open pool of your own still gets a `topUp` back to the
-    /// working deposit when it runs low or a node refuses it for funds, which
-    /// escrows USDC and pays gas.
+    /// entry filters; files already present are still listed) and the price.
+    /// Both need the manifest, which comes from the output directory's cache
+    /// that an earlier pull or dry run left there. With no cached manifest,
+    /// the dry run lists no entries and names `--fetch-manifest`. Without
+    /// `--fetch-manifest`, a dry run pays nothing and sends no transaction.
     #[arg(long)]
     pub dry_run: bool,
 
-    /// With `--dry-run`, and no open pool, let the bundle manifest fetch
-    /// open one. Opening escrows the working deposit
+    /// With `--dry-run`, fetch a bundle manifest that the output directory
+    /// does not cache, with a small paid pull from your open pool, and cache
+    /// it for the pull that follows. That manifest fetch is the only payment
+    /// the dry run makes: it sends no other voucher, and it opens no pool
+    /// unless `--open-pool` is given. An open pool of your own still gets a
+    /// `topUp` back to the working deposit when it runs low or a node refuses
+    /// it for funds, which escrows USDC and pays gas. With this flag, a quote
+    /// that fails fails the dry run.
+    #[arg(long, requires = "dry_run")]
+    pub fetch_manifest: bool,
+
+    /// With `--fetch-manifest`, and no open pool, let the manifest fetch open
+    /// one. Opening escrows the working deposit
     /// (`--working-deposit-micro-usdc` or
     /// `blockchain.buyer_working_deposit_micro_usdc`, 10 USDC by default) and
     /// pays gas for the `openPool`, and for an approve when the allowance is
-    /// short. Without the flag, a dry run that must fetch a manifest and has
-    /// no open pool stops before either. `decdn pool open` is the other way to
-    /// fund a pool first. The flag has no effect with a capability
-    /// (`--capability` or `--capability-file`), which opens no pool.
-    #[arg(long, requires = "dry_run")]
+    /// short. Without the flag, a manifest fetch with no open pool stops
+    /// before either. `decdn pool open` is the other way to fund a pool
+    /// first. A capability (`--capability` or `--capability-file`) opens no
+    /// pool, so the two do not go together.
+    #[arg(
+        long,
+        requires = "fetch_manifest",
+        conflicts_with_all = ["capability", "capability_file"]
+    )]
     pub open_pool: bool,
 
     /// Emit one line of JSON instead of human-readable output: the run's

@@ -19,12 +19,14 @@
 //!   3. A pinned `--node-id` dry run opens that node alone.
 //!   4. `decdn get --dry-run` prints the quote block, and writes no output
 //!      file.
-//!   5. A bundle dry run with no cached manifest and no open pool stops
-//!      before any transaction and names `--open-pool` (#2675). With
-//!      `--open-pool`, it says it fetches the manifest, opens a pool, pays
-//!      for the manifest, caches it, and prices both entries; a second dry
-//!      run reads the cache. A dry run into a fresh directory then fetches
-//!      the manifest from that pool with no flag, and sends no transaction.
+//!   5. A bundle dry run with no cached manifest and no `--fetch-manifest`
+//!      lists no entries, pays nothing and sends no transaction. With
+//!      `--fetch-manifest` and no open pool, it stops before any transaction
+//!      and names `--open-pool` (#2675). With `--open-pool` too, it says it
+//!      fetches the manifest, opens a pool, pays for the manifest, caches it,
+//!      and prices both entries; a second dry run reads the cache. A
+//!      `--fetch-manifest` dry run into a fresh directory then fetches the
+//!      manifest from that pool, and sends no transaction.
 //!   6. `decdn get` of the blob prints exactly one `Estimate:` line before
 //!      its pull.
 //!
@@ -300,22 +302,47 @@ fn dry_runs(j: &Journey) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Step 5: a bundle dry run opens no pool without `--open-pool`, pays for
-/// the manifest once and caches it, and reuses the pool it opened.
+/// Step 5's first run: with no `--fetch-manifest`, a bundle dry run with no
+/// cached manifest lists no entries, caches nothing and sends nothing.
+async fn free_bundle_dry_run(
+    j: &Journey,
+    bundle_uri: &str,
+    bundle_arg: &str,
+    cached: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        j.buyer_nonce().await? == 0,
+        "the buyer has sent nothing yet"
+    );
+    let free = json(&j.decdn(&["get", bundle_uri, "-o", bundle_arg, "--dry-run", "--json"])?)?;
+    assert!(free["count"].is_null(), "{free}");
+    assert_eq!(free["quote_error"], "no cached manifest", "{free}");
+    assert!(!cached.exists(), "the plain dry run cached a manifest");
+    anyhow::ensure!(
+        j.buyer_nonce().await? == 0,
+        "the plain dry run sent a transaction"
+    );
+    Ok(())
+}
+
+/// Step 5: a bundle dry run fetches no manifest without `--fetch-manifest`,
+/// opens no pool without `--open-pool`, pays for the manifest once and
+/// caches it, and reuses the pool it opened.
 async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
     let bundle_dir = j.client_dir.path().join("bundle");
     let bundle_arg = bundle_dir.display().to_string();
     let bundle_uri = format!("decdn:{}/", j.manifest_hash.to_hex());
     let cached = BundleManifest::cache_path(&bundle_dir, *j.manifest_hash.as_bytes());
-    let dry = ["--dry-run", "--json"];
+    let dry = ["--dry-run", "--json", "--fetch-manifest"];
+
+    // (5-) No `--fetch-manifest`: the dry run lists no entries and names no
+    // price, and pays nothing.
+    free_bundle_dry_run(j, &bundle_uri, &bundle_arg, &cached).await?;
 
     // (5a) No open pool and no `--open-pool`: the dry run stops before any
     // transaction, and says what opening one costs.
-    anyhow::ensure!(
-        j.buyer_nonce().await? == 0,
-        "the buyer has sent nothing yet"
-    );
-    let refused = j.decdn_failing(&["get", &bundle_uri, "-o", &bundle_arg, dry[0], dry[1]])?;
+    let refused =
+        j.decdn_failing(&[&["get", &bundle_uri, "-o", &bundle_arg][..], &dry].concat())?;
     for part in [
         "no open pool pays for the manifest fetch",
         "escrows the working deposit (10.00 USDC)",
@@ -339,15 +366,14 @@ async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
 
     // (5b) `--open-pool`: the dry run opens a pool, pays for the manifest
     // once and caches it.
-    let first = j.decdn(&[
-        "get",
-        &bundle_uri,
-        "-o",
-        &bundle_arg,
-        dry[0],
-        dry[1],
-        "--open-pool",
-    ])?;
+    let first = j.decdn(
+        &[
+            &["get", &bundle_uri, "-o", &bundle_arg][..],
+            &dry,
+            &["--open-pool"],
+        ]
+        .concat(),
+    )?;
     assert!(
         first.stderr.contains("no cached manifest"),
         "{}",
@@ -382,11 +408,12 @@ async fn bundle_quote(j: &Journey) -> anyhow::Result<()> {
     assert_eq!(plan["count"], 2, "{plan}");
     assert_eq!(plan["quote"]["target"], "bundle", "{plan}");
 
-    // (5c) An open pool and no flag: a dry run into a fresh directory
-    // fetches the manifest from that pool, and sends no transaction.
+    // (5c) An open pool and no `--open-pool`: a dry run into a fresh
+    // directory fetches the manifest from that pool, and sends no
+    // transaction.
     let fresh_dir = j.client_dir.path().join("bundle-again");
     let fresh_arg = fresh_dir.display().to_string();
-    let from_pool = j.decdn(&["get", &bundle_uri, "-o", &fresh_arg, dry[0], dry[1]])?;
+    let from_pool = j.decdn(&[&["get", &bundle_uri, "-o", &fresh_arg][..], &dry].concat())?;
     assert!(
         from_pool.stderr.contains("no cached manifest"),
         "{}",
