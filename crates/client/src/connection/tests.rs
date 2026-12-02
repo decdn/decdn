@@ -73,6 +73,7 @@ async fn dial_from_a_dropped_runtime(
                     peer_addr,
                     ALPN_CLIENT,
                     dial_runtime.as_ref(),
+                    None,
                     tracing::Span::current(),
                     "connect failed",
                 ))
@@ -137,6 +138,7 @@ async fn a_dial_on_a_shut_down_runtime_is_a_local_fault() {
             peer_addr,
             ALPN_CLIENT,
             Some(&handle),
+            None,
             tracing::Span::current(),
             "connect failed",
         ),
@@ -384,7 +386,7 @@ async fn map_dials_its_alpn() {
         }
     });
     let (ep, _) = loopback_endpoint(Vec::new()).await;
-    let connections = super::Connections::with_options(ep.clone(), ALPN_DHT, None);
+    let connections = super::Connections::with_options(ep.clone(), ALPN_DHT, None, None);
     assert_eq!(connections.alpn(), ALPN_DHT);
 
     let warm = tokio::time::timeout(Duration::from_secs(10), connections.get(&peer_addr))
@@ -403,7 +405,7 @@ async fn map_with_dial_runtime_survives_caller_runtime_drop() {
     let (_peer, peer_addr) = echo_peer().await;
     let (ep, _) = loopback_endpoint(Vec::new()).await;
     let connections =
-        super::Connections::with_options(ep.clone(), ALPN_CLIENT, Some(Handle::current()));
+        super::Connections::with_options(ep.clone(), ALPN_CLIENT, Some(Handle::current()), None);
 
     let leg_map = connections.clone();
     tokio::task::spawn_blocking(move || {

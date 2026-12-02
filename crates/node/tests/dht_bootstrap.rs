@@ -44,7 +44,7 @@ fn fresh_key() -> SecretKey {
 
 /// A `cdn/dht/v1` connection map on `ep`, dialling on the caller's runtime.
 fn dht_conns(ep: &Endpoint) -> decdn_client::Connections {
-    decdn_client::Connections::with_options(ep.clone(), ALPN_DHT, None)
+    decdn_client::Connections::with_options(ep.clone(), ALPN_DHT, None, None)
 }
 
 fn permissive_limiter(metrics: &Arc<Metrics>) -> Arc<ConnectionLimiter> {

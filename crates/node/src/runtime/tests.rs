@@ -1110,14 +1110,14 @@ async fn loopback_endpoint_with_transport(
     (ep, addr)
 }
 
-/// The connection receive window bounds the stream data one peer can park in
-/// this node's transport buffers (ADR 013 § Wire Framing). The node's handler
-/// here accepts every stream and reads nothing, which is what a stalled request
-/// read looks like below `read_frame`. The peer writes into many streams at
-/// once; QUIC flow control must block it once the connection holds
-/// [`QUIC_CONNECTION_RECEIVE_WINDOW`] unread bytes, however many streams it
-/// spreads them over. Without the window the bound is one 1.25 MB stream window
-/// per stream, so these 16 streams would park about 20 MB.
+/// The inbound connection receive window bounds the stream data one peer can
+/// park in this node's transport buffers (ADR 013 § Wire Framing). The node's
+/// handler here accepts every stream and reads nothing, which is what a stalled
+/// request read looks like below `read_frame`. The peer writes into many streams
+/// at once; QUIC flow control must block it once the connection holds
+/// [`QUIC_INBOUND_RECEIVE_WINDOW`] unread bytes, however many streams it
+/// spreads them over. The stream windows alone would let these 16 streams park
+/// 2 MiB.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_cannot_park_more_than_the_connection_receive_window() {
     const ALPN: &[u8] = b"decdn/test/receive-window";
@@ -1172,7 +1172,7 @@ async fn a_peer_cannot_park_more_than_the_connection_receive_window() {
         streams.push((send, recv));
     }
 
-    let window = QUIC_CONNECTION_RECEIVE_WINDOW as usize;
+    let window = QUIC_INBOUND_RECEIVE_WINDOW as usize;
     assert!(
         parked <= window,
         "the peer parked {parked} bytes, past the {window}-byte connection window"
@@ -1188,6 +1188,110 @@ async fn a_peer_cannot_park_more_than_the_connection_receive_window() {
     server_task.abort();
     client.close().await;
     server.close().await;
+}
+
+/// How many bytes an upstream delivers on [`PULL_WINDOW_STREAMS`] streams of a
+/// connection that a node's [`Connections`] map dials with `transport`, while the
+/// node reads none of them. The node's endpoint runs [`quic_transport_config`],
+/// so `None` dials with the inbound windows.
+async fn bytes_an_upstream_delivers_unread(transport: Option<QuicTransportConfig>) -> usize {
+    const ALPN: &[u8] = b"decdn/test/pull-window";
+    let (upstream, target) = loopback_endpoint(vec![ALPN.to_vec()]).await;
+    let upstream_task = {
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            let conn = upstream
+                .accept()
+                .await
+                .unwrap()
+                .accept()
+                .unwrap()
+                .await
+                .unwrap();
+            let mut writers = JoinSet::new();
+            for _ in 0..PULL_WINDOW_STREAMS {
+                let (mut send, recv) = conn.accept_bi().await.unwrap();
+                writers.spawn(async move {
+                    let chunk = vec![0x5Au8; 16 * 1024];
+                    let mut written = 0usize;
+                    while written < PULL_WINDOW_PER_STREAM {
+                        match tokio::time::timeout(
+                            Duration::from_millis(500),
+                            send.write_all(&chunk),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => written += chunk.len(),
+                            // Blocked on flow control, or the stream closed.
+                            _ => break,
+                        }
+                    }
+                    (written, send, recv)
+                });
+            }
+            let mut delivered = 0usize;
+            let mut streams = Vec::new();
+            while let Some(joined) = writers.join_next().await {
+                let (written, send, recv) = joined.unwrap();
+                delivered += written;
+                streams.push((send, recv));
+            }
+            (delivered, conn, streams)
+        })
+    };
+
+    let (node, _) =
+        loopback_endpoint_with_transport(vec![], quic_transport_config().unwrap()).await;
+    let map = Connections::with_options(node.clone(), ALPN, None, transport);
+    let warm = map.get(&target).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..PULL_WINDOW_STREAMS {
+        let (mut send, recv) = warm.connection().open_bi().await.unwrap();
+        // One byte makes the stream visible to the upstream's accept.
+        send.write_all(&[0]).await.unwrap();
+        held.push((send, recv));
+    }
+
+    let (delivered, conn, streams) = upstream_task.await.unwrap();
+    conn.close(0u32.into(), b"done");
+    drop(streams);
+    drop(held);
+    drop(warm);
+    drop(map);
+    node.close().await;
+    upstream.close().await;
+    delivered
+}
+
+/// Streams [`bytes_an_upstream_delivers_unread`] opens.
+const PULL_WINDOW_STREAMS: usize = 16;
+/// Bytes the upstream writes on each of them at most: 16 MiB in all, past the
+/// inbound connection window and within the pull one.
+const PULL_WINDOW_PER_STREAM: usize = 1024 * 1024;
+
+/// A node's pull map dials with [`quic_pull_transport_config`], so an upstream
+/// can deliver every leg's bytes past the endpoint's small inbound window. The
+/// same dial with the endpoint's config stops at the inbound window, which shows
+/// the per-dial config is what lifts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_dial_takes_the_pull_windows_not_the_inbound_ones() {
+    let inbound = QUIC_INBOUND_RECEIVE_WINDOW as usize;
+    let total = PULL_WINDOW_STREAMS * PULL_WINDOW_PER_STREAM;
+    assert!(total > inbound && total <= QUIC_PULL_RECEIVE_WINDOW as usize);
+
+    let pulled =
+        bytes_an_upstream_delivers_unread(Some(quic_pull_transport_config().unwrap())).await;
+    assert_eq!(
+        pulled, total,
+        "a pull dial must take every byte the upstream sends within the pull window"
+    );
+
+    let endpoint_default = bytes_an_upstream_delivers_unread(None).await;
+    assert!(
+        endpoint_default <= inbound,
+        "a dial with the endpoint's config took {endpoint_default} bytes, past the \
+         {inbound}-byte inbound window"
+    );
 }
 
 #[tokio::test]

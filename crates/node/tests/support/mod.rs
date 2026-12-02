@@ -35,7 +35,7 @@ use iroh::{Endpoint, RelayMode, SecretKey, endpoint::presets};
 /// A `cdn/dht/v1` connection map on `ep`, dialling on the caller's runtime.
 #[must_use]
 pub(crate) fn dht_conns(ep: &Endpoint) -> decdn_client::Connections {
-    decdn_client::Connections::with_options(ep.clone(), decdn_protocol::ALPN_DHT, None)
+    decdn_client::Connections::with_options(ep.clone(), decdn_protocol::ALPN_DHT, None, None)
 }
 
 /// Fresh random iroh identity.

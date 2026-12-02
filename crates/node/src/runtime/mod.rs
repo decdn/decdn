@@ -129,18 +129,53 @@ const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// limits are enforced inside each handler.
 const QUIC_MAX_CONCURRENT_BIDI_STREAMS: u32 = 100;
 
-/// Connection-level QUIC receive window: the most stream data one peer may have
-/// in flight to this node, across every stream of one connection, before QUIC
-/// flow control blocks it (ADR 013 § Wire Framing).
+/// Per-stream QUIC receive window on the endpoint: the most unread data a peer
+/// may send on one stream of a connection it opened to this node (ADR 013
+/// § Wire Framing).
 ///
-/// The frame ceilings bound what a handler buffers, but the transport buffers
-/// below them: a peer can send a stream's later bytes and hold back its first,
-/// and the transport keeps the out-of-order data until the read times out.
-/// Without this window the only limit is one stream window (1.25 MB) per stream,
-/// so one connection could park about 125 MB. Eight `CHUNK_BYTES` intervals keep
-/// a node-to-node pull at about 80 MB/s per connection at a 100 ms round trip.
-/// The per-stream window stays at the transport default.
-const QUIC_CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+/// No peer sends bulk data to a node on a connection the peer opened: the
+/// largest frame a node reads there is one [`decdn_protocol::MAX_DHT_FRAME`]. So the endpoint's
+/// windows are sized to the frames, and they bound what a stalled peer can park
+/// in the transport buffers below the frame reader. A peer can send a stream's
+/// later bytes and hold back its first, and the transport keeps the
+/// out-of-order data until the read times out.
+const QUIC_INBOUND_STREAM_RECEIVE_WINDOW: u32 = 128 * 1024;
+
+/// Connection-level QUIC receive window on the endpoint: the most unread data a
+/// peer may send across every stream of a connection it opened to this node,
+/// on every ALPN. It holds 100 concurrent
+/// [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`] requests
+/// with room to spare.
+const QUIC_INBOUND_RECEIVE_WINDOW: u32 = 1024 * 1024;
+
+/// Per-stream QUIC receive window on a connection this node dials to pull from
+/// an upstream ([`quic_pull_transport_config`]). One pull leg rides one stream,
+/// so this bounds one leg at about 160 MB/s at a 100 ms round trip.
+const QUIC_PULL_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+
+/// Connection-level QUIC receive window on a connection this node dials to pull
+/// from an upstream. Every leg to one upstream shares this connection, so this
+/// bounds them together at about 640 MB/s at a 100 ms round trip. The node
+/// chooses the upstream, and a leg that stalls ends its stream, which frees
+/// what the upstream parked on it.
+const QUIC_PULL_RECEIVE_WINDOW: u32 = 64 * 1024 * 1024;
+
+/// The most data this node keeps sent and not yet acknowledged on one
+/// connection, across all its streams. It bounds what the node serves to one
+/// downstream client or node in one round trip. The congestion window holds the
+/// bytes actually in flight to the path's measured capacity, so the memory
+/// spent tracks delivered throughput. It matches the client's 64 MiB stream
+/// window, so a lone client stream can fill its window.
+const QUIC_SEND_WINDOW: u64 = 64 * 1024 * 1024;
+
+// Every inbound frame fits in one stream's window, a stream's window fits in
+// its connection's, and every pull window is at least its inbound counterpart.
+const _: () = assert!(QUIC_INBOUND_STREAM_RECEIVE_WINDOW >= decdn_protocol::MAX_DHT_FRAME);
+const _: () =
+    assert!(QUIC_INBOUND_STREAM_RECEIVE_WINDOW >= decdn_protocol::MAX_CLIENT_CONTROL_FRAME);
+const _: () = assert!(QUIC_INBOUND_STREAM_RECEIVE_WINDOW <= QUIC_INBOUND_RECEIVE_WINDOW);
+const _: () = assert!(QUIC_PULL_STREAM_RECEIVE_WINDOW <= QUIC_PULL_RECEIVE_WINDOW);
+const _: () = assert!(QUIC_PULL_RECEIVE_WINDOW >= QUIC_INBOUND_RECEIVE_WINDOW);
 
 /// The startup fallback for the operator fee-share seed (ADR 041) when
 /// `PaymentPool.operatorBps()` cannot be read: a conservative UNDER-estimate of
@@ -274,10 +309,30 @@ impl ProviderFactory {
     }
 }
 
-/// Runtime [`QuicTransportConfig`]. Tests build their own config via
-/// the same builder when they need to shorten the idle timeout to keep
-/// the test runtime under a second.
+/// The endpoint's [`QuicTransportConfig`]: every connection a peer opens to
+/// this node, and every connection the node dials outside its pull map. Its
+/// receive windows are the inbound ones. Tests build their own config via the
+/// same builder when they need to shorten the idle timeout to keep the test
+/// runtime under a second.
 fn quic_transport_config() -> anyhow::Result<QuicTransportConfig> {
+    transport_config(
+        QUIC_INBOUND_STREAM_RECEIVE_WINDOW,
+        QUIC_INBOUND_RECEIVE_WINDOW,
+    )
+}
+
+/// The [`QuicTransportConfig`] of each `cdn/client/v1` connection this node
+/// dials to pull from an upstream: the endpoint's config with receive windows
+/// sized for bulk data.
+fn quic_pull_transport_config() -> anyhow::Result<QuicTransportConfig> {
+    transport_config(QUIC_PULL_STREAM_RECEIVE_WINDOW, QUIC_PULL_RECEIVE_WINDOW)
+}
+
+/// The node's [`QuicTransportConfig`] with the given receive windows.
+fn transport_config(
+    stream_receive_window: u32,
+    receive_window: u32,
+) -> anyhow::Result<QuicTransportConfig> {
     let idle_timeout: IdleTimeout = QUIC_MAX_IDLE_TIMEOUT.try_into().map_err(|e| {
         anyhow::anyhow!(
             "BUG: QUIC_MAX_IDLE_TIMEOUT={QUIC_MAX_IDLE_TIMEOUT:?} not representable as IdleTimeout: {e}"
@@ -287,7 +342,9 @@ fn quic_transport_config() -> anyhow::Result<QuicTransportConfig> {
         .max_idle_timeout(Some(idle_timeout))
         .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
         .max_concurrent_bidi_streams(VarInt::from_u32(QUIC_MAX_CONCURRENT_BIDI_STREAMS))
-        .receive_window(VarInt::from_u32(QUIC_CONNECTION_RECEIVE_WINDOW))
+        .stream_receive_window(VarInt::from_u32(stream_receive_window))
+        .receive_window(VarInt::from_u32(receive_window))
+        .send_window(QUIC_SEND_WINDOW)
         // BBR3 over the default Cubic. Congestion control lives at the sender, so
         // this governs the bytes the node serves to a downstream client or node.
         // BBR paces to the path's measured bandwidth and round trip instead of
@@ -435,6 +492,10 @@ struct Infra {
     /// DHT call (bootstrap, bucket refresh, republish, lookups). Every dial
     /// and connection driver runs on the main runtime.
     dht_conns: Connections,
+    /// One pooled `cdn/client/v1` connection per upstream, shared by every
+    /// pull leg. Each connection takes [`quic_pull_transport_config`], and
+    /// every dial and connection driver runs on the main runtime.
+    pull_conns: Connections,
     limiter: Arc<ConnectionLimiter>,
 }
 
@@ -654,6 +715,13 @@ async fn build_infra(
         ep.clone(),
         decdn_protocol::ALPN_DHT,
         Some(tokio::runtime::Handle::current()),
+        None,
+    );
+    let pull_conns = Connections::with_options(
+        ep.clone(),
+        decdn_protocol::ALPN_CLIENT,
+        Some(tokio::runtime::Handle::current()),
+        Some(quic_pull_transport_config().context("failed to build QUIC pull transport config")?),
     );
 
     let limiter = Arc::new(ConnectionLimiter::new(
@@ -682,6 +750,7 @@ async fn build_infra(
         frequency_estimator: estimator,
         ep,
         dht_conns,
+        pull_conns,
         limiter,
     })
 }
@@ -2019,6 +2088,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     let node_origin_opt = infra.node_origin.clone();
     let dht_routing_c = Arc::clone(&ch.dht_routing);
     let dht_conns_c = infra.dht_conns.clone();
+    let pull_conns_c = infra.pull_conns.clone();
     let staker_set_c = Arc::clone(&ch.staker_set);
     let attestations_c = Arc::clone(&ch.attestations);
     let origin_directory_c = Arc::clone(&ch.origin_directory);
@@ -2078,11 +2148,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
             if let Some(resolver) = resolver_opt.as_ref() {
                 origin.provision(crate::node_origin::NodeOriginDeps {
                     endpoint: ep_for_buyer.clone(),
-                    connections: Connections::with_options(
-                        ep_for_buyer.clone(),
-                        decdn_protocol::ALPN_CLIENT,
-                        Some(tokio::runtime::Handle::current()),
-                    ),
+                    connections: pull_conns_c,
                     dht_connections: dht_conns_c,
                     routing_table: dht_routing_c,
                     staker_set: staker_set_c,
