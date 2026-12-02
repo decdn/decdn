@@ -568,7 +568,40 @@ struct OriginsSection {
     prepared: std::sync::Mutex<Option<anyhow::Result<Vec<BuiltOrigin>>>>,
     /// The list `infallible_swap` applies. `None` when no engine is
     /// attached.
-    buf: std::sync::Mutex<Option<Vec<BuiltOrigin>>>,
+    buf: std::sync::Mutex<Option<ResolvedOrigins>>,
+    /// Whether the node started with any origin. The role-derived defaults
+    /// ([`role_derived_unset`]) were derived from it and keep that value
+    /// until a restart.
+    startup_has_origin: bool,
+}
+
+/// An origin list ready to swap in, with the role-derived fields the file
+/// leaves unset.
+struct ResolvedOrigins {
+    /// The entries, each with its backend.
+    list: Vec<BuiltOrigin>,
+    /// The role-derived fields the file does not set ([`role_derived_unset`]).
+    role_derived: Vec<&'static str>,
+}
+
+/// The `[cache]` fields whose default the resolver derives from whether the
+/// node has any origin, and which `file` does not set. Startup derives them
+/// once; a value the file sets is the operator's, not role-derived.
+fn role_derived_unset(file: &FileConfig) -> Vec<&'static str> {
+    let cache = file.cache.as_ref();
+    [
+        (
+            "cache.node_to_node_pull_through_enabled",
+            cache.and_then(|c| c.node_to_node_pull_through_enabled),
+        ),
+        (
+            "cache.relay_foreign_namespaces",
+            cache.and_then(|c| c.relay_foreign_namespaces),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, set)| set.is_none().then_some(field))
+    .collect()
 }
 
 impl OriginsSection {
@@ -623,6 +656,26 @@ impl OriginsSection {
             *g = Some(outcome.map(|()| built));
         }
     }
+
+    /// Warn once when a reload changes whether the node has any origin
+    /// (`before` to `after`) away from its startup role, naming the
+    /// `role_derived` fields the file leaves unset. Those keep the value
+    /// startup derived until a restart. A reload that moves the node back to
+    /// its startup role makes them right again, so it says nothing.
+    fn warn_on_role_change(&self, before: bool, after: bool, role_derived: &[&'static str]) {
+        if before == after || after == self.startup_has_origin || role_derived.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            section = self.name(),
+            has_origin = after,
+            fields = %role_derived.join(", "),
+            "config reload: the node now {} an origin, but these defaults, derived \
+             from whether it has one, keep their startup value until a restart; \
+             set them in the file or restart the node",
+            if after { "has" } else { "has no" }
+        );
+    }
 }
 
 impl ReloadableSection for OriginsSection {
@@ -648,11 +701,18 @@ impl ReloadableSection for OriginsSection {
             None => None,
         };
         if let Ok(mut g) = self.buf.lock() {
-            *g = list;
+            *g = list.map(|list| ResolvedOrigins {
+                list,
+                role_derived: role_derived_unset(file),
+            });
         }
     }
     fn infallible_swap(&self) {
-        let list = drain_or_log(&self.buf, self.name());
+        let resolved = drain_or_log(&self.buf, self.name());
+        let (list, role_derived) = match resolved {
+            Some(ResolvedOrigins { list, role_derived }) => (Some(list), role_derived),
+            None => (None, Vec::new()),
+        };
         let Ok(engine) = self.engine.lock().map(|g| g.clone()) else {
             tracing::error!(
                 section = self.name(),
@@ -670,10 +730,11 @@ impl ReloadableSection for OriginsSection {
         };
         let swap = engine.set_origins(list.iter().map(BuiltOrigin::root).collect());
         let origins = list.len();
-        match self.current.lock() {
-            Ok(mut g) => *g = list,
-            Err(poisoned) => *poisoned.into_inner() = list,
-        }
+        let before = match self.current.lock() {
+            Ok(mut g) => std::mem::replace(&mut *g, list),
+            Err(poisoned) => std::mem::replace(&mut *poisoned.into_inner(), list),
+        };
+        self.warn_on_role_change(!before.is_empty(), origins > 0, &role_derived);
         if swap.added > 0 || swap.removed > 0 {
             // Refresh the origin-held index so the hashes an added root
             // holds are announced, and a removed root's are not, on this
@@ -986,6 +1047,7 @@ impl RuntimeReloadState {
             user_agent: initial.cache.user_agent.clone(),
             prepared: std::sync::Mutex::new(None),
             buf: std::sync::Mutex::new(None),
+            startup_has_origin: !initial.cache.origins.is_empty(),
         });
         let security = Arc::new(SecuritySection {
             limiter: std::sync::Mutex::new(None),

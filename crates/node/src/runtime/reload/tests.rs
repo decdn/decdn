@@ -1591,6 +1591,97 @@ async fn reload_with_an_unchanged_origin_list_reuses_the_backend() {
     );
 }
 
+/// Collects a `fmt` subscriber's output so a test can read the logged text.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reload an origin-less node, with an engine attached and no origin, from a
+/// file of `body`, and return the log the reload wrote.
+async fn reload_origin_less_node(body: &str) -> String {
+    let (state, _engine, _tmp) = origins_state(Vec::new()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), body);
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        state.reload(&path).await.expect("reload succeeds");
+    }
+    String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+}
+
+/// A reload that gives an origin-less node its first origin warns that the
+/// role-derived defaults keep their startup value, naming each one the file
+/// leaves unset.
+#[tokio::test]
+async fn reload_adding_the_first_origin_warns_about_role_derived_defaults() {
+    let a = tempfile::tempdir().unwrap();
+    let text = reload_origin_less_node(&origins_toml(&[a.path()])).await;
+    let warning = text
+        .lines()
+        .find(|line| line.contains("keep their startup value until a restart"))
+        .unwrap_or_else(|| panic!("no role-derived warning in:\n{text}"));
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(
+        warning.contains("cache.node_to_node_pull_through_enabled"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("cache.relay_foreign_namespaces"),
+        "{warning}"
+    );
+}
+
+/// A field the file sets is the operator's value, not role-derived, so the
+/// warning leaves it out, and says nothing when the file sets both.
+#[tokio::test]
+async fn reload_adding_the_first_origin_skips_fields_the_file_sets() {
+    let a = tempfile::tempdir().unwrap();
+    let one = reload_origin_less_node(&format!(
+        "[cache]\nrelay_foreign_namespaces = false\n{}",
+        origins_toml(&[a.path()])
+    ))
+    .await;
+    let warning = one
+        .lines()
+        .find(|line| line.contains("keep their startup value until a restart"))
+        .unwrap_or_else(|| panic!("no role-derived warning in:\n{one}"));
+    assert!(
+        warning.contains("cache.node_to_node_pull_through_enabled"),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains("cache.relay_foreign_namespaces"),
+        "{warning}"
+    );
+
+    let both = reload_origin_less_node(&format!(
+        "[cache]\nrelay_foreign_namespaces = false\nnode_to_node_pull_through_enabled = false\n{}",
+        origins_toml(&[a.path()])
+    ))
+    .await;
+    assert!(
+        !both.contains("keep their startup value until a restart"),
+        "{both}"
+    );
+}
+
 /// `[cache.origin]` and `[[cache.origins]]` are hot-reloadable, so a file
 /// that sets only them draws no restart notice.
 #[test]
