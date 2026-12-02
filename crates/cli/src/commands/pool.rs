@@ -2241,12 +2241,12 @@ async fn daemon_pool_ids(
         );
         return None;
     }
-    let url =
-        crate::commands::node::resolve_admin_url(args.admin_url.as_deref(), config_path).ok()?;
-    let client = jsonrpsee::http_client::HttpClientBuilder::default()
-        .request_timeout(std::time::Duration::from_millis(args.timeout_ms))
-        .build(&url)
-        .ok()?;
+    let (client, _url) = crate::commands::node::admin_client(
+        args.admin_url.as_deref(),
+        config_path,
+        args.timeout_ms,
+    )
+    .ok()?;
     let resp: BuyerPoolsResponse = client.pools().await.ok()?;
     let tracked = TrackedPools::from_wire(&resp);
     if tracked.is_none() {
@@ -2332,16 +2332,11 @@ async fn list_from_daemon(
     data_dir: &Path,
 ) -> anyhow::Result<()> {
     let buyer_db = node_buyer_db(data_dir);
-    anyhow::ensure!(
-        args.timeout_ms > 0,
-        "--timeout-ms must be > 0 (jsonrpsee treats Duration::ZERO as \
-         'never' rather than 'sub-millisecond deadline')"
-    );
-    let url = crate::commands::node::resolve_admin_url(args.admin_url.as_deref(), config_path)?;
-    let client = jsonrpsee::http_client::HttpClientBuilder::default()
-        .request_timeout(std::time::Duration::from_millis(args.timeout_ms))
-        .build(&url)
-        .with_context(|| format!("failed to build admin JSON-RPC client for {url}"))?;
+    let (client, url) = crate::commands::node::admin_client(
+        args.admin_url.as_deref(),
+        config_path,
+        args.timeout_ms,
+    )?;
 
     let resp: BuyerPoolsResponse = match client.pools().await {
         Ok(resp) => resp,

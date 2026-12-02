@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use decdn_common::admin::{AdminRpcClient, BindingStatus};
 use decdn_common::config::ResolvedConfig;
-use jsonrpsee::http_client::HttpClientBuilder;
 
 use super::{Finding, Report, Severity};
 
@@ -84,10 +83,7 @@ pub(crate) async fn probe_live(
         };
     };
 
-    let Ok(client) = HttpClientBuilder::default()
-        .request_timeout(dur)
-        .build(&admin_url)
-    else {
+    let Ok(client) = crate::commands::node::build_admin_client(&admin_url, dur) else {
         report.push(Finding {
             group: "Live",
             id: "live.health",

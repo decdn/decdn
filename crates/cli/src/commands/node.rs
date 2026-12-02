@@ -200,7 +200,7 @@ impl LoopbackPort {
 /// Check `--timeout-ms` and build the JSON-RPC client for the running node's
 /// admin listener. Returns the client and the URL it dials, which error
 /// messages name.
-fn admin_client(
+pub(crate) fn admin_client(
     admin_url: Option<&str>,
     config_path: Option<&Path>,
     timeout_ms: u64,
@@ -211,11 +211,21 @@ fn admin_client(
          'never' rather than 'sub-millisecond deadline')"
     );
     let url = resolve_admin_url(admin_url, config_path)?;
-    let client = HttpClientBuilder::default()
-        .request_timeout(Duration::from_millis(timeout_ms))
-        .build(&url)
+    let client = build_admin_client(&url, Duration::from_millis(timeout_ms))
         .with_context(|| format!("failed to build admin JSON-RPC client for {url}"))?;
     Ok((client, url))
+}
+
+/// Build the JSON-RPC client for the admin listener at `url`, with `timeout`
+/// as its per-request deadline. Every admin-RPC client the CLI dials comes
+/// from here; callers word their own build error.
+pub(crate) fn build_admin_client(
+    url: &str,
+    timeout: Duration,
+) -> Result<HttpClient, JsonRpcClientError> {
+    HttpClientBuilder::default()
+        .request_timeout(timeout)
+        .build(url)
 }
 
 /// Dispatch a `decdn node <sub>` invocation.
@@ -773,9 +783,7 @@ pub(crate) async fn earned_so_far(
     timeout: Duration,
 ) -> Result<Option<EarningsResponse>, String> {
     let url = resolve_admin_url(None, config_path).map_err(|err| first_line(&err.to_string()))?;
-    let client = HttpClientBuilder::default()
-        .request_timeout(timeout)
-        .build(&url)
+    let client = build_admin_client(&url, timeout)
         .map_err(|err| format!("failed to build admin JSON-RPC client for {url}: {err}"))?;
     match client.earnings(EarningsRequest::default()).await {
         Ok(resp) => Ok(Some(resp)),
