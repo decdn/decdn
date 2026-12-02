@@ -1,5 +1,5 @@
 use super::*;
-use crate::dht::staker_set::ConfigStakerSet;
+use crate::dht::participating_set::ConfigParticipatingSet;
 
 fn id(byte: u8) -> NodeId {
     NodeId::from_bytes([byte; 32])
@@ -109,9 +109,12 @@ fn bucket_overflow_evicts_least_recently_seen() {
     assert!(rt.contains(&id_in_bucket(&self_id, 100, 2)));
 }
 
-/// The bucket-100 ids salted `salts`, as a staker set.
-fn staked_in_bucket_100(self_id: &NodeId, salts: impl IntoIterator<Item = u8>) -> ConfigStakerSet {
-    ConfigStakerSet::new(
+/// The bucket-100 ids salted `salts`, as a participating set.
+fn participating_in_bucket_100(
+    self_id: &NodeId,
+    salts: impl IntoIterator<Item = u8>,
+) -> ConfigParticipatingSet {
+    ConfigParticipatingSet::new(
         salts
             .into_iter()
             .map(|salt| id_in_bucket(self_id, 100, salt))
@@ -120,17 +123,17 @@ fn staked_in_bucket_100(self_id: &NodeId, salts: impl IntoIterator<Item = u8>) -
 }
 
 /// #2708: the routing pool holds participating operators only, so a peer the
-/// staker set does not hold never enters the table.
+/// participating set does not hold never enters the table.
 #[test]
 fn insert_active_refuses_a_non_participating_peer() {
     let self_id = id(0);
     let mut rt = RoutingTable::new(self_id);
-    let stakers = staked_in_bucket_100(&self_id, [1]);
+    let participants = participating_in_bucket_100(&self_id, [1]);
     let now = Instant::now();
 
-    assert!(!rt.insert_active(id_in_bucket(&self_id, 100, 2), &stakers, now));
+    assert!(!rt.insert_active(id_in_bucket(&self_id, 100, 2), &participants, now));
     assert!(rt.is_empty());
-    assert!(rt.insert_active(id_in_bucket(&self_id, 100, 1), &stakers, now));
+    assert!(rt.insert_active(id_in_bucket(&self_id, 100, 1), &participants, now));
     assert_eq!(rt.len(), 1);
 }
 
@@ -141,14 +144,14 @@ fn non_participating_peers_do_not_displace_participating_entries() {
     let self_id = id(0);
     let mut rt = RoutingTable::new(self_id);
     let k = u8::try_from(K_BUCKET_SIZE).unwrap();
-    let stakers = staked_in_bucket_100(&self_id, 1..=k);
+    let participants = participating_in_bucket_100(&self_id, 1..=k);
     let now = Instant::now();
     for salt in 1..=k {
-        assert!(rt.insert_active(id_in_bucket(&self_id, 100, salt), &stakers, now));
+        assert!(rt.insert_active(id_in_bucket(&self_id, 100, salt), &participants, now));
     }
 
     for salt in 100..200 {
-        assert!(!rt.insert_active(id_in_bucket(&self_id, 100, salt), &stakers, now));
+        assert!(!rt.insert_active(id_in_bucket(&self_id, 100, salt), &participants, now));
     }
 
     assert_eq!(rt.len(), K_BUCKET_SIZE);
@@ -169,14 +172,15 @@ fn a_full_bucket_evicts_lapsed_or_cooling_entries_first() {
         rt.insert(id_in_bucket(&self_id, 100, salt));
     }
     // Salt 7 lapsed; salt 9's dial timed out.
-    let stakers = staked_in_bucket_100(&self_id, (1..=k).chain([50, 51]).filter(|s| *s != 7));
+    let participants =
+        participating_in_bucket_100(&self_id, (1..=k).chain([50, 51]).filter(|s| *s != 7));
     rt.mark_unreachable(id_in_bucket(&self_id, 100, 9), now);
 
-    assert!(rt.insert_active(id_in_bucket(&self_id, 100, 50), &stakers, now));
+    assert!(rt.insert_active(id_in_bucket(&self_id, 100, 50), &participants, now));
     assert!(!rt.contains(&id_in_bucket(&self_id, 100, 7)));
     assert!(rt.contains(&id_in_bucket(&self_id, 100, 1)));
 
-    assert!(rt.insert_active(id_in_bucket(&self_id, 100, 51), &stakers, now));
+    assert!(rt.insert_active(id_in_bucket(&self_id, 100, 51), &participants, now));
     assert!(!rt.contains(&id_in_bucket(&self_id, 100, 9)));
     assert!(rt.contains(&id_in_bucket(&self_id, 100, 1)));
 }
@@ -191,7 +195,7 @@ fn insert_active_refreshes_only_participating_entries() {
     let mut rt = RoutingTable::new(self_id);
     let k = u8::try_from(K_BUCKET_SIZE).unwrap();
     let now = Instant::now();
-    let all = staked_in_bucket_100(&self_id, (1..=k).chain([50]));
+    let all = participating_in_bucket_100(&self_id, (1..=k).chain([50]));
     for salt in 1..=k {
         assert!(rt.insert_active(id_in_bucket(&self_id, 100, salt), &all, now));
     }
@@ -203,7 +207,7 @@ fn insert_active_refreshes_only_participating_entries() {
 
     // Salt 2 lapses and tries to refresh: refused, so it stays least recent
     // and the next newcomer evicts it.
-    let without_2 = staked_in_bucket_100(&self_id, (1..=k).chain([50]).filter(|s| *s != 2));
+    let without_2 = participating_in_bucket_100(&self_id, (1..=k).chain([50]).filter(|s| *s != 2));
     assert!(!rt.insert_active(id_in_bucket(&self_id, 100, 2), &without_2, now));
     assert!(rt.insert_active(id_in_bucket(&self_id, 100, 50), &without_2, now));
     assert!(!rt.contains(&id_in_bucket(&self_id, 100, 2)));
@@ -219,14 +223,14 @@ fn closest_active_skips_lapsed_entries() {
     for salt in 1..=5 {
         rt.insert(id_in_bucket(&self_id, 100, salt));
     }
-    let stakers = staked_in_bucket_100(&self_id, [2, 4, 5]);
+    let participants = participating_in_bucket_100(&self_id, [2, 4, 5]);
     let target = id_in_bucket(&self_id, 100, 1);
 
-    let closest = rt.closest_active(target.as_bytes(), 2, &stakers);
+    let closest = rt.closest_active(target.as_bytes(), 2, &participants);
     assert_eq!(closest.len(), 2);
-    assert!(closest.iter().all(|p| stakers.is_active(p)));
+    assert!(closest.iter().all(|p| participants.is_active(p)));
     assert_eq!(
-        rt.closest_active_unbounded(target.as_bytes(), 10, &stakers)
+        rt.closest_active_unbounded(target.as_bytes(), 10, &participants)
             .len(),
         3
     );

@@ -263,7 +263,7 @@ fn node_up() -> NodeSection {
                 refresh_interval_s: 300,
                 last_refresh_us: Some(1_793_000_500_000_000),
             },
-            known_stakers: 9,
+            known_participants: 9,
             record_store: RecordStoreHealth {
                 records: 1_204,
                 capacity: 65_536,

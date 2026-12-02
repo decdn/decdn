@@ -20,7 +20,7 @@ Organized by adversary capability. Each tier subsumes the tier below it.
 | Tier | Adversary | Capabilities | Real-World Examples |
 |------|-----------|-------------|---------------------|
 | T1 | Passive network observer | Observes QUIC connection metadata (IP pairs, timing, volume), on-chain transactions and events | ISP, nation-state passive surveillance, blockchain analytics firm |
-| T2 | Active protocol participant | All of T1 plus: operates staked nodes, sends discovery opens, opens payment pools, observes discovery answers | Competing CDN, curious node operator, researcher |
+| T2 | Active protocol participant | All of T1 plus: operates participating nodes, sends discovery opens, opens payment pools, observes discovery answers | Competing CDN, curious node operator, researcher |
 | T3 | Infrastructure operator | All of T2 plus: operates an RPC endpoint or iroh relay | RPC provider (Alchemy, Infura), relay operator |
 | T4 | Compromised endpoint | Has memory or disk access to a specific client or node | Device theft, malware, law enforcement with warrant |
 
@@ -31,7 +31,7 @@ Each row is a discrete data exposure. **ID** back-references the analysis and di
 | ID | Surface | Data Exposed | Min. Tier | Source ADR |
 |----|---------|-------------|-----------|------------|
 | P-02 | On-chain payment pools | Pool IDs, owner Ethereum address, signer and provider addresses (revealed at redemption), deposit amounts, redemption events | T1 | [003](003-payments.md#adr-003-payment-model) |
-| P-03 | On-chain staking registry | `nodeId`, `ethAddress`, `multiaddrs`, `regionHint`, registration timestamps | T1 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [architecture.md](architecture.md#architecture-overview) |
+| P-03 | On-chain operator registry | `nodeId`, `ethAddress`, `multiaddrs`, `regionHint`, registration timestamps | T1 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [architecture.md](architecture.md#architecture-overview) |
 | P-04 | ALPN protocol identification | QUIC TLS ClientHello reveals which ALPN is negotiated (`cdn/client/v1`, `cdn/dht/v1`) | T1 | [005](005-protocol.md#adr-005-wire-protocol) |
 | P-07 | Node earnings inference | Redemption and pool-close amounts are on-chain; node revenue is computable | T1 | [003](003-payments.md#adr-003-payment-model) |
 | P-08 | BLAKE3 hash as global identifier | Same content always produces the same hash; repeated requests for a hash are correlatable | T1 | [002](002-content-addressing.md#adr-002-content-addressing) |
@@ -60,7 +60,7 @@ BLAKE3 hashes are deterministic global identifiers; repeated requests are correl
 
 ##### Payment and identity linkability (P-02, P-03, P-07)
 
-On-chain data links a pool owner to the provider addresses it pays, revealed at redemption; settlement amounts make node revenue computable; `CapacityBond` publishes node identity and network location. Inherent to the accountability model — staking and settlement require on-chain identities and state. Acceptable for the PoC (testnet, no real economic value).
+On-chain data links a pool owner to the provider addresses it pays, revealed at redemption; settlement amounts make node revenue computable; `CapacityBond` publishes node identity and network location. Inherent to the accountability model — participation and settlement require on-chain identities and state. Acceptable for the PoC (testnet, no real economic value).
 
 ##### Settlement volume leakage (P-22)
 
@@ -119,7 +119,7 @@ PoC stores the iroh secret key unencrypted at `~/.decdn/iroh_key` ([ADR 012](012
 | ID | Surface | Disposition | Rationale | Milestone |
 |----|---------|-------------|-----------|-----------|
 | P-02 | On-chain payment pools | Accept | Required for settlement | — |
-| P-03 | On-chain staking registry | Accept | Required for node accountability and discovery | — |
+| P-03 | On-chain operator registry | Accept | Required for node accountability and discovery | — |
 | P-04 | ALPN protocol identification | Accept | Standard QUIC behavior; protocols are not secret | — |
 | P-07 | Node earnings inference | Accept | Inherent to on-chain settlement; no mitigation without breaking dispute model | — |
 | P-08 | BLAKE3 global identifier | Accept | Fundamental to content-addressed delivery; no alternative without breaking the architecture | — |

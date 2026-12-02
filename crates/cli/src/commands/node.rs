@@ -1358,7 +1358,7 @@ fn write_status(
         "operator_address={}",
         s.operator_address.as_deref().unwrap_or("(unknown)")
     )?;
-    writeln!(w, "known_stakers={}", s.known_stakers)?;
+    writeln!(w, "known_participants={}", s.known_participants)?;
     let last_refresh = match s.routing.last_refresh_us {
         // No bucket-refresh pass has completed yet (node up < one interval).
         None => "never".to_string(),

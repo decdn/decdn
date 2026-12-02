@@ -528,8 +528,8 @@ async fn open_on_warm(
 /// The request carries `ctx`'s pool, binding and capability like any open,
 /// and asks for `span` (`(byte_offset, byte_len)`, a `byte_len` of `0` to the
 /// end). It is the same request a pull sends. A node that misses the blob runs
-/// its miss path before it answers only for a requester that is not an active
-/// staker, and fills only after the first voucher.
+/// its miss path before it answers only for a requester that is not a
+/// participating operator, and fills only after the first voucher.
 ///
 /// The RTT is the estimate of the path the connection sends on as the answer
 /// arrives, direct or relayed: the answer counts at once. It is the

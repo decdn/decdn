@@ -35,7 +35,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::admin;
-use crate::dht::{DhtRateLimiter, RecordStore, RecordStoreConfig, StakerSet};
+use crate::dht::{DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfig};
 use crate::dispatch::ConnectionLimiter;
 use crate::handlers::client::{ClientHandler, ClientProtocol, MAX_CLIENT_STREAMS};
 use crate::handlers::dht::DhtHandler;
@@ -850,10 +850,10 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     receipt_poll_interval: Duration,
     stream_domain: alloy::dyn_abi::Eip712Domain,
     bind_domain: alloy::dyn_abi::Eip712Domain,
-    staker_set: Arc<dyn StakerSet>,
+    participating_set: Arc<dyn ParticipatingSet>,
     /// Stops the governance chain's refresh loops: registry, origin seats and
     /// blacklist. Cancelled once, late in shutdown (after
-    /// `router.shutdown`), because the registry's staker set gates DHT
+    /// `router.shutdown`), because the registry's participating set gates DHT
     /// admission through drain.
     chain_sync_stop: CancellationToken,
     /// The refresh loop tasks.
@@ -945,7 +945,7 @@ async fn build_chain_and_handlers(
     reload_state: &RuntimeReloadState,
     infra: &Infra,
 ) -> anyhow::Result<ChainHandlers<impl Provider + Clone + 'static>> {
-    // Chain-backed active-staker set. Bootstrap failure is fatal on a
+    // Chain-backed participating set. Bootstrap failure is fatal on a
     // deterministic fault or once its retries are exhausted (see the boot
     // budget below): an
     // empty set silently rejects every inbound `Store`, and once the
@@ -1032,7 +1032,7 @@ async fn build_chain_and_handlers(
     )
     .await
     .with_context(|| format!("OperatorRegistry bootstrap at {operator_registry_addr}"))?;
-    let staker_set: Arc<dyn StakerSet> = registry.staker_set;
+    let participating_set: Arc<dyn ParticipatingSet> = registry.participating_set;
     let registry_regions = Arc::clone(&registry.regions);
     // The shared `operator address → NodeId` reverse projection (#1110), kept
     // current by the same registry snapshot. The `ChainOriginDirectory` resolves
@@ -1061,13 +1061,13 @@ async fn build_chain_and_handlers(
         &cfg.network,
         &registry.dial_addrs.get(&own_id).unwrap_or_default(),
     );
-    // The registry refresh MUST stay live through drain (its staker set gates
+    // The registry refresh MUST stay live through drain (its participating set gates
     // DHT admission), which forces the shared stop to the LATE point in
     // shutdown.
     chain_sync_tasks.push(registry.refresh);
 
     // NodeId → registered operator address resolver for node-to-node pulls (#831),
-    // produced by the same OperatorRegistry bootstrap as the staker set above and
+    // produced by the same OperatorRegistry bootstrap as the participating set above and
     // `Some` exactly when pull-through is enabled. Held to provision the
     // `NodeOrigin` below.
     let node_address_resolver: Option<Arc<dyn crate::dht::NodeAddressResolver>> =
@@ -1168,7 +1168,7 @@ async fn build_chain_and_handlers(
         Arc::clone(&dht_rate_limiter),
         Arc::clone(&infra.limiter),
         Arc::clone(&infra.node_metrics),
-        Arc::clone(&staker_set),
+        Arc::clone(&participating_set),
         attestation_verifier,
         Arc::clone(&record_store),
     ));
@@ -1419,7 +1419,7 @@ async fn build_chain_and_handlers(
     let client_handler = Arc::new(ClientHandler::new(client_deps)?);
 
     // On-chain seller-settlement service (#327). A wallet-filled provider
-    // (the staker-set provider above is read-only) signs the `redeemMany`
+    // (the participating-set provider above is read-only) signs the `redeemMany`
     // transactions with the same eth keystore signer. The bootstrap
     // self-checks the contract via `usdc()`; the service re-reads every pool
     // with a live lane so the serve path reads pool solvency in-memory, and
@@ -1501,14 +1501,14 @@ async fn build_chain_and_handlers(
         chain_sync_tasks.into_iter().map(tokio::spawn).collect();
 
     // Bootstrap (ADR 022 §Bootstrap): seed the routing table from the
-    // active-staker set + parallel `FindNode(self.node_id)` against a
+    // participating set + parallel `FindNode(self.node_id)` against a
     // fan-out of seeds. Best-effort — failures here log but don't
     // abort startup.
     let bootstrap_outcome = crate::dht::bootstrap::bootstrap(
         &infra.dht_conns,
         infra.secret_key.public(),
         &dht_routing,
-        &staker_set,
+        &participating_set,
     )
     .await;
     tracing::info!(
@@ -1534,7 +1534,7 @@ async fn build_chain_and_handlers(
         receipt_poll_interval,
         stream_domain,
         bind_domain,
-        staker_set,
+        participating_set,
         chain_sync_stop,
         chain_sync_tasks,
         node_address_resolver,
@@ -1870,7 +1870,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         infra.dht_conns.clone(),
         infra.secret_key.public(),
         Arc::clone(&ch.dht_routing),
-        Arc::clone(&ch.staker_set),
+        Arc::clone(&ch.participating_set),
         Arc::clone(&republish_scheduler),
         infra.cache.clone(),
         Arc::clone(&ch.attestations),
@@ -1962,7 +1962,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         infra.dht_conns.clone(),
         infra.secret_key.public(),
         Arc::clone(&ch.dht_routing),
-        Arc::clone(&ch.staker_set),
+        Arc::clone(&ch.participating_set),
         bucket_refresh_stop_rx,
         crate::dht::bucket_refresh::BUCKET_REFRESH_TICK,
         Arc::clone(&bucket_refresh_clock),
@@ -2103,7 +2103,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     let dht_routing_c = Arc::clone(&ch.dht_routing);
     let dht_conns_c = infra.dht_conns.clone();
     let pull_conns_c = infra.pull_conns.clone();
-    let staker_set_c = Arc::clone(&ch.staker_set);
+    let participating_set_c = Arc::clone(&ch.participating_set);
     let attestations_c = Arc::clone(&ch.attestations);
     let origin_directory_c = Arc::clone(&ch.origin_directory);
     let local_reputation_c = Arc::clone(&local_reputation);
@@ -2165,7 +2165,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
                     connections: pull_conns_c,
                     dht_connections: dht_conns_c,
                     routing_table: dht_routing_c,
-                    staker_set: staker_set_c,
+                    participating_set: participating_set_c,
                     attestations: attestations_c,
                     // FIND_VALUE directory reads: the last-resort fallback when
                     // the DHT returns no providers, and the supplement when a
@@ -2255,7 +2255,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // are clones of state the DHT tasks already share — read-only here.
         .with_dht(admin::DhtStatusHandles {
             routing: Arc::clone(&ch.dht_routing),
-            staker_set: Arc::clone(&ch.staker_set),
+            participating_set: Arc::clone(&ch.participating_set),
             record_store: Arc::clone(&ch.record_store),
             republish: Arc::clone(&republish_scheduler),
             refresh_clock: Arc::clone(&bucket_refresh_clock),
@@ -2311,7 +2311,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // gate reads, so `decdn node health` cannot report a node as servable
         // while `serve_stream` is refusing it — and an operator who has just run
         // `decdn setup` sees `registry_active` flip without a restart.
-        .with_staker_set(Arc::clone(&ch.staker_set));
+        .with_participating_set(Arc::clone(&ch.participating_set));
         tasks.spawn(async move {
             if let Err(err) = admin::serve(listener, state, rx).await {
                 tracing::error!(error = %err, "admin server exited with error");
@@ -2520,7 +2520,7 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     rpc_watchdog: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
     /// Stops the governance-chain refresh loops (registry, origin seats,
     /// blacklist). Cancelled once, late (after `router.shutdown`), because the
-    /// registry's staker set gates DHT admission through drain — see the cancel
+    /// registry's participating set gates DHT admission through drain — see the cancel
     /// site in [`shutdown`].
     chain_sync_stop: CancellationToken,
     /// The refresh loop tasks, awaited after [`Self::chain_sync_stop`] fires.
@@ -2706,7 +2706,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     // then closes the endpoint. Bounded, so every step below still runs.
     close_router(&router, SHUTDOWN_DEADLINE).await;
     // The governance-chain refresh loops stop here, once, after
-    // `router.shutdown` deliberately: the registry's cached active-staker set
+    // `router.shutdown` deliberately: the registry's cached participating set
     // gates DHT `Store` admission, so freezing it before the drain would miss
     // a membership change for exactly the requests still in flight. The loops
     // end at their next await once cancelled.

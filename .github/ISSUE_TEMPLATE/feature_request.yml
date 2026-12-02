@@ -13,7 +13,7 @@ body:
         - cli (decdn binary)
         - client (decdn-client SDK)
         - cache (engine, origin pull-through, GC)
-        - payments (pools, vouchers, redeem, staking)
+        - payments (pools, vouchers, redeem, deposits)
         - contracts (Solidity)
         - sponsor (decdn sponsor capability signer)
         - protocol (wire format, ALPNs, discovery, probe)

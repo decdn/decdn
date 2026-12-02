@@ -80,7 +80,7 @@ use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use crate::dht::{
     CachedCandidate, CandidateCache, LookupConfig, NegativeCandidateCache, NodeAddressResolver,
-    OriginDirectory, StakerSet,
+    OriginDirectory, ParticipatingSet,
 };
 use crate::metrics::Metrics;
 use crate::selection::{
@@ -639,8 +639,8 @@ pub struct NodeOriginDeps {
     pub dht_connections: Connections,
     /// DHT routing table handle for `find_providers`.
     pub routing_table: Arc<Mutex<RoutingTable>>,
-    /// Active-staker set (lookup integrity filter).
-    pub staker_set: Arc<dyn StakerSet>,
+    /// Participating set (lookup integrity filter).
+    pub participating_set: Arc<dyn ParticipatingSet>,
     /// The origin attestations this node holds and the verifier the lookup
     /// checks providers with (ADR 022 § Origin Attestation). A pull leg keeps
     /// the attestation its upstream offers.
@@ -821,17 +821,18 @@ impl NodeOrigin {
         Arc::clone(&self.deps)
     }
 
-    /// Whether `requester` is an active staker: a node, not a client. The serve
+    /// Whether `requester` is a participating operator: a node, not a client. The serve
     /// path runs its network miss path only for a requester that is not one
     /// (ADR 005 § Discovery opens). A node that pulled for another node would
     /// chain proxies, and partial holders that pulled for each other would loop
     /// (#2224). Serving from this node's own origin backend is not a miss
     /// path, so an origin still answers a node. `false` on an unprovisioned
-    /// origin, which knows no staker set and whose pull leg finds no candidate.
-    pub(crate) fn is_active_staker(&self, requester: [u8; 32]) -> bool {
-        self.deps
-            .get()
-            .is_some_and(|deps| deps.staker_set.is_active(&DhtNodeId::from_bytes(requester)))
+    /// origin, which knows no participating set and whose pull leg finds no candidate.
+    pub(crate) fn is_participating(&self, requester: [u8; 32]) -> bool {
+        self.deps.get().is_some_and(|deps| {
+            deps.participating_set
+                .is_active(&DhtNodeId::from_bytes(requester))
+        })
     }
 
     /// The buyer-side cap on bytes held for one blob
@@ -917,7 +918,7 @@ async fn discover(
     let lookup = crate::dht::find_providers(
         &deps.dht_connections,
         &deps.routing_table,
-        &deps.staker_set,
+        &deps.participating_set,
         deps.attestations.verifier(),
         &deps.negative_cache,
         deps.self_id,
@@ -1501,7 +1502,7 @@ async fn discovery_answer(
             hash_bytes,
             spec.namespace_id,
             span,
-            // This node is an active staker, so a peer that misses answers at
+            // This node participates, so a peer that misses answers at
             // once and starts no upstream work for it.
             OPEN_TIMEOUT,
         )
@@ -1533,7 +1534,7 @@ async fn discovery_answer(
 type Opened = (Candidate, Option<Box<decdn_client::OpenedStream>>);
 
 /// Open one provider for discovery: a voucher-less `cdn/client/v1` stream of
-/// `spec`. This node is an active staker, so the provider runs no miss path
+/// `spec`. This node participates, so the provider runs no miss path
 /// for it: it answers from its store or its own origin backend. Returns a
 /// ranked-ready [`Candidate`], with the open's stream when it served the span,
 /// iff the peer answers as a holder: a served answer, which proves the blob
@@ -1558,8 +1559,8 @@ type Opened = (Candidate, Option<Box<decdn_client::OpenedStream>>);
 /// does not route it to the buyer pool is dropped as
 /// [`OpenDrop::PoolNotAccepted`].
 // Straight-line open → classify → build; the tracing macros and the sequential
-// drop conditions inflate the cognitive-complexity metric past the threshold
-// (same inflation noted in `chain_staker_set`), and splitting the classification
+// drop conditions inflate the cognitive-complexity metric past the threshold,
+// and splitting the classification
 // further would obscure the flow rather than clarify it.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn open_candidate(
@@ -1569,7 +1570,7 @@ async fn open_candidate(
     spec: &OpenSpec,
 ) -> Result<Opened, OpenDrop> {
     let Ok(pk) = PublicKey::from_bytes(peer.as_bytes()) else {
-        // A staker-filtered routing entry should always decode; a failure
+        // A participation-filtered routing entry should always decode; a failure
         // implies upstream state corruption — skip rather than panic.
         return Err(OpenDrop::NoAddress);
     };
@@ -1791,18 +1792,19 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         }
         // ADR 001 §Candidate cache: "verify the selected node_id is still active in
         // the local registry cache" before opening `cdn/client/v1`. The cold path
-        // applies this inside `find_providers` (`filter_active_stakers`); the hit
+        // applies this inside `find_providers` (`filter_participating`); the hit
         // path bypasses `find_providers`, so re-apply it here. `addr_resolver` is
         // NOT this guard — the address binding survives a lapse (only
         // deregistration clears it), which would otherwise let a node that lapsed inside the
         // TTL win a paid pull the cold path denies (#1223).
         //
-        // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that is
-        // not a staker is skipped here and falls through to the cold path, where
-        // that unfiltered fallback re-serves it — such directories get correctness,
-        // not hit acceleration. Production directories are chain-backed and
-        // staker-filtered, so their origins are stakers and this check is complete.
-        if !deps.staker_set.is_active(&provider.node_id) {
+        // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that
+        // does not participate is skipped here and falls through to the cold path,
+        // where that unfiltered fallback re-serves it — such directories get
+        // correctness, not hit acceleration. Production directories are chain-backed
+        // and participation-filtered, so their origins participate and this check is
+        // complete.
+        if !deps.participating_set.is_active(&provider.node_id) {
             continue;
         }
         let Ok(pk) = PublicKey::from_bytes(provider.node_id.as_bytes()) else {

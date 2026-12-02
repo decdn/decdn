@@ -16,7 +16,7 @@
 //!
 //! ADR 022 restricts the routing pool to participating operators. Every production
 //! write goes through [`RoutingTable::insert_active`], which refuses a peer
-//! the staker set does not hold. Every `closer_nodes` answer, lookup seed and
+//! the participating set does not hold. Every `closer_nodes` answer, lookup seed and
 //! publish fan-out goes through [`RoutingTable::closest_active`] or
 //! [`RoutingTable::closest_active_unbounded`], and bucket refresh asks a
 //! bucket's most-recently-seen participating entry, so an entry that has lapsed
@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use decdn_protocol::MAX_CLOSER_NODES;
 pub use decdn_protocol::NodeId;
 
-use super::StakerSet;
+use super::ParticipatingSet;
 
 /// How long this node's lookups skip a peer after a dial of it timed out. Long
 /// enough that a dead participating peer costs about one dial budget per node per
@@ -208,15 +208,20 @@ impl RoutingTable {
         self.insert_evicting(peer, 0)
     }
 
-    /// Insert `peer` if `stakers` holds it as a participating operator, as
+    /// Insert `peer` if `participants` holds it as a participating operator, as
     /// [`Self::insert`] does; refuse it otherwise and return `false`.
     ///
-    /// On bucket overflow, evict the least-recently-seen entry that `stakers`
+    /// On bucket overflow, evict the least-recently-seen entry that `participants`
     /// no longer holds or whose dial is cooling at `now`, and otherwise the
     /// least-recently-seen entry. Every production write uses this method; see
     /// the module docs.
-    pub fn insert_active(&mut self, peer: NodeId, stakers: &dyn StakerSet, now: Instant) -> bool {
-        if !stakers.is_active(&peer) {
+    pub fn insert_active(
+        &mut self,
+        peer: NodeId,
+        participants: &dyn ParticipatingSet,
+        now: Instant,
+    ) -> bool {
+        if !participants.is_active(&peer) {
             return false;
         }
         let victim = self
@@ -224,7 +229,7 @@ impl RoutingTable {
             .and_then(|bucket| {
                 bucket
                     .iter()
-                    .position(|p| !stakers.is_active(p) || self.is_cooling(p, now))
+                    .position(|p| !participants.is_active(p) || self.is_cooling(p, now))
             })
             .unwrap_or(0);
         self.insert_evicting(peer, victim)
@@ -290,7 +295,7 @@ impl RoutingTable {
     /// skip `peer` until `now + DIAL_FAILURE_COOLDOWN`. The peer need not be
     /// in a bucket: a lookup also dials peers that a `closer_nodes` answer
     /// named, and a referral to a dead peer is worth skipping too. The map
-    /// stays bounded because every dialed peer is an active staker and a
+    /// stays bounded because every dialed peer is a participating operator and a
     /// lapsed entry is swept on the next read. Returns `false` only for this
     /// node's own id. A second timeout inside the window extends the skip
     /// from its own `now`.
@@ -333,7 +338,7 @@ impl RoutingTable {
             .is_some_and(|b| b.iter().any(|p| p == peer))
     }
 
-    /// [`Self::closest_active`] with no staker filter: up to `n` peers of any
+    /// [`Self::closest_active`] with no participation filter: up to `n` peers of any
     /// standing, closest to `target` first, capped at [`K_BUCKET_SIZE`].
     #[cfg(test)]
     #[must_use]
@@ -341,14 +346,14 @@ impl RoutingTable {
         self.closest_unbounded(target, n.min(K_BUCKET_SIZE))
     }
 
-    /// [`Self::closest_active_unbounded`] with no staker filter.
+    /// [`Self::closest_active_unbounded`] with no participation filter.
     #[cfg(test)]
     #[must_use]
     pub fn closest_unbounded(&self, target: &[u8; NODE_ID_LEN], n: usize) -> Vec<NodeId> {
         self.closest_where(target, n, |_| true)
     }
 
-    /// Return up to `n` peers that `stakers` holds as participating
+    /// Return up to `n` peers that `participants` holds as participating
     /// operators, sorted by XOR distance to `target` (closest first). Serves
     /// the wire `closer_nodes` answers.
     ///
@@ -366,9 +371,9 @@ impl RoutingTable {
         &self,
         target: &[u8; NODE_ID_LEN],
         n: usize,
-        stakers: &dyn StakerSet,
+        participants: &dyn ParticipatingSet,
     ) -> Vec<NodeId> {
-        self.closest_active_unbounded(target, n.min(K_BUCKET_SIZE), stakers)
+        self.closest_active_unbounded(target, n.min(K_BUCKET_SIZE), participants)
     }
 
     /// Like [`Self::closest_active`] but without the wire-cap clamp at
@@ -387,9 +392,9 @@ impl RoutingTable {
         &self,
         target: &[u8; NODE_ID_LEN],
         n: usize,
-        stakers: &dyn StakerSet,
+        participants: &dyn ParticipatingSet,
     ) -> Vec<NodeId> {
-        self.closest_where(target, n, |p| stakers.is_active(p))
+        self.closest_where(target, n, |p| participants.is_active(p))
     }
 
     /// Up to `n` entries that `keep` accepts, closest to `target` first.

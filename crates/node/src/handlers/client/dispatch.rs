@@ -331,7 +331,7 @@ impl ClientHandler {
     /// first proof ([`super::admission`]): a hit, a partial that covers the
     /// span, the node's own origin with a proven size, and a miss that answers
     /// with its upstream's proven size. A miss runs the network miss path only
-    /// for a requester that is not an active staker; any other miss answers
+    /// for a requester that is not a participating operator; any other miss answers
     /// `NotFound` at once. The stream holds its blob against capacity eviction
     /// (`InUse`) from admission to its end.
     #[allow(
@@ -729,7 +729,7 @@ impl ClientHandler {
         } else {
             // The miss sibling of the two hit counters above, on the same
             // pre-shed footing: the gate cannot satisfy this request from held
-            // bytes. It records that classification only: the staker rule and
+            // bytes. It records that classification only: the participating-requester rule and
             // admission can each end the request before any fill runs.
             self.metrics.serve_cache_miss();
             request_class = RequestClass::CacheMiss;
@@ -836,9 +836,9 @@ impl ClientHandler {
             }
 
             // The network miss path (ADR 005 § Discovery opens) runs only for a
-            // requester that is not an active staker: a node that pulls for
-            // another node would chain proxies and close pull loops among
-            // partial holders. A staker, a latency probe, and any requester of a
+            // requester that is not a participating operator: a node that pulls
+            // for another node would chain proxies and close pull loops among
+            // partial holders. A participating operator, a latency probe, and any requester of a
             // node with no pull-through wired get a refusal at once, with no
             // pool, chain or upstream work: `NotFound`, or `InternalError` when
             // the own-origin probe above hit a fault (#1129). The refusal
@@ -850,8 +850,8 @@ impl ClientHandler {
                 Some(_) if req.hash == decdn_protocol::LATENCY_PROBE_HASH => {
                     Err(MissPath::LatencyProbe)
                 }
-                Some(origin) if origin.is_active_staker(client_node_id.0) => {
-                    Err(MissPath::StakerRequester)
+                Some(origin) if origin.is_participating(client_node_id.0) => {
+                    Err(MissPath::ParticipatingRequester)
                 }
                 Some(origin) => Ok(origin),
             };

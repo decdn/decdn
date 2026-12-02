@@ -264,7 +264,7 @@ const HEALTH: Keys<HealthResponse> = {
 const NODE_STATUS: Keys<StatusResponse> = {
   node_id: true,
   routing: true,
-  known_stakers: true,
+  known_participants: true,
   record_store: true,
   republish: true,
   chain_deny_tags: true,

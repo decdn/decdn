@@ -1409,7 +1409,7 @@ fn entry_done_line(
 /// Why a pull ended with no entries to fetch — picks the message
 /// [`report_nothing_to_fetch`] prints, so the operator learns the actual cause
 /// (an empty bundle, globs that matched nothing, or a fully deselected list)
-/// rather than mistaking one for another.
+/// rather than confusing one with another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NothingReason {
     /// The bundle manifest itself is empty.

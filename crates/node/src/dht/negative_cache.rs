@@ -201,7 +201,7 @@ impl NegativeCandidateCache {
     }
 
     /// Poison-tolerant lock acquisition. Matches the in-repo pattern
-    /// already established for the chain-backed staker set's
+    /// already established for the chain-backed participating set's
     /// `RwLock` and `decdn-cache`'s GC sweeps: a poisoned mutex
     /// means *something panicked while holding the lock*, but our
     /// writers never panic, so the inner state is structurally

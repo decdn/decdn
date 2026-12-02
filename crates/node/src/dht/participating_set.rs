@@ -1,13 +1,13 @@
-//! Active-staker set abstraction (ADR 022 §STORE Flow, §FIND\_VALUE Flow).
+//! Participating-set abstraction (ADR 022 §STORE Flow, §FIND\_VALUE Flow).
 //!
-//! The DHT handler consults the staker set on every `Store` admission
-//! (reject records from non-staked publishers per ADR 022 §STORE Flow
+//! The DHT handler consults the participating set on every `Store` admission
+//! (reject records from publishers outside the set per ADR 022 §STORE Flow
 //! line 140) and the requester-side iterative lookup consults it on
-//! every response (ADR 022 §Lookup integrity step 2 — drop non-staked
+//! every response (ADR 022 §Lookup integrity step 2 — drop non-participating
 //! `NodeId`s from `providers` and `closer_nodes`). This module owns the
 //! trait + an in-memory implementation suitable for tests / the no-op
-//! runtime default; the chain-backed `ChainStakerSet` lives next to it
-//! in [`super::chain_staker_set`] and is wired by the runtime once the
+//! runtime default; the chain-backed `ChainParticipatingSet` lives next to it
+//! in [`super::chain_participating_set`] and is wired by the runtime once the
 //! alloy `Provider` is available.
 
 #[cfg(any(test, feature = "test-support"))]
@@ -15,10 +15,10 @@ use std::collections::HashSet;
 
 use crate::dht::routing::NodeId;
 
-/// Read-only view of the cached active-staker set.
+/// Read-only view of the cached participating set.
 ///
 /// Implementations MUST be cheap to clone (typically `Arc<inner>`); the
-/// handler holds a long-lived `Arc<dyn StakerSet>` and every admitted
+/// handler holds a long-lived `Arc<dyn ParticipatingSet>` and every admitted
 /// `Store` / responded-`FindValue` request consults it on the hot path.
 ///
 /// `is_active` is the only call the handler makes per request.
@@ -28,11 +28,11 @@ use crate::dht::routing::NodeId;
 /// There is deliberately no change-subscription seam. Consumers read the
 /// cached set directly; add a subscription only alongside the code that
 /// needs it.
-pub trait StakerSet: Send + Sync + std::fmt::Debug {
-    /// Whether `node_id` is in the active-staker set.
+pub trait ParticipatingSet: Send + Sync + std::fmt::Debug {
+    /// Whether `node_id` is in the participating set.
     fn is_active(&self, node_id: &NodeId) -> bool;
 
-    /// Snapshot of the active-staker set. Order is unspecified; the caller
+    /// Snapshot of the participating set. Order is unspecified; the caller
     /// MUST randomize before any selection step that an attacker could
     /// influence (e.g. bootstrap target picking).
     fn active_nodes(&self) -> Vec<NodeId>;
@@ -50,26 +50,26 @@ pub trait StakerSet: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// In-memory [`StakerSet`] over a fixed `NodeId` set: a test double.
+/// In-memory [`ParticipatingSet`] over a fixed `NodeId` set: a test double.
 ///
-/// The runtime wires the chain-backed `ChainStakerSet` (reads
+/// The runtime wires the chain-backed `ChainParticipatingSet` (reads
 /// `OperatorRegistry.getRegisteredNodes()` at startup, then again on each registry
 /// refresh) — see `operator_registry::bootstrap`.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
-pub struct ConfigStakerSet {
+pub struct ConfigParticipatingSet {
     active: HashSet<NodeId>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl ConfigStakerSet {
+impl ConfigParticipatingSet {
     /// Build from a known `NodeId` set.
     #[must_use]
     pub const fn new(active: HashSet<NodeId>) -> Self {
         Self { active }
     }
 
-    /// Empty set. An empty staker set rejects every `Store`.
+    /// Empty set. An empty participating set rejects every `Store`.
     #[must_use]
     pub fn empty() -> Self {
         Self::new(HashSet::new())
@@ -77,7 +77,7 @@ impl ConfigStakerSet {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-impl StakerSet for ConfigStakerSet {
+impl ParticipatingSet for ConfigParticipatingSet {
     fn is_active(&self, node_id: &NodeId) -> bool {
         self.active.contains(node_id)
     }
@@ -100,14 +100,14 @@ impl StakerSet for ConfigStakerSet {
 )]
 mod tests;
 
-/// A staker set that holds every id, for unit tests that read the whole
-/// routing table.
+/// A participating set that holds every id, for unit tests that read the
+/// whole routing table.
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct AllStaked;
+pub(crate) struct AllParticipating;
 
 #[cfg(test)]
-impl StakerSet for AllStaked {
+impl ParticipatingSet for AllParticipating {
     fn is_active(&self, _: &NodeId) -> bool {
         true
     }

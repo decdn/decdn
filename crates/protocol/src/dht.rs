@@ -486,7 +486,7 @@ pub fn parse_store_request_ext(remainder: &[u8]) -> Result<StoreRequestExt, post
 ///
 /// `accepted == false` means the record was rejected — most commonly the
 /// holder is over per-publisher quota or is not in the receiver's cached
-/// active-staker set (ADR 022 §Content Records and TTL, §STORE Flow).
+/// participating set (ADR 022 §Content Records and TTL, §STORE Flow).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreAck {
     /// Echoes the published hash.

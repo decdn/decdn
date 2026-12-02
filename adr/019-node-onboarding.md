@@ -5,7 +5,7 @@
 
 ## Context
 
-Existing ADRs specify individual node-lifecycle components in isolation — staking in [ADR 026](026-tokenomics.md#adr-026-tokenomics), on-chain registration in [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), NodeId bindings and payment pools in [ADR 003](003-payments.md#adr-003-payment-model), notice-list sync in [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), contract deployment order in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model). No single document describes the complete ordered procedure from "operator has a server" to "actively accepting paid delivery requests."
+Existing ADRs specify individual node-lifecycle components in isolation — the TOKEN deposit in [ADR 026](026-tokenomics.md#adr-026-tokenomics), on-chain registration in [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), NodeId bindings and payment pools in [ADR 003](003-payments.md#adr-003-payment-model), notice-list sync in [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), contract deployment order in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model). No single document describes the complete ordered procedure from "operator has a server" to "actively accepting paid delivery requests."
 
 This blocks PoC testnet participation: operators have no canonical reference, and missing or mis-ordered steps produce silent protocol failures (stream timestamps rejected because the clock is unsynchronized; connections refused because the notice lists were not fetched). This ADR defines the authoritative onboarding flow.
 
@@ -48,7 +48,7 @@ Before any on-chain or protocol activity:
 6. **Configure origin backend (optional).** If the node will act as an origin-backed
    node (serving specific content from S3/R2/B2/NFS/local disk), configure backend
    credentials and content set before proceeding. Cache-only serving is permissionless
-   at the protocol layer — any staked node may serve cached blobs and pass them on for
+   at the protocol layer — any participating node may serve cached blobs and pass them on for
    payment, while it holds a live origin attestation for each blob. An origin node
    serves its own backend content only while its operator holds an origin seat, or while it holds a live
    attestation for the hash from another origin. To be recognised as an *authorized origin* for a registered namespace, the

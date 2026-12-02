@@ -393,14 +393,14 @@ async fn run_journey() -> anyhow::Result<()> {
         answer.rate_per_mb > 0,
         "a signed quote must carry a real rate: {answer:?}"
     );
-    // Registry view (Step 3.3): the node counts itself among the active stakers
-    // it will admit DHT records from. Blacklist sync (Step 3.2) needs no
+    // Registry view (Step 3.3): the node counts itself among the participating
+    // operators it will admit DHT records from. Blacklist sync (Step 3.2) needs no
     // separate assertion — the router is gated on the initial enumeration, so a
     // daemon answering QUIC at all has completed it.
     let status = admin.status().await.context("admin status")?;
     assert!(
-        status.known_stakers >= 1,
-        "the node must see at least itself in the active-staker set: {status:?}"
+        status.known_participants >= 1,
+        "the node must see at least itself in the participating set: {status:?}"
     );
     // The operator wallet the node runs under is legible from `status` — the
     // first-party answer, without grepping the daemon log for it.

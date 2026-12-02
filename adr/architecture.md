@@ -100,7 +100,7 @@ The governance model that sets the parameters earlier chapters consume, and the 
 
 ### Chapter 7 — Operations
 
-The operator-facing onboarding flow that takes a bare server through staking, registration, and accepting paid delivery, the node-local cache policy that governs what an onboarded node keeps on disk, and the node-local economics gate that decides when relaying a cache miss is worth it.
+The operator-facing onboarding flow that takes a bare server through the TOKEN deposit, registration, and accepting paid delivery, the node-local cache policy that governs what an onboarded node keeps on disk, and the node-local economics gate that decides when relaying a cache miss is worth it.
 
 1. [ADR 019 — Node Onboarding and Bootstrapping Flow](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow)
 2. [ADR 040 — Pluggable Cache Admission and Eviction Policies](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)
@@ -181,7 +181,7 @@ Two things shape how a defense reads in its home ADR. First: most defenses are *
 | Voucher withholding | Self-enforcing per-stream credit: the node sends a frame only against payment already on the stream, so its unpaid exposure is zero; a payer's pay-ahead is capped by its own window | [ADR 003 § Voucher withholding](003-payments.md#voucher-withholding) |
 | Pool oversubscription | Contract pays `min(desired, capRoom, remaining)`; refundable floor `M` (protocol) | [ADR 003 § Pool oversubscription](003-payments.md#pool-oversubscription-one-deposit-backs-many-nodes) |
 | Owner reclaims before a node redeems | Grace window + periodic redeem sweep capped well inside it (protocol + node policy) | [ADR 003 § Owner reclaims before a node redeems](003-payments.md#owner-reclaims-before-a-node-redeems) |
-| Discovery-open load / resource exhaustion | Layered per-peer + global token bucket; no miss path for an active staker; no pin, fill or chain read before the first voucher, a 2 s first-voucher deadline and a short idle close for a connection with no voucher (node policy) | [ADR 003 § Discovery-open load](003-payments.md#discovery-open-load) |
+| Discovery-open load / resource exhaustion | Layered per-peer + global token bucket; no miss path for a participating operator; no pin, fill or chain read before the first voucher, a 2 s first-voucher deadline and a short idle close for a connection with no voucher (node policy) | [ADR 003 § Discovery-open load](003-payments.md#discovery-open-load) |
 | Unpaid request flood (signatures, origin `.meta` header reads, chain reads) | Layered per-peer + global token bucket before the request is read; admission chain reads go out in batches, one call in flight per `PaymentPool`; a signer is read only for a requester that holds a lane or a verified capability, and a capability issuer joins the same batches with a bounded per-issuer cache (node policy) | [ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting) |
 
 **Malicious serving node** — wants payment without honest service, or to cheat pricing, region, or takedown.
@@ -238,7 +238,7 @@ The system relies on several infrastructure-level assumptions beyond the cryptog
 
 - **Payment-token behavior stability.** The payment token is native USDC, fixed per pool deployment as an immutable constructor argument. USDC is a standard ERC-20 (no fee-on-transfer, rebase, or transfer hooks). A Circle-side change to USDC semantics or an address/contract freeze is outside protocol control and is the accepted counterparty risk noted in [ADR 003](003-payments.md#adr-003-payment-model).
 
-- **iroh relay availability.** iroh relays are stateless servers that broker NAT traversal and relay encrypted traffic as a fallback when direct peer-to-peer connections fail (~10% of networking conditions). Relays are not CDN protocol participants — they cannot inspect, cache, or modify content (all traffic is end-to-end encrypted). The deCDN does not incentivize relay operators: paying relays per-byte would create a perverse incentive to prevent direct connections from forming. Production deployments should self-host dedicated relays as operational infrastructure, funded from protocol treasury or node staking fees — not as an incentivized network role. If direct-connection success rates drop below ~85%, investigate NAT traversal improvements before considering relay incentivization.
+- **iroh relay availability.** iroh relays are stateless servers that broker NAT traversal and relay encrypted traffic as a fallback when direct peer-to-peer connections fail (~10% of networking conditions). Relays are not CDN protocol participants — they cannot inspect, cache, or modify content (all traffic is end-to-end encrypted). The deCDN does not incentivize relay operators: paying relays per-byte would create a perverse incentive to prevent direct connections from forming. Production deployments should self-host dedicated relays as operational infrastructure, funded from protocol treasury or node participation fees — not as an incentivized network role. If direct-connection success rates drop below ~85%, investigate NAT traversal improvements before considering relay incentivization.
 
 ## Origin Backends
 

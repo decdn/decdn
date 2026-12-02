@@ -551,7 +551,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     .expect("anvil RPC never came up");
 
     // ---- 2. Identities. The node holds two keys: an iroh ed25519 key (its
-    // NodeId + the registration ownership proof) and an eth key (staking,
+    // NodeId + the registration ownership proof) and an eth key (deposit,
     // registration sender, and the redemption-tx signer). The `client` account is
     // the seller-path buyer that opens a pool and pays the node.
     let node_iroh_sk = fresh_key();
@@ -1566,7 +1566,7 @@ async fn deploy_mock_usdc<P: Provider>(provider: &P, contracts: &Path) -> anyhow
 
 /// Run `forge script DeployProtocol.s.sol` against the anvil RPC, broadcasting
 /// from the anvil dev deployer. `INITIAL_TOKEN_HOLDER` is the node so it holds
-/// the staking TOKEN directly.
+/// the participation TOKEN directly.
 ///
 /// `forge script --broadcast` fails transiently under runner CPU contention in
 /// two ways, both retried up to `DEPLOY_ATTEMPTS` times: a *stall* in receipt-wait

@@ -1,13 +1,13 @@
 //! One `OperatorRegistry` snapshot feeding five registry projections.
 //!
-//! [`ChainStakerSet`] (membership: `NodeId → active?`), [`ChainNodeAddressDirectory`]
+//! [`ChainParticipatingSet`] (membership: `NodeId → active?`), [`ChainNodeAddressDirectory`]
 //! (bindings: `NodeId → operator address`), the region map (`NodeId → regionHint`),
 //! the operator reverse map (`operator address → NodeId`), and the
 //! [`DialAddrDirectory`] (`NodeId → registry multiaddrs`, as iroh direct-dial
 //! addresses) all derive from one paginated `getRegisteredNodes` read at a
 //! pinned block, beside the per-node participation history
 //! ([`Participation`]). The node re-reads that snapshot every
-//! `REGISTRY_REFRESH_INTERVAL`, and early when the staker set or the
+//! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set or the
 //! attestation check meets a node or operator it does not hold, at most once
 //! per `UNKNOWN_NODE_REFRESH_GAP`. It reads no event log.
 //!
@@ -41,11 +41,11 @@
 //! epoch's burn). `bindings`, `regions`, the reverse map, the participation
 //! history and the dial-address directory are unfiltered: a lapsed operator
 //! or an origin does not participate but is still registered and payable,
-//! and participation is applied at read time via the shared `StakerSet`.
+//! and participation is applied at read time via the shared `ParticipatingSet`.
 //!
 //! # Fatality
 //!
-//! The boot snapshot is fatal: staker-set requires it. A transient RPC failure
+//! The boot snapshot is fatal: the participating set requires it. A transient RPC failure
 //! retries on the shared boot budget; a deterministic fault or an exhausted
 //! budget propagates. A failed re-read later keeps the previous projections
 //! (build-then-swap) and counts
@@ -71,13 +71,13 @@ use crate::chain_events::boot_retry::{BootFault, BootRetry};
 use crate::chain_events::refresh::{RefreshTrigger, run_refresh_loop};
 use crate::chain_events::snapshot::snapshot_block;
 use crate::chain_events::timed;
+use crate::dht::chain_participating_set::ChainParticipatingSet;
 use crate::dht::chain_projection::{with_read, with_write};
-use crate::dht::chain_staker_set::ChainStakerSet;
 use crate::dht::dial_addrs::DialAddrDirectory;
 use crate::dht::node_address::{ChainNodeAddressDirectory, NodeAddressResolver};
+use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
-use crate::dht::staker_set::StakerSet;
 use crate::metrics::Metrics;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::operator_registry::OperatorRegistry;
@@ -125,7 +125,7 @@ pub(crate) type RefreshTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// (#1231).
 pub struct RegistryHandles {
     /// The participating-operator set the DHT admits records from.
-    pub staker_set: Arc<dyn StakerSet>,
+    pub participating_set: Arc<dyn ParticipatingSet>,
     /// `NodeId` → dial address, present only where pull-through is on.
     pub node_addresses: Option<Arc<dyn NodeAddressResolver>>,
     /// `NodeId → regionHint`, as the canonical [`decdn_protocol::Region`] code;
@@ -143,12 +143,12 @@ pub struct RegistryHandles {
     /// `NodeId → participation history` for every registered node, always
     /// built. Node-side admission policy reads it; the protocol sets no wait.
     pub participation: Arc<RwLock<HashMap<NodeId, Participation>>>,
-    /// Asks the refresh loop for an early re-read, rate limited like a staker
-    /// set miss. The attestation check pulls it when a seated signer has no
+    /// Asks the refresh loop for an early re-read, rate limited like a
+    /// participating-set miss. The attestation check pulls it when a seated signer has no
     /// binding.
     pub(crate) unknown_operator: RefreshTrigger,
     /// The refresh loop and the epoch watch. The runtime stops them after
-    /// `router.shutdown`, because the staker set gates DHT admission during
+    /// `router.shutdown`, because the participating set gates DHT admission during
     /// drain.
     pub(crate) refresh: RefreshTask,
 }
@@ -440,8 +440,8 @@ impl<R: RegistryChainReads> RegistrySync<R> {
         } = snap;
         let active_len = active.len();
         let binding_len = bindings.len();
-        with_write(&self.active, "chain staker set", |set| *set = active);
-        self.metrics.staker_set_active_count(active_len);
+        with_write(&self.active, "chain participating set", |set| *set = active);
+        self.metrics.participating_set_count(active_len);
         with_write(&self.participation, "chain participation map", |m| {
             *m = participation;
         });
@@ -474,8 +474,8 @@ impl<R: RegistryChainReads> RegistrySync<R> {
     }
 
     /// Re-read the snapshot and swap it in. Build-then-swap: a failed read
-    /// leaves the previous projections intact, because an empty staker set
-    /// would make the node treat every peer as unstaked. The read pins the
+    /// leaves the previous projections intact, because an empty participating set
+    /// would make the node treat every peer as non-participating. The read pins the
     /// lagged snapshot block, or the installed block when that is later, so a
     /// re-read never moves the projections back in chain time. A failure
     /// counts `decdn_operator_registry_resync_failures_total`; a success
@@ -541,7 +541,9 @@ impl<R: RegistryChainReads> RegistrySync<R> {
             self.metrics.operator_participating(false);
             return;
         };
-        let participating = with_read(&self.active, "chain staker set", |s| s.contains(&node));
+        let participating = with_read(&self.active, "chain participating set", |s| {
+            s.contains(&node)
+        });
         self.metrics.operator_participating(participating);
         let since = with_read(&self.participation, "chain participation map", |m| {
             m.get(&node).map_or(0, |p| p.since)
@@ -640,7 +642,7 @@ where
         // `page` and the parallel arrays are equal-length by construction (the
         // contract fills them in one loop). A divergence is an ABI/decoder
         // fault; the `zip` below would silently truncate and drop
-        // stakers/bindings, so fail loudly. It is a `BootFault`, so a boot read
+        // participants/bindings, so fail loudly. It is a `BootFault`, so a boot read
         // does not retry it.
         let len = resp.page.len();
         if resp.active.len() != len || resp.since.len() != len || resp.boundEpoch.len() != len {
@@ -768,7 +770,7 @@ where
 
 /// Build the projections from a boot snapshot read at `boot_block`. Returns
 /// the handles (with an idle refresh task), the sync that refreshes them and
-/// the trigger the staker set and the attestation check pull on a miss.
+/// the trigger the participating set and the attestation check pull on a miss.
 fn assemble<R: RegistryChainReads>(
     reads: R,
     track_node_addresses: bool,
@@ -793,7 +795,7 @@ fn assemble<R: RegistryChainReads>(
     // liveness gauge, which the staleness alert's `> 0` guard needs.
     sync.install(boot_block, None, snapshot);
     let trigger = RefreshTrigger::new();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ChainStakerSet::from_parts(
+    let participating_set: Arc<dyn ParticipatingSet> = Arc::new(ChainParticipatingSet::from_parts(
         Arc::clone(&sync.active),
         trigger.clone(),
     ));
@@ -801,7 +803,7 @@ fn assemble<R: RegistryChainReads>(
         Arc::new(ChainNodeAddressDirectory::from_parts(b)) as Arc<dyn NodeAddressResolver>
     });
     let handles = RegistryHandles {
-        staker_set,
+        participating_set,
         node_addresses,
         regions: Arc::clone(&sync.regions),
         operator_to_node: Arc::clone(&sync.operator_to_node),
@@ -824,8 +826,8 @@ fn canonical_region(raw: &str) -> Option<String> {
     Region::parse(raw).map(|r| r.as_str().to_owned())
 }
 
-/// Publish the active-staker set size per declared region (ADR 030) to
-/// `decdn_staker_set_active_by_region`.
+/// Publish the participating set size per declared region (ADR 030) to
+/// `decdn_participating_set_by_region`.
 ///
 /// `regions` is unfiltered, so the count walks `active` and looks each node up.
 /// An active node with no region-map entry counts as unknown. The map holds
@@ -836,7 +838,7 @@ fn publish_region_counts(
     regions: &RwLock<HashMap<NodeId, String>>,
     metrics: &Metrics,
 ) {
-    let (counts, unknown) = with_read(active, "chain staker set", |active| {
+    let (counts, unknown) = with_read(active, "chain participating set", |active| {
         with_read(regions, "chain region directory", |regions| {
             let mut counts: BTreeMap<Region, usize> = BTreeMap::new();
             let mut unknown = 0usize;
@@ -849,7 +851,7 @@ fn publish_region_counts(
             (counts, unknown)
         })
     });
-    metrics.staker_set_active_by_region(&counts, unknown);
+    metrics.participating_set_by_region(&counts, unknown);
 }
 
 /// Read a node's operator-attested region (ADR 030) straight from the registry's

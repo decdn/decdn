@@ -640,9 +640,9 @@ impl ServeRejectReason {
 enum MissPath {
     /// This node runs no network miss path: no pull-through is wired.
     NoPullThrough,
-    /// The requester is an active staker, so this node runs no network miss
+    /// The requester is a participating operator, so this node runs no network miss
     /// path for it (ADR 005 § Discovery opens).
-    StakerRequester,
+    ParticipatingRequester,
     /// The request names [`decdn_protocol::LATENCY_PROBE_HASH`].
     LatencyProbe,
     /// The pull leg opened, but its ranked candidates do not cover part of the
@@ -674,7 +674,7 @@ impl MissPath {
     const fn is_peer_reachable(self) -> bool {
         matches!(
             self,
-            Self::NoPullThrough | Self::StakerRequester | Self::LatencyProbe
+            Self::NoPullThrough | Self::ParticipatingRequester | Self::LatencyProbe
         )
     }
 
@@ -682,7 +682,7 @@ impl MissPath {
     const fn as_str(self) -> &'static str {
         match self {
             Self::NoPullThrough => "no_pull_through",
-            Self::StakerRequester => "staker_requester",
+            Self::ParticipatingRequester => "participating_requester",
             Self::LatencyProbe => "latency_probe",
             Self::UnprovenSize => "unproven_size",
             Self::CoverageGate(_) => "coverage_gate",
@@ -1091,7 +1091,7 @@ pub struct ClientHandler {
     pull_through: Option<Duration>,
     /// Window-paced node→node pull-through provider (#856), set at construction
     /// via [`ClientHandlerDeps`]. When `Some`, a cache miss from a requester that
-    /// is not an active staker looks upstream before it answers, and after the
+    /// is not a participating operator looks upstream before it answers, and after the
     /// first voucher fuses a progressive upstream pull with downstream delivery,
     /// forwarding each chunk to the paying client and teeing it into the cache,
     /// so per-request upstream spend is bounded to the credit the downstream
@@ -1138,7 +1138,7 @@ pub struct ClientHandler {
     wrong_owner_warn: WarnThrottle,
     /// Throttle for the serve-miss refusal line on a miss this node runs no
     /// network miss path for ([`MissPath::NoPullThrough`],
-    /// [`MissPath::StakerRequester`], [`MissPath::LatencyProbe`]). A remote
+    /// [`MissPath::ParticipatingRequester`], [`MissPath::LatencyProbe`]). A remote
     /// peer triggers it at will, with a free discovery open.
     no_miss_path_log: WarnThrottle,
     /// Throttle for the `warn!` on a mid-stream pool re-check that reads the

@@ -49,7 +49,7 @@
           "refresh_interval_s": 300,
           "last_refresh_us": 1793000500000000
         },
-        "known_stakers": 9,
+        "known_participants": 9,
         "record_store": {
           "records": 1204,
           "capacity": 65536
