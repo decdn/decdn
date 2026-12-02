@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::CHUNK_GROUP_BYTES;
+use crate::RANGE_PULL_WINDOW_BYTES;
 use crate::error::OriginPullError;
 use crate::origin::{FilesystemOrigin, OriginRangeFetch, OriginRangeRequest};
 use crate::test_util::{MetaObject, meta_object, namespace};
@@ -268,7 +269,7 @@ async fn range_skips_stale_source_for_intact_sibling() -> anyhow::Result<()> {
     anyhow::ensure!(read.as_ref() == data.as_slice());
     anyhow::ensure!(
         !matches!(
-            engine.memoised_root(object.hash, 0),
+            engine.memoised_root(object.hash, RootId(0)),
             Some(RootRead::Fault { .. })
         ),
         "the root with an intact source is not held Fault"
@@ -362,7 +363,7 @@ async fn a_stale_first_root_yields_to_a_healthy_second_root() -> anyhow::Result<
     );
     anyhow::ensure!(
         matches!(
-            engine.memoised_root(object.hash, 0),
+            engine.memoised_root(object.hash, RootId(0)),
             Some(RootRead::Fault { .. })
         ),
         "the stale root is held Fault"
@@ -425,7 +426,7 @@ async fn a_root_stale_past_its_first_group_yields_on_the_next_draw() -> anyhow::
     );
     anyhow::ensure!(
         matches!(
-            engine.memoised_root(object.hash, 0),
+            engine.memoised_root(object.hash, RootId(0)),
             Some(RootRead::Fault { .. })
         ),
         "the stale root is held Fault"
@@ -563,5 +564,351 @@ async fn hostile_source_is_fault() -> anyhow::Result<()> {
         "no source is opened: {:?}",
         origin.range_reads()
     );
+    Ok(())
+}
+
+/// The breaker of the root at `ix` in the engine's current roots.
+fn breaker_at(engine: &CacheEngine, ix: usize) -> Option<Arc<OriginBreaker>> {
+    engine
+        .inner
+        .origins
+        .load()
+        .get(ix)
+        .map(|live| Arc::clone(&live.breaker))
+}
+
+/// The id of the root at `ix` in the engine's current roots.
+fn root_id_at(engine: &CacheEngine, ix: usize) -> Option<RootId> {
+    engine.inner.origins.load().get(ix).map(|live| live.id)
+}
+
+/// A filesystem origin over a fresh directory that holds `object`'s `.meta`
+/// and its data at `blob.bin`.
+async fn holding(
+    object: &MetaObject,
+    data: &[u8],
+) -> anyhow::Result<(Arc<dyn Origin>, tempfile::TempDir)> {
+    let dir = tempfile::tempdir()?;
+    seed(dir.path(), object, &object.bytes, data, &["blob.bin"]);
+    let origin = Arc::new(FilesystemOrigin::new(dir.path()).await?) as Arc<dyn Origin>;
+    Ok((origin, dir))
+}
+
+/// A root added by a swap serves a hash no earlier root held, and the absent
+/// answer memoised before the swap does not stand.
+#[tokio::test]
+async fn swapping_in_a_new_root_serves_from_it() -> anyhow::Result<()> {
+    let data = multi_group_blob(11);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let empty = tempfile::tempdir()?;
+    let a = Arc::new(FilesystemOrigin::new(empty.path()).await?) as Arc<dyn Origin>;
+    let (b, _b_dir) = holding(&object, &data).await?;
+    let ns = vec![namespace(1)];
+    let (engine, _tmp) = engine_over(vec![root(a.clone(), ns.clone())]).await?;
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ANY_NAMESPACE).await == OriginPresence::Absent
+    );
+
+    let swap = engine.set_origins(vec![root(a, ns.clone()), root(b, ns)]);
+    anyhow::ensure!(
+        swap == OriginSwap {
+            kept: 1,
+            added: 1,
+            removed: 0
+        },
+        "{swap:?}"
+    );
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ANY_NAMESPACE).await
+            == OriginPresence::Present(object.size)
+    );
+    Ok(())
+}
+
+/// A root the swap keeps keeps its circuit breaker; an added root gets its
+/// own.
+#[tokio::test]
+async fn an_unchanged_root_keeps_its_breaker() -> anyhow::Result<()> {
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let a = Arc::new(FilesystemOrigin::new(a_dir.path()).await?) as Arc<dyn Origin>;
+    let b = Arc::new(FilesystemOrigin::new(b_dir.path()).await?) as Arc<dyn Origin>;
+    let ns = vec![namespace(1)];
+    let (engine, _tmp) = engine_over(vec![root(a.clone(), ns.clone())]).await?;
+    let before = breaker_at(&engine, 0).expect("root A");
+    let id_before = root_id_at(&engine, 0);
+
+    let _swap = engine.set_origins(vec![root(a, ns.clone()), root(b, ns)]);
+    let kept = breaker_at(&engine, 0).expect("root A");
+    let added = breaker_at(&engine, 1).expect("root B");
+    anyhow::ensure!(Arc::ptr_eq(&before, &kept), "A keeps its breaker");
+    anyhow::ensure!(!Arc::ptr_eq(&before, &added), "B has a breaker of its own");
+    anyhow::ensure!(root_id_at(&engine, 0) == id_before, "A keeps its id");
+    anyhow::ensure!(root_id_at(&engine, 1) != id_before);
+    Ok(())
+}
+
+/// A swap that removes a root drops the headers memoised for it.
+#[tokio::test]
+async fn a_removed_root_drops_its_memoised_headers() -> anyhow::Result<()> {
+    let data = multi_group_blob(12);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let (a, _a_dir) = holding(&object, &data).await?;
+    let (engine, _tmp) = engine_over(vec![root(a, vec![namespace(1)])]).await?;
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ANY_NAMESPACE).await
+            == OriginPresence::Present(object.size)
+    );
+    let id = root_id_at(&engine, 0).expect("root A");
+    anyhow::ensure!(engine.root_memo_lock().count_where(|(_, root)| *root == id) == 1);
+
+    let swap = engine.set_origins(Vec::new());
+    anyhow::ensure!(
+        swap == OriginSwap {
+            kept: 0,
+            added: 0,
+            removed: 1
+        },
+        "{swap:?}"
+    );
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ANY_NAMESPACE).await == OriginPresence::Absent
+    );
+    anyhow::ensure!(
+        engine.root_memo_lock().count_where(|(_, root)| *root == id) == 0,
+        "the removed root's headers are dropped"
+    );
+    Ok(())
+}
+
+/// A swap that removes a root leaves a fill already open on it to finish
+/// from it, and drops the outboard it cached.
+#[tokio::test]
+async fn a_fill_in_progress_keeps_its_origin() -> anyhow::Result<()> {
+    // Three windows, so the draw reads the origin after the swap.
+    let data = blob(13, 2 * RANGE_PULL_WINDOW_BYTES + 3 * CHUNK_GROUP_BYTES + 5);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let (a, _a_dir) = holding(&object, &data).await?;
+    let (engine, _tmp) = engine_over(vec![root(a, vec![namespace(1)])]).await?;
+    let aligned = whole(object.size);
+    let wire = engine
+        .origin_range_wire(object.hash, ANY_NAMESPACE, &aligned)
+        .await?;
+    anyhow::ensure!(engine.cached_outboard(object.hash, object.size).is_some());
+
+    let _swap = engine.set_origins(Vec::new());
+    anyhow::ensure!(
+        engine.cached_outboard(object.hash, object.size).is_none(),
+        "the removed root's outboard is dropped"
+    );
+    let (bytes, fault) = drain(wire).await;
+    anyhow::ensure!(fault.is_none(), "clean wire, got {fault:?}");
+    let read = admit_and_read(&engine, &object, &aligned, bytes).await?;
+    anyhow::ensure!(read.as_ref() == data.as_slice());
+    Ok(())
+}
+
+/// A filesystem origin that holds its first `.meta` prefix read, or its first
+/// `.meta` range read (the outboard fetch), until the test releases it.
+#[derive(Debug)]
+struct Gated {
+    inner: FilesystemOrigin,
+    gate_prefix: std::sync::atomic::AtomicBool,
+    gate_outboard: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gated {
+    async fn over(dir: &Path, prefix: bool, outboard: bool) -> anyhow::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            inner: FilesystemOrigin::new(dir).await?,
+            gate_prefix: std::sync::atomic::AtomicBool::new(prefix),
+            gate_outboard: std::sync::atomic::AtomicBool::new(outboard),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// Hold the read once if `gate` is armed: say so, then wait for release.
+    async fn pass(&self, gate: &std::sync::atomic::AtomicBool) {
+        if gate.swap(false, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+/// Whether `key` names a `.meta` header object.
+fn is_meta(key: &str) -> bool {
+    Path::new(key).extension().is_some_and(|ext| ext == "meta")
+}
+
+impl Origin for Gated {
+    fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            if is_meta(&key) {
+                self.pass(&self.gate_prefix).await;
+            }
+            self.inner.read_prefix(&key, max).await
+        })
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            if is_meta(&key) {
+                self.pass(&self.gate_outboard).await;
+            }
+            self.inner.read_range(&key, req).await
+        })
+    }
+
+    fn enumerate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
+        self.inner.enumerate()
+    }
+
+    fn kind(&self) -> OriginKind {
+        OriginKind::Filesystem
+    }
+}
+
+/// A presence walk that finishes after a swap removed its root memoises
+/// nothing: no presence answer for the hash, no header for the removed root.
+#[tokio::test]
+async fn a_walk_that_outlives_a_swap_memoises_nothing() -> anyhow::Result<()> {
+    let data = multi_group_blob(16);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let dir = tempfile::tempdir()?;
+    seed(dir.path(), &object, &object.bytes, &data, &["blob.bin"]);
+    let gated = Gated::over(dir.path(), true, false).await?;
+    let (engine, _tmp) = engine_over(vec![root(gated.clone(), vec![namespace(1)])]).await?;
+    let id = root_id_at(&engine, 0).expect("root A");
+
+    let walk = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.origin_presence(object.hash, ANY_NAMESPACE).await }
+    });
+    gated.entered.notified().await;
+    let _swap = engine.set_origins(Vec::new());
+    gated.release.notify_one();
+    let _presence = walk.await?;
+
+    anyhow::ensure!(
+        engine
+            .probe_memo_lock()
+            .count_where(|(hash, _)| *hash == object.hash)
+            == 0,
+        "no presence answer memoised over the old roots"
+    );
+    anyhow::ensure!(
+        engine.root_memo_lock().count_where(|(_, root)| *root == id) == 0,
+        "no header memoised for the removed root"
+    );
+    Ok(())
+}
+
+/// An outboard fetch that finishes after a swap removed its root caches
+/// nothing under the removed root.
+#[tokio::test]
+async fn an_outboard_fetch_that_outlives_a_swap_caches_nothing() -> anyhow::Result<()> {
+    let data = multi_group_blob(17);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let dir = tempfile::tempdir()?;
+    seed(dir.path(), &object, &object.bytes, &data, &["blob.bin"]);
+    let gated = Gated::over(dir.path(), false, true).await?;
+    let (engine, _tmp) = engine_over(vec![root(gated.clone(), vec![namespace(1)])]).await?;
+    let aligned = whole(object.size);
+
+    let fetch = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            // The wire itself is not under test: only what the fetch cached.
+            drop(
+                engine
+                    .origin_range_wire(object.hash, ANY_NAMESPACE, &aligned)
+                    .await,
+            );
+        }
+    });
+    gated.entered.notified().await;
+    let _swap = engine.set_origins(Vec::new());
+    gated.release.notify_one();
+    fetch.await?;
+
+    anyhow::ensure!(
+        engine.cached_outboard(object.hash, object.size).is_none(),
+        "no outboard cached under the removed root"
+    );
+    Ok(())
+}
+
+/// A swap that gives a kept root other namespaces routes misses by the new
+/// namespaces, whatever the presence memo held before.
+#[tokio::test]
+async fn a_namespace_change_reroutes() -> anyhow::Result<()> {
+    let data = multi_group_blob(14);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let (a, _a_dir) = holding(&object, &data).await?;
+    let (ns7, ns9) = (namespace(7), namespace(9));
+    let (engine, _tmp) = engine_over(vec![root(a.clone(), vec![ns7])]).await?;
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ns7).await == OriginPresence::Present(object.size)
+    );
+    anyhow::ensure!(engine.origin_presence(object.hash, ns9).await == OriginPresence::Absent);
+
+    let swap = engine.set_origins(vec![root(a, vec![ns9])]);
+    anyhow::ensure!(
+        swap == OriginSwap {
+            kept: 1,
+            added: 0,
+            removed: 0
+        },
+        "{swap:?}"
+    );
+    anyhow::ensure!(engine.origin_presence(object.hash, ns7).await == OriginPresence::Absent);
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ns9).await == OriginPresence::Present(object.size)
+    );
+    anyhow::ensure!(engine.origin_namespaces() == vec![ns9]);
+    Ok(())
+}
+
+/// A swap to the list the engine already serves changes nothing: the memoised
+/// presence answers stand.
+#[tokio::test]
+async fn an_unchanged_list_changes_nothing() -> anyhow::Result<()> {
+    let data = multi_group_blob(15);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let (a, _a_dir) = holding(&object, &data).await?;
+    let ns = vec![namespace(1)];
+    let (engine, _tmp) = engine_over(vec![root(a.clone(), ns.clone())]).await?;
+    anyhow::ensure!(
+        engine.origin_presence(object.hash, ANY_NAMESPACE).await
+            == OriginPresence::Present(object.size)
+    );
+    let memoised = engine.probe_memo_lock().len();
+
+    let swap = engine.set_origins(vec![root(a, ns)]);
+    anyhow::ensure!(
+        swap == OriginSwap {
+            kept: 1,
+            added: 0,
+            removed: 0
+        },
+        "{swap:?}"
+    );
+    anyhow::ensure!(engine.probe_memo_lock().len() == memoised && memoised > 0);
     Ok(())
 }

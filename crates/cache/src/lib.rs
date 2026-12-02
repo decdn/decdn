@@ -77,7 +77,7 @@ pub use circuit_breaker::{
 pub use decdn_bao_range::CHUNK_GROUP_BYTES;
 pub use engine::{
     AdmitControl, AdmitEnd, CacheEngine, EvictionCandidates, EvictionPreview, InUse,
-    OriginHeldReport, OriginPresence, PresentRanges, ServeAudit,
+    OriginHeldReport, OriginPresence, OriginSwap, PresentRanges, ServeAudit,
 };
 pub use error::{CacheError, CacheResult, ErrorChain, OriginPullError};
 pub use eviction_driver::EvictionParams;

@@ -2474,7 +2474,12 @@ const fn one_strike_breaker() -> CircuitBreakerPolicy {
 
 /// The state of the breaker of the origin at `ix`.
 fn breaker_state(engine: &CacheEngine, ix: usize) -> Option<crate::circuit_breaker::BreakerState> {
-    engine.inner.breakers.get(ix).map(|b| b.state())
+    engine
+        .inner
+        .origins
+        .load()
+        .get(ix)
+        .map(|live| live.breaker.state())
 }
 
 /// A first origin that does not honor `Range` does not shadow a second
@@ -3197,7 +3202,7 @@ async fn an_origin_without_data_does_not_lend_its_outboard() -> anyhow::Result<(
     orphan.support_range = false;
     let (engine, _tmp) = stub_engine(vec![orphan, serving]).await?;
     // The orphan's copy is cached, so the first draw tries the orphan first.
-    anyhow::ensure!(engine.inner.outboards.insert(hash, corrupt, 0));
+    anyhow::ensure!(engine.inner.outboards.insert(hash, corrupt, RootId(0)));
     for _ in 0..2 {
         let wire = engine
             .origin_range_wire(hash, ANY_NAMESPACE, &aligned)

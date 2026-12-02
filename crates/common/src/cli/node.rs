@@ -100,8 +100,9 @@ pub enum NodeCommand {
     /// through the loopback admin surface, so operator tooling that
     /// already speaks JSON-RPC doesn't need to also know which PID to
     /// signal. `observability.log_level`, `cache.pinned_hashes`,
-    /// `security.*`, the `[content]` denylist, and `[load_shed]` are
-    /// reloadable; other fields are logged as ignored. The authoritative
+    /// `cache.origins` (and `[cache.origin]`), `security.*`, the
+    /// `[content]` denylist, and `[load_shed]` are reloadable; other
+    /// fields are logged as ignored. The authoritative
     /// list is the module doc of the node's `runtime/reload.rs` — when a
     /// section is added there, update this help text too. Both paths
     /// share the same internal mutex, so a concurrent SIGHUP and
