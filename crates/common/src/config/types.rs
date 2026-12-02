@@ -398,11 +398,14 @@ pub struct CacheConfig {
     /// masked. Mutually exclusive with [`Self::origin`]; an empty
     /// array is rejected (omit the key for "no pull-through" rather
     /// than configuring zero origins). Duplicate entries are
-    /// permitted but logged as a warning — operators may legitimately
+    /// permitted but logged as a warning: operators may legitimately
     /// want two entries with the same target for connection-pool
     /// sharding. Hot-reloadable (`decdn node reload` or SIGHUP): the new
     /// list applies to misses that start after the reload, and an entry
-    /// equal to a running one keeps its backend and circuit breaker.
+    /// equal to a running one keeps its backend and circuit breaker. A
+    /// filesystem root whose path is a symlink re-pointed elsewhere is
+    /// therefore read through its old target until the entry's path changes
+    /// or the node restarts.
     ///
     /// Worst-case *backoff* latency for an all-failing chain is
     /// `len(origins) × sum_of_backoffs(origin_retry)` plus per-attempt
@@ -786,7 +789,9 @@ pub enum OriginConfig {
         namespaces: Vec<u64>,
     },
     /// Local filesystem origin rooted at `path`; every object is the file at
-    /// `{path}/{key}`.
+    /// `{path}/{key}`. A reload keeps an unchanged entry's backend, so a
+    /// `path` that is a symlink re-pointed elsewhere is read through its old
+    /// target until the entry's `path` changes or the node restarts.
     Fs {
         /// Filesystem root.
         path: PathBuf,

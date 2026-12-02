@@ -4035,7 +4035,20 @@ impl CacheEngine {
             );
             return Ok(GatedOutboard::WrongLength);
         }
-        if !self.inner.outboards.insert(hash, ob.clone(), live.id) {
+        // Same liveness check as `memoise_root`: a fetch that finishes after
+        // a swap removed this root caches nothing under the removed id.
+        let still_live = || {
+            self.inner
+                .origins
+                .load()
+                .iter()
+                .any(|serving| serving.id == live.id)
+        };
+        if !self
+            .inner
+            .outboards
+            .insert_if_live(hash, ob.clone(), live.id, still_live)
+        {
             tracing::debug!(
                 %hash,
                 len = ob.len(),

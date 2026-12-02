@@ -3,11 +3,13 @@
 //! Reloadable fields (applied in place; no restart required):
 //!   - `observability.log_level`
 //!   - `cache.pinned_hashes`
-//!   - `cache.origins` (and the singular `cache.origin`) — the new list
+//!   - `cache.origins` (and the singular `cache.origin`): the new list
 //!     applies to misses that start after the reload; a fill in progress
 //!     keeps the origin it opened on. An entry equal to a running one keeps
-//!     its backend, circuit breaker and memoised headers. A backend that
-//!     fails to build aborts the reload.
+//!     its backend, circuit breaker and memoised headers, so a filesystem
+//!     root whose path is a symlink re-pointed elsewhere is read through its
+//!     old target until the entry's path changes or the node restarts. A
+//!     backend that fails to build aborts the reload.
 //!   - all of `security.*` — the live `ConnectionLimiter` swaps its
 //!     `Arc<Semaphore>` wholesale on reload (already-held permits drain
 //!     into the previous semaphore on drop; new acquires hit the new
@@ -72,7 +74,7 @@
 //! evicts it before anything else runs.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use super::BuiltOrigin;
 use crate::dispatch::ConnectionLimiter;
@@ -504,9 +506,10 @@ impl ReloadableSection for PinnedHashesSection {
         let pin_diff = if let Ok(g) = self.engine.lock() {
             g.as_ref().map(|engine| {
                 let diff = engine.set_pinned(&resolved);
-                // Refresh the origin-held index so a newly-added pin (or a file
-                // dropped into the fs origin) is announced on this reload rather
-                // than only at the next periodic rescan (#1130). Detached so we
+                // Refresh the origin-held index now, so it holds a newly-added
+                // pin (or a file dropped into the fs origin) without waiting for
+                // the next periodic rescan (#1130). The next periodic rescan or
+                // lag sweep schedules the announces from it. Detached so we
                 // honor reload()'s no-await invariant; rescan is idempotent.
                 let engine = engine.clone();
                 let cache_size_mb = self.cache_size_mb;
@@ -612,9 +615,10 @@ impl OriginsSection {
     /// engine is attached or the list does not resolve: `resolve` reports
     /// the list's problems itself.
     async fn prepare(&self, file: &FileConfig) {
-        if let Ok(mut g) = self.prepared.lock() {
-            *g = None;
-        }
+        // A poisoned `prepared` or `current` only means a prior holder
+        // panicked; the value inside is still the one to use, as in
+        // `attach_origins`.
+        *self.prepared.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let attached = self.engine.lock().is_ok_and(|g| g.is_some());
         if !attached {
             return;
@@ -624,7 +628,11 @@ impl OriginsSection {
         if scratch.problem_count() > 0 {
             return;
         }
-        let running: Vec<BuiltOrigin> = self.current.lock().map(|g| g.clone()).unwrap_or_default();
+        let running: Vec<BuiltOrigin> = self
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut unused: Vec<Option<BuiltOrigin>> = running.into_iter().map(Some).collect();
         let mut built = Vec::with_capacity(entries.len());
         let mut outcome = Ok(());
@@ -652,9 +660,8 @@ impl OriginsSection {
             };
             built.push(BuiltOrigin { entry, backend });
         }
-        if let Ok(mut g) = self.prepared.lock() {
-            *g = Some(outcome.map(|()| built));
-        }
+        *self.prepared.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(outcome.map(|()| built));
     }
 
     /// Warn once when a reload changes whether the node has any origin
@@ -670,10 +677,10 @@ impl OriginsSection {
             section = self.name(),
             has_origin = after,
             fields = %role_derived.join(", "),
-            "config reload: the node now {} an origin, but these defaults, derived \
+            "config reload: the node now {}, but these defaults, derived \
              from whether it has one, keep their startup value until a restart; \
              set them in the file or restart the node",
-            if after { "has" } else { "has no" }
+            if after { "has an origin" } else { "has no origin" }
         );
     }
 }
@@ -691,7 +698,11 @@ impl ReloadableSection for OriginsSection {
         // Startup's validation, into the shared bag: a list that does not
         // resolve aborts the reload.
         let _entries = resolve_origins_into(file.cache.as_ref(), bag);
-        let prepared = self.prepared.lock().ok().and_then(|mut g| g.take());
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let list = match prepared {
             Some(Ok(list)) => Some(list),
             Some(Err(err)) => {
@@ -736,9 +747,10 @@ impl ReloadableSection for OriginsSection {
         };
         self.warn_on_role_change(!before.is_empty(), origins > 0, &role_derived);
         if swap.added > 0 || swap.removed > 0 {
-            // Refresh the origin-held index so the hashes an added root
-            // holds are announced, and a removed root's are not, on this
-            // reload rather than at the next periodic rescan (#1130).
+            // Refresh the origin-held index to the new roots now, so it
+            // holds an added root's hashes and drops a removed root's
+            // without waiting for the next periodic rescan (#1130). The next
+            // periodic rescan or lag sweep schedules the announces from it.
             // Detached so `infallible_swap` stays synchronous.
             tokio::spawn(async move { engine.rescan_origins().await });
         }
@@ -976,14 +988,14 @@ pub struct RuntimeReloadState {
     /// `pinned_hashes`, `cache.origins`, `security`, `content`, then
     /// `load_shed`. The order matters for reproducibility (operator-visible
     /// tracing event order) and for the rollback-boundary contract documented
-    /// on the trait — moving `log_level` earlier or later would change which
+    /// on the trait: moving `log_level` earlier or later would change which
     /// pre-`log_level` commits survive a setter failure.
     sections: Vec<Arc<dyn ReloadableSection>>,
     /// Serialises concurrent reloads. A SIGHUP racing an `admin_v1_reload`
     /// (both call [`Self::reload`]) waits here, so one reload's origin
     /// `prepare`, its three phases and its swaps never interleave with
     /// another's. An async lock, because the origin `prepare` awaits while
-    /// it holds it. Guards no data — the per-section buffer cells own the
+    /// it holds it. Guards no data: the per-section buffer cells own the
     /// in-flight state.
     reload_lock: tokio::sync::Mutex<()>,
     /// Counts failed reloads into `decdn_config_reload_failures_total`. Set
@@ -1065,7 +1077,7 @@ impl RuntimeReloadState {
         // pinned_hashes, cache.origins, security, content, load_shed. The
         // order matters for reproducibility (operator-visible tracing event
         // order) and for the rollback-boundary contract documented on the
-        // trait — moving log_level later or earlier would change which
+        // trait: moving log_level later or earlier would change which
         // pre-log_level commits survive a setter failure.
         let sections: Vec<Arc<dyn ReloadableSection>> = vec![
             Arc::clone(&log_level) as _,
@@ -1376,7 +1388,7 @@ impl RuntimeReloadState {
         // two callers (a SIGHUP racing an `admin_v1_reload`) can run in true
         // parallel on a multi-threaded runtime. The per-section buffer cells
         // are filled by the origin `prepare` and phase 1 and drained in phase
-        // 3, so the guard covers prepare through swap — otherwise a second
+        // 3, so the guard covers prepare through swap. Otherwise a second
         // reload could overwrite the first's prepared or resolved buffers
         // mid-flight and make it swap a mixed set.
         let _reload_guard = self.reload_lock.lock().await;

@@ -1572,22 +1572,61 @@ async fn reload_with_an_origin_that_fails_to_build_keeps_everything() {
 }
 
 /// A reload whose origin list equals the running one reuses each running
-/// backend rather than building it again.
+/// backend rather than building it again, and the engine keeps that root.
 #[tokio::test]
 async fn reload_with_an_unchanged_origin_list_reuses_the_backend() {
     let a = tempfile::tempdir().unwrap();
     let (state, _engine, _tmp) = origins_state(vec![fs_origin_entry(a.path())]).await;
     let before = running_backends(&state);
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_config(dir.path(), &origins_toml(&[a.path()]));
-    state.reload(&path).await.expect("reload succeeds");
+    let text = reload_capturing_log(&state, &origins_toml(&[a.path()])).await;
 
     let after = running_backends(&state);
     assert_eq!(after.len(), 1);
     assert!(
         Arc::ptr_eq(before.first().unwrap(), after.first().unwrap()),
         "the running backend is reused"
+    );
+    let applied = text
+        .lines()
+        .find(|line| line.contains("origins_kept="))
+        .unwrap_or_else(|| panic!("no origins swap line in:\n{text}"));
+    assert!(applied.contains("origins_kept=1"), "{applied}");
+    assert!(applied.contains("origins_added=0"), "{applied}");
+    assert!(applied.contains("origins_removed=0"), "{applied}");
+}
+
+/// A reload that adds a valid origin but carries an invalid value in another
+/// section aborts whole: the origin list stays as it was.
+#[tokio::test]
+async fn reload_with_a_valid_origin_and_an_invalid_section_keeps_the_origins() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let object = seed_origin_root(b.path(), 5);
+    let (state, engine, _tmp) = origins_state(vec![fs_origin_entry(a.path())]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &format!(
+            "[load_shed]\npolicy = \"no-such-policy\"\n{}",
+            origins_toml(&[a.path(), b.path()])
+        ),
+    );
+    let err = state.reload(&path).await.expect_err("the reload aborts");
+    assert!(format!("{err:#}").contains("load_shed.policy"), "{err:#}");
+
+    assert_eq!(
+        running_backends(&state).len(),
+        1,
+        "the origins stay unapplied"
+    );
+    assert_eq!(
+        engine
+            .origin_presence(object.hash, decdn_cache::origin::ANY_NAMESPACE)
+            .await,
+        decdn_cache::OriginPresence::Absent,
+        "the engine does not serve the new origin"
     );
 }
 
@@ -1610,6 +1649,11 @@ impl std::io::Write for CapturedLog {
 /// file of `body`, and return the log the reload wrote.
 async fn reload_origin_less_node(body: &str) -> String {
     let (state, _engine, _tmp) = origins_state(Vec::new()).await;
+    reload_capturing_log(&state, body).await
+}
+
+/// Reload `state` from a file of `body`, and return the log the reload wrote.
+async fn reload_capturing_log(state: &RuntimeReloadState, body: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(dir.path(), body);
     let log = CapturedLog::default();

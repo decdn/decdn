@@ -118,18 +118,39 @@ impl OutboardCache {
         })
     }
 
+    /// [`Self::insert_if_live`] for a root that always serves.
+    #[cfg(test)]
+    pub(crate) fn insert(&self, hash: Hash, bytes: Bytes, root: RootId) -> bool {
+        self.insert_if_live(hash, bytes, root, || true)
+    }
+
     /// Cache `bytes` for `hash` as served by the root `root`, evicting the
     /// least recently used entries until it fits in both the byte budget and
     /// the entry count. Returns `false`, caching nothing, for an outboard
     /// larger than the whole budget. An empty outboard (a blob of one chunk
     /// group has no interior nodes) costs no origin read to repeat, so it is
     /// not cached and returns `true`.
-    pub(crate) fn insert(&self, hash: Hash, bytes: Bytes, root: RootId) -> bool {
+    ///
+    /// `live` says whether `root` still serves, checked under the cache's
+    /// lock. A root a swap removed caches nothing, and this returns `true`.
+    /// The swap purges under the same lock after it publishes the new roots,
+    /// so a fetch that finishes around the swap leaves no entry for a removed
+    /// root.
+    pub(crate) fn insert_if_live(
+        &self,
+        hash: Hash,
+        bytes: Bytes,
+        root: RootId,
+        live: impl FnOnce() -> bool,
+    ) -> bool {
         let len = len64(&bytes);
         if len == 0 {
             return true;
         }
         let mut state = self.lock();
+        if !live() {
+            return true;
+        }
         if len > state.budget || state.max_entries == 0 {
             return false;
         }

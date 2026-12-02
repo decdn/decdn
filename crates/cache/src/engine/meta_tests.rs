@@ -708,6 +708,152 @@ async fn a_fill_in_progress_keeps_its_origin() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A filesystem origin that holds its first `.meta` prefix read, or its first
+/// `.meta` range read (the outboard fetch), until the test releases it.
+#[derive(Debug)]
+struct Gated {
+    inner: FilesystemOrigin,
+    gate_prefix: std::sync::atomic::AtomicBool,
+    gate_outboard: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gated {
+    async fn over(dir: &Path, prefix: bool, outboard: bool) -> anyhow::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            inner: FilesystemOrigin::new(dir).await?,
+            gate_prefix: std::sync::atomic::AtomicBool::new(prefix),
+            gate_outboard: std::sync::atomic::AtomicBool::new(outboard),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }))
+    }
+
+    /// Hold the read once if `gate` is armed: say so, then wait for release.
+    async fn pass(&self, gate: &std::sync::atomic::AtomicBool) {
+        if gate.swap(false, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+/// Whether `key` names a `.meta` header object.
+fn is_meta(key: &str) -> bool {
+    Path::new(key).extension().is_some_and(|ext| ext == "meta")
+}
+
+impl Origin for Gated {
+    fn read_prefix(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, OriginPullError>> + Send + '_>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            if is_meta(&key) {
+                self.pass(&self.gate_prefix).await;
+            }
+            self.inner.read_prefix(&key, max).await
+        })
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        req: OriginRangeRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<OriginRangeFetch, OriginPullError>> + Send + '_>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            if is_meta(&key) {
+                self.pass(&self.gate_outboard).await;
+            }
+            self.inner.read_range(&key, req).await
+        })
+    }
+
+    fn enumerate(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hash>, OriginPullError>> + Send + '_>> {
+        self.inner.enumerate()
+    }
+
+    fn kind(&self) -> OriginKind {
+        OriginKind::Filesystem
+    }
+}
+
+/// A presence walk that finishes after a swap removed its root memoises
+/// nothing: no presence answer for the hash, no header for the removed root.
+#[tokio::test]
+async fn a_walk_that_outlives_a_swap_memoises_nothing() -> anyhow::Result<()> {
+    let data = multi_group_blob(16);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let dir = tempfile::tempdir()?;
+    seed(dir.path(), &object, &object.bytes, &data, &["blob.bin"]);
+    let gated = Gated::over(dir.path(), true, false).await?;
+    let (engine, _tmp) = engine_over(vec![root(gated.clone(), vec![namespace(1)])]).await?;
+    let id = root_id_at(&engine, 0).expect("root A");
+
+    let walk = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.origin_presence(object.hash, ANY_NAMESPACE).await }
+    });
+    gated.entered.notified().await;
+    let _swap = engine.set_origins(Vec::new());
+    gated.release.notify_one();
+    let _presence = walk.await?;
+
+    anyhow::ensure!(
+        engine
+            .probe_memo_lock()
+            .count_where(|(hash, _)| *hash == object.hash)
+            == 0,
+        "no presence answer memoised over the old roots"
+    );
+    anyhow::ensure!(
+        engine.root_memo_lock().count_where(|(_, root)| *root == id) == 0,
+        "no header memoised for the removed root"
+    );
+    Ok(())
+}
+
+/// An outboard fetch that finishes after a swap removed its root caches
+/// nothing under the removed root.
+#[tokio::test]
+async fn an_outboard_fetch_that_outlives_a_swap_caches_nothing() -> anyhow::Result<()> {
+    let data = multi_group_blob(17);
+    let object = meta_object(&data, &["blob.bin"])?;
+    let dir = tempfile::tempdir()?;
+    seed(dir.path(), &object, &object.bytes, &data, &["blob.bin"]);
+    let gated = Gated::over(dir.path(), false, true).await?;
+    let (engine, _tmp) = engine_over(vec![root(gated.clone(), vec![namespace(1)])]).await?;
+    let aligned = whole(object.size);
+
+    let fetch = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            // The wire itself is not under test: only what the fetch cached.
+            drop(
+                engine
+                    .origin_range_wire(object.hash, ANY_NAMESPACE, &aligned)
+                    .await,
+            );
+        }
+    });
+    gated.entered.notified().await;
+    let _swap = engine.set_origins(Vec::new());
+    gated.release.notify_one();
+    fetch.await?;
+
+    anyhow::ensure!(
+        engine.cached_outboard(object.hash, object.size).is_none(),
+        "no outboard cached under the removed root"
+    );
+    Ok(())
+}
+
 /// A swap that gives a kept root other namespaces routes misses by the new
 /// namespaces, whatever the presence memo held before.
 #[tokio::test]
