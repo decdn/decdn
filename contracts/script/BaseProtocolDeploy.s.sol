@@ -7,7 +7,8 @@ import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.so
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
 import { Token } from "../src/Token.sol";
-import { CapacityBond } from "../src/CapacityBond.sol";
+import { BetaToken } from "../src/BetaToken.sol";
+import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
@@ -15,13 +16,12 @@ import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { CctpSweepReceiver } from "../src/CctpSweepReceiver.sol";
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
-import { ICapacityBondCredit } from "../src/interfaces/ICapacityBondCredit.sol";
+import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
-import { ICapacityBondActivity } from "../src/interfaces/ICapacityBondActivity.sol";
 import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistryOwnership.sol";
 
 /// @title BaseProtocolDeploy
@@ -41,14 +41,13 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         TOKEN is co-deployed in phase 2 and
 ///                                         USDC is an external input — so the
 ///                                         Timelock is first among this script's
-///                                         deploys) so its address is the
-///                                         FeeRouter treasury bucket destination
-///                                         (the treasury is Timelock-custodied per
-///                                         ADR 016) and the eventual
-///                                         DEFAULT_ADMIN_ROLE holder of every target.
-///           2. `_deployTargets`         — Token, CapacityBond,
-///                                         FeeRouter (treasury = the
-///                                         TimelockController),
+///                                         deploys) so its address can stand in
+///                                         as the fee recipient on a testnet
+///                                         deploy that names none, and is the
+///                                         eventual DEFAULT_ADMIN_ROLE holder of
+///                                         every target.
+///           2. `_deployTargets`         — Token or BetaToken, OperatorRegistry,
+///                                         FeeRouter (paying the fee recipient),
 ///                                         CctpSweepReceiver, ContentBlacklist,
 ///                                         PublisherRegistry, ManualVettingPolicy,
 ///                                         OriginAssignment. Deployer is admin of
@@ -77,7 +76,11 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          last role op per target, and reversing
 ///                                          the GOVERNANCE_ROLE grant/revoke strands
 ///                                          the contract ungoverned mid-tx.
-///           6. `_assertNoBackDoors`      — reverts if the deployer still holds
+///           6. `_assertNoBackDoors`      — reverts if the immutable payment path
+///                                          (`CctpSweepReceiver.feeRouter →
+///                                          FeeRouter → OperatorRegistry`) or the
+///                                          fee recipient is mis-wired, if the
+///                                          deployer still holds
 ///                                          GOVERNANCE_ROLE on any target, if the
 ///                                          Timelock does not hold GOVERNANCE_ROLE,
 ///                                          if anyone still holds DEFAULT_ADMIN_ROLE
@@ -94,8 +97,7 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          the Governor does not.
 ///           7. `_assertPeerRolesWired`   — reverts if any phase-4 peer-role grant
 ///                                          or address binding (pausers, emergency
-///                                          multisig, vetting policy, receiver →
-///                                          router) did not
+///                                          multisig, vetting policy) did not
 ///                                          land.
 ///                                          `grantRole` to a wrong address does not
 ///                                          revert, so without this a half-wired
@@ -112,13 +114,19 @@ abstract contract BaseProtocolDeploy is Script {
         // External dependencies
         IERC20 usdc;
         IEd25519Verifier ed25519Verifier;
-        // Roles + recipients. The FeeRouter treasury bucket is not a config
-        // field: it is always the TimelockController deployed by this script —
-        // the FeeRouter treasury destination (ADR 016 § Deployment Order step 6),
-        // which is Timelock-custodied (step 3 / § Contracts Holding Funds).
+        // Roles + recipients.
         address deployer;
         address emergencyMultisig;
+        // Holder of the genesis supply. For a `BetaToken` deploy it is the
+        // distributor and must be the deployer, which names the registry on
+        // the token in the same deploy.
         address initialTokenHolder;
+        // Deploy a `BetaToken` (the closed beta) instead of `Token`.
+        bool betaToken;
+        // The address `FeeRouter` pays every deposit (ADR 016 § Contract:
+        // FeeRouter). Required on Ethereum mainnet. Zero on a testnet deploy
+        // names the TimelockController this script deploys.
+        address feeRecipient;
         // ManualVettingPolicy VETTER_ROLE holder at genesis (ADR 011). May be
         // `address(0)`: then no genesis vetter is seated and governance grants
         // VETTER_ROLE post-deploy. On the initial testnet this is the operator
@@ -136,18 +144,18 @@ abstract contract BaseProtocolDeploy is Script {
         // because the initial testnet network runs a single controlled EOA and has
         // no multisig to seat (issue #1175).
         address bootstrapMultisig;
-        // CapacityBond economic params (ADR 026 defaults)
-        uint256 minBond;
+        // OperatorRegistry params. `launchK` is the burn share per Mbps per
+        // epoch, 18 decimals (ADR 042 § k).
+        uint256 launchK;
         uint256 multiaddrUpdateCooldown;
         uint256 maxMultiaddrSize;
         // ADR 019 § Terms Acceptance — genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). Governance-swappable post-deploy
-        // via CapacityBond.setCurrentTermsHash.
+        // via OperatorRegistry.setCurrentTermsHash.
         bytes32 currentTermsHash;
         // FeeRouter params (ADR 016 § Tunable Economics).
         uint64 feeRouterEpochLength;
         uint64 feeRouterWindowEpochs;
-        uint256 feeRouterRebateBps;
         uint256 feeRouterDeliveryFloor;
         // Governance-chain CCTP V2 contracts the `CctpSweepReceiver` binds.
         IMessageTransmitterV2 cctpMessageTransmitter;
@@ -155,8 +163,8 @@ abstract contract BaseProtocolDeploy is Script {
     }
 
     struct Deployment {
-        Token token;
-        CapacityBond bond;
+        IERC20 token;
+        OperatorRegistry operatorRegistry;
         FeeRouter router;
         ContentBlacklist blacklist;
         PublisherRegistry registry;
@@ -252,6 +260,11 @@ abstract contract BaseProtocolDeploy is Script {
     ///         constructor binding error that would silently leave a security
     ///         check unwired.
     error BindingNotWired(address target, address expected, address actual);
+    /// @notice On Ethereum mainnet, `DeployConfig.feeRecipient` is unset.
+    error FeeRecipientRequired();
+    /// @notice A `BetaToken` deploy names a distributor other than the
+    ///         deployer, which could not name the registry on the token.
+    error BetaDistributorNotDeployer(address distributor);
 
     function _runFullDeploy(DeployConfig memory cfg) internal returns (Deployment memory d) {
         TimelockController timelock = _deployTimelock(cfg);
@@ -264,8 +277,8 @@ abstract contract BaseProtocolDeploy is Script {
     }
 
     // Phase 1 — TimelockController. Deployed before the targets so its address
-    // is available to FeeRouter as the treasury bucket destination (ADR 016
-    // § Deployment Order step 3). Deployer is the initial admin; `proposers` is
+    // can stand in as a testnet fee recipient (ADR 016 § Deployment Order
+    // step 3). Deployer is the initial admin; `proposers` is
     // empty (PROPOSER_ROLE granted in phase 3, to the Governor or the bootstrap
     // multisig — see `_initialProposer`) and `executors`
     // is `[address(0)]` (anyone may execute after the delay).
@@ -277,8 +290,7 @@ abstract contract BaseProtocolDeploy is Script {
         return new TimelockController(cfg.timelockDelay, emptyProposers, openExecutor, cfg.deployer);
     }
 
-    // Phase 2 — deploy targets with deployer as admin. `timelock` is the
-    // FeeRouter treasury bucket destination (Timelock-custodied per ADR 016).
+    // Phase 2 — deploy targets with deployer as admin.
     function _deployTargets(DeployConfig memory cfg, TimelockController timelock)
         internal
         returns (Deployment memory d)
@@ -290,8 +302,6 @@ abstract contract BaseProtocolDeploy is Script {
         // `initialTokenHolder`) or silently mis-wires a role grant downstream
         // (`emergencyMultisig`: OriginAssignment would grant EMERGENCY_ROLE
         // to `address(0)`).
-        // The treasury is not validated here: it is `address(timelock)`, always
-        // non-zero.
         if (address(cfg.usdc) == address(0)) revert ZeroAddress("usdc");
         if (address(cfg.ed25519Verifier) == address(0)) revert ZeroAddress("ed25519Verifier");
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
@@ -307,30 +317,36 @@ abstract contract BaseProtocolDeploy is Script {
             // empty served-bytes window. ADR 009 requires the bootstrap phase at
             // launch.
             if (cfg.bootstrapMultisig == address(0)) revert BootstrapMultisigRequired();
+            if (cfg.feeRecipient == address(0)) revert FeeRecipientRequired();
         }
         if (cfg.initialTokenHolder == address(0)) revert ZeroAddress("initialTokenHolder");
+        if (cfg.betaToken && cfg.initialTokenHolder != cfg.deployer) {
+            revert BetaDistributorNotDeployer(cfg.initialTokenHolder);
+        }
 
-        d.token = new Token(cfg.initialTokenHolder);
+        d.token = cfg.betaToken
+            ? IERC20(address(new BetaToken(cfg.initialTokenHolder)))
+            : IERC20(address(new Token(cfg.initialTokenHolder)));
 
-        d.bond = new CapacityBond({
+        d.operatorRegistry = new OperatorRegistry({
             token_: d.token,
             ed25519Verifier_: cfg.ed25519Verifier,
             admin: cfg.deployer,
-            minBond_: cfg.minBond,
+            k_: cfg.launchK,
             multiaddrUpdateCooldown_: cfg.multiaddrUpdateCooldown,
             maxMultiaddrSize_: cfg.maxMultiaddrSize,
             currentTermsHash_: cfg.currentTermsHash
         });
+        if (cfg.betaToken) BetaToken(address(d.token)).setRegistry(address(d.operatorRegistry));
 
         d.router = new FeeRouter({
             usdc_: cfg.usdc,
-            capacityBond_: ICapacityBondCredit(address(d.bond)),
-            treasury_: address(timelock),
+            operatorRegistry_: IOperatorRegistry(address(d.operatorRegistry)),
+            feeRecipient_: _feeRecipient(cfg, d),
             epochLength_: cfg.feeRouterEpochLength,
             windowEpochs_: cfg.feeRouterWindowEpochs,
             deliveryFloor_: cfg.feeRouterDeliveryFloor,
-            admin: cfg.deployer,
-            rebateBps_: cfg.feeRouterRebateBps
+            admin: cfg.deployer
         });
 
         // CctpSweepReceiver (ADR 016 § Bridge adapters): the CCTP V2 adapter
@@ -364,16 +380,20 @@ abstract contract BaseProtocolDeploy is Script {
         // immutable-shaped binding (governance swaps it via `setVettingPolicy`),
         // non-zero from genesis.
         d.originAssignment = new OriginAssignment({
-            capacityBond_: ICapacityBondActivity(address(d.bond)),
+            operatorRegistry_: IOperatorRegistry(address(d.operatorRegistry)),
             publisherRegistry_: IPublisherRegistryOwnership(address(d.registry)),
             vettingPolicy_: IVettingPolicy(address(d.vettingPolicy)),
             admin: cfg.deployer
         });
     }
 
-    // Phase 3 — Governor; Timelock proposer/canceller wiring. The Timelock
-    // itself is already deployed (phase 1) so its address could seed FeeRouter's
-    // treasury bucket.
+    /// @dev The fee recipient this deploy wires: `cfg.feeRecipient`, or the
+    ///      Timelock when a testnet deploy names none.
+    function _feeRecipient(DeployConfig memory cfg, Deployment memory d) internal pure returns (address) {
+        return cfg.feeRecipient == address(0) ? address(d.timelock) : cfg.feeRecipient;
+    }
+
+    // Phase 3 — Governor; Timelock proposer/canceller wiring.
     //
     // WHO may schedule through the Timelock is the whole of the ADR 009 phase
     // distinction (issue #1175). The Timelock holds GOVERNANCE_ROLE on every target
@@ -388,7 +408,7 @@ abstract contract BaseProtocolDeploy is Script {
     //     can reach execution while the operator set is too thin for capacity-weighted
     //     voting to be safe.
     function _deployGovernor(DeployConfig memory cfg, Deployment memory d) internal {
-        d.governor = new DecdnGovernor(d.router, d.bond, d.timelock);
+        d.governor = new DecdnGovernor(d.router, d.operatorRegistry, d.timelock);
 
         // Validate the bootstrap multisig BEFORE seating it. `_assertNoBackDoors`
         // cannot catch either failure below, because in both cases the address
@@ -462,7 +482,7 @@ abstract contract BaseProtocolDeploy is Script {
     // These grants all require the deployer to still hold the role's admin on
     // the target, so they run before the phase-5 handoff. After it, a role's
     // fate follows its admin. `EMERGENCY_ROLE` on OriginAssignment and
-    // `PAUSER_ROLE` on CapacityBond and FeeRouter are admin'd by
+    // `PAUSER_ROLE` on OperatorRegistry and FeeRouter are admin'd by
     // `GOVERNANCE_ROLE`, so they stay rotatable behind the 48h Timelock.
     function _wireCrossContractRoles(DeployConfig memory cfg, Deployment memory d) internal {
         // EMERGENCY_ROLE on OriginAssignment: the emergency authority's namespace
@@ -479,7 +499,7 @@ abstract contract BaseProtocolDeploy is Script {
         // deployer still holds GOVERNANCE_ROLE, PAUSER_ROLE's admin), so the
         // multisig can pause from block one. Post-freeze a compromised pauser is
         // still rotatable through that same GOVERNANCE_ROLE admin.
-        d.bond.grantRole(d.bond.PAUSER_ROLE(), cfg.emergencyMultisig);
+        d.operatorRegistry.grantRole(d.operatorRegistry.PAUSER_ROLE(), cfg.emergencyMultisig);
         d.router.grantRole(d.router.PAUSER_ROLE(), cfg.emergencyMultisig);
 
         _postWiringHook(cfg, d);
@@ -539,6 +559,22 @@ abstract contract BaseProtocolDeploy is Script {
     function _assertNoBackDoors(DeployConfig memory cfg, Deployment memory d) internal view {
         IAccessControl[6] memory targets = _governedTargets(d);
         address tl = address(d.timelock);
+
+        // The immutable payment path: every CCTP sweep lands through the
+        // receiver into this router, which pays the named fee recipient and
+        // credits votes against this registry. Each pointer is immutable
+        // except the recipient, which only a sensitive proposal moves. Every
+        // payment chain's `PaymentPool.sweepRecipient` names the receiver
+        // (`DeployPaymentPool` checks it).
+        _requireBinding(address(d.sweepReceiver), address(d.router), address(d.sweepReceiver.feeRouter()));
+        _requireBinding(address(d.router), address(d.operatorRegistry), address(d.router.operatorRegistry()));
+        _requireBinding(address(d.router), _feeRecipient(cfg, d), d.router.feeRecipient());
+        _requireBinding(address(d.governor), address(d.operatorRegistry), address(d.governor.operatorRegistry()));
+        _requireBinding(address(d.governor), address(d.router), address(d.governor.feeRouter()));
+        _requireBinding(address(d.operatorRegistry), address(d.token), address(d.operatorRegistry.token()));
+        if (cfg.betaToken) {
+            _requireBinding(address(d.token), address(d.operatorRegistry), BetaToken(address(d.token)).registry());
+        }
 
         for (uint256 i = 0; i < targets.length; i++) {
             IAccessControl target = targets[i];
@@ -608,7 +644,7 @@ abstract contract BaseProtocolDeploy is Script {
         // EMERGENCY_ROLE on the origin seat set.
         _requireRole(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
         // PAUSER_ROLE on every deployed Pausable target.
-        _requireRole(d.bond, d.bond.PAUSER_ROLE(), cfg.emergencyMultisig);
+        _requireRole(d.operatorRegistry, d.operatorRegistry.PAUSER_ROLE(), cfg.emergencyMultisig);
         _requireRole(d.router, d.router.PAUSER_ROLE(), cfg.emergencyMultisig);
 
         // #2028 — the rotatable off-chain-key roles must be GOVERNANCE_ROLE-administered
@@ -616,7 +652,7 @@ abstract contract BaseProtocolDeploy is Script {
         // A dropped constructor `_setRoleAdmin` would silently leave the role admined by
         // the now-unheld DEFAULT_ADMIN_ROLE — permanently frozen, unrotatable — and only
         // this read surfaces it. Checked on every deployed Pausable target.
-        _requireRoleAdmin(d.bond, d.bond.PAUSER_ROLE(), GOVERNANCE_ROLE);
+        _requireRoleAdmin(d.operatorRegistry, d.operatorRegistry.PAUSER_ROLE(), GOVERNANCE_ROLE);
         _requireRoleAdmin(d.router, d.router.PAUSER_ROLE(), GOVERNANCE_ROLE);
         _requireRoleAdmin(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), GOVERNANCE_ROLE);
 
@@ -624,16 +660,13 @@ abstract contract BaseProtocolDeploy is Script {
         // OriginAssignment.vettingPolicy is a constructor binding, but re-read it
         // so a wrong-wired genesis policy fails the deploy loudly like every other
         // security-critical binding.
-        address boundVettingPolicy = address(d.originAssignment.vettingPolicy());
-        if (boundVettingPolicy != address(d.vettingPolicy)) {
-            revert BindingNotWired(address(d.originAssignment), address(d.vettingPolicy), boundVettingPolicy);
-        }
-        // Every CCTP sweep lands through the receiver, so it must deposit into
-        // this deployment's router.
-        address boundRouter = address(d.sweepReceiver.feeRouter());
-        if (boundRouter != address(d.router)) {
-            revert BindingNotWired(address(d.sweepReceiver), address(d.router), boundRouter);
-        }
+        _requireBinding(
+            address(d.originAssignment), address(d.vettingPolicy), address(d.originAssignment.vettingPolicy())
+        );
+    }
+
+    function _requireBinding(address target, address expected, address actual) private pure {
+        if (actual != expected) revert BindingNotWired(target, expected, actual);
     }
 
     /// @dev #3054 — assert `target.renounceRole(GOVERNANCE_ROLE, timelock)` reverts
@@ -662,8 +695,8 @@ abstract contract BaseProtocolDeploy is Script {
     }
 
     /// @dev The six role-bearing targets whose handoff grants GOVERNANCE_ROLE to
-    ///      the Timelock and renounces DEFAULT_ADMIN_ROLE to no one (router, bond,
-    ///      blacklist, registry, originAssignment, vettingPolicy) — single
+    ///      the Timelock and renounces DEFAULT_ADMIN_ROLE to no one (router,
+    ///      operator registry, blacklist, registry, originAssignment, vettingPolicy) — single
     ///      source of truth for `_handOffGovernance` and `_assertNoBackDoors` so
     ///      the governed set can't drift between them. The array width MUST equal
     ///      the number of role-bearing `Deployment` members; adding a target
@@ -672,6 +705,6 @@ abstract contract BaseProtocolDeploy is Script {
     ///      Timelock control of the vetter set too.
     function _governedTargets(Deployment memory d) internal pure returns (IAccessControl[6] memory) {
         IAccessControl router = IAccessControl(address(d.router));
-        return [router, d.bond, d.blacklist, d.registry, d.originAssignment, d.vettingPolicy];
+        return [router, d.operatorRegistry, d.blacklist, d.registry, d.originAssignment, d.vettingPolicy];
     }
 }

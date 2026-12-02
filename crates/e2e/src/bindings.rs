@@ -47,10 +47,12 @@ alloy::sol! {
         function balanceOf(address account) external view returns (uint256);
     }
 
-    /// `CapacityBond` operator-onboarding writes + activation reads.
+    /// `OperatorRegistry` operator-onboarding writes, deposit writes and
+    /// participation reads.
     #[sol(rpc)]
     contract CapacityBond {
-        function bond(uint256 amount) external;
+        function fund(address operator, uint256 amount) external;
+        function withdraw(uint256 amount, address to) external;
         function pause() external;
         function currentTermsHash() external view returns (bytes32);
         function registerNode(
@@ -60,11 +62,14 @@ alloy::sol! {
             bytes32 termsHash,
             bytes ed25519Signature
         ) external;
+        // Participates in the current epoch: registered, with a deposit that
+        // covers this epoch's burn.
         function isActive(address operator) external view returns (bool);
+        function isParticipating(address operator, uint64 epoch) external view returns (bool);
         // Raw registered-set membership (#1359, G-NODE-06's exit leg). `active`
-        // here is `_nodes[operator].active` alone — the flag `deregisterNode`
-        // gates on — unlike `isActive`, which also requires bond over the
-        // operator's floor. Only `active` is read; the rest of the
+        // here is `_nodes[operator].active` alone, the flag `deregisterNode`
+        // gates on, unlike `isActive`, which also requires a run covering the
+        // current epoch. Only `active` is read; the rest of the
         // struct is declared because the ABI decode needs the full shape.
         struct NodeInfo {
             bytes32 nodeId;
@@ -86,28 +91,30 @@ alloy::sol! {
         function deregisterNode() external;
         function updateRegion(string newRegion) external;
         function declareMbps(uint256 mbps) external;
-        function bondRequired(uint256 mbps) external view returns (uint256);
-        function activeBond(address operator) external view returns (uint256);
         function declaredMbps(address operator) external view returns (uint256);
-        function minBond() external view returns (uint256);
-        // `firstBondedAt` feeds the Governor age-ramp; an iroh-key rotation
-        // keeps it and an Ethereum-key migration resets it (G-NODE-07).
-        function firstBondedAt(address operator) external view returns (uint64);
+        // The deposit after the charges due through the current epoch.
+        function projectedDeposit(address operator) external view returns (uint256);
+        // The burn per Mbps for the current epoch (TOKEN base units).
+        function currentRate() external view returns (uint256);
+        // `max(declaredMbps, floor)`: the capacity the operator pays for.
+        function effectiveMbps(address operator) external view returns (uint256);
+        function minDeclaredMbps() external view returns (uint256);
+        // First epoch of the current run, `0` while none runs. It anchors the
+        // Governor tenure ramp; an iroh-key rotation keeps it and an
+        // Ethereum-key migration restarts it at the migration epoch (G-NODE-07).
+        function participatingSince(address operator) external view returns (uint64);
+        function migratedAway(address operator) external view returns (bool);
         // Onboarding negatives (#1030, G-NODE-01). Declared so a reverted
         // `registerNode` decodes to a *named* error rather than an opaque
         // selector, and so `crate::assert::expect_revert_anyhow` can match on
-        // `E::SELECTOR` — compiler-checked against the ABI instead of a
+        // `E::SELECTOR`, compiler-checked against the ABI instead of a
         // hand-copied hex literal.
-        //
-        // The ORDER the guards fire in is what the journey's negative depends
-        // on: `registerNode` runs `_checkRegistrationPreconditions` (the bond
-        // floor) BEFORE `_checkBindingOneToOne` (which raises
-        // `NodeIdAlreadyBound`), so an under-bonded impostor never reaches the
-        // binding guard.
-        error BondBelowCurve(uint256 bond, uint256 required);
-        /// Someone else's address already owns this node id — the one-to-one
+        /// Someone else's address already owns this node id: the one-to-one
         /// binding rule. `currentOwner` names the operator that holds it.
         error NodeIdAlreadyBound(address currentOwner);
+        /// The address moved its registration away and can never register
+        /// again.
+        error AddressMigrated(address operator);
     }
 
     /// `FeeRouter.bytesPerEpoch` — governance-canonical served-bytes counter

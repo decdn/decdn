@@ -352,7 +352,7 @@ pub struct StatusResponse {
     /// cache's live tag set, which the blacklist watcher publishes.
     pub chain_deny_tags: u64,
     /// The operator Ethereum address this node runs under — the wallet it is
-    /// funded, bonded, registered, and paid under. Rendered as an EIP-55
+    /// funded, registered, and paid under. Rendered as an EIP-55
     /// mixed-case checksummed hex string (`0x`-prefixed), the same encoding
     /// [`LaneSnapshot::counterparty`] uses. Sampled once at bring-up from the
     /// loaded eth keystore (the same value the node-id binding check derives),

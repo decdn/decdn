@@ -3,12 +3,12 @@
 //!
 //! # Why this exists
 //!
-//! `setup` submits an irreversible sequence — `approve`, then `bond`, then
-//! `declareMbps`, then `registerNode`. Under `--json` its aggregated
+//! `setup` submits an irreversible sequence: `declareMbps`, then `approve` and
+//! `fund`, then `registerNode`. Under `--json` its aggregated
 //! summary is the *only* machine-readable carrier of those transaction hashes:
-//! the human-mode progress lines are suppressed. Before #1355 a mid-sequence
-//! failure propagated straight out, so an operator whose TOKEN had already moved
-//! into `CapacityBond` saw an error and an empty stdout.
+//! the human-mode progress lines are suppressed. A mid-sequence failure that
+//! propagated straight out would leave an operator whose TOKEN had already
+//! moved into `OperatorRegistry` with an error and an empty stdout.
 //!
 //! The unit tests around that fix cover `build_summary`'s *shape*, which is not
 //! the same thing as covering the restructure: deleting the partial-report
@@ -18,10 +18,11 @@
 //!
 //! # How the failure is induced
 //!
-//! Pausing `CapacityBond` is the one deterministic way to fail a *write* while
-//! every *read* still succeeds. `bond()` is `whenNotPaused`; the balance,
-//! allowance and bond-curve views the pre-flight uses are not. So the command
-//! clears its pre-flight gate, enters the live phase, and reverts inside it —
+//! Pausing `OperatorRegistry` is the one deterministic way to fail a *write*
+//! while every *read* still succeeds. `declareMbps()` is `whenNotPaused`; the
+//! balance, allowance and rate views the pre-flight uses are not. So the
+//! command clears its pre-flight gate, enters the live phase, and reverts
+//! inside it —
 //! which is exactly the window the reporting fix protects. Starving the operator
 //! of TOKEN would not do: that trips the pre-flight and the live phase is never
 //! entered.
@@ -47,10 +48,13 @@ use tokio::process::Command;
 /// anvil launch + forge deploy dominate its runtime.
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 
-/// Tier to bond up to. Must exceed what `onboard_operator` posted (`minBond`,
-/// undeclared) so the run has a real shortfall to `approve` + `bond`, and must
-/// sit inside the deployed `[minCapacityMbps, maxCapacityMbps]` band.
+/// Capacity to declare. Above what `onboard_operator` left (undeclared, paying
+/// for the 100 Mbps floor), so the run has a real `declareMbps` to send and a
+/// real deposit shortfall to `approve` + `fund`.
 const TARGET_MBPS: u64 = 1000;
+
+/// Epochs of burn `decdn setup` funds by default.
+const SETUP_DEPOSIT_EPOCHS: u64 = 26;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn setup_reports_the_partial_outcome_when_a_live_phase_fails() -> anyhow::Result<()> {
@@ -72,17 +76,17 @@ async fn run() -> anyhow::Result<()> {
     let (node, _hash) = NodeFixture::launch(&chain, "US", b"cli-setup-partial fixture").await?;
     let operator = node.operator_addr();
 
-    // Fund the full curve target so the pre-flight's balance check passes — the
-    // point is to fail at the *write*, not at a funding gate.
-    let target = chain
-        .min_bond()
-        .await?
-        .max(chain.bond_required(TARGET_MBPS).await?);
+    // Fund the whole deposit target at the new capacity so the pre-flight's
+    // balance check passes: the point is to fail at the *write*, not at a
+    // funding gate.
+    let target = chain.current_rate().await?
+        * alloy::primitives::U256::from(TARGET_MBPS * SETUP_DEPOSIT_EPOCHS);
     chain.transfer_token(operator, target).await?;
-    let bond_before = chain.active_bond(operator).await?;
+    let deposit_before = chain.projected_deposit(operator).await?;
+    let declared_before = chain.declared_mbps(operator).await?;
     assert!(
-        target > bond_before,
-        "the run needs a real shortfall to bond; onboarding already posted {bond_before}"
+        target > deposit_before,
+        "the run needs a real deposit shortfall; onboarding already funded {deposit_before}"
     );
 
     // Reads stay live, writes revert.
@@ -94,7 +98,7 @@ async fn run() -> anyhow::Result<()> {
 
     assert!(
         !out.status.success(),
-        "a reverted bond must exit non-zero.\nstdout: {stdout}\nstderr: {stderr}"
+        "a reverted write must exit non-zero.\nstdout: {stdout}\nstderr: {stderr}"
     );
 
     // The regression this journey exists for: stdout must not be empty. Deleting
@@ -134,20 +138,29 @@ async fn run() -> anyhow::Result<()> {
     );
     // Same shape as a successful run — a consumer parses one schema and branches
     // on `partial`, rather than having to recognise an error object.
-    for key in ["dry_run", "preflight", "bond", "register", "readiness"] {
+    for key in [
+        "dry_run",
+        "preflight",
+        "declare",
+        "deposit",
+        "register",
+        "readiness",
+    ] {
         assert!(
             summary.get(key).is_some(),
             "partial summary must keep the success shape, missing `{key}`: {summary}"
         );
     }
-    // The bond itself definitively did not take effect, and the report says so
-    // rather than omitting the field.
-    assert!(
-        summary["bond"]
-            .get("bond_tx")
-            .is_some_and(serde_json::Value::is_null),
-        "a reverted bond must report a null bond_tx: {summary}"
-    );
+    // Neither the declaration nor the deposit took effect, and the report says
+    // so rather than omitting the fields.
+    for (phase, tx) in [("declare", "declare_tx"), ("deposit", "fund_tx")] {
+        assert!(
+            summary[phase]
+                .get(tx)
+                .is_some_and(serde_json::Value::is_null),
+            "a run that reverted at `declareMbps` must report a null `{tx}`: {summary}"
+        );
+    }
 
     // The re-run guidance is the operator-facing half of the fix: it must never
     // tell them the chain is untouched, because a receipt-fetch timeout leaves a
@@ -157,11 +170,16 @@ async fn run() -> anyhow::Result<()> {
         "resume guidance must not assert the chain is untouched: {stderr}"
     );
 
-    // On-chain truth: the bond really did not move.
+    // On-chain truth: neither the declaration nor the deposit moved.
     assert_eq!(
-        chain.active_bond(operator).await?,
-        bond_before,
-        "the paused bond must not have applied"
+        chain.declared_mbps(operator).await?,
+        declared_before,
+        "the paused declareMbps must not have applied"
+    );
+    assert_eq!(
+        chain.projected_deposit(operator).await?,
+        deposit_before,
+        "a run that stopped at declareMbps must not have funded"
     );
 
     Ok(())

@@ -10,7 +10,7 @@ import { PaymentPoolBase } from "../src/PaymentPoolBase.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { MintableUSDC } from "./mocks/MintableUSDC.sol";
-import { MockCreditBond } from "./mocks/MockCreditBond.sol";
+import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// @notice A single-chain deployment sweeps through `LoopbackCctp` into the
 ///         real receiver and router, the way the local anvil e2e does.
@@ -21,20 +21,20 @@ contract LoopbackCctpTest is Test {
         vm.warp(EPOCH + 1);
         MintableUSDC usdc = new MintableUSDC();
         LoopbackCctp cctp = new LoopbackCctp(0);
-        MockCreditBond bond = new MockCreditBond(EPOCH);
+        MockOperatorRegistry opReg = new MockOperatorRegistry(EPOCH);
         address operator = address(0xB0B);
         address other = address(0xCAFE);
-        bond.set(operator, true, 1000);
-        bond.set(other, true, 1000);
+        address feeRecipient = address(0xD7);
+        opReg.set(operator, true, 1000);
+        opReg.set(other, true, 1000);
         FeeRouter router = new FeeRouter({
             usdc_: usdc,
-            capacityBond_: bond,
-            treasury_: address(0xD7),
+            operatorRegistry_: opReg,
+            feeRecipient_: feeRecipient,
             epochLength_: EPOCH,
             windowEpochs_: 13,
             deliveryFloor_: 1,
-            admin: address(this),
-            rebateBps_: 7500
+            admin: address(this)
         });
         CctpSweepReceiver receiver = new CctpSweepReceiver(usdc, cctp, address(cctp), IFeeRouter(address(router)));
 
@@ -56,8 +56,9 @@ contract LoopbackCctpTest is Test {
         receiver.receiveSweep(message, hex"01");
 
         uint64 epoch = uint64(block.timestamp / EPOCH);
-        assertEq(usdc.balanceOf(operator), 24e6, "operator rebate");
-        assertEq(usdc.balanceOf(other), 6e6, "other rebate");
+        assertEq(usdc.balanceOf(feeRecipient), 40e6, "fee recipient takes the sweep");
+        assertEq(usdc.balanceOf(operator), 0, "operator paid on the payment chain");
+        assertEq(usdc.balanceOf(address(router)), 0, "router holds nothing");
         assertEq(router.bytesPerEpoch(operator, epoch), 777, "operator credit");
         assertEq(router.bytesPerEpoch(other, epoch), 333, "other credit");
         vm.expectRevert("Nonce already used");

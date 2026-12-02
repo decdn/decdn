@@ -4,26 +4,25 @@
 //! The runbook's decision tree branches on *which* key is being rotated, and
 //! the branches share almost nothing: one is a single transaction that changes
 //! no economic state, the other moves the entire on-chain identity to a new
-//! address and resets its governance age-ramp. So `--key` selects a submodule rather than a code path
-//! inside one function:
+//! address and restarts its tenure. So `--key` selects a submodule rather than
+//! a code path inside one function:
 //!
-//! - `iroh` — rebind the wire `NodeId` through `CapacityBond.bindNodeId`.
-//! - `eth` — migrate the Ethereum address: deregister → unbond → re-onboard.
+//! - `iroh` — rebind the wire `NodeId` through the registry's `bindNodeId`.
+//! - `eth` — move the registration to a new Ethereum address with `migrate`.
 //!
 //! What they do share is the failure this command exists to prevent. A node
 //! whose local key is not the on-chain-bound one is **unroutable**: peers and
 //! clients resolve a serving node to its operator through the binding
-//! (`CapacityBond.nodeIdToAddress`), so a node serving under any other key gets
-//! no routed traffic and no client accepts its signed responses. The node looks
-//! healthy while it earns nothing. A key change always passes through that
-//! state between the chain write and the next daemon restart, which is why the
+//! (`nodeIdToAddress`), so a node serving under any other key gets no routed
+//! traffic and no client accepts its signed responses. The node looks healthy
+//! while it earns nothing. A key change always passes through that state
+//! between the chain write and the next daemon restart, which is why the
 //! runbook drains and stops the node first. What the order of steps decides is
-//! what a FAILED run leaves behind. Both submodules commit a key only once the
-//! chain confirms it, so a lost or reverted transaction never leaves the daemon
-//! on a key the chain has never seen, and a retry converges: the iroh path
-//! commits `node.secret` only after the `NodeIdBound` receipt, and the eth path
-//! reads chain state to pick its phase instead of trusting a flag about what
-//! already ran.
+//! what a FAILED run leaves behind. The iroh path commits `node.secret` only
+//! after the `NodeIdBound` receipt, so a lost or reverted transaction never
+//! leaves the daemon on a key the chain has never seen. The eth path keeps the
+//! node id, and reads chain state on every run, so a re-run after a landed
+//! migration reports it complete.
 //!
 //! Neither path restarts the daemon. The iroh key is not hot-reloadable
 //! (`crates/node/src/runtime/reload.rs` covers `observability.log_level`,
@@ -76,7 +75,7 @@ pub(crate) const fn decide_confirmation(yes: bool, interactive: bool) -> Confirm
 /// Disclose the consequences and, on a terminal, wait for `y`.
 ///
 /// `--yes` suppresses the *prompt*, never the disclosure — "don't ask" must not
-/// silently become "don't tell". `rotate-key`, `unbond` and `deregister` all
+/// silently become "don't tell". `rotate-key` and `deregister` both
 /// confirm through this gate. `disclosure` writes the command-specific wording;
 /// `subject` names the operation in the two refusal messages ("rotation
 /// cancelled" and so on).

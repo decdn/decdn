@@ -1,69 +1,62 @@
-use alloy::primitives::U256;
-
 use super::*;
 
-fn plan(active: bool, declared_mbps: u64) -> Plan {
+fn plan(registered: bool, deposit: u64) -> Plan {
     Plan {
-        capacity_bond: Address::repeat_byte(0xCB),
-        active,
-        declared_mbps,
-        retained_bond: U256::from(5_000u64),
+        registry: Address::repeat_byte(0xCB),
+        registered,
+        declared_mbps: 1000,
+        deposit: U256::from(deposit),
     }
 }
 
-fn rendered(p: &Plan, json: bool, tx: Option<&B256>, dry_run: bool) -> String {
+fn rendered(p: &Plan, json: bool, tx: Option<B256>, dry_run: bool) -> String {
     let mut buf = Vec::new();
     write_plan(&mut buf, p, json, tx, dry_run).expect("write to a Vec cannot fail");
     String::from_utf8(buf).expect("output is ASCII")
 }
 
 #[test]
-fn inactive_operator_gets_both_routes() {
-    let err = ensure_active(&plan(false, 0)).expect_err("inactive must not proceed");
+fn unregistered_operator_gets_both_routes() {
+    let err = ensure_registered(&plan(false, 0)).expect_err("unregistered must not proceed");
     let msg = format!("{err}");
     assert!(msg.contains("node register"), "names re-entry: {msg}");
-    assert!(msg.contains("unbond --all"), "names the exit: {msg}");
+    assert!(msg.contains("deposit withdraw"), "names the exit: {msg}");
 }
 
 #[test]
-fn active_operator_proceeds() {
-    ensure_active(&plan(true, 1000)).expect("an active node is deregisterable");
+fn registered_operator_proceeds() {
+    ensure_registered(&plan(true, 5_000)).expect("a registered node is deregisterable");
 }
 
-/// The bond disclosure is the point of the gate, not decoration: an
-/// operator reading "deregister" as "refund" is the failure this prevents.
+/// An operator reading "deregister" as "refund" is the misconception the
+/// disclosure exists for.
 #[test]
-fn disclosure_says_the_bond_is_not_returned() {
+fn disclosure_names_the_deposit_and_the_withdrawal() {
     let mut buf = Vec::new();
-    write_disclosure(&mut buf, &plan(true, 1000)).expect("write to a Vec cannot fail");
+    write_disclosure(&mut buf, &plan(true, 5_000)).expect("write to a Vec cannot fail");
     let s = String::from_utf8(buf).expect("output is ASCII");
-    assert!(s.contains("NOT returned"), "{s}");
-    assert!(s.contains("stays deposited"), "{s}");
-    assert!(s.contains("unbond --all"), "names the next leg: {s}");
-    assert!(s.contains("1000 Mbps"), "names the tier being cleared: {s}");
+    assert!(s.contains("5000 base units"), "{s}");
+    assert!(s.contains("stays in the registry"), "{s}");
+    assert!(s.contains("decdn node deposit withdraw"), "{s}");
+    assert!(s.contains("registration nonce"), "{s}");
 }
 
-/// A never-declared operator has no tier line to print — reporting
-/// "the declared tier of 0 Mbps is cleared" would invent a state change.
 #[test]
-fn disclosure_omits_the_tier_line_when_none_was_declared() {
-    let mut buf = Vec::new();
-    write_disclosure(&mut buf, &plan(true, 0)).expect("write to a Vec cannot fail");
-    let s = String::from_utf8(buf).expect("output is ASCII");
-    assert!(!s.contains("declared tier"), "{s}");
-    assert!(
-        s.contains("NOT returned"),
-        "the bond line always prints: {s}"
-    );
+fn withdraw_hint_only_when_a_deposit_is_left() {
+    let hint = withdraw_hint(&plan(false, 7)).expect("a deposit is left");
+    assert!(hint.contains("7 base units"), "{hint}");
+    assert!(hint.contains("decdn node deposit withdraw"), "{hint}");
+    assert!(withdraw_hint(&plan(false, 0)).is_none());
 }
 
 #[test]
 fn dry_run_reports_no_tx_and_is_distinguishable_from_a_failed_send() {
-    let dry = rendered(&plan(true, 1000), false, None, true);
+    let dry = rendered(&plan(true, 1), false, None, true);
     assert!(dry.contains("deregister_tx=skipped"), "{dry}");
+    assert!(dry.contains("deposit_base=1"), "{dry}");
     assert!(dry.contains("submitted=false dry_run=true"), "{dry}");
 
-    let failed = rendered(&plan(true, 1000), false, None, false);
+    let failed = rendered(&plan(true, 1), false, None, false);
     assert!(
         failed.contains("submitted=false dry_run=false"),
         "a failed send is not a preview: {failed}"
@@ -73,39 +66,22 @@ fn dry_run_reports_no_tx_and_is_distinguishable_from_a_failed_send() {
 #[test]
 fn json_carries_the_state_and_the_tx() {
     let tx = B256::repeat_byte(0xAB);
-    let s = rendered(&plan(true, 1000), true, Some(&tx), false);
+    let s = rendered(&plan(true, 5_000), true, Some(tx), false);
     let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+    assert_eq!(v["submitted"], true);
+    assert_eq!(v["registered"], true);
+    assert_eq!(v["declared_mbps"], 1000);
     assert_eq!(
-        v.get("submitted").and_then(serde_json::Value::as_bool),
-        Some(true)
+        v["deposit_base"], "5000",
+        "base units are a decimal STRING: 1e18-scaled values overflow a JSON number"
     );
-    assert_eq!(
-        v.get("declared_mbps").and_then(serde_json::Value::as_u64),
-        Some(1000)
-    );
-    assert_eq!(
-        v.get("retained_bond_base")
-            .and_then(serde_json::Value::as_str),
-        Some("5000"),
-        "base units are a decimal STRING — 1e18-scaled values overflow a JSON number"
-    );
-    assert_eq!(
-        v.get("deregister_tx").and_then(serde_json::Value::as_str),
-        Some(format!("{tx:#x}").as_str())
-    );
+    assert_eq!(v["deregister_tx"], format!("{tx:#x}"));
 }
 
 #[test]
 fn json_null_tx_on_a_dry_run() {
     let s = rendered(&plan(true, 0), true, None, true);
     let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
-    assert!(
-        v.get("deregister_tx")
-            .is_some_and(serde_json::Value::is_null),
-        "the key is present-and-null, not absent: {s}"
-    );
-    assert_eq!(
-        v.get("dry_run").and_then(serde_json::Value::as_bool),
-        Some(true)
-    );
+    assert!(v["deregister_tx"].is_null(), "{s}");
+    assert_eq!(v["dry_run"], true);
 }

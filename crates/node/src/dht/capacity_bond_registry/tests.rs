@@ -30,7 +30,8 @@ async fn a_transient_boot_snapshot_error_is_retried() {
     // The retry: the head, the code-presence `eth_getCode`, then one empty page.
     asserter.push_success(&U64::from(1_000));
     asserter.push_success(&Bytes::from_static(&[0x60]));
-    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>) = (Vec::new(), Vec::new());
+    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>, Vec<u64>, Vec<u64>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     asserter.push_success(&Bytes::from(
         CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
     ));
@@ -71,7 +72,8 @@ async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
         .unwrap(),
     );
     asserter.push_success(&Bytes::from_static(&[0x60]));
-    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>) = (Vec::new(), Vec::new());
+    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>, Vec<u64>, Vec<u64>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     asserter.push_success(&Bytes::from(
         CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
     ));
@@ -130,8 +132,12 @@ async fn a_page_length_mismatch_is_a_permanent_boot_fault() {
         regionHint: String::new(),
     }];
     let active: Vec<bool> = Vec::new();
+    let since: Vec<u64> = Vec::new();
+    let bound: Vec<u64> = Vec::new();
     asserter.push_success(&Bytes::from(
-        CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&(page, active)),
+        CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&(
+            page, active, since, bound,
+        )),
     ));
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
 

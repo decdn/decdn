@@ -8,10 +8,10 @@ import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.s
 
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
-import { ICapacityBond } from "../src/interfaces/ICapacityBond.sol";
+import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
 import { MockFeeRouter } from "./mocks/MockFeeRouter.sol";
-import { MockCapacityBond } from "./mocks/MockCapacityBond.sol";
+import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// @notice DecdnGovernor subclass that exposes a privileged push helper for
 ///         the `_voteCapBpsHistory` Trace208 — used to exercise the I4
@@ -25,7 +25,7 @@ import { MockCapacityBond } from "./mocks/MockCapacityBond.sol";
 contract TestableDecdnGovernor is DecdnGovernor {
     using Checkpoints for Checkpoints.Trace208;
 
-    constructor(IFeeRouter f, ICapacityBond c, TimelockController t) DecdnGovernor(f, c, t) { }
+    constructor(IFeeRouter f, IOperatorRegistry r, TimelockController t) DecdnGovernor(f, r, t) { }
 
     function pushVoteCapBpsForTest(uint208 value) external {
         // slither-disable-next-line unused-return
@@ -45,13 +45,13 @@ contract TestableDecdnGovernor is DecdnGovernor {
 
 /// @title DecdnGovernor smoke tests
 /// @notice Exercises the ADR 036 `_getVotes` formula in isolation using mock
-///         `FeeRouter` + `CapacityBond` so the vote-weight math is decoupled
-///         from real settlement state. Tests cover: served-bytes path,
-///         per-operator cap, age-ramp gating, and quorum /
-///         threshold derivation from `totalBytesInWindow`.
+///         `FeeRouter` + `OperatorRegistry` so the vote-weight math is
+///         decoupled from real settlement state. Tests cover: served-bytes
+///         path, per-operator cap, the tenure ramp from `participatingSince`,
+///         and quorum / threshold derivation from `totalBytesInWindow`.
 contract DecdnGovernorTest is Test {
     MockFeeRouter internal feeRouter;
-    MockCapacityBond internal bond;
+    MockOperatorRegistry internal registry;
     TimelockController internal timelock;
     DecdnGovernor internal gov;
 
@@ -62,30 +62,52 @@ contract DecdnGovernorTest is Test {
 
     function setUp() public {
         feeRouter = new MockFeeRouter(WINDOW, EPOCH);
-        bond = new MockCapacityBond();
+        registry = new MockOperatorRegistry(EPOCH);
 
         address[] memory empty = new address[](0);
         address[] memory exec = new address[](1);
         exec[0] = address(0);
         timelock = new TimelockController(2 days, empty, exec, address(this));
 
-        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), ICapacityBond(address(bond)), timelock);
+        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
     }
 
-    function test_getVotes_zeroIfNeverBonded() public view {
-        // No firstBondedAt set → age_ramp returns 0 → vote weight 0.
+    function test_constructor_rejectsZeroAddresses() public {
+        IFeeRouter f = IFeeRouter(address(feeRouter));
+        IOperatorRegistry r = IOperatorRegistry(address(registry));
+        vm.expectRevert(DecdnGovernor.ZeroFeeRouter.selector);
+        new DecdnGovernor(IFeeRouter(address(0)), r, timelock);
+        vm.expectRevert(DecdnGovernor.ZeroOperatorRegistry.selector);
+        new DecdnGovernor(f, IOperatorRegistry(address(0)), timelock);
+        vm.expectRevert(DecdnGovernor.ZeroTimelock.selector);
+        new DecdnGovernor(f, r, TimelockController(payable(address(0))));
+    }
+
+    function test_constructor_wiresSources() public view {
+        assertEq(address(gov.feeRouter()), address(feeRouter));
+        assertEq(address(gov.operatorRegistry()), address(registry));
+        assertEq(gov.timelock(), address(timelock));
+    }
+
+    function test_getVotes_zeroWithoutParticipation() public view {
+        // `participatingSince` is 0 → age_ramp returns 0 → vote weight 0.
         assertEq(gov.getVotes(operator, EPOCH * 20), 0);
     }
 
-    // Base time large enough that subtracting 365 days does not underflow.
+    // Base time is a whole number of epochs, so a run that starts at epoch
+    // `(BASE - 90 days) / EPOCH` sits exactly half way up the 180-day ramp.
     // Bytes are seeded at the last fully-elapsed epoch (`tp / EPOCH - 1`),
-    // which is the window endpoint the Governor reads after #847 — settlements
-    // in the in-progress epoch (`tp / EPOCH`) are deliberately not counted.
-    uint256 internal constant BASE = 2 * 365 days;
+    // which is the window endpoint the Governor reads (#847): settlements in
+    // the in-progress epoch (`tp / EPOCH`) are not counted.
+    uint256 internal constant BASE = 720 days;
     uint256 internal immutable tp = BASE + 1;
 
-    /// @dev Epoch the vote window ends on after #847: the last fully-elapsed
-    ///      epoch as of `tp`.
+    /// @dev A run old enough for the full ramp at `tp`.
+    uint64 internal constant FULL_RAMP_SINCE = 1;
+    /// @dev A run 90 days old at `BASE`: half the default 6-month ramp.
+    uint64 internal constant HALF_RAMP_SINCE = uint64((BASE - 90 days) / EPOCH);
+
+    /// @dev Epoch the vote window ends on: the last fully-elapsed epoch as of `tp`.
     function _endEpoch() internal view returns (uint64) {
         return uint64(tp / EPOCH) - 1;
     }
@@ -97,14 +119,14 @@ contract DecdnGovernorTest is Test {
         // Ample declared capacity so the ADR 036 per-epoch cap does not bind for
         // the small byte fixtures these tests use; cap-binding is covered
         // explicitly in the declared-capacity tests below.
-        bond.setDeclaredMbpsAtEpoch(op, e, 1000);
+        registry.setDeclaredMbpsAtEpoch(op, e, 1000);
     }
 
     /// @notice The share cap is sized from the other operators' bytes, so an
     ///         operator's own (possibly self-dealt) bytes never raise its cap.
     function test_getVotes_ownBytesDoNotRaiseTheCap() public {
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 180 days));
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
         _setBytesAtTimepoint(operator, 500_000, 1_000_000);
         // others = 500k; cap = 500k × 1000 / 9000 = 55_555, which is 10% of
         // (others + cap). A total-based cap would have allowed 100k.
@@ -113,19 +135,30 @@ contract DecdnGovernorTest is Test {
 
     function test_getVotes_uncappedWhenBelowCap() public {
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 180 days));
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
         _setBytesAtTimepoint(operator, 10_000, 1_000_000);
         // 10k / 1M = 1% raw < 10% cap → 10k. Full ramp → 10k.
         assertEq(gov.getVotes(operator, tp), 10_000);
     }
 
+    /// @notice Tenure starts at the first second of the `participatingSince`
+    ///         epoch: `since × epochLength`.
     function test_getVotes_halfRamp() public {
         vm.warp(BASE + 2);
         // 90 days / 180 days = 0.5 ramp.
-        bond.setFirstBondedAt(operator, uint64(BASE - 90 days));
+        registry.setParticipatingSince(operator, HALF_RAMP_SINCE);
+        assertEq(uint256(HALF_RAMP_SINCE) * EPOCH, BASE - 90 days);
         _setBytesAtTimepoint(operator, 10_000, 1_000_000);
         // 10k raw (below cap) * 0.5 = 5_000.
         assertEq(gov.getVotes(operator, tp), 5000);
+    }
+
+    /// @notice A run that starts after the snapshot holds no weight at it.
+    function test_getVotes_runStartingAfterSnapshotIsZero() public {
+        vm.warp(BASE + 2);
+        registry.setParticipatingSince(operator, uint64(tp / EPOCH) + 1);
+        _setBytesAtTimepoint(operator, 10_000, 1_000_000);
+        assertEq(gov.getVotes(operator, tp), 0);
     }
 
     function test_quorum_isFourPercentOfTotalBytesInWindow() public {
@@ -172,12 +205,12 @@ contract DecdnGovernorTest is Test {
     ///         snapshot timepoint, not the live value.
     function test_ageRampMonthsAt_preservesPriorReadAfterLaterPush() public {
         TestableDecdnGovernor t =
-            new TestableDecdnGovernor(IFeeRouter(address(feeRouter)), ICapacityBond(address(bond)), timelock);
+            new TestableDecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
 
-        // Half-age operator: 90 days bonded under the default 6-month
+        // Half-age operator: a 90-day run under the default 6-month
         // (180-day) ramp = 0.5 multiplier on 10k served = 5k weight.
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 90 days));
+        registry.setParticipatingSince(operator, HALF_RAMP_SINCE);
         _setBytesAtTimepoint(operator, 10_000, 1_000_000);
 
         uint48 historicalTp = uint48(block.timestamp);
@@ -185,8 +218,8 @@ contract DecdnGovernorTest is Test {
         assertEq(historicalWeight, 5000);
         assertEq(t.ageRampMonthsAt(historicalTp), 6);
 
-        // Warp forward and push a tighter age-ramp (12 months — operator
-        // would no longer be at half ramp at 90 days, would drop to 0.25).
+        // Warp forward and push a longer age-ramp (12 months: the operator
+        // would drop from half ramp to a quarter at 90 days).
         vm.warp(block.timestamp + 30 days);
         t.pushAgeRampMonthsForTest(12);
 
@@ -207,14 +240,13 @@ contract DecdnGovernorTest is Test {
     ///         subclass so we can stage two distinct cap values at two
     ///         distinct timepoints without the timelock dance.
     function test_voteCapBpsAt_preservesPriorReadAfterLaterPush() public {
-        // Deploy the testable subclass on top of the existing mocks.
         TestableDecdnGovernor t =
-            new TestableDecdnGovernor(IFeeRouter(address(feeRouter)), ICapacityBond(address(bond)), timelock);
+            new TestableDecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
 
         // Stage the operator with substantial served-bytes at the historical
         // timepoint. Use full ramp so weight = capped serve directly.
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 365 days));
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
         _setBytesAtTimepoint(operator, 100_000, 1_000_000);
 
         // Capture the historical timepoint and the weight at the seeded
@@ -234,24 +266,19 @@ contract DecdnGovernorTest is Test {
         assertEq(t.voteCapBps(), 200);
         assertEq(t.voteCapBpsAt(historicalTp), 1000);
 
-        // And the actual weight at the historical timepoint is unchanged —
-        // proves `_cappedServed` consults `voteCapBpsAt(tp)`, not `voteCapBps()`.
-        // This is the core I4 invariant: an in-flight proposal whose
-        // snapshot is `historicalTp` sees the old 1000 bps cap even after
-        // governance pushed the new 200 bps.
+        // The weight at the historical timepoint is unchanged: `_cappedServed`
+        // consults `voteCapBpsAt(tp)`, not `voteCapBps()`.
         assertEq(t.getVotes(operator, historicalTp), historicalWeight);
     }
 
-    /// @notice #847 regression — the core defect. A settlement landing in the
-    ///         in-progress epoch (`tp / EPOCH`) after a proposal snapshot must
-    ///         NOT change the weight read at that snapshot. Because the window
-    ///         now ends at the last fully-elapsed epoch and `deposit`
-    ///         only ever writes the current bucket, the snapshot read is
-    ///         immutable. This assertion FAILS on the pre-#847 code (which read
-    ///         the live current-epoch bucket) and PASSES after the fix.
+    /// @notice #847 — a settlement landing in the in-progress epoch
+    ///         (`tp / EPOCH`) after a proposal snapshot does not change the
+    ///         weight read at that snapshot. The window ends at the last
+    ///         fully-elapsed epoch and `deposit` only ever writes the current
+    ///         bucket, so the snapshot read is immutable.
     function test_getVotes_immuneToCurrentEpochSettlement() public {
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 365 days));
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
         _setBytesAtTimepoint(operator, 100_000, 1_000_000);
 
         uint256 w0 = gov.getVotes(operator, tp);
@@ -270,24 +297,24 @@ contract DecdnGovernorTest is Test {
         assertEq(gov.quorum(tp), 40_000);
     }
 
-    /// @notice `firstBondedAt` is read live, so an operator whose tenure ends
-    ///         after a snapshot (an `unbond` below its floor) and re-enters
-    ///         holds 0 weight at that snapshot: the fresh stamp postdates it.
+    /// @notice `participatingSince` is read live, so an operator whose run
+    ///         ends after a snapshot (a lapse or a deregistration) and starts
+    ///         again holds 0 weight at that snapshot: the new run postdates it.
     function test_getVotes_tenureResetAfterSnapshotZeroesWeight() public {
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 365 days));
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
         _setBytesAtTimepoint(operator, 100_000, 1_000_000);
         assertEq(gov.getVotes(operator, tp), 100_000, "setup: full weight at the snapshot");
 
-        // The operator unbonds below its floor: the tenure ends.
+        // The run ends.
         vm.warp(BASE + 10);
-        bond.setFirstBondedAt(operator, 0);
-        assertEq(gov.getVotes(operator, tp), 0, "no tenure, no weight");
+        registry.setParticipatingSince(operator, 0);
+        assertEq(gov.getVotes(operator, tp), 0, "no run, no weight");
 
-        // It re-bonds `minBond`: the entry stamps a fresh tenure after `tp`.
+        // The operator rejoins: the new run starts at the next epoch, after `tp`.
         vm.warp(BASE + 20);
-        bond.setFirstBondedAt(operator, uint64(BASE + 20));
-        assertEq(gov.getVotes(operator, tp), 0, "the fresh tenure postdates the snapshot");
+        registry.setParticipatingSince(operator, uint64((BASE + 20) / EPOCH) + 1);
+        assertEq(gov.getVotes(operator, tp), 0, "the new run postdates the snapshot");
     }
 
     /// @notice #847 edge — before any epoch has fully elapsed (snapshot inside
@@ -296,7 +323,7 @@ contract DecdnGovernorTest is Test {
     function test_getVotes_zeroBeforeFirstElapsedEpoch() public {
         // A timepoint strictly inside epoch 0.
         uint256 early = EPOCH - 1;
-        bond.setFirstBondedAt(operator, 0);
+        registry.setParticipatingSince(operator, 0);
         // Even with bytes seeded in epoch 0, nothing is counted yet.
         feeRouter.setBytes(operator, 0, 100_000);
         feeRouter.setTotalBytes(0, 1_000_000);
@@ -312,13 +339,10 @@ contract DecdnGovernorTest is Test {
 
     /// @notice #847 — an operator whose bytes are ONLY in the in-progress epoch
     ///         (none in any elapsed epoch) reads exactly 0 weight and contributes
-    ///         0 to quorum. This is the standalone "in-progress excluded" case;
-    ///         `test_getVotes_immuneToCurrentEpochSettlement` proves the elapsed
-    ///         bucket is unaffected, this proves the in-progress bucket alone is
-    ///         not counted.
+    ///         0 to quorum.
     function test_getVotes_inProgressOnlyBytesReadZero() public {
         vm.warp(BASE + 2);
-        bond.setFirstBondedAt(operator, uint64(BASE - 365 days));
+        registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
 
         // Bytes exist only in the current (in-progress) epoch — nothing elapsed.
         uint64 currentEpoch = uint64(tp / EPOCH);
@@ -332,39 +356,42 @@ contract DecdnGovernorTest is Test {
     // ADR 036 § Formula — declared-capacity cap. `declaredMbps × epochLength ×
     // 125_000` is the max bytes the declared line could deliver in an epoch.
     // Short-epoch (1s) harness so the cap is hand-sized: 1 Mbps × 1 s × 125_000
-    // = 125_000 bytes. firstBondedAt = 1 (non-zero) + tp2 = 400 days ⇒ full ramp.
+    // = 125_000 bytes. participatingSince = 1 (tenure from second 1) + tp2 =
+    // 400 days ⇒ full ramp.
+    function _shortEpochGovernor() internal returns (MockFeeRouter fr, MockOperatorRegistry r, DecdnGovernor g) {
+        fr = new MockFeeRouter(WINDOW, 1);
+        r = new MockOperatorRegistry(1);
+        g = new DecdnGovernor(IFeeRouter(address(fr)), IOperatorRegistry(address(r)), timelock);
+    }
+
     function test_getVotes_capsAtDeclaredCapacity_shortEpoch() public {
-        MockFeeRouter fr = new MockFeeRouter(WINDOW, 1);
-        MockCapacityBond cb = new MockCapacityBond();
-        DecdnGovernor g = new DecdnGovernor(IFeeRouter(address(fr)), ICapacityBond(address(cb)), timelock);
+        (MockFeeRouter fr, MockOperatorRegistry r, DecdnGovernor g) = _shortEpochGovernor();
 
         uint256 tp2 = 400 days; // full age ramp (horizon 180 days)
         uint64 e = uint64(tp2) - 1; // epochLength 1s → last fully-elapsed epoch
-        cb.setFirstBondedAt(operator, 1); // non-zero sentinel → ramp not auto-zeroed
+        r.setParticipatingSince(operator, 1);
 
         fr.setBytes(operator, e, 300_000); // served above the capacity cap
         fr.setTotalBytes(e, 1_000_000_000); // 10% share cap = 100_000_000 ≫ served
-        cb.setDeclaredMbpsAtEpoch(operator, e, 1); // cap = 1 × 1 × 125_000 = 125_000
+        r.setDeclaredMbpsAtEpoch(operator, e, 1); // cap = 1 × 1 × 125_000 = 125_000
 
         // min(served 300_000, capacityCap 125_000, shareCap 100_000_000) = 125_000.
         assertEq(g.getVotes(operator, tp2), 125_000);
     }
 
     function test_getVotes_burstFair_onlyOverLineEpochClipped() public {
-        MockFeeRouter fr = new MockFeeRouter(WINDOW, 1);
-        MockCapacityBond cb = new MockCapacityBond();
-        DecdnGovernor g = new DecdnGovernor(IFeeRouter(address(fr)), ICapacityBond(address(cb)), timelock);
+        (MockFeeRouter fr, MockOperatorRegistry r, DecdnGovernor g) = _shortEpochGovernor();
 
         uint256 tp2 = 400 days;
         uint64 end = uint64(tp2) - 1;
-        cb.setFirstBondedAt(operator, 1);
+        r.setParticipatingSince(operator, 1);
 
         // Epoch `end`: 300k served, cap 125k → clipped to 125k.
         fr.setBytes(operator, end, 300_000);
-        cb.setDeclaredMbpsAtEpoch(operator, end, 1); // 125_000
+        r.setDeclaredMbpsAtEpoch(operator, end, 1); // 125_000
         // Epoch `end-1`: 50k served, cap 125k → full 50k (under line, untouched).
         fr.setBytes(operator, end - 1, 50_000);
-        cb.setDeclaredMbpsAtEpoch(operator, end - 1, 1);
+        r.setDeclaredMbpsAtEpoch(operator, end - 1, 1);
         fr.setTotalBytes(end, 1_000_000_000); // share cap non-binding
 
         // 125_000 + 50_000 = 175_000; no cross-epoch penalty.
@@ -372,13 +399,11 @@ contract DecdnGovernorTest is Test {
     }
 
     function test_getVotes_zeroDeclaredCapacity_zeroWeight() public {
-        MockFeeRouter fr = new MockFeeRouter(WINDOW, 1);
-        MockCapacityBond cb = new MockCapacityBond();
-        DecdnGovernor g = new DecdnGovernor(IFeeRouter(address(fr)), ICapacityBond(address(cb)), timelock);
+        (MockFeeRouter fr, MockOperatorRegistry r, DecdnGovernor g) = _shortEpochGovernor();
 
         uint256 tp2 = 400 days;
         uint64 e = uint64(tp2) - 1;
-        cb.setFirstBondedAt(operator, 1); // full ramp, so the ONLY zeroing cause is the cap
+        r.setParticipatingSince(operator, 1); // full ramp, so the ONLY zeroing cause is the cap
         fr.setBytes(operator, e, 300_000);
         fr.setTotalBytes(e, 1_000_000_000);
         // No declared capacity anywhere in the window → cap 0 → weight 0.

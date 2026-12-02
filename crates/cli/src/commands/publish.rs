@@ -516,7 +516,7 @@ fn single_tx_receipt(decoded: Option<String>, tx: Option<B256>) -> String {
 /// guards below apply to unseating.
 const ADD_ORIGIN_HINT: &str = "the signer must be a vetted publisher (see `decdn publish vet`) \
      and own the namespace; the operator must \
-     be an active bonded node, not blacklisted, not already seated, and must fit under \
+     be a registered node, not blacklisted, not already seated, and must fit under \
      maxOriginsPerNamespace";
 
 /// What happened to one operator in the seating loop.

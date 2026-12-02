@@ -26,7 +26,7 @@ uint256 constant SWEEP_BATCH_LIMIT = 32;
 ///         `sweep` sends a batch of operators' `pending` to the governance
 ///         chain in one bridge transfer through the variant's bridge.
 /// @dev    No governance, no roles, no setters: every parameter is a
-///         constructor immutable. The pool reads no `CapacityBond` state. The
+///         constructor immutable. The pool reads no `OperatorRegistry` state. The
 ///         immutable `pauser` can block `openPool` and `topUp` until the
 ///         sunset; `redeemMany`, `sweep`, `closePool` and `reclaim` never
 ///         pause. A variant implements `_sweepFee` and `_sendSweep`.

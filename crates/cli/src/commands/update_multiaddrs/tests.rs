@@ -60,7 +60,7 @@ fn inactive_message_names_both_routes() {
     let err = ensure_submittable(&p).expect_err("inactive must not proceed");
     let msg = format!("{err}");
     assert!(msg.contains("node register"), "names re-entry: {msg}");
-    assert!(msg.contains("unbond --all"), "names the exit: {msg}");
+    assert!(msg.contains("deposit withdraw"), "names the exit: {msg}");
 }
 
 #[test]

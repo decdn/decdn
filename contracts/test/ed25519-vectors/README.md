@@ -2,7 +2,7 @@
 
 Differential test-vector generator for [`Ed25519Verifier.sol`](../../src/Ed25519Verifier.sol).
 Emits the Solidity consumed by [`Ed25519Verifier.t.sol`](../Ed25519Verifier.t.sol)
-and [`CapacityBondRegionE2E.t.sol`](../CapacityBondRegionE2E.t.sol), writing it
+and [`OperatorRegistry.t.sol`](../OperatorRegistry.t.sol), writing it
 into those files in place (see [Regenerate](#regenerate)).
 
 The on-chain verifier must be **at least as strict as `ed25519-dalek::verify_strict`** —
@@ -15,7 +15,7 @@ reference implementation rather than against our own re-derivation.
 
 ```bash
 cargo run -- --write   # from this directory: splices both .t.sol files in place
-(cd ../.. && forge fmt test/Ed25519Verifier.t.sol test/CapacityBondRegionE2E.t.sol)
+(cd ../.. && forge fmt test/Ed25519Verifier.t.sol test/OperatorRegistry.t.sol)
 ```
 
 `--write` replaces everything between the `AUTO-GENERATED` / `END AUTO-GENERATED`
@@ -23,7 +23,7 @@ markers in each consuming test — you no longer copy-paste by hand:
 
 - `Ed25519Verifier.t.sol` — the `smallOrder` array, `OFF_CURVE_PK`, and
   `_validVectors()` (sections 1–3).
-- `CapacityBondRegionE2E.t.sol` — the `REG_*` constants (section 4).
+- `OperatorRegistry.t.sol` — the `REG_*` constants (section 4).
 
 Always run `forge fmt` afterwards: the generator emits unformatted Solidity and
 `forge fmt` owns the final layout (numeric separators, line wrapping). Plain
@@ -54,7 +54,7 @@ populated by a normal workspace build — no network fetch required.
 Bumping a pin is a deliberate act: update the `=` pins here **and** in the
 node's `ed25519-dalek` (root `Cargo.toml`) together — the pin-parity guard fails
 if they diverge — then re-run `cargo run -- --write`, `forge fmt`, and confirm
-the `Ed25519Verifier` and `CapacityBondRegionE2E` suites still pass. Also update
+the `Ed25519Verifier` and `OperatorRegistry` suites still pass. Also update
 the `Reference:` line and the version literals in `src/main.rs`.
 `Cargo.lock` is committed (this is a binary, not a library)
 so the transitive closure is reproducible too. This crate carries an empty
@@ -75,10 +75,10 @@ excludes `contracts/` anyway).
    dalek's `decompress()` returns `None`. Isolates the on-curve guard from the
    non-canonical-`y` guard.
 4. **1 `registerNode` ownership vector** — a real ed25519 signature over the
-   `CapacityBond.registerNode` digest
+   `OperatorRegistry.registerNode` digest
    `keccak256(nodeId ‖ operator ‖ chainId ‖ registrationNonce)`, with the public
    key as the NodeId. The operator is Foundry's default account #0 and `chainId`
    is pinned to
    the Foundry default `31337`; the consuming test asserts both so any drift
-   fails loudly. Lets `CapacityBondRegionE2E.t.sol` register a node through the
+   fails loudly. Lets `OperatorRegistry.t.sol` register a node through the
    production verifier instead of a mock.

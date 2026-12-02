@@ -9,10 +9,10 @@ import { TimelockController } from "@openzeppelin/contracts/governance/TimelockC
 
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
-import { ICapacityBond } from "../src/interfaces/ICapacityBond.sol";
+import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
 import { MockFeeRouter } from "./mocks/MockFeeRouter.sol";
-import { MockCapacityBond } from "./mocks/MockCapacityBond.sol";
+import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// @notice Minimal EIP-1271 smart-contract wallet: approves a signature iff it
 ///         is a valid ECDSA signature from `owner`. Used to prove
@@ -33,17 +33,17 @@ contract MockERC1271Wallet is IERC1271 {
 /// @title DecdnGovernor vote-delegation tests
 /// @notice Exercises the EIP-712 delegation registry (ADR 009 / ADR 026,
 ///         Governor Bravo pattern): a delegatee casts an operator's vote while
-///         the served-bytes weight, bond, and NodeId binding stay on the
+///         the served-bytes weight, deposit, and NodeId binding stay on the
 ///         operator. Covers direct + signed delegation, revocation, expiry,
 ///         nonce replay, the `NotDelegatee` guard, double-vote prevention
 ///         (operator-keyed `hasVoted`), the per-operator cap, batch casting,
 ///         EIP-1271 contract signers, and a full delegated pass to `Succeeded`.
-/// @dev    Uses mock `FeeRouter` + `CapacityBond` (as `DecdnGovernor.t.sol`
+/// @dev    Uses mock `FeeRouter` + `OperatorRegistry` (as `DecdnGovernor.t.sol`
 ///         does) so vote weight is injected directly; delegation mechanics are
 ///         independent of the weight source.
 contract DecdnGovernorDelegationTest is Test {
     MockFeeRouter internal feeRouter;
-    MockCapacityBond internal bond;
+    MockOperatorRegistry internal registry;
     TimelockController internal timelock;
     DecdnGovernor internal gov;
 
@@ -74,14 +74,14 @@ contract DecdnGovernorDelegationTest is Test {
 
     function setUp() public {
         feeRouter = new MockFeeRouter(WINDOW, EPOCH);
-        bond = new MockCapacityBond();
+        registry = new MockOperatorRegistry(EPOCH);
 
         address[] memory empty = new address[](0);
         address[] memory exec = new address[](1);
         exec[0] = address(0);
         timelock = new TimelockController(2 days, empty, exec, address(this));
 
-        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), ICapacityBond(address(bond)), timelock);
+        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
         // Production wiring: proposals open once the Governor proposes on the timelock.
         timelock.grantRole(timelock.PROPOSER_ROLE(), address(gov));
 
@@ -106,21 +106,22 @@ contract DecdnGovernorDelegationTest is Test {
     ///      trailing window read during propose (`clock()-1`) and voting
     ///      (`proposalSnapshot`). Total bytes/epoch is set once per epoch.
     function _seedOperator(address op, uint256 perOp) internal {
-        bond.setFirstBondedAt(op, uint64(T - 400 days)); // past the 6-month ramp
+        registry.setParticipatingSince(op, 1); // a run from epoch 1: past the 6-month ramp
         for (uint64 e = 180; e <= 205; e++) {
             feeRouter.setBytes(op, e, perOp);
             feeRouter.setTotalBytes(e, PER_TOTAL);
             // Ample declared capacity so the ADR 036 per-epoch cap does not
             // bind for these fixtures; cap-binding is covered explicitly in
             // DecdnGovernor.t.sol's declared-capacity tests.
-            bond.setDeclaredMbpsAtEpoch(op, e, 1000);
+            registry.setDeclaredMbpsAtEpoch(op, e, 1000);
         }
     }
 
-    /// @dev Propose a no-op action and warp into the active voting window.
+    /// @dev Propose an ordinary no-op action and warp into the active voting
+    ///      window.
     function _activeProposal() internal returns (uint256 proposalId, uint256 snapshot) {
         address[] memory targets = new address[](1);
-        targets[0] = address(gov);
+        targets[0] = address(feeRouter);
         uint256[] memory values = new uint256[](1);
         bytes[] memory calldatas = new bytes[](1);
         calldatas[0] = "";

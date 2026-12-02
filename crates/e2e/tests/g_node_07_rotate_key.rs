@@ -1,5 +1,5 @@
 //! G-NODE-07: `decdn node rotate-key --key iroh` — operator key rotation end to
-//! end against a real `CapacityBond` and a live daemon (#1034).
+//! end against a real `OperatorRegistry` and a live daemon (#1034).
 //!
 //! Drives the production CLI binary through the runbook's § iroh node-key
 //! rotation only, and asserts the three properties that make rotation safe to
@@ -14,7 +14,8 @@
 //! 2. **The retired key stops serving and the new one starts.** iroh
 //!    authenticates the peer key in the QUIC handshake, so this is checked by
 //!    dialing both ids at the same socket.
-//! 3. **Money is untouched.** The bond, tier, `firstBondedAt`, and the open
+//! 3. **Money is untouched.** The deposit, declared capacity, tenure
+//!    (`participatingSince`), and the open
 //!    payment pool all key on the Ethereum address, which does not change — and a
 //!    delivery paid for before the rotation still settles on-chain after it.
 //!
@@ -33,9 +34,9 @@
 //! issue names: a key swapped without a matching `bindNodeId` leaves the node
 //! **unroutable**, which must be flagged rather than silently tolerated, and
 //! must be repairable. The third walks `--key eth`, the other half of the
-//! runbook — the Ethereum-address migration, which has no rebinding API and so
-//! moves the whole identity, resetting `firstBondedAt` and the node id on the
-//! way.
+//! runbook: one `migrate` moves the registration, node id, deposit and declared
+//! capacity to a new address, bars the old address for good, and restarts
+//! tenure at the migration epoch.
 
 #![cfg(feature = "anvil-e2e")]
 // Test scaffolding legitimately uses unwrap/expect/panic; the workspace
@@ -79,16 +80,10 @@ const STOP_BUDGET: Duration = Duration::from_secs(60);
 /// the same sizing `g_node_01_onboarding.rs` relies on.
 const PAYLOAD_LEN: usize = 2 * MIB;
 
-/// The Ethereum leg runs four sequential CLI invocations, the last of which
-/// bonds and registers a new address, so it takes the heavy journey tier
-/// rather than the standard one (see [`decdn_e2e::timeout`] for the tier rule).
+/// The Ethereum leg runs several sequential CLI invocations and an epoch warp,
+/// so it takes the heavy journey tier rather than the standard one (see
+/// [`decdn_e2e::timeout`] for the tier rule).
 const ETH_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
-
-/// Tier declared on the migrated-to address. The contract's `minCapacityMbps`
-/// default, and far below the bond curve's crossover with `minBond` — so the
-/// re-bond target resolves to `minBond` and the funding step stays small. The
-/// test derives the actual figure from chain state rather than trusting this.
-const REONBOARD_MBPS: u64 = 10;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rotate_key_rebinds_the_node_id_and_preserves_in_flight_vouchers() -> anyhow::Result<()> {
@@ -127,12 +122,12 @@ async fn run_rotation() -> anyhow::Result<()> {
 
     // Economic state captured BEFORE the rotation, so the carry-over assertions
     // below compare against what was actually there rather than a re-read.
-    let bond_before = chain.active_bond(operator).await?;
+    let deposit_before = chain.projected_deposit(operator).await?;
     let mbps_before = chain.declared_mbps(operator).await?;
-    let first_bonded_before = chain.first_bonded_at(operator).await?;
+    let since_before = chain.participating_since(operator).await?;
     assert!(
-        bond_before > U256::ZERO && first_bonded_before > 0,
-        "fixture must have a real bond to prove rotation preserves it"
+        deposit_before > U256::ZERO && since_before > 0,
+        "fixture must have a real deposit and run to prove rotation preserves them"
     );
 
     // ---- 1. Pay for a delivery under the OLD identity, so there is a voucher
@@ -234,15 +229,16 @@ async fn run_rotation() -> anyhow::Result<()> {
     // ---- 4. Nothing economic moved. This is the runbook's carry-over table,
     // asserted rather than trusted.
     assert_eq!(
-        chain.active_bond(operator).await?,
-        bond_before,
-        "the bond keys on the Ethereum address and must survive rotation"
+        chain.projected_deposit(operator).await?,
+        deposit_before,
+        "the deposit keys on the Ethereum address and must survive rotation"
     );
     assert_eq!(chain.declared_mbps(operator).await?, mbps_before);
     assert_eq!(
-        chain.first_bonded_at(operator).await?,
-        first_bonded_before,
-        "firstBondedAt anchors the governance age ramp; an iroh rotation must not reset it"
+        chain.participating_since(operator).await?,
+        since_before,
+        "participatingSince anchors the governance tenure ramp; an iroh rotation must not \
+         restart it"
     );
 
     // ---- 5. The daemon, stopped in step 2b, picks up the new identity on
@@ -490,15 +486,14 @@ async fn eth_rotation_moves_the_whole_identity() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The Ethereum-key path: no rebinding API exists for the on-chain address, so
-/// the migration moves the whole identity.
+/// The Ethereum-key path: one `migrate` moves the registration, node id,
+/// deposit and declared capacity from the old address to a new one. The new
+/// keystore signs its acceptance; the old keystore sends the transaction.
 ///
-/// Each invocation reads chain state and performs the next step, so the journey
-/// is written the way an operator actually runs it — the same command, three
-/// times, then once more with the new keystore. What is asserted at each
-/// step is the state transition the operator is paying for, plus the two costs
-/// the runbook names and this path cannot avoid: `firstBondedAt` resets, and the
-/// node id changes.
+/// What is asserted is what the operator keeps (node id, deposit, declared
+/// capacity, participation), what it gives up (the old address can never
+/// register again), and the one cost the runbook names: tenure restarts at the
+/// migration epoch.
 #[allow(
     clippy::cognitive_complexity,
     clippy::too_many_lines,
@@ -515,11 +510,11 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
     let (node, _hash) = NodeFixture::launch(&chain, "DE", b"g-node-07 eth fixture").await?;
     let old_operator = node.operator_addr();
     let old_node_id = chain.node_id_of(old_operator).await?;
-    let bond_amount = chain.active_bond(old_operator).await?;
-    let first_bonded_before = chain.first_bonded_at(old_operator).await?;
-    assert!(bond_amount > U256::ZERO && first_bonded_before > 0);
+    let mbps_before = chain.declared_mbps(old_operator).await?;
+    let since_before = chain.participating_since(old_operator).await?;
+    assert!(since_before > 0, "the fixture operator participates");
 
-    // The new address, funded but not yet onboarded. Its keystore lives outside
+    // The new address, with gas only. Its keystore lives outside
     // the node's data dir so the two are never confusable — the migration reads
     // one and writes the other.
     let new_home = tempfile::tempdir().context("new keystore dir")?;
@@ -541,20 +536,18 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
     let new_keystore = decdn_incentive::eth_identity::keystore_path(new_home.path());
     chain.fund_eth(new_operator, 100).await?;
 
-    // ---- 0. A same-address `--new-keystore` is refused on the FIRST
-    // invocation, before anything is submitted.
-    //
-    // This is the whole point of validating the flag ahead of the phase
-    // branches: with the guard past the early returns, passing the
-    // node's own keystore is accepted silently here and only refused at the
-    // re-onboarding call — two transactions later, with the tier already
-    // cleared, the bond withdrawn, and nothing gained. Asserting the
-    // operator is still registered afterwards is what pins "refused *before*
-    // `deregisterNode`" rather than merely "refused".
+    let new_keystore_arg = new_keystore.display().to_string();
+
+    // ---- 0. A same-address `--new-keystore` is refused before anything is
+    // submitted: the old address stays registered with its deposit.
     let own_keystore = decdn_incentive::eth_identity::keystore_path(node.data_dir());
     let same_address = run_eth_cli_raw(
         &node,
-        &["--new-keystore", &own_keystore.display().to_string()],
+        &[
+            "--new-keystore",
+            &own_keystore.display().to_string(),
+            "--accept-terms",
+        ],
     )
     .await?;
     assert!(
@@ -562,133 +555,122 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
         "migrating to the address being migrated away from must be refused"
     );
     assert!(
-        String::from_utf8_lossy(&same_address.stderr).contains("SAME address"),
-        "the refusal must name the mistake: {}",
-        String::from_utf8_lossy(&same_address.stderr)
-    );
-    assert!(
         chain.is_registered(old_operator).await?,
-        "the refusal must come BEFORE deregisterNode — nothing may have been submitted"
+        "the refusal must come before `migrate`: nothing may have been submitted"
     );
 
-    // ---- 1. Deregister. The fixture never declared a tier, so the phase
-    // reports 0 — which is exactly why the re-onboarding step below has to be
-    // told one explicitly.
-    let out = run_eth_cli(&node, &[]).await?;
-    let receipt = last_json_line(&out)?;
-    assert_eq!(json_str(&receipt, "key"), Some("eth"));
-    assert_eq!(json_str(&receipt, "phase"), Some("deregister"));
-    assert!(json_str(&receipt, "deregister_tx").is_some(), "{receipt}");
-    assert!(
-        !chain.is_registered(old_operator).await?,
-        "the old address must have left the active set"
-    );
-    assert_eq!(
-        chain.active_bond(old_operator).await?,
-        bond_amount,
-        "deregistration must not move the bond — that is a separate operation"
-    );
+    // ---- 1. Step one epoch on, so the tenure restart below is observable:
+    // a migration in the run's first epoch keeps the same `participatingSince`.
+    chain.warp_to_next_epoch().await?;
+    let migration_epoch = chain.current_epoch().await?;
+    assert!(migration_epoch > since_before);
+    let deposit_before = chain.projected_deposit(old_operator).await?;
+    assert!(deposit_before > U256::ZERO, "a real deposit to carry over");
 
-    // ---- 2. Unbond. The same command, no new flags: the phase came from the
-    // chain, not from the operator remembering where they were. The whole bond
-    // returns to the OLD address in this one transaction.
-    let before = chain.token_balance(old_operator).await?;
-    let out = run_eth_cli(&node, &[]).await?;
-    let receipt = last_json_line(&out)?;
-    assert_eq!(json_str(&receipt, "phase"), Some("unbond"));
-    assert!(json_str(&receipt, "unbond_tx").is_some(), "{receipt}");
-    assert_eq!(
-        chain.token_balance(old_operator).await? - before,
-        bond_amount,
-        "every base unit came back to the OLD address"
-    );
-    assert_eq!(chain.active_bond(old_operator).await?, U256::ZERO);
-    assert_eq!(
-        chain.first_bonded_at(old_operator).await?,
-        0,
-        "a full unbond ends the old address's tenure"
-    );
-
-    // ---- 3. Re-onboard on the new address. It needs its own TOKEN — the
-    // command checks the balance but never moves funds between the operator's
-    // addresses, which is the operator's decision to make.
-    let target = chain
-        .min_bond()
-        .await?
-        .max(chain.bond_required(REONBOARD_MBPS).await?);
-    chain.transfer_token(new_operator, target).await?;
-    // `firstBondedAt` is a block timestamp, and anvil can mine the old bond and
-    // the new one inside the same second. Step past it so the reset below is
-    // observable as a strictly later anchor.
-    chain.advance_time(1).await?;
-
-    let out = run_eth_cli(
+    // ---- 2. `--dry-run` previews without submitting.
+    let preview = run_eth_cli(
         &node,
         &[
             "--new-keystore",
-            &new_keystore.display().to_string(),
-            "--mbps",
-            &REONBOARD_MBPS.to_string(),
+            &new_keystore_arg,
             "--accept-terms",
+            "--dry-run",
         ],
     )
     .await?;
-    let receipt = last_json_line(&out)?;
-    assert_eq!(json_str(&receipt, "phase"), Some("reonboard"));
-    assert_eq!(
-        json_str(&receipt, "new_operator"),
-        Some(format!("{new_operator:#x}").as_str())
-    );
-    assert!(json_str(&receipt, "register_tx").is_some(), "{receipt}");
-
+    let receipt = last_json_line(&preview)?;
+    assert_eq!(json_str(&receipt, "key"), Some("eth"), "{receipt}");
+    assert_eq!(json_bool(&receipt, "submitted"), Some(false), "{receipt}");
     assert!(
-        chain.is_active(new_operator).await?,
-        "the new address must be bonded and registered"
-    );
-    assert_eq!(chain.declared_mbps(new_operator).await?, REONBOARD_MBPS);
-
-    // ---- 4. The two costs this path cannot avoid, asserted rather than
-    // assumed.
-    //
-    // A fresh node id, because `deregisterNode` leaves `nodeIdToAddress`
-    // pointing at the OLD address — so re-registering the original from a new
-    // address would revert `NodeIdAlreadyBound`.
-    let new_node_id = chain.node_id_of(new_operator).await?;
-    assert_ne!(
-        new_node_id, old_node_id,
-        "the migration must register a fresh node id"
-    );
-    assert_eq!(
-        json_str(&receipt, "new_node_id"),
-        Some(format!("{new_node_id:#x}").as_str()),
-        "the receipt must name the id it minted"
-    );
-    assert_eq!(
-        chain.operator_of_node_id(old_node_id).await?,
-        old_operator,
-        "the ORIGINAL id is still held by the old address — that is why it cannot be reused, and \
-         why carrying it across needs a `--key iroh` rebind on the old address first"
+        chain.is_registered(old_operator).await?,
+        "a preview must not migrate"
     );
 
-    // And a reset age-ramp anchor: `firstBondedAt` is per-address, the full
-    // unbond cleared the old address's value, and the new address starts its
-    // own at this bond.
-    let first_bonded_after = chain.first_bonded_at(new_operator).await?;
-    assert!(
-        first_bonded_after > first_bonded_before,
-        "firstBondedAt must restart on the new address ({first_bonded_after} vs \
-         {first_bonded_before}) — this is the governance age-ramp cost the runbook names"
-    );
-
-    // ---- 5. Re-running is a no-op rather than a second migration.
+    // ---- 3. The migration: one transaction, sent by the old address and
+    // accepted by the new one.
     let out = run_eth_cli(
         &node,
-        &["--new-keystore", &new_keystore.display().to_string()],
+        &["--new-keystore", &new_keystore_arg, "--accept-terms"],
     )
     .await?;
     let receipt = last_json_line(&out)?;
-    assert_eq!(json_str(&receipt, "phase"), Some("complete"));
-    assert_eq!(json_bool(&receipt, "submitted"), Some(false));
+    assert_eq!(json_str(&receipt, "key"), Some("eth"), "{receipt}");
+    assert_eq!(json_bool(&receipt, "submitted"), Some(true), "{receipt}");
+
+    // ---- 4. What moved: registration, node id, deposit, declared capacity
+    // and participation, all onto the new address.
+    assert!(
+        chain.is_registered(new_operator).await?,
+        "the new address holds the registration"
+    );
+    assert!(
+        chain.is_active(new_operator).await?,
+        "a run in progress carries over, so the new address participates at once"
+    );
+    assert_eq!(
+        chain.node_id_of(new_operator).await?,
+        old_node_id,
+        "the node id stays: the daemon's iroh key needs no rebinding"
+    );
+    assert_eq!(
+        chain.operator_of_node_id(old_node_id).await?,
+        new_operator,
+        "and resolves to the new address"
+    );
+    assert_eq!(
+        chain.projected_deposit(new_operator).await?,
+        deposit_before,
+        "the deposit moves whole"
+    );
+    assert_eq!(chain.declared_mbps(new_operator).await?, mbps_before);
+
+    // ---- 5. What the old address gives up: everything, for good.
+    assert!(
+        !chain.is_registered(old_operator).await?,
+        "the old address leaves the registry"
+    );
+    assert_eq!(chain.projected_deposit(old_operator).await?, U256::ZERO);
+    assert_eq!(chain.node_id_of(old_operator).await?, B256::ZERO);
+    assert!(chain.migrated_away(old_operator).await?);
+    let err = chain
+        .register_node_raw(
+            node.operator(),
+            &iroh::SecretKey::generate(),
+            "DE",
+            "/ip4/127.0.0.1/udp/1/quic-v1",
+        )
+        .await
+        .err()
+        .context("a migrated-away address must never register again")?;
+    decdn_e2e::assert::expect_revert_anyhow::<decdn_e2e::bindings::CapacityBond::AddressMigrated>(
+        &err,
+        "registerNode from a migrated-away address",
+    )?;
+
+    // ---- 6. The cost the runbook names: tenure restarts at the migration
+    // epoch, so the governance age ramp starts over.
+    assert_eq!(
+        chain.participating_since(new_operator).await?,
+        migration_epoch,
+        "tenure restarts at the migration epoch (was {since_before})"
+    );
+
+    // ---- 7. Re-running submits nothing: the old address holds no
+    // registration to move.
+    let again = run_eth_cli_raw(
+        &node,
+        &["--new-keystore", &new_keystore_arg, "--accept-terms"],
+    )
+    .await?;
+    if again.status.success() {
+        let receipt = last_json_line(&again)?;
+        assert_eq!(json_bool(&receipt, "submitted"), Some(false), "{receipt}");
+    }
+    assert_eq!(
+        chain.projected_deposit(new_operator).await?,
+        deposit_before,
+        "a re-run moves nothing"
+    );
 
     Ok(())
 }
@@ -732,7 +714,7 @@ async fn client_open_served(
 }
 
 /// Run `decdn node <args…>` against the fixture's config + keystore, asserting
-/// a clean exit. Mirrors `g_node_06_unbond.rs::run_node_cli`.
+/// a clean exit. Mirrors `g_node_06_withdraw.rs::run_node_cli`.
 async fn run_node_cli(node: &NodeFixture, args: &[&str]) -> anyhow::Result<Output> {
     let out = run_node_cli_raw(node, args).await?;
     anyhow::ensure!(

@@ -9,13 +9,13 @@
 //!      reference implementation (agreement with dalek == RFC 8032 conformance
 //!      for the 32-byte-message case our protocol uses).
 //!   3. One off-curve public key (`OFF_CURVE_PK`) for `Ed25519Verifier.t.sol`.
-//!   4. A `CapacityBond.registerNode` vector for `CapacityBondRegionE2E.t.sol`:
+//!   4. An `OperatorRegistry.registerNode` vector for `OperatorRegistry.t.sol`:
 //!      a real ed25519 signature over the on-chain ownership digest
 //!      `keccak256(nodeId ‖ operator ‖ chainId ‖ registrationNonce)`, so the
 //!      e2e test can register a node through the production verifier.
 //!
 //! Sections 1–3 form one `AUTO-GENERATED` block in `Ed25519Verifier.t.sol`;
-//! section 4 forms another in `CapacityBondRegionE2E.t.sol`.
+//! section 4 forms another in `OperatorRegistry.t.sol`.
 //!
 //! Usage (offline-capable; see README.md):
 //!   `cargo run`            — print both blocks to stdout.
@@ -66,11 +66,11 @@ fn main() {
             &verifier_block,
         );
         splice(
-            &format!("{manifest}/../CapacityBondRegionE2E.t.sol"),
+            &format!("{manifest}/../OperatorRegistry.t.sol"),
             &register_block,
         );
         eprintln!(
-            "wrote test/Ed25519Verifier.t.sol and test/CapacityBondRegionE2E.t.sol; \
+            "wrote test/Ed25519Verifier.t.sol and test/OperatorRegistry.t.sol; \
              run `forge fmt` next"
         );
     } else {
@@ -210,10 +210,10 @@ fn build_verifier_block() -> String {
     o
 }
 
-/// Section 4: the `CapacityBond.registerNode` ownership vector for
-/// `CapacityBondRegionE2E.t.sol`.
+/// Section 4: the `OperatorRegistry.registerNode` ownership vector for
+/// `OperatorRegistry.t.sol`.
 ///
-/// `CapacityBond._verifyEd25519OwnershipSignature` checks
+/// `OperatorRegistry._verifyEd25519OwnershipSignature` checks
 /// `ed25519Verifier.verify(nodeId, messageHash, sig)` where
 ///   messageHash = keccak256(abi.encodePacked(
 ///       nodeId (bytes32), msg.sender (address, 20B),
@@ -226,7 +226,7 @@ fn build_verifier_block() -> String {
 /// time. We use Foundry's default account #0 (mnemonic "test test ... junk"),
 /// whose private key is forge-signable in the test (for the EIP-712 binding
 /// signature) and whose address is well-known and stable.
-/// `CapacityBondRegionE2E.t.sol` asserts `vm.addr(REG_OP_PK) == REG_OPERATOR` so
+/// `OperatorRegistry.t.sol` asserts `vm.addr(REG_OP_PK) == REG_OPERATOR` so
 /// any drift fails loudly.
 fn build_register_node_block() -> String {
     // Foundry / anvil default account #0.
@@ -264,7 +264,7 @@ fn build_register_node_block() -> String {
     o.push('\n');
     let _ = writeln!(
         o,
-        "    // -- registerNode ownership vector (CapacityBondRegionE2E.t.sol) --"
+        "    // -- registerNode ownership vector (OperatorRegistry.t.sol) --"
     );
     let _ = writeln!(
         o,

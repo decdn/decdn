@@ -152,9 +152,9 @@ pub(crate) fn validate_region(raw: &str) -> anyhow::Result<Region> {
 pub(crate) fn ensure_submittable(plan: &Plan) -> anyhow::Result<()> {
     anyhow::ensure!(
         plan.active,
-        "this operator is not in the active node set — `updateRegion` would revert \
-         NodeNotActive. Re-enter with `decdn node register`, or exit the bond with \
-         `decdn node unbond --all`."
+        "this operator is not registered, so `updateRegion` would revert NodeNotActive. \
+         Re-enter with `decdn node register`, or take out the deposit with \
+         `decdn node deposit withdraw`."
     );
     Ok(())
 }

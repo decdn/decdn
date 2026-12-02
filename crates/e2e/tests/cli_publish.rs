@@ -18,7 +18,7 @@
 //!    directory does not watch these events: it resolves each namespace lazily,
 //!    on demand, so this suite verifies the on-chain effect only.
 //! 5. A multi-operator `assign` is N transactions, so it can land half-way:
-//!    one good, one unbonded, and one the loop never reaches. The good seat
+//!    one good, one unregistered, and one the loop never reaches. The good seat
 //!    stays live on-chain and the `status=partial` receipt names all three with
 //!    distinct states, printed before the command exits non-zero.
 //!
@@ -88,9 +88,9 @@ async fn run() -> anyhow::Result<()> {
 
     // A single onboarded operator plays both roles: the publisher whose keystore
     // signs the `decdn publish` writes (and therefore owns the namespace it
-    // creates), and the active bonded node the `assign` seats as an authorized
-    // origin — `addOrigin` gates every operator on `CapacityBond.isActive`,
-    // which onboarding satisfies. The node fixture also renders the `node.toml`
+    // creates), and the registered node the `assign` seats as an authorized
+    // origin — `addOrigin` gates every operator on
+    // `OperatorRegistry.isRegistered`, which onboarding satisfies. The node fixture also renders the `node.toml`
     // the CLI reads its `[blockchain]` coordinates + keystore from.
     let serve_blob = b"decdn publish e2e fixture blob (#1073)".to_vec();
     let (node, _hash) = NodeFixture::launch(&chain, "US", &serve_blob).await?;
@@ -159,7 +159,7 @@ async fn run() -> anyhow::Result<()> {
     seat_then_unseat(&node, &assignment, namespace_id, operator).await?;
 
     // ---- 5. A multi-operator `assign` is N transactions, so it can land
-    // half-way. One good operator, one unbonded, one never reached: the first
+    // half-way. One good operator, one unregistered, one never reached: the first
     // must stay live on-chain and the receipt must say so, because an operator
     // who only sees the error cannot tell what took effect.
     partial_seat_reports_what_landed(&node, &chain, &assignment, operator).await
@@ -175,10 +175,10 @@ async fn partial_seat_reports_what_landed<P: alloy::providers::Provider>(
 ) -> anyhow::Result<()> {
     let create = run_publish(node, &["namespace", "create", "--json"]).await?;
     let ns = parse_namespace_id(&create.stdout)?;
-    // Never bonded, so `CapacityBond.isActive` is false and `addOrigin` reverts
-    // `OperatorNotActive` — a per-operator guard, which is what makes the run
-    // partial rather than uniformly doomed.
-    let unbonded = alloy::primitives::Address::repeat_byte(0xDE);
+    // Never registered, so `OperatorRegistry.isRegistered` is false and
+    // `addOrigin` reverts `OperatorNotRegistered`: a per-operator guard, which
+    // is what makes the run partial rather than uniformly doomed.
+    let unregistered = alloy::primitives::Address::repeat_byte(0xDE);
     // A third operator the loop never reaches. It costs no transaction and no
     // wall time, but it is the only thing that exercises the receipt's
     // untried-tail padding: with the run stopping on the LAST operator, that
@@ -191,7 +191,7 @@ async fn partial_seat_reports_what_landed<P: alloy::providers::Provider>(
             "assign",
             &ns.to_string(),
             &format!("{operator:#x}"),
-            &format!("{unbonded:#x}"),
+            &format!("{unregistered:#x}"),
             &format!("{untried:#x}"),
             "--json",
         ],
@@ -205,8 +205,10 @@ async fn partial_seat_reports_what_landed<P: alloy::providers::Provider>(
         "the seat that landed before the revert must survive it: {out}",
     );
     assert!(
-        !chain.is_authorized_origin(U256::from(ns), unbonded).await?,
-        "the unbonded operator must not be seated: {out}",
+        !chain
+            .is_authorized_origin(U256::from(ns), unregistered)
+            .await?,
+        "the unregistered operator must not be seated: {out}",
     );
 
     // The receipt must be printed before the error propagates, and must mark the

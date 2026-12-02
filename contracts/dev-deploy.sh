@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Stand up a complete local dev environment in one command: a fresh Anvil
-# chain with the full deCDN protocol suite, a mock USDC, and a funded TOKEN
-# faucet deployed against it. Starts Anvil, deploys, then stays in the
+# chain with the full deCDN protocol suite, a mock USDC, and a TOKEN budget
+# for Anvil accounts #2-#4. Starts Anvil, deploys, then stays in the
 # foreground tailing the node — Ctrl-C tears everything down.
 #
 # Usage:  ./dev-deploy.sh            # default port 8545
 #         RPC_PORT=9545 ./dev-deploy.sh
 #
-# Overridable via env: RPC_PORT, FUNDING_AMOUNT (faucet TOKEN, 18-dec wei).
+# Overridable via env: RPC_PORT, K_WAD (burn share, 18 decimals), EPOCHS
+# (epochs each operator budget covers).
 set -euo pipefail
 
 # Resolve paths relative to this script so it can be run from anywhere.
@@ -29,17 +30,20 @@ CHAIN_ID=31337
 MANIFEST="deployments/${CHAIN_ID}.json"
 POOL_MANIFEST="deployments/${CHAIN_ID}-payment.json"
 
-# Funded TOKEN balance for the faucet (1M TOKEN, 18 decimals).
-FUNDING_AMOUNT="${FUNDING_AMOUNT:-1000000000000000000000000}"
+# Operator budgets: a 100 Mbps seat for EPOCHS epochs at K_WAD (1e-9 of
+# supply per Mbps per epoch: 100 TOKEN per seat per epoch).
+K_WAD="${K_WAD:-1000000000}"
+EPOCHS="${EPOCHS:-26}"
 
 # Anvil's deterministic dev accounts. LOCAL-ONLY — these private keys are
 # public knowledge; never use them on a real chain.
-#   #0 = deployer + INITIAL_TOKEN_HOLDER + faucet treasury/admin/gov/pauser.
-#        It receives the 1B TOKEN at genesis, so it can fund the faucet, and
-#        the faucet script requires TREASURY_ADDRESS == --sender.
+#   #0 = deployer + INITIAL_TOKEN_HOLDER. It receives the 1B TOKEN at
+#        genesis and sends the operator budgets.
 ACC0_ADDR="0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
 ACC0_KEY="0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 ACC1_ADDR="0x70997970C51812dc3A010C7d01b50e0d17dc79C8" # EMERGENCY_MULTISIG
+# #2-#4 receive an operator budget.
+OPERATORS="0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC,0x90F79bf6EB2c4f870365E785982E1f101E93b906,0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
 
 # --- Clean stale manifest ----------------------------------------------------
 # Anvil starts fresh each run, so a manifest from a prior run is meaningless
@@ -132,15 +136,13 @@ forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --rpc-url "$RPC_URL" --sender "$ACC0_ADDR" --private-key "$ACC0_KEY" --broadcast
 [[ -f "$POOL_MANIFEST" ]] || die "pool deploy did not write $POOL_MANIFEST"
 
-# --- Deploy faucet -----------------------------------------------------------
-log "deploying TestnetFaucet (funding ${FUNDING_AMOUNT} TOKEN from account #0)"
+# --- Distribute operator budgets ---------------------------------------------
+log "distributing TOKEN budgets to accounts #2-#4 (${EPOCHS} epochs at k=${K_WAD})"
 TOKEN_ADDRESS="$TOKEN" \
-TREASURY_ADDRESS="$ACC0_ADDR" \
-FUNDING_AMOUNT="$FUNDING_AMOUNT" \
-ADMIN_ADDRESS="$ACC0_ADDR" \
-GOVERNANCE_ADDRESS="$ACC0_ADDR" \
-PAUSER_ADDRESS="$ACC0_ADDR" \
-forge script script/TestnetFaucet.s.sol:DeployTestnetFaucet \
+OPERATORS="$OPERATORS" \
+K_WAD="$K_WAD" \
+EPOCHS="$EPOCHS" \
+forge script script/DistributeToken.s.sol:DistributeToken \
   --rpc-url "$RPC_URL" --sender "$ACC0_ADDR" --private-key "$ACC0_KEY" --broadcast
 
 # --- Summary + keep-alive ----------------------------------------------------

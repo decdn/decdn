@@ -35,6 +35,7 @@ fn bound_log(emitter: Address, operator: Address, node_id: B256) -> alloy::rpc::
     let event = CapacityBond::NodeIdBound {
         ethAddress: operator,
         nodeId: node_id,
+        boundEpoch: 2_900,
     };
     alloy::rpc::types::Log {
         inner: alloy::primitives::Log {
@@ -292,9 +293,6 @@ fn args(key: cli::RotateKeyTarget) -> cli::RotateKeyArgs {
         key,
         bind_existing: false,
         new_keystore: None,
-        mbps: None,
-        region: None,
-        multiaddrs: Vec::new(),
         accept_terms: false,
         yes: false,
         chain: cli::ChainArgs {
@@ -438,16 +436,16 @@ fn json_null_tx_and_archive_on_a_dry_run() {
     );
 }
 
-/// Ignoring an eth-only flag here would let an operator believe a tier or a
-/// terms acceptance was applied by a command that does neither.
+/// Ignoring an eth-only flag here would let an operator believe a migration
+/// or a terms acceptance was applied by a command that does neither.
 #[test]
 fn eth_only_flags_are_refused_on_the_iroh_path() {
     let mut a = args(cli::RotateKeyTarget::Iroh);
-    a.mbps = Some(1000);
+    a.new_keystore = Some(std::path::PathBuf::from("new.json"));
     a.accept_terms = true;
     let err = reject_eth_only_flags(&a).expect_err("eth-only flags must not be ignored");
     let msg = format!("{err}");
-    assert!(msg.contains("--mbps"), "{msg}");
+    assert!(msg.contains("--new-keystore"), "{msg}");
     assert!(msg.contains("--accept-terms"), "{msg}");
     assert!(msg.contains("--key eth"), "names where they belong: {msg}");
 

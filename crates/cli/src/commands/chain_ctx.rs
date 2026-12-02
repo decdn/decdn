@@ -230,7 +230,7 @@ pub struct Resolved {
     pub rpc_url: String,
     /// EVM chain id, checked against what the endpoint reports.
     pub chain_id: u64,
-    /// `CapacityBond` address the bond and unbond commands act on.
+    /// Operator registry address the on-chain `node` commands act on.
     pub capacity_bond_address: Address,
     /// Path to the operator's Ethereum keystore file.
     pub keystore: PathBuf,

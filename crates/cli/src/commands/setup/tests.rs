@@ -292,7 +292,7 @@ fn build_summary_reports_the_buyer_usdc_row() {
             pf,
             false,
             &sample_plan(),
-            &bond::Outcome::default(),
+            &OnboardOutcome::default(),
             None,
             true,
             None,
@@ -500,45 +500,185 @@ fn precheck_keys_decides_action() {
     assert!(precheck_keys(false, false, custom, def).is_err());
 }
 
-fn sample_plan() -> bond::Plan {
-    bond::Plan {
-        mbps: 1000,
-        token: Address::repeat_byte(0x11),
-        capacity_bond: Address::repeat_byte(0x22),
-        required: U256::from(50_000u64),
-        target: U256::from(50_000u64),
-        prior: U256::ZERO,
-        shortfall: U256::from(50_000u64),
-        needs_declare: true,
+fn sample_plan_with(deposit: u64, target: u64, old_mbps: u64) -> OnboardPlan {
+    let operator = Address::repeat_byte(0x01);
+    let registry = Address::repeat_byte(0x22);
+    OnboardPlan {
+        declare: declare::Plan {
+            operator,
+            registry,
+            old_mbps: U256::from(old_mbps),
+            new_mbps: U256::from(1000u64),
+        },
+        fund: deposit::FundPlan {
+            operator,
+            payer: operator,
+            registry,
+            amount: top_up(U256::from(target), U256::from(deposit)),
+            epochs: Some(cli::DEFAULT_DEPOSIT_EPOCHS),
+            state: deposit::DepositState {
+                token: Address::repeat_byte(0x11),
+                rate: U256::from(2u64),
+                effective_mbps: U256::from(1000u64),
+                deposit: U256::from(deposit),
+            },
+        },
+        target: U256::from(target),
     }
+}
+
+fn sample_plan() -> OnboardPlan {
+    sample_plan_with(0, 52_000, 0)
 }
 
 fn sample_readiness() -> Readiness {
     Readiness {
-        active: true,
-        active_bond: U256::from(50_000u64),
+        registered: true,
+        participating: false,
+        deposit: U256::from(52_000u64),
         declared_mbps: U256::from(1000u64),
         node_id: B256::repeat_byte(0xAB),
     }
 }
 
+#[test]
+fn effective_mbps_with_no_run_takes_the_join_floor() {
+    let e = projected_effective_mbps(
+        U256::ZERO,
+        U256::from(50u64),
+        U256::ZERO,
+        U256::from(100u64),
+    );
+    assert_eq!(e, U256::from(100u64));
+    let e = projected_effective_mbps(
+        U256::ZERO,
+        U256::from(500u64),
+        U256::ZERO,
+        U256::from(100u64),
+    );
+    assert_eq!(e, U256::from(500u64));
+}
+
+#[test]
+fn effective_mbps_during_a_run_keeps_or_lowers_the_floor() {
+    // Unchanged declaration: the run's own floor stands.
+    let e = projected_effective_mbps(
+        U256::from(50u64),
+        U256::from(50u64),
+        U256::from(200u64),
+        U256::from(100u64),
+    );
+    assert_eq!(e, U256::from(200u64));
+    // A new declaration lowers the floor to a lower `minDeclaredMbps`.
+    let e = projected_effective_mbps(
+        U256::from(60u64),
+        U256::from(50u64),
+        U256::from(200u64),
+        U256::from(100u64),
+    );
+    assert_eq!(e, U256::from(100u64));
+    // ...and never raises it.
+    let e = projected_effective_mbps(
+        U256::from(60u64),
+        U256::from(50u64),
+        U256::from(80u64),
+        U256::from(100u64),
+    );
+    assert_eq!(e, U256::from(80u64));
+}
+
+#[test]
+fn top_up_converges_on_rerun() {
+    assert_eq!(top_up(U256::from(100u64), U256::ZERO), U256::from(100u64));
+    assert_eq!(
+        top_up(U256::from(100u64), U256::from(40u64)),
+        U256::from(60u64)
+    );
+    assert_eq!(top_up(U256::from(100u64), U256::from(100u64)), U256::ZERO);
+    assert_eq!(top_up(U256::from(100u64), U256::from(500u64)), U256::ZERO);
+}
+
+#[test]
+fn confirm_prompt_names_the_top_up_or_its_absence() {
+    let s = confirm_prompt(&sample_plan_with(2_000, 52_000, 0));
+    assert!(s.contains("Fund the deposit with 50000 base units"), "{s}");
+    assert!(s.contains("26 epochs at 1000 Mbps"), "{s}");
+    let s = confirm_prompt(&sample_plan_with(60_000, 52_000, 1000));
+    assert!(s.contains("already covers the target"), "{s}");
+}
+
+#[test]
+fn write_onboard_reports_both_steps() {
+    let mut buf = Vec::new();
+    write_onboard(
+        &mut buf,
+        &sample_plan_with(2_000, 52_000, 0),
+        &OnboardOutcome::default(),
+        true,
+    )
+    .unwrap();
+    let s = String::from_utf8(buf).unwrap();
+    assert!(s.contains("declare (dry-run):"), "{s}");
+    assert!(s.contains("needs_declare=true"), "{s}");
+    assert!(s.contains("deposit (dry-run):"), "{s}");
+    assert!(s.contains("target_deposit_base=52000"), "{s}");
+    assert!(s.contains("amount_base=50000"), "{s}");
+    assert!(s.contains("deposit_before_base=2000"), "{s}");
+}
+
+#[test]
+fn onboard_resume_hint_names_the_latest_step() {
+    let declare_tx = B256::repeat_byte(0xD1);
+    let fund_tx = B256::repeat_byte(0xF1);
+    let only_declare = onboard_resume_hint(&OnboardOutcome {
+        declare: Some(declare_tx),
+        fund: deposit::FundOutcome::default(),
+    });
+    assert!(
+        only_declare.contains(&format!("{declare_tx:#x}")),
+        "{only_declare}"
+    );
+    assert!(
+        only_declare.contains("Do NOT re-run until"),
+        "{only_declare}"
+    );
+
+    let funded = onboard_resume_hint(&OnboardOutcome {
+        declare: Some(declare_tx),
+        fund: deposit::FundOutcome {
+            approve: None,
+            fund: Some(fund_tx),
+        },
+    });
+    assert!(funded.contains(&format!("{fund_tx:#x}")), "{funded}");
+    assert!(!funded.contains(&format!("{declare_tx:#x}")), "{funded}");
+
+    let nothing = onboard_resume_hint(&OnboardOutcome::default());
+    assert!(
+        nothing.contains("no transaction is recorded as having taken effect"),
+        "{nothing}"
+    );
+}
+
 /// #1355 review — the partial-failure summary must be the SAME shape as the
 /// success one, carrying whatever landed, so a `--json` consumer parses one
-/// schema and branches on `partial`. The bond hash is the case that matters
-/// most: it is an irreversible on-chain spend, and the aggregated object is
-/// its only machine-readable carrier (`hline` is a no-op under `--json`).
+/// schema and branches on `partial`. The fund hash is the case that matters
+/// most: it moves TOKEN on chain, and the aggregated object is its only
+/// machine-readable carrier (`hline` is a no-op under `--json`).
 #[test]
 fn build_summary_partial_keeps_the_shape_and_the_landed_hashes() {
-    let bond_outcome = bond::Outcome {
-        approve: Some(B256::repeat_byte(0xA1)),
-        bond: Some(B256::repeat_byte(0xB2)),
-        declare: None,
+    let onboard_outcome = OnboardOutcome {
+        declare: Some(B256::repeat_byte(0xD1)),
+        fund: deposit::FundOutcome {
+            approve: Some(B256::repeat_byte(0xA1)),
+            fund: Some(B256::repeat_byte(0xB2)),
+        },
     };
     let v = build_summary(
         &pf_with(None, 0, 50_000, 100, 10),
         false,
         &sample_plan(),
-        &bond_outcome,
+        &onboard_outcome,
         None,
         false,
         None,
@@ -552,19 +692,26 @@ fn build_summary_partial_keeps_the_shape_and_the_landed_hashes() {
     assert!(v["readiness"].is_null(), "no read-back on the failure path");
     // Everything that actually happened is still reported.
     assert_eq!(
-        v["bond"]["approve_tx"],
+        v["declare"]["declare_tx"],
+        serde_json::json!(format!("{:#x}", B256::repeat_byte(0xD1)))
+    );
+    assert_eq!(
+        v["deposit"]["approve_tx"],
         serde_json::json!(format!("{:#x}", B256::repeat_byte(0xA1)))
     );
     assert_eq!(
-        v["bond"]["bond_tx"],
+        v["deposit"]["fund_tx"],
         serde_json::json!(format!("{:#x}", B256::repeat_byte(0xB2)))
     );
+    assert_eq!(v["deposit"]["amount_base"], "52000");
+    assert_eq!(v["deposit"]["target_deposit_base"], "52000");
+    assert_eq!(v["submitted"], serde_json::json!(true));
     // Same keys as the success shape, so one parser handles both.
     let ok = build_summary(
         &pf_with(None, 0, 50_000, 100, 10),
         false,
         &sample_plan(),
-        &bond_outcome,
+        &onboard_outcome,
         None,
         false,
         Some(&sample_readiness()),
@@ -599,7 +746,7 @@ fn build_summary_reports_an_unresolved_registration_tx() {
         &pf_with(None, 100, 10, 100, 10),
         false,
         &sample_plan(),
-        &bond::Outcome::default(),
+        &OnboardOutcome::default(),
         // No outcome: the registration did not resolve.
         None,
         false,
@@ -626,7 +773,7 @@ fn build_summary_reports_an_unresolved_registration_tx() {
         &pf_with(None, 100, 10, 100, 10),
         false,
         &sample_plan(),
-        &bond::Outcome::default(),
+        &OnboardOutcome::default(),
         None,
         false,
         Some(&sample_readiness()),
@@ -646,7 +793,7 @@ fn build_summary_register_skipped() {
         &pf,
         false,
         &sample_plan(),
-        &bond::Outcome::default(),
+        &OnboardOutcome::default(),
         None,
         false,
         Some(&sample_readiness()),
@@ -660,7 +807,9 @@ fn build_summary_register_skipped() {
     // Undetermined clock serializes as JSON null and clock_ok stays true.
     assert!(v["preflight"]["clock_skew_secs"].is_null());
     assert_eq!(v["preflight"]["clock_ok"], serde_json::json!(true));
-    assert_eq!(v["readiness"]["registry_active"], serde_json::json!(true));
+    assert_eq!(v["readiness"]["registered"], serde_json::json!(true));
+    assert_eq!(v["readiness"]["participating"], serde_json::json!(false));
+    assert_eq!(v["readiness"]["deposit_base"], "52000");
 }
 
 #[test]
@@ -681,7 +830,7 @@ fn build_summary_register_submitted() {
         &pf,
         true,
         &sample_plan(),
-        &bond::Outcome::default(),
+        &OnboardOutcome::default(),
         Some(&outcome),
         false,
         Some(&sample_readiness()),

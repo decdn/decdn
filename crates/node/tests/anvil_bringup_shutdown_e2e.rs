@@ -33,11 +33,11 @@
 //!    returned `Ok(())` (clean graceful shutdown), the task did not panic, and
 //!    it did not time out.
 //!
-//! The node operator is intentionally **not** staked/registered on-chain: the
-//! runtime's chain bring-up (`CapacityBond` registry bootstrap, the settlement
+//! The node operator is intentionally **not** funded/registered on-chain: the
+//! runtime's chain bring-up (`OperatorRegistry` bootstrap, the settlement
 //! and buyer service bootstraps) is read-only or best-effort, so an unregistered
-//! operator boots to readiness. See the report accompanying the PR for the
-//! confirmation that stake/`registerNode` is unnecessary for bring-up.
+//! operator boots to readiness. A deposit and `registerNode` are unnecessary
+//! for bring-up.
 //!
 //! Gated behind the `anvil-e2e` feature and requires `anvil` + `forge` on
 //! `PATH` (the CI job provisions Foundry). If they are absent the test fails
@@ -259,8 +259,10 @@ async fn run_deploy_script(
             // DeployProtocol requires a genesis VETTER_ROLE holder (a deploy with
             // none is a governance deadlock); the deployer plays it here.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
+            // The burn share: 1 TOKEN per Mbps per epoch at the 1B supply.
+            .env("LAUNCH_K", "1000000000")
             // ADR 019 § Terms Acceptance — DeployProtocol requires a non-zero
-            // genesis terms hash (CapacityBond rejects the zero sentinel).
+            // genesis terms hash (OperatorRegistry rejects the zero sentinel).
             .env(
                 "CURRENT_TERMS_HASH",
                 "0x0000000000000000000000000000000000000000000000000000000000000001",
@@ -314,7 +316,7 @@ fn read_manifest(path: &Path, payment_pool: Address) -> anyhow::Result<DeployedA
     let get = |k: &str| anvil_deploy::manifest_contract(path, k);
     Ok(DeployedAddrs {
         payment_pool,
-        capacity_bond: get("CapacityBond")?,
+        capacity_bond: get("OperatorRegistry")?,
         content_blacklist: get("ContentBlacklist")?,
     })
 }
@@ -543,7 +545,7 @@ async fn anvil_bringup_shutdown_runtime_graceful_drain() -> anyhow::Result<()> {
 
     // Fund the node EOA with gas so any best-effort chain write during bring-up
     // (there are none with `buyer_max_approve=false`, but this is cheap
-    // insurance) has ETH. Not staked/registered — bring-up does not require it.
+    // insurance) has ETH. Not funded/registered — bring-up does not require it.
     let _: serde_json::Value = admin
         .raw_request(
             "anvil_setBalance".into(),

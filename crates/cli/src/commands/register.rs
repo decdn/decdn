@@ -7,9 +7,9 @@
 //! signature locally, and submits `CapacityBond.registerNode` from the
 //! operator's Ethereum key.
 //!
-//! Bonding (`approve` + `bond` + `declareMbps`) is a precondition:
-//! the contract reverts `BondBelowMinimum` / `BondBelowCurve` if the bond
-//! is not already posted (run `decdn node bond` first). `--dry-run` builds
+//! Registration needs no deposit. When the operator's deposit already covers
+//! one epoch's burn (`decdn node deposit fund`), the registration also joins
+//! the node from the next epoch. `--dry-run` builds
 //! and prints everything but does not submit. It still reads the chain: the
 //! `maxMultiaddrSize` ceiling, so an oversized multiaddr set fails a dry run as
 //! it would a live one, and the nonce the signature depends on.
@@ -324,8 +324,8 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
         ),
         "registerNode",
         Some(
-            "most likely the bond does not cover minBond / the declared-capacity curve, the \
-             nodeId/address is already bound, or the ownership signature was rejected",
+            "most likely the node is already registered, the nodeId/address is already \
+             bound, the terms hash is stale, or the ownership signature was rejected",
         ),
         tx_slot,
     )

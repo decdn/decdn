@@ -3,40 +3,50 @@ pragma solidity 0.8.28;
 
 import { Governor } from "@openzeppelin/contracts/governance/Governor.sol";
 import { GovernorCountingSimple } from "@openzeppelin/contracts/governance/extensions/GovernorCountingSimple.sol";
-import { GovernorTimelockControl } from "@openzeppelin/contracts/governance/extensions/GovernorTimelockControl.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
+import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 import { Checkpoints } from "@openzeppelin/contracts/utils/structs/Checkpoints.sol";
 import { Time } from "@openzeppelin/contracts/utils/types/Time.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
-import { ICapacityBond } from "./interfaces/ICapacityBond.sol";
+import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 import { IFeeRouter } from "./interfaces/IFeeRouter.sol";
 
 /// @title DecdnGovernor
 /// @notice Served-bytes-weighted on-chain governor (ADR 036). Vote weight is
 ///         derived from `FeeRouter.bytesPerEpoch` summed across epochs, with each
-///         epoch's bytes capped at the operator's declared capacity
-///         (`CapacityBond.declaredMbpsAtEpoch` × `epochLength` × 125_000), then
-///         bounded by the `voteCapBps` share cap and scaled by `age_ramp(firstBondedAt)`.
-///         Proposals execute through a 48h `TimelockController`.
-/// @dev    `VotingEscrow` and `IVotes`/IERC-5805 are intentionally NOT used —
+///         epoch's bytes capped at the operator's paid capacity
+///         (`OperatorRegistry.declaredMbpsAtEpoch` × `epochLength` × 125_000),
+///         then bounded by the `voteCapBps` share cap and scaled by a tenure
+///         ramp from `OperatorRegistry.participatingSince`. Proposals execute
+///         through a `TimelockController`.
+/// @dev    `VotingEscrow` and `IVotes`/IERC-5805 are intentionally NOT used:
 ///         voting weight is derived from `FeeRouter` epoch accounting, not
 ///         from per-account checkpoint structures. See ADR 036 § Formula.
+///
+///         Sensitive proposals (ADR 009 § Sensitive proposals) are classified
+///         at `propose` from their calls. A proposal is sensitive when any
+///         call targets the Timelock, targets this Governor (except
+///         `setVoteCapBps`), calls `setFeeRecipient`, calls `grantRole`,
+///         `revokeRole` or `renounceRole` on any target (except for
+///         `VETTER_ROLE`, which only the vetting policy holds), or calls
+///         `registerRegionalBody` or `deregisterRegionalBody`. It passes only
+///         with `for ≥ 2/3 × (for + against + abstain)` and `for ≥ 20%` of the
+///         window's credited bytes, and the Timelock holds it for at least
+///         7 days. `relay` reverts and the Governor has no timelock setter, so
+///         no ordinary proposal reaches the Timelock through the Governor.
 ///
 ///         Vote delegation (ADR 009 / ADR 026, Governor Bravo pattern) is a
 ///         lightweight registry layered on top: an operator names a `delegatee`
 ///         (via a direct `delegate` call or an EIP-712 signed `delegateBySig`),
 ///         and that delegatee may then cast the operator's vote through
-///         `castVoteByDelegate`. Only the vote-casting right moves — the bond,
-///         NodeId binding, and served-bytes accrual all stay on the operator,
-///         and the vote is tallied under (and `hasVoted`-guarded by) the
-///         operator's own address, so `_getVotes` and the per-operator cap are
-///         untouched. Because the tally is keyed on the operator, an operator's
-///         weight can be cast at most once per proposal regardless of who casts
-///         or how delegation changes mid-vote, so the delegation relationship
-///         needs no snapshotting.
-contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockControl {
+///         `castVoteByDelegate`. Only the vote-casting right moves: the
+///         deposit, NodeId binding, and served-bytes accrual all stay on the
+///         operator, and the vote is tallied under (and `hasVoted`-guarded by)
+///         the operator's own address, so `_getVotes` and the per-operator cap
+///         are untouched.
+contract DecdnGovernor is Governor, GovernorCountingSimple {
     using Checkpoints for Checkpoints.Trace208;
     using SafeCast for uint256;
 
@@ -45,7 +55,10 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     // -----------------------------------------------------------------
 
     IFeeRouter public immutable feeRouter;
-    ICapacityBond public immutable capacityBond;
+    IOperatorRegistry public immutable operatorRegistry;
+
+    /// @dev The Timelock every proposal executes through. Immutable.
+    TimelockController private immutable _timelock;
 
     // -----------------------------------------------------------------
     // Fixed governance schedule (ADR 009 / ADR 026)
@@ -54,28 +67,29 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     uint256 private constant VOTING_DELAY = 1 days;
     uint256 private constant VOTING_PERIOD = 7 days;
     uint256 private constant QUORUM_NUMERATOR = 4;
+    uint256 private constant SENSITIVE_QUORUM_NUMERATOR = 20;
     uint256 private constant QUORUM_DENOMINATOR = 100;
     uint256 private constant PROPOSAL_THRESHOLD_NUMERATOR = 1;
     uint256 private constant PROPOSAL_THRESHOLD_DENOMINATOR = 1000;
+
+    /// @notice The shortest Timelock delay of a sensitive proposal.
+    uint256 public constant SENSITIVE_DELAY = 7 days;
 
     // -----------------------------------------------------------------
     // Governable parameters (ADR 036 § Governable parameters with safety bounds)
     // -----------------------------------------------------------------
     //
     // Checkpointed via OZ `Trace208` so a setter change cannot shift vote
-    // weights or quorum mid-vote for in-flight proposals (I4 fix). Each
-    // setter pushes the new value at `clock()`; `_getVotes`/`quorum`/
-    // `proposalThreshold` read at the proposal's snapshot timepoint via
-    // `upperLookupRecent`.
+    // weights or quorum mid-vote for in-flight proposals. Each setter pushes
+    // the new value at `clock()`; `_getVotes`/`quorum`/`proposalThreshold`
+    // read at the proposal's snapshot timepoint via `upperLookupRecent`.
 
     Checkpoints.Trace208 internal _voteCapBpsHistory;
     Checkpoints.Trace208 internal _ageRampMonthsHistory;
 
-    /// @dev Per-operator vote-weight share cap, in bps. Bounded to 1–10%
-    ///      (`VOTE_CAP_BPS_FLOOR`–`VOTE_CAP_BPS_CEILING`). The cap launches at
-    ///      the 10% ceiling and only ever decreases (see `setVoteCapBps`): a
-    ///      higher launch cap keeps quorum reachable while the operator set is
-    ///      thin, and every later move decentralizes weight further.
+    /// @dev Per-operator vote-weight share cap, in bps. Bounded to 1–10%. The
+    ///      cap launches at the 10% ceiling and only ever decreases (see
+    ///      `setVoteCapBps`).
     uint256 internal constant VOTE_CAP_BPS_FLOOR = 100;
     uint256 internal constant VOTE_CAP_BPS_CEILING = 1000;
     uint256 internal constant AGE_RAMP_MONTHS_FLOOR = 1;
@@ -84,49 +98,61 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     /// @dev `TimelockController.PROPOSER_ROLE`.
     bytes32 internal constant PROPOSER_ROLE = keccak256("PROPOSER_ROLE");
+    /// @dev `ManualVettingPolicy.VETTER_ROLE`.
+    bytes32 internal constant VETTER_ROLE = keccak256("VETTER_ROLE");
     uint256 internal constant RAMP_SCALE = 1e18;
+
+    /// @dev Selectors that make a proposal sensitive on any target.
+    bytes4 internal constant SET_FEE_RECIPIENT = bytes4(keccak256("setFeeRecipient(address)"));
+    bytes4 internal constant REGISTER_REGIONAL_BODY = bytes4(keccak256("registerRegionalBody(bytes32,address)"));
+    bytes4 internal constant DEREGISTER_REGIONAL_BODY = bytes4(keccak256("deregisterRegionalBody(bytes32)"));
 
     /// @dev Mbps (megabits/s) → bytes/s: `1e6 / 8`. Exact.
     uint256 internal constant BYTES_PER_MBIT_SECOND = 125_000;
 
     /// @dev Loop bound for the vote window. MUST equal
-    ///      `FeeRouter.WINDOW_EPOCHS_CEILING`; `windowEpochsAt` is governance-
-    ///      bounded to `[4, 26]`, this is the defensive ceiling on the on-chain
-    ///      loop (matches `FeeRouter.bytesInWindow`).
+    ///      `FeeRouter.WINDOW_EPOCHS_CEILING`.
     uint64 internal constant MAX_WINDOW_EPOCHS = 26;
+
+    /// @dev Proposals classified sensitive at `propose`.
+    mapping(uint256 proposalId => bool) private _sensitive;
+    /// @dev The Timelock operation id of each queued proposal.
+    mapping(uint256 proposalId => bytes32) private _timelockIds;
 
     // -----------------------------------------------------------------
     // Errors / Events
     // -----------------------------------------------------------------
 
     error ZeroFeeRouter();
-    error ZeroCapacityBond();
+    error ZeroOperatorRegistry();
+    error ZeroTimelock();
     /// @notice `propose` before this Governor holds the timelock's `PROPOSER_ROLE`.
     error GovernorNotProposer();
     error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     /// @notice `setVoteCapBps` rejects any value that does not strictly
     ///         decrease the current cap. The cap is decrease-only.
     error VoteCapNotDecreasing(uint256 newValue, uint256 current);
+    /// @notice `relay` is disabled.
+    error RelayDisabled();
 
     event VoteCapBpsUpdated(uint256 oldValue, uint256 newValue);
     event AgeRampMonthsUpdated(uint256 oldValue, uint256 newValue);
+    /// @notice `proposalId` was classified sensitive at `propose`.
+    event SensitiveProposal(uint256 indexed proposalId);
 
     // -----------------------------------------------------------------
     // Constructor
     // -----------------------------------------------------------------
 
-    constructor(IFeeRouter feeRouter_, ICapacityBond capacityBond_, TimelockController timelock_)
+    constructor(IFeeRouter feeRouter_, IOperatorRegistry operatorRegistry_, TimelockController timelock_)
         Governor("DecdnGovernor")
-        GovernorTimelockControl(timelock_)
     {
         if (address(feeRouter_) == address(0)) revert ZeroFeeRouter();
-        if (address(capacityBond_) == address(0)) revert ZeroCapacityBond();
+        if (address(operatorRegistry_) == address(0)) revert ZeroOperatorRegistry();
+        if (address(timelock_) == address(0)) revert ZeroTimelock();
         feeRouter = feeRouter_;
-        capacityBond = capacityBond_;
-        // Seed the checkpoints at clock()=now so any read at a timepoint
-        // ≥ deploy time returns the initial values. `Trace208.push` returns
-        // (prevValue, newValue); we discard both — initial seeding has no
-        // prior value worth recording.
+        operatorRegistry = operatorRegistry_;
+        _timelock = timelock_;
         // slither-disable-start unused-return
         _voteCapBpsHistory.push(clock(), VOTE_CAP_BPS_CEILING.toUint208());
         _ageRampMonthsHistory.push(clock(), 6);
@@ -182,36 +208,58 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     // Vote source + quorum/threshold (ADR 036 § Formula)
     // -----------------------------------------------------------------
 
-    /// @notice Quorum = 4% of `totalBytesInWindow(endEpoch, windowEpochs)`.
-    ///         The denominator is the unramped, uncapped total — a conservative
-    ///         upper bound on the true Σ vote weight; documented in
-    ///         ADR 036 § Behaviors that follow from the formula. The window ends
-    ///         at the last fully-elapsed epoch (`_endEpoch`, #847) so the read is
-    ///         immutable at the snapshot timepoint.
+    /// @notice Quorum = 4% of `totalBytesInWindow(endEpoch, windowEpochs)`, in
+    ///         votes for and abstain. A sensitive proposal instead needs votes
+    ///         for of 20% of the same total. The window ends at the last
+    ///         fully-elapsed epoch, so the read is immutable at the snapshot.
     function quorum(uint256 timepoint) public view override returns (uint256) {
+        return (_windowTotal(timepoint) * QUORUM_NUMERATOR) / QUORUM_DENOMINATOR;
+    }
+
+    /// @notice Proposal threshold = 0.1% of `totalBytesInWindow` at `clock() - 1`.
+    function proposalThreshold() public view override returns (uint256) {
+        return (_windowTotal(uint256(clock()) - 1) * PROPOSAL_THRESHOLD_NUMERATOR) / PROPOSAL_THRESHOLD_DENOMINATOR;
+    }
+
+    /// @notice True when `proposalId` was classified sensitive at `propose`.
+    function isSensitive(uint256 proposalId) external view returns (bool) {
+        return _sensitive[proposalId];
+    }
+
+    /// @dev Network credited bytes over the window ending at the last
+    ///      fully-elapsed epoch as of `timepoint`; 0 before any epoch elapsed.
+    function _windowTotal(uint256 timepoint) private view returns (uint256) {
         (uint64 endEpoch, bool hasElapsed) = _endEpoch(timepoint);
         if (!hasElapsed) return 0;
         uint64 n = feeRouter.windowEpochsAt(timepoint.toUint48());
-        uint256 total = feeRouter.totalBytesInWindow(endEpoch, n);
-        return (total * QUORUM_NUMERATOR) / QUORUM_DENOMINATOR;
+        return feeRouter.totalBytesInWindow(endEpoch, n);
     }
 
-    /// @notice Proposal threshold = 0.1% of `totalBytesInWindow` at `clock() - 1`,
-    ///         consistent with the OZ Governor proposer-weight snapshot. Counts
-    ///         only fully-elapsed epochs (`_endEpoch`, #847).
-    function proposalThreshold() public view override returns (uint256) {
-        uint256 snapshot = uint256(clock()) - 1;
-        (uint64 endEpoch, bool hasElapsed) = _endEpoch(snapshot);
-        if (!hasElapsed) return 0;
-        // SafeCast (consistent with the `timepoint.toUint48()` reads in `quorum`
-        // / `_cappedServed`). For any reachable timepoint `clock() ≥ 1` (a live
-        // chain's `block.timestamp` is never 0), so `snapshot = clock() - 1 ∈
-        // [0, uint48.max - 1]` and the cast never reverts; the checked cast is
-        // the deliberate backstop if that ever fails (and keeps aderyn's
-        // unsafe-cast detector satisfied / the downcast intent explicit).
-        uint64 n = feeRouter.windowEpochsAt(snapshot.toUint48());
-        uint256 total = feeRouter.totalBytesInWindow(endEpoch, n);
-        return (total * PROPOSAL_THRESHOLD_NUMERATOR) / PROPOSAL_THRESHOLD_DENOMINATOR;
+    /// @dev A sensitive proposal needs votes for of 20% of the window's
+    ///      credited bytes; an ordinary one, for and abstain of 4%.
+    function _quorumReached(uint256 proposalId)
+        internal
+        view
+        override(Governor, GovernorCountingSimple)
+        returns (bool)
+    {
+        if (!_sensitive[proposalId]) return super._quorumReached(proposalId);
+        (, uint256 forVotes,) = proposalVotes(proposalId);
+        uint256 total = _windowTotal(proposalSnapshot(proposalId));
+        return forVotes >= (total * SENSITIVE_QUORUM_NUMERATOR) / QUORUM_DENOMINATOR;
+    }
+
+    /// @dev A sensitive proposal needs `for ≥ 2/3 × (for + against + abstain)`
+    ///      and at least one vote for; an ordinary one, `for > against`.
+    function _voteSucceeded(uint256 proposalId)
+        internal
+        view
+        override(Governor, GovernorCountingSimple)
+        returns (bool)
+    {
+        if (!_sensitive[proposalId]) return super._voteSucceeded(proposalId);
+        (uint256 againstVotes, uint256 forVotes, uint256 abstainVotes) = proposalVotes(proposalId);
+        return forVotes != 0 && forVotes * 3 >= (forVotes + againstVotes + abstainVotes) * 2;
     }
 
     /// @dev ADR 036 § Formula. Returns `min(Σ_e min(bytesPerEpoch(e),
@@ -229,8 +277,8 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     {
         uint256 capped = _cappedServed(account, timepoint);
         if (capped == 0) return 0;
-        uint256 ramp =
-            _ageRampScaled(capacityBond.firstBondedAt(account), timepoint, ageRampMonthsAt(timepoint.toUint48()));
+        uint256 start = uint256(operatorRegistry.participatingSince(account)) * feeRouter.epochLength();
+        uint256 ramp = _ageRampScaled(start, timepoint, ageRampMonthsAt(timepoint.toUint48()));
         return (capped * ramp) / RAMP_SCALE;
     }
 
@@ -246,9 +294,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
         uint256 served = 0;
         for (uint64 e = startEpoch; e <= endEpoch; e++) {
             uint256 epochBytes = feeRouter.bytesPerEpoch(account, e);
-            // Max bytes the tier declared at epoch `e`'s close could deliver.
-            // Declared capacity caps delivery-based weight; it never grants it.
-            uint256 epochCap = capacityBond.declaredMbpsAtEpoch(account, e) * epochSeconds * BYTES_PER_MBIT_SECOND;
+            // Max bytes the paid capacity of epoch `e` could deliver. Declared
+            // capacity caps delivery-based weight; it never grants it.
+            uint256 epochCap = operatorRegistry.declaredMbpsAtEpoch(account, e) * epochSeconds * BYTES_PER_MBIT_SECOND;
             served += epochBytes < epochCap ? epochBytes : epochCap;
         }
 
@@ -256,12 +304,10 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
         return served < cap ? served : cap;
     }
 
-    /// @dev Per-operator share cap (ADR 036), read at the proposal snapshot, not
-    ///      live, so a setter change mid-vote does not shift weights. The cap is
-    ///      sized from the OTHER operators' bytes, so an operator's own bytes
-    ///      (self-dealt or not) never raise its own cap: at the cap its weight is
-    ///      exactly `capBps` of (others + cap). `capBps` is bounded below
-    ///      `BPS_DENOMINATOR`, so the divisor is non-zero.
+    /// @dev Per-operator share cap (ADR 036), read at the proposal snapshot.
+    ///      The cap is sized from the OTHER operators' bytes, so an operator's
+    ///      own bytes never raise its own cap: at the cap its weight is
+    ///      exactly `capBps` of (others + cap).
     function _shareCap(address account, uint64 endEpoch, uint64 n, uint256 timepoint) internal view returns (uint256) {
         uint256 own = feeRouter.bytesInWindow(account, endEpoch, n);
         uint256 total = feeRouter.totalBytesInWindow(endEpoch, n);
@@ -270,13 +316,10 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
         return (others * capBps) / (BPS_DENOMINATOR - capBps);
     }
 
-    /// @dev Last fully-elapsed epoch as of `timepoint`. Returns
-    ///      `hasElapsed = false` when no epoch has completed yet
-    ///      (`timepoint < epochLength`), so callers short-circuit to 0 / `false`
-    ///      instead of underflowing `uint64`. Counting only elapsed epochs makes
+    /// @dev Last fully-elapsed epoch as of `timepoint`. `hasElapsed = false`
+    ///      when no epoch has completed yet. Counting only elapsed epochs makes
     ///      the served-byte read immutable at the proposal snapshot, since
-    ///      `FeeRouter.deposit` only ever writes the current epoch's
-    ///      bucket and never mutates an elapsed one (#847).
+    ///      `FeeRouter.deposit` only ever writes the current epoch's bucket.
     function _endEpoch(uint256 timepoint) private view returns (uint64 endEpoch, bool hasElapsed) {
         uint64 cur = uint64(timepoint / feeRouter.epochLength());
         if (cur == 0) return (0, false);
@@ -284,35 +327,26 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     }
 
     /// @dev Linear ramp from 0 → 1e18 over `rampMonths × SECONDS_PER_MONTH`
-    ///      since `firstBondedAt`. Returns 1e18 (full weight) once tenure
-    ///      exceeds the ramp horizon; 0 if `firstBondedAt == 0` (no running
-    ///      tenure: never entered, or tenure ended by an unbond below the floor).
-    function _ageRampScaled(uint64 firstBondedAt, uint256 timepoint, uint256 rampMonths)
-        internal
-        pure
-        returns (uint256)
-    {
-        if (firstBondedAt == 0) return 0;
-        if (timepoint <= uint256(firstBondedAt)) return 0;
-        uint256 elapsed = timepoint - uint256(firstBondedAt);
+    ///      since `start`, the first second of the operator's current run.
+    ///      Full weight once tenure passes the horizon; 0 without a run.
+    function _ageRampScaled(uint256 start, uint256 timepoint, uint256 rampMonths) internal pure returns (uint256) {
+        if (start == 0) return 0;
+        if (timepoint <= start) return 0;
+        uint256 elapsed = timepoint - start;
         uint256 horizon = rampMonths * SECONDS_PER_MONTH;
         if (elapsed >= horizon) return RAMP_SCALE;
         return (elapsed * RAMP_SCALE) / horizon;
     }
 
     // -----------------------------------------------------------------
-    // Governance-tunable parameters (carry timelock per OZ default flow)
+    // Governance-tunable parameters
     // -----------------------------------------------------------------
 
     /// @notice Lower the per-operator vote cap in bps. Must be called through
-    ///         the timelock (the governor's executor is itself). The cap is
-    ///         decrease-only: it launches at the 10% ceiling and governance can
-    ///         move it only down, to the 1% floor. Each move decentralizes vote
-    ///         weight; the cap never re-concentrates it. `newValue` must be at
-    ///         least `VOTE_CAP_BPS_FLOOR` and strictly below the current cap;
-    ///         any increase or no-op reverts. The new value is checkpointed at
-    ///         `clock()`; in-flight proposals whose snapshot timepoint is
-    ///         earlier read the prior value.
+    ///         the timelock. The cap is decrease-only, down to the 1% floor.
+    ///         The new value is checkpointed at `clock()`; in-flight proposals
+    ///         whose snapshot is earlier read the prior value. The one call to
+    ///         this Governor that leaves a proposal ordinary.
     function setVoteCapBps(uint256 newValue) external onlyGovernance {
         if (newValue < VOTE_CAP_BPS_FLOOR) {
             revert ParamOutOfBounds({ value: newValue, floor: VOTE_CAP_BPS_FLOOR, ceiling: VOTE_CAP_BPS_CEILING });
@@ -326,8 +360,6 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
 
     function setAgeRampMonths(uint256 newValue) external onlyGovernance {
         if (newValue < AGE_RAMP_MONTHS_FLOOR || newValue > AGE_RAMP_MONTHS_CEILING) {
-            // Positional args here keep this within solhint's 120-char limit
-            // and forge-fmt's single-line preference (named args overflow by 1).
             revert ParamOutOfBounds(newValue, AGE_RAMP_MONTHS_FLOOR, AGE_RAMP_MONTHS_CEILING);
         }
         uint256 old = ageRampMonths();
@@ -336,36 +368,31 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
         emit AgeRampMonthsUpdated(old, newValue);
     }
 
+    /// @notice Disabled. A proposal acts through the Timelock only.
+    function relay(address, uint256, bytes calldata) external payable override onlyGovernance {
+        revert RelayDisabled();
+    }
+
     // -----------------------------------------------------------------
     // Vote delegation (ADR 009 / ADR 026 — Governor Bravo pattern)
     // -----------------------------------------------------------------
     //
-    // A minimal delegation registry: an operator (the delegator) authorises a
-    // `delegatee` to cast the operator's vote. The served-bytes weight, the
-    // bond, and the NodeId binding all stay on the operator; `_getVotes` is
-    // never consulted for the delegatee's own address on the operator's behalf.
-    // Instead the delegatee calls `castVoteByDelegate`, which routes through
-    // OZ's `_castVote(proposalId, operator, …)` so the weight, the `VoteCast`
-    // event, and the `hasVoted` flag are all attributed to the operator. That
-    // single `hasVoted[proposalId][operator]` guard makes each operator's
-    // weight cast at most once per proposal — whoever casts first (the operator
-    // themselves or their current delegatee) wins, and re-delegating mid-vote
-    // cannot double-count — so the delegation link is read live and needs no
-    // per-timepoint checkpoint.
+    // An operator (the delegator) authorises a `delegatee` to cast the
+    // operator's vote. The delegatee calls `castVoteByDelegate`, which routes
+    // through OZ's `_castVote(proposalId, operator, …)` so the weight, the
+    // `VoteCast` event, and the `hasVoted` flag are all attributed to the
+    // operator. That single guard makes each operator's weight cast at most
+    // once per proposal, so the delegation link is read live.
 
-    /// @dev EIP-712 type hash for a signed delegation. `delegator` is carried
-    ///      explicitly (rather than recovered) so contract wallets can delegate
-    ///      via EIP-1271, mirroring OZ's `castVoteBySig(…, voter, signature)`.
+    /// @dev EIP-712 type hash for a signed delegation.
     bytes32 public constant DELEGATION_TYPEHASH =
         keccak256("Delegation(address delegator,address delegatee,uint256 nonce,uint256 expiry)");
 
     /// @dev operator ⇒ the address currently authorised to cast its vote.
-    ///      `address(0)` means no delegation (only the operator can vote).
     mapping(address => address) private _delegatee;
 
-    /// @dev Replay-protection nonce for `delegateBySig`, kept in a dedicated
-    ///      namespace so it never collides with the ballot nonces OZ's
-    ///      `Nonces` tracks for `castVoteBySig`.
+    /// @dev Replay-protection nonce for `delegateBySig`, separate from the
+    ///      ballot nonces OZ's `Nonces` tracks for `castVoteBySig`.
     mapping(address => uint256) private _delegationNonces;
 
     event DelegateChanged(address indexed delegator, address indexed fromDelegatee, address indexed toDelegatee);
@@ -387,9 +414,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     }
 
     /// @notice Delegate the caller's vote-casting right to `delegatee`. Pass
-    ///         `address(0)` to revoke. Overwrites any prior delegation and
-    ///         consumes the caller's `delegationNonces` value, so a signed
-    ///         `delegateBySig` the caller never redeemed cannot later replace it.
+    ///         `address(0)` to revoke. Consumes the caller's
+    ///         `delegationNonces` value, so an unredeemed `delegateBySig`
+    ///         cannot later replace it.
     function delegate(address delegatee) external {
         address operator = _msgSender();
         _delegationNonces[operator] += 1;
@@ -397,12 +424,8 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     }
 
     /// @notice Delegate `delegator`'s vote-casting right to `delegatee` from an
-    ///         off-chain EIP-712 signature, so a relayer can submit it. The
-    ///         `expiry` bounds when the signature may be redeemed; once
-    ///         redeemed the delegation stands until changed. `nonce` must equal
-    ///         the delegator's current `delegationNonces` value and is consumed
-    ///         on success (single-use, replay-proof). Supports EIP-1271
-    ///         contract signers via `SignatureChecker`.
+    ///         EIP-712 signature (EOA or EIP-1271). `nonce` must equal the
+    ///         delegator's current `delegationNonces` value and is consumed.
     function delegateBySig(
         address delegator,
         address delegatee,
@@ -412,9 +435,8 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     ) external {
         // forge-lint: disable-next-line(block-timestamp)
         if (block.timestamp > expiry) revert DelegationSignatureExpired(expiry);
-        // Validate the (public) nonce before the signature so a bad/stale nonce
-        // fails fast, without paying for the potential EIP-1271 staticcall in
-        // `SignatureChecker` — closes a cheap griefing vector.
+        // Validate the nonce before the signature so a stale nonce fails fast,
+        // without paying for a potential EIP-1271 staticcall.
         uint256 expected = _delegationNonces[delegator];
         if (nonce != expected) revert InvalidDelegationNonce(delegator, expected, nonce);
         bytes32 digest =
@@ -427,15 +449,13 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     }
 
     /// @notice Cast `delegator`'s vote. Caller must be `delegator`'s current
-    ///         delegatee. The vote (weight, `VoteCast` event, `hasVoted`) is
-    ///         attributed to `delegator`, not the caller.
+    ///         delegatee.
     function castVoteByDelegate(uint256 proposalId, address delegator, uint8 support) external returns (uint256) {
         _requireDelegatee(delegator, _msgSender());
         return _castVote(proposalId, delegator, support, "");
     }
 
-    /// @notice `castVoteByDelegate` with a human-readable reason (attributed to
-    ///         `delegator` in the emitted `VoteCast`).
+    /// @notice `castVoteByDelegate` with a human-readable reason.
     function castVoteByDelegateWithReason(uint256 proposalId, address delegator, uint8 support, string calldata reason)
         external
         returns (uint256)
@@ -445,10 +465,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
     }
 
     /// @notice Cast the votes of several operators that have all delegated to
-    ///         the caller, in one transaction. Reverts wholesale if the caller
-    ///         is not the current delegatee of every `delegator` (or if any has
-    ///         already voted). The loop is bounded by the caller-supplied array
-    ///         and the caller pays its gas, so it carries no griefing surface.
+    ///         the caller, in one transaction.
     function castVotesByDelegate(uint256 proposalId, address[] calldata delegators, uint8 support)
         external
         returns (uint256 totalWeight)
@@ -470,48 +487,93 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
         if (_delegatee[delegator] != caller) revert NotDelegatee(delegator, caller);
     }
 
+    // -----------------------------------------------------------------
+    // Proposals
+    // -----------------------------------------------------------------
+
     /// @notice Proposals open only once this Governor holds the timelock's
-    ///         `PROPOSER_ROLE`. During the ADR 009 bootstrap-multisig phase the
-    ///         Governor cannot queue, and an unqueued `Succeeded` proposal never
-    ///         expires, so a proposal passed by a thin early electorate would
-    ///         otherwise become executable once the roles move to the Governor.
+    ///         `PROPOSER_ROLE` (ADR 009 bootstrap-multisig phase). The
+    ///         proposal is classified sensitive or ordinary here.
     function propose(
         address[] memory targets,
         uint256[] memory values,
         bytes[] memory calldatas,
         string memory description
-    ) public override returns (uint256) {
-        if (!TimelockController(payable(timelock())).hasRole(PROPOSER_ROLE, address(this))) {
-            revert GovernorNotProposer();
+    ) public override returns (uint256 proposalId) {
+        if (!_timelock.hasRole(PROPOSER_ROLE, address(this))) revert GovernorNotProposer();
+        proposalId = super.propose(targets, values, calldatas, description);
+        if (_isSensitive(targets, calldatas)) {
+            _sensitive[proposalId] = true;
+            emit SensitiveProposal(proposalId);
         }
-        return super.propose(targets, values, calldatas, description);
+    }
+
+    /// @dev True when any call changes the fee recipient or who may act on the
+    ///      protocol (ADR 009 § Sensitive proposals).
+    function _isSensitive(address[] memory targets, bytes[] memory calldatas) private view returns (bool) {
+        for (uint256 i = 0; i < targets.length; ++i) {
+            address target = targets[i];
+            bytes memory data = calldatas[i];
+            bytes4 selector;
+            bytes32 role;
+            // slither-disable-next-line assembly
+            assembly ("memory-safe") {
+                if gt(mload(data), 3) { selector := mload(add(data, 32)) }
+                if gt(mload(data), 35) { role := mload(add(data, 36)) }
+            }
+            if (target == address(_timelock)) return true;
+            if (target == address(this) && selector != this.setVoteCapBps.selector) return true;
+            if (selector == SET_FEE_RECIPIENT || selector == REGISTER_REGIONAL_BODY) return true;
+            if (selector == DEREGISTER_REGIONAL_BODY) return true;
+            if (
+                (selector == IAccessControl.grantRole.selector
+                        || selector == IAccessControl.revokeRole.selector
+                        || selector == IAccessControl.renounceRole.selector) && role != VETTER_ROLE
+            ) return true;
+        }
+        return false;
     }
 
     // -----------------------------------------------------------------
-    // Timelock plumbing — resolve Governor / GovernorTimelockControl
+    // Timelock plumbing
     // -----------------------------------------------------------------
 
-    function state(uint256 proposalId) public view override(Governor, GovernorTimelockControl) returns (ProposalState) {
-        return super.state(proposalId);
+    /// @notice The Timelock every proposal executes through.
+    function timelock() public view returns (address) {
+        return address(_timelock);
     }
 
-    function proposalNeedsQueuing(uint256 proposalId)
-        public
-        view
-        override(Governor, GovernorTimelockControl)
-        returns (bool)
-    {
-        return super.proposalNeedsQueuing(proposalId);
+    /// @dev A queued proposal follows its Timelock operation: pending stays
+    ///      Queued, done reads Executed, and anything else (a cancellation in
+    ///      the Timelock) reads Canceled.
+    function state(uint256 proposalId) public view override returns (ProposalState) {
+        ProposalState current = super.state(proposalId);
+        if (current != ProposalState.Queued) return current;
+        bytes32 queueId = _timelockIds[proposalId];
+        if (_timelock.isOperationPending(queueId)) return ProposalState.Queued;
+        if (_timelock.isOperationDone(queueId)) return ProposalState.Executed;
+        return ProposalState.Canceled;
     }
 
+    function proposalNeedsQueuing(uint256) public pure override returns (bool) {
+        return true;
+    }
+
+    /// @dev Schedules the batch with the Timelock's minimum delay, or
+    ///      `SENSITIVE_DELAY` for a sensitive proposal when that is longer.
     function _queueOperations(
         uint256 proposalId,
         address[] memory targets,
         uint256[] memory values,
         bytes[] memory calldatas,
         bytes32 descriptionHash
-    ) internal override(Governor, GovernorTimelockControl) returns (uint48) {
-        return super._queueOperations(proposalId, targets, values, calldatas, descriptionHash);
+    ) internal override returns (uint48) {
+        uint256 delay = _timelock.getMinDelay();
+        if (_sensitive[proposalId] && delay < SENSITIVE_DELAY) delay = SENSITIVE_DELAY;
+        bytes32 salt = _timelockSalt(descriptionHash);
+        _timelockIds[proposalId] = _timelock.hashOperationBatch(targets, values, calldatas, 0, salt);
+        _timelock.scheduleBatch(targets, values, calldatas, 0, salt, delay);
+        return SafeCast.toUint48(block.timestamp + delay);
     }
 
     function _executeOperations(
@@ -520,20 +582,33 @@ contract DecdnGovernor is Governor, GovernorCountingSimple, GovernorTimelockCont
         uint256[] memory values,
         bytes[] memory calldatas,
         bytes32 descriptionHash
-    ) internal override(Governor, GovernorTimelockControl) {
-        super._executeOperations(proposalId, targets, values, calldatas, descriptionHash);
+    ) internal override {
+        _timelock.executeBatch{ value: msg.value }(targets, values, calldatas, 0, _timelockSalt(descriptionHash));
+        delete _timelockIds[proposalId];
     }
 
+    // slither-disable-next-line reentrancy-no-eth
     function _cancel(
         address[] memory targets,
         uint256[] memory values,
         bytes[] memory calldatas,
         bytes32 descriptionHash
-    ) internal override(Governor, GovernorTimelockControl) returns (uint256) {
-        return super._cancel(targets, values, calldatas, descriptionHash);
+    ) internal override returns (uint256 proposalId) {
+        proposalId = super._cancel(targets, values, calldatas, descriptionHash);
+        bytes32 queueId = _timelockIds[proposalId];
+        if (queueId != 0) {
+            _timelock.cancel(queueId);
+            delete _timelockIds[proposalId];
+        }
     }
 
-    function _executor() internal view override(Governor, GovernorTimelockControl) returns (address) {
-        return super._executor();
+    function _executor() internal view override returns (address) {
+        return address(_timelock);
+    }
+
+    /// @dev The Timelock operation salt, keyed by this Governor so Governors
+    ///      sharing a Timelock never collide.
+    function _timelockSalt(bytes32 descriptionHash) private view returns (bytes32) {
+        return bytes20(address(this)) ^ descriptionHash;
     }
 }

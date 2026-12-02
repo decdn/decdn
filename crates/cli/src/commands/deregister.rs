@@ -1,44 +1,33 @@
-//! `decdn node deregister` — leave the active set (ADR 003 § Node Registry).
+//! `decdn node deregister` — leave the registry (ADR 003 § Node Registry).
 //!
-//! The reverse of `decdn node register`, and the first leg of a full bond exit.
-//! `deregisterNode()` clears `declaredMbps`, which is what releases the
-//! `bondRequired(declaredMbps)` floor `unbond` enforces (#1351); the
-//! complete sequence is
+//! The reverse of `decdn node register`. `deregisterNode()` ends the
+//! operator's run and removes the node from the registered set. The deposit
+//! stays in the registry, withdrawable, so a full exit is
 //!
 //! ```text
-//! decdn node deregister  ->  decdn node unbond --all
+//! decdn node deregister  ->  decdn node deposit withdraw
 //! ```
 //!
-//! Two things about that sequence drive this command's shape, and both are
-//! disclosed rather than left to be discovered:
+//! The call also bumps `registrationNonce[nodeId]`, which invalidates any
+//! registration signature already signed against the old nonce. Re-entry is a
+//! fresh `decdn node register`; a deposit that covers one epoch joins again
+//! from the next epoch.
 //!
-//! - **The bond does not move here.** `deregisterNode` touches the registration
-//!   and the tier, nothing else: the deposit stays put. An operator who reads
-//!   "deregister" as "exit and refund" has done only the first of two steps. This is the likeliest misconception,
-//!   so the summary says so on every run.
-//! - **Re-entry is not free.** The call bumps `registrationNonce[nodeId]`,
-//!   which invalidates any registration signature already signed against the
-//!   old nonce, and clears the tier — so coming back costs a fresh
-//!   `declareMbps` + `registerNode` (the bond itself is retained, so no new
-//!   funds are needed; ADR 003 § Node Registry).
-//!
-//! There is no phase to select from chain state — this is one transaction
-//! that either applies or reverts. There is still a pre-flight
-//! read, of registry state (`getNodeByAddress`, NOT the composite `isActive` —
-//! see `build_plan`), so an operator that is not registered hears so up front
-//! instead of a bare `NodeNotActive` revert, with both routes named:
-//! `decdn node register` re-enters, and `decdn node unbond --all` exits by
-//! releasing the tier via `declareMbps(0)` for any inactive operator (#1361).
+//! The pre-flight read is registry membership (`getNodeByAddress`), the flag
+//! `deregisterNode` gates on, so an operator that is not registered hears so
+//! up front instead of a bare `NodeNotActive` revert. After the transaction
+//! the command reads the projected deposit back and names the withdrawal.
 
 use std::io;
 use std::path::Path;
 
-use alloy::primitives::{Address, B256};
+use alloy::primitives::{Address, B256, U256};
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_incentive::capacity_bond::CapacityBond;
 
 use crate::commands::chain_ctx;
+use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
 
 /// Entry point for `decdn node deregister`.
@@ -46,15 +35,15 @@ pub async fn run(args: &cli::DeregisterArgs, global_config: Option<&Path>) -> an
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_optional_config(config_path)?;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.capacity_bond_address;
 
     let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
     let operator = signer.address();
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond = CapacityBond::new(cb_addr, &provider);
+    let registry = CapacityBond::new(registry_addr, &provider);
 
-    let plan = build_plan(&bond, operator, cb_addr).await?;
+    let mut plan = build_plan(&registry, operator, registry_addr).await?;
 
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
@@ -63,10 +52,7 @@ pub async fn run(args: &cli::DeregisterArgs, global_config: Option<&Path>) -> an
         return Ok(());
     }
 
-    // Pre-flight rather than a revert: `NodeNotActive` alone does not say WHICH
-    // of the two inactive states the operator is in, and the two have different
-    // exits.
-    ensure_active(&plan)?;
+    ensure_registered(&plan)?;
     confirm_or_bail(|w| write_disclosure(w, &plan), "deregistration", args.yes)?;
 
     // Caller-owned slot (#1355): from the send onward the transaction is
@@ -74,16 +60,33 @@ pub async fn run(args: &cli::DeregisterArgs, global_config: Option<&Path>) -> an
     // the hash rather than read as "nothing happened".
     let mut tx = None;
     let result = chain_ctx::send(
-        bond.deregisterNode(),
+        registry.deregisterNode(),
         "deregisterNode",
-        Some("the node must be active — a second deregistration reverts NodeNotActive"),
+        Some("the node must be registered: a second deregistration reverts NodeNotActive"),
         &mut tx,
     )
     .await;
 
+    if result.is_ok() {
+        // The deposit after the run ends. A failed read keeps the pre-flight
+        // figure: the transaction landed, and its receipt still prints.
+        match registry.projectedDeposit(operator).call().await {
+            Ok(deposit) => plan.deposit = deposit,
+            Err(err) => eprintln!(
+                "warning: failed to read the deposit back after deregistering ({err}); the \
+                 figure below is from before the transaction"
+            ),
+        }
+    }
+
     let mut out = io::stdout().lock();
-    write_plan(&mut out, &plan, json, tx.as_ref(), false).context("failed to write result")?;
+    write_plan(&mut out, &plan, json, tx, false).context("failed to write result")?;
     drop(out);
+    if result.is_ok()
+        && let Some(hint) = withdraw_hint(&plan)
+    {
+        eprintln!("{hint}");
+    }
 
     result.map(|_| ())
 }
@@ -92,142 +95,132 @@ pub async fn run(args: &cli::DeregisterArgs, global_config: Option<&Path>) -> an
 /// Owned so [`write_plan`] and [`confirm_or_bail`] are testable without one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    pub(crate) capacity_bond: Address,
-    /// Whether the node is currently in the active set — the gate
-    /// `deregisterNode` itself enforces.
-    pub(crate) active: bool,
-    /// The tier this call will clear, and therefore the `bondRequired` floor it
-    /// releases. `0` when none was ever declared.
+    /// The operator registry.
+    pub(crate) registry: Address,
+    /// Whether the node is in the registered set: the gate `deregisterNode`
+    /// enforces.
+    pub(crate) registered: bool,
+    /// The operator's declared capacity (Mbps). It stays recorded.
     pub(crate) declared_mbps: u64,
-    /// Bond that stays deposited afterwards, in base units.
-    pub(crate) retained_bond: alloy::primitives::U256,
+    /// The projected deposit, in base units. Read before the transaction,
+    /// and again after it lands.
+    pub(crate) deposit: U256,
 }
 
 /// Read the operator's registry state.
-///
-/// `isActive` is the contract's own composite predicate (registered, active
-/// bond over the operator's floor), so it is NOT what
-/// `deregisterNode` gates on — that reads `_nodes[operator].active` alone. An
-/// operator below its floor is `isActive == false` yet still deregisterable. The
-/// registered-set membership read below is the precise signal; `isActive` is
-/// not consulted.
 async fn build_plan<P: alloy::providers::Provider + Clone>(
-    bond: &CapacityBond::CapacityBondInstance<P>,
+    registry: &CapacityBond::CapacityBondInstance<P>,
     operator: Address,
-    capacity_bond: Address,
+    registry_addr: Address,
 ) -> anyhow::Result<Plan> {
-    let ctx = |what: &str| format!("failed to read {what} from CapacityBond at {capacity_bond}");
+    let ctx = |what: &str| format!("failed to read {what} from the registry at {registry_addr}");
 
-    let info = bond
+    let info = registry
         .getNodeByAddress(operator)
         .call()
         .await
         .with_context(|| ctx("getNodeByAddress"))?;
-    let declared = bond
+    let declared = registry
         .declaredMbps(operator)
         .call()
         .await
         .with_context(|| ctx("declaredMbps"))?;
-    let retained_bond = bond
-        .activeBond(operator)
+    let deposit = registry
+        .projectedDeposit(operator)
         .call()
         .await
-        .with_context(|| ctx("activeBond"))?;
+        .with_context(|| ctx("projectedDeposit"))?;
 
     Ok(Plan {
-        capacity_bond,
-        active: info.active,
-        // Saturating rather than `try_into`: the tier is bounded by the
-        // contract's own capacity band, so a value past `u64` is unreachable —
-        // and failing the whole command on an unreachable read would be worse
-        // than reporting the clamp.
+        registry: registry_addr,
+        registered: info.active,
+        // The contract stores the declaration as a `uint32`, so it fits.
         declared_mbps: declared.saturating_to(),
-        retained_bond,
+        deposit,
     })
 }
 
-/// Refuse a run that the contract would revert, naming the state and its exit.
-/// Split from `run` so both branches are testable without a chain.
-fn ensure_active(plan: &Plan) -> anyhow::Result<()> {
-    if plan.active {
+/// Refuse a run that the contract would revert, naming the exits. Split from
+/// `run` so both branches are testable without a chain.
+fn ensure_registered(plan: &Plan) -> anyhow::Result<()> {
+    if plan.registered {
         return Ok(());
     }
     anyhow::bail!(
-        "this operator is not in the active node set — either it never registered, or it \
-         has already been deregistered. `decdn node register` re-enters; \
-         `decdn node unbond --all` exits."
+        "this operator is not registered: either it never registered, or it is already \
+         deregistered. `decdn node register` re-enters; `decdn node deposit withdraw` takes \
+         out the deposit."
     )
 }
 
-/// The consequence disclosure, pure so its wording is pinned by a test. The
-/// bond line is the load-bearing one: it is the misconception this command
-/// most invites.
+/// The consequence disclosure, pure so its wording is pinned by a test.
 pub(crate) fn write_disclosure(w: &mut dyn io::Write, plan: &Plan) -> io::Result<()> {
     writeln!(
         w,
-        "About to deregister this node. It leaves the active node set immediately and stops \
-         being selected for delivery."
+        "About to deregister this node. Its run ends now, and it stops being selected for \
+         delivery."
     )?;
-    // The bond first, because "deregister" reads as "exit and refund".
     writeln!(
         w,
-        "Your bond of {} base units is NOT returned by this call. It stays deposited. To \
-         withdraw it, follow with `decdn node unbond --all`.",
-        plan.retained_bond,
+        "The deposit of {} base units stays in the registry and is withdrawable: follow with \
+         `decdn node deposit withdraw`.",
+        plan.deposit,
     )?;
-    if plan.declared_mbps != 0 {
-        writeln!(
-            w,
-            "The declared tier of {} Mbps is cleared, which is what releases the bond curve's \
-             floor and makes that full withdrawal possible.",
-            plan.declared_mbps,
-        )?;
-    }
     writeln!(
         w,
-        "Re-entry needs a fresh `decdn node bond --mbps` + `decdn node register`: this bumps \
-         the registration nonce, invalidating any registration signature already produced."
+        "Re-entry is a fresh `decdn node register`: this bumps the registration nonce, \
+         invalidating any registration signature already produced."
     )
+}
+
+/// The post-deregistration pointer to the withdrawal, or `None` when no
+/// deposit is left to withdraw.
+pub(crate) fn withdraw_hint(plan: &Plan) -> Option<String> {
+    (plan.deposit > U256::ZERO).then(|| {
+        format!(
+            "the deposit of {} base units stays withdrawable: run `decdn node deposit withdraw`",
+            plan.deposit
+        )
+    })
 }
 
 /// Write the plan + outcome as JSON or grep-friendly `key=value` lines. Pure
 /// (`&mut impl Write`) so the output shape is unit-testable without a chain.
 ///
-/// `dry_run` is carried explicitly rather than inferred from `tx.is_none()`,
-/// for the reason `unbond::write_plan` carries it: a real run whose send failed
-/// also has no tx, so the absence alone cannot mean "preview".
+/// `dry_run` is carried explicitly rather than inferred from `tx.is_none()`:
+/// a real run whose send failed also has no tx, so the absence alone cannot
+/// mean "preview".
 pub(crate) fn write_plan(
     w: &mut impl io::Write,
     p: &Plan,
     json: bool,
-    tx: Option<&B256>,
+    tx: Option<B256>,
     dry_run: bool,
 ) -> io::Result<()> {
-    let tx_hex = tx.map(|v| format!("{v:#x}"));
     if json {
         let value = serde_json::json!({
             "submitted": tx.is_some(),
             "dry_run": dry_run,
-            "capacity_bond": format!("{:#x}", p.capacity_bond),
-            "active": p.active,
+            "registry": format!("{:#x}", p.registry),
+            "registered": p.registered,
             "declared_mbps": p.declared_mbps,
-            "retained_bond_base": p.retained_bond.to_string(),
-            "deregister_tx": tx_hex,
+            "deposit_base": p.deposit.to_string(),
+            "deregister_tx": tx_hex(tx),
         });
         return writeln!(w, "{value}");
     }
     // Base units: 1 TOKEN = 1e18 base units.
-    writeln!(w, "capacity_bond={:#x}", p.capacity_bond)?;
-    writeln!(w, "active={}", p.active)?;
+    writeln!(w, "registry={:#x}", p.registry)?;
+    writeln!(w, "registered={}", p.registered)?;
     writeln!(w, "declared_mbps={}", p.declared_mbps)?;
-    writeln!(w, "retained_bond_base={}", p.retained_bond)?;
-    match tx_hex {
-        Some(h) => writeln!(w, "deregister_tx={h}")?,
+    writeln!(w, "deposit_base={}", p.deposit)?;
+    match tx {
+        Some(h) => writeln!(w, "deregister_tx={h:#x}")?,
         None => writeln!(w, "deregister_tx=skipped")?,
     }
     writeln!(w, "submitted={} dry_run={dry_run}", tx.is_some())
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests;

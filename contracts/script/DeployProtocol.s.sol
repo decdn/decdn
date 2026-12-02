@@ -37,25 +37,28 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///           - `CCTP_MESSAGE_TRANSMITTER`  — local CCTP V2 `MessageTransmitterV2`
 ///           - `CCTP_TOKEN_MESSENGER`      — local CCTP V2 `TokenMessengerV2`
 ///           - `EMERGENCY_MULTISIG`        — 3-of-5 multisig per ADR 009
-///           - `INITIAL_TOKEN_HOLDER`      — 1B TOKEN recipient at genesis
+///           - `INITIAL_TOKEN_HOLDER`      — 1B TOKEN recipient at genesis; for a
+///                                            `BETA_TOKEN` deploy, the distributor,
+///                                            which must be the `--sender`
 ///           - `CURRENT_TERMS_HASH`        — genesis terms hash per ADR 019
 ///                                            § Terms Acceptance; no default, and
-///                                            `CapacityBond` rejects the zero sentinel
+///                                            `OperatorRegistry` rejects the zero sentinel
+///           - `LAUNCH_K`                  — launch burn share per Mbps per epoch,
+///                                            18 decimals (ADR 042 § k); no default
 ///
-///         The FeeRouter treasury bucket is NOT an env var: it is the
-///         `TimelockController` this script deploys (step 6 sets it as the
-///         FeeRouter treasury destination), so the 10% treasury leg is
-///         Timelock-custodied and disbursed only by governance proposal (ADR 016
-///         § Deployment Order step 3 / § Contracts Holding Funds). Re-pointing it
-///         post-deploy requires a `FeeRouter.setTreasury` proposal through the
-///         48h Timelock.
-///
-///         The FeeRouter epoch length is also NOT an env var: it must equal
-///         `CapacityBond.EPOCH_LENGTH` (a compile-time `7 days` constant the
-///         FeeRouter constructor cross-checks), so it is read from there rather
-///         than a tunable that could only ever be 7 days.
+///         The FeeRouter epoch length is NOT an env var: it must equal
+///         `OperatorRegistry.EPOCH_LENGTH` (a compile-time `7 days` constant the
+///         FeeRouter constructor cross-checks).
 ///
 ///         Optional env vars (defaults from ADR 026 / ADR 009 / 036):
+///           - `FEE_RECIPIENT`              (required on Ethereum mainnet, where the
+///                                            deploy reverts `FeeRecipientRequired`
+///                                            without it; on testnets, default unset =
+///                                            the TimelockController this script
+///                                            deploys). The address `FeeRouter` pays
+///                                            every deposit.
+///           - `BETA_TOKEN`                 (default `false`) — deploy `BetaToken`
+///                                            for the closed beta instead of `Token`
 ///           - `BOOTSTRAP_MULTISIG`         (required on Ethereum mainnet, where the
 ///                                            deploy reverts `BootstrapMultisigRequired`
 ///                                            without it; on testnets, default unset =
@@ -72,7 +75,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///                                            `TransitionToGovernor` batch — manual,
 ///                                            no threshold automation.
 ///           - `TIMELOCK_DELAY`             (default 48h; floor MIN_TIMELOCK_DELAY)
-///           - `MIN_BOND`                   (default 50_000e18)
 ///           - `MULTIADDR_UPDATE_COOLDOWN`  (default 0)
 ///           - `MAX_MULTIADDR_SIZE`         (default 1024)
 ///           - `FEE_ROUTER_WINDOW_EPOCHS`   (default 13; bounded [4, 26] per ADR 036)
@@ -84,20 +86,15 @@ contract DeployProtocol is BaseProtocolDeploy {
     // OZ's TimelockController silently accepts). Production should use the 48h
     // default per ADR 009; the floor only blocks footgun values.
     uint256 internal constant MIN_TIMELOCK_DELAY = 1 hours;
-    uint256 internal constant DEFAULT_MIN_BOND = 50_000e18;
     uint256 internal constant DEFAULT_MULTIADDR_UPDATE_COOLDOWN = 0;
     uint256 internal constant DEFAULT_MAX_MULTIADDR_SIZE = 1024;
-    // Fixed, NOT env-tunable: must equal `CapacityBond.EPOCH_LENGTH` (also 7 days).
+    // Fixed, NOT env-tunable: must equal `OperatorRegistry.EPOCH_LENGTH` (also 7 days).
     // The FeeRouter constructor reverts `EpochLengthMismatch` if they ever drift,
     // so this constant + that cross-check is the single enforced source of truth.
     uint64 internal constant FEE_ROUTER_EPOCH_LENGTH = 7 days;
     uint64 internal constant DEFAULT_FEE_ROUTER_WINDOW_EPOCHS = 13;
 
-    // Launch FeeRouter split (ADR 016 § Tunable Economics example): with the
-    // reference `operatorBps` of 6000 on each payment chain, a 75% rebate gives
-    // the operator 90% and the treasury 10% of each redemption.
-    uint256 internal constant LAUNCH_REBATE_BPS = 7500;
-    // Launch weight-credit price: one treasury-leg USDC base unit per MiB (ADR 016).
+    // Launch weight-credit price: one fee USDC base unit per MiB (ADR 016).
     uint256 internal constant LAUNCH_DELIVERY_FLOOR = 1;
 
     /// @notice The deploy refuses to overwrite an existing manifest unless
@@ -162,6 +159,9 @@ contract DeployProtocol is BaseProtocolDeploy {
         // any caller that forgets to set it.
         cfg.emergencyMultisig = vm.envAddress("EMERGENCY_MULTISIG");
         cfg.initialTokenHolder = vm.envAddress("INITIAL_TOKEN_HOLDER");
+        cfg.betaToken = vm.envOr("BETA_TOKEN", false);
+        cfg.feeRecipient = vm.envOr("FEE_RECIPIENT", address(0));
+        cfg.launchK = vm.envUint("LAUNCH_K");
         // Genesis ManualVettingPolicy VETTER_ROLE holder (ADR 011). REQUIRED: a
         // deploy with no vetter is a deadlock — no VETTER_ROLE holder means no
         // publisher can be vetted, so no origin can be seated and nothing gets
@@ -186,13 +186,12 @@ contract DeployProtocol is BaseProtocolDeploy {
         // withhold the role from `DecdnGovernor` until the transition batch runs
         // (see `script/TransitionToGovernor.s.sol`, issue #1175).
         cfg.bootstrapMultisig = vm.envOr("BOOTSTRAP_MULTISIG", address(0));
-        cfg.minBond = vm.envOr("MIN_BOND", DEFAULT_MIN_BOND);
         cfg.multiaddrUpdateCooldown = vm.envOr("MULTIADDR_UPDATE_COOLDOWN", DEFAULT_MULTIADDR_UPDATE_COOLDOWN);
         cfg.maxMultiaddrSize = vm.envOr("MAX_MULTIADDR_SIZE", DEFAULT_MAX_MULTIADDR_SIZE);
         // ADR 019 § Terms Acceptance — genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). REQUIRED, no default: genesis
         // must commit to a real (possibly draft) terms version, and
-        // `CapacityBond`'s constructor rejects the zero sentinel. This forbids
+        // `OperatorRegistry`'s constructor rejects the zero sentinel. This forbids
         // an accidental terms-disabled deployment.
         cfg.currentTermsHash = vm.envBytes32("CURRENT_TERMS_HASH");
 
@@ -202,7 +201,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         uint256 windowEpochs = vm.envOr("FEE_ROUTER_WINDOW_EPOCHS", uint256(DEFAULT_FEE_ROUTER_WINDOW_EPOCHS));
         if (windowEpochs > type(uint64).max) revert ParamOverflowsUint64("FEE_ROUTER_WINDOW_EPOCHS", windowEpochs);
         cfg.feeRouterWindowEpochs = uint64(windowEpochs);
-        cfg.feeRouterRebateBps = LAUNCH_REBATE_BPS;
         cfg.feeRouterDeliveryFloor = LAUNCH_DELIVERY_FLOOR;
     }
 
@@ -235,22 +233,21 @@ contract DeployProtocol is BaseProtocolDeploy {
 
         string memory contracts = "contracts";
         vm.serializeAddress(contracts, "CctpSweepReceiver", address(d.sweepReceiver));
-        vm.serializeAddress(contracts, "CapacityBond", address(d.bond));
         vm.serializeAddress(contracts, "ContentBlacklist", address(d.blacklist));
         vm.serializeAddress(contracts, "DecdnGovernor", address(d.governor));
         vm.serializeAddress(contracts, "Ed25519Verifier", address(cfg.ed25519Verifier));
         vm.serializeAddress(contracts, "FeeRouter", address(d.router));
+        vm.serializeAddress(contracts, "OperatorRegistry", address(d.operatorRegistry));
         vm.serializeAddress(contracts, "PublisherRegistry", address(d.registry));
         vm.serializeAddress(contracts, "OriginAssignment", address(d.originAssignment));
         vm.serializeAddress(contracts, "ManualVettingPolicy", address(d.vettingPolicy));
         vm.serializeAddress(contracts, "TimelockController", address(d.timelock));
         string memory contractsJson = vm.serializeAddress(contracts, "Token", address(d.token));
 
-        // Treasury is intentionally absent: it is the TimelockController above
-        // (Timelock-custodied per ADR 016), recorded under `contracts`, not an
-        // external dependency. The Ed25519Verifier is likewise under `contracts`
-        // (this script deploys it — issue #669), not here.
+        // The Ed25519Verifier is under `contracts` (this script deploys it —
+        // issue #669), not here.
         string memory deps = "externalDeps";
+        vm.serializeAddress(deps, "feeRecipient", d.router.feeRecipient());
         // `address(0)` on a direct-to-Timelock deploy; otherwise the ADR 009
         // bootstrap multisig holding the Timelock's PROPOSER_ROLE/CANCELLER_ROLE
         // until it transitions. It never holds GOVERNANCE_ROLE on the targets.
@@ -263,9 +260,9 @@ contract DeployProtocol is BaseProtocolDeploy {
         string memory params = "config";
         vm.serializeUint(params, "feeRouterDeliveryFloor", cfg.feeRouterDeliveryFloor);
         vm.serializeUint(params, "feeRouterEpochLength", cfg.feeRouterEpochLength);
-        vm.serializeUint(params, "feeRouterRebateBps", cfg.feeRouterRebateBps);
         vm.serializeUint(params, "feeRouterWindowEpochs", cfg.feeRouterWindowEpochs);
-        vm.serializeUint(params, "minBond", cfg.minBond);
+        vm.serializeBool(params, "betaToken", cfg.betaToken);
+        vm.serializeUint(params, "launchK", cfg.launchK);
         string memory paramsJson = vm.serializeUint(params, "timelockDelay", cfg.timelockDelay);
 
         string memory root = "manifest";

@@ -6,12 +6,12 @@
 //! On a clean slate setup checks the entries before it generates keys, and the
 //! `decdn` binary tests cover that. A node with a key checks them after it
 //! reads its registration state. That check needs a chain: without it a bad
-//! entry fails at the register step, after `approve`, `bond` and `declareMbps`
+//! entry fails at the register step, after `declareMbps`, `approve` and `fund`
 //! are mined. The other direction matters too: a registered node registers no
 //! address, so a bad entry must not stop it.
 //!
 //! `decdn setup` and `decdn node register` also refuse a multiaddr set whose
-//! packed form exceeds `CapacityBond.maxMultiaddrSize` before any prompt or
+//! packed form exceeds `OperatorRegistry.maxMultiaddrSize` before any prompt or
 //! transaction. `registerNode` reverts `MultiaddrsTooLarge` above the ceiling,
 //! and the ceiling is a chain read, so only a deployed contract shows where
 //! the check runs.
@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
+use alloy::primitives::U256;
 use anyhow::Context;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::decdn_command;
@@ -37,10 +38,18 @@ use tokio::process::Command;
 /// Standard journey tier (see [`decdn_e2e::timeout`] for the tier rule).
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 
-/// Tier to bond up to, inside the deployed `[minCapacityMbps,
-/// maxCapacityMbps]` band and above what onboarding posts, so a live run has a
-/// real bond step.
+/// Capacity to declare: above the 100 Mbps floor onboarding pays for, so a
+/// live run has a real declaration and a real deposit shortfall.
 const TARGET_MBPS: u64 = 1000;
+
+/// Epochs of burn `decdn setup` funds by default.
+const SETUP_DEPOSIT_EPOCHS: u64 = 26;
+
+/// The deposit `setup` targets: [`SETUP_DEPOSIT_EPOCHS`] at [`TARGET_MBPS`]
+/// and the live rate.
+async fn setup_target(chain: &ChainFixture) -> anyhow::Result<U256> {
+    Ok(chain.current_rate().await? * U256::from(TARGET_MBPS * SETUP_DEPOSIT_EPOCHS))
+}
 
 /// A private address: [`decdn_common::net::parse_external_addr`] refuses it.
 const BAD_ENTRY: &str = "10.0.0.5:4433";
@@ -86,13 +95,10 @@ async fn refuses_when_due() -> anyhow::Result<()> {
 
     // Fund the whole target, so the pre-flight passes and the run reaches the
     // registration-state read.
-    let target = chain
-        .min_bond()
-        .await?
-        .max(chain.bond_required(TARGET_MBPS).await?);
+    let target = setup_target(&chain).await?;
     chain.transfer_token(operator, target).await?;
     let token_before = chain.token_balance(operator).await?;
-    let bond_before = chain.active_bond(operator).await?;
+    let deposit_before = chain.projected_deposit(operator).await?;
 
     let config = config_with_bad_entry(&node)?;
     let out = run_setup(&node, &config, &["--yes", "--accept-terms", "--json"]).await?;
@@ -110,9 +116,9 @@ async fn refuses_when_due() -> anyhow::Result<()> {
         "no TOKEN moved"
     );
     assert_eq!(
-        chain.active_bond(operator).await?,
-        bond_before,
-        "no bond was posted"
+        chain.projected_deposit(operator).await?,
+        deposit_before,
+        "no deposit was funded"
     );
     assert!(!chain.is_active(operator).await?, "the node is not active");
     Ok(())
@@ -121,13 +127,10 @@ async fn refuses_when_due() -> anyhow::Result<()> {
 async fn ignores_when_registered() -> anyhow::Result<()> {
     init_tracing();
     let chain = ChainFixture::launch().await?;
-    // Bonded at the minimum and registered.
+    // Funded, registered and participating.
     let (node, _hash) = NodeFixture::launch(&chain, "US", b"external-addrs registered").await?;
     let operator = node.operator_addr();
-    let target = chain
-        .min_bond()
-        .await?
-        .max(chain.bond_required(TARGET_MBPS).await?);
+    let target = setup_target(&chain).await?;
     chain.transfer_token(operator, target).await?;
 
     let config = config_with_bad_entry(&node)?;
@@ -167,13 +170,10 @@ async fn refuses_an_oversized_set() -> anyhow::Result<()> {
 
     // Fund the whole target, so the pre-flight passes and setup reaches the
     // registration-state read.
-    let target = chain
-        .min_bond()
-        .await?
-        .max(chain.bond_required(TARGET_MBPS).await?);
+    let target = setup_target(&chain).await?;
     chain.transfer_token(operator, target).await?;
     let token_before = chain.token_balance(operator).await?;
-    let bond_before = chain.active_bond(operator).await?;
+    let deposit_before = chain.projected_deposit(operator).await?;
 
     // One address whose packed form exceeds any ceiling the contract accepts
     // (`maxMultiaddrSize` is at most 1,024 bytes).
@@ -210,9 +210,9 @@ async fn refuses_an_oversized_set() -> anyhow::Result<()> {
         "no TOKEN moved"
     );
     assert_eq!(
-        chain.active_bond(operator).await?,
-        bond_before,
-        "no bond was posted"
+        chain.projected_deposit(operator).await?,
+        deposit_before,
+        "no deposit was funded"
     );
     assert!(!chain.is_active(operator).await?, "the node is not active");
     Ok(())

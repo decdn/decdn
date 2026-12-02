@@ -3,16 +3,16 @@ pragma solidity 0.8.28;
 
 import { Test } from "forge-std/Test.sol";
 import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 import { IGovernor } from "@openzeppelin/contracts/governance/IGovernor.sol";
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
-import { CapacityBond } from "../src/CapacityBond.sol";
+import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
-import { Token } from "../src/Token.sol";
 
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
@@ -32,28 +32,31 @@ contract LifecycleUSDC is ERC20 {
 /// @title GovernanceLifecycleTest — full propose → vote → queue → execute for
 ///        every `GOVERNANCE_ROLE`-gated setter on the production contracts
 ///        (issue #693).
-/// @notice `DecdnGovernor.t.sol` deliberately skips the production governance
-///         path and only exercises vote-weight math against mocks. This file
-///         deploys the real `FeeRouter`, `CapacityBond`, `ContentBlacklist`,
-///         `PublisherRegistry`, `DecdnGovernor`, and
-///         `TimelockController`, hands off `GOVERNANCE_ROLE` on every target
-///         to the Timelock to mirror the production deploy ordering (issue
-///         #694 supplies the deploy script), and asserts that each setter's
-///         happy path closes through the Governor → Timelock → target wiring.
-///         A bound revert surfaces through `execute()` the same way for every
-///         setter, so this file checks it once end to end
+/// @notice `DecdnGovernor.t.sol` exercises vote-weight math against mocks.
+///         This file deploys the real `FeeRouter`, `OperatorRegistry`,
+///         `ContentBlacklist`, `PublisherRegistry`, `DecdnGovernor`, and
+///         `TimelockController` through `BaseProtocolDeploy`, which hands off
+///         `GOVERNANCE_ROLE` on every target to the Timelock, and asserts that
+///         each setter's happy path closes through the Governor → Timelock →
+///         target wiring. A bound revert surfaces through `execute()` the same
+///         way for every setter, so this file checks it once end to end
 ///         (`setWindowEpochs`, state unchanged) and otherwise only for bounds
-///         the target's own suite does not pin.
+///         the target's own suite does not pin. Sensitive proposals
+///         (`setFeeRecipient`, regional bodies, Governor targets other than
+///         `setVoteCapBps`) run through the same helper, which waits for each
+///         proposal's own Timelock eta.
 ///
-/// @dev    Seeding strategy for proposal-threshold (0.1%) + quorum (4%):
-///         three test operators (`proposer`, `voter1`, `voter2`) bond at T0,
-///         then we walk forward 60 epochs (≈ 420 days, past the default 6-month
-///         age ramp so `age_ramp == 1`). Across the trailing 13 epochs we
-///         call the permissionless `FeeRouter.deposit` to populate `bytesPerEpoch` for
-///         each operator. With `voteCapBps` at its 1000 bps launch value, each
-///         operator's vote weight saturates at 10% of total — three operators
-///         voting `For` clear the 4% quorum, and `proposer` alone clears the
-///         0.1% proposal threshold by a wide margin.
+/// @dev    Seeding strategy for proposal-threshold (0.1%) + quorum: three test
+///         operators (`proposer`, `voter1`, `voter2`) fund a deposit and
+///         register in epoch 0, so each participates from epoch 1. We then
+///         walk forward 60 epochs (≈ 420 days, past the default 6-month age
+///         ramp so `age_ramp == 1`). Across the trailing 13 epochs we call
+///         the permissionless `FeeRouter.deposit` to populate `bytesPerEpoch`
+///         for each operator. With equal bytes and `voteCapBps` at its 1000 bps
+///         launch value, each operator's weight is capped at 1/9 of the others'
+///         bytes: three operators voting `For` hold 2/9 of the window, which
+///         clears the 4% ordinary quorum and the 20% sensitive quorum, and
+///         `proposer` alone clears the 0.1% proposal threshold.
 contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     // -----------------------------------------------------------------
     // Constants
@@ -62,21 +65,24 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     uint64 internal constant EPOCH = 7 days;
     uint64 internal constant WINDOW_EPOCHS = 13;
     uint64 internal constant FINAL_EPOCH = 60;
-    // Matches the ADR 009 production minimum. Lifecycle helpers read the live
-    // `timelock.getMinDelay()` so a future change in DecdnGovernor doesn't
-    // silently desync this test.
+    // Matches the ADR 009 production minimum. Lifecycle helpers read each
+    // proposal's eta, so a change here does not desync them.
     uint256 internal constant TIMELOCK_DELAY = 48 hours;
 
-    uint256 internal constant MIN_BOND = 50_000e18;
+    /// @dev k = 1e-9: with the 1B genesis supply one Mbps burns 1 TOKEN per
+    ///      epoch, so a 100 Mbps floor seat burns 100 TOKEN per epoch.
+    uint256 internal constant LAUNCH_K = 1e9;
+    /// @dev Covers every epoch these tests walk through with wide margin.
+    uint256 internal constant OPERATOR_DEPOSIT = 100_000e18;
 
     // -----------------------------------------------------------------
     // Deployments
     // -----------------------------------------------------------------
 
     LifecycleUSDC internal usdc;
-    Token internal token;
+    IERC20 internal token;
     MockEd25519Verifier internal ed25519;
-    CapacityBond internal bond;
+    OperatorRegistry internal operatorRegistry;
     FeeRouter internal router;
     ContentBlacklist internal blacklist;
     PublisherRegistry internal registry;
@@ -92,6 +98,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     address internal voter2 = address(0xCCCC);
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
     address internal multisig = address(0xC0DE);
+    address internal feeRecipient = address(0xFEE);
     bytes32 internal constant REGION_DE = bytes32("DE");
 
     // Counter used to make each proposal description unique so identical
@@ -113,19 +120,20 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             deployer: address(this),
             emergencyMultisig: multisig,
             // Token is minted entirely to the test harness so it can fund
-            // operators + FeeRouter bucket destinations downstream.
+            // operator deposits downstream.
             initialTokenHolder: address(this),
+            betaToken: false,
+            feeRecipient: feeRecipient,
             initialVetter: address(0),
             timelockDelay: TIMELOCK_DELAY,
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
-            minBond: MIN_BOND,
+            launchK: LAUNCH_K,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
             currentTermsHash: TERMS_HASH,
             feeRouterEpochLength: EPOCH,
             feeRouterWindowEpochs: WINDOW_EPOCHS,
-            feeRouterRebateBps: 7500,
             feeRouterDeliveryFloor: 1,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
@@ -133,42 +141,34 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
         Deployment memory d = _runFullDeploy(cfg);
         token = d.token;
-        bond = d.bond;
+        operatorRegistry = d.operatorRegistry;
         router = d.router;
         blacklist = d.blacklist;
         registry = d.registry;
         timelock = d.timelock;
         gov = d.governor;
 
-        _bondOperatorsAndSeedVoteWeight();
+        _registerOperatorsAndSeedVoteWeight();
     }
 
-    function _bondOperatorsAndSeedVoteWeight() internal {
+    function _registerOperatorsAndSeedVoteWeight() internal {
         address[3] memory ops = [proposer, voter1, voter2];
-        uint256 floorMbps = bond.minCapacityMbps();
 
-        // Fund each operator with TOKEN, approve CapacityBond, bond, and
-        // register: `FeeRouter.deposit` credits bytes only to an active operator.
+        // Fund each operator's deposit from the harness, then register: the
+        // deposit covers an epoch at the current rate, so each operator joins
+        // from the next epoch. `FeeRouter.deposit` credits bytes only to a
+        // participating operator. The floor seat (100 Mbps × 7-day epoch ×
+        // 125_000) vastly exceeds the 1_000_000-byte fixture deposits, so the
+        // ADR 036 per-epoch cap does not bind.
+        token.approve(address(operatorRegistry), type(uint256).max);
         for (uint256 i = 0; i < ops.length; i++) {
-            token.transfer(ops[i], MIN_BOND * 10);
-            vm.prank(ops[i]);
-            token.approve(address(bond), type(uint256).max);
-            vm.prank(ops[i]);
-            bond.bond(MIN_BOND);
-            // Declare capacity so the ADR 036 per-epoch cap does not bind on
-            // the deposits seeded below: the floor tier's byte ceiling
-            // (10 Mbps × 7-day epoch × 125_000) vastly exceeds the
-            // 1_000_000-byte fixture deposits.
-            vm.prank(ops[i]);
-            bond.declareMbps(floorMbps);
+            operatorRegistry.fund(ops[i], OPERATOR_DEPOSIT);
             bytes32 nodeId = bytes32(uint256(uint160(ops[i])));
             vm.prank(ops[i]);
-            bond.registerNode(nodeId, hex"", "DE", TERMS_HASH, hex"01");
+            operatorRegistry.registerNode(nodeId, hex"", "DE", TERMS_HASH, hex"01");
+            assertEq(operatorRegistry.participatingSince(ops[i]), 1, "operator does not join next epoch");
         }
 
-        // Fund the test harness with USDC and approve the router. Each epoch
-        // we seed three settlements; USDC headroom must cover the full
-        // trailing window with margin.
         usdc.approve(address(router), type(uint256).max);
 
         // Walk forward `FINAL_EPOCH` epochs in chronological order. Settlement
@@ -189,7 +189,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         // current snapshot AND `proposer` clears the proposal threshold. If
         // the seeding loop silently skipped any operator, every downstream
         // test would fail at `propose()` (threshold) or `queue()` (quorum)
-        // with no pointer back to seeding — these asserts surface the cause
+        // with no pointer back to seeding; these asserts surface the cause
         // here.
         uint48 snap = gov.clock() - 1;
         assertGt(gov.getVotes(proposer, snap), gov.proposalThreshold(), "proposer below threshold");
@@ -201,15 +201,24 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     // Lifecycle helpers
     // -----------------------------------------------------------------
 
-    /// @dev Run propose → vote → queue → execute against `target` with
-    ///      `data`. Returns the proposal id for any post-execute asserts.
-    ///      Explicitly gates on `state() == Succeeded` after the voting period
-    ///      so a vote-tally regression fails here with a readable message
-    ///      instead of cascading into `GovernorUnexpectedProposalState` at
-    ///      `queue()` (silent-failure hardening).
-    function _runLifecycle(address target, bytes memory data) internal returns (uint256 proposalId) {
-        (address[] memory targets, uint256[] memory values, bytes[] memory calldatas, string memory desc) =
-            _proposalArgs(target, data);
+    /// @dev Propose `data` against `target`, vote it through with all three
+    ///      operators, queue it, and warp past its Timelock eta. Gates on
+    ///      `state() == Succeeded` after the voting period so a vote-tally
+    ///      regression fails here with a readable message instead of
+    ///      cascading into `GovernorUnexpectedProposalState` at `queue()`.
+    function _passAndQueue(address target, bytes memory data)
+        internal
+        returns (
+            uint256 proposalId,
+            address[] memory targets,
+            uint256[] memory values,
+            bytes[] memory calldatas,
+            bytes32 descHash
+        )
+    {
+        string memory desc;
+        (targets, values, calldatas, desc) = _proposalArgs(target, data);
+        descHash = keccak256(bytes(desc));
 
         vm.prank(proposer);
         proposalId = gov.propose(targets, values, calldatas, desc);
@@ -226,46 +235,31 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         vm.warp(block.timestamp + gov.votingPeriod() + 1);
         assertEq(uint256(gov.state(proposalId)), uint256(IGovernor.ProposalState.Succeeded), "vote did not pass");
 
-        bytes32 descHash = keccak256(bytes(desc));
         gov.queue(targets, values, calldatas, descHash);
+        vm.warp(gov.proposalEta(proposalId) + 1);
+    }
 
-        vm.warp(block.timestamp + timelock.getMinDelay() + 1);
-
+    /// @dev Run propose → vote → queue → execute against `target` with
+    ///      `data`. Returns the proposal id for any post-execute asserts.
+    function _runLifecycle(address target, bytes memory data) internal returns (uint256 proposalId) {
+        address[] memory targets;
+        uint256[] memory values;
+        bytes[] memory calldatas;
+        bytes32 descHash;
+        (proposalId, targets, values, calldatas, descHash) = _passAndQueue(target, data);
         gov.execute(targets, values, calldatas, descHash);
+        assertEq(uint256(gov.state(proposalId)), uint256(IGovernor.ProposalState.Executed), "not executed");
     }
 
     /// @dev Same shape as `_runLifecycle` but asserts `execute()` reverts with
     ///      `expectedRevert`. OZ's `TimelockController._execute` calls
     ///      `Address.verifyCallResult`, which bubbles the inner revert payload
     ///      verbatim when returndata is non-empty (custom errors always carry
-    ///      returndata), so the asserted payload should be the target's bare
-    ///      selector + args. The `state() == Succeeded` gate matches
-    ///      `_runLifecycle` — a vote-tally regression fails here, not at the
-    ///      `execute()` mismatch.
+    ///      returndata), so the asserted payload is the target's bare
+    ///      selector + args.
     function _runLifecycleExpectExecuteRevert(address target, bytes memory data, bytes memory expectedRevert) internal {
-        (address[] memory targets, uint256[] memory values, bytes[] memory calldatas, string memory desc) =
-            _proposalArgs(target, data);
-
-        vm.prank(proposer);
-        uint256 proposalId = gov.propose(targets, values, calldatas, desc);
-
-        vm.warp(block.timestamp + gov.votingDelay() + 1);
-
-        vm.prank(proposer);
-        gov.castVote(proposalId, 1);
-        vm.prank(voter1);
-        gov.castVote(proposalId, 1);
-        vm.prank(voter2);
-        gov.castVote(proposalId, 1);
-
-        vm.warp(block.timestamp + gov.votingPeriod() + 1);
-        assertEq(uint256(gov.state(proposalId)), uint256(IGovernor.ProposalState.Succeeded), "vote did not pass");
-
-        bytes32 descHash = keccak256(bytes(desc));
-        gov.queue(targets, values, calldatas, descHash);
-
-        vm.warp(block.timestamp + timelock.getMinDelay() + 1);
-
+        (, address[] memory targets, uint256[] memory values, bytes[] memory calldatas, bytes32 descHash) =
+            _passAndQueue(target, data);
         vm.expectRevert(expectedRevert);
         gov.execute(targets, values, calldatas, descHash);
     }
@@ -285,23 +279,20 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     // =================================================================
-    // FeeRouter (4 setters)
+    // FeeRouter (3 setters)
     // =================================================================
 
-    function test_lifecycle_FeeRouter_setSplit_happy() public {
-        _runLifecycle(address(router), abi.encodeCall(FeeRouter.setSplit, (uint256(2000))));
-        assertEq(router.rebateBps(), 2000);
-    }
-
     function test_lifecycle_FeeRouter_setDeliveryFloor_happy() public {
-        _runLifecycle(address(router), abi.encodeCall(FeeRouter.setDeliveryFloor, (uint256(250))));
+        uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setDeliveryFloor, (uint256(250))));
+        assertFalse(gov.isSensitive(id));
         assertEq(router.deliveryFloor(), 250);
     }
 
-    function test_lifecycle_FeeRouter_setTreasury_happy() public {
+    function test_lifecycle_FeeRouter_setFeeRecipient_happy() public {
         address newAddr = address(0xD8);
-        _runLifecycle(address(router), abi.encodeCall(FeeRouter.setTreasury, (newAddr)));
-        assertEq(router.treasury(), newAddr);
+        uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setFeeRecipient, (newAddr)));
+        assertTrue(gov.isSensitive(id));
+        assertEq(router.feeRecipient(), newAddr);
     }
 
     function test_lifecycle_FeeRouter_setWindowEpochs_happy() public {
@@ -319,58 +310,67 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     // =================================================================
-    // CapacityBond (7 setters)
+    // OperatorRegistry (6 setters)
     // =================================================================
 
-    function test_lifecycle_CapacityBond_setMinBond_happy() public {
-        _runLifecycle(address(bond), abi.encodeCall(CapacityBond.setMinBond, (75_000e18)));
-        assertEq(bond.minBond(), 75_000e18);
+    function test_lifecycle_OperatorRegistry_setMinDeclaredMbps_happy() public {
+        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMinDeclaredMbps, (uint256(250))));
+        assertEq(operatorRegistry.minDeclaredMbps(), 250);
     }
 
-    function test_lifecycle_CapacityBond_setMinBond_outOfBounds() public {
-        // Ceiling = 1_000_000e18; one over.
-        uint256 bad = 1_000_001e18;
+    function test_lifecycle_OperatorRegistry_setMinDeclaredMbps_outOfBounds() public {
         _runLifecycleExpectExecuteRevert(
-            address(bond),
-            abi.encodeCall(CapacityBond.setMinBond, (bad)),
-            abi.encodeWithSelector(CapacityBond.ParamOutOfBounds.selector, bad, 10_000e18, 1_000_000e18)
+            address(operatorRegistry),
+            abi.encodeCall(OperatorRegistry.setMinDeclaredMbps, (uint256(1001))),
+            abi.encodeWithSelector(
+                OperatorRegistry.ParamOutOfBounds.selector, uint256(1001), uint256(100), uint256(1000)
+            )
         );
     }
 
-    function test_lifecycle_CapacityBond_setMultiaddrUpdateCooldown_happy() public {
-        _runLifecycle(address(bond), abi.encodeCall(CapacityBond.setMultiaddrUpdateCooldown, (1 hours)));
-        assertEq(bond.multiaddrUpdateCooldown(), 1 hours);
+    /// @notice `scaleK` names the epoch it executes in, so the proposal names
+    ///         the epoch its Timelock eta falls in.
+    function test_lifecycle_OperatorRegistry_scaleK_happy() public {
+        uint256 executeAt =
+            block.timestamp + gov.votingDelay() + 1 + gov.votingPeriod() + 1 + timelock.getMinDelay() + 1;
+        uint64 executeEpoch = uint64(executeAt / EPOCH);
+        uint256 kBefore = operatorRegistry.k();
+        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.scaleK, (uint256(9000), executeEpoch)));
+        assertEq(operatorRegistry.k(), kBefore * 9000 / 10_000);
     }
 
-    function test_lifecycle_CapacityBond_setMultiaddrUpdateCooldown_outOfBounds() public {
+    function test_lifecycle_OperatorRegistry_setCurrentTermsHash_happy() public {
+        bytes32 newHash = keccak256("decdn operator terms v2");
+        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setCurrentTermsHash, (newHash)));
+        assertEq(operatorRegistry.currentTermsHash(), newHash);
+    }
+
+    function test_lifecycle_OperatorRegistry_setMultiaddrUpdateCooldown_happy() public {
+        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMultiaddrUpdateCooldown, (1 hours)));
+        assertEq(operatorRegistry.multiaddrUpdateCooldown(), 1 hours);
+    }
+
+    function test_lifecycle_OperatorRegistry_setMultiaddrUpdateCooldown_outOfBounds() public {
         _runLifecycleExpectExecuteRevert(
-            address(bond),
-            abi.encodeCall(CapacityBond.setMultiaddrUpdateCooldown, (uint256(2 days))),
-            abi.encodeWithSelector(CapacityBond.ParamOutOfBounds.selector, uint256(2 days), uint256(0), uint256(1 days))
+            address(operatorRegistry),
+            abi.encodeCall(OperatorRegistry.setMultiaddrUpdateCooldown, (uint256(2 days))),
+            abi.encodeWithSelector(
+                OperatorRegistry.ParamOutOfBounds.selector, uint256(2 days), uint256(0), uint256(1 days)
+            )
         );
     }
 
-    function test_lifecycle_CapacityBond_setMaxMultiaddrSize_happy() public {
-        _runLifecycle(address(bond), abi.encodeCall(CapacityBond.setMaxMultiaddrSize, (512)));
-        assertEq(bond.maxMultiaddrSize(), 512);
+    function test_lifecycle_OperatorRegistry_setMaxMultiaddrSize_happy() public {
+        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMaxMultiaddrSize, (512)));
+        assertEq(operatorRegistry.maxMultiaddrSize(), 512);
     }
 
-    function test_lifecycle_CapacityBond_setMaxMultiaddrSize_outOfBounds() public {
+    function test_lifecycle_OperatorRegistry_setMaxMultiaddrSize_outOfBounds() public {
         _runLifecycleExpectExecuteRevert(
-            address(bond),
-            abi.encodeCall(CapacityBond.setMaxMultiaddrSize, (uint256(32))),
-            abi.encodeWithSelector(CapacityBond.ParamOutOfBounds.selector, uint256(32), uint256(64), uint256(1024))
+            address(operatorRegistry),
+            abi.encodeCall(OperatorRegistry.setMaxMultiaddrSize, (uint256(32))),
+            abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, uint256(32), uint256(64), uint256(1024))
         );
-    }
-
-    function test_lifecycle_CapacityBond_setMinCapacityMbps_happy() public {
-        _runLifecycle(address(bond), abi.encodeCall(CapacityBond.setMinCapacityMbps, (uint256(100))));
-        assertEq(bond.minCapacityMbps(), 100);
-    }
-
-    function test_lifecycle_CapacityBond_setMaxCapacityMbps_happy() public {
-        _runLifecycle(address(bond), abi.encodeCall(CapacityBond.setMaxCapacityMbps, (uint256(500_000))));
-        assertEq(bond.maxCapacityMbps(), 500_000);
     }
 
     // =================================================================
@@ -380,7 +380,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     function test_lifecycle_DecdnGovernor_setVoteCapBps_happy() public {
         // Cap launches at the 1000 bps ceiling; a strict decrease to 500 succeeds.
         assertEq(gov.voteCapBps(), 1000);
-        _runLifecycle(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (uint256(500))));
+        uint256 id = _runLifecycle(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (uint256(500))));
+        assertFalse(gov.isSensitive(id));
         assertEq(gov.voteCapBps(), 500);
     }
 
@@ -411,7 +412,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     function test_lifecycle_DecdnGovernor_setAgeRampMonths_happy() public {
-        _runLifecycle(address(gov), abi.encodeCall(DecdnGovernor.setAgeRampMonths, (uint256(12))));
+        uint256 id = _runLifecycle(address(gov), abi.encodeCall(DecdnGovernor.setAgeRampMonths, (uint256(12))));
+        assertTrue(gov.isSensitive(id));
         assertEq(gov.ageRampMonths(), 12);
     }
 
@@ -429,9 +431,10 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
     function test_lifecycle_ContentBlacklist_registerRegionalBody_happy() public {
         address regionalBody = address(0xEEEE01);
-        _runLifecycle(
+        uint256 id = _runLifecycle(
             address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
         );
+        assertTrue(gov.isSensitive(id));
         assertEq(blacklist.regionalBodyOf(REGION_DE), regionalBody);
         assertEq(blacklist.regionOfBody(regionalBody), REGION_DE);
 
@@ -455,7 +458,9 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         _runLifecycle(
             address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
         );
-        _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)));
+        uint256 id =
+            _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)));
+        assertTrue(gov.isSensitive(id));
         assertEq(blacklist.regionalBodyOf(REGION_DE), address(0));
         assertEq(blacklist.regionOfBody(regionalBody), bytes32(0));
     }
