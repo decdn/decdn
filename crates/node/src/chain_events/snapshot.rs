@@ -9,7 +9,8 @@ use alloy::eips::BlockId;
 use alloy::primitives::Address;
 use alloy::providers::Provider;
 use anyhow::Result;
-use tracing::info;
+use decdn_common::redact::sanitize_err_chain;
+use tracing::{info, warn};
 
 use super::timed;
 
@@ -22,10 +23,10 @@ use super::timed;
 /// 256 blocks is about 64s on Arbitrum, above the 40–200 block upstream lag seen
 /// behind a hosted balancer (#2164).
 ///
-/// The margin is a block count, sized for Arbitrum's ~250ms blocks and a
-/// provider that serves state that far back. A full node that prunes state
-/// within 256 blocks (geth keeps 128) answers every pinned read with a
-/// transient error, so a boot against one spends its retry budget.
+/// The margin is a block count, sized for Arbitrum's ~250ms blocks. A provider
+/// that keeps no state that far back (a full node that prunes state within 256
+/// blocks; geth keeps 128) fails the lagged read, and the snapshot pins at the
+/// head instead (see `snapshot_block`).
 pub const SNAPSHOT_LAG_MARGIN_BLOCKS: u64 = 256;
 
 /// The block an enumeration of `contract` pins its reads to:
@@ -37,19 +38,47 @@ pub const SNAPSHOT_LAG_MARGIN_BLOCKS: u64 = 256;
 /// is exposed to upstream lag again; a failed read retries, and the lagged pin
 /// returns once the chain is `SNAPSHOT_LAG_MARGIN_BLOCKS` past the deploy.
 ///
+/// A provider that keeps no state at the lagged block fails the code read
+/// there. No JSON-RPC code marks that case, so the snapshot probes the same
+/// read at the head: when the head answers, the snapshot takes the head. That
+/// head pin is exposed to upstream lag the same way, and the next call probes
+/// the lagged block again.
+///
 /// `Err` keeps the provider's typed cause in its chain, so a boot read can
-/// classify it (`boot_retry::is_permanent_boot_error`).
+/// classify it (`boot_retry::is_permanent_boot_error`). When both code reads
+/// fail, that cause is the lagged read's.
 pub(crate) async fn snapshot_block<P: Provider>(provider: &P, contract: Address) -> Result<u64> {
     let head = timed(None, "eth_blockNumber", provider.get_block_number()).await?;
     let lagged = head.saturating_sub(SNAPSHOT_LAG_MARGIN_BLOCKS);
-    let code = timed(
-        None,
-        "eth_getCode",
-        provider
-            .get_code_at(contract)
-            .block_id(BlockId::number(lagged)),
-    )
-    .await?;
+    let code_at = |block: u64| {
+        timed(
+            None,
+            "eth_getCode",
+            provider
+                .get_code_at(contract)
+                .block_id(BlockId::number(block)),
+        )
+    };
+    let code = match code_at(lagged).await {
+        Ok(code) => code,
+        Err(lagged_err) => {
+            if let Err(head_err) = code_at(head).await {
+                let head_err = sanitize_err_chain(&head_err);
+                return Err(lagged_err.context(format!(
+                    "eth_getCode failed at the lagged snapshot block {lagged} and at head \
+                     {head} ({head_err})"
+                )));
+            }
+            warn!(
+                %contract,
+                lagged,
+                head,
+                error = %sanitize_err_chain(&lagged_err),
+                "the RPC serves no state at the lagged snapshot block; pinning the snapshot at head"
+            );
+            return Ok(head);
+        }
+    };
     if code.is_empty() {
         info!(
             %contract,

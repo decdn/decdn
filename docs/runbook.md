@@ -107,7 +107,14 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   provider plan is too small for the node's poll cadence; `transport_error`
   and `timeout` mean the provider is unreachable or overloaded; `rpc_error`
   on `eth_call` can mean the provider does not support the `safe` block tag,
-  which the notice-list sync needs.
+  or keeps no state back to the `safe` block. The notice-list sync needs both,
+  so a provider that prunes recent state stalls the boot at the notice-list
+  read.
+- The `WARN` "the RPC serves no state at the lagged snapshot block; pinning
+  the snapshot at head" means the provider keeps less than 256 blocks of
+  state. The registry and origin-seat reads then pin at the head, where a
+  load-balanced provider's upstream lag can fail them; each failed read
+  retries.
 - Direct probe:
 
   ```bash
