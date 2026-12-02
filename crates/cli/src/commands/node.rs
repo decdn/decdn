@@ -19,9 +19,9 @@ use serde::Serialize;
 use decdn_client::discovery::{self, NodeCandidate, SELECT_K, select_candidates};
 use decdn_client::endpoint as client_endpoint;
 use decdn_common::admin::{
-    AdminRpcClient, BindingStatus, BuyerPoolsResponse, DrainRequest, DrainResponse, EarningsPeriod,
-    EarningsRequest, EarningsResponse, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot,
-    LanesResponse, PendingRedeem, ReloadResponse, StatusResponse,
+    AdminRpcClient, BindingStatus, DrainRequest, DrainResponse, EarningsPeriod, EarningsRequest,
+    EarningsResponse, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot, LanesResponse,
+    PendingRedeem, ReloadResponse, StatusResponse,
 };
 use decdn_common::cli;
 use decdn_common::config::types::ObservabilityConfig;
@@ -210,7 +210,6 @@ pub async fn node_dispatch(
         cli::NodeCommand::ReceiveSweeps(r) => {
             crate::commands::sweep::receive_sweeps(r, global_config).await
         }
-        cli::NodeCommand::Pools(p) => pools(p, global_config).await,
         cli::NodeCommand::Evict(e) => evict(e, global_config).await,
         cli::NodeCommand::Reload(r) => reload(r, global_config).await,
         cli::NodeCommand::Drain(d) => drain(d, global_config).await,
@@ -1086,42 +1085,6 @@ where
     // `micro % scale < 1_000_000`, so the `u64` narrowing is always exact.
     let frac = (micro % scale).to::<u64>();
     format!("{whole}.{frac:06}")
-}
-
-/// `decdn node pools`: call `admin_v1_pools` on the running node and print its
-/// buyer-side `PaymentPool` state — the pools it pays upstream providers from.
-///
-/// This is the only read path to the daemon's `buyer.redb`: redb holds a
-/// process-exclusive lock on that file for the node's lifetime, so nothing can
-/// open it from disk while the node is up (#2078).
-pub async fn pools(args: &cli::PoolsArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
-        args.admin_url.as_deref(),
-        args.config.as_deref().or(global_config),
-        args.timeout_ms,
-    )?;
-
-    let parsed: BuyerPoolsResponse = client
-        .pools()
-        .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
-
-    if args.json {
-        let pretty =
-            serde_json::to_string_pretty(&parsed).context("failed to encode pools as JSON")?;
-        println!("{pretty}");
-    } else {
-        crate::commands::pool::write_skipped_buyer_pools(&mut io::stderr().lock(), &parsed.skipped)
-            .context("failed to write skipped pools")?;
-        let mut stdout = io::stdout().lock();
-        // Name the daemon that answered, for the same reason `pool list` names
-        // the file it read: an unattributed `pools=0` is the defect (#2078).
-        writeln!(stdout, "store={url} (admin RPC)").context("failed to write pools header")?;
-        crate::commands::pool::write_buyer_pools(&mut stdout, &parsed)
-            .context("failed to write pools table")?;
-    }
-
-    Ok(())
 }
 
 /// Map a `jsonrpsee` client error into the three operator-actionable

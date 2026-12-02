@@ -38,9 +38,9 @@ pub use get::GetArgs;
 pub use key_gen::KeyGenArgs;
 pub use node::{
     BondArgs, ChainArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs, EvictArgs,
-    HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, PoolsArgs,
-    ReceiveSweepsArgs, RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs,
-    SweepArgs, TopArgs, UnbondArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
+    HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, ReceiveSweepsArgs,
+    RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs, SweepArgs, TopArgs,
+    UnbondArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
 };
 pub use origin::{OriginArgs, OriginBundleArgs, OriginCommand, OriginIndexArgs};
 pub use pool::{
@@ -151,8 +151,8 @@ pub enum Command {
     /// of its folders (`bundle`): offline, config-free work on a directory or
     /// S3 bucket the daemon serves blobs from (ADR 037).
     Origin(OriginArgs),
-    /// Client-side payment-pool lifecycle (`list`/`status`, `open`, `top-up`,
-    /// `close`, `reclaim`, `assign`).
+    /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
+    /// `reclaim`, `assign`).
     Pool(PoolArgs),
     /// Sign capabilities on a pool this keystore owns, over HTTP, for a
     /// backend holding the bearer token; optionally keep the pool topped up.

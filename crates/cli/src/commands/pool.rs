@@ -4,7 +4,7 @@
 //! (ADR 003) — there is no per-provider pool. `open` escrows a fresh deposit,
 //! `top-up` adds funds to a pool the caller owns, `close` starts the
 //! grace-window close, and `reclaim` refunds the residual once that window has
-//! elapsed. `list`/`status` is a read-only dump of the tracked buyer pools and
+//! elapsed. `list` is a read-only dump of the tracked buyer pools and
 //! their per-lane voucher watermark.
 
 use std::io::Write;
@@ -567,7 +567,7 @@ impl LocalBookkeeping<'_> {
         eprintln!(
             "warning: pool {pool_id} {verb} on-chain, but the daemon's row in {} was NOT \
              cleared — `decdn pool` writes only the client store, and a running decdn-node holds \
-             its own exclusively. Run `decdn node pools`: if that pool is listed, the daemon is \
+             its own exclusively. Run `decdn pool list`: if that pool is listed, the daemon is \
              still using it — restart decdn-node so its bootstrap reconciles against the chain.",
             buyer_db.display()
         );
@@ -2707,8 +2707,7 @@ fn write_pools(
 /// [`write_skipped_buyer_pools`], as they do on the client path, so a script
 /// capturing stdout does not find warning lines ahead of `pools=`.
 ///
-/// Shared by `decdn node pools` and by `decdn pool list` when it routes to a
-/// running daemon.
+/// Used by `decdn pool list` when it routes to a running daemon.
 pub(crate) fn write_buyer_pools(
     w: &mut impl Write,
     resp: &BuyerPoolsResponse,
