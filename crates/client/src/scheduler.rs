@@ -3935,7 +3935,7 @@ where
                 Ok(()) = deposit_rx.changed() => {}
                 // A swapped credential: the loop top rebuilds the lanes.
                 () = swap_after(env.credentials, generation_seen) => {}
-                _ = report.tick(), if env.credentials.is_some() => {
+                _ = report.tick() => {
                     if let Some(slot) = env.credentials {
                         let view = credential_view(
                             slot,

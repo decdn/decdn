@@ -277,8 +277,9 @@ fn locked_deposit(ctx: &Mutex<PoolContext>) -> anyhow::Result<U256> {
 /// chunk-range boundaries scaled by this.
 const CHUNK_BYTES: u64 = 1024;
 
-/// How often a delegated fetch reports what it still needs to its credential
-/// slot ([`crate::CredentialSlot::report`]) while sources are delivering.
+/// How often the acquire loop wakes on its own while sources are delivering:
+/// it re-checks its lanes and stores, and a delegated fetch reports what it
+/// still needs to its credential slot ([`crate::CredentialSlot::report`]).
 pub(crate) const CREDENTIAL_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A multi-source unit's live progress across its gaps, which [`fill_gap`]
