@@ -969,7 +969,8 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # Public IP:port addresses where peers reach this node through a port forward or a
 # load balancer (IPv6 in brackets). The node publishes each one. `decdn setup` and
 # `decdn node register` register them when no --multiaddr is given; when they do,
-# a bad entry, or one that holds ${VAR}, stops the command. Restart to apply.
+# a bad entry stops the command. A ${VAR} in an entry expands from the environment
+# of whatever reads it: the daemon's, or the shell that runs `decdn`. Restart to apply.
 # external_addrs = ["<public-ip>:4433"]
 # Operator-configurable address discovery (#818). Absent => n0-hosted pkarr/DNS.
 # Present => the node drops the n0 discovery leg and uses only what is set here.
@@ -1109,7 +1110,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # otlp_endpoint = "http://localhost:4317"  # OTLP gRPC collector (http:// only); enables span export
 
 [security]
-# max_concurrent_handlers = 256             # global cap on in-flight QUIC handler tasks; 0 disables the cap
+# max_concurrent_handlers = 256             # cap on working connections, and on idle warm ones; 0 disables both
 
 [load_shed]
 # policy = "resource-pressure"              # "resource-pressure" (default) or "always-admit"

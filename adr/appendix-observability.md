@@ -39,6 +39,7 @@ Several subsystems classify a failure into a small closed set of reasons. The co
 | Family | Series |
 |--------|--------|
 | Rate-limit rejection (`RejectLayer`, shared by the DHT and serve paths) | `decdn_dht_rate_limit_rejected_{per_peer,global}_total` and `decdn_serve_rate_limit_rejected_{per_peer,global}_total` |
+| Dispatch slot refusal (`RejectReason`) | `decdn_dispatch_rejected_global_total`, `decdn_dispatch_wake_refused_total`, `decdn_dispatch_park_refused_total` |
 | Buyer pool-open failure (`PoolOpenFailureReason`) | `decdn_pool_open_failures_insufficient_deposit_total`, `decdn_pool_open_failures_contract_revert_total`, `decdn_pool_open_failures_rpc_error_total` (plus the aggregate `decdn_node_pull_pool_open_failures_total`) |
 
 Siblings are the default because each reason in these families has an **unrelated operator remedy**, so no single alert spans the family and a shared label buys nothing; a sibling also needs no typed `EncodeLabelSet` and no pre-materialization to keep a series exporting at zero.
@@ -226,6 +227,11 @@ These give early warning that a node may serve a hash whose tag a followed regio
 | `decdn_node_public_address` | Gauge | R | live | `1` when `network.external_addrs` holds an address, or else when the source address of the host's default route is a public IP. `0` when the node is behind NAT. The node samples it at bring-up ([ADR 001 § Node Discovery](001-network.md#node-discovery-registry)). |
 | `decdn_inbound_connections_direct_total` | Counter | R | live | Inbound connections on any ALPN that arrived with a direct IP path. |
 | `decdn_inbound_connections_relayed_total` | Counter | R | live | Inbound connections on any ALPN that arrived over the relay only. This is expected on a node behind NAT. On a node with `decdn_node_public_address == 1`, a sustained share means that dialers do not find or reach the public address. Check the registry `multiaddrs` and the firewall. On a node with `network.external_addrs` set, also check that the port forward or load balancer delivers UDP to this host. The node does not probe a configured address. |
+| `decdn_dispatch_in_flight` | Gauge | R | live | Inbound QUIC connections that hold a dispatch work slot: a first-stream window, a stream in service, or the short idle before a close (an unpaid `cdn/client/v1` connection, or one that the idle pool refused). The cap is `security.max_concurrent_handlers`. A warm connection that waits between streams is in `decdn_dispatch_parked`, not here. `admin_v1_health` reports this value as `in_flight_streams`. |
+| `decdn_dispatch_parked` | Gauge | R | live | Inbound QUIC connections that a handler keeps open between streams, in the dispatch idle pool. They hold no work slot. The cap is `security.max_concurrent_handlers`. A value near the cap means warm connections close after each request, so peers dial again more often. |
+| `decdn_dispatch_rejected_global_total` | Counter | R | live | New inbound connections closed with `global-full` because the work pool was full. A sustained rate means new connections, paying clients and DHT peers alike, are refused: raise `security.max_concurrent_handlers` or add capacity. |
+| `decdn_dispatch_park_refused_total` | Counter | R | live | Parks that the full idle pool refused. On `cdn/dht/v1` the node then closes the connection with `idle-full`. On `cdn/client/v1` the connection keeps its work slot for the unpaid idle (3 s). It closes with `idle-full` if no stream arrives in that time. One connection can count more than once. A sustained rate means warm connections close after each request, and each one holds a work slot for a short time first. Raise `security.max_concurrent_handlers` if memory allows. These closes do not count in `decdn_client_idle_close_total`. |
+| `decdn_dispatch_wake_refused_total` | Counter | R | live | Warm connections closed with `global-full` because a stream arrived and the work pool was full. A new connection at that moment counts in `decdn_dispatch_rejected_global_total` instead. |
 | `decdn_otlp_export_failures_total` | Counter | R | live | OTLP span-export batches whose export call failed: connect error, non-OK gRPC status, or timeout. A sustained rate means traces are lost. The counter does not count spans that the batch queue drops when full, or spans that a collector rejects inside an OK partial-success reply, so 0 does not prove that no traces were lost. The SDK logs queue drops as `BatchSpanProcessor.SpanDroppingStarted` and `BatchSpanProcessor.SpansDropped` under the `opentelemetry_sdk` target. Stays 0 when `observability.otlp_endpoint` is unset or the node emits no spans. |
 
 **Recommended alerts:**
@@ -354,7 +360,7 @@ second metrics surface — every quantity an operator graphs comes from
 |----------|---------|
 | `node_id` | This node's iroh public key, lowercase hex |
 | `uptime_s` | Whole seconds since process start, from a monotonic `Instant` |
-| `in_flight_streams` | QUIC handler tasks holding a dispatch permit; `decdn node drain --wait` polls it |
+| `in_flight_streams` | QUIC connections holding a dispatch work slot (`decdn_dispatch_in_flight`); a warm connection parked between streams is not counted. `decdn node drain --wait` polls it |
 | `binding` | Whether `node_id` is the key bound to this operator on-chain: `bound`, `mismatch`, `unbound` or `unknown`. Sampled once at bring-up |
 | `bound_node_id` | The key the operator IS bound to, when it could be read. Names the key to restore on a `mismatch` |
 | `registry_active` | Whether this node is in the on-chain active-staker set right now. Read live on every poll. The answer to "my node is up, why is it earning nothing" |

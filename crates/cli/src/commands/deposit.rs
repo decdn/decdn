@@ -220,21 +220,20 @@ impl FundOutcome {
 }
 
 async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.capacity_bond_address;
-    let request = FundAmount::from_args(args)?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let payer = signer.address();
-    let operator = match &args.for_operator {
-        Some(raw) => chain_ctx::parse_nonzero_address(raw, "--for")?,
-        None => payer,
-    };
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = CapacityBond::new(registry_addr, &provider);
+    let (session, (request, for_operator)) =
+        chain_ctx::operator_session(&args.chain, global_config, |_| {
+            let request = FundAmount::from_args(args)?;
+            let for_operator = args
+                .for_operator
+                .as_deref()
+                .map(|raw| chain_ctx::parse_nonzero_address(raw, "--for"))
+                .transpose()?;
+            Ok((request, for_operator))
+        })
+        .await?;
+    let (payer, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let operator = for_operator.unwrap_or(payer);
+    let registry = session.capacity_bond();
 
     let migrated = registry
         .migratedAway(operator)
@@ -264,7 +263,7 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
     }
 
     let mut outcome = FundOutcome::default();
-    let result = execute_fund(&registry, &provider, &plan, &mut outcome).await;
+    let result = execute_fund(&registry, &session.provider, &plan, &mut outcome).await;
 
     let mut out = io::stdout().lock();
     let write_result = write_fund_plan(&mut out, &plan, json, &outcome, false);
@@ -465,21 +464,20 @@ async fn run_withdraw(
     args: &cli::DepositWithdrawArgs,
     global_config: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.capacity_bond_address;
-    let requested = args.amount.as_deref().map(parse_token_amount).transpose()?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
-    let to = match &args.to {
-        Some(raw) => chain_ctx::parse_nonzero_address(raw, "--to")?,
-        None => operator,
-    };
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = CapacityBond::new(registry_addr, &provider);
+    let (session, (requested, to)) =
+        chain_ctx::operator_session(&args.chain, global_config, |_| {
+            let requested = args.amount.as_deref().map(parse_token_amount).transpose()?;
+            let to = args
+                .to
+                .as_deref()
+                .map(|raw| chain_ctx::parse_nonzero_address(raw, "--to"))
+                .transpose()?;
+            Ok((requested, to))
+        })
+        .await?;
+    let (operator, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let to = to.unwrap_or(operator);
+    let registry = session.capacity_bond();
 
     let state = read_state(&registry, operator).await?;
     let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;

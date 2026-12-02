@@ -39,7 +39,6 @@ use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::eth_identity;
 use decdn_incentive::payment_pool::PaymentPool;
 
-use crate::commands::civil_time::days_from_civil;
 use crate::commands::node::format_usdc;
 use crate::commands::{chain_ctx, declare, deposit, key_gen, node, register, terms};
 use crate::known_chains;
@@ -233,8 +232,8 @@ enum BuyerUsdcPlan {
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
+    let loaded = chain_ctx::load_config(config_path)?;
+    let resolved = chain_ctx::resolve(&args.chain, &loaded.file)?;
     let cb_addr = resolved.capacity_bond_address;
     let json = args.chain.common.json;
     let dry_run = args.chain.common.dry_run;
@@ -247,7 +246,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     // due. Either way the chosen multiaddrs are checked against the on-chain
     // size ceiling before the terms prompt and any transaction.
     let clean_slate_external = (args.multiaddrs.is_empty() && !key_path.exists())
-        .then(|| file.external_addrs())
+        .then(|| chain_ctx::external_addrs(&loaded.file))
         .transpose()?;
     let default_keystore = eth_identity::keystore_path(&resolved.data_dir);
     let mut keys_generated = false;
@@ -266,7 +265,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                 );
                 return dry_run_without_keys(
                     &resolved,
-                    &file,
+                    &loaded,
                     cb_addr,
                     args.mbps,
                     &args.multiaddrs,
@@ -332,7 +331,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         .await
         .context("failed to read gas price")?;
     let clock_skew = measure_clock_skew(&resolved.rpc_url).await;
-    let buyer_usdc = match buyer_usdc_plan(&file) {
+    let buyer_usdc = match buyer_usdc_plan(&loaded.file) {
         BuyerUsdcPlan::Off => None,
         BuyerUsdcPlan::Settled(row) => Some(row),
         BuyerUsdcPlan::Read {
@@ -410,7 +409,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
             match registration_status(readiness.node_id, readiness.registered, local_node_id) {
                 RegistrationStatus::Due => {
                     let multiaddrs =
-                        register::registration_multiaddrs(&args.multiaddrs, &file, None)?;
+                        register::registration_multiaddrs(&args.multiaddrs, &loaded, None)?;
                     register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
                     multiaddrs.len()
                 }
@@ -476,7 +475,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         None
     } else {
         let multiaddrs =
-            register::registration_multiaddrs(&args.multiaddrs, &file, clean_slate_external)?;
+            register::registration_multiaddrs(&args.multiaddrs, &loaded, clean_slate_external)?;
         register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
         let terms_hash = accept_current_terms(&registry, cb_addr, args.accept_terms).await?;
         Some((terms_hash, multiaddrs))
@@ -955,7 +954,7 @@ fn onboard_resume_hint(outcome: &OnboardOutcome) -> String {
 /// read.
 async fn dry_run_without_keys(
     resolved: &chain_ctx::Resolved,
-    file: &chain_ctx::FileConfig,
+    loaded: &chain_ctx::LoadedConfig,
     cb_addr: Address,
     mbps: u64,
     explicit_multiaddrs: &[String],
@@ -989,9 +988,9 @@ async fn dry_run_without_keys(
     let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
     let target = deposit::epochs_burn(epochs, effective_mbps, rate)
         .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
-    let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, file, external)?;
+    let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, loaded, external)?;
     register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
-    let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(file));
+    let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(&loaded.file));
     if json {
         let value = serde_json::json!({
             "dry_run": true,
@@ -1077,11 +1076,11 @@ fn clock_detail(skew: Option<i64>) -> String {
 /// `PaymentPool` the node buys on, the first pool of the first
 /// `[[blockchain.payment_chains]]` entry. A value the daemon refuses to start
 /// with settles the row as a config error.
-fn buyer_usdc_plan(file: &chain_ctx::FileConfig) -> BuyerUsdcPlan {
-    if !file.pull_through() {
+fn buyer_usdc_plan(file: &decdn_common::config::FileConfig) -> BuyerUsdcPlan {
+    if !chain_ctx::pull_through(file) {
         return BuyerUsdcPlan::Off;
     }
-    let working_deposit = file.buyer_working_deposit_micro_usdc();
+    let working_deposit = chain_ctx::buyer_working_deposit_micro_usdc(file);
     let config_error = |reason: String| {
         BuyerUsdcPlan::Settled(BuyerUsdc {
             working_deposit,
@@ -1091,8 +1090,7 @@ fn buyer_usdc_plan(file: &chain_ctx::FileConfig) -> BuyerUsdcPlan {
     if working_deposit == 0 {
         return config_error("blockchain.buyer_working_deposit_micro_usdc must be > 0".to_owned());
     }
-    let Some((chain, raw)) = file
-        .payment_chains()
+    let Some((chain, raw)) = chain_ctx::payment_chains(file)
         .iter()
         .find_map(|chain| chain.payment_pools.first().map(|raw| (chain, raw)))
     else {
@@ -1193,8 +1191,8 @@ fn buyer_usdc_detail(buyer: &BuyerUsdc, operator: Option<Address>, faucet: Optio
     let faucet = faucet.map_or_else(String::new, |faucet| format!(" (faucet: {faucet})"));
     format!(
         "{deposit}, hold {balance}, short {} — opening the pool the node's cache-miss pulls pay \
-         from escrows the full deposit (a pool already open draws only refills; `decdn node \
-         pools` lists it); send USDC to {to}{faucet}",
+         from escrows the full deposit (a pool already open draws only refills; `decdn pool \
+         list --config <node config>` lists it); send USDC to {to}{faucet}",
         format_usdc(shortfall),
     )
 }
@@ -1259,54 +1257,14 @@ async fn fetch_date_header(client: &reqwest::Client, url: &str, head: bool) -> O
         .map(str::to_string)
 }
 
-/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) to a Unix
-/// timestamp (seconds). Returns `None` if the day/month/year/time fields are
-/// missing or out of range. Deliberately lenient rather than a strict format
-/// check: the leading weekday token is ignored and the trailing zone token is
-/// trusted as GMT (neither is validated). The obsolete RFC 850 / asctime forms
-/// still fail because their field layout differs — good enough for a
-/// best-effort skew probe against a server that should emit IMF-fixdate.
+/// Parse an RFC 9110 HTTP date (IMF-fixdate, RFC 850 or asctime) to a Unix
+/// timestamp (seconds). Returns `None` for anything `httpdate` rejects: a
+/// zone other than `GMT`, a weekday that does not match the date, an invalid
+/// calendar day, a leap second, or a year outside 1970..=9999.
 fn parse_http_date(s: &str) -> Option<i64> {
-    let tokens: Vec<&str> = s.split_whitespace().collect();
-    let day: i64 = tokens.get(1)?.parse().ok()?;
-    let month = month_num(tokens.get(2)?)?;
-    let year: i64 = tokens.get(3)?.parse().ok()?;
-    let mut hms = tokens.get(4)?.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let min: i64 = hms.next()?.parse().ok()?;
-    let sec: i64 = hms.next()?.parse().ok()?;
-    if !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-        || !(1..=31).contains(&day)
-        // Bound the year so `days_from_civil(...) * 86_400` can't overflow i64
-        // from a malformed/adversarial Date header. IMF-fixdate years are
-        // 4-digit, so this rejects nothing valid.
-        || !(1970..=9999).contains(&year)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
-/// Three-letter English month → 1..=12.
-fn month_num(m: &str) -> Option<i64> {
-    Some(match m {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
+    let at = httpdate::parse_http_date(s).ok()?;
+    let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    i64::try_from(secs).ok()
 }
 
 /// The confirmation question for the planned deposit. Pure so its wording is

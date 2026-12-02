@@ -78,19 +78,6 @@ pub enum NodeCommand {
     /// `CctpSweepReceiver.receiveSweep` once per message. A sweep already
     /// received, by this operator or another one in the batch, is skipped.
     ReceiveSweeps(ReceiveSweepsArgs),
-    /// Print the running node's buyer-side `PaymentPool` state via
-    /// `admin_v1_pools` (#2078): every pool the node's buy leg tracks, the
-    /// deposit it believes each holds, and the per-lane amount it has already
-    /// signed away to each provider. This is the node's *spending* side — the
-    /// mirror of `decdn node lanes`, which reports what it has earned.
-    ///
-    /// The only way to read this state on a running node: the daemon holds an
-    /// exclusive lock on its `buyer.redb` for its whole lifetime, so no
-    /// command can open that file from disk while the node is up. `decdn pool
-    /// list` manages a **separate**, client-owned store and says nothing about
-    /// this one. Same admin-URL resolution and timeout semantics as
-    /// `decdn node health`.
-    Pools(PoolsArgs),
     /// Forcibly remove a single blob from the local cache (issue #279).
     /// The removal is permanent: the node never serves or re-fetches the hash
     /// again. Useful for DMCA takedown and storage reclamation.
@@ -220,10 +207,6 @@ pub enum NodeCommand {
     /// every other on-chain `node` subcommand above.
     ///
     /// With neither `--node-id` nor `--region`, lists every active node.
-    /// Pass `--probe` to additionally rank the (region-shortlisted)
-    /// candidates by the round-trip time of one voucher-less `cdn/client/v1`
-    /// open each, signed under a throwaway key, so no keystore loads; without
-    /// it, candidates are listed with no RTT.
     Lookup(LookupArgs),
     /// Diagnose config, on-disk state, disk budget, and reachability.
     // Boxed to keep `NodeCommand`'s variants close in size (`DoctorArgs` is by
@@ -484,38 +467,6 @@ pub struct OperatorKeyArgs {
     pub json: bool,
 }
 
-/// `decdn node pools` — read the node's buyer-side `PaymentPool` state via
-/// `admin_v1_pools` (#2078). Same admin-URL resolution and timeout semantics as
-/// `decdn node health`.
-#[derive(Args, Debug)]
-pub struct PoolsArgs {
-    /// Base URL of the node's admin HTTP surface.
-    ///
-    /// Also read from `DECDN_ADMIN_URL` when unset; clap folds the env
-    /// var into this field. If still unset, the admin port is derived
-    /// from `observability.admin_port` in the config file (see
-    /// `--config`). Example: `http://127.0.0.1:9191`.
-    #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
-    pub admin_url: Option<String>,
-
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset. Takes precedence
-    /// over the top-level `decdn --config`; if neither is set,
-    /// resolution falls through to `~/.decdn/node.toml` and then the
-    /// built-in default port.
-    #[arg(long, value_name = "PATH")]
-    pub config: Option<PathBuf>,
-
-    /// Emit the admin response body as JSON instead of the human-readable
-    /// summary + pool table.
-    #[arg(long)]
-    pub json: bool,
-
-    /// Roundtrip timeout in milliseconds.
-    #[arg(long, value_name = "MS", default_value_t = 5_000)]
-    pub timeout_ms: u64,
-}
-
 /// `decdn node evict` — forcibly remove a blob from the local cache via
 /// `admin_v1_evict` (issue #279).
 ///
@@ -705,8 +656,8 @@ pub struct RegisterArgs {
     /// the relay; set the forwarded address in `network.external_addrs` or
     /// pass it here if UDP `network.bind_port` is forwarded, or add it later
     /// with `decdn node update-multiaddrs`. Without this flag, a bad
-    /// `network.external_addrs` entry, or one that holds `${VAR}`, stops the
-    /// command; the error names every such entry.
+    /// `network.external_addrs` entry stops the command; the error names every
+    /// such entry.
     #[arg(long = "multiaddr", value_name = "MA")]
     pub multiaddrs: Vec<String>,
 
@@ -974,27 +925,6 @@ pub struct LookupArgs {
     /// same way as `decdn node register --region`).
     #[arg(long, value_name = "CODE")]
     pub region: Option<String>,
-
-    /// Open one `cdn/client/v1` stream to each of a sample of the matching
-    /// candidates (as many as one discovery round asks) and sort ascending by
-    /// the measured round-trip time.
-    /// Each open asks about a blob no node holds, so the node answers a
-    /// signed `NotFound` at once; the stream is cancelled before any voucher,
-    /// and nothing is paid. The opens sign under a throwaway key made for
-    /// this run, so no keystore, buyer store or payment pool is needed. Each
-    /// answer must verify against the node's registered operator address
-    /// under the `CapacityBond` domain (`--capacity-bond-address` or
-    /// `blockchain.capacity_bond_address`). Candidates that don't answer, or
-    /// whose answer does not verify, are kept at the end (rather than
-    /// dropped) with no RTT. Without this flag, no node is opened and
-    /// candidates carry no RTT.
-    #[arg(long)]
-    pub probe: bool,
-
-    /// Bound in milliseconds on each `--probe` open's dial, and again on its
-    /// exchange. Ignored without `--probe`.
-    #[arg(long, value_name = "MS", default_value_t = 5_000)]
-    pub timeout_ms: u64,
 
     // `--json` is supplied by the flattened `ChainArgs` (`CommonChainArgs.json`);
     // declaring it here too would collide (clap requires unique arg names).

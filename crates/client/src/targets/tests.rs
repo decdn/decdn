@@ -441,11 +441,12 @@ fn harvest_counts_every_write_the_store_refuses() {
     );
 }
 
-/// `select_with_widening` re-runs unfiltered when a region allowlist filters
-/// the pool below the freshness floor, so a too-thin allowlist never starves
-/// the fetch; an empty allowlist filters nothing.
+/// `select_up_to` re-runs unfiltered when a region allowlist filters the pool
+/// below the freshness floor, so a too-thin allowlist never starves the fetch;
+/// an empty allowlist filters nothing.
 #[test]
-fn select_with_widening_widens_when_allowlist_starves() {
+fn select_up_to_widens_when_allowlist_starves() {
+    let k = crate::discovery::SELECT_K;
     let cfg = crate::StoreConfig::default();
     let de = decdn_protocol::Region::parse("DE");
     let cands: Vec<NodeCandidate> = (1u8..=4)
@@ -460,11 +461,11 @@ fn select_with_widening_widens_when_allowlist_starves() {
 
     // Allowlist excludes every candidate's region -> filtered to zero ->
     // below the floor -> widening re-runs unfiltered and keeps all four.
-    let widened = select_with_widening(cands.clone(), None, &[us], &cfg);
+    let widened = select_up_to(cands.clone(), None, &[us], &cfg, k);
     assert_eq!(widened.len(), 4);
 
     // No allowlist -> nothing filtered, nothing to widen.
-    let all = select_with_widening(cands, None, &[], &cfg);
+    let all = select_up_to(cands, None, &[], &cfg, k);
     assert_eq!(all.len(), 4);
 }
 

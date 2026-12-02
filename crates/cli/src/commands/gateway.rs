@@ -3646,15 +3646,11 @@ fn write_listing(
         write_escaped(out, &entry.path)?;
         out.write_str("</a></td><td>")?;
         if let Some(size) = entry.size {
-            out.write_str(&human_bytes(size))?;
+            out.write_str(&indicatif::HumanBytes(size).to_string())?;
         }
         out.write_str("</td></tr>")?;
     }
     out.write_str("</table>")
-}
-
-fn human_bytes(n: u64) -> String {
-    indicatif::HumanBytes(n).to_string()
 }
 
 #[cfg(test)]

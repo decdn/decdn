@@ -10,6 +10,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::admission::ProofAccepted;
 use super::outcome::ServeStop;
 use super::proof_wait::ChunkProofs;
 use super::serve_waits::{ServeWaits, Wait};
@@ -33,6 +34,8 @@ pub(super) struct SendGuards {
     last_pool_check: Instant,
     /// How often they run.
     interval: Duration,
+    /// The connection's paid mark, set when a proof on this stream commits.
+    proof_accepted: ProofAccepted,
 }
 
 /// How a wait for credit ended.
@@ -53,12 +56,14 @@ impl ClientHandler {
         &self,
         lane: &Arc<Mutex<LaneDeliveryState>>,
         namespace: [u8; 32],
+        proof_accepted: ProofAccepted,
     ) -> SendGuards {
         SendGuards {
             namespace,
             held_signer_cap: Some(lane.lock().await.state.cap),
             last_pool_check: Instant::now(),
             interval: self.pool_recheck_interval(),
+            proof_accepted,
         }
     }
 
@@ -210,6 +215,12 @@ impl ClientHandler {
             })?;
             match stop {
                 VoucherStop::Continue { credited_bytes } => {
+                    // Only a proof that credits the lane marks the connection
+                    // paid: a replayed reveal or a voucher with nothing left
+                    // to claim buys no idle slot.
+                    if credited_bytes > 0 {
+                        guards.proof_accepted.mark();
+                    }
                     *paid = paid.saturating_add(credited_bytes);
                 }
                 VoucherStop::Rejected => {
