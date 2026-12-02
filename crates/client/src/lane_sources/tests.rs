@@ -160,7 +160,7 @@ fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
     assert!(
         holders
             .iter()
-            .any(|h| h.provider == a.eth_address && h.rtt_ms > 0.0)
+            .any(|h| h.provider == a.eth_address && h.rank > 0.0)
     );
     assert!(nodes.contains_key(&b.eth_address));
     let a_holder = holders
@@ -211,7 +211,7 @@ fn a_holder_with_a_stream_starts_first() {
         holders
             .iter()
             .find(|h| h.provider == who.eth_address)
-            .map(|h| h.rtt_ms)
+            .map(|h| h.rank)
     };
     let holders = holders_from(
         &targets,

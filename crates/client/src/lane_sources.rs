@@ -1104,7 +1104,16 @@ where
         self.take_parked(provider)
     }
 
-    fn on_source_fault(&self, holder: &Holder) {
+    /// A fault whose cause blames the source stamps a failure in its
+    /// peer-store record. This side's own faults, policy refusals and a
+    /// source's load refusals stamp nothing.
+    fn on_outcome(&self, holder: &Holder, outcome: crate::source_set::LaneOutcome<'_>) {
+        let crate::source_set::LaneOutcome::Failed { verdict, .. } = outcome else {
+            return;
+        };
+        if verdict.fault != crate::Fault::Source || !verdict.cause.blames_source() {
+            return;
+        }
         let Some(node_id) = self.lock_nodes().get(&holder.provider).map(|n| n.node_id) else {
             return;
         };
@@ -1216,7 +1225,7 @@ pub(crate) fn admit_late(
             let holder = Holder {
                 provider: discovered.candidate.eth_address,
                 coverage: Some(discovered.coverage),
-                rtt_ms: discovered.rtt_ms,
+                rank: discovered.rtt_ms,
                 discovered_holder: true,
             };
             (discovered.candidate, holder)
@@ -1225,7 +1234,7 @@ pub(crate) fn admit_late(
             let holder = Holder {
                 provider: proxy.eth_address,
                 coverage: None,
-                rtt_ms: proxy.rtt_ms,
+                rank: proxy.rtt_ms,
                 discovered_holder: false,
             };
             let candidate = NodeCandidate {
@@ -1304,7 +1313,7 @@ pub(crate) fn holders_from(
             provider: candidate.eth_address,
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
-            rtt_ms,
+            rank: rtt_ms,
         });
         nodes.insert(candidate.eth_address, candidate.clone());
     }

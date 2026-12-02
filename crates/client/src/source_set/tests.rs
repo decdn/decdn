@@ -16,7 +16,7 @@ fn holder(provider: Address, rtt_ms: f64) -> Holder {
     Holder {
         provider,
         coverage: None,
-        rtt_ms,
+        rank: rtt_ms,
         discovered_holder: true,
     }
 }
@@ -52,8 +52,11 @@ impl SourceProvider for FakeProvider {
     ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async { anyhow::bail!("tests call lane_built directly") })
     }
-    fn on_source_fault(&self, holder: &Holder) {
-        if let Ok(mut f) = self.faults.lock() {
+    fn on_outcome(&self, holder: &Holder, outcome: super::LaneOutcome<'_>) {
+        if let super::LaneOutcome::Failed { verdict, .. } = outcome
+            && verdict.cause.blames_source()
+            && let Ok(mut f) = self.faults.lock()
+        {
             f.push(holder.provider);
         }
     }
@@ -104,7 +107,7 @@ fn holders_arrived_updates_a_known_holder_in_place() {
     let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), vec![holder(A, 10.0)]);
     set.holders_arrived(vec![holder(A, 4.0)]);
     assert_eq!(set.holders().len(), 1);
-    assert_eq!(set.holder(A).map(|h| h.rtt_ms), Some(4.0));
+    assert_eq!(set.holder(A).map(|h| h.rank), Some(4.0));
 }
 
 /// Two lanes on one provider would run two concurrent voucher streams on

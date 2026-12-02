@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use decdn_bao_range::{
     AlignedRange, BaoRangeReader, HashMismatch, IngestEnd, IngestFuture, IngestStore, RangedFuture,
-    RangedStore, SourceFuture, StreamStore,
+    RangedStore, SourceFuture, StoreFault, StreamStore,
 };
 use tokio::sync::Notify;
 
@@ -243,7 +243,13 @@ impl IngestStore for CacheStore {
                         reader.note_failed_delivery();
                         return Err(anyhow::Error::new(HashMismatch));
                     }
-                    Err(anyhow::Error::from(cache_err))
+                    let store_failed =
+                        matches!(cache_err, CacheError::Store(_) | CacheError::Internal(_));
+                    let err = anyhow::Error::from(cache_err);
+                    if store_failed {
+                        return Err(err.context(StoreFault));
+                    }
+                    Err(err)
                 }
             }
         })

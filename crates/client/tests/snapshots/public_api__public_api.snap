@@ -681,7 +681,7 @@ pub struct decdn_client::source_set::Holder
 pub decdn_client::source_set::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::source_set::Holder::discovered_holder: bool
 pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address::Address
-pub decdn_client::source_set::Holder::rtt_ms: f64
+pub decdn_client::source_set::Holder::rank: f64
 pub struct decdn_client::source_set::NoAffordableSource
 pub decdn_client::source_set::NoAffordableSource::deposit: alloy_primitives::aliases::U256
 impl core::error::Error for decdn_client::source_set::NoAffordableSource
@@ -914,7 +914,7 @@ pub struct decdn_client::Holder
 pub decdn_client::Holder::coverage: core::option::Option<decdn_protocol::coverage::Coverage>
 pub decdn_client::Holder::discovered_holder: bool
 pub decdn_client::Holder::provider: alloy_primitives::bits::address::Address
-pub decdn_client::Holder::rtt_ms: f64
+pub decdn_client::Holder::rank: f64
 pub struct decdn_client::LiveReader<S>
 impl<S: decdn_bao_range::ingest::StreamStore> core::fmt::Debug for decdn_client::streamer::LiveReader<S>
 pub fn decdn_client::streamer::LiveReader<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -954,6 +954,12 @@ pub const fn decdn_client::OpenedStream::served(&self) -> bool
 pub const fn decdn_client::OpenedStream::span(&self) -> (u64, u64)
 impl core::fmt::Debug for decdn_client::OpenedStream
 pub fn decdn_client::OpenedStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_client::OverDelivered
+pub decdn_client::OverDelivered::promised: u64
+pub decdn_client::OverDelivered::sent: core::option::Option<u64>
+impl core::error::Error for decdn_client::OverDelivered
+impl core::fmt::Display for decdn_client::OverDelivered
+pub fn decdn_client::OverDelivered::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::PeerSource<'a>
 impl<'a> decdn_client::source::PeerSource<'a>
 pub const fn decdn_client::source::PeerSource<'a>::new(&'a iroh::endpoint::Endpoint, iroh_base::endpoint_addr::EndpointAddr, alloc::sync::Arc<std::sync::poison::mutex::Mutex<decdn_client::PoolContext>>, alloc::sync::Arc<decdn_client::PoolLedger>, &'a alloy_sol_types::eip712::Eip712Domain, alloy_primitives::bits::address::Address, [u8; 32], u64, decdn_client::RateCeiling, decdn_client::PullDeadlines, core::option::Option<decdn_client::connection::Connections>) -> Self

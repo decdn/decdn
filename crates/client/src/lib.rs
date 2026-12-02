@@ -337,7 +337,10 @@ pub use decdn_bao_range::RangedStore;
 #[doc(hidden)]
 pub use driver::{LegNoProgress, PacingWait, SharedPool, WaitReason, drive, first_leg};
 #[doc(hidden)]
-pub use fault::{FatalScope, Fault, HealExhausted, LaneBuildFault, classify};
+pub use fault::{
+    Cause, FatalScope, Fault, HealExhausted, LaneBuildFault, OfferRefused, RefusalCause, Verdict,
+    classify, verdict,
+};
 #[doc(hidden)]
 pub use first_open::first_open;
 #[doc(hidden)]
@@ -369,7 +372,7 @@ pub use source::{
     BaoRangeReader, BlobSource, IngestEnd, IngestFuture, IngestStore, PrimedSource, SourceStream,
 };
 #[doc(hidden)]
-pub use source_set::{LaneRange, SourceProvider, SourceSet};
+pub use source_set::{LaneOutcome, LaneRange, SourceProvider, SourceSet};
 
 pub(crate) use ledger::StreamProof;
 
@@ -773,11 +776,39 @@ impl VoucherProgress {
 /// `test-util` in-memory decoder — so callers can `downcast_ref` to classify corruption
 /// (e.g. a reputation `Corruption` outcome) without matching on the error
 /// message string. The `Display` text is kept stable for logs and the existing
-/// requester tests. The node's cache admit reports the same fault as
-/// `CacheError::VerifyFailed` / `CacheError::HashMismatch`, which `decdn-node`'s
-/// `is_bao_corruption` folds together with this type. Defined in
-/// `decdn-bao-range`, beside the store contract whose stores return it.
+/// requester tests. The node's `CacheStore` reports its cache admit's verify
+/// failures as this type too. Defined in `decdn-bao-range`, beside the store
+/// contract whose stores return it.
 pub use decdn_bao_range::HashMismatch;
+
+/// A source sent more stream bytes than its signed `StreamResponse` promised.
+///
+/// The signed answer fixes the wire length of the stream, so a byte past it is
+/// provider misbehaviour, judged as corruption ([`fault::Cause::Corruption`]).
+/// A stream that ends short is not this: that is a transport fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverDelivered {
+    /// The stream bytes received so far, or `None` for a `ChunkData` frame
+    /// that arrived after the promised total was complete.
+    pub sent: Option<u64>,
+    /// The stream bytes the signed answer promised.
+    pub promised: u64,
+}
+
+impl std::fmt::Display for OverDelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.sent {
+            Some(sent) => write!(
+                f,
+                "server sent {sent} bytes, more than the {} promised",
+                self.promised
+            ),
+            None => f.write_str("server sent ChunkData after the promised total"),
+        }
+    }
+}
+
+impl std::error::Error for OverDelivered {}
 
 /// Reject a `total_bytes == 0` claim for a non-empty root as the typed
 /// [`HashMismatch`] (#1054).
@@ -3705,11 +3736,10 @@ impl UpstreamPull {
                     // that floor, and does not need one now the floor is structural.
                     self.take_in(chunk.bytes().len() as u64);
                     if self.cumulative > self.expected_wire_bytes {
-                        anyhow::bail!(
-                            "server sent {} bytes, more than the {} promised",
-                            self.cumulative,
-                            self.expected_wire_bytes
-                        );
+                        return Err(anyhow::Error::new(OverDelivered {
+                            sent: Some(self.cumulative),
+                            promised: self.expected_wire_bytes,
+                        }));
                     }
                     // Per-stream received-byte bound (#1895): enforce the cap on the
                     // bytes that ACTUALLY arrive. `max_received_wire` is the wire size of the
@@ -3813,10 +3843,10 @@ impl UpstreamPull {
                         skipped = skipped.saturating_add(len);
                         let seen = self.cumulative.saturating_add(skipped);
                         if seen > self.expected_wire_bytes {
-                            anyhow::bail!(
-                                "server sent {seen} bytes, more than the {} promised",
-                                self.expected_wire_bytes
-                            );
+                            return Err(anyhow::Error::new(OverDelivered {
+                                sent: Some(seen),
+                                promised: self.expected_wire_bytes,
+                            }));
                         }
                         if self.max_received_wire > 0 && seen > self.max_received_wire {
                             return Err(anyhow::Error::new(BlobTooLarge {
@@ -3930,7 +3960,10 @@ impl UpstreamPull {
                 ClientMessage::StreamEnd => self.ended = true,
                 ClientMessage::ChunkData(chunk) => {
                     self.ledger.note_wire(chunk.bytes().len() as u64);
-                    anyhow::bail!("server sent ChunkData after the promised total")
+                    return Err(anyhow::Error::new(OverDelivered {
+                        sent: None,
+                        promised: self.expected_wire_bytes,
+                    }));
                 }
                 // The closing voucher was committed optimistically when it was sent
                 // (implicit acceptance, ADR 005), so the drain only needs to watch

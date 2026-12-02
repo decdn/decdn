@@ -799,8 +799,11 @@ struct WorkerEnd {
     provider: Address,
     /// How the worker ended.
     end: LaneEnd,
-    /// Whether the worker verified any byte.
-    delivered: bool,
+    /// The bytes the worker verified, a byte delivered again counted each
+    /// time. Not zero means the source delivered.
+    delivered: u64,
+    /// When the worker started.
+    started: Instant,
     /// When the worker last verified a byte of a range that holds a chunk
     /// outside its coverage: its node serves that part by pull-through.
     pulled_through: Option<Instant>,
@@ -2048,7 +2051,8 @@ where
             None => anyhow::bail!("worker index {i} out of range for lane slots"),
         }
     };
-    let mut delivered = false;
+    let started = Instant::now();
+    let mut delivered = 0_u64;
     let mut pulled_through = None;
     let covered_served: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     let take_served = || {
@@ -2086,6 +2090,7 @@ where
                 provider,
                 end: LaneEnd::Retired,
                 delivered,
+                started,
                 pulled_through,
                 covered_served: take_served(),
                 extra,
@@ -2105,6 +2110,7 @@ where
             provider,
             end: LaneEnd::Idle,
             delivered,
+            started,
             pulled_through,
             covered_served: take_served(),
             extra,
@@ -2315,7 +2321,7 @@ where
             };
             let gap_landed = verified.load(Ordering::Relaxed).saturating_sub(before);
             if gap_landed > 0 {
-                delivered = true;
+                delivered = delivered.saturating_add(gap_landed);
                 if uncovered {
                     pulled_through = Some(Instant::now());
                 } else {
@@ -2445,6 +2451,7 @@ where
                         at: faulted_at,
                     },
                     delivered,
+                    started,
                     pulled_through,
                     covered_served: take_served(),
                     extra,
@@ -2460,6 +2467,7 @@ where
                 provider,
                 end: LaneEnd::Idle,
                 delivered,
+                started,
                 pulled_through,
                 covered_served: take_served(),
                 extra,
@@ -3774,7 +3782,7 @@ where
                 biased;
                 Some(end) = workers.next(), if !workers.is_empty() => {
                     // `Err` here is this process's fault (store I/O, a slot bug).
-                    let WorkerEnd { provider, end, delivered, pulled_through, covered_served, extra } = match end {
+                    let WorkerEnd { provider, end, delivered, started: worker_started, pulled_through, covered_served, extra } = match end {
                         Ok(end) => end,
                         Err(err) => return Err(err),
                     };
@@ -3784,7 +3792,7 @@ where
                     debug_assert!(lane_slot.is_some(), "a worker ended for an unstarted lane");
                     if extra {
                         extras_running = extras_running.saturating_sub(1);
-                        if delivered && let Some(lane) = lane_slot {
+                        if delivered > 0 && let Some(lane) = lane_slot {
                             growth.extra_served(lane);
                         }
                     } else {
@@ -3795,7 +3803,8 @@ where
                     // extra stream that the lane outlives is the exception
                     // below.
                     growth.wanted = true;
-                    if delivered {
+                    if delivered > 0 {
+                        sources.record_delivered(provider, delivered, worker_started.elapsed());
                         sources.record_progress(provider);
                         sources.record_covered_served(provider, &covered_served);
                         charged.remove(&provider);
@@ -3937,7 +3946,7 @@ where
                         Some(holder) => {
                             tracing::debug!(
                                 provider = %holder.provider,
-                                rtt_ms = holder.rtt_ms,
+                                rank = holder.rank,
                                 discovered_holder = holder.discovered_holder,
                                 "a late holder joined"
                             );

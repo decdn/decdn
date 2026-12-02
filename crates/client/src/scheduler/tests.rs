@@ -4121,6 +4121,78 @@ async fn a_partial_holder_refusing_an_uncovered_block_is_barred_from_it() -> any
     Ok(())
 }
 
+/// A covered-only set ([`SourceSet::covered_only`], the node's miss pull)
+/// never asks a partial holder for a block outside its coverage, not even
+/// once while the whole holder's lane builds: its node would run a miss pull
+/// of its own for it (#2227).
+#[tokio::test(start_paused = true)]
+async fn a_covered_only_set_never_asks_a_partial_holder_outside_its_coverage() -> anyhow::Result<()>
+{
+    let total = 2 * DISCOVERY_BLOCK_BYTES;
+    let data = blob(total as usize);
+    let n = num_blocks(total);
+    let ledger_a = Arc::new(PoolLedger::new(Cumulative::default()));
+    let ledger_b = Arc::new(PoolLedger::new(Cumulative::default()));
+    let src_a = ScriptedSource::new(data.clone())?.paying(Arc::clone(&ledger_a));
+    let src_b = ScriptedSource::new(data.clone())?.paying(Arc::clone(&ledger_b));
+    let root = src_a.root();
+    let (store, dir) = fresh_store(root, total);
+    // B's lane builds late, so A is idle with block 1 pending meanwhile.
+    let provider = SlowBuild::new(
+        StaticSources::new(vec![
+            candidate(src_a.clone(), ledger_a, 0xA1, Some(cov(n, &[0]))),
+            candidate(src_b.clone(), ledger_b, 0xB2, None),
+        ])?,
+        0xB2,
+        Duration::from_secs(20),
+    );
+    let mut set =
+        SourceSet::new(&provider, root, Arc::default(), provider.lanes.holders()).covered_only();
+    let stop = StopPolicy::new(false, Some(Duration::from_hours(1)), Arc::default());
+    let gate = recovery_gate();
+    acquire(
+        AcquireTarget {
+            store: &store,
+            hash: root,
+            total_bytes: ProvenSize::assume_for_tests(total),
+            ranges: &[(0, total)],
+        },
+        &mut set,
+        &AcquireEnv {
+            pacer: &BudgetPacer::new(),
+            funder: &no_funding(),
+            recovery: &gate,
+            credentials: None,
+            max_lanes: 2,
+            stop: &stop,
+            on_progress: None,
+            ledgers: None,
+            pacing: None,
+            max_blob_bytes: 0,
+            run: None,
+        },
+    )
+    .await?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert!(
+        src_a
+            .opened_ranges()
+            .iter()
+            .all(|&(start, len)| start.saturating_add(len) <= DISCOVERY_BLOCK_BYTES),
+        "A is asked only inside block 0: {:?}",
+        src_a.opened_ranges()
+    );
+    assert!(
+        src_b
+            .opened_ranges()
+            .iter()
+            .any(|&(start, _)| start >= DISCOVERY_BLOCK_BYTES),
+        "B serves block 1"
+    );
+    Ok(())
+}
+
 /// #2281: a partial holder whose coverage claims block 1 but which refuses
 /// it, as a node with a stale coverage record does, loses the block after
 /// [`ABSENT_AFTER_NOT_FOUND`] refusals, rather than being asked again each
@@ -5644,8 +5716,11 @@ impl crate::SourceProvider for FaultLog<'_> {
         self.inner.connect(holder, ended)
     }
 
-    fn on_source_fault(&self, holder: &crate::Holder) {
-        if let Ok(mut f) = self.faulted.lock() {
+    fn on_outcome(&self, holder: &crate::Holder, outcome: crate::source_set::LaneOutcome<'_>) {
+        if let crate::source_set::LaneOutcome::Failed { verdict, .. } = outcome
+            && verdict.cause.blames_source()
+            && let Ok(mut f) = self.faulted.lock()
+        {
             f.push(holder.provider);
         }
     }
@@ -7129,7 +7204,7 @@ impl SlotSources {
         crate::Holder {
             provider: Address::repeat_byte(SLOT_PROVIDER),
             coverage: None,
-            rtt_ms: 0.0,
+            rank: 0.0,
             discovered_holder: true,
         }
     }
@@ -7711,11 +7786,11 @@ async fn a_size_opens_lane_adopts_its_primed_pull_beside_a_lane_that_builds_at_o
     let mut holders = vec![crate::Holder {
         provider: a_provider,
         coverage: None,
-        rtt_ms: 0.0,
+        rank: 0.0,
         discovered_holder: true,
     }];
     holders.extend(inner.holders().into_iter().map(|holder| crate::Holder {
-        rtt_ms: 1.0,
+        rank: 1.0,
         ..holder
     }));
     let provider = KeptLane {

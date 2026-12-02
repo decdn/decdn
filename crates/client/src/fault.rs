@@ -227,13 +227,196 @@ pub(crate) fn refuses_capability(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Classify `err` for the acquire loop. A node's refusal never ends the
-/// fetch on its own (ADR 039 §Failure handling): only a local fault, or a
-/// stop the candidate set reached, is fatal.
+/// The caller's own policy refused what a source offered, such as an origin
+/// attestation the caller does not accept. The source answered; it is not at
+/// fault, and another source may offer what the policy accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferRefused(pub &'static str);
+
+impl std::fmt::Display for OfferRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused the source's offer: {}", self.0)
+    }
+}
+
+impl std::error::Error for OfferRefused {}
+
+/// What a failed lane says about who is at fault, beside what the acquire loop
+/// does about it ([`Verdict::fault`]).
+///
+/// Only [`Cause::Corruption`], [`Cause::Unreachable`] and [`Cause::Stalled`]
+/// are statements about the source ([`Cause::blames_source`]). Every other
+/// cause is this side's own policy, budget or fault, a refusal the source may
+/// send for load, or a stop of the whole fetch, and a caller that keeps a
+/// score of its sources records nothing against the source for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// The fetch stopped as a whole: an escrow no record credits, a pool that
+    /// cannot pay and cannot be funded, a replaced pool, or the unanimous
+    /// verdict of the sources.
+    Stopped,
+    /// Building the lane failed on the chain side: no source was talked to.
+    LaneBuild,
+    /// The blob needs more bytes than this side's cap on bytes held.
+    Oversize,
+    /// The source quoted a rate above this side's ceiling.
+    RateCeiling,
+    /// This side's own policy refused the source's offer ([`OfferRefused`]).
+    OfferRefused,
+    /// This side's open deadline fired ([`crate::PullTimeout`]).
+    OurDeadline,
+    /// The source went silent mid-stream ([`crate::PullStalled`]).
+    Stalled,
+    /// The source shed the stream at the transport (`APP_ERR_RATE_LIMITED`).
+    RateLimited,
+    /// The source refused this side's request timestamp. The usual cause is
+    /// this side's clock.
+    TimestampRejected,
+    /// The source rejected a voucher, and this lane to it cannot pay again;
+    /// the pool's deposit is untouched.
+    DeadLane(VoucherRejectReason),
+    /// The source rejected a voucher because this side's pool cannot cover it,
+    /// or asked for a re-anchor; a top-up or a resend heals it.
+    VoucherRetryable(VoucherRejectReason),
+    /// The source refused delivery.
+    Refused(RefusalCause),
+    /// A fault on this side: a broken signer, a store failure, an offset this
+    /// side computed past the blob's end.
+    OurFault,
+    /// The source served bytes that do not verify, or more bytes than it
+    /// promised.
+    Corruption,
+    /// A leg ended cleanly but moved neither the paid nor the delivered
+    /// frontier ([`crate::LegNoProgress`]).
+    LegNoProgress,
+    /// Everything else: a failed dial, a dropped connection, a bad stream
+    /// signature, an unexpected frame.
+    Unreachable,
+}
+
+/// What a source's refusal of delivery says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCause {
+    /// `Declined`: the source will not serve this blob.
+    DurableMiss,
+    /// `NotFound` or `Unfunded`: on the wire these also mean load shed, a
+    /// per-signer cap, or a pool the source cannot confirm yet.
+    Transient,
+}
+
+impl Cause {
+    /// Whether the cause is a statement about the source's delivery, so a
+    /// caller that scores or remembers its sources counts it against this one.
+    #[must_use]
+    pub const fn blames_source(self) -> bool {
+        matches!(self, Self::Corruption | Self::Unreachable | Self::Stalled)
+    }
+
+    /// A short label for logs and metrics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::LaneBuild => "lane_build",
+            Self::Oversize => "oversize",
+            Self::RateCeiling => "rate_ceiling",
+            Self::OfferRefused => "offer_refused",
+            Self::OurDeadline => "our_deadline",
+            Self::Stalled => "stalled",
+            Self::RateLimited => "rate_limited",
+            Self::TimestampRejected => "timestamp_rejected",
+            Self::DeadLane(_) => "dead_lane",
+            Self::VoucherRetryable(_) => "voucher_retryable",
+            Self::Refused(RefusalCause::DurableMiss) => "declined",
+            Self::Refused(RefusalCause::Transient) => "refused",
+            Self::OurFault => "local_fault",
+            Self::Corruption => "corruption",
+            Self::LegNoProgress => "no_progress",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// One failure, judged once: what the acquire loop does about it and who is
+/// at fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    /// What the acquire loop does.
+    pub fault: Fault,
+    /// Who is at fault.
+    pub cause: Cause,
+}
+
+impl Verdict {
+    const fn new(fault: Fault, cause: Cause) -> Self {
+        Self { fault, cause }
+    }
+}
+
+/// What a voucher rejection says about who is at fault.
+///
+/// A rejection of a signature this side produced (`BadSignature`,
+/// `WrongSigner`, `BadPreimage`, `ChainIndexZero`, `ChunkPriceMismatch`), or an
+/// `Underpaid` with no watermark (no voucher was accepted yet, so this side's
+/// own pricing is below the quote), is this side's fault: every source refuses
+/// it alike. `PoolExhausted` and `UnanchoredPreimage` heal with a top-up or a
+/// resend. Every other reason ends this lane to the source while the pool's
+/// deposit stays.
+const fn voucher_cause(reason: VoucherRejectReason, has_bundle: bool) -> Cause {
+    match reason {
+        VoucherRejectReason::Underpaid if !has_bundle => Cause::OurFault,
+        VoucherRejectReason::BadSignature
+        | VoucherRejectReason::WrongSigner
+        | VoucherRejectReason::BadPreimage
+        | VoucherRejectReason::ChainIndexZero
+        | VoucherRejectReason::ChunkPriceMismatch => Cause::OurFault,
+        VoucherRejectReason::PoolExhausted | VoucherRejectReason::UnanchoredPreimage => {
+            Cause::VoucherRetryable(reason)
+        }
+        VoucherRejectReason::WrongPool
+        | VoucherRejectReason::WrongProvider
+        | VoucherRejectReason::AmountRegression
+        | VoucherRejectReason::BytesRegression
+        | VoucherRejectReason::UnderFold
+        | VoucherRejectReason::Underpaid
+        | VoucherRejectReason::SpendingCapExhausted
+        | VoucherRejectReason::SignerCapExhausted
+        | VoucherRejectReason::CapabilityExpired => Cause::DeadLane(reason),
+    }
+}
+
+/// The voucher rejection `err` carries, with whether it carried a watermark
+/// bundle, wherever it landed: in reply to a voucher, or as a mid-stream
+/// refusal.
+fn rejection(err: &anyhow::Error) -> Option<(VoucherRejectReason, bool)> {
+    if let Some(rejected) = err.downcast_ref::<UpstreamVoucherRejected>() {
+        return Some((rejected.reason, rejected.bundle.is_some()));
+    }
+    match err.downcast_ref::<UpstreamRefused>()?.error() {
+        StreamError::VoucherRejected { reason, bundle } => Some((*reason, bundle.is_some())),
+        StreamError::NotFound | StreamError::Declined | StreamError::Unfunded => None,
+    }
+}
+
+/// Whether `err` carries a failure of the local store
+/// ([`decdn_bao_range::StoreFault`]).
+fn is_store_fault(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<decdn_bao_range::StoreFault>().is_some()
+}
+
+/// Judge `err` once, for the acquire loop and for the caller's view of the
+/// source. A node's refusal never ends the fetch on its own (ADR 039 §Failure
+/// handling): only a local fault, or a stop the candidate set reached, is
+/// fatal.
+///
+/// The ladder is ordered, and the order is load-bearing: the fetch-wide stops
+/// and this side's own faults come before every arm that blames the source,
+/// and the residual blames it.
 #[must_use]
-pub fn classify(err: &anyhow::Error) -> Fault {
+pub fn verdict(err: &anyhow::Error) -> Verdict {
+    use Fault::{Fatal, Source, Transient, Unaffordable};
     if escrow_untracked(err) {
-        return Fault::Fatal(FatalScope::Command);
+        return Verdict::new(Fatal(FatalScope::Command), Cause::Stopped);
     }
     if err
         .downcast_ref::<crate::source_set::NoAffordableSource>()
@@ -245,7 +428,7 @@ pub fn classify(err: &anyhow::Error) -> Fault {
         || err.downcast_ref::<RefusedAfterUntracked>().is_some()
         || err.downcast_ref::<PoolOpenRefused>().is_some()
     {
-        return Fault::Fatal(FatalScope::Command);
+        return Verdict::new(Fatal(FatalScope::Command), Cause::Stopped);
     }
     if err
         .downcast_ref::<crate::source_set::NoSourceHasBlob>()
@@ -254,56 +437,100 @@ pub fn classify(err: &anyhow::Error) -> Fault {
             .downcast_ref::<crate::source_set::NoNodeWillServe>()
             .is_some()
     {
-        return Fault::Fatal(FatalScope::Item);
+        return Verdict::new(Fatal(FatalScope::Item), Cause::Stopped);
     }
     if err.downcast_ref::<HealExhausted>().is_some() {
-        return Fault::Source;
+        let cause = rejection(err).map_or(Cause::Unreachable, |(reason, bundle)| {
+            voucher_cause(reason, bundle)
+        });
+        return Verdict::new(Source, cause);
     }
-    if err.downcast_ref::<LocalPullFault>().is_some() || is_local_disk_fault(err) {
-        return Fault::Fatal(FatalScope::Command);
+    if err.downcast_ref::<LocalPullFault>().is_some()
+        || is_local_disk_fault(err)
+        || is_store_fault(err)
+    {
+        return Verdict::new(Fatal(FatalScope::Command), Cause::OurFault);
     }
     if err.downcast_ref::<BlobTooLarge>().is_some() {
-        return Fault::Fatal(FatalScope::Item);
+        return Verdict::new(Fatal(FatalScope::Item), Cause::Oversize);
     }
     // An unhealed voucher rejection acts as `Unfunded` from its source when it
     // names a funding reason, and as `Declined` otherwise.
-    if let Some(reason) = unhealed_rejection(err) {
-        return if is_funding_reason(reason) {
-            Fault::Unaffordable
+    if let Some((reason, bundle)) = rejection(err) {
+        let fault = if is_funding_reason(reason) {
+            Unaffordable
         } else {
-            Fault::Source
+            Source
         };
+        return Verdict::new(fault, voucher_cause(reason, bundle));
     }
     if err.downcast_ref::<PoolExhausted>().is_some()
         || err.downcast_ref::<WalletShortfall>().is_some()
     {
-        return Fault::Unaffordable;
+        return Verdict::new(
+            Unaffordable,
+            Cause::VoucherRetryable(VoucherRejectReason::PoolExhausted),
+        );
     }
     // A lane build is chain-side: it never blames the source, and it retries
     // unless what failed it is fatal on its own (an escrow no record credits, a
     // pool that cannot pay and cannot be funded, a full disk).
     if let Some(LaneBuildFault(inner)) = err.downcast_ref::<LaneBuildFault>() {
-        return match classify(inner) {
-            Fault::Fatal(scope) => Fault::Fatal(scope),
-            Fault::Source | Fault::Unaffordable | Fault::Transient => Fault::Transient,
+        let inner = verdict(inner);
+        return match inner.fault {
+            Fatal(_) => inner,
+            Source | Unaffordable | Transient => Verdict::new(Transient, Cause::LaneBuild),
         };
     }
     if let Some(refused) = err.downcast_ref::<UpstreamRefused>() {
         return match refused.error() {
-            StreamError::Unfunded => Fault::Unaffordable,
-            StreamError::NotFound | StreamError::Declined | StreamError::VoucherRejected { .. } => {
-                Fault::Source
+            StreamError::Unfunded => {
+                Verdict::new(Unaffordable, Cause::Refused(RefusalCause::Transient))
+            }
+            StreamError::Declined => {
+                Verdict::new(Source, Cause::Refused(RefusalCause::DurableMiss))
+            }
+            StreamError::NotFound | StreamError::VoucherRejected { .. } => {
+                Verdict::new(Source, Cause::Refused(RefusalCause::Transient))
             }
         };
     }
-    // Everything else is about the source, including a node refusing this
-    // client's timestamp ([`refuses_timestamp`]). That refusal is not fatal: one
-    // node can send the code at will, and its own clock may be the wrong one.
-    // `SourceSet::record_fault` counts it as a decline when it arrives before
-    // any verified byte of the range, so the node keeps no failure stamp, and a
-    // fetch that every node refuses this way ends naming the clock
-    // (`NoNodeWillServe`). After bytes landed it is an ordinary source fault.
-    Fault::Source
+    // The rest is the source's to the loop: it cools and its ranges move. A
+    // node refusing this client's timestamp ([`refuses_timestamp`]) is not
+    // fatal: one node can send the code at will, and its own clock may be the
+    // wrong one. `SourceSet::record_fault` counts it as a decline when it
+    // arrives before any verified byte of the range, and a fetch that every
+    // node refuses this way ends naming the clock (`NoNodeWillServe`).
+    let cause = if err.downcast_ref::<crate::RateAboveCeiling>().is_some() {
+        Cause::RateCeiling
+    } else if err.downcast_ref::<OfferRefused>().is_some() {
+        Cause::OfferRefused
+    } else if err.downcast_ref::<crate::ResumeOffsetPastEnd>().is_some() {
+        Cause::OurFault
+    } else if err.downcast_ref::<crate::LegNoProgress>().is_some() {
+        Cause::LegNoProgress
+    } else if err.downcast_ref::<crate::PullTimeout>().is_some() {
+        Cause::OurDeadline
+    } else if err.downcast_ref::<crate::PullStalled>().is_some() {
+        Cause::Stalled
+    } else if err.downcast_ref::<crate::UpstreamRateLimited>().is_some() {
+        Cause::RateLimited
+    } else if refuses_timestamp(err) {
+        Cause::TimestampRejected
+    } else if err.downcast_ref::<crate::HashMismatch>().is_some()
+        || err.downcast_ref::<crate::OverDelivered>().is_some()
+    {
+        Cause::Corruption
+    } else {
+        Cause::Unreachable
+    };
+    Verdict::new(Source, cause)
+}
+
+/// Classify `err` for the acquire loop: [`verdict`]'s [`Verdict::fault`].
+#[must_use]
+pub fn classify(err: &anyhow::Error) -> Fault {
+    verdict(err).fault
 }
 
 /// Whether `err` is a node refusing this client's request timestamp with

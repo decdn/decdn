@@ -187,3 +187,18 @@ impl std::fmt::Display for HashMismatch {
 }
 
 impl std::error::Error for HashMismatch {}
+
+/// The local store failed while it took in a stream: a full, read-only or
+/// broken disk, or a store fault. No source caused it, and every source would
+/// meet it. A store marks its own failure with it, so fault classification
+/// tells it from a source's fault by type.
+#[derive(Debug)]
+pub struct StoreFault;
+
+impl std::fmt::Display for StoreFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the local store failed")
+    }
+}
+
+impl std::error::Error for StoreFault {}

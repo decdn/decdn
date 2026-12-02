@@ -354,3 +354,113 @@ fn a_timestamp_refusal_is_the_sources_and_never_fatal() {
     assert!(super::refuses_timestamp(&err));
     assert!(!super::refuses_timestamp(&refusal(StreamError::Declined)));
 }
+
+/// Only corruption, a dead connection and a silent source blame the source.
+/// This side's own deadline, policy, clock and faults, and a source's load
+/// refusals, never do, though the loop still moves the range away.
+#[test]
+fn only_a_delivery_failure_blames_the_source() {
+    use super::{Cause, RefusalCause, verdict};
+    use std::time::Duration;
+    let cases: Vec<(anyhow::Error, Fault, Cause)> = vec![
+        (
+            anyhow::Error::new(crate::HashMismatch),
+            Fault::Source,
+            Cause::Corruption,
+        ),
+        (
+            anyhow::Error::new(crate::OverDelivered {
+                sent: Some(10),
+                promised: 5,
+            }),
+            Fault::Source,
+            Cause::Corruption,
+        ),
+        (
+            anyhow::anyhow!("connection lost"),
+            Fault::Source,
+            Cause::Unreachable,
+        ),
+        (
+            anyhow::Error::new(crate::PullStalled {
+                after: Duration::from_secs(1),
+            }),
+            Fault::Source,
+            Cause::Stalled,
+        ),
+        (
+            anyhow::Error::new(crate::PullTimeout {
+                after: Duration::from_secs(1),
+            }),
+            Fault::Source,
+            Cause::OurDeadline,
+        ),
+        (
+            anyhow::Error::new(crate::UpstreamTimestampRejected { label: None }),
+            Fault::Source,
+            Cause::TimestampRejected,
+        ),
+        (
+            anyhow::Error::new(super::OfferRefused("no attestation")),
+            Fault::Source,
+            Cause::OfferRefused,
+        ),
+        (
+            refusal(StreamError::NotFound),
+            Fault::Source,
+            Cause::Refused(RefusalCause::Transient),
+        ),
+        (
+            refusal(StreamError::Declined),
+            Fault::Source,
+            Cause::Refused(RefusalCause::DurableMiss),
+        ),
+        (
+            rejected(VoucherRejectReason::BadSignature),
+            Fault::Source,
+            Cause::OurFault,
+        ),
+        (
+            rejected(VoucherRejectReason::WrongPool),
+            Fault::Source,
+            Cause::DeadLane(VoucherRejectReason::WrongPool),
+        ),
+        (
+            rejected(VoucherRejectReason::PoolExhausted),
+            Fault::Unaffordable,
+            Cause::VoucherRetryable(VoucherRejectReason::PoolExhausted),
+        ),
+        (
+            anyhow::Error::new(LaneBuildFault(anyhow::anyhow!("rpc down"))),
+            Fault::Transient,
+            Cause::LaneBuild,
+        ),
+        (
+            anyhow::anyhow!("disk full").context(decdn_bao_range::StoreFault),
+            Fault::Fatal(FatalScope::Command),
+            Cause::OurFault,
+        ),
+    ];
+    for (err, fault, cause) in cases {
+        let judged = verdict(&err);
+        assert_eq!((judged.fault, judged.cause), (fault, cause), "{err:#}");
+        assert_eq!(
+            cause.blames_source(),
+            matches!(
+                cause,
+                Cause::Corruption | Cause::Unreachable | Cause::Stalled
+            ),
+            "{err:#}"
+        );
+    }
+}
+
+/// A local fault outranks every arm that blames the source: a broken signer
+/// or a failing store meets every source alike.
+#[test]
+fn a_local_fault_outranks_every_arm_that_blames_the_source() {
+    let err = anyhow::Error::new(crate::HashMismatch).context(LocalPullFault);
+    let judged = super::verdict(&err);
+    assert_eq!(judged.fault, Fault::Fatal(FatalScope::Command));
+    assert!(!judged.cause.blames_source());
+}
