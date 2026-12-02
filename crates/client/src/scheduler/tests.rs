@@ -2837,10 +2837,6 @@ impl crate::source::IngestStore for ScriptedMissing {
     {
         Box::pin(async { Err(anyhow::anyhow!("unsupported on ScriptedMissing")) })
     }
-
-    fn flush_present_record(&self) -> crate::source::SourceFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 /// Whether `watchdog` trips within an hour of virtual time. `missing` scripts
@@ -6882,10 +6878,6 @@ impl crate::source::IngestStore for FailingMissing {
             claimed_total,
             stop_at,
         )
-    }
-
-    fn flush_present_record(&self) -> crate::source::SourceFuture<'_, ()> {
-        crate::source::IngestStore::flush_present_record(&self.inner)
     }
 
     fn proven(&self) -> Option<u64> {

@@ -14,8 +14,7 @@ use std::sync::atomic::AtomicU64;
 use crate::{AlignedRange, RangedStore};
 
 /// A boxed, `Send` future returning an [`anyhow::Result`]: the async-trait
-/// shape of [`IngestStore::flush_present_record`], and of the pull's sources
-/// and funders that `decdn-client` defines.
+/// shape of the pull's sources and funders that `decdn-client` defines.
 pub type SourceFuture<'a, T> =
     Pin<Box<dyn std::future::Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
@@ -126,24 +125,6 @@ pub trait IngestStore: RangedStore {
     ) -> IngestFuture<'a, R>
     where
         R: BaoRangeReader + 'a;
-
-    /// Persist the store's current in-memory present-range snapshot to its
-    /// durable record. The single-writer flush point: several
-    /// `ingest_stream` calls can run concurrently on one store, so no
-    /// checkpoint writes the record; callers flush it explicitly instead. A
-    /// multi-source fetch calls this once as it ends, on success or error, so
-    /// it keeps its resume durability without per-checkpoint fsyncs.
-    ///
-    /// The snapshot is taken when this is called; the returned future writes
-    /// it. An implementation that touches the disk does so off the runtime
-    /// workers, because the paid pulls that share the runtime pay from their
-    /// decode loops. A store whose presence is its own bookkeeping has no
-    /// record and returns at once.
-    ///
-    /// # Errors
-    ///
-    /// Any I/O failure persisting the record.
-    fn flush_present_record(&self) -> SourceFuture<'_, ()>;
 
     /// The size a verified final chunk proved, if any leg has proved one. A
     /// store keyed by a fixed size knows that size from the start, so the

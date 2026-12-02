@@ -2956,19 +2956,6 @@ impl Growth {
     }
 }
 
-/// Flush the present record so the bytes that landed stay recorded for a
-/// resume, then hand back `err`. A flush failure is logged: `err` is the
-/// reason the acquire ends.
-async fn flushed<St>(store: &St, err: anyhow::Error) -> anyhow::Error
-where
-    St: IngestStore,
-{
-    if let Err(flush) = store.flush_present_record().await {
-        tracing::warn!("flushing the present record failed: {flush:#}");
-    }
-    err
-}
-
 /// The pool deposit as the loop sees it: the larger of the deposit watch and
 /// every started lane's context. A bundle entry's lanes share their contexts
 /// with sibling entries through the run's `LaneLedgers`, so a top-up a
@@ -3115,9 +3102,8 @@ where
 /// settle window after a top-up, a source's funding refusal holds it briefly
 /// instead of pricing it out again.
 ///
-/// Finalization is the caller's job: this only flushes the present record
-/// (its single-writer flush point), periodically and once more when it
-/// returns. A lane with a [`LaneWiden`] releases its [`LaneLease`] when its
+/// Finalization is the caller's job; the store's own database keeps the
+/// verified bytes for a resume. A lane with a [`LaneWiden`] releases its [`LaneLease`] when its
 /// own worker ends, and starts again only on a stream its `grow` grants.
 /// Every started lane's lease is released at the latest when it returns or
 /// is dropped. Before it returns, it stops every lane and awaits each lane
@@ -3403,7 +3389,6 @@ where
                     };
                     return Err(anyhow::Error::new(too_large));
                 }
-                store.flush_present_record().await?;
                 return Ok(());
             }
             // A sibling entry ended the pull: start nothing more. A build
@@ -3964,11 +3949,6 @@ where
     drop(workers);
     drop(discovering);
     drop(arrivals);
-    // Every error exit keeps the bytes that landed recorded for a resume.
-    let result = match result {
-        Err(err) => Err(flushed(store, err).await),
-        ok => ok,
-    };
     let late = drain_builds(&mut connecting, batch_late).await;
     fold_late_escrow(result, late)
 }

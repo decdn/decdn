@@ -986,16 +986,6 @@ impl crate::source::IngestStore for ClientRangedStore {
         Box::pin(self.ingest_stream_until(range, reader, on_progress, claimed_total, stop_at))
     }
 
-    /// Commit the store's pending writes to its database.
-    fn flush_present_record(&self) -> crate::source::SourceFuture<'_, ()> {
-        Box::pin(async move {
-            self.store
-                .sync_db()
-                .await
-                .map_err(|e| anyhow::anyhow!("store sync: {e}"))
-        })
-    }
-
     fn proven(&self) -> Option<u64> {
         Self::proven(self)
     }

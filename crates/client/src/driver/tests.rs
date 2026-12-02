@@ -2319,10 +2319,6 @@ impl crate::source::IngestStore for ForgetfulStore {
             stop_at,
         )
     }
-
-    fn flush_present_record(&self) -> crate::source::SourceFuture<'_, ()> {
-        crate::source::IngestStore::flush_present_record(&self.empty)
-    }
 }
 
 /// Drive `[0, total)` of `store` from `source` under a hard timeout, so a
@@ -2525,10 +2521,6 @@ impl crate::source::IngestStore for HoleOnceStore {
             }
             Ok(out)
         })
-    }
-
-    fn flush_present_record(&self) -> crate::source::SourceFuture<'_, ()> {
-        crate::source::IngestStore::flush_present_record(&self.view)
     }
 }
 
