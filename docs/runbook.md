@@ -105,9 +105,22 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   `dashboard-chain.json` plots the rate, the error ratio and the p95
   latency by method, plus the failures by outcome. `rate_limited` means the
   provider plan is too small for the node's poll cadence; `transport_error`
-  and `timeout` mean the provider is unreachable or overloaded; `rpc_error`
-  on `eth_call` can mean the provider does not support the `safe` block tag,
-  which the notice-list sync needs.
+  and `timeout` mean the provider is unreachable or overloaded. `rpc_error`
+  on `eth_getBlockByNumber` can mean the provider does not support the `safe`
+  block tag; `rpc_error` on `eth_call` can mean it keeps no state back to the
+  `safe` block. The notice-list sync needs the `safe` tag and the state at
+  that block. A provider that lacks either fails the notice-list read: a boot
+  retries it until the 10-minute deadline, then exits.
+- The `WARN` "the code read at the lagged snapshot block failed and the read
+  at head succeeded; pinning the snapshot at head" usually means the provider
+  keeps no state 256 blocks back. A single line can also come from a passing
+  provider error; a line on every registry and origin-seat re-read points at
+  the provider's state window. The registry and origin-seat reads then pin at
+  the head, where a load-balanced provider's upstream lag can fail them. At
+  boot a failed read retries with backoff; on a refresh the node keeps its
+  current view until the next interval. Such a provider usually cannot serve
+  the `safe` block either, so the boot then fails at the notice-list read (see
+  above).
 - Direct probe:
 
   ```bash
