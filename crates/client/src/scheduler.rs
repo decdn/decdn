@@ -88,11 +88,11 @@
 //! dropping the `fill_gap` future keeps every checkpointed prefix in the store:
 //! [`RangedStore::missing_ranges`](decdn_bao_range::RangedStore::missing_ranges)
 //! then reports only the un-checkpointed remainder. A cancel re-fetches at most
-//! the unflushed batch plus the detached checkpoints that land after the requeue
-//! (`INGEST_MAX_QUEUED_CHECKPOINTS + 1` intervals), never a byte an earlier
-//! checkpoint made durable. A cancel re-queues the remainder, and a later
-//! pick opens a new stream for it. Three events end a lane's leg before its
-//! range ends, and only a steal keeps the open stream:
+//! the batch being written and the batch filling (two `INGEST_CHECKPOINT_BYTES`
+//! intervals), never a byte an earlier checkpoint made present. A cancel
+//! re-queues the remainder, and a later pick opens a new stream for it. Three
+//! events end a lane's leg before its range ends, and only a steal keeps the
+//! open stream:
 //!
 //! - **Steal.** When a freed worker steals a busy victim's tail `[split, end)`,
 //!   `Work::pick` trims the victim's assignment to `[start, split)` and lowers
