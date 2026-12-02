@@ -31,7 +31,7 @@ fn domains() -> Vec<(SiteDomain, &'static str)> {
 #[test]
 fn a_site_host_round_trips() {
     for (domain, suffix) in domains() {
-        for namespace in [None, Some(7), Some(u64::MAX)] {
+        for namespace in [None, Some(7), Some(MAX_HINT)] {
             let site = site(namespace);
             let host = domain.site_host(&site);
             assert!(host.ends_with(&format!(".{suffix}")), "{host}");
@@ -46,6 +46,12 @@ fn a_site_host_round_trips() {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     );
+    // The hint shares the hash's label, and the longest hint fills the
+    // 63-character DNS label limit, so `*.<domain>` covers every site.
+    let host = public("https://decdn.test").site_host(&site(Some(MAX_HINT)));
+    let hinted = host.strip_suffix(".decdn.test").unwrap();
+    assert_eq!(hinted, format!("{MAX_HINT}-{label}"));
+    assert_eq!(hinted.len(), 63);
 }
 
 /// A namespace's own host on a public domain, and the route back to it.
@@ -80,12 +86,17 @@ fn a_malformed_site_host_names_no_site() {
         format!("{}1.localhost:8484", &label[1..]),
         // Nonzero trailing bits: a second spelling of a hash.
         format!("{}b.localhost:8484", &label[..LABEL_LEN - 1]),
-        // A namespace of 0, with a leading zero, or not decimal.
-        format!("0.{host}"),
-        format!("07.{host}"),
-        format!("x.{host}"),
-        format!(".{host}"),
-        format!("1.2.{host}"),
+        // A namespace of 0, with a leading zero, not decimal, or too long
+        // for one label.
+        format!("0-{host}"),
+        format!("07-{host}"),
+        format!("x-{host}"),
+        format!("-{host}"),
+        format!("1.2-{host}"),
+        format!("1-2-{host}"),
+        format!("{}-{host}", MAX_HINT + 1),
+        // The hint in a label of its own.
+        format!("7.{host}"),
         // On loopback a namespace alone is no site: the gateway's own names
         // are the caller's to allow.
         "7.localhost:8484".to_owned(),
@@ -104,9 +115,10 @@ fn a_public_domain_routes_its_bare_host_sites_and_namespaces() {
     let label = hash.strip_suffix(".decdn.test").unwrap();
     assert_eq!(domain.route("decdn.test"), Some(Route::Bare));
     assert_eq!(
-        domain.route(&format!("7.{label}.decdn.test")),
+        domain.route(&format!("7-{label}.decdn.test")),
         Some(Route::Site(site))
     );
+    assert_eq!(domain.route(&format!("7.{label}.decdn.test")), None);
     assert_eq!(domain.route("7.decdn.test"), Some(Route::Namespace(7)));
     assert_eq!(
         domain.route("18446744073709551615.decdn.test"),

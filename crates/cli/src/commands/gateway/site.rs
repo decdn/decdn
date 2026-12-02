@@ -1,21 +1,21 @@
 //! Site origins (#2457): a bundle served as a website on its own browser
-//! origin, `http://[<ns>.]<hash32>.localhost:<port>/` on a loopback gateway
-//! and `<scheme>://[<ns>.]<hash32>.<domain>/` on a public one
+//! origin, `http://[<ns>-]<hash32>.localhost:<port>/` on a loopback gateway
+//! and `<scheme>://[<ns>-]<hash32>.<domain>/` on a public one
 //! ([`SiteDomain`]).
 //!
 //! `<hash32>` is the manifest hash in RFC 4648 base32, lowercase and
 //! unpadded: 52 characters, inside the 63-character DNS label limit that the
 //! 64-character hex form exceeds. `<ns>` is the namespace routing hint in
-//! decimal. Browsers resolve every `localhost` name to loopback, and a public
-//! domain's wildcard record resolves every label, so each bundle is its own
-//! origin, with its own storage and scripts. The namespace sits left of the
-//! hash, so the registrable domain of a site (`<hash32>.localhost`) is its
-//! bundle's, and no page can claim a scope over other bundles. Cookies and
-//! other site-scoped state are separate per bundle only where the suffix is
-//! a public suffix, as `localhost` is: a public domain's operator registers
-//! it on the Public Suffix List, as `github.io` is. On a public domain a
-//! namespace alone, `<ns>.<domain>`, names the bundle the namespace's pointer
-//! gives.
+//! decimal, at most [`MAX_HINT`]. Browsers resolve every `localhost` name to
+//! loopback, and a public domain's wildcard record resolves every label, so
+//! each bundle is its own origin, with its own storage and scripts. The hint
+//! and the hash share one label, so every site is one label under the
+//! domain: one wildcard certificate, `*.<domain>`, covers them all, and no
+//! page can claim a scope over other bundles. Cookies and other site-scoped
+//! state are separate per site only where the suffix is a public suffix, as
+//! `localhost` is: a public domain's operator registers it on the Public
+//! Suffix List, as `github.io` is. On a public domain a namespace alone,
+//! `<ns>.<domain>`, names the bundle the namespace's pointer gives.
 //!
 //! The browser's `Sec-Fetch-*` headers and `Origin`, which page scripts
 //! cannot set, decide what a request to a loopback gateway may spend
@@ -31,17 +31,21 @@ use url::Url;
 /// A `<hash32>` label's length.
 const LABEL_LEN: usize = 52;
 
+/// The largest namespace hint a site label carries: 10 digits, a `-` and
+/// the [`LABEL_LEN`]-character hash fill the 63-character DNS label limit.
+pub(super) const MAX_HINT: u64 = 9_999_999_999;
+
 /// Where site origins live: under `localhost` on the gateway's loopback port,
 /// or under a public origin's host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SiteDomain {
-    /// `http://[<ns>.]<hash32>.localhost:<port>`, the loopback gateway at
+    /// `http://[<ns>-]<hash32>.localhost:<port>`, the loopback gateway at
     /// `listen`.
     Loopback {
         /// The gateway's own address, and the port of every site.
         listen: SocketAddr,
     },
-    /// `<scheme>://[<ns>.]<hash32>.<host>[:<port>]` and
+    /// `<scheme>://[<ns>-]<hash32>.<host>[:<port>]` and
     /// `<scheme>://<ns>.<host>[:<port>]` under the public `origin`.
     Public {
         /// The gateway's public origin, `https://decdn.link`.
@@ -74,12 +78,13 @@ impl SiteDomain {
         }
     }
 
-    /// `site`'s host, `[<ns>.]<hash32>.<suffix>`.
+    /// `site`'s host, `[<ns>-]<hash32>.<suffix>`. A hint above [`MAX_HINT`]
+    /// makes a label longer than DNS allows, which [`Self::route`] refuses.
     pub(super) fn site_host(&self, site: &Site) -> String {
         let label = BASE32_NOPAD.encode(&site.hash).to_ascii_lowercase();
         let suffix = self.suffix();
         match site.namespace {
-            Some(ns) => format!("{ns}.{label}.{suffix}"),
+            Some(ns) => format!("{ns}-{label}.{suffix}"),
             None => format!("{label}.{suffix}"),
         }
     }
@@ -124,10 +129,10 @@ impl SiteDomain {
                 namespace: None,
             }));
         }
-        if let Some((ns, label)) = labels.split_once('.') {
+        if let Some((ns, label)) = labels.split_once('-') {
             return Some(Route::Site(Site {
                 hash: decode_label(label)?,
-                namespace: Some(parse_namespace(ns)?),
+                namespace: Some(parse_namespace(ns).filter(|&ns| ns <= MAX_HINT)?),
             }));
         }
         public

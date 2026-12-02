@@ -1059,6 +1059,36 @@ async fn a_directory_under_decdn_serves_its_index() {
     assert_eq!(opened.status, StatusCode::FOUND, "{}", opened.body);
     let docs_url = format!("{}/docs/", gateway.sites.origin(&host));
     assert_eq!(opened.header(header::LOCATION), Some(docs_url.as_str()));
+    // A namespace hint rides in the site's one label, up to 10 digits; a
+    // longer one fits no DNS label.
+    let longest = request(
+        &gateway,
+        &host,
+        &format!("/_decdn/{hex}/docs/?ns=9999999999"),
+        CLICK,
+    )
+    .await;
+    let hinted_site = gateway.sites.site_host(&Site {
+        hash: BLOB,
+        namespace: Some(9_999_999_999),
+    });
+    assert!(hinted_site.starts_with("9999999999-"), "{hinted_site}");
+    let hinted_url = format!("{}/docs/", gateway.sites.origin(&hinted_site));
+    assert_eq!(longest.header(header::LOCATION), Some(hinted_url.as_str()));
+    let too_long = request(
+        &gateway,
+        &host,
+        &format!("/_decdn/{hex}/docs/?ns=10000000000"),
+        CLICK,
+    )
+    .await;
+    assert_eq!(
+        (too_long.status, too_long.body.as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            "a site host carries a namespace hint of at most 10 digits\n"
+        )
+    );
     // A directory without an `index.html` has nothing to serve.
     let bare_dir = request(&gateway, &host, &format!("/_decdn/{hex}/css/"), SAME_ORIGIN).await;
     assert_eq!(bare_dir.status, StatusCode::NOT_FOUND, "{}", bare_dir.body);

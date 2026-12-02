@@ -108,8 +108,8 @@ gateway that serves `<ns>` there ([Hosts](#hosts)), for the bundle that the
 pointer names, with `ns` in the scope. The namespace's owner signs the
 pointer. Thus another client can make the capability pay only for content
 that the owner chose to serve. A request names a namespace in two more ways:
-a `?ns=` query and a `<ns>.<hash32>.` label. Anyone can write these, so on a
-public gateway they select no scoped capability.
+a `?ns=` query and a `<ns>-<hash32>` site label. Anyone can write these, so
+on a public gateway they select no scoped capability.
 
 A loopback gateway holds no pointers. Only the clients of the user and the
 pages that the [browser check](#cross-origin-reads) lets through reach it. There, the
@@ -134,11 +134,13 @@ terminates TLS. A request names what it wants by its `Host`:
 |------|--------|
 | `<host>` | `GET /<hash>[/<path>][?ns=<id>]`: a blob streams; a bundle or an entry redirects to its site. |
 | `<hash32>.<host>` | The bundle whose manifest hash is `<hash32>` (lowercase unpadded base32), as a website: `/` is its `index.html` or a listing, `/<path>` an entry. |
-| `<ns>.<hash32>.<host>` | The same site, with the namespace routing hint `<ns>`. |
+| `<ns>-<hash32>.<host>` | The same site, with the namespace routing hint `<ns>`. The hint has at most 10 digits, so the label fits the 63-character DNS limit. |
 | `<ns>.<host>` | The bundle the namespace's [pointer](#namespace-pointer) names, as a website. Without a pointer the answer is 404. |
 
 Every other `Host` is refused. The gateway's own listen address reaches the
-bare host, for a health check.
+bare host, for a health check. Every site and namespace host is one label
+under `<host>`, so one `*.<host>` certificate covers them all. A request for
+the site of a bundle with a longer hint gets 400.
 
 A publisher can run a gateway on its own hostname and keep its paths.
 `decdn gateway --public-url <origin> --namespace <ns>` makes the bare host
