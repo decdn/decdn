@@ -225,6 +225,19 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
     }
 
+    /// In the first epoch of a run, a declaration made earlier in that epoch
+    /// still applies only from the next epoch after a migration.
+    function test_migrate_firstRunEpochKeepsCapacityAfterDeclare() public {
+        _warpEpochs(1);
+        uint64 cur = _ep();
+        assertEq(registry.participatingSince(from), cur, "the run starts this epoch");
+        vm.prank(from);
+        registry.declareMbps(400);
+        _migrate();
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250, "the current epoch keeps its capacity");
+        assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
+    }
+
     /// A deposit someone funded to the target joins the moved deposit, so
     /// funding the target cannot block a migration.
     function test_migrate_targetDepositJoinsMovedDeposit() public {

@@ -833,26 +833,6 @@ impl OnboardOutcome {
     }
 }
 
-/// The capacity the operator pays for once `new_mbps` is declared: the
-/// contract's `max(declared, floor)`. With no run (`run_floor == 0`) the floor
-/// a join takes is `min_declared`. During a run a new declaration lowers the
-/// floor to `min_declared` when that is lower; an unchanged one keeps it.
-fn projected_effective_mbps(
-    declared_now: U256,
-    new_mbps: U256,
-    run_floor: U256,
-    min_declared: U256,
-) -> U256 {
-    let floor = if run_floor == U256::ZERO {
-        min_declared
-    } else if new_mbps == declared_now {
-        run_floor
-    } else {
-        run_floor.min(min_declared)
-    };
-    new_mbps.max(floor)
-}
-
 /// The top-up toward `target` from a projected deposit of `deposit`: zero
 /// when the deposit already covers it, which is what makes a re-run converge.
 const fn top_up(target: U256, deposit: U256) -> U256 {
@@ -865,17 +845,9 @@ async fn build_onboard_plan<P: Provider + Clone>(
     operator: Address,
     mbps: u64,
 ) -> anyhow::Result<OnboardPlan> {
-    let ctx = || format!("failed to read the registry at {}", registry.address());
     let declare = declare::build_plan(registry, operator, mbps).await?;
     let state = deposit::read_state(registry, operator).await?;
-    let run_floor = registry
-        .floorMbps(operator)
-        .call()
-        .await
-        .with_context(ctx)?;
-    let min_declared = registry.minDeclaredMbps().call().await.with_context(ctx)?;
-    let effective_mbps =
-        projected_effective_mbps(declare.old_mbps, declare.new_mbps, run_floor, min_declared);
+    let effective_mbps = declare.effective_mbps();
     let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
     let target = deposit::epochs_burn(epochs, effective_mbps, state.rate)
         .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
@@ -983,8 +955,7 @@ async fn dry_run_without_keys(
         .await
         .context("failed to read currentRate")?;
     // A fresh address holds no run, so it pays for `max(mbps, minDeclaredMbps)`.
-    let effective_mbps =
-        projected_effective_mbps(U256::ZERO, U256::from(mbps), U256::ZERO, min_declared);
+    let effective_mbps = U256::from(mbps).max(min_declared);
     let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
     let target = deposit::epochs_burn(epochs, effective_mbps, rate)
         .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;

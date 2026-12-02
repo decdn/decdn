@@ -10,6 +10,7 @@ fn plan(phase: Phase) -> Plan {
         phase,
         node_id: B256::repeat_byte(0x1D),
         deposit: U256::from(50_000u64),
+        target_deposit: U256::ZERO,
         declared_mbps: 500,
     }
 }
@@ -71,18 +72,31 @@ fn every_used_target_state_is_named() {
             },
             "node id",
         ),
-        (
-            TargetState {
-                deposit: U256::from(1u64),
-                ..TargetState::default()
-            },
-            "deposit",
-        ),
     ];
     for (state, needle) in cases {
         let problem = state.problem().expect("a used target is refused");
         assert!(problem.contains(needle), "{state:?}: {problem}");
     }
+}
+
+/// `migrate` folds a deposit the target already holds into the moved one, so
+/// a target someone funded is still a valid target.
+#[test]
+fn a_target_deposit_joins_the_moved_deposit() {
+    let silent = disclosure(&plan(Phase::Migrate));
+    assert!(!silent.contains("already holds"), "{silent}");
+    let s = disclosure(&Plan {
+        target_deposit: U256::from(7u64),
+        ..plan(Phase::Migrate)
+    });
+    assert!(
+        s.contains(&format!(
+            "{:#x} already holds 7 base units",
+            Address::repeat_byte(0x0F)
+        )),
+        "names the target's deposit: {s}"
+    );
+    assert!(s.contains("joins the moved deposit"), "{s}");
 }
 
 #[test]

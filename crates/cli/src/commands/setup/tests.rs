@@ -513,6 +513,8 @@ fn sample_plan_with(deposit: u64, target: u64, old_mbps: u64) -> OnboardPlan {
             registry,
             old_mbps: U256::from(old_mbps),
             new_mbps: U256::from(1000u64),
+            run_floor: U256::ZERO,
+            min_declared: U256::from(100u64),
         },
         fund: deposit::FundPlan {
             operator,
@@ -543,52 +545,6 @@ fn sample_readiness() -> Readiness {
         declared_mbps: U256::from(1000u64),
         node_id: B256::repeat_byte(0xAB),
     }
-}
-
-#[test]
-fn effective_mbps_with_no_run_takes_the_join_floor() {
-    let e = projected_effective_mbps(
-        U256::ZERO,
-        U256::from(50u64),
-        U256::ZERO,
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(100u64));
-    let e = projected_effective_mbps(
-        U256::ZERO,
-        U256::from(500u64),
-        U256::ZERO,
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(500u64));
-}
-
-#[test]
-fn effective_mbps_during_a_run_keeps_or_lowers_the_floor() {
-    // Unchanged declaration: the run's own floor stands.
-    let e = projected_effective_mbps(
-        U256::from(50u64),
-        U256::from(50u64),
-        U256::from(200u64),
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(200u64));
-    // A new declaration lowers the floor to a lower `minDeclaredMbps`.
-    let e = projected_effective_mbps(
-        U256::from(60u64),
-        U256::from(50u64),
-        U256::from(200u64),
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(100u64));
-    // ...and never raises it.
-    let e = projected_effective_mbps(
-        U256::from(60u64),
-        U256::from(50u64),
-        U256::from(80u64),
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(80u64));
 }
 
 #[test]

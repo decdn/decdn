@@ -18,9 +18,11 @@
 //! - The old address is marked migrated and can never register again.
 //!
 //! The registry accepts only a fresh target: one that never registered, holds
-//! no node id and no deposit, and did not migrate before. The command checks
-//! each of these before it asks for confirmation, so a used target fails with
-//! the reason instead of a bare `MigrationTargetUsed` revert. A re-run after a
+//! no node id, and did not migrate before. The command checks each of these
+//! before it asks for confirmation, so a used target fails with the reason
+//! instead of a bare `MigrationTargetUsed` revert. A deposit the target
+//! already holds is no bar: it joins the moved deposit, so funding the target
+//! cannot block the move, and the confirmation names it. A re-run after a
 //! landed migration reads the old address as migrated and the new one as
 //! registered, and reports `phase=complete` without sending anything.
 
@@ -162,12 +164,16 @@ pub(crate) struct Plan {
     pub(crate) node_id: B256,
     /// The projected deposit that moves, in base units.
     pub(crate) deposit: U256,
+    /// The deposit the target already holds, in base units. It joins the
+    /// moved deposit.
+    pub(crate) target_deposit: U256,
     /// The declared capacity that moves (Mbps).
     pub(crate) declared_mbps: u64,
 }
 
 /// What the registry holds for the migration target. `migrate` reverts
-/// `MigrationTargetUsed` unless every field is empty.
+/// `MigrationTargetUsed` unless every field is empty. A deposit the target
+/// holds is not here: `migrate` folds it into the moved deposit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TargetState {
     /// The target has a registration record (`getNodeByAddress.ethAddress`).
@@ -176,21 +182,17 @@ pub(crate) struct TargetState {
     pub(crate) migrated_away: bool,
     /// The target holds a node id binding.
     pub(crate) has_node_id: bool,
-    /// The target's settled deposit.
-    pub(crate) deposit: U256,
 }
 
 impl TargetState {
     /// Why `migrate` would refuse this target, or `None` when it is fresh.
-    pub(crate) fn problem(&self) -> Option<&'static str> {
+    pub(crate) const fn problem(self) -> Option<&'static str> {
         if self.has_record {
             Some("it has registered before")
         } else if self.migrated_away {
             Some("it migrated its own registration away before")
         } else if self.has_node_id {
             Some("it holds a node id binding")
-        } else if self.deposit > U256::ZERO {
-            Some("it holds a deposit")
         } else {
             None
         }
@@ -246,6 +248,7 @@ async fn build_plan<P: Provider + Clone>(
             phase: Phase::Complete,
             node_id: new_info.nodeId,
             deposit,
+            target_deposit: U256::ZERO,
             declared_mbps: declared.saturating_to(),
         });
     }
@@ -263,18 +266,12 @@ async fn build_plan<P: Provider + Clone>(
             .await
             .with_context(|| ctx("addressToNodeId"))?
             .is_zero(),
-        deposit: registry
-            .depositOf(new_operator)
-            .call()
-            .await
-            .with_context(|| ctx("depositOf"))?
-            .deposit,
     };
     if let Some(problem) = target.problem() {
         anyhow::bail!(
             "{new_operator:#x} cannot take the migration: {problem}. `migrate` accepts only an \
-             address that never registered, holds no node id and no deposit, and never \
-             migrated. Generate a fresh keystore with `decdn key-gen --output-dir <dir>`."
+             address that never registered, holds no node id, and never migrated. Generate a \
+             fresh keystore with `decdn key-gen --output-dir <dir>`."
         );
     }
 
@@ -283,6 +280,12 @@ async fn build_plan<P: Provider + Clone>(
         .call()
         .await
         .with_context(|| ctx("projectedDeposit"))?;
+    let target_deposit = registry
+        .depositOf(new_operator)
+        .call()
+        .await
+        .with_context(|| ctx("depositOf"))?
+        .deposit;
     let declared = registry
         .declaredMbps(old_operator)
         .call()
@@ -295,6 +298,7 @@ async fn build_plan<P: Provider + Clone>(
         phase: Phase::Migrate,
         node_id: old_info.nodeId,
         deposit,
+        target_deposit,
         // The contract stores the declaration as a `uint32`, so it fits.
         declared_mbps: declared.saturating_to(),
     })
@@ -388,6 +392,13 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
          move to the new address. The node id stays, so the node key on disk keeps serving.",
         p.deposit, p.declared_mbps,
     )?;
+    if !p.target_deposit.is_zero() {
+        writeln!(
+            w,
+            "{:#x} already holds {} base units; that deposit joins the moved deposit.",
+            p.new_operator, p.target_deposit,
+        )?;
+    }
     writeln!(
         w,
         "Tenure restarts at the current epoch: the new address's governance age-ramp rebuilds \

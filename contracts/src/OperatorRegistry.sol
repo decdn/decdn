@@ -261,8 +261,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice `scaleK` would leave `k` outside 50%-120% of its value at the
     ///         start of the epoch, or at 0.
     error KStepOutOfBounds(uint256 newK, uint256 kAtEpochStart);
-    /// @notice `migrate` targets an address that registered, holds a deposit
-    ///         or migrated before.
+    /// @notice `migrate` targets the caller, or an address that registered,
+    ///         holds a node id or migrated before.
     error MigrationTargetUsed(address target);
     /// @notice The new address did not sign the migration.
     error InvalidAcceptance();
@@ -559,7 +559,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         uint64 epoch = _epoch();
         if (a.since != 0) {
             // The current epoch is paid; tenure restarts with it.
-            if (a.since < epoch) {
+            if (a.since <= epoch) {
                 // The current epoch keeps the capacity it was charged at; a
                 // declaration made earlier in it applies from the next epoch.
                 a.since = uint32(epoch);
