@@ -2001,11 +2001,14 @@ pub struct DecdnMetrics {
     /// provider.
     pub chain_boot_read_retries: Counter,
     /// `decdn_chain_snapshot_head_fallbacks_total` (#3073): registry and
-    /// origin-seat snapshot reads, at boot and on refresh, that pinned at the
-    /// head because the RPC kept no state at the lagged snapshot block. A
-    /// head-pinned read has no upstream-lag protection (#2164). A deploy
-    /// inside the lag margin also pins at the head, and does not count. A
-    /// rise on every re-read points at the RPC provider's state window.
+    /// origin-seat snapshot reads that pin at the head because the code read
+    /// at the lagged snapshot block fails with an error response and the code
+    /// read at the head succeeds. Each boot attempt and each refresh counts.
+    /// The usual cause is an RPC provider that keeps no state at the lagged
+    /// block; a single count can also come from a passing provider error. A
+    /// head-pinned read has no upstream-lag protection (#2164). A lagged block
+    /// with no contract code (a contract deployed inside the margin) also pins
+    /// at the head, and does not count.
     pub chain_snapshot_head_fallbacks: Counter,
 
     /// `decdn_blacklist_enforcement_failures_total` (#1319): distinct hashes an
@@ -3311,8 +3314,10 @@ recorders! {
 
     /// Count one boot-time chain read retried after a transient error.
     chain_boot_read_retried => chain_boot_read_retries.inc();
-    /// A snapshot read pinned at the head because the RPC kept no state at the
-    /// lagged block. Pairs with the `warn!` in [`crate::chain_events::snapshot`].
+
+    /// A snapshot read pins at the head because the code read at the lagged
+    /// block fails with an error response and the read at the head succeeds.
+    /// Pairs with the `warn!` in [`crate::chain_events::snapshot`].
     chain_snapshot_head_fallback => chain_snapshot_head_fallbacks.inc();
     /// A capacity-bond registry re-read failed and the previous projections
     /// were kept. Bumps `capacity_bond_registry_resync_failures_total`. Pairs

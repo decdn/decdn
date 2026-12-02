@@ -1,12 +1,25 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use alloy::primitives::{Bytes, U64};
+use alloy::providers::ProviderBuilder;
+use alloy::providers::mock::Asserter;
+use alloy::sol_types::SolCall;
+
 use super::*;
+use crate::chain_events::boot_retry::BOOT_CHAIN_RETRY_BUDGET;
 
 struct Stub {
     seats: Mutex<Vec<(U256, Address)>>,
     reads: AtomicUsize,
-    fail: bool,
+    fail: Option<Fail>,
+}
+
+/// The read a failing [`Stub`] fails.
+#[derive(Clone, Copy)]
+enum Fail {
+    SnapshotBlock,
+    Seats,
 }
 
 impl Stub {
@@ -14,13 +27,13 @@ impl Stub {
         Self {
             seats: Mutex::new(seats),
             reads: AtomicUsize::new(0),
-            fail: false,
+            fail: None,
         }
     }
 
-    fn failing() -> Self {
+    fn failing(at: Fail) -> Self {
         Self {
-            fail: true,
+            fail: Some(at),
             ..Self::new(Vec::new())
         }
     }
@@ -38,12 +51,15 @@ fn reseed_failures(metrics: &Metrics) -> u64 {
 
 impl SeatReads for Arc<Stub> {
     async fn snapshot_block(&self) -> Result<u64> {
+        if matches!(self.fail, Some(Fail::SnapshotBlock)) {
+            anyhow::bail!("snapshot block read failed");
+        }
         Ok(7)
     }
 
     async fn seats_at(&self, _at: u64) -> Result<Vec<(U256, Address)>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
+        if matches!(self.fail, Some(Fail::Seats)) {
             anyhow::bail!("seat read failed");
         }
         Ok(self.seats.lock().unwrap().clone())
@@ -61,15 +77,88 @@ async fn a_reseed_replaces_the_set() {
     assert_eq!(reseed_failures(&metrics), 0);
 }
 
-/// A failed re-read keeps the current set and counts the failure.
+/// A failed re-read keeps the current set and counts the failure, whether
+/// the snapshot-block read or the seat read fails.
 #[tokio::test]
 async fn a_failed_reseed_keeps_the_set_and_counts() {
-    let seated = SeatedOriginSet::from_seats([(U256::from(1), Address::repeat_byte(1))]);
-    let stub = Arc::new(Stub::failing());
-    let metrics = Metrics::new();
-    reseed(&stub, &seated, &metrics).await;
-    assert!(seated.is_seated_in(U256::from(1), &Address::repeat_byte(1)));
-    assert_eq!(reseed_failures(&metrics), 1);
+    for at in [Fail::SnapshotBlock, Fail::Seats] {
+        let seated = SeatedOriginSet::from_seats([(U256::from(1), Address::repeat_byte(1))]);
+        let stub = Arc::new(Stub::failing(at));
+        let metrics = Metrics::new();
+        reseed(&stub, &seated, &metrics).await;
+        assert!(seated.is_seated_in(U256::from(1), &Address::repeat_byte(1)));
+        assert_eq!(reseed_failures(&metrics), 1);
+    }
+}
+
+fn mocked() -> (Asserter, impl Provider + Clone + 'static) {
+    let asserter = Asserter::new();
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    (asserter, provider)
+}
+
+/// An empty `assignedNamespaces` page below the count read at the same block
+/// fails the read instead of returning a short seat list.
+#[tokio::test]
+async fn an_empty_page_below_the_count_fails_the_seat_read() {
+    let (asserter, provider) = mocked();
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::from(2)),
+    ));
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedNamespacesCall::abi_encode_returns(&Vec::<U256>::new()),
+    ));
+    let reads = ContractReads {
+        origin: OriginAssignment::new(Address::repeat_byte(0x22), provider),
+        metrics: Arc::new(Metrics::new()),
+    };
+
+    let err = reads.seats_at(7).await.unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("empty page below the count 2"),
+        "{err:#}"
+    );
+    assert!(asserter.read_q().is_empty());
+}
+
+/// The boot read passes the node's metrics to the snapshot block, so a head
+/// fallback there counts on the metrics `/metrics` serves.
+#[tokio::test]
+async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
+    let (asserter, provider) = mocked();
+    asserter.push_success(&U64::from(1_000));
+    asserter.push_failure(
+        serde_json::from_value(serde_json::json!({
+            "code": 27,
+            "message": "Unknown state. First available state is 1",
+        }))
+        .unwrap(),
+    );
+    asserter.push_success(&Bytes::from_static(&[0x60]));
+    asserter.push_success(&Bytes::from(
+        OriginAssignment::assignedNamespaceCountCall::abi_encode_returns(&U256::ZERO),
+    ));
+    let metrics = Arc::new(Metrics::new());
+
+    let _refresh = bootstrap(
+        provider,
+        Address::repeat_byte(0x22),
+        Arc::new(SeatedOriginSet::new()),
+        Arc::clone(&metrics),
+        &BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, Arc::clone(&metrics)),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    let text = metrics.encode().unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == "decdn_chain_snapshot_head_fallbacks_total 1"),
+        "{text}"
+    );
 }
 
 /// An attestation naming an operator the set does not hold pulls the next

@@ -45,12 +45,13 @@ pub const SNAPSHOT_LAG_MARGIN_BLOCKS: u64 = 256;
 /// there with a JSON-RPC error response. No error code marks that case, so on
 /// any error response other than a rate limit, the snapshot probes the same
 /// read at the head: when the head answers, the snapshot takes the head and
-/// counts `decdn_chain_snapshot_head_fallbacks_total` in `metrics`. The head pin
-/// for a contract younger than the margin does not count. A
-/// timeout, a transport error or a rate limit at the lagged block fails the
-/// snapshot instead, and the retry reads the lagged block again. The head pin
-/// is exposed to upstream lag the same way, and the next call probes the
-/// lagged block again.
+/// counts `decdn_chain_snapshot_head_fallbacks_total` in `metrics`. A passing
+/// provider error takes the same branch, so one count does not prove a
+/// shallow state window. The head pin for a lagged block with no contract
+/// code does not count. A timeout, a transport error or a rate limit at the
+/// lagged block fails the snapshot instead, and the retry reads the lagged
+/// block again. The head pin is exposed to upstream lag the same way, and the
+/// next call probes the lagged block again.
 ///
 /// `Err` keeps the provider's typed cause in its chain, so a boot read can
 /// classify it (`boot_retry::is_permanent_boot_error`). When both code reads

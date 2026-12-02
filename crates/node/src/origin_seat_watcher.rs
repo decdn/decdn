@@ -52,7 +52,10 @@ pub(crate) trait SeatReads: Send + Sync {
     /// The block to pin a full read at.
     fn snapshot_block(&self) -> impl Future<Output = Result<u64>> + Send;
 
-    /// Every `(namespace, operator)` seat at block `at`.
+    /// Every `(namespace, operator)` seat at block `at`. A page that ends the
+    /// list below the count read at `at` fails the read: a pinned block
+    /// cannot shrink the list, so that answer is an inconsistent provider
+    /// view, and installing it would drop seated origins.
     fn seats_at(&self, at: u64) -> impl Future<Output = Result<Vec<(U256, Address)>>> + Send;
 }
 
@@ -94,7 +97,10 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
             .await
             .with_context(|| format!("assignedNamespaces(offset={offset})"))?;
             if page.is_empty() {
-                break;
+                anyhow::bail!(
+                    "assignedNamespaces(offset={offset}) returned an empty page below the \
+                     count {count} at block {at}"
+                );
             }
             offset = offset.saturating_add(page.len() as u64);
             for namespace in page {
