@@ -45,6 +45,8 @@ alloy::sol! {
         function approve(address spender, uint256 amount) external returns (bool);
         function transfer(address to, uint256 amount) external returns (bool);
         function balanceOf(address account) external view returns (uint256);
+        // TOKEN supply: the burn rate is `k × totalSupply / 1e18`.
+        function totalSupply() external view returns (uint256);
     }
 
     /// `OperatorRegistry` operator-onboarding writes, deposit writes and
@@ -53,7 +55,23 @@ alloy::sol! {
     contract OperatorRegistry {
         function fund(address operator, uint256 amount) external;
         function withdraw(uint256 amount, address to) external;
+        function rejoin() external;
         function pause() external;
+        // The burn share per Mbps per epoch (18 decimals), and the governance
+        // step that scales it from the next epoch.
+        function k() external view returns (uint256);
+        function scaleK(uint256 bps, uint64 epoch) external;
+        // The cumulative rate index `I(epoch)`; an epoch not yet appended is
+        // projected at the live rate.
+        function cumulativeRate(uint64 epoch) external view returns (uint256);
+        // The capacity the operator pays for in `epoch`, which also clamps
+        // its `FeeRouter` credit for that epoch.
+        function declaredMbpsAtEpoch(address operator, uint64 epoch) external view returns (uint256);
+        /// `scaleK` named an epoch other than the current one.
+        error WrongEpoch(uint64 named, uint64 current);
+        /// `scaleK` would leave `k` outside 50%-120% of its value at the
+        /// start of the epoch.
+        error KStepOutOfBounds(uint256 newK, uint256 kAtEpochStart);
         function currentTermsHash() external view returns (bytes32);
         function registerNode(
             bytes32 nodeId,
@@ -117,11 +135,78 @@ alloy::sol! {
         error AddressMigrated(address operator);
     }
 
-    /// `FeeRouter.bytesPerEpoch` — governance-canonical served-bytes counter
-    /// (ADR 036) used to assert delivery landed on-chain.
+    /// `FeeRouter`: the governance-canonical served-bytes counter (ADR 036),
+    /// the deposit that pays the fee recipient and credits vote weight, and
+    /// the two governed setters the governance journeys propose.
     #[sol(rpc)]
     contract FeeRouter {
         function bytesPerEpoch(address operator, uint64 epoch) external view returns (uint256);
+        function feeRecipient() external view returns (address);
+        function deliveryFloor() external view returns (uint256);
+        function deposit(address operator, uint256 servedBytes, uint256 amount) external;
+        function setFeeRecipient(address newAddr) external;
+        function setDeliveryFloor(uint256 newFloor) external;
+        /// One deposit landed: `amount` went to the fee recipient and
+        /// `credit` bytes were added to `bytesPerEpoch[operator][epoch]`.
+        event Deposited(
+            address indexed depositor,
+            address indexed operator,
+            uint256 amount,
+            uint256 servedBytes,
+            uint256 credit,
+            uint64 indexed epoch
+        );
+    }
+
+    /// `DecdnGovernor`: the served-bytes-weighted Governor that proposes
+    /// through the Timelock (ADR 036, ADR 009 § Sensitive proposals).
+    #[sol(rpc)]
+    contract DecdnGovernor {
+        function propose(
+            address[] targets,
+            uint256[] values,
+            bytes[] calldatas,
+            string description
+        ) external returns (uint256);
+        function hashProposal(
+            address[] targets,
+            uint256[] values,
+            bytes[] calldatas,
+            bytes32 descriptionHash
+        ) external pure returns (uint256);
+        function queue(
+            address[] targets,
+            uint256[] values,
+            bytes[] calldatas,
+            bytes32 descriptionHash
+        ) external returns (uint256);
+        function execute(
+            address[] targets,
+            uint256[] values,
+            bytes[] calldatas,
+            bytes32 descriptionHash
+        ) external payable returns (uint256);
+        function castVote(uint256 proposalId, uint8 support) external returns (uint256);
+        // `ProposalState`: Pending 0, Active 1, Canceled 2, Defeated 3,
+        // Succeeded 4, Queued 5, Expired 6, Executed 7.
+        function state(uint256 proposalId) external view returns (uint8);
+        function proposalSnapshot(uint256 proposalId) external view returns (uint256);
+        function proposalDeadline(uint256 proposalId) external view returns (uint256);
+        function proposalEta(uint256 proposalId) external view returns (uint256);
+        function isSensitive(uint256 proposalId) external view returns (bool);
+        function getVotes(address account, uint256 timepoint) external view returns (uint256);
+        function votingDelay() external view returns (uint256);
+        function votingPeriod() external view returns (uint256);
+        function SENSITIVE_DELAY() external view returns (uint256);
+    }
+
+    /// The OpenZeppelin `TimelockController` every proposal executes through.
+    #[sol(rpc)]
+    contract Timelock {
+        function getMinDelay() external view returns (uint256);
+        /// The operation is not in the state the call needs: an `execute`
+        /// before the delay ran out.
+        error TimelockUnexpectedOperationState(bytes32 operationId, bytes32 expectedStates);
     }
 
     /// `PublisherRegistry` namespace control plane (ADR 002) — the write

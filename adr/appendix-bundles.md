@@ -311,8 +311,8 @@ The rules below apply to every pull:
 
 - **Node selection is per distinct blob.** With an explicit `--node-id`
   every entry is pulled from that one node; otherwise each distinct blob
-  independently discovers a holder among the region-nearest active nodes
-  (`CapacityBond`, read once), so different blobs may come from different
+  independently discovers a holder among the region-nearest participating
+  nodes (`OperatorRegistry`, read once), so different blobs may come from different
   nodes. The `[client] region_allowlist` narrows each blob's candidate
   sample. The sample widens to every region when fewer than three
   candidates remain. A list the peer store supplied during a registry

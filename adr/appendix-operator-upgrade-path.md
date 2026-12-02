@@ -56,7 +56,7 @@ A Tier 2 release adds new optional message variants (e.g. a `Ping`/`Pong` keepal
 3. **Watch the logs, not a metric — the fallback is unmetered.** A legacy peer rejecting the new variant closes with `UNSUPPORTED_MESSAGE` and the sender falls back; that path emits a `tracing::debug!` (e.g. `crates/node/src/dht/client.rs`'s batch-store fallback) and increments **no counter**. Expected and benign for legacy peers, but a sustained rate on your own outbound streams suggests config drift, so grep for the fallback line for one rolling window after restart. No `decdn_streams_failed_total{reason="protocol_error"}` counter is exported ([`appendix-observability.md`](appendix-observability.md#appendix-observability-and-metrics) carries it as `planned`); a per-variant fallback counter is the missing piece.
 4. **Configure new metrics** in your dashboard if the release exposes them (canonical registry: [`appendix-observability.md`](appendix-observability.md#appendix-observability-and-metrics)).
 
-Payment pools and stake state are unaffected.
+Payment pools and operator deposits are unaffected.
 
 ## Tier 3 — major break (ALPN bump)
 

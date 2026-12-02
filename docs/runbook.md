@@ -637,12 +637,14 @@ it and its vote credit stops. `decdn node health` shows
 `operator deposit covers fewer epochs than blockchain.deposit_warn_epochs` at
 `WARN`, or `decdn_operator_participating` at `0` with
 `operator is registered but does not participate` at `WARN`. The node sets
-both gauges on each registry read. `registry_active: false` and
-`decdn node status`, which shows the projected deposit and the epochs it
-covers, tell the same story.
+both gauges on each registry read. `registry_active: false`, the `seat=` line
+of `decdn node status` (projected deposit, epochs left, burn per epoch), the
+seat panel of `decdn dashboard` and the `operator.seat` check of
+`decdn doctor` tell the same story.
 
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
-`max(declaredMbps, floor) × k × totalSupply` from the operator's deposit.
+`max(declaredMbps, floor) × k × totalSupply` from the operator's deposit
+([ADR 042 § The burn](../adr/042-participation-and-capacity-burn.md#the-burn)).
 An operator participates in an epoch only when its deposit paid it. At the
 first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
 earns no vote credit. A lapse is sticky. The operator stays out until it acts,
@@ -657,7 +659,7 @@ node still pay it.
    another operator from this wallet). A `fund` for a registered operator with
    no run also starts a new run from the next epoch.
 2. If the deposit already covers an epoch, start the run without new TOKEN
-   with a `rejoin()` call on `OperatorRegistry`.
+   with `decdn node deposit rejoin`.
 3. The node participates again from the next epoch. Tenure, and with it the
    vote-weight ramp, restarts.
 4. To lower the burn instead, `decdn node declare --mbps <n>`. The new

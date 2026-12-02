@@ -31,10 +31,10 @@ rejects any other format when it parses the document. It has these parts:
 
 | Part | Content | Signed by |
 |------|---------|-----------|
-| `chain` | The payment chain id and the `PaymentPool` address, and the governance chain id and the `CapacityBond` address. | Nobody. The EIP-712 domain of each signature below binds it to these values. |
+| `chain` | The payment chain id and the `PaymentPool` address, and the governance chain id and the `OperatorRegistry` address. | Nobody. The EIP-712 domain of each signature below binds it to these values. |
 | `content` | The requested hash, `blob` or `bundle`, the namespace, the whole blobs that landed with their sizes, the hashes that a node accepted but that did not land (`unlanded`), and whether the pull completed. | Nobody. The client states it. |
 | `window` | The start time and the end time of the pull. | Nobody. The client states it. |
-| `lanes[].responses` | For each hash a node served on the lane, the first accepting `StreamResponse` body and its `operator_sig`. | The node's operator key, under the `CapacityBond` domain. |
+| `lanes[].responses` | For each hash a node served on the lane, the first accepting `StreamResponse` body and its `operator_sig`. | The node's operator key, under the `OperatorRegistry` domain. |
 | `lanes[].proof.voucher` | The voucher that signs the lane's anchor at the end of the pull. | The lane signer, under the `PaymentPool` domain. |
 | `lanes[].proof.reveal` | The deepest preimage released under that voucher's chain. | Nobody. The preimage proves itself against the voucher's `chain_root` ([ADR 003](003-payments.md#hash-chain-metering-payword)). |
 | `lanes[].proof.claim` | `amount + index × chunk_price` over `bytes_delivered + index × CHUNK_BYTES`. | Nobody. A reader computes it again from the voucher and the reveal. |
@@ -70,7 +70,7 @@ node's and the payer's, and the receipt already holds them.
 7. Each claim is equal to the claim that its voucher and reveal prove, and is
    not below the prior watermark on either axis.
 8. On a chain that the build knows, the receipt's `PaymentPool` and
-   `CapacityBond` addresses are equal to the build's addresses. On a chain that
+   `OperatorRegistry` addresses are equal to the build's addresses. On a chain that
    the build does not know, `verify` says that it did not check them.
 
 `verify` does not check the settlement. A reader checks it against the chain.

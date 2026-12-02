@@ -1,6 +1,6 @@
 # deCDN — Protocol Specification
 
-A decentralized CDN. Nodes cache and serve content-addressed blobs over iroh QUIC; clients pay per-MB via off-chain vouchers backed by a shared payment pool on a payment chain (any chain that meets the [admission rule](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission)); bonded operators compete on price and latency, with client-side verification, reputation, and capacity-bonded incentives keeping the mesh honest.
+A decentralized CDN. Nodes cache and serve content-addressed blobs over iroh QUIC; clients pay per-MB via off-chain vouchers backed by a shared payment pool on a payment chain (any chain that meets the [admission rule](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission)); participating operators compete on price and latency, with client-side verification, reputation, and a per-epoch capacity burn keeping the mesh honest.
 
 This directory is the protocol's canonical specification. Each numbered file is an Architecture Decision Record (ADR) covering one component or invariant of the design. [`architecture.md`](architecture.md) is the living overview — system diagram, ADR-by-ADR summaries, key invariants, trust assumptions, and the canonical reading order.
 
@@ -8,9 +8,9 @@ This directory is the protocol's canonical specification. Each numbered file is 
 
 - **Content-addressed, location-independent.** Every blob is identified by its BLAKE3 hash. Delivery verification is inherent: the receiver hashes received bytes and rejects mismatches. Nodes are interchangeable as long as the hash matches.
 - **Paid byte delivery, end to end.** Every byte transferred — client→node *and* node→node — is paid. There is no free-rider tier and no unpaid relay layer. Off-chain payment-token vouchers, backed by a shared pool on a payment chain, settle on that chain.
-- **Stake to participate, verify every byte.** Nodes must stake TOKEN before joining the mesh. A client protects itself against node misbehavior: it verifies the bytes and signs the price into each voucher. A node serves content only under a live origin attestation, so a publisher withdraws content network-wide. Honest nodes also follow their region's on-chain notice list.
+- **Pay to participate, verify every byte.** An operator's node enters the DHT only in an epoch its TOKEN deposit paid for. A client protects itself against node misbehavior: it verifies the bytes and signs the price into each voucher. A node serves content only under a live origin attestation, so a publisher withdraws content network-wide. Honest nodes also follow their region's on-chain notice list.
 - **Origin storage is opaque.** Origin-backed nodes hold canonical content in S3/R2/B2/NFS/local-disk backends, but no external origin URL is ever exposed. Bypassing the payment layer requires bypassing the network entirely.
-- **Operator return is differentiated by capacity commitment, not raw stake.** The `CapacityBond` lock-to-capacity curve `bond = k × Mbps^α` requires operators to bond TOKEN proportional to declared bandwidth, with super-linear pressure against concentration. No fee discounts, no passive yield to non-operators.
+- **Participation is priced per declared Mbps and consumed.** Each epoch, `OperatorRegistry` burns `max(declaredMbps, floor) × k × totalSupply` from each participating operator's deposit ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)). Operators earn from the bytes they serve. Holding TOKEN earns nothing and gives no vote.
 - **Before mainnet, the protocol has one design.** ADRs read as the canonical specification, not as an iteration log. ADR bodies carry no rejected alternatives; git history holds earlier designs (see *Decision-record context* below).
 
 ## Reading order

@@ -4,14 +4,14 @@
 
 ## Governance chain
 
-Ethereum L1 holds TOKEN, the bond, governance, and the treasury. Payments are chain-neutral, so the trust root does not depend on any one payment chain.
+Ethereum L1 holds TOKEN, the operator deposits in `OperatorRegistry`, governance, and `FeeRouter`, which pays the fee recipient. Payments are chain-neutral, so the trust root does not depend on any one payment chain.
 
 Operators pay L1 gas for these actions:
 
 - `registerNode` (Ed25519 verification) costs about 1M gas.
-- Bond operations and votes also run on the governance chain.
+- `fund`, `withdraw`, `declareMbps`, `migrate` and votes also run on the governance chain. The first call in an epoch also appends the epoch to the rate index ([ADR 042 § The rate index and the lazy charge](042-participation-and-capacity-burn.md#the-rate-index-and-the-lazy-charge)).
 
-These are one-time or rare actions. The frequent actions, payment and redemption, run on the payment chains, where gas is cheap. Operators need gas on each payment chain where they redeem and sweep.
+These are one-time or rare actions. `decdn node deposit fund` funds 26 epochs at a time by default, so the gas stays small next to the burn. The frequent actions, payment and redemption, run on the payment chains, where gas is cheap. Operators need gas on each payment chain where they redeem and sweep.
 
 ## Payment chain admission
 
@@ -26,7 +26,7 @@ The ADRs hold the rule, not a list of chains. Pool constants are set per deploym
 
 ## Sweep cost
 
-Each redemption on a payment chain adds the writes that accrue the protocol share to `pending[operator]`. Whoever calls `sweep` pays the sweep gas on the payment chain. Whoever calls `receiveSweep` pays the receive gas on the governance chain. The operator usually does both, because the sweep carries its rebate and its vote weight. One sweep carries up to 32 operators, so operators with small shares share one governance-chain receive. `minSweep` keeps dust sweeps uneconomic. It bounds the batch total, because each sweep costs one receive. Set it so that the batch total of one sweep covers the governance-chain receive gas.
+Each redemption on a payment chain adds the writes that accrue the protocol share to `pending[operator]`. Whoever calls `sweep` pays the sweep gas on the payment chain. Whoever calls `receiveSweep` pays the receive gas on the governance chain. The operator usually does both, because the sweep carries its vote weight. One sweep carries up to 32 operators, so operators with small shares share one governance-chain receive. `minSweep` keeps dust sweeps uneconomic. It bounds the batch total, because each sweep costs one receive. Set it so that the batch total of one sweep covers the governance-chain receive gas.
 
 A standard CCTP transfer from an L2 reaches Ethereum in about 15 to 20 minutes. Circle encodes no expiration block in a standard-transfer message (`expirationBlock` is 0), so an attested sweep stays valid until something receives it. Circle does not re-attest a finalized message, and a standard message needs no re-attestation. `CctpSweepReceiver.receiveSweep` is permissionless, so any party can receive a pending sweep at any later time. CCTP nonce tracking makes each sweep credit once. Circle can pause message receipt. That is the same trust root as USDC itself.
 

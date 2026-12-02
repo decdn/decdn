@@ -1,0 +1,242 @@
+# ADR 042: Participation and the Capacity Burn
+
+**Status:** Accepted
+
+## Context
+
+An operator node routes DHT lookups, holds DHT records and earns vote weight. Each of these roles needs a price per identity. Without a price, one actor registers many identities, crowds the DHT and splits its vote weight past the per-operator cap.
+
+The price must have these properties:
+
+- It is paid per unit of declared capacity, per epoch.
+- It is consumed. An operator that stops paying holds nothing from the payment that it can sell or redeem.
+- Traffic, revenue and other operators do not change it.
+- Nodes and contracts can read, for each epoch, which operators paid.
+- The operator can take back what it has not used.
+- An origin, which only serves the namespaces that seat it, takes part without it.
+
+This ADR defines that price. The operator holds a TOKEN deposit in `OperatorRegistry`. Each epoch, the registry burns a share of TOKEN supply from the deposit, in proportion to the operator's declared capacity. An operator whose deposit pays an epoch participates in that epoch. Participation gates DHT admission and vote credit.
+
+## Decision
+
+### Epochs
+
+An epoch is 7 days. The epoch number is `block.timestamp / 7 days`. `OperatorRegistry.EPOCH_LENGTH` holds the length as a constant. `FeeRouter` uses the same length, and its constructor reverts `EpochLengthMismatch` when the two differ ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)).
+
+The registry's first charged epoch is `startEpoch`, the epoch after its deployment. No operator participates in the deployment epoch.
+
+### The deposit
+
+Each operator has one TOKEN deposit in `OperatorRegistry`. The deposit pays the burn and nothing else. It earns nothing. It gives no vote and no traffic. Governance cannot move it. Only the burn takes from it, and only the operator withdraws it.
+
+- **`fund(operator, amount)`.** Any caller adds `amount` TOKEN from its own balance to `operator`'s deposit. The call settles the operator first ([§ The rate index and the lazy charge](#the-rate-index-and-the-lazy-charge)). An operator can top up from any wallet, so the node's keys stay on the node. When the operator is registered, has no run, and the new deposit covers one epoch at the current rate, the operator joins from the next epoch. A `fund` for an address that migrated away reverts `AddressMigrated`. The call emits `Funded(operator, from, amount, newDeposit)`.
+- **`withdraw(amount, to)`.** The operator sends `amount` of its deposit to `to`. The call settles first. `type(uint256).max` withdraws the whole settled deposit. The current epoch is already paid, so a withdrawal never escapes a charge. A deposit left short of the next epoch lapses at that epoch. The call emits `Withdrawn(operator, to, amount, newDeposit)`.
+- **`rejoin()`.** A registered operator with no run starts a new run from the next epoch. The deposit must cover one epoch at the current rate, or the call reverts `InsufficientDeposit`. A participating operator gets `AlreadyParticipating`.
+- **Views.** `depositOf(op)` returns the settled deposit and the epoch it is settled through. `projectedDeposit(op)` returns the deposit after the charges due through the current epoch.
+
+A pause never blocks `fund`, `withdraw`, `rejoin` or `deregisterNode` ([§ Pause](#pause)).
+
+### Participation
+
+An operator participates in epoch `e` when it is registered and its deposit paid the burn for `e`.
+
+Participation comes in runs. A run is a sequence of consecutive epochs. It starts in the epoch after a join and ends at a lapse or an exit.
+
+- **Join.** Three calls join an operator: `registerNode` with a deposit that covers one epoch, `fund` for a registered operator with no run, and `rejoin()`. Each join emits `Joined(operator, sinceEpoch, floorMbps)`.
+- **Lapse.** The run ends before the first epoch the deposit cannot pay ([§ Lapse](#lapse)).
+- **Exit.** `deregisterNode` ends the run. A `reclaimNodeId` against the holder's registered NodeId ends the holder's run too. Each exit emits `Left(operator, epoch)`.
+- **`migrate`.** The run moves to the new address ([§ Migrate](#migrate)).
+
+The registry answers these reads:
+
+| View | Returns |
+| --- | --- |
+| `isRegistered(op)` | True while `op` holds a registered node. An origin is registered and never participates. |
+| `isParticipating(op, e)` | True when `op` participates in `e`. Epochs before the current run read false. Epochs after the current one are projected at the current rate. |
+| `isActive(op)` | `isParticipating(op, currentEpoch)`. |
+| `participatingSince(op)` | First epoch of the current run, or 0 when there is none or the run has lapsed. |
+| `declaredMbpsAtEpoch(op, e)` | `d(op)` as it stood when epoch `e` began ([§ Next-epoch rules](#next-epoch-rules)). |
+| `nodeIdBoundEpoch(op)` | The epoch `op`'s current NodeId was bound ([§ NodeId bind epoch](#nodeid-bind-epoch)). |
+
+The charge for an epoch is made at its start. Participation is therefore fixed for the whole epoch.
+
+### The burn
+
+Each epoch `e`, a participating operator pays:
+
+```
+burn(op, e) = d(op, e) × rate(e)
+rate(e)     = k × totalSupply / 1e18
+d(op)       = max(declaredMbps(op), floor(op))
+```
+
+- **Units.** `rate(e)` is TOKEN-wei per Mbps per epoch. `k` has 18 decimals ([§ k](#k)).
+- **Supply.** `totalSupply` is the TOKEN total supply, read when epoch `e` is first appended to the rate index. Charges that are due but not yet settled still count in it. The rate is therefore a little higher than exact.
+- **Inputs.** Nothing else enters the rate. Traffic, revenue, sweeps and other operators' declarations do not change it.
+- **The charge is burned.** A settlement deducts the charge from the deposit and emits `Charged(operator, amount, throughEpoch)`. At the end of the same call, the registry burns every charge the call settled from its own balance with `ERC20Burnable.burn`. TOKEN has no mint after genesis, so supply only falls ([ADR 026 § Supply and distribution](026-tokenomics.md#supply-and-distribution)).
+- **Supply never runs out.** At a constant `k`, each epoch burns a share of the remaining supply. The rate in TOKEN falls with supply.
+- **Example.** With `k = 10⁻⁹` (`LAUNCH_K = 1e9`) and a 1,000,000,000 TOKEN supply, the rate is 1 TOKEN per Mbps per epoch. A 100 Mbps seat burns 100 TOKEN per epoch. 1,000 such seats burn about 5,200,000 TOKEN per year, about 0.5% of supply.
+
+### The rate index and the lazy charge
+
+The registry charges lazily. It settles an operator when a call next touches the operator's account. Views answer without a transaction.
+
+- **The rate index.** The registry stores `I(e) = Σ rate(e')` for every epoch `e'` from `startEpoch` through `e`. It holds one append-only entry per epoch. The first state-changing call in an epoch appends that epoch and every skipped epoch before it. A skipped epoch takes the rate at catch-up time. `scaleK` also appends the current epoch before it changes `k`.
+- **The account.** Each operator has a deposit, `paidThrough` (the epoch of its last settlement), the first epoch of its run, its floor and its declared capacity.
+- **The charge.** A settlement charges `d × (I(end) − I(paidThrough))`. `end` is the current epoch, or the epoch before the lapse epoch when the deposit runs out first. The settlement sets `paidThrough` to the current epoch.
+- **The lapse epoch.** The lapse epoch is the first epoch after `paidThrough` whose cumulative charge exceeds the deposit. `I` only grows, so a binary search over `I` finds it.
+- **`d` is constant between settlements.** Every call that changes `d` settles the operator first: `declareMbps`, a join and `migrate`. The charge since the last settlement therefore uses one `d`.
+- **Calls that settle.** `fund`, `withdraw`, `rejoin`, `declareMbps`, `registerNode`, `deregisterNode`, `migrate`, and `reclaimNodeId` for the displaced holder.
+- **Views.** `currentRate()` returns the current epoch's rate per Mbps. `cumulativeRate(e)` returns `I(e)`. Both project epochs not yet appended at the current rate.
+
+### Next-epoch rules
+
+The current epoch is always paid at the values it began with. Every change to the charge takes effect from the next epoch:
+
+- A join starts the run in the next epoch.
+- `declareMbps(mbps)` sets the declared capacity at once. During a run, the new `d` applies from the next epoch, and the registry emits `EffectiveMbpsUpdated(operator, fromEpoch, effectiveMbps)`.
+- `scaleK` appends the current epoch at the old `k` first, so the new `k` applies from the next epoch ([§ k](#k)).
+- `setMinDeclaredMbps` reaches only operators that join after it ([§ The floor](#the-floor)).
+
+`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`, or 0 before the operator's first run. It says nothing about participation. `FeeRouter` and `DecdnGovernor` read it for the vote clamp, and check participation separately ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)).
+
+### Lapse
+
+An operator lapses at the first epoch its deposit cannot pay. The settlement that finds the lapse emits `Lapsed(operator, epoch)`.
+
+- The lapsed epoch and the epochs after it are not charged.
+- The rest of the deposit stays the operator's to withdraw.
+- A lapse is sticky. The operator stays out, also when the rate later falls far enough for its deposit to cover an epoch.
+- `fund` or `rejoin()` brings the operator back from the next epoch, when the deposit covers one epoch at the current rate. The new run restarts tenure.
+- A lapse ends the operator's floor. The next join takes the live `minDeclaredMbps`.
+
+The CLI warns when the deposit covers fewer than 4 epochs, and `decdn node deposit fund` funds 26 epochs by default ([ADR 019 § Phase 2](019-node-onboarding.md#phase-2--on-chain-setup)).
+
+### The floor
+
+Every operator pays for at least a floor capacity.
+
+- **`minDeclaredMbps`.** Governance sets it with `setMinDeclaredMbps` within [100, 1000] Mbps. The launch value is 100. The call is an ordinary proposal. It emits `MinDeclaredMbpsUpdated(oldValue, newValue)`.
+- **`floor(op)` is fixed at join.** A join sets `floor(op)` to the live `minDeclaredMbps`.
+- **A raise reaches only new runs.** No participating operator's `d`, burn or deposit coverage changes when governance raises `minDeclaredMbps`.
+- **A cut reaches an operator at its next `declareMbps`.** During a run, `declareMbps` sets `floor(op) = min(floor(op), minDeclaredMbps)`. A repeat of the same declaration is enough. The new `d` applies from the next epoch.
+- **This keeps `d` constant between the operator's own transactions.**
+- **End of the floor.** A lapse or a deregistration clears the floor. `migrate` carries it.
+- **Views.** `floorMbps(op)` returns the floor of the current run, or 0 without a run. `effectiveMbps(op)` returns `max(declaredMbps, floor)` during a run, and `max(declaredMbps, minDeclaredMbps)` without one, which is what a join would take. `declaredMbps(op)` returns the declared capacity.
+- **Ceiling.** `declareMbps` reverts `DeclaredMbpsTooHigh` above `MAX_DECLARED_MBPS` = 1,000,000 Mbps (1 Tbps).
+
+### k
+
+`k` is the burn share of TOKEN supply per Mbps per epoch. It has 18 decimals and is always above 0, so participation is never free. The constructor takes the launch `k`. `DeployProtocol` reads it from the required `LAUNCH_K` variable ([ADR 016 § Deployment Order and Initialization Dependencies](016-contract-interactions.md#deployment-order-and-initialization-dependencies)).
+
+`scaleK(bps, epoch)` is the only setter. Only `GOVERNANCE_ROLE` (the Timelock) calls it.
+
+- **Relative.** The new value is `k × bps / 10_000`.
+- **Epoch-bound.** The call reverts `WrongEpoch` unless `epoch` is the current epoch. A queued step that is no longer needed can never execute in a later epoch.
+- **Step limit.** The result must be within 50% to 120% of `k` at the start of the current epoch, and above 0. Otherwise the call reverts `KStepOutOfBounds`. The limit is measured from the epoch's starting `k`, so overlapping steps in one epoch share one limit.
+- **Next epoch.** The call appends the current epoch at the old `k` first. A charge already made never changes.
+- **Event.** `KScaled(epoch, oldK, newK)`.
+- **No fixed range.** TOKEN's price can move by orders of magnitude, and `k` must follow it. The step limit keeps the seat price smooth instead. Lowering `k` tenfold takes 4 epochs. Raising it tenfold takes 13 epochs.
+
+A governance proposal takes about 10 days from submission to execution ([ADR 009 § Production: Operator-Weighted DAO Governance](009-governance.md#production-operator-weighted-dao-governance)). This is longer than an epoch, so steps overlap. A step that reverts stays queued in the Timelock, and the canceller multisig can cancel it ([ADR 009 § Canceller](009-governance.md#canceller)).
+
+An operator's cost per Mbps per epoch in USDC is `k × totalSupply × price`. Governance moves `k` to hold this cost near an off-chain target. The protocol reads no price. It never buys, sells or holds TOKEN on its own account.
+
+### Origins
+
+An origin registers its NodeId with `registerNode` and the Ed25519 ownership proof, like any operator ([ADR 003 § Node Registry](003-payments.md#node-registry)). Registration needs no deposit. An origin never funds a deposit, never participates and never burns.
+
+- A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
+- An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)).
+- An origin holds no routing-table slot, is not a STORE holder and earns no vote credit.
+- One node can have both roles. An origin that funds a deposit participates like any operator and keeps its seats.
+
+### What participation gates
+
+Participation gates two things:
+
+- **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`, so one NodeId per operator is in the set ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)).
+- **Vote credit.** `FeeRouter.deposit` credits served bytes only while `isParticipating(operator, arrivalEpoch)` is true. It clamps the credit to `declaredMbpsAtEpoch(operator, epoch) × epochLength × 125 000` bytes. `DecdnGovernor` ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+
+Participation does not gate these:
+
+- **Payment.** A client pays any node it reaches. Payment stays content-agnostic ([ADR 003](003-payments.md#adr-003-payment-model)).
+- **Origin attestation.** The verifier admits a signer that is registered and seated.
+- **Traffic.** A requester orders holders by its own RTT, price and local reputation measurements. Declared capacity plays no part. A higher declaration buys only a higher vote clamp.
+
+`getRegisteredNodes(offset, limit)` returns every registered node, origins and lapsed operators included, in one call with three parallel arrays: `active[i] = isActive(op)`, `since[i] = participatingSince(op)` and `boundEpoch[i] = nodeIdBoundEpoch(op)`.
+
+### NodeId bind epoch
+
+The registry records the epoch each operator's current NodeId was bound. `registerNode` with a new NodeId and `bindNodeId` with a new NodeId set it. `migrate` carries it. `NodeIdBound(ethAddress, nodeId, boundEpoch)` carries it, and `nodeIdBoundEpoch(op)` returns it.
+
+A node may use `participatingSince` and the bind epoch in its own admission policy. For example, it may wait before it admits a newly bound NodeId to its routing table. The protocol requires no wait.
+
+### Migrate
+
+`migrate(newAddress, acceptance)` rotates an EOA operator's Ethereum key ([Appendix: Operator Key Rotation](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook)). It moves the registration, NodeId, deposit, declaration, floor and bind epoch to `newAddress`.
+
+- **Caller.** The caller must hold a registered node.
+- **Target.** `newAddress` has never registered, has no bound NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
+- **Acceptance.** `acceptance` is `newAddress`'s signature, EOA or ERC-1271, over `migrationDigest(from, newAddress)`. The digest is the EIP-191 personal-message hash of `keccak256(abi.encode(tag, chainId, registry, from, newAddress, currentTermsHash))`. The signature accepts the move and the current operator terms ([ADR 019 § Operator Safety Obligations](019-node-onboarding.md#operator-safety-obligations)).
+- **Settlement.** The call settles the caller first. A run carries over, but tenure restarts in the current epoch.
+- **The old address.** `migratedAway(from)` becomes true. The old address can never register, be funded, bind a NodeId or migrate again.
+- **Events.** `Migrated(from, to)`, `NodeIdBound(to, nodeId, boundEpoch)` and `TermsAccepted`.
+
+### Pause
+
+`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, `declareMbps`, `bindNodeId`, `reclaimNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin` or `deregisterNode`. No operator lapses or loses tenure because of a pause.
+
+### Beta TOKEN
+
+The closed beta runs the production contracts with `BetaToken`, a TOKEN that has no value. `OperatorRegistry` takes its token in the constructor, so the beta and production run the same registry bytecode.
+
+- **Supply.** `BetaToken` mints 1,000,000,000 tokens once, in its constructor, to the distributor. The supply equals production TOKEN's, so `k` reads the same on both.
+- **Transfers.** A transfer passes only from the distributor to a listed operator, from a listed operator to the registry, or from the registry to a listed operator. Burns pass. Every other transfer reverts `TransferNotAllowed`.
+- **Setup.** The distributor lists operators with `setListed` and names the registry once with `setRegistry`. `DeployProtocol` deploys `BetaToken` when `BETA_TOKEN=true`, and the distributor must be the deployer.
+- **Funding on the beta.** `fund` stays permissionless in the registry, but the token admits a transfer into the registry only from a listed operator.
+- **Distribution.** `DistributeToken.s.sol` sends each listed operator one budget: a 100 Mbps seat for `EPOCHS` epochs at `K_WAD`, plus `BUFFER_BPS` (default 25%). There are no top-ups.
+
+### Parameters
+
+Governance cannot move a contract bound.
+
+| Parameter | Contract | Launch value | Bounds |
+| --- | --- | --- | --- |
+| Epoch length | `OperatorRegistry`, `FeeRouter` | 7 days | Constant |
+| `k` | `OperatorRegistry` | `LAUNCH_K` (deploy input) | Above 0. Per epoch, 50% to 120% of `k` at the epoch start, through `scaleK(bps, epoch)` in the current epoch. No fixed range. |
+| `minDeclaredMbps` | `OperatorRegistry` | 100 Mbps | [100, 1000] Mbps. A raise reaches new runs only. |
+| `MAX_DECLARED_MBPS` | `OperatorRegistry` | 1,000,000 Mbps | Constant |
+| Join threshold | `OperatorRegistry` | One epoch at the current rate | Constant |
+| Vote clamp | `FeeRouter`, `DecdnGovernor` | `d × epochLength × 125 000` bytes per epoch | Constant |
+| `operatorBps` | `PaymentPool` | 9000 | Immutable per pool ([ADR 026 § Fee split](026-tokenomics.md#fee-split)) |
+
+[ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics) lists every tunable parameter of the contract set.
+
+## Consequences
+
+### Positive
+
+- **Each identity has a price.** Each participating identity pays for at least its floor, every epoch. Splitting one operator into many never costs less than one identity at the same capacity.
+- **TOKEN is consumed by use.** The registry burns what it charges. An operator holds nothing from a used epoch that it can sell or redeem.
+- **The charge does not follow traffic.** An operator pays for the capacity it declares, busy or idle. Over-declaring wins no traffic, so the burn never becomes a bid for traffic.
+- **Exits are clean.** The unused deposit is always withdrawable, also during a pause.
+- **Small state.** Participation is one run per operator and one index entry per epoch. Views need no transaction.
+- **Origins cost publishers no TOKEN.** A publisher brings demand and supply to the network without a TOKEN purchase.
+
+### Negative
+
+- **Operators must hold TOKEN.** Each operator buys TOKEN on the market before it participates.
+- **The seat price in USDC follows TOKEN's price.** Governance corrects it with `k` steps, within the step limit and with the proposal delay.
+- **Catch-up gas.** The first call in an epoch pays to append every skipped epoch.
+- **Above the floor, splitting is free.** An operator that serves more than the per-operator vote cap can split into several identities at the same total burn.
+
+## Cross-ADR Impact
+
+- **[ADR 003: Payment Model](003-payments.md#adr-003-payment-model):** `OperatorRegistry` holds the node registry. Payment is not gated by participation.
+- **[ADR 009: Governance Model](009-governance.md#adr-009-governance-model):** `scaleK` and `setMinDeclaredMbps` are ordinary proposals. The canceller multisig can cancel a queued `k` step that would revert.
+- **[ADR 016: Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** Carries the `OperatorRegistry` surface, the deployment inputs `LAUNCH_K` and `BETA_TOKEN`, and the tunable-economics rows for `k` and `minDeclaredMbps`.
+- **[ADR 019: Node Onboarding](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow):** An operator declares capacity, funds its deposit and registers. An origin registers with no deposit.
+- **[ADR 022: Content Discovery](022-content-discovery.md#adr-022--content-discovery-at-scale):** DHT admission follows participation per epoch.
+- **[ADR 026: Tokenomics](026-tokenomics.md#adr-026-tokenomics):** TOKEN's one protocol use is the burn.
+- **[ADR 036: Served-Bytes Voting Weight](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight):** Credit only while participating, the clamp from `declaredMbpsAtEpoch`, and tenure from `participatingSince`.

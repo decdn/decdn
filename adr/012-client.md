@@ -28,10 +28,10 @@ This ADR targets **desktop and server clients** — POSIX or Windows hosts with 
 
 ### Client Roles and Capabilities
 
-A client is a lightweight QUIC endpoint that streams content and pays per MB. It is **not** a bonded node and has no on-chain registration requirement. Capabilities:
+A client is a lightweight QUIC endpoint that streams content and pays per MB. It is **not** a registered node and has no on-chain registration requirement. Capabilities:
 
 - Opens `cdn/client/v1` connections to nodes for paid content delivery
-- Picks the node to stream from out of the bonded set it already knows — its persisted peer store, or the on-chain registry — and sends a discovery open to each candidate over `cdn/client/v1` ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens), [ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)). It issues no `cdn/dht/v1` lookup: a node that lacks the blob resolves holders on the client's behalf through its own pull leg ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale))
+- Picks the node to stream from out of the participating set it already knows — its persisted peer store, or the on-chain registry — and sends a discovery open to each candidate over `cdn/client/v1` ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens), [ADR 039 § Source set and selection](039-multi-source-parallel-fetch.md#source-set-and-selection)). It issues no `cdn/dht/v1` lookup: a node that lacks the blob resolves holders on the client's behalf through its own pull leg ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale))
 - Ranks candidates by measured RTT only ([ADR 037 § Client selection policy](037-regional-proxy-warming.md#client-selection-policy-latency-driven-proxy-preference)); it keeps no reputation score and shares no observations with anyone
 - Maintains a local peer store: registry-fed identity plus a per-peer latency EWMA and a failure-suppression stamp ([ADR 037 § Client RTT map](037-regional-proxy-warming.md#client-rtt-map-and-latency-discovery))
 - Signs vouchers authorizing off-chain USDC payments, from a capability-authorized signer key the pool owner delegates (by default, a key the client derives for each data dir from the owner key)
@@ -67,7 +67,7 @@ Startup sequence from first launch to ready state:
 4. If the registry read fails (retries exhausted, or a deterministic failure):
      On stored peer identity present: fall back to the peer store, and tell
        the user the identity is cached and how old it is — those nodes may
-       have deregistered or unbonded since it was last seen
+       have deregistered or lapsed since it was last seen
      On no stored identity: exit with error —
        "Cannot reach bootstrap sources. Check network connectivity
         and RPC endpoint configuration."
@@ -104,7 +104,7 @@ Clients manage two independent cryptographic keys.
 
 #### Ethereum Key (secp256k1)
 
-- **Purpose:** Signs vouchers (EIP-712) and ephemeral `BindNodeId` messages, or derives the key that signs them. Opens/closes payment pools (on-chain transactions) and signs capabilities that delegate signers. Only operators bond TOKEN (via `CapacityBond`); clients have no bonding path.
+- **Purpose:** Signs vouchers (EIP-712) and ephemeral `BindNodeId` messages, or derives the key that signs them. Opens/closes payment pools (on-chain transactions) and signs capabilities that delegate signers. Only operators hold a TOKEN deposit (in `OperatorRegistry`); a client holds none.
 - **Two roles:** the pool `owner` funds the deposit and signs capabilities; a **signer** signs vouchers.
 - **Lane key per data dir:** by default, a client signs vouchers with a key it derives from the owner key and a random salt. The salt is in the data dir's `buyer-pools.redb`. The client does not store the derived key. It calculates the key again from the unlocked owner key on each run. The owner key signs a capability for the derived key on each connection. This capability has no cap below the deposit and no expiry. So two data dirs on one wallet share one pool, but each signs on its own `(pool, signer, provider)` lanes. Neither data dir folds over the watermark of the other. A data dir does not track the lanes of the other signers on the pool. Before it decides to top up, it reads the pool's deposit and `totalRedeemed` from chain and counts at least `totalRedeemed` as spent.
 - **Cold owner, hot signer:** to split the roles further, the owner key stays cold and holds the deposit while it issues a capped, expiring capability to a hot signer key that is online at delivery speed. The split is decided per capability — the owner can delegate many signers, cap each, and retire any by letting its `expiry` lapse.
@@ -160,7 +160,7 @@ Client identity bindings are **ephemeral and per-connection**, per [ADR 003 — 
 #### Trusted — the client relies on external guarantees
 
 - **RPC endpoints:** The governance-chain RPC returns correct registry data. A compromised RPC can return a fabricated node list.
-- **Registry correctness:** The `CapacityBond` contract accurately reflects bonded operators. Enforced by EVM execution — trust in the chain, not any specific party.
+- **Registry correctness:** The `OperatorRegistry` contract accurately reflects registered and participating operators. Enforced by EVM execution — trust in the chain, not any specific party.
 
 #### Not trusted — the client does not rely on these
 
@@ -221,15 +221,15 @@ A client and a node share one schema (`decdn_common::config::FileConfig`), and `
 rejects only unknown keys, not node-only sections a client leaves unused. So a client needs no config
 of its own: `decdn config init --chain <name>` writes a ready-to-run file — chain ids, RPC endpoints,
 and contract addresses baked in from the shipped deployment manifest — and a client uses the same
-file the node does, ignoring `[cache]`, `[payment]`, and the bond. `decdn get` also reads every one
+file the node does, ignoring `[cache]` and `[payment]`. `decdn get` also reads every one
 of these values as a flag, so a client can run with no config file at all. The client-relevant shape,
 in current schema terms:
 
 - `[identity]` — `data_dir` (holds the buyer payment-pool store and, by default, the ETH
   keystore) and an optional ISO 3166-1 alpha-2 `region`.
 - `[blockchain]` — `eth_keystore`, the governance-chain set, and the payment chains. The
-  governance-chain set is the table's own keys: `rpc_url`, `chain_id` and `capacity_bond_address`.
-  The `CapacityBond` address also names the EIP-712 domain under which a client verifies the
+  governance-chain set is the table's own keys: `rpc_url`, `chain_id` and `operator_registry_address`.
+  The `OperatorRegistry` address also names the EIP-712 domain under which a client verifies the
   `StreamResponse` signature ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). Each payment chain is one `[[blockchain.payment_chains]]` entry:
   `rpc_url`, `chain_id`, and `payment_pools`, a list of one or more `PaymentPool` contract
   addresses. The config names at least one entry, and no pool appears twice. The settlement token
