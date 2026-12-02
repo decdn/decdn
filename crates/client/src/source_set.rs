@@ -1490,7 +1490,10 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// is barred for good: by a `Declined` refusal, or by `NotFound` again
     /// after the trial that followed its first bar.
     fn cannot_serve(&self, provider: Address, only_uncovered_left: bool) -> bool {
-        let barred_for_good = self.declined_pull_through.contains(&provider)
+        // A covered-only set never pulls through, so its holders are barred
+        // from the uncovered work for the whole fetch.
+        let barred_for_good = self.covered_only
+            || self.declined_pull_through.contains(&provider)
             || (self.no_pull_through.contains_key(&provider)
                 && self
                     .pull_through_bars

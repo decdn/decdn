@@ -128,6 +128,31 @@ fn a_dropped_source_leaves_the_fetch() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// In a covered-only set no holder pulls through, so a partial holder can
+/// serve none of the work its coverage leaves out. Once only such work is
+/// left and a discovery found no other source, the fetch ends
+/// `NoSourceHasBlob` rather than waiting for a pull-through bar to lapse.
+#[test]
+fn a_covered_only_set_ends_when_no_holder_covers_the_rest() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set =
+        SourceSet::new(&p, [0; 32], Arc::default(), vec![partial(A, 10.0, &[0])]).covered_only();
+    let now = Instant::now();
+    assert!(
+        set.exhausted(U256::ZERO, true).is_none(),
+        "the fetch looks for other sources first"
+    );
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, true)
+        .ok_or_else(|| anyhow::anyhow!("no holder covers the work left"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoSourceHasBlob>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
+}
+
 fn candidate() -> anyhow::Result<StreamCandidate<ScriptedSource>> {
     let src = ScriptedSource::new(vec![7u8; 1024])?;
     Ok(StreamCandidate {

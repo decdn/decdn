@@ -15296,15 +15296,25 @@ async fn a_negative_cached_only_candidate_is_skipped_once_per_walk() -> Result<(
             "S must refuse before committing: {err:#}"
         );
     }
-    let lines: Vec<_> = spans
-        .events(
-            "serve-miss: refusing the request",
-            "hash",
-            &hash.to_string(),
-        )
-        .into_iter()
-        .filter(|l| l.get("path").map(String::as_str) == Some("pull_leg_miss"))
-        .collect();
+    // S logs each refusal after it has sent it, so the second line can land just
+    // after the leaf reads its refusal: wait for it.
+    let refusal_lines = || {
+        spans
+            .events(
+                "serve-miss: refusing the request",
+                "hash",
+                &hash.to_string(),
+            )
+            .into_iter()
+            .filter(|l| l.get("path").map(String::as_str) == Some("pull_leg_miss"))
+            .collect::<Vec<_>>()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut lines = refusal_lines();
+    while lines.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        lines = refusal_lines();
+    }
     let [first, second] = lines.as_slice() else {
         anyhow::bail!("expected two pull_leg_miss refusal lines, got {lines:?}");
     };
