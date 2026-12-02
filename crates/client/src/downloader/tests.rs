@@ -725,8 +725,12 @@ async fn a_download_with_no_progress_gives_up() -> anyhow::Result<()> {
 }
 
 /// A download dropped mid-fetch (a caller's Ctrl-C) keeps the bytes that
-/// landed in its store, so a resume does not fetch and pay for them again. On the real clock: the file store runs
-/// on its own runtime, which a paused clock does not wait for.
+/// landed in its store, so a resume does not fetch and pay for them again.
+/// On the real clock: the file store runs on its own runtime, which a paused
+/// clock does not wait for. The drop comes once the source has stalled and the
+/// store's database has had its write window (iroh-blobs commits a write
+/// batch within 500 ms), so a slow machine cannot drop it before the first
+/// checkpoint is committed.
 #[tokio::test]
 async fn a_dropped_download_records_the_landed_prefix() -> anyhow::Result<()> {
     const STALL: u64 = 6 * 1024 * 1024;
@@ -735,6 +739,7 @@ async fn a_dropped_download_records_the_landed_prefix() -> anyhow::Result<()> {
     let source = ScriptedSource::new(blob.clone())?
         .stall_after(STALL, Duration::from_hours(1))
         .paying(Arc::clone(&ledger));
+    let probe = source.clone();
     let root = source.root();
     let total = u64::try_from(blob.len())?;
 
@@ -746,16 +751,23 @@ async fn a_dropped_download_records_the_landed_prefix() -> anyhow::Result<()> {
         total_bytes: ProvenSize::assume_for_tests(total),
         dest: &dest,
     }];
-    // The drop lands before the fetch ends, so no exit flush runs.
-    let dropped = tokio::time::timeout(
-        Duration::from_secs(1),
-        downloader.fetch_to_paths(&targets, None),
-    )
-    .await;
-    anyhow::ensure!(
-        dropped.is_err(),
-        "the stalled download must still be running"
-    );
+    let stalled = async {
+        while probe.delivered_bytes() < STALL {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    // Drop the fetch once the source has stalled: the download is still
+    // running, and no exit path of it runs.
+    tokio::select! {
+        ended = downloader.fetch_to_paths(&targets, None) => {
+            anyhow::bail!("the stalled download must still be running: {:?}", ended.err());
+        }
+        () = stalled => {}
+        () = tokio::time::sleep(Duration::from_mins(2)) => {
+            anyhow::bail!("the source never reached its stall");
+        }
+    }
 
     let store_dir = reopen(&crate::ranged_store::store_dir_for(&dest)?).await?;
     let partial = store_dir.blob(root, total, None).await?;
