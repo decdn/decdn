@@ -1,6 +1,6 @@
 # deCDN Operator Terms
 
-**Version:** 1.1.0-draft
+**Version:** 1.2.0-draft
 **Status:** DRAFT — not yet validated by counsel. Shipped pre-testnet to establish the mechanism and posture; a counsel-reviewed successor is adopted later by a governance `currentTermsHash` bump, with no contract change.
 
 By registering a node on the deCDN network you, the operator, accept these
@@ -67,7 +67,7 @@ network records the version you assented to at registration; a later
 governance-adopted revision applies to your continued operation of a node,
 whether or not you re-record your acceptance on-chain. If you do not wish to be
 bound by a revision, your remedy is to stop operating your node, deregister it
-and withdraw your bond.
+and withdraw your deposit.
 
 ## Operator guidance (not part of these terms)
 
