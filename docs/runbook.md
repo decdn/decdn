@@ -385,7 +385,7 @@ under `identity.data_dir`. If that directory is reset — a moved volume, a
 re-provisioned host — the node loses the only local record that it owns a pool.
 It reconciles against `PaymentPool.getPools` at startup and adopts the pool it
 already owns, so this heals on its own; what follows is for confirming it, and
-for recovering deposits an older build stranded before it did.
+for recovering deposits stranded before it did.
 
 **Read the node's pools with `decdn pool list --config /etc/decdn/node.toml`.** Two
 unrelated buyer stores can sit under `identity.data_dir`: the daemon's
@@ -399,7 +399,7 @@ running)` — the post-mortem route after a crash. A crashed daemon may leave th
 file needing redb's repair pass, which only a writer runs; start `decdn-node`
 once and read it again.
 
-**`decdn pool list --all` answers the question the stores cannot.** It
+**`decdn pool list --config /etc/decdn/node.toml --all` answers the question the stores cannot.** It
 enumerates `PaymentPool.getPools` by the keystore address and shows every pool
 in every lifecycle state, with its on-chain `deposit`, `totalRedeemed`, reclaim
 window, and whether the local record tracks it. That is the view that survives a
@@ -408,7 +408,7 @@ It is read-only, so it is not refused on a node's data dir the way `close --all`
 is. When the two views disagree, believe the chain: the disagreement is the
 diagnostic.
 
-1. Run `decdn pool list`, and `decdn pool list --all` beside it. The first
+1. Run `decdn pool list --config /etc/decdn/node.toml`, and `decdn pool list --config /etc/decdn/node.toml --all` beside it. The first
    reports every pool the daemon tracks, its deposit, and the per-lane amounts
    already signed away; the second reports every pool the wallet owns on chain.
    A pool in the second and not the first is a stranded deposit. Compare both
@@ -443,11 +443,11 @@ diagnostic.
    node keeps pinning its pulls to the closed pool. Its vouchers still redeem
    while the dispute window is open, and stop the moment it elapses — so the
    wedge is delayed, not absent, and the residual is refunded to the owner at
-   `reclaim` either way. Confirm with `decdn pool list`.
+   `reclaim` either way. Confirm with `decdn pool list --config /etc/decdn/node.toml`.
 4. `close --all` and `reclaim --all` are refused on a node's data dir. They
    enumerate from chain by keystore address, so on a node host they would close
    the pool the daemon is paying from right now. Name the stranded pools
-   individually — `pool list --all` is how you find their ids, and it is allowed
+   individually — `pool list --config /etc/decdn/node.toml --all` is how you find their ids, and it is allowed
    there because it sends no transaction and writes no pool record.
 5. Lanes on an adopted pool resume from their on-chain watermark, so a provider
    still holding an unredeemed voucher is briefly ahead of the node and rejects
@@ -495,8 +495,8 @@ re-send at that nonce fails because the wallet cannot fund the `topUp` amount or
 the gas. Read `last` in the repeating warning, then fix the RPC, let that
 transaction mine, or fund the wallet with USDC and gas. Do not restart to clear
 it: a restart forgets the settle, and a `topUp` that mines after it raises the
-pool's on-chain deposit without crediting the local row. `decdn pool list --all`
-then shows a larger `deposit` for the tracked pool than `decdn pool list`
+pool's on-chain deposit without crediting the local row. `decdn pool list --config /etc/decdn/node.toml --all`
+then shows a larger `deposit` for the tracked pool than `decdn pool list --config /etc/decdn/node.toml`
 reports. A later settle that resolves through a spent nonce credits that surplus
 with its own `topUp`.
 

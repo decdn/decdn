@@ -192,8 +192,9 @@ impl BuyerStoreOwner {
         anyhow::bail!(
             "refusing to {verb} --all: this data dir belongs to a decdn-node daemon ({}), and \
              --all enumerates every pool this keystore owns ON CHAIN — including the one the \
-             daemon is paying from right now. Run `decdn pool list` to see which pool that is, \
-             then {verb} the stranded ones individually with --pool-id <poolId>.",
+             daemon is paying from right now. Run `decdn pool list` on this data dir (the same \
+             `--config` or `--data-dir`) to see which pool that is, then {verb} the stranded \
+             ones individually with --pool-id <poolId>.",
             node_buyer_db(data_dir).display(),
         )
     }

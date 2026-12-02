@@ -278,7 +278,7 @@ pub struct PoolChainArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-/// `decdn pool list` / `status` flags.
+/// `decdn pool list` flags.
 ///
 /// Read-only. The default listing needs no chain coordinates and no keystore:
 /// it reads the data dir's client buyer store — unless that data dir belongs to

@@ -546,6 +546,36 @@ fn resolve_url_errors_on_a_missing_or_invalid_explicit_file() -> anyhow::Result<
     Ok(())
 }
 
+/// The whole config is read strictly, so a `${VAR}` the shell does not set,
+/// in a section that has nothing to do with the port, fails the lookup. The
+/// error names the variable and both ways to skip the file.
+#[test]
+fn resolve_url_names_the_skips_when_an_unrelated_field_fails() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("node.toml");
+    let var = "DECDN_TEST_UNSET_ADMIN_PORT_LOOKUP_VAR";
+    std::fs::write(
+        &config,
+        format!("[observability]\nadmin_port = 4444\notlp_endpoint = \"${{{var}}}\"\n"),
+    )?;
+    let err = format!(
+        "{:#}",
+        ADMIN_PORT
+            .resolve_url(None, Some(&config))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected an unset-variable error"))?
+    );
+    for part in [
+        var,
+        "observability.admin_port",
+        "--admin-url",
+        "DECDN_ADMIN_PORT",
+    ] {
+        assert!(err.contains(part), "{part:?} missing from: {err}");
+    }
+    Ok(())
+}
+
 fn mk_lane(
     pool_id: &str,
     counterparty: &str,

@@ -1052,8 +1052,8 @@ fn buyer_usdc_detail(buyer: &BuyerUsdc, operator: Option<Address>, faucet: Optio
     let faucet = faucet.map_or_else(String::new, |faucet| format!(" (faucet: {faucet})"));
     format!(
         "{deposit}, hold {balance}, short {} — opening the pool the node's cache-miss pulls pay \
-         from escrows the full deposit (a pool already open draws only refills; `decdn node \
-         pools` lists it); send USDC to {to}{faucet}",
+         from escrows the full deposit (a pool already open draws only refills; `decdn pool \
+         list --config <node config>` lists it); send USDC to {to}{faucet}",
         format_usdc(shortfall),
     )
 }

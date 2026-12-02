@@ -52,22 +52,31 @@ pub(crate) struct LoadedConfig {
 /// else from the default path, through
 /// [`decdn_common::config::load_file_config`]. An explicit path that is
 /// missing or unreadable is an error; a missing default path yields an empty
-/// config, since every field can also come from a flag.
+/// config, since every field can also come from a flag. A default path whose
+/// existence cannot be checked (a directory the caller cannot read) is an
+/// error, not a missing file.
 ///
 /// # Errors
 ///
-/// The file cannot be read, does not parse, or names an unset `${VAR}`.
+/// The file cannot be read, does not parse, or names an unset `${VAR}`, or
+/// the default path cannot be checked.
 pub(crate) fn load_config(config_path: Option<&Path>) -> anyhow::Result<LoadedConfig> {
     let path = match config_path {
         Some(p) => expand_tilde(p),
         None => match cli::common::default_config_path() {
-            Some(p) if p.exists() => p,
-            Some(p) => {
-                return Ok(LoadedConfig {
-                    file: FileConfig::default(),
-                    source: ConfigSource::Missing(p),
-                });
-            }
+            Some(p) => match p.try_exists() {
+                Ok(true) => p,
+                Ok(false) => {
+                    return Ok(LoadedConfig {
+                        file: FileConfig::default(),
+                        source: ConfigSource::Missing(p),
+                    });
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("check for config file {}", p.display())));
+                }
+            },
             None => return Ok(LoadedConfig::default()),
         },
     };
