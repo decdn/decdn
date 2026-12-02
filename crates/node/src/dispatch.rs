@@ -19,7 +19,9 @@
 //!   stream arrives ([`Permit::wake`]).
 //!
 //! A live connection holds exactly one slot, so at most twice the cap of
-//! connections are live (ADR 013 § Wire Framing). Warm connections that wait
+//! connections are live (ADR 013 § Wire Framing). The bound is per pool
+//! generation: a reload that changes the cap builds new pools, and the
+//! connections from before it keep their old slots until they close. Warm connections that wait
 //! between streams never take the work slots a paying client needs (#2541). A
 //! full idle pool costs only warmth: the handler closes the connection and the
 //! requester redials.
@@ -31,6 +33,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use arc_swap::ArcSwapOption;
 use iroh::TransportAddr;
@@ -210,11 +213,14 @@ fn build_pools(cap: u32) -> Option<Arc<Pools>> {
 /// implementations.
 ///
 /// `reload(&self, &ResolvedSecurity)` applies a new resolved-security
-/// snapshot in place: fresh work and idle pools of the new capacity are built
-/// and atomically swapped into the [`ArcSwapOption`] cell, so the next acquire,
+/// snapshot in place. A reload that keeps the cap keeps the pools. A reload
+/// that changes it builds fresh work and idle pools of the new capacity and
+/// atomically swaps them into the [`ArcSwapOption`] cell, so the next acquire,
 /// park or wake hits the new pools. Already-held `OwnedSemaphorePermit`s hold a
 /// clone of an old semaphore and drain into it on `Drop` — they're dropped
-/// harmlessly once the last permit goes away.
+/// harmlessly once the last permit goes away. Until then they do not count
+/// against the new pools, so after a cap change live connections can exceed
+/// twice the new cap by the connections from before the change.
 ///
 /// `pools = None` encodes "cap disabled" (`max_concurrent_handlers == 0`):
 /// acquire, park and wake skip the semaphores entirely.
@@ -224,6 +230,9 @@ pub struct ConnectionLimiter {
     /// 0`), `Some(arc)` otherwise. Reload swaps the whole `Arc` in;
     /// every take loads it lock-free.
     pools: ArcSwapOption<Pools>,
+    /// The `max_concurrent_handlers` the pools were built for. Only the
+    /// reload path writes it.
+    cap: AtomicU32,
     metrics: Arc<Metrics>,
 }
 
@@ -232,20 +241,27 @@ impl ConnectionLimiter {
     pub fn new(cfg: &ResolvedSecurity, metrics: Arc<Metrics>) -> Self {
         Self {
             pools: ArcSwapOption::from(build_pools(cfg.max_concurrent_handlers)),
+            cap: AtomicU32::new(cfg.max_concurrent_handlers),
             metrics,
         }
     }
 
-    /// Apply a new `ResolvedSecurity` to the live limiter: build fresh work
-    /// and idle pools (or `None` when `max_concurrent_handlers == 0`) and
-    /// atomically swap them into the [`ArcSwapOption`] cell. Already-held
-    /// permits hold a clone of a previous semaphore and drop it harmlessly
-    /// on release; new acquires, parks and wakes hit the new pools.
+    /// Apply a new `ResolvedSecurity` to the live limiter. When
+    /// `max_concurrent_handlers` is unchanged this is a no-op, so a reload of
+    /// any other config section keeps every held slot counted. Otherwise build
+    /// fresh work and idle pools (or `None` when `max_concurrent_handlers ==
+    /// 0`) and atomically swap them into the [`ArcSwapOption`] cell.
+    /// Already-held permits hold a clone of a previous semaphore and drop it
+    /// harmlessly on release; new acquires, parks and wakes hit the new pools.
     ///
     /// Infallible. Caller (`RuntimeReloadState::reload`) has already
     /// validated the values via `resolve_security`.
     pub fn reload(&self, cfg: &ResolvedSecurity) {
-        self.pools.store(build_pools(cfg.max_concurrent_handlers));
+        let cap = cfg.max_concurrent_handlers;
+        if self.cap.swap(cap, Ordering::Relaxed) == cap {
+            return;
+        }
+        self.pools.store(build_pools(cap));
     }
 
     /// Take one slot from the pool `pick` names: `Ok(None)` when the cap is

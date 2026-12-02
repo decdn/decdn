@@ -368,28 +368,62 @@ fn live_connections_bounded_by_twice_cap() {
     assert_eq!(metrics.dispatch_parked_value(), 2);
 }
 
-/// A reload swaps both pools. A permit parked before the reload wakes into
-/// the new work pool, and its old idle slot releases into the old pool.
+/// A reload that changes the cap swaps both pools. A permit parked before
+/// the reload wakes into the new work pool, and its old idle slot releases
+/// into the old pool.
 #[test]
-fn reload_swaps_both_pools() {
+fn reload_with_a_new_cap_swaps_both_pools() {
     let metrics = Arc::new(Metrics::new());
     let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
     let mut parked = limiter.acquire_inner(None).unwrap();
     parked.park(&limiter).unwrap();
 
-    limiter.reload(&security(1));
+    limiter.reload(&security(2));
 
-    // The new idle pool is empty: a fresh connection parks even though
+    // The new idle pool is empty: two fresh connections park even though
     // the old one still holds an old idle slot.
-    let mut fresh = limiter.acquire_inner(None).unwrap();
-    fresh.park(&limiter).expect("new idle pool");
+    let mut fresh: Vec<_> = (0..2)
+        .map(|_| limiter.acquire_inner(None).unwrap())
+        .collect();
+    for p in &mut fresh {
+        p.park(&limiter).expect("new idle pool");
+    }
     parked
         .wake(&limiter)
         .expect("new work pool has a free slot");
     assert_eq!(metrics.dispatch_in_flight_value(), 1);
-    assert_eq!(metrics.dispatch_parked_value(), 1);
+    assert_eq!(metrics.dispatch_parked_value(), 2);
+    let _second = limiter.acquire_inner(None).expect("second new work slot");
     assert!(
         limiter.acquire_inner(None).is_err(),
-        "the woken permit holds the new work slot"
+        "the woken permit holds a new work slot"
+    );
+}
+
+/// A reload that keeps the cap keeps the pools, so held slots keep counting:
+/// a reload of another config section never lets live connections grow past
+/// twice the cap.
+#[test]
+fn reload_with_the_same_cap_keeps_the_pools() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut parked = limiter.acquire_inner(None).unwrap();
+    parked.park(&limiter).unwrap();
+    let working = limiter.acquire_inner(None).unwrap();
+
+    limiter.reload(&security(1));
+
+    assert!(
+        limiter.acquire_inner(None).is_err(),
+        "the work slot held before the reload still counts"
+    );
+    let mut fresh = {
+        drop(working);
+        limiter.acquire_inner(None).unwrap()
+    };
+    assert_eq!(
+        fresh.park(&limiter),
+        Err(RejectReason::IdleFull),
+        "the idle slot held before the reload still counts"
     );
 }

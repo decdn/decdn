@@ -954,7 +954,10 @@ pub struct SecurityConfig {
     /// `APP_ERR_RATE_LIMITED`. The idle pool caps warm connections that a
     /// handler keeps open between streams; with it full, such a connection
     /// closes once its last answer is delivered. So at most twice this many
-    /// connections are live (ADR 013 § Wire Framing). Default: 256.
+    /// connections are live (ADR 013 § Wire Framing). A reload that changes
+    /// the value builds new pools; until the connections from before it
+    /// close, they hold old slots and do not count against the new pools.
+    /// Default: 256.
     /// `0` disables both caps (no concurrency limit).
     pub max_concurrent_handlers: Option<u32>,
 }

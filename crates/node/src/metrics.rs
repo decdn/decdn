@@ -474,8 +474,8 @@ pub struct DecdnMetrics {
     pub unredeemed_usdc: Gauge,
     /// `cdn/client/v1` connections closed by the application-layer idle reaper
     /// (ADR 005 §Connection lifetime): no stream for `APP_IDLE_TIMEOUT` after the
-    /// last one closed, or for `UNPAID_IDLE_TIMEOUT` on a connection that has
-    /// never carried a voucher (ADR 005 § Unpaid streams). A sustained rate flags
+    /// last one closed, or for `UNPAID_IDLE_TIMEOUT` on a connection with no
+    /// accepted payment proof (ADR 005 § Unpaid streams). A sustained rate flags
     /// peers parking streamless keep-alive'd connections, or opening streams
     /// they never pay for, invisible in `active_connections` alone.
     /// Operator-visible name: `decdn_client_idle_close_total`.

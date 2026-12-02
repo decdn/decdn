@@ -14541,7 +14541,7 @@ async fn a_connection_with_no_voucher_closes_soon_after_its_last_stream() -> any
     Ok(())
 }
 
-/// A connection that has carried a voucher keeps the handler's idle close:
+/// A connection on which the node accepted a voucher keeps the handler's idle close:
 /// it stays open past the unpaid idle window once its paid stream ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_carried_a_voucher_keeps_its_idle_close() -> anyhow::Result<()> {
@@ -14563,7 +14563,7 @@ async fn a_connection_that_carried_a_voucher_keeps_its_idle_close() -> anyhow::R
     let closed = tokio::time::timeout(Duration::from_secs(6), conn.closed()).await;
     anyhow::ensure!(
         closed.is_err(),
-        "a connection that carried a voucher closed in the unpaid idle window: {closed:?}"
+        "a connection with an accepted voucher closed in the unpaid idle window: {closed:?}"
     );
 
     conn.close(0u32.into(), b"done");
@@ -14734,6 +14734,45 @@ async fn a_refused_wake_closes_with_global_full() -> anyhow::Result<()> {
 
     b_conn.close(0u32.into(), b"done");
     shutdown([fx.server_task], [&a_ep, &b_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A proof the node rejects is not payment: a connection whose only proof
+/// was rejected does not park in the idle pool, and closes after the unpaid
+/// idle (#2541 review).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_proof_does_not_park_the_connection() -> anyhow::Result<()> {
+    let fx = idle_fixture(&vec![0x5Du8; 64 * 1024], Duration::from_mins(1)).await?;
+    let blob = fx.blob(0)?;
+    let (client_ep, conn, client_node_id) = connect_fresh(&fx).await?;
+    let ext = binding_ext(&fx.client_signer, client_node_id)?;
+    let stranger = PrivateKeySigner::random();
+    // The voucher's signer is not the lane's: the node rejects it.
+    let _ = stall_delivery_at_closing_voucher(
+        &conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&ext),
+    )
+    .await?
+    .pay_and_finish(&stranger, VoucherTotals::default())
+    .await;
+    let ended_at = tokio::time::Instant::now();
+
+    let err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+        .await
+        .map_err(|_| anyhow::anyhow!("a connection with only a rejected proof stayed open"))?;
+    ensure_graceful_idle_close(&err)?;
+    anyhow::ensure!(
+        ended_at.elapsed() < Duration::from_secs(10),
+        "closed after the unpaid idle"
+    );
+    anyhow::ensure!(
+        fx.metrics.dispatch_parked_value() == 0,
+        "a rejected proof never parks the connection"
+    );
+
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
     Ok(())
 }
 

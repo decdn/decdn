@@ -15,7 +15,7 @@ use tokio::task::{JoinError, JoinSet};
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
 
-use super::admission::{DeferredAdmission, VoucherSeen};
+use super::admission::{DeferredAdmission, ProofAccepted};
 use super::outcome::{ErrEnd, ResetCause, ServeEnd};
 use crate::load_shed::RequestClass;
 use crate::metrics::FirstByteClock;
@@ -109,9 +109,9 @@ impl ClientHandler {
     /// for [`APP_IDLE_TIMEOUT`] is closed (any activity re-arms the clock). This
     /// reclaims a peer that keeps the QUIC connection alive with keep-alive PINGs
     /// but sends no streams — which the transport idle timer never reaps. A
-    /// connection that has never carried a voucher closes after
+    /// connection on which the node has accepted no payment proof closes after
     /// [`UNPAID_IDLE_TIMEOUT`](super::UNPAID_IDLE_TIMEOUT) instead (ADR 005
-    /// § Unpaid streams).
+    /// § Unpaid streams); a proof the node rejects does not count.
     ///
     /// The connection holds a dispatch work slot while it has a stream in
     /// flight. A paid connection with none parks in the dispatch idle pool
@@ -150,9 +150,9 @@ impl ClientHandler {
         // the fallback for its own unbound streams — no lane it cannot already
         // sign for.
         let bound_addr: Arc<ArcSwapOption<Address>> = Arc::new(ArcSwapOption::empty());
-        // Set once a stream on the connection carries a voucher; it picks the
-        // idle close below.
-        let voucher_seen = VoucherSeen::default();
+        // Set once the node accepts a payment proof on any stream of the
+        // connection; it picks the idle close below.
+        let proof_accepted = ProofAccepted::default();
         let peer = conn.remote_id();
 
         let paid_idle = self.idle_timeout.unwrap_or(APP_IDLE_TIMEOUT);
@@ -160,11 +160,12 @@ impl ClientHandler {
         let mut inflight: JoinSet<()> = JoinSet::new();
         loop {
             // A paid connection with no stream in flight waits in the idle
-            // pool (a no-op when already parked). An unpaid one closes within
-            // the unpaid idle anyway, so it keeps its work slot rather than
-            // crowd paid warm connections out of the idle pool.
+            // pool (a no-op when already parked). Paid means the node accepted
+            // a proof: a proof it rejected buys nothing. An unpaid connection
+            // closes within the unpaid idle anyway, so it keeps its work slot
+            // rather than crowd paid warm connections out of the idle pool.
             let idle_full =
-                inflight.is_empty() && voucher_seen.get() && permit.park(&self.limiter).is_err();
+                inflight.is_empty() && proof_accepted.get() && permit.park(&self.limiter).is_err();
             // Only a parked connection waits the paid idle; a refused park
             // keeps the work slot for the unpaid idle, then closes.
             let idle_timeout = if permit.is_parked() {
@@ -200,7 +201,7 @@ impl ClientHandler {
                             recv,
                             stream_permit,
                             bound,
-                            voucher_seen.clone(),
+                            proof_accepted.clone(),
                             peer,
                         ));
                         inflight.spawn(
@@ -248,8 +249,8 @@ impl ClientHandler {
                 // ADR 005 §Connection lifetime: close the connection after
                 // `idle_timeout` elapses with no stream — measured from the last
                 // stream's close, or from accept if none ever opened. A
-                // connection that has never carried a voucher has the short
-                // unpaid idle (ADR 005 § Unpaid streams).
+                // connection with no accepted proof has the short unpaid idle
+                // (ADR 005 § Unpaid streams).
                 // Gated on `is_empty()` so an active stream keeps the connection
                 // open; the fresh `sleep` per iteration re-arms on any activity,
                 // so the clock counts from the last stream's close. `biased`
@@ -375,7 +376,7 @@ impl ClientHandler {
         mut recv: RecvStream,
         permit: Option<OwnedSemaphorePermit>,
         bound_addr: Arc<ArcSwapOption<Address>>,
-        voucher_seen: VoucherSeen,
+        proof_accepted: ProofAccepted,
         peer: PublicKey,
     ) -> anyhow::Result<ServeEnd> {
         // Stream-cap exhausted: reset the stream before reading anything and with
@@ -835,7 +836,7 @@ impl ClientHandler {
                         total,
                         request_class,
                         client_node_id,
-                        voucher_seen,
+                        proof_accepted,
                     );
                     // Boxed: the serve future is large
                     // (clippy::large_futures).
@@ -920,7 +921,7 @@ impl ClientHandler {
                 0,
                 request_class,
                 client_node_id,
-                voucher_seen,
+                proof_accepted,
             );
             // Boxed: the serve future is large; keep it off the `serve_stream`
             // stack frame (clippy::large_futures).
@@ -1002,7 +1003,7 @@ impl ClientHandler {
             total_bytes,
             request_class,
             client_node_id,
-            voucher_seen,
+            proof_accepted,
         );
 
         // Build and sign the success response. A complete blob serves every
