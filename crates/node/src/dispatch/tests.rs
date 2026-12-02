@@ -26,7 +26,7 @@ fn acquire_counts_inbound_connections_by_path() {
         .expect("direct");
     limiter
         .acquire_inner(None)
-        .expect_err("global cap rejects the relayed one");
+        .expect_err("work pool rejects the relayed one");
 
     let text = metrics.encode().expect("encode");
     assert!(
@@ -61,7 +61,7 @@ fn acquire_global_full_rejects_when_semaphore_exhausted() {
 #[test]
 fn permit_drop_decrements_in_flight_metric() {
     // Dropping a permit lowers the in-flight gauge and frees its slot in a
-    // strictly-bounded global semaphore.
+    // strictly-bounded work pool.
     let metrics = Arc::new(Metrics::new());
     let limiter = ConnectionLimiter::new(&security(2), Arc::clone(&metrics));
     let p1 = limiter.acquire_inner(Some(ip(10, 0, 0, 1))).unwrap();
@@ -78,7 +78,7 @@ fn permit_drop_decrements_in_flight_metric() {
 
 #[test]
 fn connection_limiter_disabled_global_skips_semaphore() {
-    // max_concurrent_handlers=0 disables the global cap. Drop-test verifies
+    // max_concurrent_handlers=0 disables both pools. Drop-test verifies
     // all permits live until the explicit drop at the end.
     let metrics = Arc::new(Metrics::new());
     let limiter = ConnectionLimiter::new(&security(0), Arc::clone(&metrics));
@@ -87,7 +87,7 @@ fn connection_limiter_disabled_global_skips_semaphore() {
         let octet = u8::try_from(i % 200).unwrap_or(0);
         let p = limiter
             .acquire_inner(Some(ip(10, 0, 0, octet)))
-            .expect("disabled global cap must accept all acquires");
+            .expect("disabled cap must accept all acquires");
         held.push(p);
     }
     assert_eq!(held.len(), 256);
@@ -191,10 +191,239 @@ async fn rejection_counter_global_visible_in_scrape_after_reload() {
     let _p = limiter.acquire_inner(Some(ip(10, 0, 0, 1))).unwrap();
     let _err = limiter
         .acquire_inner(Some(ip(10, 0, 0, 2)))
-        .expect_err("global cap exhausted");
+        .expect_err("work pool exhausted");
     let text = metrics.encode().unwrap();
     assert!(
         text.contains("decdn_dispatch_rejected_global_total 1"),
         "global reject must increment its counter; got:\n{text}"
+    );
+}
+
+// --- Permit::park / Permit::wake (#2541) ----------------------------------
+
+/// A parked connection gives back its work slot: at cap 1, a second
+/// connection is admitted while the first waits idle.
+#[test]
+fn parked_connection_frees_its_work_slot() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut idle = limiter.acquire_inner(None).expect("first");
+    idle.park(&limiter).expect("idle pool has room");
+    assert!(idle.is_parked());
+    assert_eq!(metrics.dispatch_in_flight_value(), 0);
+    assert_eq!(metrics.dispatch_parked_value(), 1);
+
+    let _work = limiter
+        .acquire_inner(None)
+        .expect("the parked connection holds no work slot");
+    assert_eq!(metrics.dispatch_in_flight_value(), 1);
+}
+
+/// A refused park keeps the work permit, so the connection never holds
+/// neither slot.
+#[test]
+fn park_refused_keeps_work_permit() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut first = limiter.acquire_inner(None).unwrap();
+    first.park(&limiter).unwrap();
+    let mut second = limiter.acquire_inner(None).unwrap();
+
+    assert_eq!(second.park(&limiter), Err(RejectReason::IdleFull));
+    assert!(!second.is_parked());
+    assert_eq!(metrics.dispatch_in_flight_value(), 1);
+    assert_eq!(metrics.dispatch_parked_value(), 1);
+    assert!(
+        limiter.acquire_inner(None).is_err(),
+        "the refused parker still holds the only work slot"
+    );
+    let text = metrics.encode().unwrap();
+    assert!(
+        text.contains("decdn_dispatch_park_refused_total 1"),
+        "{text}"
+    );
+}
+
+/// A refused wake keeps the idle permit; once a work slot frees, the wake
+/// succeeds and gives the idle slot back.
+#[test]
+fn wake_refused_keeps_idle_permit() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut parked = limiter.acquire_inner(None).unwrap();
+    parked.park(&limiter).unwrap();
+    let worker = limiter.acquire_inner(None).unwrap();
+
+    assert_eq!(parked.wake(&limiter), Err(RejectReason::GlobalFull));
+    assert!(parked.is_parked());
+    assert_eq!(metrics.dispatch_parked_value(), 1);
+    let text = metrics.encode().unwrap();
+    assert!(
+        text.contains("decdn_dispatch_wake_refused_total 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("decdn_dispatch_rejected_global_total 0"),
+        "a refused wake is not a refused connection: {text}"
+    );
+
+    drop(worker);
+    parked.wake(&limiter).expect("work slot free");
+    assert!(!parked.is_parked());
+    assert_eq!(metrics.dispatch_in_flight_value(), 1);
+    assert_eq!(metrics.dispatch_parked_value(), 0);
+
+    // The woken permit gave its idle slot back: it can park again.
+    parked
+        .park(&limiter)
+        .expect("idle slot released by the wake");
+}
+
+/// Park and wake are no-ops in the state they ask for.
+#[test]
+fn park_and_wake_are_idempotent() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut p = limiter.acquire_inner(None).unwrap();
+    p.wake(&limiter).expect("already working");
+    p.park(&limiter).unwrap();
+    p.park(&limiter).expect("already parked");
+    assert_eq!(metrics.dispatch_parked_value(), 1);
+    assert_eq!(metrics.dispatch_in_flight_value(), 0);
+}
+
+/// Dropping a parked permit lowers the parked gauge, not the in-flight one.
+#[test]
+fn drop_of_parked_permit_decrements_parked_gauge() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(2), Arc::clone(&metrics));
+    let working = limiter.acquire_inner(None).unwrap();
+    let mut parked = limiter.acquire_inner(None).unwrap();
+    parked.park(&limiter).unwrap();
+    drop(parked);
+    assert_eq!(metrics.dispatch_parked_value(), 0);
+    assert_eq!(metrics.dispatch_in_flight_value(), 1);
+    drop(working);
+    assert_eq!(metrics.dispatch_in_flight_value(), 0);
+}
+
+/// A connection counts once by arrival path, however often it parks and
+/// wakes.
+#[test]
+fn park_wake_do_not_count_inbound_connections() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(2), Arc::clone(&metrics));
+    let mut p = limiter.acquire_inner(None).unwrap();
+    for _ in 0..3 {
+        p.park(&limiter).unwrap();
+        p.wake(&limiter).unwrap();
+    }
+    let text = metrics.encode().unwrap();
+    assert!(
+        text.contains("decdn_inbound_connections_relayed_total 1"),
+        "{text}"
+    );
+}
+
+/// With the cap disabled, park and wake always succeed and still move the
+/// gauges.
+#[test]
+fn disabled_cap_parks_and_wakes_freely() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(0), Arc::clone(&metrics));
+    let mut held: Vec<_> = (0..16)
+        .map(|_| limiter.acquire_inner(None).unwrap())
+        .collect();
+    for p in &mut held {
+        p.park(&limiter).unwrap();
+    }
+    assert_eq!(metrics.dispatch_parked_value(), 16);
+    for p in &mut held {
+        p.wake(&limiter).unwrap();
+    }
+    assert_eq!(metrics.dispatch_in_flight_value(), 16);
+    assert_eq!(metrics.dispatch_parked_value(), 0);
+}
+
+/// Live connections never exceed twice the cap: `cap` working and `cap`
+/// parked. Past that, a new connection and a new park are both refused.
+#[test]
+fn live_connections_bounded_by_twice_cap() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(2), Arc::clone(&metrics));
+    let mut parked: Vec<_> = (0..2)
+        .map(|_| limiter.acquire_inner(None).unwrap())
+        .collect();
+    for p in &mut parked {
+        p.park(&limiter).unwrap();
+    }
+    let mut working: Vec<_> = (0..2)
+        .map(|_| limiter.acquire_inner(None).unwrap())
+        .collect();
+    assert!(limiter.acquire_inner(None).is_err());
+    for p in &mut working {
+        assert_eq!(p.park(&limiter), Err(RejectReason::IdleFull));
+    }
+    assert_eq!(metrics.dispatch_in_flight_value(), 2);
+    assert_eq!(metrics.dispatch_parked_value(), 2);
+}
+
+/// A reload that changes the cap swaps both pools. A permit parked before
+/// the reload wakes into the new work pool, and its old idle slot releases
+/// into the old pool.
+#[test]
+fn reload_with_a_new_cap_swaps_both_pools() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut parked = limiter.acquire_inner(None).unwrap();
+    parked.park(&limiter).unwrap();
+
+    limiter.reload(&security(2));
+
+    // The new idle pool is empty: two fresh connections park even though
+    // the old one still holds an old idle slot.
+    let mut fresh: Vec<_> = (0..2)
+        .map(|_| limiter.acquire_inner(None).unwrap())
+        .collect();
+    for p in &mut fresh {
+        p.park(&limiter).expect("new idle pool");
+    }
+    parked
+        .wake(&limiter)
+        .expect("new work pool has a free slot");
+    assert_eq!(metrics.dispatch_in_flight_value(), 1);
+    assert_eq!(metrics.dispatch_parked_value(), 2);
+    let _second = limiter.acquire_inner(None).expect("second new work slot");
+    assert!(
+        limiter.acquire_inner(None).is_err(),
+        "the woken permit holds a new work slot"
+    );
+}
+
+/// A reload that keeps the cap keeps the pools, so held slots keep counting:
+/// a reload of another config section never lets live connections grow past
+/// twice the cap.
+#[test]
+fn reload_with_the_same_cap_keeps_the_pools() {
+    let metrics = Arc::new(Metrics::new());
+    let limiter = ConnectionLimiter::new(&security(1), Arc::clone(&metrics));
+    let mut parked = limiter.acquire_inner(None).unwrap();
+    parked.park(&limiter).unwrap();
+    let working = limiter.acquire_inner(None).unwrap();
+
+    limiter.reload(&security(1));
+
+    assert!(
+        limiter.acquire_inner(None).is_err(),
+        "the work slot held before the reload still counts"
+    );
+    let mut fresh = {
+        drop(working);
+        limiter.acquire_inner(None).unwrap()
+    };
+    assert_eq!(
+        fresh.park(&limiter),
+        Err(RejectReason::IdleFull),
+        "the idle slot held before the reload still counts"
     );
 }

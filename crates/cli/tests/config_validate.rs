@@ -740,7 +740,7 @@ fn summary_renders_resolve_notices_under_the_field_list() -> anyhow::Result<()> 
         ConfigNotice {
             level: ConfigNoticeLevel::Info,
             field: "security.max_concurrent_handlers".to_string(),
-            message: "0: global concurrency cap disabled".to_string(),
+            message: "0: dispatch concurrency caps disabled".to_string(),
         },
     ];
     let out = render_with_notices(None, &cfg, &notices)?;
@@ -754,7 +754,7 @@ fn summary_renders_resolve_notices_under_the_field_list() -> anyhow::Result<()> 
     );
     anyhow::ensure!(
         out.contains(
-            "- info: security.max_concurrent_handlers: 0: global concurrency cap disabled"
+            "- info: security.max_concurrent_handlers: 0: dispatch concurrency caps disabled"
         ),
         "{out}"
     );

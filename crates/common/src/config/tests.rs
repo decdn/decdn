@@ -6610,7 +6610,7 @@ fn resolve_security_populates_defaults_when_absent() {
 #[test]
 fn resolve_security_accepts_zero_max_concurrent_handlers_as_disabled() {
     let s = sec_with(|s| s.max_concurrent_handlers = Some(0));
-    let resolved = resolve_security(Some(&s)).expect("0 disables the global cap");
+    let resolved = resolve_security(Some(&s)).expect("0 disables the dispatch caps");
     assert_eq!(resolved.max_concurrent_handlers, 0);
 }
 

@@ -123,7 +123,7 @@ An unpaid stream holds no pin, no load-shed slot and no chain read. Capacity evi
 An unpaid stream dies within seconds. Two time bounds apply:
 
 - **First voucher.** A node waits for the first voucher of an unpaid stream for a fixed `FIRST_VOUCHER_TIMEOUT` (2 s) from the answer. Traffic on other streams of the connection does not extend this wait. A requester that takes the answer pays about one round trip after it. After the deadline, the stream ends. The proof wait of a paid stream is separate: `VOUCHER_READ_TIMEOUT` (10 s) with no transport progress (#2230).
-- **Connection.** A connection that has never carried a voucher closes `UNPAID_IDLE_TIMEOUT` (3 s) after its last stream ends ([§ Connection lifetime](#connection-lifetime)). A connection that has carried a voucher keeps the idle close of `APP_IDLE_TIMEOUT` (30 s).
+- **Connection.** A connection on which no voucher or preimage reveal has credited the lane closes `UNPAID_IDLE_TIMEOUT` (3 s) after its last stream ends ([§ Connection lifetime](#connection-lifetime)). A proof that the node rejects does not count. A proof that credits no bytes does not count. A connection with a crediting proof keeps the idle close of `APP_IDLE_TIMEOUT` (30 s).
 
 The node has no count of unpaid streams. The per-connection stream cap ([§ Concurrent stream limits](#concurrent-stream-limits)) and the request rate limit ([§ Request rate limiting](#request-rate-limiting)) bound the unpaid streams of one peer. A client keeps no count of its unpaid streams on a node.
 
@@ -389,7 +389,8 @@ Implementation constraint: the payer must have a single voucher-signing and chai
 #### Connection lifetime
 
 - Connections remain open while any stream is active (on-chain pool closure does not affect connection lifetime).
-- **Idle timeout:** 30 seconds after the last stream closes and no unacknowledged vouchers remain in flight. A connection that has never carried a voucher closes 3 seconds after its last stream closes ([§ Unpaid streams](#unpaid-streams)). Endpoints SHOULD send periodic QUIC PING frames when otherwise idle, with a default interval of 10 seconds (below the idle timeout) to prevent NAT middleboxes from dropping the mapping.
+- **Idle timeout:** 30 seconds after the last stream closes and no unacknowledged vouchers remain in flight. A connection on which no proof has credited the lane closes 3 seconds after its last stream closes ([§ Unpaid streams](#unpaid-streams)). Endpoints SHOULD send periodic QUIC PING frames when otherwise idle, with a default interval of 10 seconds (below the idle timeout) to prevent NAT middleboxes from dropping the mapping.
+- **Idle pool:** A connection with a crediting proof and no active stream waits in the node's idle pool. It holds an idle slot, not a work slot. Thus warm connections do not refuse new clients ([ADR 013 § Wire Framing](013-schema-evolution.md#wire-framing)). When the idle pool is full, the connection keeps its work slot. It closes 3 seconds after its last stream closes, with the reason `idle-full`. If a stream arrives first, the node serves it and tries the idle pool again when the stream ends. When a stream arrives on an idle connection and the work pool is full, the node closes the connection with `RATE_LIMITED` and the reason `global-full`.
 
 ### Error Handling and Retry Semantics
 
