@@ -329,12 +329,11 @@ async fn reload_errors_when_log_level_mutex_poisoned() {
     assert!(format!("{err:#}").contains("log-level mutex poisoned"));
 }
 
-/// The `reload_lock` only serialises concurrent reloads; it guards no
-/// data, so a poisoned lock (a prior panic-mid-reload) must not wedge
-/// future reloads. A reload after poisoning still recovers the guard
-/// and applies the file — the setter fires.
+/// A reload waits for the one in progress: the `reload_lock` covers the
+/// whole reload, origin `prepare` included, so a second reload starts only
+/// once the first has swapped.
 #[tokio::test]
-async fn reload_recovers_from_poisoned_reload_lock() {
+async fn reload_waits_for_the_reload_in_progress() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_config(dir.path(), "[observability]\nlog_level = \"debug\"\n");
 
@@ -354,18 +353,19 @@ async fn reload_recovers_from_poisoned_reload_lock() {
         setter,
     );
 
-    // Poison the reload lock on a thread that panics while holding it.
+    // Hold the lock as a reload in progress would.
     let st = Arc::new(state);
-    let st_for_thread = Arc::clone(&st);
-    let join = std::thread::spawn(move || {
-        let _guard = st_for_thread.reload_lock.lock().unwrap();
-        panic!("intentional panic to poison reload lock");
-    });
-    let _ = join.join();
-    assert!(st.reload_lock.is_poisoned());
+    let in_progress = st.reload_lock.lock().await;
+    let waiting = {
+        let st = Arc::clone(&st);
+        tokio::spawn(async move { st.reload(&path).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished(), "the second reload waits");
+    assert_eq!(*captured.lock().unwrap(), None, "and applies nothing yet");
 
-    // Reload still succeeds — the poisoned lock is recovered in place.
-    st.reload(&path).await.expect("reload recovers from poison");
+    drop(in_progress);
+    waiting.await.unwrap().expect("the waiting reload runs");
     assert_eq!(captured.lock().unwrap().as_ref(), Some(&LogLevel::Debug));
 }
 
@@ -1416,4 +1416,189 @@ fn resolve_network_for_notice_names_each_key_redacted() {
         "{rendered}"
     );
     assert!(!rendered.contains("hunter2"), "{rendered}");
+}
+
+// ----- cache.origins hot-reload (#3039) -----
+
+/// Seed `dir` as a filesystem origin root holding one blob derived from
+/// `seed`: its `.meta` and its data at `blob.bin`.
+fn seed_origin_root(dir: &Path, seed: u8) -> decdn_cache::test_util::MetaObject {
+    let data: Vec<u8> = (0..70_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap() ^ seed)
+        .collect();
+    let object = decdn_cache::test_util::meta_object(&data, &["blob.bin"]).unwrap();
+    let meta = dir.join(&object.key);
+    std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+    std::fs::write(&meta, &object.bytes).unwrap();
+    std::fs::write(dir.join("blob.bin"), &data).unwrap();
+    object
+}
+
+/// A filesystem origin entry over `path` serving namespace 1.
+fn fs_origin_entry(path: &Path) -> decdn_common::config::ResolvedOriginEntry {
+    decdn_common::config::ResolvedOriginEntry {
+        backend: decdn_common::config::ResolvedOrigin::Fs {
+            path: path.to_path_buf(),
+        },
+        namespaces: vec![alloy::primitives::U256::from(1u64)],
+    }
+}
+
+/// A `[[cache.origins]]` file body with one filesystem entry per path, each
+/// serving namespace 1.
+fn origins_toml(paths: &[&Path]) -> String {
+    use std::fmt::Write as _;
+
+    let mut body = String::new();
+    for path in paths {
+        let _ = write!(
+            body,
+            "[[cache.origins]]\nkind = \"fs\"\npath = \"{}\"\nnamespaces = [1]\n",
+            path.display()
+        );
+    }
+    body
+}
+
+/// A reload state with an engine attached over `entries`, as the runtime
+/// brings them up: each backend built once, the engine opened over them,
+/// and the list seeded with `attach_origins`.
+async fn origins_state(
+    entries: Vec<decdn_common::config::ResolvedOriginEntry>,
+) -> (
+    RuntimeReloadState,
+    decdn_cache::CacheEngine,
+    tempfile::TempDir,
+) {
+    let initial = seed_resolved(10, LogLevel::Info);
+    let state = denylist_state(&initial);
+    let mut built = Vec::new();
+    for entry in entries {
+        let backend = crate::runtime::build_origin(&entry.backend, decdn_cache::DEFAULT_USER_AGENT)
+            .await
+            .unwrap();
+        built.push(BuiltOrigin { entry, backend });
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = decdn_cache::CacheEngine::open(
+        tmp.path(),
+        built.iter().map(BuiltOrigin::root).collect(),
+        16,
+    )
+    .await
+    .unwrap();
+    state.attach_cache(Some(engine.clone()));
+    state.attach_origins(built);
+    (state, engine, tmp)
+}
+
+/// The backends the reload state holds as running, in order.
+fn running_backends(state: &RuntimeReloadState) -> Vec<Arc<dyn decdn_cache::Origin>> {
+    state
+        .origins
+        .current
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|built| Arc::clone(&built.backend))
+        .collect()
+}
+
+/// A reload that adds an origin store makes the engine serve a hash only the
+/// new store holds, with no restart.
+#[tokio::test]
+async fn reload_adds_an_origin_the_engine_serves_from() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let object = seed_origin_root(b.path(), 3);
+    let (state, engine, _tmp) = origins_state(vec![fs_origin_entry(a.path())]).await;
+    let any = decdn_cache::origin::ANY_NAMESPACE;
+    assert_eq!(
+        engine.origin_presence(object.hash, any).await,
+        decdn_cache::OriginPresence::Absent
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), &origins_toml(&[a.path(), b.path()]));
+    state.reload(&path).await.expect("reload succeeds");
+
+    assert_eq!(
+        engine.origin_presence(object.hash, any).await,
+        decdn_cache::OriginPresence::Present(object.size)
+    );
+    assert_eq!(running_backends(&state).len(), 2);
+}
+
+/// A new origin whose backend fails to build aborts the whole reload: the
+/// previous origin list stands, every other section keeps its previous
+/// value, and the error names the entry.
+#[tokio::test]
+async fn reload_with_an_origin_that_fails_to_build_keeps_everything() {
+    let a = tempfile::tempdir().unwrap();
+    let object = seed_origin_root(a.path(), 4);
+    let (state, engine, _tmp) = origins_state(vec![fs_origin_entry(a.path())]).await;
+    let before = running_backends(&state);
+    let missing = a.path().join("no-such-store");
+
+    let h = make_hex_hash(9);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(
+        dir.path(),
+        &format!(
+            "[content]\ndenied_hashes = [\"{h}\"]\n{}",
+            origins_toml(&[a.path(), &missing])
+        ),
+    );
+    let err = state.reload(&path).await.expect_err("the reload aborts");
+    assert!(
+        format!("{err:#}").contains("cache.origins[1]"),
+        "the error names the entry: {err:#}"
+    );
+
+    let after = running_backends(&state);
+    assert_eq!(after.len(), 1, "the previous list stands");
+    assert!(Arc::ptr_eq(before.first().unwrap(), after.first().unwrap()));
+    assert!(
+        !engine.is_denied(decdn_cache::Hash::from_str(&h).unwrap()),
+        "the denylist keeps its previous value"
+    );
+    assert_eq!(
+        engine
+            .origin_presence(object.hash, decdn_cache::origin::ANY_NAMESPACE)
+            .await,
+        decdn_cache::OriginPresence::Present(object.size),
+        "the engine still serves the previous origin"
+    );
+}
+
+/// A reload whose origin list equals the running one reuses each running
+/// backend rather than building it again.
+#[tokio::test]
+async fn reload_with_an_unchanged_origin_list_reuses_the_backend() {
+    let a = tempfile::tempdir().unwrap();
+    let (state, _engine, _tmp) = origins_state(vec![fs_origin_entry(a.path())]).await;
+    let before = running_backends(&state);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), &origins_toml(&[a.path()]));
+    state.reload(&path).await.expect("reload succeeds");
+
+    let after = running_backends(&state);
+    assert_eq!(after.len(), 1);
+    assert!(
+        Arc::ptr_eq(before.first().unwrap(), after.first().unwrap()),
+        "the running backend is reused"
+    );
+}
+
+/// `[cache.origin]` and `[[cache.origins]]` are hot-reloadable, so a file
+/// that sets only them draws no restart notice.
+#[test]
+fn origins_are_not_restart_required() {
+    use decdn_common::config::types::CacheConfig;
+
+    let file: FileConfig = toml::from_str(&origins_toml(&[Path::new("/srv/dist")])).unwrap();
+    let cache = file.cache.unwrap_or_default();
+    assert!(!cache_has_restart_required_field(&cache));
+    assert!(!cache_has_restart_required_field(&CacheConfig::default()));
 }

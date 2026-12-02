@@ -3,6 +3,11 @@
 //! Reloadable fields (applied in place; no restart required):
 //!   - `observability.log_level`
 //!   - `cache.pinned_hashes`
+//!   - `cache.origins` (and the singular `cache.origin`) — the new list
+//!     applies to misses that start after the reload; a fill in progress
+//!     keeps the origin it opened on. An entry equal to a running one keeps
+//!     its backend, circuit breaker and memoised headers. A backend that
+//!     fails to build aborts the reload.
 //!   - all of `security.*` — the live `ConnectionLimiter` swaps its
 //!     `Arc<Semaphore>` wholesale on reload (already-held permits drain
 //!     into the previous semaphore on drop; new acquires hit the new
@@ -36,7 +41,9 @@
 //! ## Section trait
 //!
 //! Each reloadable knob is a `ReloadableSection` impl. The trait
-//! drives a fixed three-phase iteration in [`RuntimeReloadState::reload`]:
+//! drives a fixed three-phase iteration in [`RuntimeReloadState::reload`].
+//! Before it, the origin section's `prepare` builds the backends of new
+//! origin entries, the one step that awaits; its outcome waits for phase 1.
 //!
 //! 1. **Resolve every section.** A single [`ConfigDiagnostics`] is threaded
 //!    through every section's `resolve`, so an operator who broke
@@ -55,8 +62,8 @@
 //!    boundary: commits already applied stay applied; a later failure
 //!    aborts the rest. The trait makes this boundary explicit.
 //! 3. **Run every `infallible_swap`.** Atomic stores, `ArcSwap` swaps,
-//!    `ConnectionLimiter::reload`, and the per-section "applied"
-//!    tracing event live here. None can fail.
+//!    `ConnectionLimiter::reload`, the engine's origin swap, and the
+//!    per-section "applied" tracing event live here. None can fail.
 //!
 //! The buffer cell is emptied at the start of every `reload()`, filled
 //! by `resolve`, read by `fallible_commit`, and drained by
@@ -67,6 +74,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use super::BuiltOrigin;
 use crate::dispatch::ConnectionLimiter;
 use anyhow::Context;
 use decdn_common::cli::common::{LogFormat, LogLevel};
@@ -75,7 +83,7 @@ use decdn_common::config::{
     ConfigDiagnostics, ConfigNotice, ConfigNoticeLevel, FileConfig, ResolvedLoadShed,
     ResolvedNetwork, ResolvedObservability, ResolvedSecurity, load_file_config,
     parse_pinned_hashes, resolve_load_shed_into, resolve_network_into, resolve_observability_into,
-    resolve_security_into, validate_port_layout_into,
+    resolve_origins_into, resolve_security_into, validate_port_layout_into,
 };
 
 /// Read-only snapshot of the reloadable fields, returned by
@@ -444,8 +452,9 @@ fn observability_restart_required_changes(
 
 // ----- pinned_hashes ------------------------------------------------------
 
-/// Reloadable `cache.pinned_hashes`. The rest of `cache.*`
-/// (`cache_dir`, sizes, origin) is not hot-reloadable.
+/// Reloadable `cache.pinned_hashes`. The origin list has a section of its
+/// own ([`OriginsSection`]); the rest of `cache.*` (`cache_dir`, sizes, the
+/// origin retry, breaker and probe knobs) is not hot-reloadable.
 struct PinnedHashesSection {
     /// Optional handle to the live cache engine. `None` in unit tests
     /// that exercise reload semantics without a real engine; populated
@@ -525,6 +534,159 @@ impl ReloadableSection for PinnedHashesSection {
             pinned_removed = pin_diff.map(|d| d.removed),
             pinned_skipped_no_cache_attached,
             cache_attached = pin_diff.is_some(),
+            "config reload section applied"
+        );
+    }
+}
+
+// ----- cache.origins ------------------------------------------------------
+
+/// Reloadable `[[cache.origins]]` (and the singular `[cache.origin]`).
+///
+/// Building a backend can await (an S3 client, a filesystem root check), so
+/// this section has a step the others lack: [`RuntimeReloadState::reload`]
+/// runs [`Self::prepare`] before the three phases. `prepare` resolves the
+/// list and builds a backend for each entry that no running entry equals;
+/// an equal entry reuses the running backend. `resolve` then reports the
+/// list's problems, or the build failure `prepare` stashed, into the shared
+/// bag, so either aborts the whole reload. `infallible_swap` hands the list
+/// to [`decdn_cache::CacheEngine::set_origins`], which keeps the breaker and
+/// memoised headers of each reused backend.
+struct OriginsSection {
+    /// Live cache engine. Same lifecycle as [`PinnedHashesSection::engine`].
+    engine: std::sync::Mutex<Option<decdn_cache::CacheEngine>>,
+    /// The entries the engine serves, each with its backend. Seeded at
+    /// bring-up by [`RuntimeReloadState::attach_origins`], replaced by each
+    /// applied reload.
+    current: std::sync::Mutex<Vec<BuiltOrigin>>,
+    /// `cache.user_agent` at boot. Restart-required, so every backend this
+    /// section builds sends the boot value.
+    user_agent: String,
+    /// What `prepare` produced for this reload: the list with its backends,
+    /// or the first build failure. `None` when no engine is attached or the
+    /// list does not resolve.
+    prepared: std::sync::Mutex<Option<anyhow::Result<Vec<BuiltOrigin>>>>,
+    /// The list `infallible_swap` applies. `None` when no engine is
+    /// attached.
+    buf: std::sync::Mutex<Option<Vec<BuiltOrigin>>>,
+}
+
+impl OriginsSection {
+    /// Resolve the file's origin list and build the backend of every entry
+    /// that no running entry equals, reusing the running backend of each
+    /// equal one. Each running backend is reused by at most one entry. The
+    /// outcome waits in `prepared` for `resolve`. Does nothing when no
+    /// engine is attached or the list does not resolve: `resolve` reports
+    /// the list's problems itself.
+    async fn prepare(&self, file: &FileConfig) {
+        if let Ok(mut g) = self.prepared.lock() {
+            *g = None;
+        }
+        let attached = self.engine.lock().is_ok_and(|g| g.is_some());
+        if !attached {
+            return;
+        }
+        let mut scratch = ConfigDiagnostics::new();
+        let entries = resolve_origins_into(file.cache.as_ref(), &mut scratch);
+        if scratch.problem_count() > 0 {
+            return;
+        }
+        let running: Vec<BuiltOrigin> = self.current.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut unused: Vec<Option<BuiltOrigin>> = running.into_iter().map(Some).collect();
+        let mut built = Vec::with_capacity(entries.len());
+        let mut outcome = Ok(());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let reused = unused
+                .iter_mut()
+                .find(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|running| running.entry.backend == entry.backend)
+                })
+                .and_then(Option::take);
+            let backend = if let Some(running) = reused {
+                running.backend
+            } else {
+                match super::build_origin(&entry.backend, &self.user_agent)
+                    .await
+                    .with_context(|| format!("cache.origins[{idx}]"))
+                {
+                    Ok(backend) => backend,
+                    Err(err) => {
+                        outcome = Err(err);
+                        break;
+                    }
+                }
+            };
+            built.push(BuiltOrigin { entry, backend });
+        }
+        if let Ok(mut g) = self.prepared.lock() {
+            *g = Some(outcome.map(|()| built));
+        }
+    }
+}
+
+impl ReloadableSection for OriginsSection {
+    fn name(&self) -> &'static str {
+        "cache.origins"
+    }
+    fn clear_buffer(&self) {
+        if let Ok(mut g) = self.buf.lock() {
+            *g = None;
+        }
+    }
+    fn resolve(&self, file: &FileConfig, bag: &mut ConfigDiagnostics) {
+        // Startup's validation, into the shared bag: a list that does not
+        // resolve aborts the reload.
+        let _entries = resolve_origins_into(file.cache.as_ref(), bag);
+        let prepared = self.prepared.lock().ok().and_then(|mut g| g.take());
+        let list = match prepared {
+            Some(Ok(list)) => Some(list),
+            Some(Err(err)) => {
+                let _ = bag.try_with::<()>("cache.origins", Err(err));
+                None
+            }
+            None => None,
+        };
+        if let Ok(mut g) = self.buf.lock() {
+            *g = list;
+        }
+    }
+    fn infallible_swap(&self) {
+        let list = drain_or_log(&self.buf, self.name());
+        let Ok(engine) = self.engine.lock().map(|g| g.clone()) else {
+            tracing::error!(
+                section = self.name(),
+                "cache engine mutex poisoned in infallible_swap; origin swap skipped"
+            );
+            return;
+        };
+        let (Some(engine), Some(list)) = (engine, list) else {
+            tracing::info!(
+                section = self.name(),
+                origins_skipped_no_cache_attached = true,
+                "config reload section applied"
+            );
+            return;
+        };
+        let swap = engine.set_origins(list.iter().map(BuiltOrigin::root).collect());
+        let origins = list.len();
+        match self.current.lock() {
+            Ok(mut g) => *g = list,
+            Err(poisoned) => *poisoned.into_inner() = list,
+        }
+        if swap.added > 0 || swap.removed > 0 {
+            // Refresh the origin-held index so the hashes an added root
+            // holds are announced, and a removed root's are not, on this
+            // reload rather than at the next periodic rescan (#1130).
+            // Detached so `infallible_swap` stays synchronous.
+            tokio::spawn(async move { engine.rescan_origins().await });
+        }
+        tracing::info!(
+            section = self.name(),
+            origins,
+            origins_kept = swap.kept,
+            origins_added = swap.added,
+            origins_removed = swap.removed,
             "config reload section applied"
         );
     }
@@ -745,23 +907,24 @@ impl ReloadableSection for LoadShedSection {
 pub struct RuntimeReloadState {
     log_level: Arc<LogLevelSection>,
     pinned: Arc<PinnedHashesSection>,
+    origins: Arc<OriginsSection>,
     security: Arc<SecuritySection>,
     content: Arc<ContentSection>,
     load_shed: Arc<LoadShedSection>,
     /// Iteration order for the three-phase reload: `log_level`,
-    /// `pinned_hashes`, `security`, `content`, then `load_shed`. The order
-    /// matters for reproducibility (operator-visible tracing event order)
-    /// and for the rollback-boundary contract documented on the trait —
-    /// moving `log_level` earlier or later would change which pre-`log_level`
-    /// commits survive a setter failure.
+    /// `pinned_hashes`, `cache.origins`, `security`, `content`, then
+    /// `load_shed`. The order matters for reproducibility (operator-visible
+    /// tracing event order) and for the rollback-boundary contract documented
+    /// on the trait — moving `log_level` earlier or later would change which
+    /// pre-`log_level` commits survive a setter failure.
     sections: Vec<Arc<dyn ReloadableSection>>,
     /// Serialises concurrent reloads. A SIGHUP racing an `admin_v1_reload`
-    /// (both call [`Self::reload`]) waits here so the two-phase commit of
-    /// one reload never interleaves with another's. Guards no data — the
-    /// per-section buffer cells own the in-flight state — so a poisoned
-    /// lock is recovered in place rather than surfaced: a prior
-    /// panic-mid-reload must not wedge every future reload.
-    reload_lock: std::sync::Mutex<()>,
+    /// (both call [`Self::reload`]) waits here, so one reload's origin
+    /// `prepare`, its three phases and its swaps never interleave with
+    /// another's. An async lock, because the origin `prepare` awaits while
+    /// it holds it. Guards no data — the per-section buffer cells own the
+    /// in-flight state.
+    reload_lock: tokio::sync::Mutex<()>,
     /// Counts failed reloads into `decdn_config_reload_failures_total`. Set
     /// once by [`Self::attach_metrics`]; a reload before that is not counted.
     metrics: std::sync::OnceLock<Arc<crate::metrics::Metrics>>,
@@ -817,6 +980,13 @@ impl RuntimeReloadState {
             buf: std::sync::Mutex::new(None),
             cache_size_mb: initial.cache.cache_size_mb,
         });
+        let origins = Arc::new(OriginsSection {
+            engine: std::sync::Mutex::new(None),
+            current: std::sync::Mutex::new(Vec::new()),
+            user_agent: initial.cache.user_agent.clone(),
+            prepared: std::sync::Mutex::new(None),
+            buf: std::sync::Mutex::new(None),
+        });
         let security = Arc::new(SecuritySection {
             limiter: std::sync::Mutex::new(None),
             buf: std::sync::Mutex::new(None),
@@ -830,14 +1000,15 @@ impl RuntimeReloadState {
             buf: std::sync::Mutex::new(None),
         });
         // Registration order sets the commit order: log_level,
-        // pinned_hashes, security, content, load_shed. The order matters
-        // for reproducibility (operator-visible tracing event order) and
-        // for the rollback-boundary contract documented on the trait —
-        // moving log_level later or earlier would change which
+        // pinned_hashes, cache.origins, security, content, load_shed. The
+        // order matters for reproducibility (operator-visible tracing event
+        // order) and for the rollback-boundary contract documented on the
+        // trait — moving log_level later or earlier would change which
         // pre-log_level commits survive a setter failure.
         let sections: Vec<Arc<dyn ReloadableSection>> = vec![
             Arc::clone(&log_level) as _,
             Arc::clone(&pinned) as _,
+            Arc::clone(&origins) as _,
             Arc::clone(&security) as _,
             Arc::clone(&content) as _,
             Arc::clone(&load_shed) as _,
@@ -845,11 +1016,12 @@ impl RuntimeReloadState {
         Self {
             log_level,
             pinned,
+            origins,
             security,
             content,
             load_shed,
             sections,
-            reload_lock: std::sync::Mutex::new(()),
+            reload_lock: tokio::sync::Mutex::new(()),
             metrics: std::sync::OnceLock::new(),
             network_cli,
             startup_network: initial.network.clone(),
@@ -877,7 +1049,24 @@ impl RuntimeReloadState {
     /// (non-reload-driven) live path.
     pub fn attach_cache(&self, engine: Option<decdn_cache::CacheEngine>) {
         attach_engine_to_section(&self.content.engine, engine.clone(), "content");
+        attach_engine_to_section(&self.origins.engine, engine.clone(), "cache.origins");
         attach_engine_to_section(&self.pinned.engine, engine, "pinned_hashes");
+    }
+
+    /// Seed the origin list the attached engine serves, each entry with the
+    /// backend built for it at bring-up. A reload compares its entries with
+    /// these and reuses the backend of each equal one. Call it with the list
+    /// the engine opened over, right after [`Self::attach_cache`].
+    pub(crate) fn attach_origins(&self, origins: Vec<BuiltOrigin>) {
+        match self.origins.current.lock() {
+            Ok(mut guard) => *guard = origins,
+            Err(poisoned) => {
+                tracing::error!(
+                    "runtime reload origins mutex poisoned during attach; recovering inner state"
+                );
+                *poisoned.into_inner() = origins;
+            }
+        }
     }
 
     /// Attach the live `ConnectionLimiter` after it's been built. Same
@@ -1089,7 +1278,11 @@ impl RuntimeReloadState {
     /// returned error so a malformed reload never propagates and stops
     /// the node.
     ///
-    /// Three phases, each driven over the registered `sections` in registration
+    /// The whole reload runs under one async lock, so a concurrent SIGHUP and
+    /// `admin_v1_reload` queue rather than interleave. It loads the file
+    /// once, then runs the origin section's `prepare`, which resolves the
+    /// origin list and builds each new backend (it awaits). Then three
+    /// phases, each driven over the registered `sections` in registration
     /// order:
     ///
     /// 1. **Resolve.** Each section re-derives its `Resolved` value from
@@ -1116,14 +1309,16 @@ impl RuntimeReloadState {
     ///
     /// A failed reload counts into `decdn_config_reload_failures_total` once
     /// [`Self::attach_metrics`] has run.
-    // `async` is preserved even though no body is currently `.await`ed:
-    // the runtime select loop awaits this future inside `tokio::select!`
-    // (see `runtime::run`), so the signature is part of the contract
-    // with the caller. A future revision adding `tokio::fs::read_to_string`
-    // for the config file would also need it.
-    #[allow(clippy::unused_async)]
     pub async fn reload(&self, path: &Path) -> anyhow::Result<()> {
-        let result = self.reload_sections(path);
+        // Serialise concurrent reloads before *any* shared-state mutation:
+        // two callers (a SIGHUP racing an `admin_v1_reload`) can run in true
+        // parallel on a multi-threaded runtime. The per-section buffer cells
+        // are filled by the origin `prepare` and phase 1 and drained in phase
+        // 3, so the guard covers prepare through swap — otherwise a second
+        // reload could overwrite the first's prepared or resolved buffers
+        // mid-flight and make it swap a mixed set.
+        let _reload_guard = self.reload_lock.lock().await;
+        let result = self.reload_file(path).await;
         if result.is_err()
             && let Some(metrics) = self.metrics.get()
         {
@@ -1132,10 +1327,9 @@ impl RuntimeReloadState {
         result
     }
 
-    /// The body of [`Self::reload`]: load, resolve, validate and commit every
-    /// section.
-    #[allow(clippy::cognitive_complexity)] // A few short phase loops; reads better as one unit than split apart.
-    fn reload_sections(&self, path: &Path) -> anyhow::Result<()> {
+    /// The body of [`Self::reload`]: load the file, prepare the origin list,
+    /// then resolve, validate and commit every section.
+    async fn reload_file(&self, path: &Path) -> anyhow::Result<()> {
         let file = match load_file_config(Some(path)) {
             Ok(f) => f,
             Err(err) => {
@@ -1143,46 +1337,25 @@ impl RuntimeReloadState {
                 return Err(err);
             }
         };
+        self.origins.prepare(&file).await;
+        self.reload_sections(&file)
+    }
 
+    /// Resolve, validate and commit every section from the loaded `file`.
+    /// Synchronous: the origin `prepare` has already done the awaiting.
+    #[allow(clippy::cognitive_complexity)] // A few short phase loops; reads better as one unit than split apart.
+    fn reload_sections(&self, file: &FileConfig) -> anyhow::Result<()> {
         // `[network]` is restart-required and reads only the file and
-        // immutable fields, so it resolves outside the reload lock and never
-        // touches the shared bag. A table the next restart rejects is a fact
-        // about the file, true whether or not this reload aborts below, so it
-        // warns before any gate.
-        let network = resolve_network_for_notice(&self.network_cli, &self.log_level.cli, &file);
+        // immutable fields, so it never touches the shared bag. A table the
+        // next restart rejects is a fact about the file, true whether or not
+        // this reload aborts below, so it warns before any gate.
+        let network = resolve_network_for_notice(&self.network_cli, &self.log_level.cli, file);
         if let Err(err) = &network {
             tracing::warn!(
                 error = %err,
                 "config reload: [network] is invalid; the next restart fails"
             );
         }
-
-        // Serialise concurrent reloads before *any* shared-state mutation.
-        // `reload()` has no `.await` points, so on a multi-threaded runtime
-        // two callers (a SIGHUP racing an `admin_v1_reload`) can execute in
-        // true parallel; the per-section buffer cells are cleared in phase 1
-        // and drained in phase 3, so the guard must cover clear+resolve
-        // through commit+swap — otherwise a second reload could clear/
-        // overwrite the first's freshly-resolved buffers mid-flight and make
-        // it swap a mixed set. Only the file load above (no shared state)
-        // stays outside. The lock guards no data itself, so a poisoned lock
-        // is recovered in place: a prior panic-mid-reload must not wedge
-        // every future reload. Recovery is logged loudly (this file's
-        // "recover-the-data, log-loudly, do-not-clear-poison" pattern — see
-        // `attach_engine_to_section` / `drain_or_log`): a poisoned
-        // `reload_lock` is the sole surviving evidence that a previous reload
-        // panicked mid-commit, and swallowing it silently would erase it.
-        let _reload_guard = match self.reload_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                tracing::error!(
-                    "runtime reload_lock poisoned by a prior panic-mid-reload; \
-                     recovering and proceeding (an earlier reload may have \
-                     partially applied before panicking)"
-                );
-                poisoned.into_inner()
-            }
-        };
 
         // Clear every section's buffer up-front so a panic-mid-reload
         // from a previous attempt can't leave stale `Resolved` data
@@ -1196,7 +1369,7 @@ impl RuntimeReloadState {
         // committed (the all-or-nothing contract).
         let mut bag = ConfigDiagnostics::new();
         for section in &self.sections {
-            section.resolve(&file, &mut bag);
+            section.resolve(file, &mut bag);
         }
         // Drain before `into_result` consumes the bag. Emitting waits until
         // every gate that can abort the reload has passed (below), because an
@@ -1248,7 +1421,7 @@ impl RuntimeReloadState {
         // value differs from startup. An invalid `[network]` warned before the
         // gates. `warn_restart_required_changes` reads the observability
         // buffer, so it runs before phase 3 drains it.
-        warn_restart_required_sections(&file);
+        warn_restart_required_sections(file);
         self.log_level.warn_restart_required_changes();
         if let Ok((reloaded, network_notices)) = &network {
             emit_config_notices(network_notices);
@@ -1371,7 +1544,7 @@ fn warn_restart_required_sections(file: &decdn_common::config::FileConfig) {
         .as_ref()
         .is_some_and(cache_has_restart_required_field)
     {
-        warn_ignored("cache.* (cache_dir, sizes, origin)");
+        warn_ignored("cache.* (cache_dir, sizes, origin retry, breaker and probe knobs)");
     }
     if file.payment.is_some() {
         // The whole `[payment]` section is restart-required. `rate_per_mb` is
@@ -1400,19 +1573,21 @@ fn warn_restart_required_sections(file: &decdn_common::config::FileConfig) {
 
 /// Whether the file's `[cache]` section sets any field that a restart is
 /// required to apply — i.e. anything other than the hot-reloadable
-/// `pinned_hashes` (#276). Destructured exhaustively so that adding a new
-/// `CacheConfig` field is a compile error here until it's classified
-/// reloadable-or-not, rather than silently escaping the restart notice.
+/// `pinned_hashes` (#276) and origin list (#3039). Destructured exhaustively
+/// so that adding a new `CacheConfig` field is a compile error here until
+/// it's classified reloadable-or-not, rather than silently escaping the
+/// restart notice.
 const fn cache_has_restart_required_field(c: &decdn_common::config::types::CacheConfig) -> bool {
     let decdn_common::config::types::CacheConfig {
-        pinned_hashes: _, // the only hot-reloadable cache field
+        // The hot-reloadable cache fields.
+        pinned_hashes: _,
+        origin: _,
+        origins: _,
         cache_dir,
         cache_size_mb,
         disk_headroom_mb,
         max_blob_size_mb,
         max_rate_per_mb,
-        origin,
-        origins,
         origin_retry,
         circuit_breaker,
         user_agent,
@@ -1446,8 +1621,6 @@ const fn cache_has_restart_required_field(c: &decdn_common::config::types::Cache
         || disk_headroom_mb.is_some()
         || max_blob_size_mb.is_some()
         || max_rate_per_mb.is_some()
-        || origin.is_some()
-        || origins.is_some()
         || origin_retry.is_some()
         || circuit_breaker.is_some()
         || user_agent.is_some()

@@ -614,12 +614,14 @@ async fn build_infra(
         .node_to_node_pull_through_enabled
         .then(crate::node_origin::NodeOrigin::new);
     let pull_through_origin = node_origin.clone().map(Arc::new);
-    let cache = build_cache(cfg, Arc::clone(&node_metrics)).await?;
-    // Attach the cache to the reload state so SIGHUP handlers can swap
-    // the pinned-hashes set atomically (#276). Done immediately after
-    // `build_cache` succeeds so a SIGHUP delivered during the rest of
-    // startup will still find a target.
+    let origins = build_origins(cfg).await?;
+    let cache = open_cache(cfg, Arc::clone(&node_metrics), &origins).await?;
+    // Attach the cache and its origins to the reload state so SIGHUP
+    // handlers can swap the pinned-hashes set (#276) and the origin list
+    // (#3039) in place. Done immediately after the engine opens so a SIGHUP
+    // delivered during the rest of startup will still find a target.
     reload_state.attach_cache(Some(cache.clone()));
+    reload_state.attach_origins(origins);
 
     // Admission/eviction policy selection (ADR 040) plus the ADR 041 estimator
     // decoupling (see `wire_cache_policies`).
@@ -3210,13 +3212,69 @@ fn wire_cache_policies(
     (eviction_policy, estimator)
 }
 
-/// Construct the cache engine from resolved config. The
-/// `[cache.origins]` array picks an ordered list of origin roots (HTTP,
-/// filesystem, or S3; #437, #284), each with the namespaces it serves,
-/// which the engine keys as big-endian 32-byte ids. The singular
-/// `[cache.origin]` TOML form is collapsed by the resolver into a
-/// single-element vec, so this function sees one canonical representation.
-/// An empty vec means no origin is configured; the engine then serves only
+/// One resolved origin entry and the backend built for it. The config reload
+/// keeps the running list of these, so an entry equal to a running one
+/// reuses its backend.
+#[derive(Debug, Clone)]
+pub(crate) struct BuiltOrigin {
+    /// The resolved entry: backend config and namespaces.
+    pub(crate) entry: ResolvedOriginEntry,
+    /// The backend built from `entry.backend`.
+    pub(crate) backend: Arc<dyn Origin>,
+}
+
+impl BuiltOrigin {
+    /// The engine's form of this entry: the backend and its namespaces as
+    /// big-endian 32-byte ids.
+    pub(crate) fn root(&self) -> OriginRoot {
+        OriginRoot {
+            origin: Arc::clone(&self.backend),
+            namespaces: self
+                .entry
+                .namespaces
+                .iter()
+                .map(alloy::primitives::U256::to_be_bytes::<32>)
+                .collect(),
+        }
+    }
+}
+
+/// Build the backend of one resolved origin (HTTP, filesystem or S3; #437,
+/// #284). HTTP requests carry `user_agent`.
+///
+/// HTTP and S3 origins capture the runtime they are built on and run every
+/// request send there, so their pooled connections outlive the pull-leg
+/// runtimes that call them. Callers run this on the node's main runtime.
+pub(crate) async fn build_origin(
+    resolved: &ResolvedOrigin,
+    user_agent: &str,
+) -> anyhow::Result<Arc<dyn Origin>> {
+    Ok(match resolved {
+        ResolvedOrigin::Http { url } => Arc::new(
+            HttpOrigin::new_with_user_agent(url.clone(), user_agent)
+                .context("failed to build HTTP origin client")?,
+        ),
+        ResolvedOrigin::Fs { path } => Arc::new(
+            FilesystemOrigin::new(path.clone())
+                .await
+                .context("failed to open filesystem origin")?,
+        ),
+        // S3-compatible origin (#437). Conversion from the resolved-config
+        // form to the cache-crate's runtime form happens here because
+        // `decdn-cache` deliberately doesn't depend on `decdn-common` (#578);
+        // `node` is the crate that sees both.
+        ResolvedOrigin::S3(s3_cfg) => Arc::new(
+            S3Origin::new(&s3_origin_config_from_resolved(s3_cfg))
+                .await
+                .context("failed to construct S3 origin client")?,
+        ),
+    })
+}
+
+/// Build the backend of every `[cache.origins]` entry, in order. The
+/// singular `[cache.origin]` TOML form is collapsed by the resolver into a
+/// single-element vec, so this sees one canonical representation. An empty
+/// vec means no origin is configured; the engine then serves only
 /// already-cached content.
 ///
 /// Init failure is fail-fast: if origin #i can't be constructed (bad
@@ -3224,53 +3282,44 @@ fn wire_cache_policies(
 /// context chain identifies which entry. Skip-and-warn would let a
 /// misconfigured fallback rot silently until the primary fails — the
 /// opposite of operator intent.
-///
-/// `node_metrics` provides the shared `Arc<CacheMetrics>` that the
-/// engine bumps on origin reads and retry exhaustions (#285).
+async fn build_origins(cfg: &ResolvedConfig) -> anyhow::Result<Vec<BuiltOrigin>> {
+    let mut built = Vec::with_capacity(cfg.cache.origins.len());
+    for (idx, entry) in cfg.cache.origins.iter().enumerate() {
+        let backend = build_origin(&entry.backend, &cfg.cache.user_agent)
+            .await
+            .with_context(|| format!("cache.origins[{idx}]"))?;
+        built.push(BuiltOrigin {
+            entry: entry.clone(),
+            backend,
+        });
+    }
+    Ok(built)
+}
+
+/// Construct the cache engine from resolved config, with the backend of
+/// every `[cache.origins]` entry built by [`build_origins`].
+#[cfg(test)]
 async fn build_cache(
     cfg: &ResolvedConfig,
     node_metrics: Arc<metrics::Metrics>,
 ) -> anyhow::Result<CacheEngine> {
-    // HTTP and S3 origins capture the runtime they are built on and run every
-    // request send there, so their pooled connections outlive the pull-leg
-    // runtimes that call them. This runs on the node's main runtime.
-    let mut origins: Vec<OriginRoot> = Vec::with_capacity(cfg.cache.origins.len());
-    for (idx, resolved) in cfg.cache.origins.iter().enumerate() {
-        let backend: Arc<dyn Origin> = match &resolved.backend {
-            ResolvedOrigin::Http { url } => Arc::new(
-                HttpOrigin::new_with_user_agent(url.clone(), &cfg.cache.user_agent).with_context(
-                    || format!("failed to build HTTP origin client for cache.origins[{idx}]"),
-                )?,
-            ),
-            ResolvedOrigin::Fs { path } => {
-                Arc::new(FilesystemOrigin::new(path.clone()).await.with_context(|| {
-                    format!("failed to open filesystem origin for cache.origins[{idx}]")
-                })?)
-            }
-            // S3-compatible origin (#437). Conversion from the resolved-
-            // config form to the cache-crate's runtime form happens here
-            // because `decdn-cache` deliberately doesn't depend on
-            // `decdn-common` (#578); `node` is the crate that sees both.
-            ResolvedOrigin::S3(s3_cfg) => Arc::new(
-                S3Origin::new(&s3_origin_config_from_resolved(s3_cfg))
-                    .await
-                    .with_context(|| {
-                        format!("failed to construct S3 origin client for cache.origins[{idx}]")
-                    })?,
-            ),
-        };
-        origins.push(OriginRoot {
-            origin: backend,
-            namespaces: resolved
-                .namespaces
-                .iter()
-                .map(alloy::primitives::U256::to_be_bytes::<32>)
-                .collect(),
-        });
-    }
+    let origins = build_origins(cfg).await?;
+    open_cache(cfg, node_metrics, &origins).await
+}
+
+/// Open the cache engine from resolved config over `origins`, each root
+/// serving the namespaces its entry lists, keyed as big-endian 32-byte ids.
+///
+/// `node_metrics` provides the shared `Arc<CacheMetrics>` that the
+/// engine bumps on origin reads and retry exhaustions (#285).
+async fn open_cache(
+    cfg: &ResolvedConfig,
+    node_metrics: Arc<metrics::Metrics>,
+    origins: &[BuiltOrigin],
+) -> anyhow::Result<CacheEngine> {
     let engine = CacheEngine::open_full(
         &cfg.cache.cache_dir,
-        origins,
+        origins.iter().map(BuiltOrigin::root).collect(),
         cfg.cache.max_blob_size_mb,
         cfg.cache.pinned_hashes.clone(),
         cfg.cache.origin_retry,
@@ -3280,8 +3329,8 @@ async fn build_cache(
     )
     .await
     .context("failed to open cache engine")?;
-    // `cache.*` is restart-required (not hot-reloaded), so the settings below
-    // apply once here. One origin read on the range-pull path (an outboard fetch or one data
+    // The read budget and the probe policy are restart-required, so the
+    // settings below apply once here. One origin read on the range-pull path (an outboard fetch or one data
     // window) gets the streaming stage's throughput floor: the stall window as a
     // head start, plus the read size at the minimum throughput. The budget
     // scales with the read, so it never caps the blob size, and a stuck origin

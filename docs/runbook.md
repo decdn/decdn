@@ -644,7 +644,10 @@ fault, and the root is tried last until the fault memo expires. When no named
 path still holds the content, every draw from that root faults.
 
 **Remediate:** check that `namespaces` names the namespaces the operator is
-seated in, then `decdn node reload`. After an upload, run
+seated in, then `decdn node reload`. The reload applies the origin list to
+misses that start after it, with no restart, so adding a publisher's store as
+a new `[[cache.origins]]` entry drops no stream in flight. A reload whose new
+store cannot be opened changes nothing and names the entry. After an upload, run
 `decdn origin index <root> <path>...` on the paths it wrote: it indexes the new
 content without reading the rest of the root. Run `decdn origin index <root>`
 with no path to drop the sources of files changed or deleted since.

@@ -2212,7 +2212,10 @@ pub const fn role_derived_pull_through(explicit: Option<bool>, has_origin: bool)
 /// [`ConfigNotice`] recorded per duplicate. Two HTTP origins pointing at the
 /// same URL is legitimate for connection-pool sharding, but is more often a
 /// copy-paste mistake worth putting in front of the operator.
-fn resolve_origins_into(
+///
+/// Startup resolves the origins through here, and so does the node's config
+/// reload, so both apply the same validation.
+pub fn resolve_origins_into(
     file: Option<&types::CacheConfig>,
     bag: &mut ConfigDiagnostics,
 ) -> Vec<crate::config::ResolvedOriginEntry> {

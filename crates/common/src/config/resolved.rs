@@ -412,7 +412,7 @@ pub struct ResolvedServeEconomics {
 ///
 /// `namespaces` is non-empty, holds no zero and no duplicate; the resolver
 /// enforces all three.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedOriginEntry {
     /// The backend that holds the root's files.
     pub backend: ResolvedOrigin,
@@ -431,7 +431,11 @@ pub struct ResolvedOriginEntry {
 /// other `Resolved*` types in this crate (see `ResolvedCache`,
 /// `ResolvedBlockchain`, etc.); Rust visibility doesn't *enforce*
 /// the validator-only contract, but the runtime never bypasses it.
-#[derive(Debug, Clone)]
+///
+/// Two equal values name the same backend with the same credentials, so a
+/// config reload keeps the backend it already built for an entry equal to a
+/// running one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedOrigin {
     /// HTTP(S) origin. The base URL has already been parsed by
     /// [`decdn_config_types::parse_origin_url`] at resolution time, so
@@ -479,7 +483,7 @@ pub enum ResolvedOrigin {
 /// - `prefix` is a `String` with the trailing-slash
 ///   auto-append already applied — the runtime never sees the raw
 ///   pre-normalised form.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedS3Config {
     /// Bucket name. Validated DNS-safe at construction time.
     pub bucket: String,
@@ -502,7 +506,7 @@ pub struct ResolvedS3Config {
 
 /// Validated runtime form of S3 credentials (#437). See
 /// [`ResolvedS3Config`] for the constructor invariant.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedS3Credentials {
     /// Static IAM credentials.
     Static {

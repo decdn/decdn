@@ -50,7 +50,7 @@ fn redact_raw_for_log(raw: &str) -> String {
 ///    `{base}/{key}` rather than overwriting the final path component.
 /// 3. No query string or fragment — both silently get dropped by
 ///    `Url::join` and would turn into invisible footguns.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginUrl(Url);
 
 impl OriginUrl {

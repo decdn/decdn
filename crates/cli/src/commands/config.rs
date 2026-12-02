@@ -1043,7 +1043,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 # prefix = "blobs/"                         # optional key prefix; keys are {prefix}<path> and {prefix}.decdn/<hh>/<hash>.meta
 # [cache.origin.credentials]               # omit entirely to use the AWS default credential chain (env / ~/.aws / IAM role)
 # source = "default-chain"                  # or "static" with access_key_id = "..." and secret_access_key = "..."
-# Multi-origin fallback (#284), tried in order on a miss:
+# Multi-origin fallback (#284), tried in order on a miss. [cache.origin] and [[cache.origins]] reload with `decdn node reload` (no restart):
 # [[cache.origins]]
 # kind = "http"
 # url = "https://primary.example/"
