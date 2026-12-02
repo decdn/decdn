@@ -113,14 +113,17 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   retries it until the 10-minute deadline, then exits.
 - The `WARN` "the code read at the lagged snapshot block failed and the read
   at head succeeded; pinning the snapshot at head" usually means the provider
-  keeps no state 256 blocks back. A single line can also come from a passing
-  provider error; a line on every registry and origin-seat re-read points at
-  the provider's state window. The registry and origin-seat reads then pin at
-  the head, where a load-balanced provider's upstream lag can fail them. At
-  boot a failed read retries with backoff; on a refresh the node keeps its
-  current view until the next interval. Such a provider usually cannot serve
-  the `safe` block either, so the boot then fails at the notice-list read (see
-  above).
+  keeps no state 256 blocks back. Each such line also counts
+  `decdn_chain_snapshot_head_fallbacks_total`. A single line can also come
+  from a passing provider error; a line on every registry and origin-seat
+  re-read points at the provider's state window. The registry and
+  origin-seat reads then pin at the head, where a load-balanced provider's
+  upstream lag can fail them. At boot a failed read retries with backoff; on
+  a refresh the node keeps its current view until the next interval and
+  counts `decdn_capacity_bond_registry_resync_failures_total` or
+  `decdn_origin_seat_reseed_failures_total`. Such a provider usually cannot
+  serve the `safe` block either, so the boot then fails at the notice-list
+  read (see above).
 - Direct probe:
 
   ```bash

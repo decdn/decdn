@@ -52,17 +52,26 @@ pub(crate) trait SeatReads: Send + Sync {
     /// The block to pin a full read at.
     fn snapshot_block(&self) -> impl Future<Output = Result<u64>> + Send;
 
-    /// Every `(namespace, operator)` seat at block `at`.
+    /// Every `(namespace, operator)` seat at block `at`. A page that ends the
+    /// list below the count read at `at` fails the read: a pinned block
+    /// cannot shrink the list, so that answer is an inconsistent provider
+    /// view, and installing it would drop seated origins.
     fn seats_at(&self, at: u64) -> impl Future<Output = Result<Vec<(U256, Address)>>> + Send;
 }
 
 struct ContractReads<P: Provider + Clone> {
     origin: OriginAssignment::OriginAssignmentInstance<P>,
+    metrics: Arc<Metrics>,
 }
 
 impl<P: Provider + Clone> SeatReads for ContractReads<P> {
     async fn snapshot_block(&self) -> Result<u64> {
-        snapshot_block(self.origin.provider(), *self.origin.address()).await
+        snapshot_block(
+            self.origin.provider(),
+            *self.origin.address(),
+            &self.metrics,
+        )
+        .await
     }
 
     async fn seats_at(&self, at: u64) -> Result<Vec<(U256, Address)>> {
@@ -88,7 +97,10 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
             .await
             .with_context(|| format!("assignedNamespaces(offset={offset})"))?;
             if page.is_empty() {
-                break;
+                anyhow::bail!(
+                    "assignedNamespaces(offset={offset}) returned an empty page below the \
+                     count {count} at block {at}"
+                );
             }
             offset = offset.saturating_add(page.len() as u64);
             for namespace in page {
@@ -107,7 +119,7 @@ impl<P: Provider + Clone> SeatReads for ContractReads<P> {
 }
 
 /// Re-read every seat at a pinned block and replace the set. A failed read
-/// keeps the current set.
+/// keeps the current set and counts `decdn_origin_seat_reseed_failures_total`.
 async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Metrics) {
     let read = async {
         let at = reads.snapshot_block().await?;
@@ -118,10 +130,13 @@ async fn reseed<R: SeatReads>(reads: &R, seated: &SeatedOriginSet, metrics: &Met
             seated.replace(seats);
             metrics.seated_origins(seated.len());
         }
-        Err(err) => warn!(
-            error = %sanitize_err_chain(&err),
-            "origin seats: re-read failed; keeping the current set"
-        ),
+        Err(err) => {
+            metrics.origin_seat_reseed_failure();
+            warn!(
+                error = %sanitize_err_chain(&err),
+                "origin seats: re-read failed; keeping the current set"
+            );
+        }
     }
 }
 
@@ -145,6 +160,7 @@ where
 {
     let reads = ContractReads {
         origin: OriginAssignment::new(origin_assignment_addr, provider),
+        metrics: Arc::clone(&metrics),
     };
     let (at, seats) = boot
         .run("OriginAssignment seat snapshot", || async {

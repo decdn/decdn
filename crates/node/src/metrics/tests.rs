@@ -1008,6 +1008,8 @@ fn chain_refresh_metrics_start_at_zero_and_move() {
         "decdn_capacity_bond_registry_resync_failures_total",
         "decdn_blacklist_ledger_poll_failures_total",
         "decdn_blacklist_enforcement_failures_total",
+        "decdn_chain_snapshot_head_fallbacks_total",
+        "decdn_origin_seat_reseed_failures_total",
     ] {
         assert!(
             has_metric_line(&text, name, 0),
@@ -1018,12 +1020,16 @@ fn chain_refresh_metrics_start_at_zero_and_move() {
     metrics.capacity_bond_registry_resync_failure();
     metrics.blacklist_ledger_poll_failure();
     metrics.blacklist_enforcement_failure(2);
+    metrics.chain_snapshot_head_fallback();
+    metrics.origin_seat_reseed_failure();
     let text = metrics.encode().unwrap();
     for (name, value) in [
         ("decdn_staker_set_active_count", 7),
         ("decdn_capacity_bond_registry_resync_failures_total", 1),
         ("decdn_blacklist_ledger_poll_failures_total", 1),
         ("decdn_blacklist_enforcement_failures_total", 2),
+        ("decdn_chain_snapshot_head_fallbacks_total", 1),
+        ("decdn_origin_seat_reseed_failures_total", 1),
     ] {
         assert!(has_metric_line(&text, name, value), "{name}:\n{text}");
     }

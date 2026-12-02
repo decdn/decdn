@@ -15,6 +15,7 @@ use tracing::{info, warn};
 
 use super::boot_retry::is_permanent_boot_error;
 use super::timed;
+use crate::metrics::Metrics;
 
 /// How far below the reported head an enumeration snapshot pins its reads.
 ///
@@ -43,17 +44,24 @@ pub const SNAPSHOT_LAG_MARGIN_BLOCKS: u64 = 256;
 /// A provider that keeps no state at the lagged block answers the code read
 /// there with a JSON-RPC error response. No error code marks that case, so on
 /// any error response other than a rate limit, the snapshot probes the same
-/// read at the head: when the head answers, the snapshot takes the head. A
-/// timeout, a transport error or a rate limit at the lagged block fails the
-/// snapshot instead, and the retry reads the lagged block again. The head pin
-/// is exposed to upstream lag the same way, and the next call probes the
-/// lagged block again.
+/// read at the head: when the head answers, the snapshot takes the head and
+/// counts `decdn_chain_snapshot_head_fallbacks_total` in `metrics`. A passing
+/// provider error takes the same branch, so one count does not prove a
+/// shallow state window. The head pin for a lagged block with no contract
+/// code does not count. A timeout, a transport error or a rate limit at the
+/// lagged block fails the snapshot instead, and the retry reads the lagged
+/// block again. The head pin is exposed to upstream lag the same way, and the
+/// next call probes the lagged block again.
 ///
 /// `Err` keeps the provider's typed cause in its chain, so a boot read can
 /// classify it (`boot_retry::is_permanent_boot_error`). When both code reads
 /// fail, the error is permanent only when both causes are: a later attempt
 /// can still succeed at either block.
-pub(crate) async fn snapshot_block<P: Provider>(provider: &P, contract: Address) -> Result<u64> {
+pub(crate) async fn snapshot_block<P: Provider>(
+    provider: &P,
+    contract: Address,
+    metrics: &Metrics,
+) -> Result<u64> {
     let head = timed(None, "eth_blockNumber", provider.get_block_number()).await?;
     let lagged = head.saturating_sub(SNAPSHOT_LAG_MARGIN_BLOCKS);
     let code_at = |block: u64| {
@@ -83,6 +91,7 @@ pub(crate) async fn snapshot_block<P: Provider>(provider: &P, contract: Address)
                      {head} ({other})"
                 )));
             }
+            metrics.chain_snapshot_head_fallback();
             warn!(
                 %contract,
                 lagged,
