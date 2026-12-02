@@ -565,7 +565,7 @@ fn pool_assign_argv(
 
 /// The `decdn get --capability` argv (after the `get` subcommand) for the
 /// DELEGATE: it adopts the owner's pool via the `dcap1:` token, opens nothing, and
-/// never tops up. `--capacity-bond-address` is still required — it is the EIP-712
+/// never tops up. `--operator-registry-address` is still required — it is the EIP-712
 /// `verifyingContract` the delegate signs its ADR 005 client identity binding
 /// against, and the node refuses a paid request that carries no verified binding
 /// even for a blob it already holds.
@@ -602,8 +602,8 @@ fn delegate_fetch_argv(
         ),
         "--pool-rpc-url".into(),
         chain.rpc_url(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--data-dir".into(),
         data_dir.display().to_string(),
         "--keystore".into(),

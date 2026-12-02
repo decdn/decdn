@@ -59,7 +59,7 @@ fn run_until_identity(root: &Path) -> anyhow::Result<Vec<serde_json::Value>> {
             .arg(root.join("cache"))
             .args(["--rpc-url", "http://127.0.0.1:1"])
             .args(["--log-format", "json", "--log-level", "info"])
-            .args(["--capacity-bond-address", ADDR])
+            .args(["--operator-registry-address", ADDR])
             .args(["--content-blacklist-address", ADDR])
             .env("HOME", root)
             .env_remove("RUST_LOG")

@@ -4,7 +4,7 @@ use super::*;
 /// elapsed. Individual tests knock out one field to exercise each gate.
 fn plan() -> Plan {
     Plan {
-        capacity_bond: Address::repeat_byte(0xCB),
+        operator_registry: Address::repeat_byte(0xCB),
         operator: Address::repeat_byte(0x0E),
         node_id: B256::repeat_byte(0xAB),
         active: true,

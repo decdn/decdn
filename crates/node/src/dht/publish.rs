@@ -1228,13 +1228,13 @@ async fn publish_hash(
         // so an attacker suppressing receivers has to take down K+3
         // hosts rather than K. The default `closest` caps at K (=
         // wire `MAX_CLOSER_NODES`), which we MUST NOT use here;
-        // `closest_active_unbounded` returns up to `n` bonded peers
+        // `closest_active_unbounded` returns up to `n` participating peers
         // regardless of the wire cap.
         table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, staker_set)
     });
     if targets.is_empty() {
-        // No bonded routing-table entries (boot before bootstrap, or every
-        // entry unbonded). Nothing to do this cycle; the scheduler will retry.
+        // No participating routing-table entries (boot before bootstrap, or
+        // every entry lapsed). Nothing to do this cycle; the scheduler will retry.
         return 0;
     }
     let mut handles = Vec::with_capacity(targets.len());

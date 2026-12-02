@@ -828,7 +828,7 @@ pub(super) async fn discover_candidates(
     site: &PullSite,
     discovery: &DiscoveryOptions,
 ) -> anyhow::Result<Registry> {
-    let capacity_bond = chain.governance.capacity_bond;
+    let operator_registry = chain.governance.operator_registry;
     if !discovery.rediscover
         && let Some(cached) = cached_registry(&site.data_dir, now_secs())
     {
@@ -839,7 +839,7 @@ pub(super) async fn discover_candidates(
     }
     let bootstrap = crate::discovery::bootstrap_nodes(
         &chain.governance.rpc_url,
-        capacity_bond,
+        operator_registry,
         &site.data_dir,
         discovery.registry_timeout,
     )
@@ -852,7 +852,7 @@ pub(super) async fn discover_candidates(
     let outage_fallback = matches!(bootstrap, discovery::Bootstrap::Cached { .. });
     let all = bootstrap.into_peers();
     if all.is_empty() {
-        bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
+        bail!("no active nodes in the OperatorRegistry at {operator_registry}");
     }
     Ok(Registry {
         nodes: all,

@@ -379,7 +379,7 @@ async fn a_pinned_fetch_with_a_known_size_opens_nothing() {
 }
 
 /// A chain no test reaches: the pinned open verifies answers against its
-/// `CapacityBond` domain and reads nothing else from it.
+/// `OperatorRegistry` domain and reads nothing else from it.
 fn offline_chain() -> ChainConfig {
     crate::session::test_support::one_chain(
         "http://127.0.0.1:1".to_owned(),
@@ -765,7 +765,7 @@ fn failover_order_no_qualifying_proxy_is_holders_only() {
     assert_eq!(ids, vec![node_key(10)]);
 }
 
-/// With no holder, the failover order is the reachable bonded non-holders,
+/// With no holder, the failover order is the reachable participating non-holders,
 /// nearest RTT first, as pull-through serve targets (#1911): a cold blob is
 /// origin-only with zero cache holders, so an empty holder set is the normal
 /// first-fetch state, not a terminal error. The fallback is independent of
@@ -921,7 +921,7 @@ fn spec<'a>(conns: &'a Connections, ctx: &'a PoolContext, max_rate_per_mb: u64) 
 }
 
 fn open_domain() -> alloy::sol_types::Eip712Domain {
-    decdn_incentive::capacity_bond_domain(31_337, Address::repeat_byte(0x02))
+    decdn_incentive::operator_registry_domain(31_337, Address::repeat_byte(0x02))
 }
 
 fn served_blob() -> Vec<u8> {
@@ -1292,7 +1292,10 @@ async fn a_pinned_open_keeps_its_stream() -> anyhow::Result<()> {
     let blob = served_blob();
     let hash = *blake3::hash(&blob).as_bytes();
     let chain = offline_chain();
-    let domain = capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+    let domain = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
     let node = FakeNode::spawn(
         Answer::Serve {
             blob: blob.clone(),

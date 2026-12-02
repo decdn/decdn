@@ -1,7 +1,7 @@
 //! Chain-state reads shared by the node's chain-state snapshots.
 //!
 //! The node reads every piece of chain state it keeps by `eth_call`. It reads
-//! no event log. Each snapshot (the `CapacityBond` registry, the
+//! no event log. Each snapshot (the `OperatorRegistry`, the
 //! `OriginAssignment` seats, the `ContentBlacklist` deny index and
 //! the live payment pools) is re-read by its own `refresh::run_refresh_loop`.
 //! This module holds what those loops share: the per-call timeout (`timed`),

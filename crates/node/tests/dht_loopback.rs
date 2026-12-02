@@ -567,7 +567,7 @@ mod adr_013_error_codes {
     /// `DHT_DIAL_TIMEOUT` with a bare `DialTimeout` naming it, not at the
     /// whole-exchange `DHT_CLIENT_TIMEOUT` (#2532). The peer's socket is
     /// closed before the dial, so the handshake goes to an address nothing
-    /// listens on, which is what a bonded peer that is offline looks like
+    /// listens on, which is what a participating peer that is offline looks like
     /// through the registry mirror.
     #[tokio::test(flavor = "multi_thread")]
     async fn client_fails_an_unanswered_dial_at_the_dial_timeout() -> anyhow::Result<()> {

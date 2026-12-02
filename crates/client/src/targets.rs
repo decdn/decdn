@@ -19,7 +19,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::{Address, Bytes};
-use decdn_incentive::capacity_bond_domain;
+use decdn_incentive::operator_registry_domain;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -111,7 +111,7 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
              verify: their signatures did not recover to the operator address each is \
              registered under, or their coverage disagreed with the signed answer. That is \
              usually local configuration rather than missing content: check that \
-             blockchain.capacity_bond_address and blockchain.chain_id match the deployment \
+             blockchain.operator_registry_address and blockchain.chain_id match the deployment \
              these nodes registered against. Version skew is the other cause: the nodes may \
              run a decdn release that signs under a different EIP-712 domain than this one \
              verifies, so check that this client and the nodes run compatible releases"
@@ -462,7 +462,7 @@ pub(crate) fn cancel_all(opened: HashMap<PublicKey, OpenedStream>) {
 struct OpenTally {
     /// The verified holders.
     holders: Vec<discovery::DiscoveredHolder>,
-    /// Asked bonded nodes that answered a signed `NotFound` — reachable, with
+    /// Asked participating nodes that answered a signed `NotFound` — reachable, with
     /// a measured RTT, but not holding the blob in their cache store. They
     /// serve two roles: the proxy-warming candidate pool (ADR 037 § Candidate
     /// pool) when a holder exists but is distant, and — when NO holder answers
@@ -477,7 +477,7 @@ struct OpenTally {
     answers: Vec<Answer>,
     /// The ways a candidate drops out, counted separately: the terminal error
     /// has to name the one that actually happened. A wrong
-    /// `capacity_bond_address` or `chain_id` makes EVERY honest node fail
+    /// `operator_registry_address` or `chain_id` makes EVERY honest node fail
     /// verification, and reporting that as "nobody holds the blob" sends the
     /// operator hunting for missing content instead of a local
     /// misconfiguration; a node shedding this client's request rate is
@@ -702,7 +702,7 @@ pub(crate) fn classify_open(
 /// provider-failover list (#1174, ADR 037 § Fallback): the sequence `fetch`
 /// tries in turn, each entry a fallback for the one before it, until one
 /// delivers the blob. Errors only when no asked candidate is reachable to
-/// serve at all — a cache holder OR a bonded non-holder that can pull through
+/// serve at all — a cache holder OR a participating non-holder that can pull through
 /// (#1911).
 ///
 /// Every open is voucher-less (`open_candidate`):
@@ -795,7 +795,7 @@ pub async fn open_and_order(
     // Terminal only when NOTHING can serve — no holder AND no reachable
     // non-holder to pull through. An empty holder set alone is not terminal: a
     // cold blob is origin-only with zero cache holders, the normal first-fetch
-    // state (#1911), so as long as one bonded node answered it is a serve target.
+    // state (#1911), so as long as one participating node answered it is a serve target.
     if holders.is_empty() && non_holders.is_empty() {
         return Err(no_serve_target_error(dropouts));
     }
@@ -804,7 +804,7 @@ pub async fn open_and_order(
         // No cache holder, but reachable non-holders can serve via pull-through.
         // Log why the fetch is talking to nodes that answered `NotFound`.
         tracing::info!(
-            "no asked node holds the blob in cache; starting on {} reachable bonded \
+            "no asked node holds the blob in cache; starting on {} reachable participating \
              non-holder(s) as pull-through serve targets: a node serves an authorized miss \
              from its own origin (#1911)",
             non_holders.len()
@@ -950,7 +950,7 @@ pub(crate) struct FailoverOrder {
 }
 
 /// Assemble the failover order (#1174, ADR 037 § Client selection policy) from
-/// the verified `holders` and the `non_holders` — asked bonded nodes that
+/// the verified `holders` and the `non_holders` — asked participating nodes that
 /// answered a signed `NotFound`.
 ///
 /// The holders form the backbone, in the order they answered, and, absent
@@ -1046,12 +1046,12 @@ pub(crate) fn failover_order(
 }
 
 /// Auto-discover the failover order to fetch `hash` from (#936): read the
-/// active set from `CapacityBond`, take a random, region-first sample of
+/// active set from `OperatorRegistry`, take a random, region-first sample of
 /// [`discovery::SELECT_K`] candidates, and [`open_and_order`] them. Returns the
 /// ordered candidate list `fetch` tries in turn (#1174).
 async fn discover_provider(
     (chain, site): (&ChainConfig, &PullSite),
-    capacity_bond: Address,
+    operator_registry: Address,
     relay_hint: Option<&RelayUrl>,
     hash: [u8; 32],
     opts: &DiscoveryOptions,
@@ -1093,8 +1093,10 @@ async fn discover_provider(
             &store_cfg,
         );
         if selected.len() >= store_cfg.min_fresh_candidates {
-            let stream_dom =
-                capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+            let stream_dom = operator_registry_domain(
+                chain.governance.chain_id,
+                chain.governance.operator_registry,
+            );
             mark_round_start();
             // The fetch files the answers' stats once its lanes have run
             // ([`ResolvedTargets::answers`]). It never files identity, which
@@ -1115,7 +1117,7 @@ async fn discover_provider(
     }
     let bootstrap = discovery::bootstrap_nodes(
         &chain.governance.rpc_url,
-        capacity_bond,
+        operator_registry,
         &site.data_dir,
         opts.registry_timeout,
     )
@@ -1135,7 +1137,7 @@ async fn discover_provider(
     }
     let all = bootstrap.into_peers();
     if all.is_empty() {
-        anyhow::bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
+        anyhow::bail!("no active nodes in the OperatorRegistry at {operator_registry}");
     }
     let allow: &[decdn_protocol::Region] = if is_live_registry {
         site.region_allowlist.as_slice()
@@ -1143,8 +1145,10 @@ async fn discover_provider(
         &[]
     };
     let selected = select_with_widening(all, site.region.as_deref(), allow, &store_cfg);
-    let stream_dom =
-        capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+    let stream_dom = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
     mark_round_start();
     // Identity is harvested ONLY against a live registry read, and
     // `resolve_bootstrap` already does that: on a `Bootstrap::Live` read it
@@ -1369,7 +1373,7 @@ pub fn now_secs() -> u64 {
 }
 
 /// A holder resolution that only the user's configuration can fix: a missing
-/// `capacity_bond_address`, a malformed `--node-id` or `--provider-address`,
+/// `operator_registry_address`, a malformed `--node-id` or `--provider-address`,
 /// or answers whose signatures do not recover to their operators.
 #[derive(Debug)]
 pub struct ResolveConfigFault(pub String);
@@ -1583,7 +1587,7 @@ pub async fn resolve_target_node(
     }
 
     chain.verify().await?;
-    let capacity_bond = chain.governance.capacity_bond;
+    let operator_registry = chain.governance.operator_registry;
     // `--timeout-ms` bounds the registry read (#1349). Nothing did before: its
     // retry schedule alone can burn 36 s, so `decdn get --timeout-ms 5000`
     // could sit far longer than 5 s before the transfer it caps had started.
@@ -1595,7 +1599,7 @@ pub async fn resolve_target_node(
     // instead of the degraded-but-working fetch the store exists to provide.
     let mut order = discover_provider(
         (chain, site),
-        capacity_bond,
+        operator_registry,
         relays.first(),
         hash,
         opts,
@@ -1680,8 +1684,10 @@ pub(crate) async fn open_pinned(
         marks.discovery_started();
     }
     let started = std::time::Instant::now();
-    let stream_dom =
-        capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+    let stream_dom = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
     let res = crate::discovery_open(
         open.spec.conns,
         &target,

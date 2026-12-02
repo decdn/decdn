@@ -103,7 +103,7 @@ fn read_manifest_parses_contracts_and_usdc() {
     write_json(&path, &sample_manifest_json());
     write_json(&payment, &sample_payment_json());
     let manifest = read_manifest(&path, &payment).expect("parse manifest");
-    assert_eq!(manifest.addrs.capacity_bond, Address::with_last_byte(1));
+    assert_eq!(manifest.addrs.operator_registry, Address::with_last_byte(1));
     assert_eq!(manifest.addrs.payment_pool, Address::with_last_byte(2));
     assert_eq!(
         manifest.addrs.content_blacklist,

@@ -38,7 +38,7 @@ use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context as _;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::payment_pool::PaymentPool;
-use decdn_incentive::{Deployment, capacity_bond_domain};
+use decdn_incentive::{Deployment, operator_registry_domain};
 use iroh::{Endpoint, RelayUrl};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -580,14 +580,14 @@ enum Selection {
 /// With a pinned node every entry pulls from it. Otherwise the run's
 /// candidate list is every active registered node: the peer store's
 /// identity-fresh records when enough of them qualify, else one
-/// `CapacityBond` registry read bounded by
+/// `OperatorRegistry` read bounded by
 /// [`DiscoveryOptions::registry_timeout`]. Each entry then opens its own
 /// sample of the list. Resolve the selection before you unlock a key, so a
 /// failed discovery costs no password prompt.
 ///
 /// # Errors
 ///
-/// No node is pinned and `chain` names no `CapacityBond`, or the registry
+/// No node is pinned and `chain` names no `OperatorRegistry`, or the registry
 /// read fails with no usable peer store, or the registry lists no node.
 pub async fn select_nodes(
     chain: &ChainConfig,
@@ -1188,7 +1188,7 @@ impl BundlePullerBuilder {
         let discovery = self.nodes.applied_to(self.discovery);
         let governance = &self.chain.governance;
         let ctx = engine::PullCtx {
-            stream_dom: capacity_bond_domain(governance.chain_id, governance.capacity_bond),
+            stream_dom: operator_registry_domain(governance.chain_id, governance.operator_registry),
             pass: engine::PassPool::new(pool, rpc, token, &self.escrows),
             parked: std::collections::HashMap::new(),
             connect: Box::new(connect),

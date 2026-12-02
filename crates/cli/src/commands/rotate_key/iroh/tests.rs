@@ -32,7 +32,7 @@ fn receipt_with(logs: Vec<alloy::rpc::types::Log>) -> alloy::rpc::types::Transac
 fn bound_log(emitter: Address, operator: Address, node_id: B256) -> alloy::rpc::types::Log {
     use alloy::sol_types::SolEvent as _;
 
-    let event = CapacityBond::NodeIdBound {
+    let event = OperatorRegistry::NodeIdBound {
         ethAddress: operator,
         nodeId: node_id,
         boundEpoch: 2_900,
@@ -113,7 +113,7 @@ fn confirm_bound_rejects_a_log_from_a_foreign_contract() {
         NEW_ID,
         CB,
     )
-    .expect_err("a NodeIdBound from another contract is not evidence about CapacityBond");
+    .expect_err("a NodeIdBound from another contract is not evidence about OperatorRegistry");
 }
 
 /// The real receipt shape: the matching log sits among unrelated ones.
@@ -235,7 +235,7 @@ fn bind_existing_dry_run_still_requires_an_existing_key() {
 
 fn plan(generated: bool, active: bool) -> Plan {
     Plan {
-        capacity_bond: Address::repeat_byte(0xCB),
+        operator_registry: Address::repeat_byte(0xCB),
         operator: Address::repeat_byte(0x0E),
         chain_id: 31337,
         old_node_id: B256::repeat_byte(0x11),
@@ -306,16 +306,16 @@ fn args(key: cli::RotateKeyTarget) -> cli::RotateKeyArgs {
                 dry_run: false,
                 json: false,
             },
-            capacity_bond_address: None,
+            operator_registry_address: None,
         },
     }
 }
 
 /// The reassurance is the disclosure's job — an operator who believes
-/// rotating costs them their bond or their open payment pools will not rotate a
+/// rotating costs them their deposit or their open payment pools will not rotate a
 /// compromised key, which is strictly worse than rotating one.
 #[test]
-fn disclosure_says_the_bond_and_pools_survive() {
+fn disclosure_says_the_deposit_and_pools_survive() {
     let s = disclosure(&plan(true, true));
     assert!(s.contains("NOT affected"), "{s}");
     assert!(s.contains("still settle"), "names the voucher case: {s}");

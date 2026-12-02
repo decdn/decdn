@@ -50,7 +50,7 @@ fn setup_dry_run_does_not_leak_rpc_url_on_unreachable_endpoint() {
         .arg("--rpc-url")
         .arg(&rpc_url)
         .args([
-            "--capacity-bond-address",
+            "--operator-registry-address",
             "0x0000000000000000000000000000000000000002",
         ])
         .arg("--data-dir")

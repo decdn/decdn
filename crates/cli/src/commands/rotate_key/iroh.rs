@@ -52,8 +52,8 @@ use alloy::sol_types::SolEvent as _;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_common::identity::{self, StagedNodeKey};
-use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::node_register;
+use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_incentive::tx::SendOutcome;
 
 use crate::commands::chain_ctx;
@@ -69,7 +69,7 @@ pub(crate) async fn run(
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_optional_config(config_path)?;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.operator_registry_address;
 
     let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
     let provider =
@@ -88,7 +88,7 @@ pub(crate) async fn run(
         &provider,
         &signer,
         &new_key,
-        cb_addr,
+        registry_addr,
         resolved.chain_id,
         args.bind_existing,
     )
@@ -121,7 +121,7 @@ pub(crate) async fn run(
     // the hash rather than read as "nothing happened".
     let mut outcome = SendOutcome::NotSent;
     let sent = decdn_incentive::tx::send_for_receipt(
-        CapacityBond::new(cb_addr, &provider)
+        OperatorRegistry::new(registry_addr, &provider)
             .bindNodeId(plan.new_node_id, Bytes::from(plan.ed25519_sig.clone())),
         "bindNodeId",
         Some(
@@ -222,7 +222,12 @@ fn gate_and_install(
     // `node.secret`. A receipt that mined without the log means the binding did
     // not move (or the deployed ABI drifted), and committing the key against it
     // is precisely how the daemon ends up unroutable.
-    if let Err(err) = confirm_bound(receipt, plan.operator, plan.new_node_id, plan.capacity_bond) {
+    if let Err(err) = confirm_bound(
+        receipt,
+        plan.operator,
+        plan.new_node_id,
+        plan.operator_registry,
+    ) {
         // The transaction MINED, so this is not the harmless "nothing happened"
         // case: the binding may or may not have moved. Park the key rather than
         // discard a secret the chain may now be bound to.
@@ -531,7 +536,7 @@ impl NewKey {
 /// [`write_plan`] and [`write_disclosure`] are testable without a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    pub(crate) capacity_bond: Address,
+    pub(crate) operator_registry: Address,
     pub(crate) operator: Address,
     pub(crate) chain_id: u64,
     /// The nodeId bound to `operator` right now. Always `Some` — an operator
@@ -558,15 +563,16 @@ async fn build_plan<P: Provider + Clone>(
     provider: &P,
     signer: &PrivateKeySigner,
     new_key: &NewKey,
-    cb_addr: Address,
+    registry_addr: Address,
     chain_id: u64,
     bind_existing: bool,
 ) -> anyhow::Result<Plan> {
     let operator = signer.address();
-    let bond = CapacityBond::new(cb_addr, provider);
-    let ctx = |what: &str| format!("failed to read {what} from CapacityBond at {cb_addr}");
+    let registry = OperatorRegistry::new(registry_addr, provider);
+    let ctx =
+        |what: &str| format!("failed to read {what} from OperatorRegistry at {registry_addr}");
 
-    let old_node_id = bond
+    let old_node_id = registry
         .addressToNodeId(operator)
         .call()
         .await
@@ -595,7 +601,7 @@ async fn build_plan<P: Provider + Clone>(
     // Pre-check the `NodeIdAlreadyBound` revert. `addressToNodeId` above cannot
     // see this: it answers the other direction, so a collision with a DIFFERENT
     // operator's binding is invisible there.
-    let holder = bond
+    let holder = registry
         .nodeIdToAddress(new_node_id)
         .call()
         .await
@@ -612,7 +618,7 @@ async fn build_plan<P: Provider + Clone>(
         },
     );
 
-    let info = bond
+    let info = registry
         .getNodeByAddress(operator)
         .call()
         .await
@@ -620,7 +626,7 @@ async fn build_plan<P: Provider + Clone>(
     // Keyed on the NEW id. Usually 0 for a fresh key, but not necessarily — an
     // id that was bound and unbound before carries a bumped nonce, and signing
     // over 0 there reverts `InvalidEd25519Signature`.
-    let registration_nonce = bond
+    let registration_nonce = registry
         .registrationNonce(new_node_id)
         .call()
         .await
@@ -638,7 +644,7 @@ async fn build_plan<P: Provider + Clone>(
     let ed25519_sig = new_key.sign(digest.as_slice()).to_vec();
 
     Ok(Plan {
-        capacity_bond: cb_addr,
+        operator_registry: registry_addr,
         operator,
         chain_id,
         old_node_id,
@@ -660,7 +666,7 @@ fn confirm_bound(
     receipt: &alloy::rpc::types::TransactionReceipt,
     operator: Address,
     new_node_id: B256,
-    capacity_bond: Address,
+    operator_registry: Address,
 ) -> anyhow::Result<()> {
     // Shape-matched but undecodable is a DIFFERENT diagnosis from absent, and
     // the two imply opposite recoveries — so partition rather than filter. A log
@@ -680,11 +686,11 @@ fn confirm_bound(
         // other address is not evidence about THIS deployment's registry, and
         // the whole point of this function is that a merely well-shaped log is
         // not good enough to install a key against.
-        .filter(|log| log.address() == capacity_bond)
-        .filter(|log| log.topic0() == Some(&CapacityBond::NodeIdBound::SIGNATURE_HASH))
+        .filter(|log| log.address() == operator_registry)
+        .filter(|log| log.topic0() == Some(&OperatorRegistry::NodeIdBound::SIGNATURE_HASH))
     {
         shape_matched += 1;
-        match log.log_decode::<CapacityBond::NodeIdBound>() {
+        match log.log_decode::<OperatorRegistry::NodeIdBound>() {
             Ok(decoded) => {
                 if decoded.inner.data.ethAddress == operator
                     && decoded.inner.data.nodeId == new_node_id
@@ -710,7 +716,7 @@ fn confirm_bound(
         |err| {
             format!(
                 "{shape_matched} NodeIdBound log(s) from this registry failed to decode ({err}), \
-                 which is an ABI drift between this CLI and the deployed CapacityBond — the \
+                 which is an ABI drift between this CLI and the deployed OperatorRegistry — the \
                  binding most likely DID move. Upgrade the CLI and re-check before deleting the \
                  preserved key."
             )
@@ -718,7 +724,7 @@ fn confirm_bound(
     );
     anyhow::bail!(
         "bindNodeId mined but its receipt carried no matching NodeIdBound log from \
-         {capacity_bond:#x} for {operator:#x} → {new_node_id}. {diagnosis} The new node key was \
+         {operator_registry:#x} for {operator:#x} → {new_node_id}. {diagnosis} The new node key was \
          NOT installed."
     )
 }
@@ -814,7 +820,7 @@ pub(crate) fn write_plan(
             "parked_key": parked_str,
             "dry_run": dry_run,
             "key": "iroh",
-            "capacity_bond": format!("{:#x}", p.capacity_bond),
+            "operator_registry": format!("{:#x}", p.operator_registry),
             "operator": format!("{:#x}", p.operator),
             "chain_id": p.chain_id,
             "old_node_id": format!("{:#x}", p.old_node_id),
@@ -830,7 +836,7 @@ pub(crate) fn write_plan(
         return writeln!(w, "{value}");
     }
     writeln!(w, "key=iroh")?;
-    writeln!(w, "capacity_bond={:#x}", p.capacity_bond)?;
+    writeln!(w, "operator_registry={:#x}", p.operator_registry)?;
     writeln!(w, "operator={:#x}", p.operator)?;
     writeln!(w, "chain_id={}", p.chain_id)?;
     writeln!(w, "old_node_id={:#x}", p.old_node_id)?;

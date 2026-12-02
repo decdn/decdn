@@ -53,7 +53,7 @@ fn parse_region_flag(raw: &str) -> Result<String, String> {
 #[derive(Debug, Clone, Args)]
 pub struct ClientFetchArgs {
     /// Target node id (iroh `EndpointId`, z-base32). Omit it to auto-discover:
-    /// the active node set is read from `CapacityBond`, the region-nearest
+    /// the active node set is read from `OperatorRegistry`, the region-nearest
     /// candidates opened, and one that holds the blob picked (#936). When set,
     /// `--provider-address` is required (they pair).
     #[arg(long, value_name = "ID", requires = "provider_address")]
@@ -97,16 +97,16 @@ pub struct ClientFetchArgs {
     #[command(flatten)]
     pub payment: super::common::PoolSelectArgs,
 
-    /// `CapacityBond` contract address (0x hex) — the `operator_sig` EIP-712
+    /// `OperatorRegistry` contract address (0x hex) — the `operator_sig` EIP-712
     /// `verifyingContract`, and the active-node registry read when
     /// auto-discovering (no `--node-id`). Overrides
-    /// `blockchain.capacity_bond_address`.
+    /// `blockchain.operator_registry_address`.
     #[arg(long, value_name = "0xADDR")]
-    pub capacity_bond_address: Option<String>,
+    pub operator_registry_address: Option<String>,
 
     /// Client region used to prefer same-region nodes when auto-discovering
     /// (#936). Matched against each node's on-chain self-attested region
-    /// (`CapacityBond` `regionHint`, ISO 3166-1 alpha-2 per ADR 030 — e.g. `US`,
+    /// (`OperatorRegistry` `regionHint`, ISO 3166-1 alpha-2 per ADR 030 — e.g. `US`,
     /// `DE`); case and surrounding whitespace are normalized away, so any
     /// spelling of a valid code works. Overrides `identity.region`; when unset
     /// (and no config region), discovery skips the region-first ordering.
@@ -240,7 +240,7 @@ pub struct ClientFetchArgs {
     #[arg(long, value_name = "N", default_value_t = 20)]
     pub loss_weight: u64,
 
-    /// Hard cap on the total wall-clock time of the `CapacityBond` registry read
+    /// Hard cap on the total wall-clock time of the `OperatorRegistry` read
     /// (discovery), in milliseconds. Defaults to 1 hour.
     ///
     /// It does NOT bound the blob fetch: a progressing pull carries no overall wall-clock
@@ -275,7 +275,7 @@ pub struct ClientFetchArgs {
 }
 
 impl ClientFetchArgs {
-    /// Wall-clock cap on the `CapacityBond` registry read, including its ADR 012 retry
+    /// Wall-clock cap on the `OperatorRegistry` read, including its ADR 012 retry
     /// schedule (#1349): the `--timeout-ms` value.
     ///
     /// A separate budget, not a shared one: sharing would make a bundle's per-entry

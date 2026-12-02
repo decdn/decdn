@@ -7,7 +7,7 @@
 //! the deterministic chain-derived directory keyed on the request's namespace:
 //!
 //!   `OriginAssignment.getOrigins(namespace_id)` → `[operator...]`
-//!     → `CapacityBond.nodeIdOf(operator) → (NodeId, active)`
+//!     → `OperatorRegistry.nodeIdOf(operator) → (NodeId, active)`
 //!     → filter `active == true`
 //!
 //! The bare hash carries no origin information (ADR 002 §Retrieval by
@@ -67,7 +67,7 @@ use crate::dht::routing::NodeId;
 pub trait OriginDirectory: Send + Sync + std::fmt::Debug {
     /// Return the operator `NodeId`s authorised as origins for `namespace_id`,
     /// already filtered to only currently-active stakers (the `active == true`
-    /// filter from `CapacityBond.nodeIdOf` per ADR 022 §FIND\_VALUE Flow "Origin
+    /// filter from `OperatorRegistry.nodeIdOf` per ADR 022 §FIND\_VALUE Flow "Origin
     /// discovery").
     ///
     /// Returns an empty vector when the namespace has no authorized origins —

@@ -73,6 +73,10 @@
     "pools": {
       "updated_unix_ms": null,
       "state": "waiting"
+    },
+    "seat": {
+      "updated_unix_ms": null,
+      "state": "waiting"
     }
   }
 }

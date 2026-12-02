@@ -90,7 +90,7 @@ async fn run() -> anyhow::Result<()> {
     );
 
     // Reads stay live, writes revert.
-    chain.pause_capacity_bond().await?;
+    chain.pause_operator_registry().await?;
 
     let out = run_setup_json(&node).await?;
     let stdout = String::from_utf8_lossy(&out.stdout);

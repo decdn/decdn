@@ -305,7 +305,7 @@ async fn run_deploy_script(
 /// The deployed contract addresses this test threads into `ResolvedConfig`.
 struct DeployedAddrs {
     payment_pool: Address,
-    capacity_bond: Address,
+    operator_registry: Address,
     content_blacklist: Address,
 }
 
@@ -316,7 +316,7 @@ fn read_manifest(path: &Path, payment_pool: Address) -> anyhow::Result<DeployedA
     let get = |k: &str| anvil_deploy::manifest_contract(path, k);
     Ok(DeployedAddrs {
         payment_pool,
-        capacity_bond: get("OperatorRegistry")?,
+        operator_registry: get("OperatorRegistry")?,
         content_blacklist: get("ContentBlacklist")?,
     })
 }
@@ -366,7 +366,7 @@ fn build_config(
             rpc_url,
             eth_keystore: keystore_path,
             keystore_password_file: Some(password_file),
-            capacity_bond_address: addrs.capacity_bond.to_string(),
+            operator_registry_address: addrs.operator_registry.to_string(),
             rpc_watchdog_interval_sec: 30,
             receipt_poll_interval_ms: 250,
             redeem_threshold_micro_usdc: 1_000_000,
@@ -377,6 +377,7 @@ fn build_config(
             // gas-funded-but-otherwise-inert) node's boot path chain-write-free.
             buyer_max_approve: false,
             pool_min_remaining_deposit_micro_usdc: 1_000_000,
+            deposit_warn_epochs: 4,
             content_blacklist_address: Some(addrs.content_blacklist.to_string()),
             content_blacklist_poll_interval_sec: 600,
             chain_staleness_grace_sec: 1800,

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use decdn_client::OpenedStream;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond_domain;
+use decdn_incentive::operator_registry_domain;
 use iroh::EndpointAddr;
 
 use super::fetch::{self, FetchHost, Payer};
@@ -100,8 +100,10 @@ pub async fn probe(
             target = target.with_relay_url(url.clone());
         }
         let chain = &host.chain().config;
-        let stream_dom =
-            capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+        let stream_dom = operator_registry_domain(
+            chain.governance.chain_id,
+            chain.governance.operator_registry,
+        );
         let opened = decdn_client::discovery_open(
             host.connections(),
             &target,
@@ -144,8 +146,8 @@ pub(crate) fn fetch_args(args: &cli::ProbeArgs) -> anyhow::Result<cli::ClientFet
     common.governance.clone_from(&args.governance);
     common.payment.clone_from(&args.payment);
     common
-        .capacity_bond_address
-        .clone_from(&args.capacity_bond_address);
+        .operator_registry_address
+        .clone_from(&args.operator_registry_address);
     common.keystore.clone_from(&args.keystore);
     common
         .keystore_password_file

@@ -52,7 +52,7 @@ sol! {
     /// classifier needs no live contract binding.
     ///
     /// This selector is NOT unique to `openPool`: `PaymentPool.topUp`
-    /// reverts it too, and `FeeRouter` and `CapacityBond` each declare the
+    /// reverts it too, and `FeeRouter` and `OperatorRegistry` each declare the
     /// identical argument-less signature, so all four share one 4-byte
     /// selector. Safe here only because
     /// [`PoolOpenFailureReason::classify_revert_data`] is called on the

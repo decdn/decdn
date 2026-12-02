@@ -10,7 +10,7 @@
 //! - `FindValue` consults the record store + the routing table. Its
 //!   `providers` leave out a record whose attestation expired or whose
 //!   attesting origin lost its seat in the attested namespace;
-//!   its `closer_nodes` name only bonded peers (ADR 022 §Routing Table); per
+//!   its `closer_nodes` name only participating peers (ADR 022 §Routing Table); per
 //!   ADR 022 §Lookup integrity the requester-side filters (XOR-distance,
 //!   active-staker, negative-cache, randomisation) stay the
 //!   requester's job and live in the iterative-lookup module
@@ -125,7 +125,7 @@ pub struct DhtHandler {
     /// Cached active-staker set consulted on every `Store` admission
     /// (ADR 022 §STORE Flow line 140). `Arc<dyn StakerSet>` so the
     /// handler is indifferent to the source: the daemon injects the
-    /// chain-backed projection of `CapacityBond`, tests inject an
+    /// chain-backed projection of `OperatorRegistry`, tests inject an
     /// in-memory set.
     staker_set: Arc<dyn StakerSet>,
     /// Checks each record's origin attestation on `Store` admission and
@@ -324,7 +324,7 @@ impl DhtHandler {
             }
             // The requester authenticated its NodeId via QUIC and spent a
             // rate-limit token; `note_peer_seen` adds or refreshes it only if
-            // the staker set holds it as bonded (ADR 022 §Routing Table).
+            // the staker set holds it as participating (ADR 022 §Routing Table).
             self.note_peer_seen(peer);
             if let Err(e) = self.handle_one(peer, send, recv).await {
                 // The per-request error already carries the ADR 013 app
@@ -362,8 +362,8 @@ impl DhtHandler {
         );
     }
 
-    /// Insert or refresh the peer in the routing table if it is bonded. Takes an
-    /// [`AuthenticatedNodeId`] — only the QUIC-bound identity may seed the
+    /// Insert or refresh the peer in the routing table if it participates.
+    /// Takes an [`AuthenticatedNodeId`] — only the QUIC-bound identity may seed the
     /// table, never a wire-provided `requester`/`holder` (the
     /// routing-table-poisoning guard, ADR 022 §Lookup integrity). Silently
     /// ignores the node's own id (the table itself enforces that, but
@@ -377,9 +377,9 @@ impl DhtHandler {
         // line per panic, not one per admitted request). A silent skip here
         // would drop every learned peer for the process lifetime after a
         // single panic elsewhere.
-        // Only a bonded peer enters the table (ADR 022 §Routing Table): a
-        // NodeId costs nothing, so admitting every inbound peer would let a
-        // stream of fresh ids displace the bonded entries.
+        // Only a participating peer enters the table (ADR 022 §Routing
+        // Table): a NodeId costs nothing, so admitting every inbound peer would
+        // let a stream of fresh ids displace the participating entries.
         with_lock(&self.routing, "dht routing table", |table| {
             table.insert_active(peer.node_id(), self.staker_set.as_ref(), Instant::now());
         });
@@ -787,7 +787,7 @@ impl DhtHandler {
 
     /// `FindValue` flow (ADR 022 §FIND\_VALUE Flow, responder side):
     /// the responder returns its known holders for `hash` plus the
-    /// K-closest bonded peers from the routing table. Per ADR 022 §Lookup
+    /// K-closest participating peers from the routing table. Per ADR 022 §Lookup
     /// integrity, requester-side filtering (XOR-distance check, active-
     /// staker filter, negative-cache consultation, randomisation)
     /// stays the requester's job: this node filters only its own
@@ -828,7 +828,7 @@ impl DhtHandler {
         }
     }
 
-    /// The up-to-`MAX_CLOSER_NODES` bonded routing-table peers closest to
+    /// The up-to-`MAX_CLOSER_NODES` participating routing-table peers closest to
     /// `target` in XOR keyspace, ready to drop into a wire `closer_nodes` field. `target`
     /// is a raw keyspace point so both a `NodeId` (`FindNode`) and a
     /// `ContentHash` (`FindValue`) fit.
@@ -842,7 +842,7 @@ impl DhtHandler {
             // `closest_active` already caps at `K_BUCKET_SIZE == MAX_CLOSER_NODES`,
             // so the `CloserNodes` invariant always holds; `unwrap_or_default` is
             // a belt-and-braces fallback that can't actually fire. It skips an
-            // entry that unbonded after it entered the table.
+            // entry that lapsed after it entered the table.
             wire::CloserNodes::try_new(table.closest_active(
                 target,
                 MAX_CLOSER_NODES,

@@ -762,7 +762,7 @@ pub struct ClientHandlerDeps {
     /// `StreamResponse`; every other use reads it only for its address.
     /// Client bindings are verified here, never signed.
     pub eth_signer: Arc<PrivateKeySigner>,
-    /// `CapacityBond` EIP-712 domain for the `StreamResponse` `operator_sig`.
+    /// `OperatorRegistry` EIP-712 domain for the `StreamResponse` `operator_sig`.
     pub stream_domain: Eip712Domain,
     /// EIP-712 domain for lane bindings.
     pub bind_domain: Eip712Domain,
@@ -1036,11 +1036,11 @@ pub struct ClientHandler {
     shed: Arc<crate::load_shed::LoadShedController>,
     cache: CacheEngine,
     eth_signer: Arc<PrivateKeySigner>,
-    /// `CapacityBond` EIP-712 domain for `StreamResponse.operator_sig`.
+    /// `OperatorRegistry` EIP-712 domain for `StreamResponse.operator_sig`.
     stream_domain: Eip712Domain,
     /// Held origin attestations, forwarded on `ok: true` responses.
     attestations: Option<Arc<crate::attestations::Attestations>>,
-    /// `CapacityBond` EIP-712 domain for ephemeral `BindNodeId` verification.
+    /// `OperatorRegistry` EIP-712 domain for ephemeral `BindNodeId` verification.
     bind_domain: Eip712Domain,
     /// The pools this node accepts, in configuration order (see
     /// [`ClientHandlerDeps::pools`]). Fixed at construction.

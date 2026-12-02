@@ -233,7 +233,7 @@ fn client_config(chain: &ChainFixture, keystore: &Path, pools: [Address; 2]) -> 
 rpc_url = "{rpc_url}"
 chain_id = {chain_id}
 eth_keystore = '{keystore}'
-capacity_bond_address = "{capacity_bond}"
+operator_registry_address = "{operator_registry}"
 buyer_working_deposit_micro_usdc = {DEPOSIT_MICRO_USDC}
 
 [[blockchain.payment_chains]]
@@ -242,7 +242,7 @@ chain_id = {chain_id}
 payment_pools = ["{first}", "{second}"]
 "#,
         keystore = keystore.display(),
-        capacity_bond = addrs.capacity_bond,
+        operator_registry = addrs.operator_registry,
         first = pools[0],
         second = pools[1],
     )

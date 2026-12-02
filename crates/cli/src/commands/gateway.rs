@@ -739,10 +739,12 @@ fn fill_chain_defaults(common: &mut ClientFetchArgs, file: &FileConfig) -> anyho
         );
         common.payment.pool_rpc_url = Some(payment.public_rpc.to_owned());
     }
-    if common.capacity_bond_address.is_none()
-        && bc.and_then(|b| b.capacity_bond_address.as_ref()).is_none()
+    if common.operator_registry_address.is_none()
+        && bc
+            .and_then(|b| b.operator_registry_address.as_ref())
+            .is_none()
     {
-        common.capacity_bond_address = Some(addresses.capacity_bond);
+        common.operator_registry_address = Some(addresses.operator_registry);
     }
     Ok(())
 }

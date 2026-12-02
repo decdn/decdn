@@ -914,16 +914,16 @@ pub struct DecdnMetrics {
     /// Each is also a `warn!`. Operator-visible name:
     /// `decdn_settlement_ledger_skipped_rows_total`.
     pub settlement_ledger_skipped_rows: Counter,
-    /// `decdn_capacity_bond_registry_resync_failures_total`: registry re-reads
+    /// `decdn_operator_registry_resync_failures_total`: registry re-reads
     /// of `getRegisteredNodes` that could not read chain state and kept the
     /// projections they already had. The staker set gates DHT `Store`
     /// admission, so a persistently failing re-read leaves it stale. Pairs
     /// with the liveness gauge below. Field has no `_total` suffix because the
     /// `OpenMetrics` encoder appends it.
-    pub capacity_bond_registry_resync_failures: Counter,
+    pub operator_registry_resync_failures: Counter,
     /// `decdn_staker_set_active_count` (#783): current cached active-staker
     /// set size, set on every registry read. A count holding flat while
-    /// `decdn_capacity_bond_registry_last_resync_timestamp_seconds` stops
+    /// `decdn_operator_registry_last_resync_timestamp_seconds` stops
     /// moving means the cache is frozen, not that the network lost operators.
     pub staker_set_active_count: Gauge,
     /// `decdn_staker_set_active_by_region{node_region}`: active-staker set
@@ -1981,12 +1981,21 @@ pub struct DecdnMetrics {
     pub warming_sources_blocked: Gauge,
 
     // ---- Chain-state refresh liveness ----
-    /// `decdn_capacity_bond_registry_last_resync_timestamp_seconds`: Unix time
-    /// of the capacity-bond registry's last successful read of
+    /// `decdn_operator_registry_last_resync_timestamp_seconds`: Unix time
+    /// of the operator registry's last successful read of
     /// `getRegisteredNodes`, the boot snapshot included. A dead or failing
     /// refresh loop stops advancing it; alert when it trails `time()` by more
     /// than a few refresh intervals (5 min each).
-    pub capacity_bond_registry_last_resync_timestamp_seconds: Gauge,
+    pub operator_registry_last_resync_timestamp_seconds: Gauge,
+    /// `decdn_operator_deposit_epochs_remaining`: whole epochs the node's own
+    /// operator deposit pays at the current rate and capacity
+    /// (`projectedDeposit / (effectiveMbps × currentRate)`), set on each
+    /// registry read. `i64::MAX` when an epoch burns nothing. Reads `0` until
+    /// the first read of a registered operator.
+    pub operator_deposit_epochs_remaining: Gauge,
+    /// `decdn_operator_participating`: `1` while the node's own operator
+    /// participates in the current epoch, else `0`. Set on each registry read.
+    pub operator_participating: Gauge,
     /// `decdn_origin_seat_last_reseed_timestamp_seconds`: Unix time of the
     /// origin-seat set's last successful read, the boot read included. Reads
     /// `0` until the boot read lands, and stays `0` on a node with no
@@ -2133,7 +2142,7 @@ pub struct DecdnMetrics {
     pub dht_lookup_round_timeouts: Counter,
     /// `decdn_dht_lookup_dial_timeouts_total`: lookup `FIND_VALUE` RPCs whose
     /// QUIC dial did not complete within `DHT_DIAL_TIMEOUT` (#2532). A steady
-    /// rate names a bonded peer that is offline. The lookup skips such a peer
+    /// rate names a participating peer that is offline. The lookup skips such a peer
     /// for `DIAL_FAILURE_COOLDOWN`, so while it stays down the rate is about one
     /// per node per cooldown, not one per lookup.
     pub dht_lookup_dial_timeouts: Counter,
@@ -3328,15 +3337,24 @@ recorders! {
     /// block fails with an error response and the read at the head succeeds.
     /// Pairs with the `warn!` in [`crate::chain_events::snapshot`].
     chain_snapshot_head_fallback => chain_snapshot_head_fallbacks.inc();
-    /// A capacity-bond registry re-read failed and the previous projections
-    /// were kept. Bumps `capacity_bond_registry_resync_failures_total`. Pairs
-    /// with the `warn!` in [`crate::dht::capacity_bond_registry`].
-    capacity_bond_registry_resync_failure => capacity_bond_registry_resync_failures.inc();
-    /// Stamp the capacity-bond registry's liveness gauge on a successful read.
+    /// A operator registry re-read failed and the previous projections
+    /// were kept. Bumps `operator_registry_resync_failures_total`. Pairs
+    /// with the `warn!` in [`crate::dht::operator_registry`].
+    operator_registry_resync_failure => operator_registry_resync_failures.inc();
+    /// Stamp the operator registry's liveness gauge on a successful read.
     /// Reads `0` until the boot snapshot lands, so any alert on it needs a
     /// `> 0` guard.
-    capacity_bond_registry_resync =>
-        capacity_bond_registry_last_resync_timestamp_seconds.set(unix_now_secs());
+    operator_registry_resync =>
+        operator_registry_last_resync_timestamp_seconds.set(unix_now_secs());
+    /// Publish whether the node's own operator participates in the current
+    /// epoch.
+    operator_participating(participating: bool) =>
+        operator_participating.set(i64::from(participating));
+    /// Publish the epochs the node's own operator deposit pays; `None` (an
+    /// epoch burns nothing) reads `i64::MAX`.
+    operator_deposit_epochs_remaining(epochs: Option<u64>) =>
+        operator_deposit_epochs_remaining
+            .set(epochs.map_or(i64::MAX, |e| i64::try_from(e).unwrap_or(i64::MAX)));
     /// Stamp the origin-seat liveness gauge on a successful seat read, the
     /// boot read included. Reads `0` until the boot read lands, so any alert
     /// on it needs a `> 0` guard.

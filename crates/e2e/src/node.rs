@@ -1129,7 +1129,7 @@ rpc_url = "{rpc_url}"
 eth_keystore = '{keystore}'
 chain_id = {chain_id}
 payment_chains = [{{ rpc_url = "{rpc_url}", chain_id = {chain_id}, payment_pools = ["{payment_pool}"] }}]
-capacity_bond_address = "{capacity_bond}"
+operator_registry_address = "{operator_registry}"
 content_blacklist_address = "{content_blacklist}"
 # Small so a ledger mutation, or a scope transition with no ledger record
 # (region ripening), is enforced within the test budget.
@@ -1174,7 +1174,7 @@ metrics_bind = "127.0.0.1"
         keystore = c.keystore.display(),
         chain_id = c.chain_id,
         payment_pool = a.payment_pool,
-        capacity_bond = a.capacity_bond,
+        operator_registry = a.operator_registry,
         content_blacklist = a.content_blacklist,
         publisher_registry = a.publisher_registry,
         origin_assignment = a.origin_assignment,

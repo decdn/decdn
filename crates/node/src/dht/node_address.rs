@@ -2,24 +2,23 @@
 //!
 //! The node-to-node cache-miss pull path discovers upstream providers by iroh
 //! [`NodeId`] (DHT `FIND_VALUE` / origin directory), but paying one requires
-//! its bonded operator address: [`crate::buyer_pool::BuyerPoolService`]
+//! its registered operator address: [`crate::buyer_pool::BuyerPoolService`]
 //! opens the USDC pool *to* that address, and the pull's open stage
 //! (`open_progressive_pull`) verifies the delivery `operator_sig`
 //! recovers *to* it. This module resolves that binding from the same
-//! `CapacityBond` data [`crate::dht::chain_staker_set::ChainStakerSet`] already
+//! `OperatorRegistry` data [`crate::dht::chain_staker_set::ChainStakerSet`] already
 //! reads — `getRegisteredNodes()` returns `NodeInfo { nodeId, ethAddress, .. }`
 //! — so no new contract surface is needed.
 //!
 //! This module owns the **projection** only. Because both views come from one
-//! contract, [`crate::dht::capacity_bond_registry`] does a single
+//! contract, [`crate::dht::operator_registry`] does a single
 //! `getRegisteredNodes` snapshot feeding both, building this via
 //! `ChainNodeAddressDirectory::from_parts` (#1110).
 //!
 //! The binding is set at `registerNode` and cleared at `deregisterNode`; it is
-//! unaffected by bond / unbond / ejection transitions (those flip
+//! unaffected by deposit / lapse / rejoin transitions (those flip
 //! `isActive`, which the *staker set* tracks separately). The snapshot applies
-//! no `isActive` filter: an operator below its bond floor is inactive but still
-//! payable.
+//! no `isActive` filter: a lapsed operator is inactive but still payable.
 //!
 //! # Failure model
 //!
@@ -41,13 +40,13 @@ use crate::dht::routing::NodeId;
 /// Names the projection in the poison-recovery `warn!`.
 const LABEL: &str = "ChainNodeAddressDirectory bindings";
 
-/// Read-only resolver from a provider's iroh [`NodeId`] to its bonded operator
+/// Read-only resolver from a provider's iroh [`NodeId`] to its registered operator
 /// Ethereum [`Address`]. Implementations MUST be cheap to clone (typically
 /// `Arc<inner>`); the pull orchestrator holds a long-lived
 /// `Arc<dyn NodeAddressResolver>` and calls [`Self::address_of`] once per
 /// candidate it intends to pay.
 pub trait NodeAddressResolver: Send + Sync + std::fmt::Debug {
-    /// The bonded operator address for `node_id`, or `None` if the node is not
+    /// The registered operator address for `node_id`, or `None` if the node is not
     /// currently registered. `None` means the caller MUST NOT attempt a paid
     /// pull from it — there is no address to pay or to verify the
     /// `operator_sig` against.
@@ -85,7 +84,7 @@ pub struct ChainNodeAddressDirectory {
 }
 
 impl ChainNodeAddressDirectory {
-    /// Assemble from the bindings state owned by `capacity_bond_registry`.
+    /// Assemble from the bindings state owned by `operator_registry`.
     pub(super) const fn from_parts(bindings: Arc<RwLock<HashMap<NodeId, Address>>>) -> Self {
         Self {
             proj: ChainProjection::from_parts(bindings, LABEL),

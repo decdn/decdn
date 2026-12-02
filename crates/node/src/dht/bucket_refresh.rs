@@ -64,7 +64,7 @@ pub const BUCKET_REFRESH_TICK: Duration = Duration::from_hours(1);
 /// as `decdn_dht_routing_table_size`.
 ///
 /// A response names whatever ids its sender likes, so only the ones
-/// `staker_set` holds as bonded enter the table.
+/// `staker_set` holds as participating enter the table.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_bucket_refresh(
     conns: Connections,
@@ -170,13 +170,13 @@ async fn refresh_all_non_empty_buckets(
 }
 
 /// Snapshot all non-empty buckets as `BucketPick`s. Returns one pick per
-/// bucket that holds a bonded entry, aimed at its most-recently-seen bonded
-/// entry; the caller fans the corresponding `FindNode` RPCs out in parallel.
+/// bucket that holds a participating entry, aimed at its most-recently-seen
+/// participating entry; the caller fans the corresponding `FindNode` RPCs out in parallel.
 fn all_non_empty_picks(table: &RoutingTable, staker_set: &dyn StakerSet) -> Vec<BucketPick> {
     (0..KEYSPACE_BITS)
         .filter_map(|idx| {
-            // The bucket's most-recently-seen bonded entry: an entry that
-            // unbonded since it entered is not a peer to ask.
+            // The bucket's most-recently-seen participating entry: an entry
+            // that lapsed since it entered is not a peer to ask.
             let peer = bucket_iter(table, idx)
                 .filter(|peer| staker_set.is_active(peer))
                 .last()
@@ -222,13 +222,13 @@ async fn refresh_one_bucket(
     let addr = EndpointAddr::new(target_pk);
     match client::find_node(conns, addr, target, self_node_id).await {
         Ok(resp) => {
-            // Insert the bonded peers from the response into the routing
+            // Insert the participating peers from the response into the routing
             // table. The bucket's freshness is updated by virtue of
             // these inserts moving entries to MRU. These are
             // response-learned ids (not the authenticated peer), inserted
             // as Kademlia probe candidates by design — distinct from the
             // `AuthenticatedNodeId`-gated recency refresh in the handler.
-            // An unbonded id is refused: the responder names whatever it
+            // A lapsed id is refused: the responder names whatever it
             // likes.
             let now = Instant::now();
             with_lock(routing, "dht routing table", |table| {

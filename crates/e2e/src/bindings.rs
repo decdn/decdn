@@ -50,7 +50,7 @@ alloy::sol! {
     /// `OperatorRegistry` operator-onboarding writes, deposit writes and
     /// participation reads.
     #[sol(rpc)]
-    contract CapacityBond {
+    contract OperatorRegistry {
         function fund(address operator, uint256 amount) external;
         function withdraw(uint256 amount, address to) external;
         function pause() external;

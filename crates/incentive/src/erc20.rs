@@ -17,7 +17,7 @@
 // The `sol!`-generated bindings include macro-emitted code that uses patterns
 // workspace clippy denies (raw indexing, `unwrap` on infallible conversions).
 // These allows scope the relaxation to this module only — same posture as
-// `payment_pool` and `capacity_bond`.
+// `payment_pool` and `operator_registry`.
 #[allow(
     clippy::expect_used,
     clippy::indexing_slicing,

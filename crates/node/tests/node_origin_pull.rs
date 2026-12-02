@@ -36,7 +36,7 @@ use decdn_client::LocalPullFault;
 use decdn_client::{PoolContext, Recovery};
 use decdn_incentive::{
     LaneKey, LaneState, MemoryPoolStateStore, PoolStateStore, StreamSigData, Voucher,
-    binding_signing_hash, capacity_bond_domain, min_payment, signed_to_wire_voucher,
+    binding_signing_hash, min_payment, operator_registry_domain, signed_to_wire_voucher,
     voucher_domain,
 };
 use decdn_node::buyer_pool::{OpenReported, PoolOpenPending, PoolOpener};
@@ -124,7 +124,7 @@ const fn domain_verifying() -> Address {
     Address::repeat_byte(0x11)
 }
 fn stream_domain() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, domain_verifying())
+    operator_registry_domain(CHAIN_ID, domain_verifying())
 }
 fn voucher_dom() -> Eip712Domain {
     voucher_domain(CHAIN_ID, Address::repeat_byte(0x34))
@@ -140,7 +140,7 @@ fn buyer_pool() -> decdn_node::node_origin::BuyerPool {
         .unwrap_or_else(|| unreachable!("one accepted pool"))
 }
 fn binding_dom() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x99))
+    operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x99))
 }
 
 /// A recorded `record_progress` call: `(provider, bytes_delivered, amount)`.
@@ -783,7 +783,7 @@ struct FixtureDiscovery {
     /// DHT servers to seed the routing table with, as `(id, socket)`. The
     /// builder primes the endpoint's address cache for each one, so the lookup
     /// can dial it by id, and adds each to the active stakers: the lookup
-    /// seeds only from bonded routing peers.
+    /// seeds only from participating routing peers.
     dht_peers: Vec<(iroh::PublicKey, std::net::SocketAddr)>,
     /// `NodeOriginConfig::open_fanout`: how many peers one discovery round may
     /// open.
@@ -11845,8 +11845,8 @@ impl OriginDirectory for MutableOriginDirectory {
     }
 }
 
-/// A cached entry can be disowned INSIDE its own 15s: a node ejected from the active
-/// set (chain ejection / an unbond below the floor) while its candidate-cache entry is still live. The
+/// A cached entry can be disowned INSIDE its own 15s: a node that leaves the active
+/// set (its deposit lapses) while its candidate-cache entry is still live. The
 /// cold path denies it via `filter_active_stakers`; the hit path bypasses
 /// `find_providers`, so it must re-apply `staker_set.is_active` itself (#1223). This
 /// proves that re-check FIRES — the ejected provider is skipped on the hit and NOT
@@ -14987,7 +14987,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         discovery.dht_peers.push((dht_id, dht_addr));
         dht_server = Some((dht_ep, dht_task));
     }
-    // D has a bonded operator address, so S opens it, and the open fails.
+    // D has a registered operator address, so S opens it, and the open fails.
     let addr_map = HashMap::from([
         (p_dht, p_eth),
         (o_dht, o_eth),

@@ -82,7 +82,7 @@ use decdn_client::sign_client_binding;
 use decdn_client::{PoolContext, stream_fetch};
 use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::{
-    BuyerPoolStore, MemoryBuyerPoolStore, PoolStateStore, capacity_bond_domain, voucher_domain,
+    BuyerPoolStore, MemoryBuyerPoolStore, PoolStateStore, operator_registry_domain, voucher_domain,
 };
 use decdn_node::buyer_pool::BuyerPoolService;
 use decdn_node::chain_events::boot_retry::BootRetry;
@@ -412,7 +412,7 @@ alloy::sol! {
     }
 
     #[sol(rpc)]
-    contract CapacityBondWrite {
+    contract OperatorRegistryWrite {
         function fund(address operator, uint256 amount) external;
         function effectiveMbps(address operator) external view returns (uint256);
         function currentRate() external view returns (uint256);
@@ -581,7 +581,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     let usdc_addr = deploy_mock_usdc(&admin, &contracts).await?;
     let cctp = anvil_deploy::deploy_loopback_cctp(&admin, &contracts).await?;
     run_deploy_script(&contracts, &rpc_url, (usdc_addr, cctp), node_addr).await?;
-    let (capacity_bond, token) = read_manifest(&manifest)?;
+    let (operator_registry, token) = read_manifest(&manifest)?;
     let receiver = anvil_deploy::manifest_contract(&manifest, "CctpSweepReceiver")?;
     let payment_pool = anvil_deploy::deploy_payment_pool(
         &contracts,
@@ -604,7 +604,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         .wallet(EthereumWallet::from((*client_signer).clone()))
         .connect_http(url.clone());
 
-    let bond = CapacityBondWrite::new(capacity_bond, node_provider.clone());
+    let registry = OperatorRegistryWrite::new(operator_registry, node_provider.clone());
     let token_erc20 = Erc20::new(token, node_provider.clone());
     let usdc_client = Erc20::new(usdc_addr, client_provider.clone());
     let usdc_admin = Erc20::new(usdc_addr, admin.clone());
@@ -614,15 +614,16 @@ async fn run_e2e() -> anyhow::Result<()> {
     // ---- 4. Activate the node operator: deposit + registerNode, then the
     // next epoch → isActive.
     let deposit = U256::from(OPERATOR_DEPOSIT_EPOCHS)
-        * bond.effectiveMbps(node_addr).call().await?
-        * bond.currentRate().call().await?;
+        * registry.effectiveMbps(node_addr).call().await?
+        * registry.currentRate().call().await?;
     token_erc20
-        .approve(capacity_bond, deposit)
+        .approve(operator_registry, deposit)
         .send()
         .await?
         .get_receipt()
         .await?;
-    bond.fund(node_addr, deposit)
+    registry
+        .fund(node_addr, deposit)
         .send()
         .await?
         .get_receipt()
@@ -631,8 +632,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     // `termsHash` is read from the deployed contract so registration matches
     // whatever genesis terms the deploy script committed (ADR 019 § Terms
     // Acceptance).
-    let terms_hash = bond.currentTermsHash().call().await?;
-    let bind_domain = capacity_bond_domain(CHAIN_ID, capacity_bond);
+    let terms_hash = registry.currentTermsHash().call().await?;
+    let bind_domain = operator_registry_domain(CHAIN_ID, operator_registry);
     // Ed25519 ownership proof: iroh key over
     // keccak256(nodeId ‖ ethAddr ‖ chainid ‖ registrationNonce=0) — PureEdDSA,
     // verified by the production Ed25519Verifier (dalek verify_strict parity).
@@ -646,17 +647,18 @@ async fn run_e2e() -> anyhow::Result<()> {
         .to_bytes()
         .to_vec();
 
-    bond.registerNode(
-        node_id,
-        Bytes::from_static(b"/ip4/127.0.0.1/udp/4242/quic-v1"),
-        "us-east-1".to_string(),
-        terms_hash,
-        Bytes::from(ed_sig),
-    )
-    .send()
-    .await?
-    .get_receipt()
-    .await?;
+    registry
+        .registerNode(
+            node_id,
+            Bytes::from_static(b"/ip4/127.0.0.1/udp/4242/quic-v1"),
+            "us-east-1".to_string(),
+            terms_hash,
+            Bytes::from(ed_sig),
+        )
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
     // The operator participates from the epoch after it registers with a
     // deposit: warp to just past the next epoch boundary.
     let head = admin
@@ -671,7 +673,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         .await?;
     let _: serde_json::Value = admin.raw_request("evm_mine".into(), ()).await?;
     anyhow::ensure!(
-        bond.isActive(node_addr).call().await?,
+        registry.isActive(node_addr).call().await?,
         "node operator must participate in the epoch after deposit + registerNode"
     );
 
@@ -704,7 +706,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     let metrics = Arc::new(Metrics::new());
     let voucher_dom = voucher_domain(CHAIN_ID, payment_pool);
     let domains = HandlerDomains {
-        stream_dom: capacity_bond_domain(CHAIN_ID, capacity_bond),
+        stream_dom: operator_registry_domain(CHAIN_ID, operator_registry),
         voucher: voucher_dom.clone(),
         binding: bind_domain.clone(),
     };

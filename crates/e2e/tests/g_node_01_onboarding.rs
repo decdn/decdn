@@ -72,7 +72,7 @@ use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context;
 use decdn_common::admin::AdminRpcClient;
 use decdn_e2e::assert as e2e_assert;
-use decdn_e2e::bindings::CapacityBond;
+use decdn_e2e::bindings::OperatorRegistry;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::client::{ClientFixture, DEPOSIT_MICRO_USDC};
@@ -538,7 +538,7 @@ async fn run_reregistration() -> anyhow::Result<()> {
         .await
         .err()
         .context("registerNode must reject a node id another address already owns")?;
-    e2e_assert::expect_revert_anyhow::<CapacityBond::NodeIdAlreadyBound>(
+    e2e_assert::expect_revert_anyhow::<OperatorRegistry::NodeIdAlreadyBound>(
         &err,
         "registerNode with a bound node id",
     )?;

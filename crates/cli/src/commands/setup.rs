@@ -35,8 +35,8 @@ use decdn_common::cli;
 use decdn_common::identity;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::Erc20;
-use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::eth_identity;
+use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_incentive::payment_pool::PaymentPool;
 
 use crate::commands::civil_time::days_from_civil;
@@ -235,7 +235,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_optional_config(config_path)?;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.operator_registry_address;
     let json = args.chain.common.json;
     let dry_run = args.chain.common.dry_run;
     // ---- Keys (idempotent — generate only on a clean slate). ----
@@ -267,7 +267,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                 return dry_run_without_keys(
                     &resolved,
                     &file,
-                    cb_addr,
+                    registry_addr,
                     args.mbps,
                     &args.multiaddrs,
                     clean_slate_external,
@@ -292,7 +292,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     let operator = signer.address();
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = CapacityBond::new(cb_addr, &provider);
+    let registry = OperatorRegistry::new(registry_addr, &provider);
     let node_secret = identity::load_or_generate(&resolved.data_dir).with_context(|| {
         format!(
             "failed to load node key from {}",
@@ -411,7 +411,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                 RegistrationStatus::Due => {
                     let multiaddrs =
                         register::registration_multiaddrs(&args.multiaddrs, &file, None)?;
-                    register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
+                    register::ensure_multiaddrs_fit(&registry, registry_addr, &multiaddrs).await?;
                     multiaddrs.len()
                 }
                 RegistrationStatus::AlreadyRegistered | RegistrationStatus::Divergent => 0,
@@ -477,8 +477,8 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     } else {
         let multiaddrs =
             register::registration_multiaddrs(&args.multiaddrs, &file, clean_slate_external)?;
-        register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
-        let terms_hash = accept_current_terms(&registry, cb_addr, args.accept_terms).await?;
+        register::ensure_multiaddrs_fit(&registry, registry_addr, &multiaddrs).await?;
+        let terms_hash = accept_current_terms(&registry, registry_addr, args.accept_terms).await?;
         Some((terms_hash, multiaddrs))
     };
 
@@ -530,7 +530,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                 &provider,
                 &signer,
                 &resolved.data_dir,
-                cb_addr,
+                registry_addr,
                 resolved.chain_id,
                 &args.region,
                 multiaddrs,
@@ -732,12 +732,12 @@ fn registration_status(
 /// hash and require the operator to accept it. Returns the hash to feed a due
 /// registration.
 async fn accept_current_terms<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
-    cb_addr: Address,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    registry_addr: Address,
     accept_flag: bool,
 ) -> anyhow::Result<B256> {
     let hash = registry.currentTermsHash().call().await.with_context(|| {
-        format!("failed to read currentTermsHash from the registry at {cb_addr}")
+        format!("failed to read currentTermsHash from the registry at {registry_addr}")
     })?;
     terms::ensure_accepted_async(hash, accept_flag).await?;
     Ok(hash)
@@ -745,7 +745,7 @@ async fn accept_current_terms<P: Provider + Clone>(
 
 /// The operator's bound node id and registry membership.
 async fn read_registration<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
 ) -> anyhow::Result<(B256, bool)> {
     let ctx = || {
@@ -783,7 +783,7 @@ struct Readiness {
 
 /// Read the operator's current registration state.
 async fn read_readiness<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
 ) -> anyhow::Result<Readiness> {
     let ctx = || "failed to read the registry readiness state".to_string();
@@ -862,7 +862,7 @@ const fn top_up(target: U256, deposit: U256) -> U256 {
 
 /// Read chain state and plan the declare and fund steps.
 async fn build_onboard_plan<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
     mbps: u64,
 ) -> anyhow::Result<OnboardPlan> {
@@ -900,7 +900,7 @@ async fn build_onboard_plan<P: Provider + Clone>(
 /// Declare (when the capacity differs), then fund the top-up (when there is
 /// one). `outcome` is caller-owned so a partial sequence survives the error.
 async fn execute_onboard<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     provider: P,
     plan: &OnboardPlan,
     outcome: &mut OnboardOutcome,
@@ -956,7 +956,7 @@ fn onboard_resume_hint(outcome: &OnboardOutcome) -> String {
 async fn dry_run_without_keys(
     resolved: &chain_ctx::Resolved,
     file: &chain_ctx::FileConfig,
-    cb_addr: Address,
+    registry_addr: Address,
     mbps: u64,
     explicit_multiaddrs: &[String],
     external: Option<Vec<std::net::SocketAddr>>,
@@ -972,7 +972,7 @@ async fn dry_run_without_keys(
                 resolved.rpc_url.len()
             )
         })?);
-    let registry = CapacityBond::new(cb_addr, &provider);
+    let registry = OperatorRegistry::new(registry_addr, &provider);
     let min_declared = registry
         .minDeclaredMbps()
         .call()
@@ -990,7 +990,7 @@ async fn dry_run_without_keys(
     let target = deposit::epochs_burn(epochs, effective_mbps, rate)
         .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
     let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, file, external)?;
-    register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
+    register::ensure_multiaddrs_fit(&registry, registry_addr, &multiaddrs).await?;
     let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(file));
     if json {
         let value = serde_json::json!({

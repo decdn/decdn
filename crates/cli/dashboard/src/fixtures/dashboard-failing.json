@@ -175,6 +175,11 @@
         ],
         "skipped": []
       }
+    },
+    "seat": {
+      "updated_unix_ms": 1793000600000,
+      "state": "unconfigured",
+      "message": "no seat to show: the config sets no blockchain.rpc_url"
     }
   }
 }

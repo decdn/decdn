@@ -10,6 +10,7 @@ fn plan(phase: Phase) -> Plan {
         phase,
         node_id: B256::repeat_byte(0x1D),
         deposit: U256::from(50_000u64),
+        target_deposit: U256::ZERO,
         declared_mbps: 500,
     }
 }
@@ -71,18 +72,38 @@ fn every_used_target_state_is_named() {
             },
             "node id",
         ),
-        (
-            TargetState {
-                deposit: U256::from(1u64),
-                ..TargetState::default()
-            },
-            "deposit",
-        ),
     ];
     for (state, needle) in cases {
         let problem = state.problem().expect("a used target is refused");
         assert!(problem.contains(needle), "{state:?}: {problem}");
     }
+}
+
+#[test]
+fn a_target_deposit_merges_into_the_moved_one() {
+    let p = Plan {
+        target_deposit: U256::from(7_000u64),
+        ..plan(Phase::Migrate)
+    };
+    assert_eq!(p.deposit_after(), U256::from(57_000u64));
+    let s = disclosure(&p);
+    assert!(
+        s.contains("7000 base units"),
+        "names the target's deposit: {s}"
+    );
+    assert!(s.contains("merges"), "{s}");
+    assert!(
+        s.contains("57000 base units"),
+        "names the merged total: {s}"
+    );
+    let kv = rendered(&p, false, None, true);
+    assert!(kv.lines().any(|l| l == "target_deposit_base=7000"), "{kv}");
+}
+
+#[test]
+fn disclosure_names_no_merge_for_an_empty_target() {
+    let s = disclosure(&plan(Phase::Migrate));
+    assert!(!s.contains("merges"), "{s}");
 }
 
 #[test]
@@ -173,7 +194,7 @@ async fn send_migrate_sends_one_migrate_call() {
 
     let registry_addr = Address::repeat_byte(0xCB);
     let rpc = ScriptedRpc::mined(mined_receipt(registry_addr, Vec::new()));
-    let registry = CapacityBond::new(registry_addr, rpc.clone().provider());
+    let registry = OperatorRegistry::new(registry_addr, rpc.clone().provider());
     let new_operator = Address::repeat_byte(0x0F);
     let acceptance = Bytes::from(vec![0x11; 65]);
     let mut tx = None;
@@ -185,7 +206,7 @@ async fn send_migrate_sends_one_migrate_call() {
     assert_eq!(
         sent.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
         vec![
-            CapacityBond::migrateCall {
+            OperatorRegistry::migrateCall {
                 newAddress: new_operator,
                 acceptance,
             }

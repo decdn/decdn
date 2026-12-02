@@ -53,8 +53,8 @@ pub trait StakerSet: Send + Sync + std::fmt::Debug {
 /// In-memory [`StakerSet`] over a fixed `NodeId` set: a test double.
 ///
 /// The runtime wires the chain-backed `ChainStakerSet` (reads
-/// `CapacityBond.getRegisteredNodes()` at startup, then again on each registry
-/// refresh) — see `capacity_bond_registry::bootstrap`.
+/// `OperatorRegistry.getRegisteredNodes()` at startup, then again on each registry
+/// refresh) — see `operator_registry::bootstrap`.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct ConfigStakerSet {

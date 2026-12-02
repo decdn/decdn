@@ -12,6 +12,7 @@ import type {
   Pool,
   PullKind,
   Pulls,
+  SeatView,
   UnreadableRecord,
 } from "./api";
 
@@ -433,4 +434,43 @@ export function earningsRows(e: EarningsResponse): EarningsRow[] {
     });
   }
   return rows;
+}
+
+export interface SeatLine {
+  /** Where the operator stands. */
+  text: string;
+  /** The seat earns nothing now, or soon will not. */
+  alert: boolean;
+  /** The command that fixes it; null when nothing needs fixing. */
+  fix: string | null;
+}
+
+/** What the seat panel says first: where the operator stands, and the fix. */
+export function seatLine(s: SeatView): SeatLine {
+  switch (s.participation) {
+    case "unregistered":
+      return {
+        text: "Not registered: the node takes no part in the network.",
+        alert: true,
+        fix: "decdn node register",
+      };
+    case "lapsed":
+      return {
+        text: "Lapsed: registered, but not participating this epoch.",
+        alert: true,
+        fix: "decdn node deposit fund, or decdn node deposit rejoin when the deposit covers an epoch",
+      };
+    case "joining":
+      return {
+        text: `Joins at epoch ${s.participating_since ?? "?"}.`,
+        alert: s.low_deposit,
+        fix: s.low_deposit ? "decdn node deposit fund" : null,
+      };
+    case "participating":
+      return {
+        text: `Participating since epoch ${s.participating_since ?? "?"}.`,
+        alert: s.low_deposit,
+        fix: s.low_deposit ? "decdn node deposit fund" : null,
+      };
+  }
 }

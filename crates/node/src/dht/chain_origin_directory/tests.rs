@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+use std::sync::RwLock;
+
 use super::*;
 use crate::dht::seated_origins::SeatedOriginSet;
-use std::sync::RwLock as StdRwLock;
 
 fn nid(b: u8) -> NodeId {
     NodeId::from_bytes([b; 32])
@@ -12,42 +14,17 @@ fn ns(n: u64) -> U256 {
     U256::from(n)
 }
 
-/// Stub staker set with a mutable active set, for liveness tests.
-#[derive(Debug)]
-struct StubStakers(StdRwLock<std::collections::HashSet<NodeId>>);
-
-impl StubStakers {
-    fn new(active: &[NodeId]) -> Self {
-        Self(StdRwLock::new(active.iter().copied().collect()))
-    }
-    fn set_active(&self, node_id: NodeId, active: bool) {
-        let mut guard = self.0.write().unwrap();
-        if active {
-            guard.insert(node_id);
-        } else {
-            guard.remove(&node_id);
-        }
-    }
-}
-
-impl StakerSet for StubStakers {
-    fn is_active(&self, node_id: &NodeId) -> bool {
-        self.0.read().unwrap().contains(node_id)
-    }
-    fn active_nodes(&self) -> Vec<NodeId> {
-        self.0.read().unwrap().iter().copied().collect()
-    }
-    fn len(&self) -> usize {
-        self.0.read().unwrap().len()
-    }
-}
-
 fn directory(
     seated: Arc<SeatedOriginSet>,
-    operator_to_node: HashMap<Address, NodeId>,
-    staker_set: Arc<StubStakers>,
+    operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
 ) -> ChainOriginDirectory {
-    ChainOriginDirectory::new(seated, Arc::new(RwLock::new(operator_to_node)), staker_set)
+    ChainOriginDirectory::new(seated, RegisteredOperators::new(operator_to_node))
+}
+
+fn bindings(pairs: &[(u8, u8)]) -> Arc<RwLock<HashMap<Address, NodeId>>> {
+    Arc::new(RwLock::new(
+        pairs.iter().map(|&(a, n)| (addr(a), nid(n))).collect(),
+    ))
 }
 
 #[tokio::test]
@@ -57,16 +34,7 @@ async fn resolves_the_seated_operators_of_a_namespace() {
         (ns(7), addr(0xB)),
         (ns(8), addr(0xC)),
     ]));
-    let stakers = Arc::new(StubStakers::new(&[nid(0xA), nid(0xB), nid(0xC)]));
-    let dir = directory(
-        seated,
-        HashMap::from([
-            (addr(0xA), nid(0xA)),
-            (addr(0xB), nid(0xB)),
-            (addr(0xC), nid(0xC)),
-        ]),
-        stakers,
-    );
+    let dir = directory(seated, bindings(&[(0xA, 0xA), (0xB, 0xB), (0xC, 0xC)]));
     assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA), nid(0xB)]);
     assert_eq!(dir.lookup_origins(ns(8)).await, vec![nid(0xC)]);
 }
@@ -74,8 +42,7 @@ async fn resolves_the_seated_operators_of_a_namespace() {
 #[tokio::test]
 async fn unseated_namespace_resolves_no_origins() {
     let seated = Arc::new(SeatedOriginSet::from_seats([(ns(7), addr(0xA))]));
-    let stakers = Arc::new(StubStakers::new(&[nid(0xA)]));
-    let dir = directory(seated, HashMap::from([(addr(0xA), nid(0xA))]), stakers);
+    let dir = directory(seated, bindings(&[(0xA, 0xA)]));
     assert!(dir.lookup_origins(ns(9)).await.is_empty());
     assert!(dir.lookup_origins(ns(0)).await.is_empty());
 }
@@ -83,12 +50,7 @@ async fn unseated_namespace_resolves_no_origins() {
 #[tokio::test]
 async fn seat_changes_take_effect_on_the_next_lookup() {
     let seated = Arc::new(SeatedOriginSet::new());
-    let stakers = Arc::new(StubStakers::new(&[nid(0xA)]));
-    let dir = directory(
-        Arc::clone(&seated),
-        HashMap::from([(addr(0xA), nid(0xA))]),
-        stakers,
-    );
+    let dir = directory(Arc::clone(&seated), bindings(&[(0xA, 0xA)]));
     assert!(dir.lookup_origins(ns(7)).await.is_empty());
     seated.replace([(ns(7), addr(0xA))]);
     assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA)]);
@@ -96,36 +58,32 @@ async fn seat_changes_take_effect_on_the_next_lookup() {
     assert!(dir.lookup_origins(ns(7)).await.is_empty());
 }
 
+/// Registration is read live: an operator that leaves the registry drops out
+/// of the next lookup.
 #[tokio::test]
-async fn liveness_is_applied_live_from_staker_set() {
+async fn registration_is_applied_live() {
     let seated = Arc::new(SeatedOriginSet::from_seats([
         (ns(7), addr(0xA)),
         (ns(7), addr(0xB)),
     ]));
-    let stakers = Arc::new(StubStakers::new(&[nid(0xA), nid(0xB)]));
-    let dir = directory(
-        seated,
-        HashMap::from([(addr(0xA), nid(0xA)), (addr(0xB), nid(0xB))]),
-        Arc::clone(&stakers),
-    );
+    let registry = bindings(&[(0xA, 0xA), (0xB, 0xB)]);
+    let dir = directory(seated, Arc::clone(&registry));
     assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA), nid(0xB)]);
-    stakers.set_active(nid(0xB), false);
+    registry.write().unwrap().remove(&addr(0xB));
     assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA)]);
 }
 
+/// An origin registers with no deposit and never participates, so a
+/// registered seated operator resolves whatever the participating set says;
+/// an operator with no reverse binding does not.
 #[tokio::test]
-async fn inactive_or_unbound_operators_are_filtered() {
-    // B is bonded-but-inactive; C has no reverse binding at all.
+async fn registered_origins_resolve_and_unbound_operators_are_filtered() {
+    // B is registered but does not participate; C has no reverse binding.
     let seated = Arc::new(SeatedOriginSet::from_seats([
         (ns(7), addr(0xA)),
         (ns(7), addr(0xB)),
         (ns(7), addr(0xC)),
     ]));
-    let stakers = Arc::new(StubStakers::new(&[nid(0xA)]));
-    let dir = directory(
-        seated,
-        HashMap::from([(addr(0xA), nid(0xA)), (addr(0xB), nid(0xB))]),
-        stakers,
-    );
-    assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA)]);
+    let dir = directory(seated, bindings(&[(0xA, 0xA), (0xB, 0xB)]));
+    assert_eq!(dir.lookup_origins(ns(7)).await, vec![nid(0xA), nid(0xB)]);
 }

@@ -31,6 +31,7 @@ use decdn_protocol::Region;
 use crate::commands::bundle_pull::human_bytes;
 use crate::commands::chain_ctx;
 use crate::commands::civil_time;
+use crate::commands::seat::{self, Seat, SeatRead};
 
 pub(crate) mod earnings_chain;
 
@@ -670,28 +671,44 @@ fn emit_drain_complete(w: &mut impl io::Write, json: bool, admin_closed: bool) -
 }
 
 /// `decdn node status`: call `admin_v1_status` on the running node and
-/// print a snapshot of its DHT participation health (issue #741).
+/// print a snapshot of its DHT participation health (issue #741), with the
+/// operator's seat in the registry (ADR 042) read from the chain the config
+/// file names.
 pub async fn status(args: &cli::StatusArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
-        args.admin_url.as_deref(),
-        args.config.as_deref().or(global_config),
-        args.timeout_ms,
-    )?;
+    let config_path = args.config.as_deref().or(global_config);
+    let (client, url) = admin_client(args.admin_url.as_deref(), config_path, args.timeout_ms)?;
 
     let parsed: StatusResponse = client
         .status()
         .await
         .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
+    // The seat is a chain read, tolerated to fail like the earnings line: the
+    // node still has a status to show, and the seat names why it is missing.
+    let seat = seat::read_reported(
+        config_path,
+        parsed.operator_address.as_deref(),
+        Duration::from_millis(args.timeout_ms),
+    )
+    .await;
 
     if args.json {
+        let body = StatusJson {
+            status: &parsed,
+            seat: match &seat {
+                Ok(s) => SeatRead::Ok(s.view()),
+                Err(reason) => SeatRead::Unavailable {
+                    reason: reason.clone(),
+                },
+            },
+        };
         let pretty =
-            serde_json::to_string_pretty(&parsed).context("failed to encode status as JSON")?;
+            serde_json::to_string_pretty(&body).context("failed to encode status as JSON")?;
         println!("{pretty}");
     } else {
         // The one-line earnings summary (#2598) is a second call, tolerated to
         // fail: a node without a settlement ledger still has a status to show,
-        // and the line names why the figures are missing. `--json` stays the
-        // raw `StatusResponse`; `node earnings --json` has the figures.
+        // and the line names why the figures are missing. `node earnings
+        // --json` has the figures.
         let earnings = client.earnings(EarningsRequest::default()).await;
         let line = match earnings {
             Ok(ref resp) => EarningsLine::Available(resp),
@@ -700,11 +717,20 @@ pub async fn status(args: &cli::StatusArgs, global_config: Option<&Path>) -> any
             }
         };
         let mut stdout = io::stdout().lock();
-        write_status(&mut stdout, &parsed, &line, wall_clock_us())
+        write_status(&mut stdout, &parsed, &line, &seat, wall_clock_us())
             .context("failed to write status report")?;
     }
 
     Ok(())
+}
+
+/// The `decdn node status --json` body: the node's `StatusResponse` with the
+/// operator's seat beside it under `seat`.
+#[derive(Debug, Serialize)]
+pub(crate) struct StatusJson<'a> {
+    #[serde(flatten)]
+    pub(crate) status: &'a StatusResponse,
+    pub(crate) seat: SeatRead,
 }
 
 /// `decdn node earnings`: what the node has earned, per period (#2598). In
@@ -1313,11 +1339,14 @@ fn format_age(delta_us: u64) -> String {
 /// Write`) so the formatting is unit-testable without an HTTP hop,
 /// mirroring [`write_lanes_table`]. The summary block uses stable
 /// `key=value` tokens so operator scripts can `grep` them without
-/// `--json`; the per-non-empty-bucket fill table follows.
+/// `--json`; the per-non-empty-bucket fill table follows. The `seat=` line
+/// follows the earnings line, whose `7d=` figure spans one epoch, so the
+/// burn per epoch and the USDC earned in one epoch read side by side.
 fn write_status(
     w: &mut impl io::Write,
     s: &StatusResponse,
     earnings: &EarningsLine<'_>,
+    seat: &Result<Seat, String>,
     now_us: u64,
 ) -> io::Result<()> {
     writeln!(w, "node_id={}", s.node_id)?;
@@ -1358,6 +1387,7 @@ fn write_status(
     writeln!(w, "chain_deny_tags={}", s.chain_deny_tags)?;
     writeln!(w, "{}", pull_through_line(s.pull_through.as_ref()))?;
     writeln!(w, "{}", earnings_summary_line(earnings))?;
+    writeln!(w, "{}", seat::seat_line(seat))?;
 
     if s.routing.buckets.is_empty() {
         return writeln!(w, "(routing table empty — no buckets populated)");
@@ -1457,7 +1487,7 @@ fn format_interval(secs: u64) -> String {
 }
 
 /// `decdn node lookup` — client-side discovery of active nodes via
-/// `CapacityBond.getRegisteredNodes` (#1481). The listing loads no keystore:
+/// `OperatorRegistry.getRegisteredNodes` (#1481). The listing loads no keystore:
 /// [`discovery::active_nodes`] builds its own signer-less read-only provider,
 /// so `chain_ctx::resolve`'s `keystore`/`data_dir` outputs are unused here.
 ///
@@ -1488,12 +1518,12 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
         })
         .transpose()?;
 
-    let candidates = discovery::active_nodes(&resolved.rpc_url, resolved.capacity_bond_address)
+    let candidates = discovery::active_nodes(&resolved.rpc_url, resolved.operator_registry_address)
         .await
         .with_context(|| {
             format!(
-                "failed to read active nodes from CapacityBond at {}",
-                resolved.capacity_bond_address
+                "failed to read active nodes from OperatorRegistry at {}",
+                resolved.operator_registry_address
             )
         })?;
     let filtered = filter_candidates(candidates, node_id, region);
@@ -1565,7 +1595,7 @@ impl From<NodeCandidate> for LookupRow {
 /// Open each of `candidates` over `cdn/client/v1` for a fixed sentinel hash
 /// and sort ascending by the connection's path RTT ([`rank_by_open`]). The
 /// endpoint is discovery-enabled, as `decdn get`'s is. The answers verify
-/// under the resolved `CapacityBond` domain.
+/// under the resolved `OperatorRegistry` domain.
 async fn open_and_rank(
     candidates: Vec<NodeCandidate>,
     args: &cli::LookupArgs,
@@ -1578,7 +1608,7 @@ async fn open_and_rank(
     let governance = decdn_client::session::GovernanceChain {
         rpc_url: resolved.rpc_url.clone(),
         chain_id: resolved.chain_id,
-        capacity_bond: resolved.capacity_bond_address,
+        operator_registry: resolved.operator_registry_address,
     };
     let relays = client_endpoint::resolve_relays(None, config_path)?;
     let discovery_cfg = client_endpoint::client_discovery(config_path)?;
@@ -1607,9 +1637,9 @@ async fn open_and_rank(
 /// node reads no chain before its answer, whatever pool the request names.
 /// The answer is signed, so the lookup needs no keystore, no buyer store
 /// and no `PaymentPool`. The key still signs the identity binding under
-/// `governance`'s `CapacityBond`, as every open carries one. Each answer must
+/// `governance`'s `OperatorRegistry`, as every open carries one. Each answer must
 /// verify against the candidate's registry address under the same
-/// `CapacityBond` domain. A candidate that cannot be reached
+/// `OperatorRegistry` domain. A candidate that cannot be reached
 /// (offline, no route, timeout), or whose answer does not verify, is kept at
 /// the end with `rtt_ms: None` and a warning on stderr rather than dropped
 /// or failing the whole lookup — the point of `--probe` is to rank the
@@ -1647,8 +1677,10 @@ async fn rank_by_open(
         Some(placeholder),
     )
     .await?;
-    let stream_dom =
-        decdn_incentive::capacity_bond_domain(governance.chain_id, governance.capacity_bond);
+    let stream_dom = decdn_incentive::operator_registry_domain(
+        governance.chain_id,
+        governance.operator_registry,
+    );
     // No node holds the latency probe hash, and every node answers it with a
     // signed `NotFound` at once.
     let hash = decdn_protocol::LATENCY_PROBE_HASH;

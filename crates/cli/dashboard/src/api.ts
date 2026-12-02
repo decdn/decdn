@@ -338,6 +338,37 @@ export interface EarningsResponse {
   pools: PoolEarnings[];
 }
 
+/** Where an operator stands in the registry this epoch. */
+export type Participation =
+  "unregistered" | "participating" | "joining" | "lapsed";
+
+/**
+ * The operator's seat in the registry: its TOKEN deposit, the per-epoch
+ * capacity burn it pays, and whether it participates. TOKEN amounts are
+ * base-unit decimal strings (18 decimals).
+ */
+export interface SeatView {
+  operator: string;
+  registered: boolean;
+  participation: Participation;
+  participating: boolean;
+  /** Registered with no run. */
+  lapsed: boolean;
+  /** The first epoch of the current run; null with no run. */
+  participating_since: number | null;
+  deposit_base: string;
+  rate_base: string;
+  burn_per_epoch_base: string;
+  /** Whole epochs the deposit pays for; null when an epoch burns nothing. */
+  epochs_left: number | null;
+  /** The seat runs on fewer than four epochs of deposit. */
+  low_deposit: boolean;
+  effective_mbps: number;
+  declared_mbps: number;
+  /** The floor of the current run, or the one a join takes. */
+  floor_mbps: number;
+}
+
 export interface ProtocolShare {
   pending_micro_usdc: number;
   pending_bytes: number;
@@ -434,6 +465,7 @@ export type NodeSection = {
   lanes: Part<LanesResponse>;
   earnings: Part<EarningsResponse>;
   pools: Part<BuyerPoolsResponse>;
+  seat: Part<SeatView>;
 } & NodeState;
 
 /** The dashboard's `/_status` body. */

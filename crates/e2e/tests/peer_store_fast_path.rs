@@ -60,10 +60,10 @@
 //! **Registry-outage fallback is NOT covered here —
 //! documented limitation, not a faked test.** `decdn get`'s CLI surface has
 //! no way to break the `OperatorRegistry` read in isolation:
-//! `--capacity-bond-address` is also the ADR 005 client-binding EIP-712
+//! `--operator-registry-address` is also the ADR 005 client-binding EIP-712
 //! domain's `verifyingContract` (`crates/client/src/funding.rs`'s
-//! `attach_client_binding`:`capacity_bond_domain(chain.chain_id,
-//! capacity_bond)`), computed identically on the node side from ITS OWN
+//! `attach_client_binding`:`operator_registry_domain(chain.chain_id,
+//! operator_registry)`), computed identically on the node side from ITS OWN
 //! (unchanged, correct) config — so pointing the flag anywhere else makes
 //! every subsequent delivery request's binding fail `verify_binding` and the
 //! node reset the stream (`APP_ERR_MALFORMED_MESSAGE`), regardless of whether
@@ -178,7 +178,7 @@ async fn run() -> anyhow::Result<()> {
     ensure_decdn_cli_built()?;
     let chain = ChainFixture::launch().await?;
 
-    // Three independently-bonded holders of the SAME blob — see the module
+    // Three independently registered holders of the SAME blob — see the module
     // docs for why three is the minimum fixture shape that can reach
     // `MIN_FRESH_CANDIDATES`.
     let blob = make_blob();
@@ -517,8 +517,8 @@ fn fetch_argv(
         format!("decdn:{}", hash.to_hex()),
         "-o".into(),
         out.display().to_string(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),

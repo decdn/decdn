@@ -3,9 +3,9 @@ use super::*;
 /// A governance manifest in the shape `DeployProtocol.s.sol` writes.
 const GOVERNANCE_MANIFEST: &str = r#"{
   "chainId": 11155111,
-  "config": { "minBond": "50000000000000000000000" },
+  "config": { "timelockDelay": 172800 },
   "contracts": {
-    "CapacityBond": "0x0000000000000000000000000000000000000001",
+    "OperatorRegistry": "0x0000000000000000000000000000000000000001",
     "CctpSweepReceiver": "0x0000000000000000000000000000000000000002",
     "ContentBlacklist": "0x0000000000000000000000000000000000000003",
     "FeeRouter": "0x0000000000000000000000000000000000000004",
@@ -59,7 +59,7 @@ pub(crate) static FIXTURE: KnownChain = KnownChain {
 fn the_governance_manifest_yields_the_governance_set() -> anyhow::Result<()> {
     let a = FIXTURE.addresses()?;
     assert_eq!(
-        a.capacity_bond,
+        a.operator_registry,
         "0x0000000000000000000000000000000000000001"
     );
     assert_eq!(
@@ -134,7 +134,7 @@ fn every_known_chain_manifest_parses_and_matches() {
         // applies to a user-supplied address — a bad-checksum manifest is
         // caught here at CI, not on an operator's first `config validate`.
         for (field, value) in [
-            ("capacity_bond", &addrs.capacity_bond),
+            ("operator_registry", &addrs.operator_registry),
             ("content_blacklist", &addrs.content_blacklist),
             ("origin_assignment", &addrs.origin_assignment),
             ("publisher_registry", &addrs.publisher_registry),

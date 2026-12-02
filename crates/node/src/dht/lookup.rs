@@ -483,21 +483,24 @@ fn fold_response(
     // survived, so `coverage` rides along to `record_provider` rather than
     // being dropped by a `Vec<NodeId>` round-trip.
     let provider_ids: Vec<NodeId> = resp.providers.iter().map(|p| p.node).collect();
-    let bonded: HashSet<NodeId> = filter_active_stakers(provider_ids, staker_set)
+    let participating: HashSet<NodeId> = filter_active_stakers(provider_ids, staker_set)
         .into_iter()
         .collect();
-    let openable: HashSet<NodeId> =
-        filter_negative_cache(bonded.iter().copied().collect(), target, negative_cache)
-            .into_iter()
-            .collect();
+    let openable: HashSet<NodeId> = filter_negative_cache(
+        participating.iter().copied().collect(),
+        target,
+        negative_cache,
+    )
+    .into_iter()
+    .collect();
 
-    // Filter 4 runs over every bonded provider, so an origin named only by a
-    // record filter 3 dropped still reaches the fallback.
+    // Filter 4 runs over every participating provider, so an origin named only
+    // by a record filter 3 dropped still reaches the fallback.
     let mut dropped = 0usize;
     for p in resp
         .providers
         .into_iter()
-        .filter(|p| bonded.contains(&p.node))
+        .filter(|p| participating.contains(&p.node))
     {
         match state.attesting_origin(verifier, target, &p.attestation) {
             Some(origin) => {
@@ -644,8 +647,8 @@ impl LookupState {
         // the skip list describe one table state. The seed is the nearest
         // `seed_count` peers that are NOT cooling: the table is read past the
         // seed count by the number of cooling peers, so cooling peers near the
-        // target cannot crowd a live peer out of the seed. Only bonded peers
-        // seed it: an entry that unbonded since it entered the table is
+        // target cannot crowd a live peer out of the seed. Only participating
+        // peers seed it: an entry that lapsed since it entered the table is
         // skipped like any non-participant.
         let seed_count = cfg.alpha.get().saturating_mul(4);
         let now = Instant::now();
@@ -670,9 +673,9 @@ impl LookupState {
         state
     }
 
-    /// The nearest `seed_count` bonded peers to `target` that are not cooling
-    /// at `now`, the cooling snapshot itself, and how many cooling peers the
-    /// seed passed over on its way to that count.
+    /// The nearest `seed_count` participating peers to `target` that are not
+    /// cooling at `now`, the cooling snapshot itself, and how many cooling
+    /// peers the seed passed over on its way to that count.
     fn seed_from(
         table: &mut RoutingTable,
         staker_set: &dyn StakerSet,

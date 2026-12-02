@@ -27,7 +27,7 @@ use decdn_cache::range_pull::{IROH_BLOCK_SIZE, align_range, encode_verified_rang
 use decdn_cache::{CHUNK_GROUP_BYTES, CacheEngine, Hash, HttpOrigin};
 use decdn_incentive::{
     LaneState, MemoryPoolStateStore, PoolStateStore, Voucher, binding_signing_hash,
-    capacity_bond_domain, signed_to_wire_voucher, voucher_domain,
+    operator_registry_domain, signed_to_wire_voucher, voucher_domain,
 };
 use decdn_protocol::client::{ClientBinding, ClientMessage, StreamRequest, StreamRequestExt};
 use decdn_protocol::{ALPN_CLIENT, CHUNK_BYTES, MB_BYTES, encode_stream_request, write_frame};
@@ -47,13 +47,13 @@ const CHAIN_ID: u64 = 421_614;
 const RATE_PER_MB: u64 = 10;
 
 fn stream_dom() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x11))
+    operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x11))
 }
 fn voucher_dom() -> Eip712Domain {
     voucher_domain(CHAIN_ID, Address::repeat_byte(0x34))
 }
 fn binding_dom() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x99))
+    operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x99))
 }
 fn domains() -> HandlerDomains {
     HandlerDomains {

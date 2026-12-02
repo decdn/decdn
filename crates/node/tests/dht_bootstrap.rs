@@ -199,18 +199,18 @@ async fn client_find_node_roundtrip_via_dht_client_module() -> anyhow::Result<()
     Ok(())
 }
 
-/// #2708: the routing pool holds bonded operators only. An unbonded peer that
+/// #2708: the routing pool holds participating operators only. A lapsed peer that
 /// contacts the server does not enter its table, and a `FindNode` answer names
-/// no entry that has unbonded since it entered.
+/// no entry that has lapsed since it entered.
 #[tokio::test(flavor = "multi_thread")]
-async fn find_node_neither_learns_nor_names_an_unbonded_peer() -> anyhow::Result<()> {
-    let bonded = NodeId::from_bytes([0xB0u8; 32]);
-    let unbonded_since = NodeId::from_bytes([0xB1u8; 32]);
-    let server = spin_up_server(HashSet::from([*bonded.as_bytes()])).await?;
+async fn find_node_neither_learns_nor_names_a_lapsed_peer() -> anyhow::Result<()> {
+    let participating = NodeId::from_bytes([0xB0u8; 32]);
+    let lapsed_since = NodeId::from_bytes([0xB1u8; 32]);
+    let server = spin_up_server(HashSet::from([*participating.as_bytes()])).await?;
     {
         let mut t = server.routing.lock().unwrap();
-        t.insert(bonded);
-        t.insert(unbonded_since);
+        t.insert(participating);
+        t.insert(lapsed_since);
     }
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let client_id = NodeId::from_bytes(*client_ep.id().as_bytes());
@@ -223,10 +223,10 @@ async fn find_node_neither_learns_nor_names_an_unbonded_peer() -> anyhow::Result
     )
     .await?;
 
-    assert_eq!(resp.closer_nodes.as_slice(), [bonded]);
+    assert_eq!(resp.closer_nodes.as_slice(), [participating]);
     assert!(
         !server.routing.lock().unwrap().contains(&client_id),
-        "an unbonded peer that contacts the server stays out of its table"
+        "a lapsed peer that contacts the server stays out of its table"
     );
 
     client_ep.close().await;
@@ -303,11 +303,11 @@ async fn bootstrap_seeds_routing_and_runs_self_lookup() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #2708: bootstrap adds only the bonded ids a responder names. The seed names
-/// a peer it holds as bonded, which this client's staker set does not hold, so
+/// #2708: bootstrap adds only the participating ids a responder names. The seed names
+/// a peer it holds as participating, which this client's staker set does not hold, so
 /// the client's table gets the seed and not the named peer.
 #[tokio::test(flavor = "multi_thread")]
-async fn bootstrap_refuses_an_unbonded_id_a_responder_names() -> anyhow::Result<()> {
+async fn bootstrap_refuses_a_lapsed_id_a_responder_names() -> anyhow::Result<()> {
     let named = NodeId::from_bytes([0xC3u8; 32]);
     let server = spin_up_server(HashSet::from([*named.as_bytes()])).await?;
     server.routing.lock().unwrap().insert(named);
@@ -345,7 +345,7 @@ async fn bootstrap_refuses_an_unbonded_id_a_responder_names() -> anyhow::Result<
     {
         let t = client_routing.lock().unwrap();
         assert!(t.contains(&NodeId::from_bytes(*server.id.as_bytes())));
-        assert!(!t.contains(&named), "an unbonded named id stays out");
+        assert!(!t.contains(&named), "a lapsed named id stays out");
     }
 
     client_ep.close().await;
@@ -397,7 +397,7 @@ async fn client_store_lands_record_at_server() -> anyhow::Result<()> {
 
 /// ADR 022 § Origin Attestation: a staked holder whose record carries an
 /// attestation that does not verify for the hash is refused, and nothing is
-/// stored — a bonded node cannot advertise content no seated origin served.
+/// stored — a participating node cannot advertise content no seated origin served.
 #[tokio::test(flavor = "multi_thread")]
 async fn client_store_with_an_unverified_attestation_is_refused() -> anyhow::Result<()> {
     let client_sk = fresh_key();

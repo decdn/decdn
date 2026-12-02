@@ -1,10 +1,10 @@
-//! Shared plumbing for the on-chain `node` subcommands (`register`, `bond`).
+//! Shared plumbing for the on-chain `node` subcommands (`register`, `deposit`, `declare`, …).
 //!
 //! Resolves the blockchain coordinates (flag > `[blockchain]`/`[identity]`
 //! TOML config > default) and loads the operator's keystore signer. Commands
 //! then build a wallet-filled provider with
 //! [`decdn_client::provider::build_provider`] and construct their
-//! `CapacityBond` instance against it.
+//! `OperatorRegistry` instance against it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -92,6 +92,14 @@ impl FileConfig {
     /// `blockchain.chain_id`, when the file sets it.
     pub fn chain_id(&self) -> Option<u64> {
         self.blockchain.as_ref().and_then(|b| b.chain_id)
+    }
+
+    /// `blockchain.operator_registry_address` as written, when the file sets
+    /// it.
+    pub fn operator_registry_address(&self) -> Option<&str> {
+        self.blockchain
+            .as_ref()
+            .and_then(|b| b.operator_registry_address.as_deref())
     }
 
     /// The `[[blockchain.payment_chains]]` entries, in configured order.
@@ -194,7 +202,7 @@ struct FileCache {
 struct FileBlockchain {
     rpc_url: Option<String>,
     chain_id: Option<u64>,
-    capacity_bond_address: Option<String>,
+    operator_registry_address: Option<String>,
     eth_keystore: Option<PathBuf>,
     publisher_registry_address: Option<String>,
     origin_assignment_address: Option<String>,
@@ -231,7 +239,7 @@ pub struct Resolved {
     /// EVM chain id, checked against what the endpoint reports.
     pub chain_id: u64,
     /// Operator registry address the on-chain `node` commands act on.
-    pub capacity_bond_address: Address,
+    pub operator_registry_address: Address,
     /// Path to the operator's Ethereum keystore file.
     pub keystore: PathBuf,
     /// Node data directory; the keystore and node key default to paths
@@ -317,21 +325,22 @@ pub fn resolve(chain: &cli::ChainArgs, file: &FileConfig) -> anyhow::Result<Reso
     // `resolve_common` first so `rpc_url` is the first missing-field reported
     // (preserves the original error priority before the shared extraction).
     let (rpc_url, chain_id, data_dir, keystore) = resolve_common(&chain.common, file)?;
-    let capacity_bond_raw = chain
-        .capacity_bond_address
+    let operator_registry_raw = chain
+        .operator_registry_address
         .clone()
-        .or_else(|| bc.and_then(|b| b.capacity_bond_address.clone()))
+        .or_else(|| bc.and_then(|b| b.operator_registry_address.clone()))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "capacity_bond_address not set (pass --capacity-bond-address or set \
-                 blockchain.capacity_bond_address)"
+                "operator_registry_address not set (pass --operator-registry-address or set \
+                 blockchain.operator_registry_address)"
             )
         })?;
-    let capacity_bond_address = parse_nonzero_address(&capacity_bond_raw, "capacity_bond_address")?;
+    let operator_registry_address =
+        parse_nonzero_address(&operator_registry_raw, "operator_registry_address")?;
     Ok(Resolved {
         rpc_url,
         chain_id,
-        capacity_bond_address,
+        operator_registry_address,
         keystore,
         data_dir,
     })

@@ -18,8 +18,8 @@
 //!
 //! # Domain
 //!
-//! The EIP-712 domain names the `CapacityBond` deployment (name
-//! `"CapacityBond"`, version `"1"`, its chain id and address), so a binding is
+//! The EIP-712 domain names the `OperatorRegistry` deployment (name
+//! `"OperatorRegistry"`, version `"1"`, its chain id and address), so a binding is
 //! bound to one network deployment, preventing cross-chain replay (ADR 003
 //! §Binding Message Format). The domain is an off-chain namespace: no contract
 //! verifies these signatures.
@@ -37,13 +37,13 @@ use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256, Signature};
 use alloy::sol_types::{SolStruct, eip712_domain};
 
-/// EIP-712 domain `name` field for the `CapacityBond` deployment. Signer and
+/// EIP-712 domain `name` field for the `OperatorRegistry` deployment. Signer and
 /// verifier must agree on it: a mismatch produces a different digest and every
 /// signature fails to recover the expected address.
-pub const CAPACITY_BOND_DOMAIN_NAME: &str = "CapacityBond";
+pub const OPERATOR_REGISTRY_DOMAIN_NAME: &str = "OperatorRegistry";
 
 /// EIP-712 domain `version` field.
-pub const CAPACITY_BOND_DOMAIN_VERSION: &str = "1";
+pub const OPERATOR_REGISTRY_DOMAIN_VERSION: &str = "1";
 
 // Solidity struct mirroring ADR 003 §Binding Message Format. The `sol!` macro
 // uses the Rust struct name as the Solidity type name, so it is wrapped in a
@@ -59,17 +59,17 @@ mod sol_types {
 
 use sol_types::BindNodeId as BindNodeIdSol;
 
-/// Construct the `CapacityBond` EIP-712 domain for a given deployment.
+/// Construct the `OperatorRegistry` EIP-712 domain for a given deployment.
 ///
 /// Every off-chain operator and client signature shares it: `BindNodeId` here,
 /// the `StreamResponse` signature ([`crate::stream_sig`]) and the
 /// `OriginAttestation` ([`crate::origin_attestation`]). Each signs a distinct
 /// type name, so no signature verifies as another type.
 #[must_use]
-pub fn capacity_bond_domain(chain_id: u64, verifying_contract: Address) -> Eip712Domain {
+pub fn operator_registry_domain(chain_id: u64, verifying_contract: Address) -> Eip712Domain {
     eip712_domain! {
-        name: CAPACITY_BOND_DOMAIN_NAME,
-        version: CAPACITY_BOND_DOMAIN_VERSION,
+        name: OPERATOR_REGISTRY_DOMAIN_NAME,
+        version: OPERATOR_REGISTRY_DOMAIN_VERSION,
         chain_id: chain_id,
         verifying_contract: verifying_contract,
     }

@@ -649,7 +649,7 @@ pub struct NodeOriginDeps {
     /// and the supplement when a ranged pull's discovered holders do not span the
     /// blob.
     pub origin_directory: Arc<dyn OriginDirectory>,
-    /// Resolves a provider `NodeId` to its bonded operator Ethereum address.
+    /// Resolves a provider `NodeId` to its registered operator Ethereum address.
     pub addr_resolver: Arc<dyn NodeAddressResolver>,
     /// Buyer-side payment-pool service (opens/reuses this node's pool and pins a lane per
     /// provider).
@@ -663,12 +663,12 @@ pub struct NodeOriginDeps {
     /// EIP-712 domain verifying the delivery `operator_sig` (ADR 005 § Signer
     /// binding).
     pub stream_domain: Eip712Domain,
-    /// `CapacityBond` EIP-712 bind domain (ADR 005). Used to sign the client
+    /// `OperatorRegistry` EIP-712 bind domain (ADR 005). Used to sign the client
     /// identity binding this node attaches — over its OWN iroh `NodeId` with
     /// the buyer key — to every node→node pull, so an upstream node can prove
     /// this node signs for a known lane on the named pool at admission (#1117).
     /// Built from
-    /// `chain_id` + the `CapacityBond` address, identical to the domain the
+    /// `chain_id` + the `OperatorRegistry` address, identical to the domain the
     /// serving side verifies against.
     pub bind_domain: Eip712Domain,
     /// Local per-peer reputation score store (folded on each pull outcome).
@@ -685,7 +685,7 @@ pub struct NodeOriginDeps {
     pub candidate_cache: CandidateCache,
     /// Node metrics for the paid-pull observability counters (#831).
     pub metrics: Arc<Metrics>,
-    /// The `CapacityBond` registry's `NodeId → regionHint` projection (ADR 030),
+    /// The `OperatorRegistry`'s `NodeId → regionHint` projection (ADR 030),
     /// read on the selection/pull path to apply the region-latency penalty to a
     /// same-region peer that answers slower than the ceiling.
     pub registry_regions: Arc<std::sync::RwLock<HashMap<DhtNodeId, String>>>,
@@ -1710,9 +1710,9 @@ async fn open_candidate(
     };
     let rtt = ms_to_u32(rtt_ms);
     // Peer's self-attested region (ADR 030), resolved from the on-chain
-    // `CapacityBond` registry projection; empty when the registry has no
+    // `OperatorRegistry` projection; empty when the registry has no
     // region hint for this peer.
-    let region = crate::dht::capacity_bond_registry::region_of(
+    let region = crate::dht::operator_registry::region_of(
         &deps.registry_regions,
         DhtNodeId::from_bytes(*peer.as_bytes()),
     )
@@ -1793,8 +1793,8 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         // the local registry cache" before opening `cdn/client/v1`. The cold path
         // applies this inside `find_providers` (`filter_active_stakers`); the hit
         // path bypasses `find_providers`, so re-apply it here. `addr_resolver` is
-        // NOT this guard — the address binding survives ejection and unbonding
-        // (only deregistration clears it), which would otherwise let a node ejected inside the
+        // NOT this guard — the address binding survives a lapse (only
+        // deregistration clears it), which would otherwise let a node that lapsed inside the
         // TTL win a paid pull the cold path denies (#1223).
         //
         // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that is
@@ -1811,7 +1811,7 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
             continue;
         };
         let region =
-            crate::dht::capacity_bond_registry::region_of(&deps.registry_regions, provider.node_id)
+            crate::dht::operator_registry::region_of(&deps.registry_regions, provider.node_id)
                 .unwrap_or_default();
         // Deliberately NOT re-running the ADR 030 region-latency penalty here,
         // unlike `open_candidate`. That penalty reads an open's `rtt` as EVIDENCE
@@ -2201,7 +2201,7 @@ const fn no_step_why(stepped: &Stepped) -> &'static str {
 
 /// Attach this node's ADR 005 client identity binding to an upstream pull's
 /// `PoolContext` (#1117). Signs over our OWN endpoint `NodeId` with the
-/// lane's buyer key (`ctx.client_signer`) under the `CapacityBond` bind
+/// lane's buyer key (`ctx.client_signer`) under the `OperatorRegistry` bind
 /// domain, so the upstream can prove at admission that we sign for a known
 /// lane on the named pool. A signing failure drops the candidate rather than
 /// sending an unbound request the upstream would refuse: try the next provider

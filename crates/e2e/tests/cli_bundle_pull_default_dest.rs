@@ -229,7 +229,7 @@ async fn run_until(
 
 /// The `decdn get` argv (after the `get` subcommand) to pull the bundle whose
 /// manifest has hash `hex` from this one node, with no `-o` and the chain
-/// coordinates as flags, so no config file is needed. `--capacity-bond-address`
+/// coordinates as flags, so no config file is needed. `--operator-registry-address`
 /// is the EIP-712 `verifyingContract` of the buyer's ADR 005 identity binding,
 /// which the node requires on every paid request.
 fn bundle_get_argv(
@@ -259,8 +259,8 @@ fn bundle_get_argv(
         ),
         "--pool-rpc-url".into(),
         chain.rpc_url(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--data-dir".into(),
         data_dir.display().to_string(),
         "--keystore".into(),

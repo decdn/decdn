@@ -209,7 +209,27 @@ fn node_waiting(state: NodeState) -> NodeSection {
         lanes: Part::waiting(),
         earnings: Part::waiting(),
         pools: Part::waiting(),
+        seat: Part::waiting(),
     }
+}
+
+/// A participating operator at 100 Mbps and 0.5 TOKEN per Mbps, on a
+/// deposit of 1300.25 TOKEN.
+fn seat() -> SeatView {
+    use alloy::primitives::{Address, U256};
+    const TOKEN: u128 = 1_000_000_000_000_000_000;
+    super::super::super::seat::Seat {
+        operator: OPERATOR.parse::<Address>().unwrap(),
+        registered: true,
+        participating: true,
+        participating_since: 2_960,
+        deposit: U256::from(1_300 * TOKEN + TOKEN / 4),
+        rate: U256::from(TOKEN / 2),
+        effective_mbps: U256::from(100u64),
+        declared_mbps: U256::from(100u64),
+        floor_mbps: U256::from(50u64),
+    }
+    .view()
 }
 
 fn node_up() -> NodeSection {
@@ -331,6 +351,7 @@ fn node_up() -> NodeSection {
             }],
             skipped: Vec::new(),
         }),
+        seat: ok(seat()),
         ..node_waiting(NodeState::Up)
     }
 }
@@ -414,6 +435,12 @@ fn a_status_with_failing_sources_keeps_its_shape() {
     node.health = Part {
         updated_unix_ms: Some(NOW_MS),
         read: Read::Error { message },
+    };
+    node.seat = Part {
+        updated_unix_ms: Some(NOW_MS),
+        read: Read::Unconfigured {
+            message: "no seat to show: the config sets no blockchain.rpc_url".to_owned(),
+        },
     };
     let mut status = base(
         GatewayState::Error {

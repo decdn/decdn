@@ -36,7 +36,7 @@ use crate::chain_events::boot_retry::BootRetry;
 use crate::chain_events::refresh::run_refresh_loop;
 use crate::chain_events::snapshot::snapshot_block;
 use crate::chain_events::timed;
-use crate::dht::capacity_bond_registry::RefreshTask;
+use crate::dht::operator_registry::RefreshTask;
 use crate::dht::seated_origins::{SeatedOriginSet, SeatedOrigins};
 use crate::metrics::Metrics;
 

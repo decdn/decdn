@@ -89,11 +89,11 @@ pub struct BlockchainArgs {
     #[arg(long, value_name = "PATH", env = "DECDN_KEYSTORE_PASSWORD_FILE")]
     pub keystore_password_file: Option<PathBuf>,
 
-    /// `CapacityBond` contract address (0x-prefixed hex). Also the EIP-712
+    /// `OperatorRegistry` contract address (0x-prefixed hex). Also the EIP-712
     /// `verifyingContract` for the stream response signature `operator_sig`
     /// (ADR 005 § Signer binding).
-    #[arg(long, value_name = "ADDR", env = "DECDN_CAPACITY_BOND_ADDRESS")]
-    pub capacity_bond_address: Option<String>,
+    #[arg(long, value_name = "ADDR", env = "DECDN_OPERATOR_REGISTRY_ADDRESS")]
+    pub operator_registry_address: Option<String>,
 
     /// `OriginAssignment` contract address (0x-prefixed hex). Optional:
     /// enables the chain-backed origin directory backing the pull-through gate
@@ -122,7 +122,7 @@ pub struct BlockchainArgs {
     #[arg(long, value_name = "ADDR", env = "DECDN_CONTENT_BLACKLIST_ADDRESS")]
     pub content_blacklist_address: Option<String>,
 
-    /// EIP-712 chain id for the `CapacityBond` signing domain [default: 421614].
+    /// EIP-712 chain id for the `OperatorRegistry` signing domain [default: 421614].
     #[arg(long, value_name = "ID", env = "DECDN_CHAIN_ID")]
     pub chain_id: Option<u64>,
 }

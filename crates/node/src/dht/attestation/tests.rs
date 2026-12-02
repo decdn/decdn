@@ -66,22 +66,59 @@ fn a_seated_signer_outside_the_registered_set_attests_nothing() {
     assert!(!unregistered.may_attest(NAMESPACE, &ORIGIN.address()));
     assert!(!unregistered.may_attest_any(&ORIGIN.address()));
 
-    // Bound to a NodeId the staker set no longer reports active.
-    let node = NodeId::from_bytes([9; 32]);
-    let stakers = Arc::new(crate::dht::staker_set::ConfigStakerSet::empty());
-    let inactive = AttestationVerifier::new(
+    // Leaving the registered set cancels at the next check.
+    let bindings = Arc::new(RwLock::new(HashMap::from([(
+        ORIGIN.address(),
+        NodeId::from_bytes([9; 32]),
+    )])));
+    let live = AttestationVerifier::new(
         seated,
-        RegisteredOperators::new(
-            Arc::new(RwLock::new(HashMap::from([(ORIGIN.address(), node)]))),
-            stakers,
-        ),
+        RegisteredOperators::new(Arc::clone(&bindings)),
         domain(),
     );
-    assert_eq!(inactive.verify_at([7; 32], &att, NOW), None);
-    assert_eq!(
-        verifier().verify_at([7; 32], &att, NOW),
-        Some(ORIGIN.address())
-    );
+    assert_eq!(live.verify_at([7; 32], &att, NOW), Some(ORIGIN.address()));
+    bindings.write().unwrap().clear();
+    assert_eq!(live.verify_at([7; 32], &att, NOW), None);
+}
+
+/// An origin registers with no deposit and never participates, so a
+/// registered, seated signer attests although no participating set holds its
+/// `NodeId`.
+#[test]
+fn a_registered_origin_attests_without_participating() {
+    let seated = Arc::new(SeatedOriginSet::from_seats([(NAMESPACE, ORIGIN.address())]));
+    let v = AttestationVerifier::new(seated, registered([ORIGIN.address()]), domain());
+    let att = sign(NAMESPACE, NOW, DEFAULT_ATTESTATION_TTL_SEC);
+    assert_eq!(v.verify_at([7; 32], &att, NOW), Some(ORIGIN.address()));
+    assert!(v.may_attest_any(&ORIGIN.address()));
+}
+
+/// A seated signer with no binding asks the registry for an early re-read.
+#[tokio::test(start_paused = true)]
+async fn an_unbound_seated_signer_requests_a_registry_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let trigger = RefreshTrigger::new();
+    let registered = RegisteredOperators::new(Arc::new(RwLock::new(HashMap::new())))
+        .with_refresh(trigger.clone());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&runs);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(crate::chain_events::refresh::run_refresh_loop(
+        Duration::from_secs(300),
+        Duration::from_secs(60),
+        Some(trigger),
+        shutdown.clone(),
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        },
+    ));
+    assert!(!registered.is_registered(&ORIGIN.address()));
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "a miss requests a re-read");
+    shutdown.cancel();
 }
 
 #[test]

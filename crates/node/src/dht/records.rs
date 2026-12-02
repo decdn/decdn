@@ -16,8 +16,8 @@
 //! | Record TTL | 1 hour | Receiver-anchored; refreshed on re-publish |
 //!
 //! The active-staker filter in the handler is the security boundary: a
-//! publisher must be a bonded operator to insert at all, so record spam
-//! carries a stake cost. The per-publisher cap is a fairness bound on top
+//! publisher must be a participating operator to insert at all, so record
+//! spam carries a deposit cost. The per-publisher cap is a fairness bound on top
 //! of that — it keeps one publisher's footprint from dominating a
 //! receiver's store, so the global set stays a broad sample rather than
 //! one node's catalogue. With the cap in place, the global LRU only fires

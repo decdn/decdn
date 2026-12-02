@@ -1,5 +1,5 @@
 //! Client-side node discovery (#936): read the active node set from
-//! `CapacityBond.getRegisteredNodes` so a client can pick a node instead of being
+//! `OperatorRegistry.getRegisteredNodes` so a client can pick a node instead of being
 //! handed an explicit `--node-id`/`--addr`/`--provider-address`. Read from
 //! `fetch::discover_provider` and from the discovery branch of
 //! `bundle_pull::bundle_pull`; the ranking half is also used by the target
@@ -33,7 +33,7 @@ use alloy::primitives::{Address, Bytes, U256};
 use alloy::providers::ProviderBuilder;
 use anyhow::Context;
 use decdn_common::redact::{sanitize_err_chain, sanitize_error_sources};
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_protocol::{Coverage, Region};
 use iroh::PublicKey;
 use rand::seq::SliceRandom;
@@ -111,7 +111,7 @@ pub struct NodeCandidate {
     /// outside [`Region`]'s accepted set.
     ///
     /// An unrecognized code parses to `None` and sorts into the "rest" bucket
-    /// rather than dropping the candidate: `CapacityBond` permits any string up
+    /// rather than dropping the candidate: `OperatorRegistry` permits any string up
     /// to 16 bytes and ADR 030 § Cross-ADR Impact explicitly declines to
     /// tighten it, so rejecting a node over a purely advisory field would be
     /// stricter than the source of truth and would silently shrink the
@@ -158,13 +158,13 @@ pub fn with_dial_addrs(mut target: iroh::EndpointAddr, cand: &NodeCandidate) -> 
 /// not currently active or its `nodeId` is not a valid ed25519 key.
 ///
 /// `is_active` is the on-chain `isActive` predicate that `getRegisteredNodes`
-/// returns per entry (registered AND bond ≥ the operator's floor) — NOT the
-/// raw `NodeInfo.active` registration flag, which stays
-/// `true` for an operator whose bond fell below its floor. Filtering on the strict predicate drops
+/// returns per entry (registered AND a deposit that covers this epoch's burn)
+/// — NOT the raw `NodeInfo.active` registration flag, which stays
+/// `true` for an operator whose deposit lapsed. Filtering on the strict predicate drops
 /// stale-active nodes up front rather than paying a discovery open to a node
 /// that is on its way out. The downstream open-and-rank step is still the final
 /// arbiter of who can actually serve.
-fn candidate_from(info: &CapacityBond::NodeInfo, is_active: bool) -> Option<NodeCandidate> {
+fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<NodeCandidate> {
     if !is_active {
         return None;
     }
@@ -208,7 +208,9 @@ fn candidate_from(info: &CapacityBond::NodeInfo, is_active: bool) -> Option<Node
 async fn paginate_with_retry<F, Fut>(fetch_page: F) -> anyhow::Result<Vec<NodeCandidate>>
 where
     F: Fn(u64) -> Fut,
-    Fut: Future<Output = Result<(Vec<CapacityBond::NodeInfo>, Vec<bool>), alloy::contract::Error>>,
+    Fut: Future<
+        Output = Result<(Vec<OperatorRegistry::NodeInfo>, Vec<bool>), alloy::contract::Error>,
+    >,
 {
     let mut out = Vec::new();
     let mut offset = 0u64;
@@ -220,7 +222,7 @@ where
                 Ok(page) => break page,
                 // A deterministic failure short-circuits the schedule. The two
                 // likeliest first-run mistakes both land here: a typo'd
-                // `blockchain.capacity_bond_address` (the call returns `0x`,
+                // `blockchain.operator_registry_address` (the call returns `0x`,
                 // decoded as `ZeroData`) and an expired or wrong RPC API key
                 // (HTTP 401/403 with a plain body; a JSON-RPC error body is
                 // judged by its code instead). Retrying either one would sit silently for
@@ -228,8 +230,8 @@ where
                 Err(e) if is_permanent_contract_error(&e) => {
                     return Err(e).with_context(|| {
                         format!(
-                            "CapacityBond.getRegisteredNodes(offset={offset}) failed and will not \
-                             succeed on retry — check that blockchain.capacity_bond_address \
+                            "OperatorRegistry.getRegisteredNodes(offset={offset}) failed and will not \
+                             succeed on retry — check that blockchain.operator_registry_address \
                              holds the registry contract and that rpc_url points at the same \
                              chain and accepts this key"
                         )
@@ -239,7 +241,7 @@ where
                     let Some(backoff) = REGISTRY_RETRY_BACKOFF.get(attempt).copied() else {
                         return Err(e).with_context(|| {
                             format!(
-                                "CapacityBond.getRegisteredNodes(offset={offset}) failed after {} \
+                                "OperatorRegistry.getRegisteredNodes(offset={offset}) failed after {} \
                                  retries across the whole registry read",
                                 REGISTRY_RETRY_BACKOFF.len()
                             )
@@ -257,7 +259,7 @@ where
                         attempt,
                         backoff_ms = backoff.as_millis(),
                         error = %sanitize_error_sources(&e),
-                        "CapacityBond.getRegisteredNodes page failed; retrying"
+                        "OperatorRegistry.getRegisteredNodes page failed; retrying"
                     );
                     tokio::time::sleep(backoff).await;
                     attempt = attempt.saturating_add(1);
@@ -269,7 +271,7 @@ where
         // `zip` below would silently truncate and drop candidates, so fail loudly.
         anyhow::ensure!(
             page.len() == active.len(),
-            "CapacityBond.getRegisteredNodes(offset={offset}) returned mismatched \
+            "OperatorRegistry.getRegisteredNodes(offset={offset}) returned mismatched \
              page/active lengths ({} vs {}) — ABI or decoder fault",
             page.len(),
             active.len()
@@ -292,8 +294,8 @@ where
     Ok(out)
 }
 
-/// Read the active node set from `CapacityBond.getRegisteredNodes` at
-/// `capacity_bond_addr` over `rpc_url` (a read-only HTTP provider — no signer
+/// Read the active node set from `OperatorRegistry.getRegisteredNodes` at
+/// `operator_registry_addr` over `rpc_url` (a read-only HTTP provider — no signer
 /// needed for a view call). Paginated; inactive / undecodable entries are
 /// skipped.
 ///
@@ -312,7 +314,7 @@ where
 #[doc(hidden)]
 pub async fn active_nodes(
     rpc_url: &str,
-    capacity_bond_addr: Address,
+    operator_registry_addr: Address,
 ) -> anyhow::Result<Vec<NodeCandidate>> {
     decdn_common::tls::install_crypto_provider();
     let provider = ProviderBuilder::new().connect_http(rpc_url.parse().with_context(|| {
@@ -326,7 +328,7 @@ pub async fn active_nodes(
             rpc_url.len()
         )
     })?);
-    let registry = CapacityBond::new(capacity_bond_addr, provider);
+    let registry = OperatorRegistry::new(operator_registry_addr, provider);
 
     paginate_with_retry(|offset| {
         let registry = &registry;
@@ -505,7 +507,7 @@ impl Bootstrap {
 }
 
 /// Bootstrap the client's peer set (ADR 012 § Bootstrap): read the active node
-/// set from `CapacityBond` with the ADR's retry schedule, refreshing the
+/// set from `OperatorRegistry` with the ADR's retry schedule, refreshing the
 /// [`crate::PeerStore`] under `data_dir` on success and falling back to the
 /// store's surviving identities when the registry cannot be read.
 ///
@@ -521,7 +523,7 @@ impl Bootstrap {
 /// peer store holds no usable identity.
 pub async fn bootstrap_nodes(
     rpc_url: &str,
-    capacity_bond_addr: Address,
+    operator_registry_addr: Address,
     data_dir: &Path,
     registry_cap: Duration,
 ) -> anyhow::Result<Bootstrap> {
@@ -534,10 +536,12 @@ pub async fn bootstrap_nodes(
     // for the registry read to fail, so it is fed in as one and the existing
     // `Bootstrap::Cached` arm handles it, warning and all.
     let registry =
-        match tokio::time::timeout(registry_cap, active_nodes(rpc_url, capacity_bond_addr)).await {
+        match tokio::time::timeout(registry_cap, active_nodes(rpc_url, operator_registry_addr))
+            .await
+        {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!(
-                "the CapacityBond registry read did not finish within {} ms (--timeout-ms); \
+                "the OperatorRegistry read did not finish within {} ms (--timeout-ms); \
              the ADR 012 retry schedule alone can take {} s",
                 registry_cap.as_millis(),
                 REGISTRY_RETRY_BACKOFF.iter().sum::<Duration>().as_secs(),
@@ -568,7 +572,7 @@ pub const SELECT_K: usize = 5;
 /// is a uniform random sample of `k`.
 ///
 /// The shuffle is the load-bearing step. The input order is never one the
-/// ranker chose. A live registry read arrives in the `CapacityBond` registry
+/// ranker chose. A live registry read arrives in the `OperatorRegistry`
 /// array order — push on `registerNode`, swap-and-pop on deregister — so an
 /// operator that registers or leaves decides who takes the slot it frees,
 /// and every client reading the same block sees the same order. A
@@ -716,7 +720,7 @@ pub struct DiscoveredHolder {
     pub payment_pools: Option<Vec<decdn_protocol::PoolAccount>>,
 }
 
-/// A bonded non-holder the client has a measured RTT for, and could route a
+/// A participating non-holder the client has a measured RTT for, and could route a
 /// warming request through (ADR 037 § Candidate pool). Distinct from
 /// [`DiscoveredHolder`], which is a confirmed blob-holder.
 #[derive(Debug, Clone)]

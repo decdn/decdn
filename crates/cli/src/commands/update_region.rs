@@ -8,7 +8,7 @@
 //! cannot fix it (a second call reverts `NodeAlreadyRegistered`), and the only
 //! other route is a hand-encoded `cast send … updateRegion(string)`. This
 //! command is the one-command fix: it validates the code as ISO 3166-1 alpha-2,
-//! normalizes it, and submits `CapacityBond.updateRegion` from the operator
+//! normalizes it, and submits `OperatorRegistry.updateRegion` from the operator
 //! Ethereum key.
 //!
 //! The region is validated CLI-side because the contract only length-checks the
@@ -29,7 +29,7 @@ use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
 use anyhow::Context;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_protocol::Region;
 
 use crate::commands::chain_ctx;
@@ -39,7 +39,7 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_optional_config(config_path)?;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.operator_registry_address;
 
     // Validate + normalize before any keystore decrypt or chain read: an invalid
     // code is a local error, and the contract only length-checks, so a garbage
@@ -52,9 +52,9 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
     let operator = signer.address();
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond = CapacityBond::new(cb_addr, &provider);
+    let registry = OperatorRegistry::new(registry_addr, &provider);
 
-    let plan = build_plan(&bond, operator, cb_addr, new_region.clone()).await?;
+    let plan = build_plan(&registry, operator, registry_addr, new_region.clone()).await?;
 
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
@@ -71,7 +71,7 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
     // the hash rather than read as "nothing happened".
     let mut tx = None;
     let result = chain_ctx::send(
-        bond.updateRegion(new_region),
+        registry.updateRegion(new_region),
         "updateRegion",
         Some("the node must be active"),
         &mut tx,
@@ -90,8 +90,8 @@ pub async fn run(args: &cli::UpdateRegionArgs, global_config: Option<&Path>) -> 
 /// [`ensure_submittable`] are testable without a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// The `CapacityBond` the transaction targets.
-    pub(crate) capacity_bond: Address,
+    /// The `OperatorRegistry` the transaction targets.
+    pub(crate) operator_registry: Address,
     /// The operator Ethereum address signing the update.
     pub(crate) operator: Address,
     /// The node id whose region is being (re)attested. Zero when the operator
@@ -109,21 +109,21 @@ pub(crate) struct Plan {
 
 /// Read the operator's registry state and current region.
 async fn build_plan<P: Provider + Clone>(
-    bond: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
-    capacity_bond: Address,
+    operator_registry: Address,
     new_region: String,
 ) -> anyhow::Result<Plan> {
-    let info = bond
+    let info = registry
         .getNodeByAddress(operator)
         .call()
         .await
         .with_context(|| {
-            format!("failed to read getNodeByAddress from CapacityBond at {capacity_bond}")
+            format!("failed to read getNodeByAddress from OperatorRegistry at {operator_registry}")
         })?;
 
     Ok(Plan {
-        capacity_bond,
+        operator_registry,
         operator,
         node_id: info.nodeId,
         active: info.active,
@@ -177,7 +177,7 @@ pub(crate) fn write_plan(
         let value = serde_json::json!({
             "submitted": tx.is_some(),
             "dry_run": dry_run,
-            "capacity_bond": format!("{:#x}", p.capacity_bond),
+            "operator_registry": format!("{:#x}", p.operator_registry),
             "operator": format!("{:#x}", p.operator),
             "node_id": format!("{:#x}", p.node_id),
             "active": p.active,
@@ -187,7 +187,7 @@ pub(crate) fn write_plan(
         });
         return writeln!(w, "{value}");
     }
-    writeln!(w, "capacity_bond={:#x}", p.capacity_bond)?;
+    writeln!(w, "operator_registry={:#x}", p.operator_registry)?;
     writeln!(w, "operator={:#x}", p.operator)?;
     writeln!(w, "node_id={:#x}", p.node_id)?;
     writeln!(w, "active={}", p.active)?;

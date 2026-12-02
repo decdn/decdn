@@ -44,7 +44,7 @@ fn run(data_dir: &Path, config: &Path, args: &[&str]) -> Output {
         .arg("--rpc-url")
         .arg(refused_rpc_url())
         .args([
-            "--capacity-bond-address",
+            "--operator-registry-address",
             "0x0000000000000000000000000000000000000002",
         ])
         .arg("--data-dir")
@@ -184,7 +184,7 @@ fn register_note_names_the_missing_default_config() {
         .arg("--rpc-url")
         .arg(refused_rpc_url())
         .args([
-            "--capacity-bond-address",
+            "--operator-registry-address",
             "0x0000000000000000000000000000000000000002",
         ])
         .output()

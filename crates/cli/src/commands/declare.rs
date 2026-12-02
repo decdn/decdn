@@ -13,7 +13,7 @@ use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
 use crate::commands::deposit::{tx_hex, write_tx_line};
@@ -23,13 +23,13 @@ pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyho
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_optional_config(config_path)?;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.operator_registry_address;
 
     let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
     let operator = signer.address();
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = CapacityBond::new(registry_addr, &provider);
+    let registry = OperatorRegistry::new(registry_addr, &provider);
 
     let plan = build_plan(&registry, operator, args.mbps).await?;
     let json = args.chain.common.json;
@@ -74,7 +74,7 @@ impl Plan {
 
 /// Read the operator's declared capacity.
 pub(crate) async fn build_plan<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
     mbps: u64,
 ) -> anyhow::Result<Plan> {
@@ -94,7 +94,7 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
 /// Send `declareMbps` when the capacity differs. `tx` is caller-owned so a
 /// hash survives an error.
 pub(crate) async fn execute<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     plan: &Plan,
     tx: &mut Option<B256>,
 ) -> anyhow::Result<()> {

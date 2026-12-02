@@ -1,21 +1,21 @@
 //! Chain-backed [`StakerSet`] implementation.
 //!
 //! This module owns the **projection** only: the cached `NodeId → active?` set
-//! and its accessors. The `CapacityBond` snapshot that keeps it current lives in
-//! [`crate::dht::capacity_bond_registry`], which builds this via
+//! and its accessors. The `OperatorRegistry` snapshot that keeps it current lives in
+//! [`crate::dht::operator_registry`], which builds this via
 //! `ChainStakerSet::from_parts` and shares one `getRegisteredNodes` read with
 //! the other registry projections.
 //!
 //! The cached set is the parallel `active[]` that
-//! `CapacityBond.getRegisteredNodes()` computes per entry — the full `isActive`
-//! predicate: registered, bond ≥ the operator's floor, not ejected. The
+//! `OperatorRegistry.getRegisteredNodes()` computes per entry — the full `isActive`
+//! predicate: registered, with a deposit that covers this epoch's burn. The
 //! registry re-reads it every five minutes, and early when a lookup here misses
 //! (a node that registered since the last read), at most once per minute.
 //!
 //! # Spec mapping
 //!
 //! - ADR 022 §STORE Flow: the receiver checks `holder` is in the cached
-//!   active-staker set populated from `CapacityBond.getRegisteredNodes()`.
+//!   active-staker set populated from `OperatorRegistry.getRegisteredNodes()`.
 //! - ADR 019 § Step 3.3: the registry snapshot pattern.
 //!
 //! # Failure model
@@ -23,8 +23,8 @@
 //! Bootstrap RPC failure → the registry bootstrap propagates the error (the
 //! runtime treats it as fatal; the DHT cannot function without a staker set). A
 //! failed re-read keeps the previous set and counts
-//! `decdn_capacity_bond_registry_resync_failures_total`;
-//! `decdn_capacity_bond_registry_last_resync_timestamp_seconds` reports when
+//! `decdn_operator_registry_resync_failures_total`;
+//! `decdn_operator_registry_last_resync_timestamp_seconds` reports when
 //! the last one succeeded, and `decdn_staker_set_active_count` the set size.
 
 use std::collections::HashSet;
@@ -48,7 +48,7 @@ pub struct ChainStakerSet {
 }
 
 impl ChainStakerSet {
-    /// Assemble from the active-set state owned by `capacity_bond_registry`.
+    /// Assemble from the active-set state owned by `operator_registry`.
     pub(super) const fn from_parts(
         active: Arc<RwLock<HashSet<NodeId>>>,
         on_miss: RefreshTrigger,

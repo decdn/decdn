@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is a correctness signal, not a liveness one. Peers and clients resolve
 /// a serving node to its operator through the on-chain binding
-/// (`CapacityBond.nodeIdToAddress`), so a node serving under a key no binding
+/// (`OperatorRegistry.nodeIdToAddress`), so a node serving under a key no binding
 /// points at gets no routed traffic and no client accepts its signed
 /// responses — a fault with no error the operator would otherwise see. A key rotation that swapped
 /// `node.secret` without submitting `bindNodeId` lands exactly here, which is
@@ -112,7 +112,7 @@ pub struct HealthResponse {
     ///
     /// Unlike [`Self::binding`], this is read LIVE on every poll — it is a
     /// lookup in the registry projection the daemon already keeps current off
-    /// `CapacityBond` events, not a chain round trip — so an operator who has
+    /// `OperatorRegistry` events, not a chain round trip — so an operator who has
     /// just run `decdn setup` watches it flip to `true` without restarting the
     /// daemon.
     ///
@@ -120,7 +120,7 @@ pub struct HealthResponse {
     /// nothing". Nothing on the wire says so; the traffic simply does not
     /// arrive. The cause is one of never registered, registered under a key
     /// this process no longer holds (see [`Self::binding`]), deregistered, or
-    /// active bond below the operator's floor.
+    /// a deposit that no longer covers the epoch's burn.
     pub registry_active: bool,
 }
 

@@ -13,7 +13,7 @@ use super::node::ChainArgs;
 /// `decdn setup --mbps <N> --region <CC>` — run the operator through Phase 1
 /// pre-flight checks and Phase 2 on-chain setup, then print a go/no-go
 /// readiness summary. The flattened [`ChainArgs`] supplies the same
-/// `--rpc-url` / `--capacity-bond-address` / `--keystore` / `--dry-run` /
+/// `--rpc-url` / `--operator-registry-address` / `--keystore` / `--dry-run` /
 /// `--json` flags as `node deposit fund` / `node register`.
 #[derive(Args, Debug)]
 pub struct SetupArgs {

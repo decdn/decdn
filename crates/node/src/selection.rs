@@ -167,25 +167,25 @@ pub struct Candidate {
     /// Local reputation in `[0.0, 1.0]` from the reputation engine.
     pub reputation: f32,
     /// ISO 3166-1 alpha-2 region self-attested by the peer on-chain (ADR 030),
-    /// resolved from the `CapacityBond` registry projection. Used by the
+    /// resolved from the `OperatorRegistry` projection. Used by the
     /// geo-diversity tie-break tier.
     pub region: String,
     /// On-chain stake in TOKEN base units; higher stake wins the stake
-    /// tie-break tier. `0` means *known to hold no bond* — there is no
+    /// tie-break tier. `0` means *known to hold no deposit* — there is no
     /// "not looked up" state, by design (#1470).
     ///
     /// This type has no *encoding* for a failed read — not the same as
     /// preventing one. A chain read succeeds for some peers and fails for
     /// others, and a mixed population is the steady state for an RPC read, not
     /// an edge case; folding a failure to `0` here would silently sink a
-    /// well-staked peer below a provably-unbonded one. So the lookup layer must
+    /// well-funded peer below a provably-unfunded one. So the lookup layer must
     /// resolve the failure where it is still visible: retry it, or drop the
     /// candidate. **Nothing in the type enforces that today** — a future caller
     /// can still write `stake: 0` on a failed read and it will compile. The
     /// constructor-level enforcement (a `Stake` obtainable only from a
     /// successful read, with `Candidate`'s fields made private) lands with the
     /// lookup itself; see #1470. Nothing populates this yet — on-chain
-    /// integration is deferred; see ADR 019 for the capacity-bond interface
+    /// integration is deferred; see ADR 019 for the operator-registry interface
     /// that will.
     pub stake: u64,
     /// Which discovery blocks (`decdn_protocol::coverage`) this candidate
@@ -392,7 +392,7 @@ fn pick_best_in_group(
     //
     // Uniformly a no-op today: every production construction site passes `0`
     // because on-chain integration is deferred (ADR 003 § Node Registry for the
-    // contract surface, ADR 019 for the capacity-bond interface that will
+    // contract surface, ADR 019 for the operator-registry interface that will
     // populate it).
     let max_stake = pool
         .iter()

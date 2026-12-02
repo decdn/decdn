@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use alloy::dyn_abi::Eip712Domain;
@@ -9,7 +9,6 @@ use decdn_protocol::{DEFAULT_ATTESTATION_TTL_SEC, OriginAttestation};
 use super::{AttestationVerifier, RegisteredOperators, sign_attestation};
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOriginSet;
-use crate::dht::staker_set::ConfigStakerSet;
 
 /// The fixture origin's key. Fixed so every test signs alike.
 pub static ORIGIN: LazyLock<PrivateKeySigner> = LazyLock::new(|| {
@@ -20,17 +19,17 @@ pub static ORIGIN: LazyLock<PrivateKeySigner> = LazyLock::new(|| {
 /// The namespace [`ORIGIN`] holds its seat in.
 pub const NAMESPACE: U256 = U256::from_limbs([1, 0, 0, 0]);
 
-/// The `CapacityBond` domain the fixtures sign under.
+/// The `OperatorRegistry` domain the fixtures sign under.
 #[must_use]
 pub fn domain() -> Eip712Domain {
-    decdn_incentive::capacity_bond_domain(
+    decdn_incentive::operator_registry_domain(
         421_614,
         address!("0000000000000000000000000000000000001234"),
     )
 }
 
-/// A registered set holding exactly `operators`, each bound to an active
-/// `NodeId` taken from its address bytes.
+/// A registered set holding exactly `operators`, each bound to a `NodeId`
+/// taken from its address bytes.
 #[must_use]
 pub fn registered(operators: impl IntoIterator<Item = Address>) -> RegisteredOperators {
     let bindings: HashMap<Address, NodeId> = operators
@@ -43,11 +42,7 @@ pub fn registered(operators: impl IntoIterator<Item = Address>) -> RegisteredOpe
             (operator, NodeId::from_bytes(id))
         })
         .collect();
-    let active: HashSet<NodeId> = bindings.values().copied().collect();
-    RegisteredOperators::new(
-        Arc::new(RwLock::new(bindings)),
-        Arc::new(ConfigStakerSet::new(active)),
-    )
+    RegisteredOperators::new(Arc::new(RwLock::new(bindings)))
 }
 
 /// A verifier that admits [`ORIGIN`] in [`NAMESPACE`] and nobody else.

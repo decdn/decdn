@@ -295,3 +295,131 @@ fn lapse_note_only_for_a_participant_left_short_of_one_epoch() {
     assert!(lapse_note(&p, false, U256::from(100u64), U256::from(1u64)).is_none());
     assert!(lapse_note(&p, true, U256::from(10u64), U256::from(1u64)).is_none());
 }
+
+/// A registered operator with no run, 100 Mbps at 1 TOKEN per Mbps, on a
+/// deposit of 250 TOKEN: two and a half epochs.
+fn lapsed_seat() -> Seat {
+    Seat {
+        operator: addr(1),
+        registered: true,
+        participating: false,
+        participating_since: 0,
+        deposit: base(250 * TOKEN),
+        rate: base(TOKEN),
+        effective_mbps: U256::from(100u64),
+        declared_mbps: U256::from(100u64),
+        floor_mbps: U256::from(50u64),
+    }
+}
+
+#[test]
+fn rejoin_accepts_a_lapsed_seat_that_covers_one_epoch() {
+    let plan = RejoinPlan::new(addr(2), lapsed_seat()).unwrap();
+    assert_eq!(plan.registry, addr(2));
+    let exactly_one = Seat {
+        deposit: base(100 * TOKEN),
+        ..lapsed_seat()
+    };
+    RejoinPlan::new(addr(2), exactly_one).expect("one epoch's burn is enough");
+}
+
+#[test]
+fn rejoin_refuses_what_the_contract_reverts() {
+    let unregistered = Seat {
+        registered: false,
+        ..lapsed_seat()
+    };
+    let err = RejoinPlan::new(addr(2), unregistered).unwrap_err();
+    assert!(format!("{err}").contains("decdn node register"), "{err}");
+
+    let running = Seat {
+        participating: true,
+        participating_since: 2_900,
+        ..lapsed_seat()
+    };
+    let err = RejoinPlan::new(addr(2), running).unwrap_err();
+    assert!(format!("{err}").contains("epoch 2900"), "{err}");
+
+    let joining = Seat {
+        participating_since: 2_901,
+        ..lapsed_seat()
+    };
+    let err = RejoinPlan::new(addr(2), joining).unwrap_err();
+    assert!(format!("{err}").contains("nothing to rejoin"), "{err}");
+
+    let short = Seat {
+        deposit: base(99 * TOKEN),
+        ..lapsed_seat()
+    };
+    let err = RejoinPlan::new(addr(2), short).unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("99 TOKEN"), "{msg}");
+    assert!(msg.contains("100 TOKEN at 100 Mbps"), "{msg}");
+    assert!(msg.contains("decdn node deposit fund"), "{msg}");
+}
+
+#[test]
+fn rejoin_report_lists_every_key() {
+    let plan = RejoinPlan::new(addr(2), lapsed_seat()).unwrap();
+    let tx = B256::repeat_byte(0xd4);
+    let mut buf = Vec::new();
+    write_rejoin_plan(&mut buf, &plan, false, Some(tx), false).unwrap();
+    let s = String::from_utf8(buf).unwrap();
+    for line in [
+        format!("operator={:#x}", addr(1)),
+        format!("registry={:#x}", addr(2)),
+        format!("deposit_base={}", 250 * TOKEN),
+        format!("rate_base={TOKEN}"),
+        "effective_mbps=100".to_owned(),
+        format!("burn_per_epoch_base={}", 100 * TOKEN),
+        "epochs_left=2".to_owned(),
+        "effective=next_epoch".to_owned(),
+        format!("rejoin_tx={tx:#x}"),
+        "submitted=true dry_run=false".to_owned(),
+    ] {
+        assert!(s.lines().any(|l| l == line), "missing `{line}` in:\n{s}");
+    }
+
+    let mut buf = Vec::new();
+    write_rejoin_plan(&mut buf, &plan, true, None, true).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(v["deposit_base"], (250 * TOKEN).to_string());
+    assert_eq!(v["burn_per_epoch_base"], (100 * TOKEN).to_string());
+    assert_eq!(v["epochs_left"], 2);
+    assert_eq!(v["effective"], "next_epoch");
+    assert!(v["rejoin_tx"].is_null());
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["submitted"], false);
+}
+
+#[test]
+fn rejoin_resume_hint_names_the_landed_tx() {
+    let tx = B256::repeat_byte(0xd4);
+    let hint = rejoin_resume_hint(Some(tx));
+    assert!(hint.contains(&format!("{tx:#x}")), "{hint}");
+    assert!(hint.contains("decdn node status"), "{hint}");
+    assert!(rejoin_resume_hint(None).contains("no rejoin is recorded"));
+}
+
+/// `rejoin` is one call with no arguments.
+#[tokio::test]
+async fn rejoin_sends_one_rejoin_call() {
+    use alloy::sol_types::SolCall;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let registry_addr = addr(2);
+    let rpc = ScriptedRpc::mined(mined_receipt(registry_addr, Vec::new()));
+    let registry = OperatorRegistry::new(registry_addr, rpc.clone().provider());
+    let mut tx = None;
+    chain_ctx::send(registry.rejoin(), "rejoin", None, &mut tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        rpc.sent_inputs()
+            .iter()
+            .map(|b| b.to_vec())
+            .collect::<Vec<_>>(),
+        vec![OperatorRegistry::rejoinCall {}.abi_encode()]
+    );
+    assert!(tx.is_some());
+}

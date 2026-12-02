@@ -164,7 +164,7 @@ pub struct PointArgs {
 
 /// Chain coordinates shared by the publish subcommands. Mirrors `ChainArgs`
 /// but targets the publisher contracts (`PublisherRegistry`,
-/// `OriginAssignment`) instead of `CapacityBond`. The common coordinates live
+/// `OriginAssignment`) instead of `OperatorRegistry`. The common coordinates live
 /// in [`CommonChainArgs`]; this struct adds the two publisher-contract address
 /// flags.
 #[derive(Args, Debug)]

@@ -247,7 +247,7 @@ async fn run() -> anyhow::Result<()> {
         .add_origin(&publisher, namespace, provider.operator_addr())
         .await?;
 
-    // The SERVER: an empty bonded cache node whose misses use paid node-to-node
+    // The SERVER: an empty participating cache node whose misses use paid node-to-node
     // pull-through. It is given the provider as an iroh discovery peer, priced at
     // the same rate as the provider (so its buy clears the ADR 041 margin gate),
     // and its buyer working deposit is shrunk below the blob's wire cost so the

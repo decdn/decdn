@@ -4,7 +4,7 @@
 //! loopback admin RPC), this performs the on-chain operator-registration
 //! step of onboarding: it loads the local iroh node key and Ethereum keystore,
 //! reads the nodeId's registration nonce, builds the ed25519 ownership
-//! signature locally, and submits `CapacityBond.registerNode` from the
+//! signature locally, and submits `OperatorRegistry.registerNode` from the
 //! operator's Ethereum key.
 //!
 //! Registration needs no deposit. When the operator's deposit already covers
@@ -16,7 +16,7 @@
 //!
 //! The signing + submit path is factored into `submit_registration` so
 //! `decdn setup` (#933) can drive registration with the same already-loaded
-//! signer + provider it used for bonding, decrypting the keystore once.
+//! signer + provider it used for the deposit, decrypting the keystore once.
 
 use std::io;
 use std::path::Path;
@@ -27,8 +27,8 @@ use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_common::identity;
-use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::node_register;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::{chain_ctx, terms, update_multiaddrs};
 
@@ -37,7 +37,7 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_optional_config(config_path)?;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.operator_registry_address;
     // Chosen before the signer loads, so a bad `network.external_addrs` entry
     // fails before any password prompt.
     let multiaddrs = registration_multiaddrs(&args.multiaddrs, &file, None)?;
@@ -45,18 +45,18 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond = CapacityBond::new(cb_addr, &provider);
+    let registry = OperatorRegistry::new(registry_addr, &provider);
 
     // An oversized set fails here, before the terms prompt, and on `--dry-run`
     // too: the signatures a dry run prints would only revert on submission.
-    ensure_multiaddrs_fit(&bond, cb_addr, &multiaddrs).await?;
+    ensure_multiaddrs_fit(&registry, registry_addr, &multiaddrs).await?;
 
     // ADR 019 § Terms Acceptance — read the network's current terms hash, then
     // require the operator to accept the matching embedded terms before
     // registering. Enforced on `--dry-run` too, so a dry run never shows a
     // registration over terms the operator hasn't seen.
-    let terms_hash = bond.currentTermsHash().call().await.with_context(|| {
-        format!("failed to read currentTermsHash from CapacityBond at {cb_addr}")
+    let terms_hash = registry.currentTermsHash().call().await.with_context(|| {
+        format!("failed to read currentTermsHash from OperatorRegistry at {registry_addr}")
     })?;
     terms::ensure_accepted_async(terms_hash, args.accept_terms).await?;
 
@@ -67,7 +67,7 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
         &provider,
         &signer,
         &resolved.data_dir,
-        cb_addr,
+        registry_addr,
         resolved.chain_id,
         &args.region,
         &multiaddrs,
@@ -87,7 +87,7 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     Ok(())
 }
 
-/// Refuse a multiaddr set whose packed form exceeds `CapacityBond.maxMultiaddrSize`,
+/// Refuse a multiaddr set whose packed form exceeds `OperatorRegistry.maxMultiaddrSize`,
 /// so an oversized set fails as a named error before the terms prompt and any
 /// transaction, not as a `registerNode` revert. Packs with
 /// [`node_register::pack_multiaddrs`] before the chain read, so a single entry
@@ -99,13 +99,13 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
 /// Returns an error when an entry does not pack, the ceiling read fails, or the
 /// packed set is over the ceiling.
 pub(crate) async fn ensure_multiaddrs_fit<P: Provider>(
-    bond: &CapacityBond::CapacityBondInstance<P>,
-    cb_addr: Address,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    registry_addr: Address,
     multiaddrs: &[String],
 ) -> anyhow::Result<()> {
     let packed = node_register::pack_multiaddrs(multiaddrs)?;
-    let max_multiaddr_size = bond.maxMultiaddrSize().call().await.with_context(|| {
-        format!("failed to read maxMultiaddrSize from CapacityBond at {cb_addr}")
+    let max_multiaddr_size = registry.maxMultiaddrSize().call().await.with_context(|| {
+        format!("failed to read maxMultiaddrSize from OperatorRegistry at {registry_addr}")
     })?;
     update_multiaddrs::ensure_packed_within(packed.len(), max_multiaddr_size, "registerNode")
 }
@@ -218,7 +218,7 @@ pub(crate) struct RegisterOutcome {
     pub(crate) node_id: B256,
     pub(crate) operator: Address,
     pub(crate) chain_id: u64,
-    pub(crate) capacity_bond: Address,
+    pub(crate) operator_registry: Address,
     pub(crate) region: String,
     pub(crate) registration_nonce: u64,
     pub(crate) multiaddr_count: usize,
@@ -229,11 +229,11 @@ pub(crate) struct RegisterOutcome {
 /// Build the ownership signature and submit `registerNode` (ADR 019) against
 /// an already-built `provider` and `signer`. `dry_run` reads the chain for the
 /// nonce the signature depends on but does not submit. Shared by `run` and
-/// `decdn setup` so the keystore is decrypted once across bond + register.
+/// `decdn setup` so the keystore is decrypted once across deposit + register.
 /// Callers check `multiaddrs` with [`ensure_multiaddrs_fit`] before any
 /// prompt; this function does not re-check the ceiling.
 ///
-/// `tx_slot` is caller-owned for the same reason `bond::execute`'s `Outcome` is
+/// `tx_slot` is caller-owned for the same reason `deposit::execute_fund`'s `FundOutcome` is
 /// (#1355): on an unreadable receipt the transaction is broadcast and may take
 /// effect, and the returned [`RegisterOutcome`] is gone with the `Err`. See
 /// [`decdn_incentive::tx::send`] for the slot's contract.
@@ -242,7 +242,7 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
     provider: &P,
     signer: &PrivateKeySigner,
     data_dir: &Path,
-    cb_addr: Address,
+    registry_addr: Address,
     chain_id: u64,
     region: &str,
     multiaddrs: &[String],
@@ -265,16 +265,16 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
     let node_id = B256::from_slice(node_secret.public().as_bytes());
 
     let operator = signer.address();
-    let bond = CapacityBond::new(cb_addr, provider);
+    let registry = OperatorRegistry::new(registry_addr, provider);
 
     // The nonce feeds the ownership digest, so it is read even on a dry run.
-    let registration_nonce: u64 =
-        bond.registrationNonce(node_id)
-            .call()
-            .await
-            .with_context(|| {
-                format!("failed to read registrationNonce from CapacityBond at {cb_addr}")
-            })?;
+    let registration_nonce: u64 = registry
+        .registrationNonce(node_id)
+        .call()
+        .await
+        .with_context(|| {
+            format!("failed to read registrationNonce from OperatorRegistry at {registry_addr}")
+        })?;
 
     // ADR 019 § Terms Acceptance — `terms_hash` is the accepted (and staleness-
     // checked) `currentTermsHash` the caller obtained via `terms::ensure_accepted`.
@@ -293,7 +293,7 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
         node_id,
         operator,
         chain_id,
-        capacity_bond: cb_addr,
+        operator_registry: registry_addr,
         region: region.to_string(),
         registration_nonce,
         multiaddr_count: multiaddrs.len(),
@@ -315,7 +315,7 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
     // `registerNode`'s failure modes are pre-flight gas-estimate reverts, so it
     // is the SEND arm that fires in practice.
     let tx = chain_ctx::send(
-        bond.registerNode(
+        registry.registerNode(
             node_id,
             Bytes::from(packed_multiaddrs),
             region.to_string(),
@@ -349,7 +349,7 @@ pub(crate) fn write_outcome(
             "node_id": format!("{:#x}", o.node_id),
             "operator": format!("{:#x}", o.operator),
             "chain_id": o.chain_id,
-            "capacity_bond": format!("{:#x}", o.capacity_bond),
+            "operator_registry": format!("{:#x}", o.operator_registry),
             "region": o.region,
             "registration_nonce": o.registration_nonce,
             "multiaddrs": o.multiaddr_count,
@@ -360,7 +360,7 @@ pub(crate) fn write_outcome(
     writeln!(w, "node_id={:#x}", o.node_id)?;
     writeln!(w, "operator={:#x}", o.operator)?;
     writeln!(w, "chain_id={}", o.chain_id)?;
-    writeln!(w, "capacity_bond={:#x}", o.capacity_bond)?;
+    writeln!(w, "operator_registry={:#x}", o.operator_registry)?;
     writeln!(w, "region={}", o.region)?;
     writeln!(w, "registration_nonce={}", o.registration_nonce)?;
     writeln!(w, "multiaddrs={}", o.multiaddr_count)?;

@@ -218,7 +218,7 @@ fn request_ext_reflects_the_context() -> anyhow::Result<()> {
     use super::{PoolContext, request_ext, sign_client_binding};
 
     let signer = PrivateKeySigner::random();
-    let domain = decdn_incentive::capacity_bond_domain(1, Address::ZERO);
+    let domain = decdn_incentive::operator_registry_domain(1, Address::ZERO);
     let ctx = PoolContext {
         pool_id: B256::ZERO,
         provider: Address::ZERO,
@@ -1179,7 +1179,7 @@ fn the_wire_bounds_a_size_proof_at_the_codecs_longest() {
 #[test]
 fn an_open_without_a_size_proof_is_a_source_fault() -> anyhow::Result<()> {
     use alloy::signers::local::PrivateKeySigner;
-    use decdn_incentive::capacity_bond_domain;
+    use decdn_incentive::operator_registry_domain;
     use decdn_incentive::stream_sig::StreamSigData;
     use decdn_protocol::client::{
         StreamError, StreamResponse, StreamResponseBody, StreamResponseExt,
@@ -1193,7 +1193,7 @@ fn an_open_without_a_size_proof_is_a_source_fault() -> anyhow::Result<()> {
         .size_proof
         .to_vec();
     let operator = PrivateKeySigner::random();
-    let domain = capacity_bond_domain(31_337, alloy::primitives::Address::repeat_byte(0x11));
+    let domain = operator_registry_domain(31_337, alloy::primitives::Address::repeat_byte(0x11));
     let ts = 1_700_000_000_000_000;
     let verify = |ext: StreamResponseExt| -> anyhow::Result<Option<super::ProvenSize>> {
         let body = StreamResponseBody {
@@ -1260,7 +1260,7 @@ fn an_open_without_a_size_proof_is_a_source_fault() -> anyhow::Result<()> {
 #[test]
 fn an_open_whose_coverage_disagrees_is_a_source_fault() -> anyhow::Result<()> {
     use alloy::signers::local::PrivateKeySigner;
-    use decdn_incentive::capacity_bond_domain;
+    use decdn_incentive::operator_registry_domain;
     use decdn_incentive::stream_sig::StreamSigData;
     use decdn_protocol::client::{
         StreamError, StreamResponse, StreamResponseBody, StreamResponseExt,
@@ -1274,7 +1274,7 @@ fn an_open_whose_coverage_disagrees_is_a_source_fault() -> anyhow::Result<()> {
         .size_proof
         .to_vec();
     let operator = PrivateKeySigner::random();
-    let domain = capacity_bond_domain(31_337, alloy::primitives::Address::repeat_byte(0x11));
+    let domain = operator_registry_domain(31_337, alloy::primitives::Address::repeat_byte(0x11));
     let ts = 1_700_000_000_000_000;
     let verify = |ext: StreamResponseExt| -> anyhow::Result<Option<super::ProvenSize>> {
         let body = StreamResponseBody {
@@ -1349,14 +1349,14 @@ fn an_open_whose_coverage_disagrees_is_a_source_fault() -> anyhow::Result<()> {
 #[test]
 fn an_open_stage_refusal_preserves_the_signed_stream_response() -> anyhow::Result<()> {
     use alloy::signers::local::PrivateKeySigner;
-    use decdn_incentive::capacity_bond_domain;
+    use decdn_incentive::operator_registry_domain;
     use decdn_incentive::stream_sig::StreamSigData;
     use decdn_protocol::client::{StreamError, StreamResponse, StreamResponseBody};
 
     use super::UpstreamRefused;
 
     let operator = PrivateKeySigner::random();
-    let domain = capacity_bond_domain(31_337, alloy::primitives::Address::repeat_byte(0x11));
+    let domain = operator_registry_domain(31_337, alloy::primitives::Address::repeat_byte(0x11));
     // The wire shape of a signed refusal: the node signed `ok = false` for a
     // hash it had just announced.
     let body = StreamResponseBody {

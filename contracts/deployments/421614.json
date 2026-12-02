@@ -8,17 +8,16 @@
       1000
     ],
     "feeRouterWindowEpochs": 13,
-    "minBond": "50000000000000000000000",
     "timelockDelay": 172800
   },
   "contracts": {
-    "CapacityBond": "0x65a9e38F41B9bE2fcB97950a0E3c33e506E6E353",
     "ContentBlacklist": "0x36487Eca107F85aD361Eb5802C47a25D0CB330A9",
     "DecdnGovernor": "0x07908658Eb29291CC382a651650328aCc93C2539",
     "Ed25519Verifier": "0x4EdFb888341B2330f73a2b8c2a653BBa9b810939",
     "FeeRouter": "0xe0510f9350ef9D34E576ccf4d9043f1FC30cf17D",
     "ManualVettingPolicy": "0x4bA48c49CB6BefBA733fA582604d5D9De42477C5",
-    "OriginAssignment": "0xdD2546E68dE6bae829Fe19b6faF4F2DB5b432FEb",
+    "OperatorRegistry": "0x65a9e38F41B9bE2fcB97950a0E3c33e506E6E353",
+    "OriginAssignment":"0xdD2546E68dE6bae829Fe19b6faF4F2DB5b432FEb",
     "PaymentPool": "0x351E5544471e11638b89DF8E3A3299c28E00cEc3",
     "PublisherRegistry": "0x5db5079e2C8A60ecc9297bE16e1a167794E382a6",
     "SlashAppeal": "0x64456CBa97613a128dd9C4ac33949Ac3DcD1A07F",

@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn render_config_emits_parseable_toml() {
     let addrs = ContractAddrs {
-        capacity_bond: Address::from([0x11; 20]),
+        operator_registry: Address::from([0x11; 20]),
         payment_pool: Address::from([0x22; 20]),
         fee_router: Address::from([0x33; 20]),
         token: Address::from([0x44; 20]),
@@ -44,8 +44,8 @@ fn render_config_emits_parseable_toml() {
     // Guard the tables/keys the daemon depends on against silent drift.
     assert_eq!(doc["blockchain"]["chain_id"].as_integer(), Some(31_337));
     assert_eq!(
-        doc["blockchain"]["capacity_bond_address"].as_str(),
-        Some(addrs.capacity_bond.to_string().as_str())
+        doc["blockchain"]["operator_registry_address"].as_str(),
+        Some(addrs.operator_registry.to_string().as_str())
     );
     assert_eq!(
         doc["blockchain"]["redeem_threshold_micro_usdc"].as_integer(),
@@ -79,7 +79,7 @@ fn render_config_emits_parseable_toml() {
 /// Build a representative rendered node config for the TOML-round-trip tests.
 fn sample_rendered_config() -> String {
     let addrs = ContractAddrs {
-        capacity_bond: Address::from([0x11; 20]),
+        operator_registry: Address::from([0x11; 20]),
         payment_pool: Address::from([0x22; 20]),
         fee_router: Address::from([0x33; 20]),
         token: Address::from([0x44; 20]),

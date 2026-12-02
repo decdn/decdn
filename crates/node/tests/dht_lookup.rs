@@ -590,7 +590,7 @@ async fn find_providers_stops_at_the_round_ceiling_even_while_still_finding_clos
     // Six servers, then SORTED by distance to the target — so the chain is strictly
     // converging without having to grind keys for it. Six because the ceiling is four: the
     // walk must want more rounds than it is allowed.
-    // Every server holds every chain id as bonded, so each one names the next.
+    // Every server holds every chain id as participating, so each one names the next.
     let keys: Vec<iroh::SecretKey> = (0..6).map(|_| fresh_key()).collect();
     let chain: HashSet<[u8; 32]> = keys.iter().map(|k| *k.public().as_bytes()).collect();
     let mut servers = Vec::new();

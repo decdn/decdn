@@ -13,7 +13,7 @@
 //! i.e. the work was genuinely split across two independent daemons, not
 //! served by one while the other sat idle.
 //!
-//! Two independently-bonded nodes ("holder A" and "holder B") are launched,
+//! Two independently registered nodes ("holder A" and "holder B") are launched,
 //! each seeded with the SAME blob on its own origin (so they share a hash and
 //! are both admissible sources: each serves it from its origin). The client never pins `--node-id`, so `decdn get`
 //! auto-discovers both via the on-chain `OperatorRegistry`, opens the
@@ -385,7 +385,7 @@ fn reset_fetch_artifacts(out: &std::path::Path) -> anyhow::Result<()> {
 
 /// The `decdn get` argv (after the `get` subcommand) to pull `hash` via
 /// AUTO-DISCOVERY — deliberately no `--node-id`/`--addr`/`--provider-address`,
-/// so discovery finds both holders. `--capacity-bond-address` is what
+/// so discovery finds both holders. `--operator-registry-address` is what
 /// `resolve_target_node` reads to enumerate the active registry instead.
 /// Carries an explicit `--max-sources` so the journey's intent is visible in
 /// the argv rather than relying on the default alone.
@@ -400,8 +400,8 @@ fn fetch_argv(
         format!("decdn:{}", hash.to_hex()),
         "-o".into(),
         out.display().to_string(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),

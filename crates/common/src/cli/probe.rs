@@ -62,11 +62,11 @@ pub struct ProbeArgs {
     #[command(flatten)]
     pub payment: super::common::PoolSelectArgs,
 
-    /// `CapacityBond` contract address (0x hex): the domain the answer's
+    /// `OperatorRegistry` contract address (0x hex): the domain the answer's
     /// signature verifies under, and the domain of the open's identity
-    /// binding. Overrides `blockchain.capacity_bond_address`.
+    /// binding. Overrides `blockchain.operator_registry_address`.
     #[arg(long, value_name = "0xADDR")]
-    pub capacity_bond_address: Option<String>,
+    pub operator_registry_address: Option<String>,
 
     /// Ethereum keystore file. Overrides `blockchain.eth_keystore`; defaults
     /// to `<data_dir>/keystore.json`.

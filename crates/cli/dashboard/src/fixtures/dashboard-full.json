@@ -379,6 +379,26 @@
         ],
         "skipped": []
       }
+    },
+    "seat": {
+      "updated_unix_ms": 1793000600000,
+      "state": "ok",
+      "value": {
+        "operator": "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "registered": true,
+        "participation": "participating",
+        "participating": true,
+        "lapsed": false,
+        "participating_since": 2960,
+        "deposit_base": "1300250000000000000000",
+        "rate_base": "500000000000000000",
+        "burn_per_epoch_base": "50000000000000000000",
+        "epochs_left": 26,
+        "low_deposit": false,
+        "effective_mbps": 100,
+        "declared_mbps": 100,
+        "floor_mbps": 50
+      }
     }
   }
 }

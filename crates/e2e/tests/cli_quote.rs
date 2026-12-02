@@ -425,8 +425,8 @@ fn run_decdn(
     let output = decdn_command(data_dir, KEYSTORE_PASSWORD)?
         .args(argv)
         .args([
-            "--capacity-bond-address".to_owned(),
-            format!("{}", chain.addrs().capacity_bond),
+            "--operator-registry-address".to_owned(),
+            format!("{}", chain.addrs().operator_registry),
             "--governance-rpc-url".to_owned(),
             chain.rpc_url(),
             "--governance-chain-id".to_owned(),

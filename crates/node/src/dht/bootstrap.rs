@@ -10,7 +10,7 @@
 //!
 //! Step 1 here reads from a [`StakerSet`]. The daemon supplies the
 //! chain-backed [`ChainStakerSet`](crate::dht::chain_staker_set::ChainStakerSet),
-//! projected from `CapacityBond`; `ConfigStakerSet` is the in-memory
+//! projected from `OperatorRegistry`; `ConfigStakerSet` is the in-memory
 //! implementation of the same trait that tests seed directly.
 //!
 //! Step 2 runs in parallel against up to a small fan-out of the seed
@@ -149,12 +149,12 @@ pub async fn bootstrap(
         match handle.await {
             Ok((_, Ok(resp))) => {
                 outcome.find_node_ok += 1;
-                // Insert every bonded peer the responder named — these are
+                // Insert every participating peer the responder named — these are
                 // the seed's K-closest to self.node_id, exactly what
                 // we want in our k-buckets. Response-learned ids inserted
                 // as probe candidates by design (not authenticated peers);
                 // the `AuthenticatedNodeId` boundary covers the handler's
-                // recency refresh, not this discovery path. An unbonded id is
+                // recency refresh, not this discovery path. A lapsed id is
                 // refused: the responder names whatever it likes.
                 let now = Instant::now();
                 outcome.closer_peers_inserted += with_lock(routing, "dht routing table", |table| {

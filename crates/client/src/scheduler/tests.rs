@@ -7190,7 +7190,7 @@ fn delegate(spending_cap: u64) -> crate::Credential {
     }
     .sign(
         &signer,
-        &decdn_incentive::capacity_bond_domain(1, Address::ZERO),
+        &decdn_incentive::operator_registry_domain(1, Address::ZERO),
     )
     .unwrap();
     crate::Credential {

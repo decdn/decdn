@@ -43,7 +43,11 @@ pub enum NodeCommand {
     /// active-staker count, provider-record store utilization, and
     /// republish-scheduler depth. Lets operators diagnose cold-start or
     /// routing-table degradation without scraping Prometheus or reading
-    /// logs.
+    /// logs. Beside the USDC earnings it shows the operator's seat in the
+    /// registry (ADR 042), read from the chain the config file names: the
+    /// projected TOKEN deposit, the epochs it lasts, the rate and burn per
+    /// epoch, the effective and declared capacity and floor, and whether the
+    /// operator participates, joins at the next epoch, or lapsed.
     Status(StatusArgs),
     /// Print a live snapshot of the running node's lanes via
     /// `admin_v1_lanes` (issue #749): per lane the outstanding accrued
@@ -131,7 +135,7 @@ pub enum NodeCommand {
     /// (`decdn_serve_cache_{hit,partial_hit,miss}_total`), and the wire
     /// bytes served (`decdn_bytes_served_total`).
     Top(TopArgs),
-    /// Register this node on-chain via `CapacityBond.registerNode` (ADR 019
+    /// Register this node on-chain via `OperatorRegistry.registerNode` (ADR 019
     /// § Step 2.3). Loads the local iroh node key and Ethereum keystore,
     /// builds the ed25519 ownership signature locally, and submits the
     /// registration transaction. This
@@ -144,8 +148,9 @@ pub enum NodeCommand {
     /// submitting.
     Register(RegisterArgs),
     /// Fund or withdraw the operator's TOKEN deposit in the operator
-    /// registry (ADR 042). The deposit pays the per-epoch capacity burn; a
-    /// node participates while it covers the current epoch.
+    /// registry, or rejoin after a lapse (ADR 042). The deposit pays the
+    /// per-epoch capacity burn; a node participates while it covers the
+    /// current epoch.
     Deposit(DepositArgs),
     /// Declare serving capacity on-chain via `declareMbps` (ADR 042). The
     /// operator pays for `max(declared, floor)` Mbps each epoch, and the new
@@ -182,7 +187,7 @@ pub enum NodeCommand {
     /// file.
     RotateKey(RotateKeyArgs),
     /// (Re)publish this node's dialable QUIC addresses on-chain via
-    /// `CapacityBond.updateMultiaddrs` (#1908). The one-command fix for a node
+    /// `OperatorRegistry.updateMultiaddrs` (#1908). The one-command fix for a node
     /// that registered an empty multiaddr set (`decdn node register` with no
     /// `--multiaddr`) and is therefore stranded on the iroh relay path: it
     /// promotes direct addresses without a destructive deregister/re-register
@@ -197,7 +202,7 @@ pub enum NodeCommand {
     /// `--dry-run` to print the plan (packed size, ceiling, cooldown state)
     /// without submitting.
     UpdateMultiaddrs(UpdateMultiaddrsArgs),
-    /// (Re)attest this node's region on-chain via `CapacityBond.updateRegion`
+    /// (Re)attest this node's region on-chain via `OperatorRegistry.updateRegion`
     /// (ADR 030). The one-command fix for a node that registered the wrong
     /// `regionHint` (`decdn node register --region`) or whose operator has
     /// physically relocated: it corrects the region without a destructive
@@ -213,7 +218,7 @@ pub enum NodeCommand {
     /// submitting.
     UpdateRegion(UpdateRegionArgs),
     /// Unpaid client-side discovery of active nodes via
-    /// `CapacityBond.getRegisteredNodes` (#1481). Maps node-ids/regions to
+    /// `OperatorRegistry.getRegisteredNodes` (#1481). Maps node-ids/regions to
     /// operator Ethereum addresses — the input `decdn get
     /// --provider-address` needs — without spending anything: the listing
     /// builds a signer-less read-only provider and loads no keystore, unlike
@@ -225,7 +230,9 @@ pub enum NodeCommand {
     /// open each, signed under a throwaway key, so no keystore loads; without
     /// it, candidates are listed with no RTT.
     Lookup(LookupArgs),
-    /// Diagnose config, on-disk state, disk budget, and reachability.
+    /// Diagnose config, on-disk state, disk budget, and reachability, and
+    /// the operator's seat in the registry: an unregistered or lapsed
+    /// operator fails, and a deposit that lasts fewer than four epochs warns.
     // Boxed to keep `NodeCommand`'s variants close in size (`DoctorArgs` is by
     // far the largest); mirrors `Command::Run(Box<RunArgs>)`.
     Doctor(Box<DoctorArgs>),
@@ -284,12 +291,13 @@ pub struct StatusArgs {
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// Emit the admin response body as JSON instead of the human-readable
-    /// summary + bucket table.
+    /// Emit the admin response body, with the operator's seat under `seat`,
+    /// as JSON instead of the human-readable summary + bucket table.
     #[arg(long)]
     pub json: bool,
 
-    /// Roundtrip timeout in milliseconds.
+    /// Roundtrip timeout in milliseconds, for the admin call and for the
+    /// seat's chain reads.
     #[arg(long, value_name = "MS", default_value_t = 5_000)]
     pub timeout_ms: u64,
 }
@@ -666,10 +674,10 @@ pub struct DrainArgs {
 /// Shared blockchain coordinates + keys for the on-chain `node` subcommands
 /// (`register`, `deposit`, `declare`, ...). Flattened into each command's args so they expose
 /// an identical flag group. The common coordinates live in
-/// [`CommonChainArgs`]; this struct adds the `CapacityBond` address. Each field
+/// [`CommonChainArgs`]; this struct adds the `OperatorRegistry` address. Each field
 /// is taken from a flag when present, otherwise the `[blockchain]` /
 /// `[identity]` tables of the TOML config (same file the daemon reads).
-/// `rpc_url` and `capacity_bond_address` are required (no default — the command
+/// `rpc_url` and `operator_registry_address` are required (no default — the command
 /// errors if neither flag nor config supplies them); `chain_id`, `keystore`,
 /// and `data_dir` fall back to built-in defaults.
 #[derive(Args, Debug)]
@@ -679,13 +687,13 @@ pub struct ChainArgs {
     #[command(flatten)]
     pub common: CommonChainArgs,
 
-    /// `CapacityBond` contract address. Overrides
-    /// `blockchain.capacity_bond_address`.
+    /// `OperatorRegistry` contract address. Overrides
+    /// `blockchain.operator_registry_address`.
     #[arg(long, value_name = "ADDR")]
-    pub capacity_bond_address: Option<String>,
+    pub operator_registry_address: Option<String>,
 }
 
-/// `decdn node register` — submit `CapacityBond.registerNode` (ADR 019
+/// `decdn node register` — submit `OperatorRegistry.registerNode` (ADR 019
 /// § Step 2.3). Performs an on-chain transaction rather than talking to a
 /// running node's admin RPC.
 #[derive(Args, Debug)]
@@ -836,6 +844,20 @@ pub enum DepositCommand {
     /// next epoch's burn stops participating at that epoch. Pass `--dry-run`
     /// to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
+    /// Start a new run from the next epoch via `rejoin()`, for a registered
+    /// operator whose run lapsed. The deposit must cover one epoch of burn at
+    /// the current rate; `decdn node deposit fund` tops it up first. Tenure
+    /// restarts with the new run. Pass `--dry-run` to print the plan without
+    /// submitting.
+    Rejoin(DepositRejoinArgs),
+}
+
+/// `decdn node deposit rejoin`.
+#[derive(Args, Debug)]
+pub struct DepositRejoinArgs {
+    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
+    #[command(flatten)]
+    pub chain: ChainArgs,
 }
 
 /// `decdn node deposit fund [--epochs N | --amount X] [--for ADDR]`.
@@ -919,7 +941,7 @@ pub struct DeregisterArgs {
 }
 
 /// `decdn node update-multiaddrs` — (re)publish the operator's dialable QUIC
-/// addresses via `CapacityBond.updateMultiaddrs` (#1908). See
+/// addresses via `OperatorRegistry.updateMultiaddrs` (#1908). See
 /// [`NodeCommand::UpdateMultiaddrs`] for the full description. Performs an
 /// on-chain transaction rather than talking to a running node's admin RPC.
 #[derive(Args, Debug)]
@@ -940,7 +962,7 @@ pub struct UpdateMultiaddrsArgs {
 }
 
 /// `decdn node update-region` — (re)attest the operator's region via
-/// `CapacityBond.updateRegion` (ADR 030). See [`NodeCommand::UpdateRegion`] for
+/// `OperatorRegistry.updateRegion` (ADR 030). See [`NodeCommand::UpdateRegion`] for
 /// the full description. Performs an on-chain transaction rather than talking to
 /// a running node's admin RPC.
 #[derive(Args, Debug)]
@@ -959,7 +981,7 @@ pub struct UpdateRegionArgs {
 }
 
 /// `decdn node lookup` — unpaid client-side discovery of active nodes via
-/// `CapacityBond.getRegisteredNodes` (#1481). See [`NodeCommand::Lookup`] for the
+/// `OperatorRegistry.getRegisteredNodes` (#1481). See [`NodeCommand::Lookup`] for the
 /// full description.
 #[derive(Args, Debug)]
 pub struct LookupArgs {
@@ -983,8 +1005,8 @@ pub struct LookupArgs {
     /// and nothing is paid. The opens sign under a throwaway key made for
     /// this run, so no keystore, buyer store or payment pool is needed. Each
     /// answer must verify against the node's registered operator address
-    /// under the `CapacityBond` domain (`--capacity-bond-address` or
-    /// `blockchain.capacity_bond_address`). Candidates that don't answer, or
+    /// under the `OperatorRegistry` domain (`--operator-registry-address` or
+    /// `blockchain.operator_registry_address`). Candidates that don't answer, or
     /// whose answer does not verify, are kept at the end (rather than
     /// dropped) with no RTT. Without this flag, no node is opened and
     /// candidates carry no RTT.
@@ -1029,6 +1051,11 @@ pub struct DoctorArgs {
     /// Admin RPC URL for live enrichment [default: from config / `DECDN_ADMIN_PORT`].
     #[arg(long, env = "DECDN_ADMIN_URL", value_name = "URL")]
     pub admin_url: Option<String>,
+
+    /// Operator address whose seat in the registry (deposit, participation)
+    /// to check [default: the one the running daemon reports].
+    #[arg(long, value_name = "ADDR")]
+    pub address: Option<String>,
 }
 
 /// `decdn node top` — live metrics view (issue #275).

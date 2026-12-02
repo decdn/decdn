@@ -13,6 +13,7 @@ mod live;
 mod origin;
 mod ports;
 mod report;
+mod seat;
 mod state;
 
 /// A single diagnostic outcome. Every `Warn`/`Fail` carries a one-line
@@ -105,10 +106,7 @@ pub async fn run(
     // Config-dependent groups run only when resolve succeeded (Tasks 4-9).
     if let Some(resolved) = &resolved {
         let live = if args.offline {
-            live::LiveInfo {
-                daemon_running: false,
-                cache_bytes: None,
-            }
+            live::LiveInfo::offline()
         } else {
             live::probe_live(&mut report, resolved, args, global_config).await
         };
@@ -117,6 +115,8 @@ pub async fn run(
         state::check_state(&mut report, resolved, live.daemon_running);
         if !args.offline {
             chain::check_chain(&mut report, resolved, args.timeout_ms).await;
+            let operator = args.address.as_deref().or(live.operator.as_deref());
+            seat::check_seat(&mut report, resolved, operator, args.timeout_ms).await;
             origin::check_origins(&mut report, resolved, args.timeout_ms).await;
             ports::check_ports(&mut report, resolved, live.daemon_running);
         }

@@ -12,26 +12,27 @@
 //! cause iterative lookup to terminate on its own routing table without ever
 //! contacting the network.
 //!
-//! # Bonded peers only
+//! # Participating peers only
 //!
-//! ADR 022 restricts the routing pool to bonded operators. Every production
+//! ADR 022 restricts the routing pool to participating operators. Every production
 //! write goes through [`RoutingTable::insert_active`], which refuses a peer
 //! the staker set does not hold. Every `closer_nodes` answer, lookup seed and
 //! publish fan-out goes through [`RoutingTable::closest_active`] or
 //! [`RoutingTable::closest_active_unbounded`], and bucket refresh asks a
-//! bucket's most-recently-seen bonded entry, so an entry that has unbonded
+//! bucket's most-recently-seen participating entry, so an entry that has lapsed
 //! since it was inserted is neither dialed nor named. A `NodeId` costs nothing, so an unchecked
-//! write would let a stream of fresh ids displace every bonded entry.
+//! write would let a stream of fresh ids displace every participating entry.
 //!
 //! # Eviction policy
 //!
 //! On bucket overflow [`RoutingTable::insert_active`] evicts the
-//! least-recently-seen entry that has unbonded or whose dial is cooling, and
+//! least-recently-seen entry that has lapsed or whose dial is cooling, and
 //! otherwise the least-recently-seen entry, and appends the new `NodeId` at
 //! the tail. Standard Kademlia would ping the LRU first and evict only if it
 //! does not respond; ADR 022 §Routing Table does not mandate the
-//! ping-then-evict variant and we do not implement it. Only a bonded peer can
-//! enter, so a newcomer that displaces an entry costs its operator a bond.
+//! ping-then-evict variant and we do not implement it. Only a participating peer
+//! can enter, so a newcomer that displaces an entry costs its operator a
+//! deposit that covers the epoch's burn.
 //! The LRU is the entry least recently confirmed to be live, so evicting it
 //! is the safest bet among entries already in the bucket.
 //!
@@ -48,8 +49,8 @@
 //! from the nearest peers that are not skipped. The skip ends when the
 //! cooldown lapses or when the table inserts or refreshes the peer again,
 //! which an inbound request from it does (#2532). The registry seeds every
-//! bonded peer into every table, and a bond does not say whether the node
-//! behind it is up.
+//! participating peer into every table, and participation does not say whether
+//! the node behind it is up.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -60,7 +61,7 @@ pub use decdn_protocol::NodeId;
 use super::StakerSet;
 
 /// How long this node's lookups skip a peer after a dial of it timed out. Long
-/// enough that a dead bonded peer costs about one dial budget per node per
+/// enough that a dead participating peer costs about one dial budget per node per
 /// window instead of one per lookup; short enough that a peer that comes back
 /// is dialed again within minutes even if it never contacts this node first.
 pub const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
@@ -191,7 +192,7 @@ impl RoutingTable {
         self.buckets.iter().all(Vec::is_empty)
     }
 
-    /// Insert or refresh `peer` with no bond check. Returns `true` on a fresh
+    /// Insert or refresh `peer` with no participation check. Returns `true` on a fresh
     /// insert, `false` on a refresh (peer already present — its LRU position
     /// is moved to the tail) or a self-insert (silently ignored). Production
     /// writes use [`Self::insert_active`]; this unchecked form serves tests and
@@ -207,7 +208,7 @@ impl RoutingTable {
         self.insert_evicting(peer, 0)
     }
 
-    /// Insert `peer` if `stakers` holds it as an active bonded operator, as
+    /// Insert `peer` if `stakers` holds it as a participating operator, as
     /// [`Self::insert`] does; refuse it otherwise and return `false`.
     ///
     /// On bucket overflow, evict the least-recently-seen entry that `stakers`
@@ -347,7 +348,7 @@ impl RoutingTable {
         self.closest_where(target, n, |_| true)
     }
 
-    /// Return up to `n` peers that `stakers` holds as active bonded
+    /// Return up to `n` peers that `stakers` holds as participating
     /// operators, sorted by XOR distance to `target` (closest first). Serves
     /// the wire `closer_nodes` answers.
     ///
@@ -372,7 +373,7 @@ impl RoutingTable {
 
     /// Like [`Self::closest_active`] but without the wire-cap clamp at
     /// [`K_BUCKET_SIZE`]. Serves the lookup seed and the republish fan-out.
-    /// The republish path fans out to the K+3 closest bonded peers per
+    /// The republish path fans out to the K+3 closest participating peers per
     /// ADR 022 §STORE Flow ("three positions beyond K are overflow targets —
     /// publishing to a wider set than the minimum required by the routing
     /// geometry means an attacker forcing record expiry by suppressing

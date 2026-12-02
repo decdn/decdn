@@ -76,7 +76,7 @@ fn empty_chain() -> cli::ChainArgs {
             dry_run: true,
             json: false,
         },
-        capacity_bond_address: None,
+        operator_registry_address: None,
     }
 }
 
@@ -195,12 +195,12 @@ fn buyer_working_deposit_defaults_and_reads_the_file() {
 fn flags_override_config() {
     let mut chain = empty_chain();
     chain.common.rpc_url = Some("http://flag:8545".to_string());
-    chain.capacity_bond_address = Some(FLAG_ADDR.to_string());
+    chain.operator_registry_address = Some(FLAG_ADDR.to_string());
     chain.common.chain_id = Some(99);
     let file = file_with(FileBlockchain {
         rpc_url: Some("http://config:8545".to_string()),
         chain_id: Some(1),
-        capacity_bond_address: Some(CONFIG_ADDR.to_string()),
+        operator_registry_address: Some(CONFIG_ADDR.to_string()),
         eth_keystore: None,
         publisher_registry_address: None,
         origin_assignment_address: None,
@@ -212,7 +212,7 @@ fn flags_override_config() {
     });
     let r = resolve(&chain, &file).unwrap();
     assert_eq!(r.rpc_url, "http://flag:8545");
-    assert_eq!(r.capacity_bond_address, FLAG_ADDR);
+    assert_eq!(r.operator_registry_address, FLAG_ADDR);
     assert_eq!(r.chain_id, 99);
 }
 
@@ -222,7 +222,7 @@ fn config_fills_unset_flags() {
     let file = file_with(FileBlockchain {
         rpc_url: Some("http://config:8545".to_string()),
         chain_id: None,
-        capacity_bond_address: Some(CONFIG_ADDR.to_string()),
+        operator_registry_address: Some(CONFIG_ADDR.to_string()),
         eth_keystore: Some(PathBuf::from("/keys/ks.json")),
         publisher_registry_address: None,
         origin_assignment_address: None,
@@ -234,7 +234,7 @@ fn config_fills_unset_flags() {
     });
     let r = resolve(&chain, &file).unwrap();
     assert_eq!(r.rpc_url, "http://config:8545");
-    assert_eq!(r.capacity_bond_address, CONFIG_ADDR);
+    assert_eq!(r.operator_registry_address, CONFIG_ADDR);
     // chain_id absent everywhere → default.
     assert_eq!(r.chain_id, DEFAULT_CHAIN_ID);
     assert_eq!(r.keystore, PathBuf::from("/keys/ks.json"));
@@ -246,7 +246,7 @@ fn keystore_defaults_under_data_dir() {
     let file = file_with(FileBlockchain {
         rpc_url: Some("http://x".to_string()),
         chain_id: None,
-        capacity_bond_address: Some(CONFIG_ADDR.to_string()),
+        operator_registry_address: Some(CONFIG_ADDR.to_string()),
         eth_keystore: None,
         publisher_registry_address: None,
         origin_assignment_address: None,
@@ -268,16 +268,16 @@ fn missing_required_fields_error() {
 }
 
 #[test]
-fn resolve_rejects_zero_capacity_bond_address() {
+fn resolve_rejects_zero_operator_registry_address() {
     // The zero address parses cleanly but is never a real deployment; the
     // shared guard rejects it at resolve time rather than as an opaque
-    // `CapacityBond` revert later (#1153).
+    // `OperatorRegistry` revert later (#1153).
     let mut chain = empty_chain();
     chain.common.rpc_url = Some("http://x".to_string());
-    chain.capacity_bond_address = Some(Address::ZERO.to_string());
+    chain.operator_registry_address = Some(Address::ZERO.to_string());
     let err = resolve(&chain, &FileConfig::default()).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("capacity_bond_address"), "{err}");
+    assert!(msg.contains("operator_registry_address"), "{err}");
     assert!(msg.contains("must not be the zero address"), "{err}");
 }
 
@@ -362,7 +362,7 @@ fn resolve_publish_flag_beats_config() {
     let file = file_with(FileBlockchain {
         rpc_url: Some("http://config:8545".to_string()),
         chain_id: Some(1),
-        capacity_bond_address: None,
+        operator_registry_address: None,
         eth_keystore: None,
         publisher_registry_address: Some(CONFIG_ADDR.to_string()),
         origin_assignment_address: Some(OA_ADDR.to_string()),

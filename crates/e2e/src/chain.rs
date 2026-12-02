@@ -34,7 +34,7 @@ use decdn_incentive::node_register;
 use decdn_node::chain_events::snapshot::SNAPSHOT_LAG_MARGIN_BLOCKS;
 
 use crate::bindings::{
-    CapacityBond, ContentBlacklist, Erc20, ManualVettingPolicy, OriginAssignment,
+    ContentBlacklist, Erc20, ManualVettingPolicy, OperatorRegistry, OriginAssignment,
     PaymentPoolParams, PublisherRegistry, Vetting,
 };
 
@@ -140,7 +140,7 @@ const ANVIL_LISTENING: &str = "Listening on ";
 #[derive(Debug, Clone, Copy)]
 pub struct ContractAddrs {
     /// `OperatorRegistry`: operator deposits, the burn and the node registry.
-    pub capacity_bond: Address,
+    pub operator_registry: Address,
     /// `PaymentPool` — the shared USDC pools clients fund and sellers redeem.
     pub payment_pool: Address,
     /// `FeeRouter` — splits redeemed revenue per ADR 026 § FeeRouter split.
@@ -638,7 +638,7 @@ impl ChainFixture {
 
         let op_provider = self.provider_for(operator);
         let approve_receipt = Erc20::new(self.addrs.token, &op_provider)
-            .approve(self.addrs.capacity_bond, amount)
+            .approve(self.addrs.operator_registry, amount)
             .send()
             .await
             .context("token.approve send")?
@@ -647,7 +647,7 @@ impl ChainFixture {
             .context("token.approve receipt")?;
         crate::ensure_mined(&approve_receipt, "token.approve")?;
 
-        let fund_receipt = CapacityBond::new(self.addrs.capacity_bond, &op_provider)
+        let fund_receipt = OperatorRegistry::new(self.addrs.operator_registry, &op_provider)
             .fund(op_addr, amount)
             .send()
             .await
@@ -717,7 +717,7 @@ impl ChainFixture {
         let op_addr = operator.address();
         let node_id = B256::from_slice(node_secret.public().as_bytes());
         let op_provider = self.provider_for(operator);
-        let registry = CapacityBond::new(self.addrs.capacity_bond, &op_provider);
+        let registry = OperatorRegistry::new(self.addrs.operator_registry, &op_provider);
 
         // The nonce feeds the ownership digest (fresh nodeId → 0, but read it
         // so a re-onboard converges rather than signing a stale nonce).
@@ -798,7 +798,7 @@ impl ChainFixture {
     /// binding is what a rotation swaps. `nodeIdOf` returns the same id but
     /// pairs it with a liveness flag that has nothing to do with the binding.
     pub async fn node_id_of(&self, operator: Address) -> anyhow::Result<B256> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .addressToNodeId(operator)
             .call()
             .await
@@ -810,7 +810,7 @@ impl ChainFixture {
     /// retired id reads back as `Address::ZERO`, which is what proves
     /// `bindNodeId` cleared the old mapping rather than merely adding a new one.
     pub async fn operator_of_node_id(&self, node_id: B256) -> anyhow::Result<Address> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .nodeIdToAddress(node_id)
             .call()
             .await
@@ -821,7 +821,7 @@ impl ChainFixture {
     /// Governor tenure-ramp anchor. An iroh-key rotation keeps it; an
     /// Ethereum-key migration restarts it at the migration epoch.
     pub async fn participating_since(&self, operator: Address) -> anyhow::Result<u64> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .participatingSince(operator)
             .call()
             .await
@@ -1164,7 +1164,7 @@ impl ChainFixture {
         new_region: &str,
     ) -> anyhow::Result<()> {
         let provider = self.provider_for(operator);
-        let receipt = CapacityBond::new(self.addrs.capacity_bond, &provider)
+        let receipt = OperatorRegistry::new(self.addrs.operator_registry, &provider)
             .updateRegion(new_region.to_string())
             .send()
             .await
@@ -1178,7 +1178,7 @@ impl ChainFixture {
     /// `OperatorRegistry.projectedDeposit(operator)`: the deposit after the
     /// charges due through the current epoch (TOKEN base units).
     pub async fn projected_deposit(&self, operator: Address) -> anyhow::Result<U256> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .projectedDeposit(operator)
             .call()
             .await
@@ -1189,7 +1189,7 @@ impl ChainFixture {
     /// epoch (TOKEN base units). Read rather than recomputed, so a `k` step
     /// or a supply change never desynchronises a journey from the contract.
     pub async fn current_rate(&self) -> anyhow::Result<U256> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .currentRate()
             .call()
             .await
@@ -1200,7 +1200,7 @@ impl ChainFixture {
     /// the capacity the operator pays for (what a join would take while no
     /// run).
     pub async fn effective_mbps(&self, operator: Address) -> anyhow::Result<U256> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .effectiveMbps(operator)
             .call()
             .await
@@ -1210,7 +1210,7 @@ impl ChainFixture {
     /// `OperatorRegistry.minDeclaredMbps()`: the floor a joining operator
     /// takes (Mbps).
     pub async fn min_declared_mbps(&self) -> anyhow::Result<u64> {
-        let mbps = CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        let mbps = OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .minDeclaredMbps()
             .call()
             .await
@@ -1220,7 +1220,7 @@ impl ChainFixture {
 
     /// `OperatorRegistry.isParticipating(operator, epoch)`.
     pub async fn is_participating(&self, operator: Address, epoch: u64) -> anyhow::Result<bool> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .isParticipating(operator, epoch)
             .call()
             .await
@@ -1230,7 +1230,7 @@ impl ChainFixture {
     /// `OperatorRegistry.migratedAway(operator)`: the address moved its
     /// registration away and can never register again.
     pub async fn migrated_away(&self, operator: Address) -> anyhow::Result<bool> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .migratedAway(operator)
             .call()
             .await
@@ -1239,7 +1239,7 @@ impl ChainFixture {
 
     /// `OperatorRegistry.declaredMbps(operator)`: the self-attested capacity.
     pub async fn declared_mbps(&self, operator: Address) -> anyhow::Result<u64> {
-        let mbps = CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        let mbps = OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .declaredMbps(operator)
             .call()
             .await
@@ -1257,10 +1257,10 @@ impl ChainFixture {
     /// `fund`/`withdraw` never pause. That is the one deterministic way to
     /// drive a command past its pre-flight gate and into a mid-sequence
     /// on-chain failure.
-    pub async fn pause_capacity_bond(&self) -> anyhow::Result<()> {
+    pub async fn pause_operator_registry(&self) -> anyhow::Result<()> {
         let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().context("parse deployer key")?;
         let provider = self.provider_for(&deployer);
-        let receipt = CapacityBond::new(self.addrs.capacity_bond, &provider)
+        let receipt = OperatorRegistry::new(self.addrs.operator_registry, &provider)
             .pause()
             .send()
             .await
@@ -1274,7 +1274,7 @@ impl ChainFixture {
     /// `OperatorRegistry.isActive(operator)`: registered, with a run that
     /// covers the current epoch.
     pub async fn is_active(&self, operator: Address) -> anyhow::Result<bool> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .isActive(operator)
             .call()
             .await
@@ -1288,12 +1288,14 @@ impl ChainFixture {
     /// `deregisterNode` gates on, so a
     /// deregistration journey has to assert against it (#1359).
     pub async fn is_registered(&self, operator: Address) -> anyhow::Result<bool> {
-        Ok(CapacityBond::new(self.addrs.capacity_bond, &self.admin)
-            .getNodeByAddress(operator)
-            .call()
-            .await
-            .context("read getNodeByAddress")?
-            .active)
+        Ok(
+            OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
+                .getNodeByAddress(operator)
+                .call()
+                .await
+                .context("read getNodeByAddress")?
+                .active,
+        )
     }
 
     /// TOKEN balance of `who` (base units).
@@ -2009,7 +2011,7 @@ fn read_manifest(path: &Path, payment: &Path) -> anyhow::Result<Manifest> {
     };
     let payment_pool = manifest_contract(payment, "PaymentPool")?;
     let addrs = ContractAddrs {
-        capacity_bond: get("OperatorRegistry")?,
+        operator_registry: get("OperatorRegistry")?,
         payment_pool,
         fee_router: get("FeeRouter")?,
         token: get("Token")?,

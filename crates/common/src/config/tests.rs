@@ -147,16 +147,16 @@ fn expand_env_substitutes_string_field() -> anyhow::Result<()> {
 }
 
 #[test]
-fn expand_env_substitutes_capacity_bond_address() -> anyhow::Result<()> {
+fn expand_env_substitutes_operator_registry_address() -> anyhow::Result<()> {
     // Regression for the wiring line in `expand_env`: a `${VAR}` in
-    // blockchain.capacity_bond_address must be expanded before
+    // blockchain.operator_registry_address must be expanded before
     // `parse_contract_address`, like the other contract-address fields.
     let home = home_str()?;
     let mut cfg = FileConfig {
         blockchain: Some(types::BlockchainConfig {
             origin_assignment_address: None,
             publisher_registry_address: None,
-            capacity_bond_address: Some("${HOME}/judge".to_string()),
+            operator_registry_address: Some("${HOME}/judge".to_string()),
             content_blacklist_address: None,
             ..Default::default()
         }),
@@ -166,8 +166,8 @@ fn expand_env_substitutes_capacity_bond_address() -> anyhow::Result<()> {
     let got = cfg
         .blockchain
         .as_ref()
-        .and_then(|b| b.capacity_bond_address.as_deref())
-        .ok_or_else(|| anyhow::anyhow!("capacity_bond_address missing"))?;
+        .and_then(|b| b.operator_registry_address.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("operator_registry_address missing"))?;
     anyhow::ensure!(got == format!("{home}/judge"), "got: {got}");
     Ok(())
 }
@@ -553,11 +553,11 @@ fn expand_env_per_field_error_context() -> anyhow::Result<()> {
                 ..Default::default()
             });
         }),
-        ("blockchain.capacity_bond_address", |c, v| {
+        ("blockchain.operator_registry_address", |c, v| {
             c.blockchain = Some(types::BlockchainConfig {
                 origin_assignment_address: None,
                 publisher_registry_address: None,
-                capacity_bond_address: Some(v.to_string()),
+                operator_registry_address: Some(v.to_string()),
                 ..Default::default()
             });
         }),
@@ -1157,7 +1157,7 @@ fn blockchain_toml(rest: &str) -> String {
         "[blockchain]\n\
          rpc_url = \"https://gov.example/rpc\"\n\
          chain_id = 11155111\n\
-         capacity_bond_address = \"{GOOD_ADDR}\"\n\
+         operator_registry_address = \"{GOOD_ADDR}\"\n\
          content_blacklist_address = \"{GOOD_ADDR}\"\n\
          {rest}"
     )
@@ -1181,7 +1181,7 @@ fn empty_blockchain_cli() -> BlockchainArgs {
         rpc_url: None,
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         content_blacklist_address: None,
         chain_id: None,
     }
@@ -3954,7 +3954,10 @@ fn run_subcommand_args_are_wired_to_decdn_env_vars() {
         ("rpc_url", "DECDN_RPC_URL"),
         ("eth_keystore", "DECDN_ETH_KEYSTORE"),
         ("keystore_password_file", "DECDN_KEYSTORE_PASSWORD_FILE"),
-        ("capacity_bond_address", "DECDN_CAPACITY_BOND_ADDRESS"),
+        (
+            "operator_registry_address",
+            "DECDN_OPERATOR_REGISTRY_ADDRESS",
+        ),
         (
             "origin_assignment_address",
             "DECDN_ORIGIN_ASSIGNMENT_ADDRESS",
@@ -4027,7 +4030,7 @@ fn resolve_blockchain_names_correct_field_for_bad_address() -> anyhow::Result<()
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some("0xNOTHEX".to_string()),
+        operator_registry_address: Some("0xNOTHEX".to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -4037,8 +4040,8 @@ fn resolve_blockchain_names_correct_field_for_bad_address() -> anyhow::Result<()
     };
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("capacity_bond_address"),
-        "error should name capacity_bond_address: {msg}"
+        msg.contains("operator_registry_address"),
+        "error should name operator_registry_address: {msg}"
     );
     assert!(
         !msg.contains("payment_chains"),
@@ -4058,7 +4061,7 @@ fn resolve_blockchain_origin_directory_unset_resolves_to_none() -> anyhow::Resul
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -4077,7 +4080,7 @@ fn resolve_blockchain_origin_directory_both_set_resolves_to_some() -> anyhow::Re
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -4099,7 +4102,7 @@ fn resolve_blockchain_lone_origin_assignment_resolves() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -4121,7 +4124,7 @@ fn resolve_blockchain_lone_publisher_registry_resolves() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -4139,7 +4142,7 @@ fn resolve_blockchain_chain_staleness_grace_defaults_when_unset() -> anyhow::Res
     let cli = empty_blockchain_args();
     let file = types::BlockchainConfig {
         rpc_url: Some("https://example/rpc".to_string()),
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         chain_staleness_grace_sec: None,
         ..Default::default()
     };
@@ -4159,7 +4162,7 @@ fn resolve_blockchain_chain_staleness_grace_passes_through() -> anyhow::Result<(
     let cli = empty_blockchain_args();
     let file = types::BlockchainConfig {
         rpc_url: Some("https://example/rpc".to_string()),
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         chain_staleness_grace_sec: Some(31_536_000),
         ..Default::default()
     };
@@ -4176,7 +4179,7 @@ fn resolve_blockchain_rejects_zero_chain_staleness_grace() -> anyhow::Result<()>
     let cli = empty_blockchain_args();
     let file = types::BlockchainConfig {
         rpc_url: Some("https://example/rpc".to_string()),
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         chain_staleness_grace_sec: Some(0),
         ..Default::default()
     };
@@ -4200,7 +4203,7 @@ fn resolve_blockchain_fails_when_keystore_missing() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -4229,7 +4232,7 @@ fn resolve_blockchain_fails_when_cli_keystore_override_missing() -> anyhow::Resu
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: Some(bogus),
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -4257,7 +4260,7 @@ fn resolve_blockchain_rejects_directory_as_keystore() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -4296,7 +4299,7 @@ fn empty_blockchain_args() -> crate::cli::run::BlockchainArgs {
         rpc_url: None,
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     }
@@ -4926,7 +4929,7 @@ fn resolve_blockchain_cli_rpc_url_overrides_file() -> anyhow::Result<()> {
         rpc_url: Some("https://cli-wins.example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -4936,7 +4939,7 @@ fn resolve_blockchain_cli_rpc_url_overrides_file() -> anyhow::Result<()> {
         publisher_registry_address: None,
         rpc_url: Some("https://file-loses.example/rpc".to_string()),
         eth_keystore: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         rpc_watchdog_interval_sec: None,
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: None,
@@ -4969,7 +4972,7 @@ fn resolve_blockchain_uses_file_rpc_url_when_cli_absent() -> anyhow::Result<()> 
         publisher_registry_address: None,
         rpc_url: Some("https://file-only.example/rpc".to_string()),
         eth_keystore: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         rpc_watchdog_interval_sec: None,
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: None,
@@ -5000,7 +5003,7 @@ fn resolve_blockchain_errors_when_rpc_url_missing() -> anyhow::Result<()> {
         rpc_url: None,
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5016,7 +5019,7 @@ fn resolve_blockchain_errors_when_rpc_url_missing() -> anyhow::Result<()> {
 }
 
 #[test]
-fn resolve_blockchain_errors_when_capacity_bond_address_missing() -> anyhow::Result<()> {
+fn resolve_blockchain_errors_when_operator_registry_address_missing() -> anyhow::Result<()> {
     let dir = data_dir_with_keystore()?;
     let cli = BlockchainArgs {
         origin_assignment_address: None,
@@ -5024,17 +5027,17 @@ fn resolve_blockchain_errors_when_capacity_bond_address_missing() -> anyhow::Res
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         content_blacklist_address: None,
         chain_id: None,
     };
     let Err(err) = resolve_blockchain(&cli, None, dir.path()) else {
-        anyhow::bail!("expected error when capacity_bond_address missing");
+        anyhow::bail!("expected error when operator_registry_address missing");
     };
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("capacity_bond_address"),
-        "error should mention capacity_bond_address: {msg}"
+        msg.contains("operator_registry_address"),
+        "error should mention operator_registry_address: {msg}"
     );
     Ok(())
 }
@@ -5048,7 +5051,7 @@ fn resolve_blockchain_errors_when_content_blacklist_address_missing() -> anyhow:
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5067,7 +5070,7 @@ fn resolve_blockchain_errors_when_content_blacklist_address_missing() -> anyhow:
 fn resolve_blockchain_rejects_zero_content_blacklist_address() -> anyhow::Result<()> {
     // The zero address is a fail-open compliance trap: every scope check
     // reverts, nothing is evicted, and the operator believes the watcher
-    // is active. Must be rejected like `capacity_bond_address`.
+    // is active. Must be rejected like `operator_registry_address`.
     let dir = data_dir_with_keystore()?;
     let cli = BlockchainArgs {
         origin_assignment_address: None,
@@ -5075,7 +5078,7 @@ fn resolve_blockchain_rejects_zero_content_blacklist_address() -> anyhow::Result
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some("0x0000000000000000000000000000000000000000".to_string()),
         chain_id: None,
     };
@@ -5091,7 +5094,7 @@ fn resolve_blockchain_rejects_zero_content_blacklist_address() -> anyhow::Result
 }
 
 #[test]
-fn resolve_blockchain_rejects_zero_capacity_bond_address() -> anyhow::Result<()> {
+fn resolve_blockchain_rejects_zero_operator_registry_address() -> anyhow::Result<()> {
     let dir = data_dir_with_keystore()?;
     let cli = BlockchainArgs {
         origin_assignment_address: None,
@@ -5099,16 +5102,16 @@ fn resolve_blockchain_rejects_zero_capacity_bond_address() -> anyhow::Result<()>
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some("0x0000000000000000000000000000000000000000".to_string()),
+        operator_registry_address: Some("0x0000000000000000000000000000000000000000".to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
     let Err(err) = resolve_blockchain(&cli, None, dir.path()) else {
-        anyhow::bail!("expected error for zero capacity_bond_address");
+        anyhow::bail!("expected error for zero operator_registry_address");
     };
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("capacity_bond_address") && msg.contains("zero address"),
+        msg.contains("operator_registry_address") && msg.contains("zero address"),
         "error should reject the zero address: {msg}"
     );
     Ok(())
@@ -5126,7 +5129,7 @@ fn resolve_blockchain_rejects_zero_origin_assignment_address() -> anyhow::Result
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5150,7 +5153,7 @@ fn resolve_blockchain_rejects_zero_publisher_registry_address() -> anyhow::Resul
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5175,7 +5178,7 @@ fn resolve_blockchain_rejects_zero_content_blacklist_poll_interval() -> anyhow::
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5203,7 +5206,7 @@ fn resolve_blockchain_rejects_zero_chain_id() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: Some(0),
     };
@@ -5230,7 +5233,7 @@ fn resolve_blockchain_treats_empty_string_rpc_url_as_missing() -> anyhow::Result
         rpc_url: Some(String::new()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5254,7 +5257,7 @@ fn resolve_blockchain_rejects_small_nonzero_watchdog_interval() -> anyhow::Resul
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5264,7 +5267,7 @@ fn resolve_blockchain_rejects_small_nonzero_watchdog_interval() -> anyhow::Resul
         publisher_registry_address: None,
         rpc_url: None,
         eth_keystore: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         rpc_watchdog_interval_sec: Some(1),
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: None,
@@ -5296,7 +5299,7 @@ fn resolve_blockchain_rejects_zero_redeem_threshold() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5306,7 +5309,7 @@ fn resolve_blockchain_rejects_zero_redeem_threshold() -> anyhow::Result<()> {
         publisher_registry_address: None,
         rpc_url: None,
         eth_keystore: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         rpc_watchdog_interval_sec: None,
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: Some(0),
@@ -5337,7 +5340,7 @@ fn resolve_blockchain_rejects_zero_redeem_interval() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5365,7 +5368,7 @@ fn resolve_blockchain_applies_default_redeem_interval_when_absent() -> anyhow::R
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5383,7 +5386,7 @@ fn resolve_blockchain_rejects_redeem_interval_above_grace_margin() -> anyhow::Re
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5411,7 +5414,7 @@ fn resolve_blockchain_accepts_redeem_interval_at_grace_margin() -> anyhow::Resul
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5433,7 +5436,7 @@ fn resolve_blockchain_rejects_zero_redeem_max_vouchers_per_tx() -> anyhow::Resul
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5462,7 +5465,7 @@ fn resolve_blockchain_applies_default_redeem_max_vouchers_per_tx_when_absent() -
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5483,7 +5486,7 @@ fn resolve_blockchain_applies_default_pool_floor_when_absent() -> anyhow::Result
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5504,7 +5507,7 @@ fn resolve_blockchain_threads_explicit_pool_floor() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5519,6 +5522,42 @@ fn resolve_blockchain_threads_explicit_pool_floor() -> anyhow::Result<()> {
 }
 
 #[test]
+fn resolve_blockchain_defaults_and_threads_deposit_warn_epochs() -> anyhow::Result<()> {
+    let dir = data_dir_with_keystore()?;
+    let cli = BlockchainArgs {
+        origin_assignment_address: None,
+        publisher_registry_address: None,
+        rpc_url: Some("https://example/rpc".to_string()),
+        eth_keystore: None,
+        keystore_password_file: None,
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
+        content_blacklist_address: Some(GOOD_ADDR.to_string()),
+        chain_id: None,
+    };
+    let resolved = resolve_blockchain(&cli, None, dir.path())?;
+    assert_eq!(resolved.deposit_warn_epochs, DEFAULT_DEPOSIT_WARN_EPOCHS);
+    assert_eq!(DEFAULT_DEPOSIT_WARN_EPOCHS, 4);
+
+    for epochs in [0, 26] {
+        let file = types::BlockchainConfig {
+            deposit_warn_epochs: Some(epochs),
+            content_blacklist_address: Some(GOOD_ADDR.to_string()),
+            ..Default::default()
+        };
+        let resolved = resolve_blockchain(&cli, Some(&file), dir.path())?;
+        assert_eq!(resolved.deposit_warn_epochs, epochs);
+    }
+    Ok(())
+}
+
+#[test]
+fn deposit_warn_epochs_parses_from_toml() -> anyhow::Result<()> {
+    let file: types::BlockchainConfig = toml::from_str("deposit_warn_epochs = 8")?;
+    assert_eq!(file.deposit_warn_epochs, Some(8));
+    Ok(())
+}
+
+#[test]
 fn resolve_blockchain_accepts_zero_watchdog_interval() -> anyhow::Result<()> {
     // `0` is the documented disable sentinel and must bypass the floor.
     let dir = data_dir_with_keystore()?;
@@ -5528,7 +5567,7 @@ fn resolve_blockchain_accepts_zero_watchdog_interval() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5538,7 +5577,7 @@ fn resolve_blockchain_accepts_zero_watchdog_interval() -> anyhow::Result<()> {
         publisher_registry_address: None,
         rpc_url: None,
         eth_keystore: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         rpc_watchdog_interval_sec: Some(0),
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: None,
@@ -5563,7 +5602,7 @@ fn resolve_blockchain_accepts_min_watchdog_interval() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5573,7 +5612,7 @@ fn resolve_blockchain_accepts_min_watchdog_interval() -> anyhow::Result<()> {
         publisher_registry_address: None,
         rpc_url: None,
         eth_keystore: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         rpc_watchdog_interval_sec: Some(MIN_RPC_WATCHDOG_INTERVAL_SEC),
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: None,
@@ -5604,7 +5643,7 @@ fn resolve_blockchain_applies_default_watchdog_interval_when_absent() -> anyhow:
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5625,7 +5664,7 @@ fn buyer_working_deposit_zero_is_rejected() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5635,7 +5674,7 @@ fn buyer_working_deposit_zero_is_rejected() -> anyhow::Result<()> {
         publisher_registry_address: None,
         rpc_url: None,
         eth_keystore: None,
-        capacity_bond_address: None,
+        operator_registry_address: None,
         rpc_watchdog_interval_sec: None,
         receipt_poll_interval_ms: None,
         redeem_threshold_micro_usdc: None,
@@ -5666,7 +5705,7 @@ fn buyer_working_deposit_defaults_when_absent() -> anyhow::Result<()> {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5686,7 +5725,7 @@ fn resolve_blockchain_rejects_receipt_poll_interval_below_minimum() -> anyhow::R
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: None,
         chain_id: None,
     };
@@ -5718,7 +5757,7 @@ fn resolve_blockchain_applies_default_receipt_poll_interval_when_absent() -> any
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5744,7 +5783,7 @@ fn resolve_blockchain_accepts_min_and_in_range_receipt_poll_interval() -> anyhow
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     };
@@ -5776,7 +5815,7 @@ fn blacklist_poll_cli() -> BlockchainArgs {
         rpc_url: Some("https://example/rpc".to_string()),
         eth_keystore: None,
         keystore_password_file: None,
-        capacity_bond_address: Some(GOOD_ADDR.to_string()),
+        operator_registry_address: Some(GOOD_ADDR.to_string()),
         content_blacklist_address: Some(GOOD_ADDR.to_string()),
         chain_id: None,
     }
@@ -6022,14 +6061,14 @@ fn complete_toml_body() -> &'static str {
 [blockchain]
 rpc_url = "https://example/rpc"
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 "#
 }
 
 fn blockchain_toml_body(
     rpc_url: &str,
     payment_pool_address: &str,
-    capacity_bond_address: &str,
+    operator_registry_address: &str,
     rpc_watchdog_interval_sec: Option<u64>,
 ) -> String {
     let watchdog = rpc_watchdog_interval_sec
@@ -6040,7 +6079,7 @@ fn blockchain_toml_body(
 [blockchain]
 rpc_url = "{rpc_url}"
 payment_chains = [{{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["{payment_pool_address}"] }}]
-capacity_bond_address = "{capacity_bond_address}"
+operator_registry_address = "{operator_registry_address}"
 {watchdog}"#
     )
 }
@@ -6102,7 +6141,7 @@ fn resolve_config_blockchain_override_layer_beats_file_for_required_fields() -> 
     )?;
     let mut args = run_args_with_data_dir(dir.path());
     args.blockchain.rpc_url = Some("https://override.example/rpc".to_string());
-    args.blockchain.capacity_bond_address = Some(ALT_ADDR_3.to_string());
+    args.blockchain.operator_registry_address = Some(ALT_ADDR_3.to_string());
 
     let (resolved, _notices) = resolve_config(Some(&path), &args)?;
 
@@ -6123,7 +6162,7 @@ fn resolve_config_blockchain_override_layer_beats_file_for_required_fields() -> 
         Some(ALT_ADDR_1.parse()?),
         "payment pools come from the file only"
     );
-    assert_eq!(resolved.blockchain.capacity_bond_address, ALT_ADDR_3);
+    assert_eq!(resolved.blockchain.operator_registry_address, ALT_ADDR_3);
     Ok(())
 }
 
@@ -6159,7 +6198,7 @@ fn resolve_config_accepts_file_only_blockchain_fields_at_watchdog_min() -> anyho
             .and_then(|chain| chain.payment_pools.first().copied()),
         Some(ALT_ADDR_1.parse()?)
     );
-    assert_eq!(resolved.blockchain.capacity_bond_address, ALT_ADDR_2);
+    assert_eq!(resolved.blockchain.operator_registry_address, ALT_ADDR_2);
     assert_eq!(
         resolved.blockchain.rpc_watchdog_interval_sec,
         MIN_RPC_WATCHDOG_INTERVAL_SEC
@@ -6228,7 +6267,7 @@ region = "US"
 [blockchain]
 rpc_url = "https://example/rpc"
 payment_chains = [{{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }}]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 
 [cache]
 pinned_hashes = ["{shared}"]
@@ -6263,7 +6302,7 @@ region = "USA"
 
 [blockchain]
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 
 [cache]
 cache_size_mb = 100
@@ -6310,7 +6349,7 @@ relay_urls = ["https://ok.example", "not a url"]
 [blockchain]
 rpc_url = "https://example/rpc"
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 
 "#;
     let dir = data_dir_with_keystore()?;
@@ -6341,7 +6380,7 @@ fn resolve_config_missing_rpc_url_emits_no_parse_cascade() -> anyhow::Result<()>
     let body = r#"
 [blockchain]
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 "#;
     let dir = data_dir_with_keystore()?;
     let path = write_minimal_toml(&dir, body)?;
@@ -6366,8 +6405,9 @@ capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 }
 
 #[test]
-fn resolve_config_malformed_capacity_bond_emits_no_zero_address_cascade() -> anyhow::Result<()> {
-    // Cascade guard: a capacity_bond_address that fails to parse
+fn resolve_config_malformed_operator_registry_emits_no_zero_address_cascade() -> anyhow::Result<()>
+{
+    // Cascade guard: an operator_registry_address that fails to parse
     // records the parse/checksum problem and skips the zero-address
     // check (the empty placeholder must not also emit "must not be
     // the zero address"). The address is set via CLI args, which
@@ -6376,24 +6416,24 @@ fn resolve_config_malformed_capacity_bond_emits_no_zero_address_cascade() -> any
 [blockchain]
 rpc_url = "https://example/rpc"
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 
 "#;
     let dir = data_dir_with_keystore()?;
     let path = write_minimal_toml(&dir, body)?;
     let mut args = run_args_with_data_dir(dir.path());
-    args.blockchain.capacity_bond_address = Some("0xnothex".to_string());
+    args.blockchain.operator_registry_address = Some("0xnothex".to_string());
     let Err(err) = resolve_config(Some(&path), &args) else {
-        anyhow::bail!("expected resolve_config to fail on bad capacity_bond_address");
+        anyhow::bail!("expected resolve_config to fail on bad operator_registry_address");
     };
     let msg = format!("{err:#}");
     assert!(
         msg.contains("configuration has 1 problem(s):"),
-        "bad capacity_bond must be the only problem (no zero-addr cascade): {msg}"
+        "bad operator_registry must be the only problem (no zero-addr cascade): {msg}"
     );
     assert!(
-        msg.contains("capacity_bond_address"),
-        "error should name capacity_bond_address: {msg}"
+        msg.contains("operator_registry_address"),
+        "error should name operator_registry_address: {msg}"
     );
     assert!(
         !msg.contains("must not be the zero address"),
@@ -6416,7 +6456,7 @@ fn resolve_config_missing_home_dir_emits_no_keystore_cascade() -> anyhow::Result
 [blockchain]
 rpc_url = "https://example/rpc"
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 "#;
     let dir = TempDir::new()?;
     let path = write_minimal_toml(&dir, body)?;
@@ -6454,7 +6494,7 @@ region = "USA"
 [blockchain]
 rpc_url = "https://example/rpc"
 payment_chains = [{ rpc_url = "https://payment.example/rpc", chain_id = 84532, payment_pools = ["0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"] }]
-capacity_bond_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+operator_registry_address = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
 
 [[cache.origins]]
 kind = "http"

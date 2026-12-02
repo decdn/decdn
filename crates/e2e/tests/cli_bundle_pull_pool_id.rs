@@ -280,7 +280,7 @@ async fn run_bundle_get_until_ready(
 /// The `decdn get` argv (after the `get` subcommand) to pull the bundle whose
 /// manifest has hash `manifest` over the explicit-node path, with chain
 /// coordinates as flags so no config file is needed. `--provider-address` pins
-/// every fetch to this one node (and one lane). `--capacity-bond-address` is
+/// every fetch to this one node (and one lane). `--operator-registry-address` is
 /// required even on the explicit-node path: it is the EIP-712
 /// `verifyingContract` the buyer signs its ADR 005 client identity binding
 /// against, and the node refuses to serve a paid request that carries no
@@ -315,8 +315,8 @@ fn bundle_get_argv(
         ),
         "--pool-rpc-url".into(),
         chain.rpc_url(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--data-dir".into(),
         data_dir.display().to_string(),
         "--keystore".into(),

@@ -36,7 +36,7 @@
 mod sol_types {
     alloy::sol! {
         #[sol(rpc)]
-        contract CapacityBond {
+        contract OperatorRegistry {
             // -----------------------------------------------------------------
             // Structs
             // -----------------------------------------------------------------
@@ -267,4 +267,4 @@ mod sol_types {
     }
 }
 
-pub use sol_types::CapacityBond;
+pub use sol_types::OperatorRegistry;
