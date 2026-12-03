@@ -189,7 +189,6 @@ alloy::sol! {
         function sweepDomain() external view returns (uint32);
         function disputeWindow() external view returns (uint32);
         function operatorBps() external view returns (uint256);
-        function minSweep() external view returns (uint64);
         function minDeposit() external view returns (uint64);
         function pauser() external view returns (address);
     }

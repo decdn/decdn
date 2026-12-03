@@ -6,10 +6,10 @@
 //! `pending(operator)`. `sweep` sends a batch of shares: the operator's own,
 //! plus any `--with` operators that agree to share the governance-chain
 //! receive. The pool burns the batch total over CCTP V2 to the governance
-//! chain's `CctpSweepReceiver` once it reaches `minSweep`, with one
-//! `SweepShare` (operator, served bytes, amount) per swept operator as the
-//! hook data. CCTP then needs an attestation from Circle's attestation
-//! service (Iris). `receive-sweeps` finds every batch that carried the
+//! chain's `CctpSweepReceiver` when it is non-zero, with one `SweepShare`
+//! (operator, served bytes, amount) per swept operator as the hook data. The
+//! operator decides when a share is worth the receive gas. CCTP then needs an
+//! attestation from Circle's attestation service (Iris). `receive-sweeps` finds every batch that carried the
 //! operator's share, fetches its message and attestation once, waits while
 //! the attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
 //! once per message, which mints the USDC and deposits each entry's share
@@ -48,41 +48,30 @@ pub(crate) struct PendingShare {
     pub(crate) micro_usdc: u64,
 }
 
-/// What `sweep` does with one pool, from the batch's pending shares and
-/// `minSweep`.
+/// What `sweep` does with one pool, from the batch's pending shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SweepPlan {
-    /// The batch total has reached `minSweep`: send `sweep(operators)`.
+    /// The batch total is non-zero: send `sweep(operators)`.
     Send {
         /// The operators with a share, in input order.
         operators: Vec<Address>,
         /// The batch total, micro-USDC.
         total: u64,
     },
-    /// The batch total is under `minSweep`, or zero: the pool would revert
-    /// `BelowMinSweep`, so nothing is sent.
-    Below {
-        /// The batch total, micro-USDC.
-        total: u64,
-        /// The pool's `minSweep`, micro-USDC.
-        min_sweep: u64,
-    },
+    /// No listed operator has a share: the pool would revert
+    /// `NothingToSweep`, so nothing is sent.
+    Empty,
 }
 
-/// The plan for the shares `shares` against `min_sweep`. The batch keeps
-/// each operator with a share once, in input order, and leaves out the rest,
-/// as the pool does. The pool sends a total at or above `minSweep` and never
-/// an empty one.
+/// The plan for the shares `shares`. The batch keeps each operator with a
+/// share once, in input order, and leaves out the rest, as the pool does. The
+/// pool sends any non-zero total and never an empty batch.
 ///
 /// # Errors
 ///
 /// The batch holds more than `max_batch` operators: the pool reverts
 /// `BadSweepBatch`.
-pub(crate) fn plan_sweep(
-    shares: &[PendingShare],
-    min_sweep: u64,
-    max_batch: usize,
-) -> anyhow::Result<SweepPlan> {
+pub(crate) fn plan_sweep(shares: &[PendingShare], max_batch: usize) -> anyhow::Result<SweepPlan> {
     let mut operators: Vec<Address> = Vec::with_capacity(shares.len());
     let mut total = 0u64;
     for share in shares {
@@ -97,8 +86,8 @@ pub(crate) fn plan_sweep(
         "{} operators have a share, but one sweep carries at most {max_batch}; pass fewer --with",
         operators.len()
     );
-    Ok(if total == 0 || total < min_sweep {
-        SweepPlan::Below { total, min_sweep }
+    Ok(if total == 0 {
+        SweepPlan::Empty
     } else {
         SweepPlan::Send { operators, total }
     })
@@ -220,15 +209,13 @@ pub(crate) struct SweptShare {
 struct SweepLine {
     /// The pool, as a CAIP-10 account.
     pool: String,
-    /// `swept`, `below_min_sweep` or `dry_run`.
+    /// `swept`, `nothing_pending` or `dry_run`.
     outcome: &'static str,
     /// Each listed operator's pending share before the sweep: this operator
     /// first, then each `--with` operator.
     pending: Vec<PendingShare>,
     /// The batch total before the sweep, micro-USDC.
     total_micro_usdc: u64,
-    /// The pool's `minSweep`, micro-USDC.
-    min_sweep_micro_usdc: u64,
     /// The sweep transaction, when one was sent.
     tx: Option<String>,
     /// Each swept operator's share, from the `Swept` events.
@@ -245,10 +232,9 @@ impl SweepLine {
     /// operator.
     fn text(&self) -> String {
         let base = format!(
-            "pool={} total_usdc={} min_sweep_usdc={} operators={}",
+            "pool={} total_usdc={} operators={}",
             self.pool,
             format_usdc(self.total_micro_usdc),
-            format_usdc(self.min_sweep_micro_usdc),
             self.pending.iter().filter(|p| p.micro_usdc > 0).count()
         );
         match (self.outcome, &self.tx) {
@@ -268,7 +254,7 @@ impl SweepLine {
             .collect::<Vec<_>>()
             .join("\n"),
             ("dry_run", _) => format!("{base} (dry run: would sweep)"),
-            _ => format!("{base} (below minSweep; nothing sent)"),
+            _ => format!("{base} (nothing pending; nothing sent)"),
         }
     }
 }
@@ -324,27 +310,22 @@ async fn sweep_pool(
             micro_usdc: u64::try_from(share.usdcAmount).unwrap_or(u64::MAX),
         });
     }
-    let min_sweep = bounded("PaymentPool.minSweep()", contract.minSweep().call()).await?;
     let max_batch = bounded(
         "PaymentPool.MAX_SWEEP_BATCH()",
         contract.MAX_SWEEP_BATCH().call(),
     )
     .await?;
-    let plan = plan_sweep(
-        &pending,
-        min_sweep,
-        usize::try_from(max_batch).unwrap_or(usize::MAX),
-    )
-    .with_context(|| format!("sweeping {account}"))?;
+    let plan = plan_sweep(&pending, usize::try_from(max_batch).unwrap_or(usize::MAX))
+        .with_context(|| format!("sweeping {account}"))?;
     let total = match &plan {
-        SweepPlan::Send { total, .. } | SweepPlan::Below { total, .. } => *total,
+        SweepPlan::Send { total, .. } => *total,
+        SweepPlan::Empty => 0,
     };
     let mut line = SweepLine {
         pool: account.clone(),
-        outcome: "below_min_sweep",
+        outcome: "nothing_pending",
         pending,
         total_micro_usdc: total,
-        min_sweep_micro_usdc: min_sweep,
         tx: None,
         swept: Vec::new(),
         sent_micro_usdc: None,

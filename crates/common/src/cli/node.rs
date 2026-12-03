@@ -65,11 +65,10 @@ pub enum NodeCommand {
     Earnings(EarningsArgs),
     /// Send the operator's pending protocol share to the governance chain
     /// (ADR 003 § Redemption-path interface). For each payment pool it reads
-    /// `pending` for the operator and every `--with` operator, and
-    /// `minSweep()`, and calls `sweep(operators)` with the operators that
-    /// have a share once the batch total reaches `minSweep`. The sweep burns
-    /// the USDC over CCTP; `decdn node receive-sweeps` completes it on the
-    /// governance chain.
+    /// `pending` for the operator and every `--with` operator, and calls
+    /// `sweep(operators)` with the operators that have a share. Any non-zero
+    /// batch total is sent. The sweep burns the USDC over CCTP;
+    /// `decdn node receive-sweeps` completes it on the governance chain.
     Sweep(SweepArgs),
     /// Complete the operator's sweeps on the governance chain. For each sweep
     /// transaction that carried the operator's share it fetches the CCTP

@@ -153,7 +153,6 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
     let share = ProtocolShare {
         pending_micro_usdc: 44,
         pending_bytes: 1_800,
-        min_sweep_micro_usdc: 1_000_000,
     };
     let scans = vec![
         PoolScan {
