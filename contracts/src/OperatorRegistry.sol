@@ -359,6 +359,9 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (to == address(0)) revert ZeroAddress();
         Account memory a = _settle(msg.sender);
         if (amount == type(uint256).max) amount = a.deposit;
+        // A zero-amount guard, never a compared balance: `max` resolves to the
+        // deposit first, so an empty deposit withdraws nothing and reverts.
+        // slither-disable-next-line incorrect-equality
         if (amount == 0) revert ZeroAmount();
         if (amount > a.deposit) revert InsufficientDeposit(amount, a.deposit);
         a.deposit -= uint128(amount);
