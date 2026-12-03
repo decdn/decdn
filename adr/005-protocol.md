@@ -95,7 +95,7 @@ The coverage bitmap holds at most `MAX_COVERAGE_BLOCKS` blocks (1,600 blocks, 10
 
 #### Pull-through
 
-A node runs its network miss path only for a requester that is not a participating operator. The node knows the requester from the connection. A node that pulls for another node would let proxies chain, and partial holders that pull for each other would loop. Serving from the node's own origin backend is not a miss path, so an origin answers a node as it answers a client. There is no request flag.
+A node runs its network miss path only for a requester that is not a participating operator. The node knows the requester from the connection. A registered node that does not participate, such as an origin with no deposit or a lapsed operator, gets the service of a client. A node that pulls for another node would let proxies chain, and partial holders that pull for each other would loop. Serving from the node's own origin backend is not a miss path, so an origin answers a node as it answers a client. There is no request flag.
 
 Before the first voucher, a node does this for an open, and nothing more:
 
