@@ -5,7 +5,7 @@ use alloy::signers::local::PrivateKeySigner;
 use decdn_incentive::chain::{CHUNK_BYTES, MAX_CHAIN_LENGTH, root_from_seed};
 use decdn_incentive::stream_sig::StreamSigData;
 use decdn_incentive::{
-    LaneKey, Voucher, capacity_bond_domain, signed_to_wire_voucher, voucher_domain,
+    LaneKey, Voucher, operator_registry_domain, signed_to_wire_voucher, voucher_domain,
 };
 use decdn_protocol::client::{StreamResponse, StreamResponseBody, Voucher as WireVoucher};
 
@@ -19,7 +19,7 @@ const RATE: u64 = 500;
 fn chain() -> ReceiptChain {
     ReceiptChain {
         chain_id: CHAIN_ID,
-        capacity_bond: Address::repeat_byte(0x22),
+        operator_registry: Address::repeat_byte(0x22),
         payment_chain_id: PAYMENT_CHAIN_ID,
         payment_pool: Address::repeat_byte(0x11),
     }
@@ -30,7 +30,7 @@ fn governance() -> crate::session::GovernanceChain {
     crate::session::GovernanceChain {
         rpc_url: "http://127.0.0.1:1".to_owned(),
         chain_id: c.chain_id,
-        capacity_bond: c.capacity_bond,
+        operator_registry: c.operator_registry,
     }
 }
 
@@ -80,7 +80,7 @@ impl Keys {
         let sig = StreamSigData::from_response_body(&body)
             .sign(
                 &self.node,
-                &capacity_bond_domain(c.chain_id, c.capacity_bond),
+                &operator_registry_domain(c.chain_id, c.operator_registry),
             )
             .unwrap();
         StreamResponse {
@@ -1000,7 +1000,7 @@ fn the_json_schema_is_pinned() {
         "format": "decdn-receipt/1",
         "chain": {
             "chain_id": 11_155_111,
-            "capacity_bond": a("22"),
+            "operator_registry": a("22"),
             "payment_chain_id": 421_614,
             "payment_pool": a("11"),
         },

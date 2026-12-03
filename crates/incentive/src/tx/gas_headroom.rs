@@ -4,7 +4,7 @@
 //! `eth_estimateGas` prices a call at the pending block's timestamp. The
 //! transaction runs at the timestamp of the block it mines in, and a call
 //! whose storage writes depend on `block.timestamp` can take a costlier path
-//! there. `CapacityBond.declareMbps` and `deregisterNode` append a
+//! there. `OperatorRegistry.declareMbps` and `deregisterNode` append a
 //! `Checkpoints.Trace208` entry keyed by the timestamp. In the second of the
 //! operator's last checkpoint the entry is overwritten in place. In any later
 //! second the call pushes a fresh slot, which costs about 22k gas more. So an

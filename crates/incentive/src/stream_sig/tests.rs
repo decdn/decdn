@@ -1,5 +1,5 @@
 use super::*;
-use crate::capacity_bond_domain;
+use crate::operator_registry_domain;
 use alloy::primitives::address;
 use alloy::signers::local::PrivateKeySigner;
 
@@ -14,7 +14,7 @@ fn sample_data() -> StreamSigData {
 
 fn sample_domain() -> Eip712Domain {
     // Arbitrum Sepolia chain id; address is a deterministic test fixture.
-    capacity_bond_domain(
+    operator_registry_domain(
         421_614,
         address!("0000000000000000000000000000000000001234"),
     )
@@ -74,11 +74,12 @@ fn wrong_signer_address_rejected() -> anyhow::Result<()> {
 #[test]
 fn different_chain_id_rejected() -> anyhow::Result<()> {
     let signer = PrivateKeySigner::random();
-    let domain_a = capacity_bond_domain(
+    let domain_a = operator_registry_domain(
         421_614,
         address!("0000000000000000000000000000000000001234"),
     );
-    let domain_b = capacity_bond_domain(1, address!("0000000000000000000000000000000000001234"));
+    let domain_b =
+        operator_registry_domain(1, address!("0000000000000000000000000000000000001234"));
     let data = sample_data();
 
     let sig = data.sign(&signer, &domain_a)?;
@@ -93,11 +94,11 @@ fn different_chain_id_rejected() -> anyhow::Result<()> {
 #[test]
 fn different_verifying_contract_rejected() -> anyhow::Result<()> {
     let signer = PrivateKeySigner::random();
-    let domain_a = capacity_bond_domain(
+    let domain_a = operator_registry_domain(
         421_614,
         address!("0000000000000000000000000000000000001234"),
     );
-    let domain_b = capacity_bond_domain(
+    let domain_b = operator_registry_domain(
         421_614,
         address!("0000000000000000000000000000000000005678"),
     );

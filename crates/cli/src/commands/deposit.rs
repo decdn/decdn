@@ -16,7 +16,11 @@
 //!   the operator). With no `--amount` it withdraws everything: the call
 //!   carries `type(uint256).max`, which the contract reads as "all of it".
 //!
-//! Both commands print the same `key=value` / `--json` report on success, on
+//! - `rejoin` starts a new run from the next epoch for a registered operator
+//!   whose run lapsed. It checks first that the signer is registered, holds no
+//!   run, and holds a deposit that covers one epoch at the current rate.
+//!
+//! Each command prints the same `key=value` / `--json` report on success, on
 //! failure and under `--dry-run`, so the hashes of any transaction that may
 //! have landed always reach the operator.
 
@@ -29,9 +33,10 @@ use alloy::providers::Provider;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_incentive::Erc20;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
+use crate::commands::seat::{self, Seat, format_token};
 
 /// Decimals of the deposit TOKEN: 1 TOKEN is `10^18` base units.
 pub(crate) const TOKEN_DECIMALS: usize = 18;
@@ -41,6 +46,7 @@ pub async fn run(args: &cli::DepositArgs, global_config: Option<&Path>) -> anyho
     match &args.command {
         cli::DepositCommand::Fund(fund) => run_fund(fund, global_config).await,
         cli::DepositCommand::Withdraw(withdraw) => run_withdraw(withdraw, global_config).await,
+        cli::DepositCommand::Rejoin(rejoin) => run_rejoin(rejoin, global_config).await,
     }
 }
 
@@ -188,7 +194,7 @@ pub(crate) fn live_rate(k: U256, total_supply: U256) -> Option<U256> {
 
 /// Read [`DepositState`] for `operator`.
 pub(crate) async fn read_state<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
 ) -> anyhow::Result<DepositState> {
     let ctx = || {
@@ -303,9 +309,9 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
             Ok((request, for_operator))
         })
         .await?;
-    let (payer, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let (payer, registry_addr) = (session.operator, session.resolved.operator_registry_address);
     let operator = for_operator.unwrap_or(payer);
-    let registry = session.capacity_bond();
+    let registry = session.operator_registry();
 
     let migrated = registry
         .migratedTo(operator)
@@ -421,7 +427,7 @@ async fn check_balance<P: Provider>(provider: P, plan: &FundPlan) -> anyhow::Res
 /// `outcome` is caller-owned so a partial sequence survives the error and the
 /// caller reports what may have landed.
 pub(crate) async fn execute_fund<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     provider: P,
     plan: &FundPlan,
     outcome: &mut FundOutcome,
@@ -640,9 +646,9 @@ async fn run_withdraw(
             Ok((requested, to))
         })
         .await?;
-    let (operator, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
     let to = to.unwrap_or(operator);
-    let registry = session.capacity_bond();
+    let registry = session.operator_registry();
 
     let state = read_state(&registry, operator).await?;
     let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;
@@ -745,6 +751,159 @@ pub(crate) fn write_withdraw_plan(
     writeln!(w, "deposit_before_base={}", p.deposit_before)?;
     writeln!(w, "deposit_after_base={}", p.deposit_after())?;
     write_tx_line(w, "withdraw_tx", tx)?;
+    writeln!(w, "submitted={submitted} dry_run={dry_run}")
+}
+
+/// What `rejoin` intends to do, computed from chain state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RejoinPlan {
+    /// The operator registry.
+    pub(crate) registry: Address,
+    /// The signer's seat before the rejoin.
+    pub(crate) seat: Seat,
+}
+
+impl RejoinPlan {
+    /// Plan a rejoin of `seat`, refusing what the contract always reverts:
+    /// an unregistered operator, and a run in progress or starting at the
+    /// next epoch. A deposit that looks short of one epoch's burn is not
+    /// refused ([`Self::shortfall_warning`]): the contract checks it against
+    /// the live rate, which the CLI does not read.
+    pub(crate) fn new(registry: Address, seat: Seat) -> anyhow::Result<Self> {
+        let operator = seat.operator;
+        anyhow::ensure!(
+            seat.registered,
+            "{operator:#x} holds no registered node, so it has no run to rejoin. Register it \
+             with `decdn node register`; a deposit that covers one epoch then joins it."
+        );
+        anyhow::ensure!(
+            seat.participating_since == 0,
+            "{operator:#x} already holds a run from epoch {}, so there is nothing to rejoin. \
+             `decdn node status` shows the seat.",
+            seat.participating_since
+        );
+        Ok(Self { registry, seat })
+    }
+
+    /// A one-line warning when the deposit looks short of one epoch's burn
+    /// at the current epoch's stored rate ([`Seat::covers_one_epoch`]), else
+    /// `None`.
+    pub(crate) fn shortfall_warning(&self) -> Option<String> {
+        let seat = &self.seat;
+        (!seat.covers_one_epoch()).then(|| {
+            format!(
+                "warning: the deposit ({} TOKEN) may be short of one epoch's burn at the current \
+                 rate ({} TOKEN at {} Mbps); the rejoin reverts if it is. `decdn node deposit \
+                 fund` tops it up.",
+                format_token(seat.deposit),
+                format_token(seat.burn_per_epoch()),
+                seat.effective_mbps,
+            )
+        })
+    }
+}
+
+async fn run_rejoin(
+    args: &cli::DepositRejoinArgs,
+    global_config: Option<&Path>,
+) -> anyhow::Result<()> {
+    let (session, ()) = chain_ctx::operator_session(&args.chain, global_config, |_| Ok(())).await?;
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
+    let registry = session.operator_registry();
+
+    let seat = seat::read(&registry, operator).await?;
+    let plan = RejoinPlan::new(registry_addr, seat)?;
+    if let Some(warning) = plan.shortfall_warning() {
+        eprintln!("{warning}");
+    }
+
+    let json = args.chain.common.json;
+    if args.chain.common.dry_run {
+        let mut out = io::stdout().lock();
+        write_rejoin_plan(&mut out, &plan, json, None, true)
+            .context("failed to write dry-run output")?;
+        return Ok(());
+    }
+
+    let mut tx = None;
+    let result = chain_ctx::send(
+        registry.rejoin(),
+        "rejoin",
+        Some(
+            "the operator must be registered, hold no run, and hold a deposit that covers one \
+             epoch at the current rate",
+        ),
+        &mut tx,
+    )
+    .await;
+
+    let mut out = io::stdout().lock();
+    let write_result = write_rejoin_plan(&mut out, &plan, json, tx, false);
+    drop(out);
+    if let Err(err) = &write_result {
+        eprintln!("warning: failed to write the rejoin result to stdout: {err}");
+    }
+    result.with_context(|| rejoin_resume_hint(tx))?;
+    write_result.context("failed to write result")?;
+    Ok(())
+}
+
+/// Guidance attached to a failed `rejoin`.
+pub(crate) fn rejoin_resume_hint(tx: Option<B256>) -> String {
+    match tx {
+        Some(tx) => format!(
+            "rejoin tx {tx:#x} may have taken effect: it was submitted, and if the error below \
+             is a receipt-fetch timeout rather than a revert its outcome is still unknown. \
+             `decdn node status` shows the seat; once {tx:#x} lands, a re-run refuses because \
+             the run already exists."
+        ),
+        None => "no rejoin is recorded as having taken effect; if the cause below says a \
+             send's outcome is unknown, check this signer's pending and mined transactions and \
+             `decdn node status` before re-running"
+            .to_string(),
+    }
+}
+
+/// Write the rejoin plan and outcome as JSON or `key=value` lines. Pure so
+/// the output shape is unit-testable without a chain. `effective=next_epoch`
+/// states when the new run starts.
+pub(crate) fn write_rejoin_plan(
+    w: &mut impl io::Write,
+    p: &RejoinPlan,
+    json: bool,
+    tx: Option<B256>,
+    dry_run: bool,
+) -> io::Result<()> {
+    let submitted = tx.is_some();
+    let s = &p.seat;
+    if json {
+        let value = serde_json::json!({
+            "operator": format!("{:#x}", s.operator),
+            "registry": format!("{:#x}", p.registry),
+            "deposit_base": s.deposit.to_string(),
+            "rate_base": s.rate.to_string(),
+            "effective_mbps": s.effective_mbps.to_string(),
+            "burn_per_epoch_base": s.burn_per_epoch().to_string(),
+            "epochs_left": s.epochs_left(),
+            "effective": "next_epoch",
+            "rejoin_tx": tx_hex(tx),
+            "submitted": submitted,
+            "dry_run": dry_run,
+        });
+        return writeln!(w, "{value}");
+    }
+    writeln!(w, "operator={:#x}", s.operator)?;
+    writeln!(w, "registry={:#x}", p.registry)?;
+    writeln!(w, "deposit_base={}", s.deposit)?;
+    writeln!(w, "rate_base={}", s.rate)?;
+    writeln!(w, "effective_mbps={}", s.effective_mbps)?;
+    writeln!(w, "burn_per_epoch_base={}", s.burn_per_epoch())?;
+    match s.epochs_left() {
+        Some(left) => writeln!(w, "epochs_left={left}")?,
+        None => writeln!(w, "epochs_left=unbounded")?,
+    }
+    writeln!(w, "effective=next_epoch")?;
+    write_tx_line(w, "rejoin_tx", tx)?;
     writeln!(w, "submitted={submitted} dry_run={dry_run}")
 }
 

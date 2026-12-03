@@ -346,7 +346,7 @@ impl StagedNodeKey {
 
     /// Sign `msg` with the staged secret, without committing it.
     ///
-    /// `decdn node rotate-key` needs this: `CapacityBond.bindNodeId` demands an
+    /// `decdn node rotate-key` needs this: `OperatorRegistry.bindNodeId` demands an
     /// ed25519 ownership proof from the key being bound, and that proof has to
     /// exist *before* the transaction is submitted — while committing
     /// `node.secret` has to happen *after* it confirms, or a reverted bind

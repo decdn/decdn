@@ -22,13 +22,13 @@ pub(crate) fn one_chain(
     rpc_url: String,
     chain_id: u64,
     payment_pool: Address,
-    capacity_bond: Address,
+    operator_registry: Address,
 ) -> ChainConfig {
     ChainConfig {
         governance: GovernanceChain {
             rpc_url: rpc_url.clone(),
             chain_id,
-            capacity_bond,
+            operator_registry,
         },
         payment_pools: vec![PaymentPoolChain {
             rpc_url,

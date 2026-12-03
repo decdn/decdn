@@ -49,7 +49,7 @@ fn embedded_terms_hash_is_nonzero_and_versioned() {
 #[test]
 fn embedded_terms_hash_matches_committed_terms_md() {
     let expected = alloy::primitives::b256!(
-        "3c4e62ca7972931b50b9a569de0c364f32433530dd3917f8a512b3e19eff5b5b"
+        "92ac8191f59aeb5be4cc955968c30e6066f9711f126ff2a12022bdbe2bd835bb"
     );
     assert_eq!(
         terms_hash(),

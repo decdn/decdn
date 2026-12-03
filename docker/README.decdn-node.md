@@ -33,7 +33,7 @@ the keystore password and point `DECDN_KEYSTORE_PASSWORD_FILE` at it.
 
 ## Run a node
 
-- [Operator guide](https://docs.decdn.org/run-a-node/overview): set up, bond and run a node.
+- [Operator guide](https://docs.decdn.org/run-a-node/overview): set up, fund and run a node.
 - [decdn/devops](https://github.com/decdn/devops): Docker Compose, Helm and Ansible
   deployments of this image.
 

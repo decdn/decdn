@@ -276,8 +276,8 @@ fn discovery_fetch_argv(
         format!("decdn:{}", hash.to_hex()),
         "-o".into(),
         out.display().to_string(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),
@@ -333,7 +333,7 @@ async fn wait_for_partial_bytes(
 
 /// The `decdn get` argv (after the `get` subcommand) to pull `hash` from
 /// `node` over the explicit-node path, with chain coordinates as flags so no
-/// config file is needed. `--capacity-bond-address` is required: it is the
+/// config file is needed. `--operator-registry-address` is required: it is the
 /// EIP-712 `verifyingContract` the buyer signs its ADR 005 client identity
 /// binding against, and the node refuses to serve a paid request that carries no
 /// verified binding — even for a blob it already holds.
@@ -367,8 +367,8 @@ fn fetch_argv(
         ),
         "--pool-rpc-url".into(),
         chain.rpc_url(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--data-dir".into(),
         data_dir.display().to_string(),
         "--keystore".into(),

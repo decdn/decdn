@@ -20,7 +20,7 @@ use anyhow::Context as _;
 use decdn_incentive::buyer_pool::{AdvanceOutcome, BuyerPoolState, BuyerPoolStore};
 use decdn_incentive::payment_pool::{PaymentPool, newest_solvent_owned_pool};
 use decdn_incentive::tx::RECEIPT_TIMEOUT;
-use decdn_incentive::{CapabilityGrant, Deployment, LaneKey, PoolId, capacity_bond_domain};
+use decdn_incentive::{CapabilityGrant, Deployment, LaneKey, PoolId, operator_registry_domain};
 use iroh::Endpoint;
 use tokio_util::sync::CancellationToken;
 
@@ -975,8 +975,8 @@ where
 /// the request comes from the lane's signer and reactively pull a cache-missed
 /// blob for it.
 ///
-/// The binding signs under the governance chain's `CapacityBond` EIP-712
-/// domain ([`capacity_bond_domain`]), which every [`GovernanceChain`] names.
+/// The binding signs under the governance chain's `OperatorRegistry` EIP-712
+/// domain ([`operator_registry_domain`]), which every [`GovernanceChain`] names.
 async fn build_pool_ctx<P>(
     deps: &LaneDeps<'_, P>,
     payer: &OwnedPayer,
@@ -1101,7 +1101,7 @@ where
 /// itself around [`open_or_reuse_pool`] — can attach the same binding outside
 /// that critical section.
 ///
-/// The binding domain is the governance chain's `CapacityBond`.
+/// The binding domain is the governance chain's `OperatorRegistry`.
 pub(crate) fn attach_client_binding(
     ctx: PoolContext,
     governance: &GovernanceChain,
@@ -1109,7 +1109,7 @@ pub(crate) fn attach_client_binding(
 ) -> anyhow::Result<PoolContext> {
     ctx.bind_endpoint(
         endpoint,
-        &capacity_bond_domain(governance.chain_id, governance.capacity_bond),
+        &operator_registry_domain(governance.chain_id, governance.operator_registry),
     )
 }
 

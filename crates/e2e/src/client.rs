@@ -25,7 +25,7 @@ use decdn_client::{
     stream_fetch_tracked,
 };
 use decdn_incentive::payment_pool::PaymentPool;
-use decdn_incentive::{BuyerPoolState, Deployment, capacity_bond_domain};
+use decdn_incentive::{BuyerPoolState, Deployment, operator_registry_domain};
 use decdn_protocol::client::StreamError;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
@@ -457,7 +457,8 @@ impl ClientFixture {
         // on-chain redemption, and attach the client identity binding (ties the
         // request to the lane's signer for reactive origin fill). The fixture's
         // one key owns the pool and signs its lanes.
-        let bind_domain = capacity_bond_domain(chain.chain_id(), chain.addrs().capacity_bond);
+        let bind_domain =
+            operator_registry_domain(chain.chain_id(), chain.addrs().operator_registry);
         let own_node_id = B256::from(*self.endpoint.id().as_bytes());
         let ctx = self_owned_lane_ctx(
             &opened.state,
@@ -474,7 +475,8 @@ impl ClientFixture {
             &bind_domain,
         )?);
 
-        let stream_domain = capacity_bond_domain(chain.chain_id(), chain.addrs().capacity_bond);
+        let stream_domain =
+            operator_registry_domain(chain.chain_id(), chain.addrs().operator_registry);
         // Pinned into the session at open time, at the identity the daemon is
         // serving under now. A session deliberately keeps that pin: its pool and
         // lane watermark belong to this connection, so it must not silently follow
@@ -549,7 +551,8 @@ impl ClientFixture {
         let placeholder =
             decdn_client::funding::predicted_pool_id(self.signer.address(), U256::ZERO);
         let ctx = self.pool_context(chain, node, placeholder)?;
-        let stream_domain = capacity_bond_domain(chain.chain_id(), chain.addrs().capacity_bond);
+        let stream_domain =
+            operator_registry_domain(chain.chain_id(), chain.addrs().operator_registry);
         decdn_client::discovery_open(
             &Connections::new(self.endpoint.clone()),
             &target,
@@ -624,7 +627,8 @@ impl ClientFixture {
             &voucher_dom,
         )
         .context("sign self capability")?;
-        let bind_domain = capacity_bond_domain(chain.chain_id(), chain.addrs().capacity_bond);
+        let bind_domain =
+            operator_registry_domain(chain.chain_id(), chain.addrs().operator_registry);
         let own_node_id = B256::from(*self.endpoint.id().as_bytes());
         Ok(
             PoolContext::for_pool(&state, Arc::clone(&self.signer), voucher_dom)

@@ -16,7 +16,7 @@ use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
 use crate::commands::deposit::{tx_hex, write_tx_line};
@@ -25,7 +25,7 @@ use crate::commands::deposit::{tx_hex, write_tx_line};
 pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let (session, ()) = chain_ctx::operator_session(&args.chain, global_config, |_| Ok(())).await?;
     let operator = session.operator;
-    let registry = session.capacity_bond();
+    let registry = session.operator_registry();
 
     let plan = build_plan(&registry, operator, args.mbps).await?;
     let json = args.chain.common.json;
@@ -99,7 +99,7 @@ impl Plan {
 /// Read the operator's declared capacity, its run's floor and the live
 /// minimum.
 pub(crate) async fn build_plan<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
     mbps: u64,
 ) -> anyhow::Result<Plan> {
@@ -144,7 +144,7 @@ pub(crate) async fn build_plan<P: Provider + Clone>(
 /// Send `declareMbps` when the capacity differs or a floor cut is due. `tx` is caller-owned so a
 /// hash survives an error.
 pub(crate) async fn execute<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     plan: &Plan,
     tx: &mut Option<B256>,
 ) -> anyhow::Result<()> {

@@ -426,17 +426,17 @@ fn check_chain_against(
             chain.payment_pool, chain.payment_chain_id
         ));
     }
-    let raw_bond = &addresses.capacity_bond;
-    let capacity_bond: Address = raw_bond.parse().with_context(|| {
+    let raw_registry = &addresses.operator_registry;
+    let operator_registry: Address = raw_registry.parse().with_context(|| {
         format!(
-            "this build's capacity_bond for chain {} is not an address: {raw_bond:?}",
+            "this build's operator_registry for chain {} is not an address: {raw_registry:?}",
             chain.chain_id
         )
     })?;
-    if capacity_bond != chain.capacity_bond {
+    if operator_registry != chain.operator_registry {
         faults.push(format!(
-            "capacity_bond {} is not chain {}'s contract {capacity_bond} in this build",
-            chain.capacity_bond, chain.chain_id
+            "operator_registry {} is not chain {}'s contract {operator_registry} in this build",
+            chain.operator_registry, chain.chain_id
         ));
     }
     Ok(ChainCheck::Known(faults))
@@ -458,7 +458,7 @@ fn receipt_faults(receipt: &PullReceipt) -> anyhow::Result<(Vec<String>, bool)> 
 /// The note for a chain this build does not know.
 fn unknown_chain_note(chain_id: u64) -> String {
     format!(
-        "chain {chain_id} is not one this build knows: its PaymentPool and CapacityBond \
+        "chain {chain_id} is not one this build knows: its PaymentPool and OperatorRegistry \
          addresses are unchecked"
     )
 }

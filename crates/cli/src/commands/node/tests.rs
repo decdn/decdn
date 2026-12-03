@@ -69,8 +69,8 @@ fn health_names_the_bound_id_on_a_mismatch() {
 /// `binding` does: a script grepping for the failure has to be able to tell
 /// "checked, and this node cannot sell" from "the line is missing" (#1030).
 /// The two fields are independent — a node can be correctly `bound` and
-/// still be out of the active set (deregistered, or active bond
-/// below its floor), which is exactly the case an operator misreads
+/// still be out of the active set (deregistered, or a deposit that
+/// lapsed), which is exactly the case an operator misreads
 /// without this line.
 #[test]
 fn health_prints_registry_active_in_both_states() {
@@ -254,7 +254,7 @@ fn mk_status(last_refresh_us: Option<u64>) -> StatusResponse {
             refresh_interval_s: 3_600,
             last_refresh_us,
         },
-        known_stakers: 7,
+        known_participants: 7,
         record_store: RecordStoreHealth {
             records: 50_000,
             capacity: 100_000,
@@ -279,6 +279,7 @@ fn write_status_renders_summary_and_bucket_table() -> anyhow::Result<()> {
         &mut buf,
         &status,
         &EarningsLine::Unavailable(String::new()),
+        &Err(String::new()),
         2_000_000,
     )?;
     let s = String::from_utf8(buf)?;
@@ -287,7 +288,7 @@ fn write_status_renders_summary_and_bucket_table() -> anyhow::Result<()> {
         s.contains("operator_address=0x52908400098527886E0F7030069857D2E4169EE7"),
         "{s}"
     );
-    assert!(s.contains("known_stakers=7"), "{s}");
+    assert!(s.contains("known_participants=7"), "{s}");
     assert!(s.contains("total_peers=21"), "{s}");
     assert!(s.contains("non_empty_buckets=2"), "{s}");
     assert!(s.contains("refresh_interval=1h"), "{s}");
@@ -347,6 +348,7 @@ fn write_status_absent_operator_renders_unknown_sentinel() -> anyhow::Result<()>
         &mut buf,
         &status,
         &EarningsLine::Unavailable(String::new()),
+        &Err(String::new()),
         2_000_000,
     )?;
     let s = String::from_utf8(buf)?;
@@ -362,6 +364,7 @@ fn write_status_never_refreshed_renders_never() -> anyhow::Result<()> {
         &mut buf,
         &status,
         &EarningsLine::Unavailable(String::new()),
+        &Err(String::new()),
         2_000_000,
     )?;
     let s = String::from_utf8(buf)?;
@@ -383,6 +386,7 @@ fn write_status_empty_routing_table_renders_sentinel() -> anyhow::Result<()> {
         &mut buf,
         &status,
         &EarningsLine::Unavailable(String::new()),
+        &Err(String::new()),
         2_000_000,
     )?;
     let s = String::from_utf8(buf)?;
@@ -406,6 +410,7 @@ fn write_status_future_last_refresh_renders_in_future() -> anyhow::Result<()> {
         &mut buf,
         &status,
         &EarningsLine::Unavailable(String::new()),
+        &Err(String::new()),
         1_000_000,
     )?;
     let s = String::from_utf8(buf)?;
@@ -1445,10 +1450,65 @@ mod earnings {
             &mut buf,
             &status,
             &EarningsLine::Available(&response()),
+            &Err(String::new()),
             2_000_000,
         )?;
         let s = String::from_utf8(buf)?;
         assert!(s.contains("\nearnings=ok 24h=4.120000 7d=29.070000"), "{s}");
+        Ok(())
+    }
+
+    /// The seat line follows the earnings line, so the burn per epoch reads
+    /// beside the USDC earned in one epoch (`7d`).
+    #[test]
+    fn write_status_puts_the_seat_beside_the_earnings() -> anyhow::Result<()> {
+        let status = mk_status(Some(1_000_000));
+        let seat = crate::commands::seat::Seat {
+            operator: alloy::primitives::Address::repeat_byte(0x0E),
+            registered: true,
+            participating: true,
+            participating_since: 2_900,
+            deposit: alloy::primitives::U256::from(10u64),
+            rate: alloy::primitives::U256::from(1u64),
+            effective_mbps: alloy::primitives::U256::from(2u64),
+            declared_mbps: alloy::primitives::U256::from(2u64),
+            floor_mbps: alloy::primitives::U256::from(1u64),
+        };
+        let mut buf = Vec::<u8>::new();
+        write_status(
+            &mut buf,
+            &status,
+            &EarningsLine::Available(&response()),
+            &Ok(seat),
+            2_000_000,
+        )?;
+        let s = String::from_utf8(buf)?;
+        let lines: Vec<&str> = s.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("earnings=ok"))
+            .expect("the earnings line");
+        let next = lines.get(at + 1).copied().unwrap_or_default();
+        assert!(
+            next.starts_with("seat=participating since_epoch=2900"),
+            "{s}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_json_carries_the_seat_beside_the_status() -> anyhow::Result<()> {
+        let status = mk_status(Some(1_000_000));
+        let body = StatusJson {
+            status: &status,
+            seat: SeatRead::Unavailable {
+                reason: "the node reports no operator address".to_owned(),
+            },
+        };
+        let v = serde_json::to_value(&body)?;
+        assert_eq!(v["node_id"], "ab".repeat(32), "the status stays flat");
+        assert_eq!(v["seat"]["state"], "unavailable");
+        assert_eq!(v["seat"]["reason"], "the node reports no operator address");
         Ok(())
     }
 }

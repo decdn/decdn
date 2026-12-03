@@ -26,7 +26,9 @@ use decdn_client::{
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
 use decdn_incentive::eth_identity::load_signer;
 use decdn_incentive::payment_pool::PaymentPool;
-use decdn_incentive::{BuyerPoolState, BuyerPoolStore, Deployment, LaneKey, capacity_bond_domain};
+use decdn_incentive::{
+    BuyerPoolState, BuyerPoolStore, Deployment, LaneKey, operator_registry_domain,
+};
 use decdn_protocol::Coverage;
 use iroh::{Endpoint, EndpointAddr};
 
@@ -49,7 +51,7 @@ pub(crate) struct Env {
     rpc_url: String,
     chain_id: u64,
     payment_pool: Address,
-    capacity_bond: Address,
+    operator_registry: Address,
     keystore: PathBuf,
     keystore_password: String,
     data_dir: PathBuf,
@@ -58,7 +60,7 @@ pub(crate) struct Env {
 
 impl Env {
     /// Read `DECDN_RPC_URL`, `DECDN_CHAIN_ID`, `DECDN_PAYMENT_POOL`,
-    /// `DECDN_CAPACITY_BOND`, `DECDN_KEYSTORE`,
+    /// `DECDN_OPERATOR_REGISTRY`, `DECDN_KEYSTORE`,
     /// `DECDN_KEYSTORE_PASSWORD`, `DECDN_DATA_DIR`, and `DECDN_DEPOSIT` (the pool
     /// deposit in USDC base units, used only when no pool exists yet).
     pub(crate) fn from_env() -> Result<Self> {
@@ -69,7 +71,7 @@ impl Env {
             rpc_url: var("DECDN_RPC_URL")?,
             chain_id: var("DECDN_CHAIN_ID")?.parse()?,
             payment_pool: var("DECDN_PAYMENT_POOL")?.parse()?,
-            capacity_bond: var("DECDN_CAPACITY_BOND")?.parse()?,
+            operator_registry: var("DECDN_OPERATOR_REGISTRY")?.parse()?,
             keystore: var("DECDN_KEYSTORE")?.into(),
             keystore_password: var("DECDN_KEYSTORE_PASSWORD")?,
             data_dir: var("DECDN_DATA_DIR")?.into(),
@@ -105,9 +107,9 @@ impl Buyer {
             payment_pool: env.payment_pool,
         };
         let voucher_domain = deployment.voucher_domain();
-        // Stream responses and the identity binding share the `CapacityBond`
+        // Stream responses and the identity binding share the `OperatorRegistry`
         // domain.
-        let stream_domain = capacity_bond_domain(env.chain_id, env.capacity_bond);
+        let stream_domain = operator_registry_domain(env.chain_id, env.operator_registry);
         let bind_domain = stream_domain.clone();
 
         // The store is the buyer's only record of its pool and of what each lane
@@ -174,7 +176,7 @@ impl Buyer {
     ) -> Result<(Vec<Holder>, decdn_client::ProvenSize)> {
         let bootstrap = discovery::bootstrap_nodes(
             &self.env.rpc_url,
-            self.env.capacity_bond,
+            self.env.operator_registry,
             &self.env.data_dir,
             OPEN_TIMEOUT,
         )
@@ -189,7 +191,7 @@ impl Buyer {
         let governance = GovernanceChain {
             rpc_url: self.env.rpc_url.clone(),
             chain_id: self.env.chain_id,
-            capacity_bond: self.env.capacity_bond,
+            operator_registry: self.env.operator_registry,
         };
         let deployment = Deployment {
             chain_id: self.env.chain_id,

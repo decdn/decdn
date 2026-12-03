@@ -58,7 +58,7 @@ fn deterministic_faults_are_permanent() {
         alloy::contract::Error::TransportError(resp(-32601, "method not found"))
     )));
     let fault = anyhow::Error::new(BootFault("ABI or decoder fault".to_string()))
-        .context("CapacityBond registry bootstrap");
+        .context("OperatorRegistry bootstrap");
     assert!(is_permanent_boot_error(&fault));
 }
 
@@ -238,14 +238,14 @@ async fn a_dead_endpoint_gives_up_within_the_default_budget() {
 async fn an_empty_call_return_is_permanent() {
     use alloy::providers::ProviderBuilder;
     use alloy::providers::mock::Asserter;
-    use decdn_incentive::capacity_bond::CapacityBond;
+    use decdn_incentive::operator_registry::OperatorRegistry;
 
     let asserter = Asserter::new();
     asserter.push_success(&alloy::primitives::Bytes::new());
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
-    let bond = CapacityBond::new(alloy::primitives::Address::repeat_byte(0x11), provider);
+    let registry = OperatorRegistry::new(alloy::primitives::Address::repeat_byte(0x11), provider);
 
-    let err = super::super::timed(None, "minDeclaredMbps", bond.minDeclaredMbps().call())
+    let err = super::super::timed(None, "minDeclaredMbps", registry.minDeclaredMbps().call())
         .await
         .context("minDeclaredMbps")
         .unwrap_err();

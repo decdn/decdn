@@ -266,7 +266,7 @@ async fn a_count_below_the_cursor_takes_a_new_snapshot() {
     assert_eq!(state.index.live_tags(), HashSet::from([tag(7).0]));
 }
 
-/// A region change on `CapacityBond` pages the new region once and drops the
+/// A region change on `OperatorRegistry` pages the new region once and drops the
 /// old one, so its tags stop applying.
 #[tokio::test]
 async fn a_region_change_pages_the_new_region_and_drops_the_old() {

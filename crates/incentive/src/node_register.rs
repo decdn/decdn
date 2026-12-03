@@ -1,12 +1,12 @@
-//! Off-chain construction of the `CapacityBond.registerNode` signing inputs
+//! Off-chain construction of the `OperatorRegistry.registerNode` signing inputs
 //! (ADR 019 § Step 2.3).
 //!
 //! The Ethereum key authenticates registration as the transaction sender, so
-//! it signs nothing else. Two byte-exact encodings the on-chain `CapacityBond`
+//! it signs nothing else. Two byte-exact encodings the on-chain `OperatorRegistry`
 //! depends on:
 //!
 //! - [`ownership_message_digest`] reproduces
-//!   `CapacityBond._verifyEd25519OwnershipSignature`'s message hash
+//!   `OperatorRegistry._verifyEd25519OwnershipSignature`'s message hash
 //!   `keccak256(abi.encodePacked(nodeId, msg.sender, block.chainid, registrationNonce))`.
 //!   The operator signs this 32-byte digest with the iroh node key; the
 //!   contract's `Ed25519Verifier` treats the digest as the ed25519 message.
@@ -25,7 +25,7 @@ use alloy::primitives::{Address, B256, U256, keccak256};
 /// On-chain ownership-proof digest signed by the iroh node key during
 /// `registerNode` (ADR 019 § Step 2.3).
 ///
-/// Byte-matches `CapacityBond._verifyEd25519OwnershipSignature`:
+/// Byte-matches `OperatorRegistry._verifyEd25519OwnershipSignature`:
 /// `keccak256(abi.encodePacked(nodeId, operator, chainId, nonce))` over the
 /// 92-byte preimage `nodeId(32) ‖ operator(20) ‖ chainId(uint256, 32B BE) ‖
 /// nonce(uint64, 8B BE)`. `nonce` is `registrationNonce[nodeId]` read from

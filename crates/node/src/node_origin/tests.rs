@@ -2,11 +2,11 @@ use super::*;
 use decdn_client::{PullStalled, PullTimeout, UpstreamVoucherRejected};
 use decdn_protocol::{Coverage, VoucherRejectReason};
 
-/// An unprovisioned origin knows no staker set, so it holds no requester to be
-/// an active staker; its pull leg finds no candidate and misses cleanly.
+/// An unprovisioned origin knows no participating set, so it holds no requester
+/// as participating; its pull leg finds no candidate and misses cleanly.
 #[test]
-fn an_unprovisioned_origin_knows_no_staker() {
-    assert!(!NodeOrigin::new().is_active_staker([4u8; 32]));
+fn an_unprovisioned_origin_knows_no_participant() {
+    assert!(!NodeOrigin::new().is_participating([4u8; 32]));
 }
 
 /// The wedge is a FIXED [`WEDGED_PROVIDER_SUPPRESSION_SECS`] window measured from the

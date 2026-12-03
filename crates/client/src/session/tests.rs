@@ -12,7 +12,7 @@ fn config(governance_url: &str, pool_url: &str, pool_chain_id: u64) -> ChainConf
         GovernanceChain {
             rpc_url: governance_url.to_owned(),
             chain_id: 1,
-            capacity_bond: Address::repeat_byte(0x44),
+            operator_registry: Address::repeat_byte(0x44),
         },
         vec![PaymentPoolChain {
             rpc_url: pool_url.to_owned(),

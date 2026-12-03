@@ -1,13 +1,17 @@
 //! Chain-backed [`OriginDirectory`] implementation.
 //!
-//! Resolves a request's **namespace** to the set of currently-active operator
+//! Resolves a request's **namespace** to the set of registered operator
 //! `NodeId`s authorised as origins for it. The resolution chain (ADR 022 §
 //! FIND\_VALUE Flow "Origin discovery", ADR 011 § Origin Assignment
 //! Authority) is:
 //!
 //!   seated-origin set (`OriginAssignment.getOrigins(namespaceId)`) → `[operator...]`
-//!     → capacity-bond reverse projection (`operator → NodeId`, binding only)
-//!     → keep operators the shared [`StakerSet`] reports `active`
+//!     → registry reverse projection (`operator → NodeId`): keep the
+//!       registered operators
+//!
+//! An origin registers with no deposit and never participates, so the
+//! participating set does not filter origins. The attestation verifier applies
+//! the same registration rule.
 //!
 //! The bare hash carries no origin information (ADR 002 § Retrieval by
 //! namespace): the request supplies the namespace its content is published
@@ -20,11 +24,9 @@
 //! an early re-read, which the snapshot's refresh loop rate-limits.
 //!
 //! Every stage after the seat set reads live state: the `operator → NodeId`
-//! binding and staker liveness, so a liveness change takes effect on the next
-//! lookup.
+//! binding, so a registry refresh takes effect on the next lookup.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use alloy::primitives::{Address, U256};
 
@@ -32,15 +34,13 @@ use crate::dht::attestation::RegisteredOperators;
 use crate::dht::origin::OriginDirectory;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
-use crate::dht::staker_set::StakerSet;
 
 /// Chain-backed origin directory: resolves a namespace from the seated-origin
-/// snapshot to active `NodeId`s against the shared capacity-bond reverse
+/// snapshot to registered `NodeId`s against the shared registry reverse
 /// projection.
 pub struct ChainOriginDirectory {
     seated: Arc<dyn SeatedOrigins>,
-    /// The registered set: the capacity-bond reverse projection and staker
-    /// liveness, the same rule the attestation verifier applies.
+    /// The registered set, the same rule the attestation verifier applies.
     registered: RegisteredOperators,
 }
 
@@ -52,30 +52,22 @@ impl std::fmt::Debug for ChainOriginDirectory {
 }
 
 impl ChainOriginDirectory {
-    /// Build a directory over the shared seated-origin snapshot and chain
-    /// projections. No RPC.
+    /// Build a directory over the shared seated-origin snapshot and the
+    /// registered set. No RPC.
     #[must_use]
-    pub fn new(
-        seated: Arc<dyn SeatedOrigins>,
-        operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-        staker_set: Arc<dyn StakerSet>,
-    ) -> Self {
-        Self {
-            seated,
-            registered: RegisteredOperators::new(operator_to_node, staker_set),
-        }
+    pub fn new(seated: Arc<dyn SeatedOrigins>, registered: RegisteredOperators) -> Self {
+        Self { seated, registered }
     }
 
-    /// Resolve an operator address set to active origin `NodeId`s: keep each
-    /// operator in the
-    /// registered set ([`RegisteredOperators::active_node`]) as its `NodeId`,
-    /// and sort + dedup for a deterministic order. An operator with no reverse
-    /// binding is dropped: the registry has not observed its node
-    /// registration.
+    /// Resolve an operator address set to origin `NodeId`s: keep each
+    /// operator in the registered set ([`RegisteredOperators::node_of`]) as
+    /// its `NodeId`, and sort + dedup for a deterministic order. An operator
+    /// with no reverse binding is dropped: the registry has not observed its
+    /// node registration.
     fn resolve(&self, operators: &[Address]) -> Vec<NodeId> {
         let mut nodes: Vec<NodeId> = operators
             .iter()
-            .filter_map(|op| self.registered.active_node(op))
+            .filter_map(|op| self.registered.node_of(op))
             .collect();
         nodes.sort_unstable();
         nodes.dedup();

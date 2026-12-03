@@ -34,7 +34,7 @@ use alloy::providers::Provider;
 use alloy::signers::Signer;
 use anyhow::Context;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
@@ -58,7 +58,7 @@ pub(crate) async fn run(
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.capacity_bond_address;
+    let registry_addr = resolved.operator_registry_address;
 
     let old_signer =
         chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
@@ -74,7 +74,7 @@ pub(crate) async fn run(
 
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &old_signer)?;
-    let registry = CapacityBond::new(registry_addr, &provider);
+    let registry = OperatorRegistry::new(registry_addr, &provider);
     let plan = build_plan(&registry, old_operator, new_operator).await?;
     let json = args.chain.common.json;
 
@@ -179,7 +179,7 @@ pub(crate) struct TargetState {
     /// The target has a registration record (`getNodeByAddress.ethAddress`).
     pub(crate) has_record: bool,
     /// The target migrated its own registration away before.
-    pub(crate) migrated_away: bool,
+    pub(crate) migrated: bool,
     /// The target holds a node id binding.
     pub(crate) has_node_id: bool,
 }
@@ -189,7 +189,7 @@ impl TargetState {
     pub(crate) const fn problem(self) -> Option<&'static str> {
         if self.has_record {
             Some("it has registered before")
-        } else if self.migrated_away {
+        } else if self.migrated {
             Some("it migrated its own registration away before")
         } else if self.has_node_id {
             Some("it holds a node id binding")
@@ -231,7 +231,7 @@ pub(crate) fn ensure_migrated_here(
 
 /// Read registry state for both addresses and pick the phase.
 async fn build_plan<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     old_operator: Address,
     new_operator: Address,
 ) -> anyhow::Result<Plan> {
@@ -280,7 +280,7 @@ async fn build_plan<P: Provider + Clone>(
 
     let target = TargetState {
         has_record: !new_info.ethAddress.is_zero(),
-        migrated_away: registry
+        migrated: registry
             .migratedTo(new_operator)
             .call()
             .await
@@ -333,7 +333,7 @@ async fn build_plan<P: Provider + Clone>(
 /// Accept the current terms, sign the acceptance with the new key, and send
 /// `migrate` from the old address.
 async fn migrate<P: Provider + Clone, S: Signer + Sync>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     plan: &Plan,
     new_signer: &S,
     accept_terms: bool,
@@ -374,7 +374,7 @@ pub(crate) async fn sign_acceptance<S: Signer + Sync>(
 
 /// The `migrate` transaction itself.
 pub(crate) async fn send_migrate<P: Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     new_operator: Address,
     acceptance: Bytes,
     tx: &mut Option<B256>,
@@ -383,7 +383,8 @@ pub(crate) async fn send_migrate<P: Provider + Clone>(
         registry.migrate(new_operator, acceptance),
         "migrate",
         Some(
-            "the old address must be registered, the new one fresh, the acceptance signed by \
+            "the old address must be registered, the new one never registered, bound or \
+             migrated, the acceptance signed by \
              the new key, and the registry not paused; re-run this command to re-read the state",
         ),
         tx,

@@ -7,7 +7,8 @@
 //!   (`activity`);
 //! - the gateway at `--gateway`, from its `GET /_status`;
 //! - the node at `--admin-url` and `--metrics-url`, from its admin RPC and
-//!   its `/metrics`.
+//!   its `/metrics`, with the seat in the registry of the operator it
+//!   reports, from the chain the config file names.
 //!
 //! The server reads every source itself (`sources`) and answers the page's
 //! one same-origin `GET /_status` from what it last read. The page so reads
@@ -68,11 +69,15 @@ pub async fn dashboard(args: &DashboardArgs, config_path: Option<&Path>) -> anyh
         .unwrap_or_else(|| cli::common::expand_tilde(Path::new("~/.decdn/dashboard")));
     private_dir(&root)?;
     let token = load_or_create_token(&root.join("token"))?;
+    let chain = super::chain_ctx::load_config(config_path)
+        .and_then(|loaded| super::seat::ChainTarget::from_config(&loaded.file))
+        .map_err(|e| format!("no seat to show: {}", super::seat::one_line(&e)));
     let targets = Targets {
         pulls_dir: super::activity::pulls_dir(),
         gateway: args.gateway.clone(),
         admin_url,
         metrics_url,
+        chain,
     };
 
     let listener = TcpListener::bind(args.listen)

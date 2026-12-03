@@ -14,7 +14,7 @@ pub const EWMA_ALPHA: f64 = 0.3;
 pub const LATENCY_TTL_SECS: u64 = 600;
 /// Age past which registry-fed identity is refreshed on the next discovery.
 pub const IDENTITY_REFRESH_SECS: u64 = 86_400;
-/// Age past which identity unseen in the registry is pruned (node likely left the active set).
+/// Age past which identity unseen in the registry is pruned (node likely left the participating set).
 pub const IDENTITY_PRUNE_SECS: u64 = 604_800;
 /// Duration a just-failed peer is suppressed from selection.
 pub const FAILURE_SUPPRESS_SECS: u64 = 300;

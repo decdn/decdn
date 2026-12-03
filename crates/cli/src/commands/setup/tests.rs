@@ -784,7 +784,7 @@ fn build_summary_register_submitted() {
         node_id: B256::repeat_byte(0xCD),
         operator: Address::repeat_byte(0x01),
         chain_id: 42,
-        capacity_bond: Address::repeat_byte(0x22),
+        operator_registry: Address::repeat_byte(0x22),
         region: "DE".to_string(),
         registration_nonce: 0,
         multiaddr_count: 1,

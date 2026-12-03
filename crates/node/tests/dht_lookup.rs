@@ -7,7 +7,7 @@
 //!
 //! 1. Happy path — a provider reachable through the local routing
 //!    table appears in the result.
-//! 2. Filter 2 (active-staker) — a non-staked `NodeId` in the response
+//! 2. Filter 2 (participating set) — a non-participating `NodeId` in the response
 //!    is silently dropped.
 //! 3. Filter 3 (negative cache) — a pre-recorded `(provider, target)`
 //!    pair is silently dropped.
@@ -34,8 +34,8 @@ use std::time::Duration;
 use decdn_common::config::ResolvedSecurity;
 use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::{
-    AttestedBy, ConfigStakerSet, DhtRateLimiter, InsertOutcome, LookupConfig,
-    NegativeCandidateCache, RecordStore, RecordStoreConfig, RoutingTable, StakerSet, client,
+    AttestedBy, ConfigParticipatingSet, DhtRateLimiter, InsertOutcome, LookupConfig,
+    NegativeCandidateCache, ParticipatingSet, RecordStore, RecordStoreConfig, RoutingTable, client,
     lookup::MAX_LOOKUP_ROUNDS, rate_limit::DhtRateLimitConfig,
 };
 
@@ -45,7 +45,7 @@ use decdn_node::dht::{
 async fn find_providers(
     conns: &decdn_client::Connections,
     routing: &Arc<Mutex<RoutingTable>>,
-    staker_set: &Arc<dyn StakerSet>,
+    participating_set: &Arc<dyn ParticipatingSet>,
     neg: &NegativeCandidateCache,
     requester: NodeId,
     target: ContentHash,
@@ -55,7 +55,7 @@ async fn find_providers(
     decdn_node::dht::find_providers(
         conns,
         routing,
-        staker_set,
+        participating_set,
         &test_support::verifier(),
         neg,
         requester,
@@ -163,25 +163,27 @@ impl TestServer {
     }
 }
 
-/// Spin up a DHT server with the given staker set + an empty routing
+/// Spin up a DHT server with the given participating set + an empty routing
 /// table + empty record store. Tests can mutate `routing` and
 /// `records` via the returned handle.
-async fn spin_up_server(staked: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
-    spin_up_server_with_key(fresh_key(), staked).await
+async fn spin_up_server(participating: HashSet<[u8; 32]>) -> anyhow::Result<TestServer> {
+    spin_up_server_with_key(fresh_key(), participating).await
 }
 
 /// [`spin_up_server`] under the identity `secret`, so a test can stake a
 /// server's id at other servers before it starts.
 async fn spin_up_server_with_key(
     secret: iroh::SecretKey,
-    staked: HashSet<[u8; 32]>,
+    participating: HashSet<[u8; 32]>,
 ) -> anyhow::Result<TestServer> {
     let id = secret.public();
     let metrics = Arc::new(Metrics::new());
     let limiter = permissive_limiter(&metrics);
     let rate_limiter = permissive_dht_rate_limiter(&metrics);
-    let staked: HashSet<NodeId> = staked.into_iter().map(NodeId::from_bytes).collect();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating: HashSet<NodeId> =
+        participating.into_iter().map(NodeId::from_bytes).collect();
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
     let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *id.as_bytes(),
     ))));
@@ -193,7 +195,7 @@ async fn spin_up_server_with_key(
         rate_limiter,
         limiter,
         Arc::clone(&metrics),
-        staker_set,
+        participating_set,
         test_support::verifier(),
         Arc::clone(&records),
     ));
@@ -288,7 +290,7 @@ async fn find_providers_returns_directly_reachable_provider() -> anyhow::Result<
     let client_id = client_sk.public();
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
 
-    // Server staker set doesn't affect FindValue admission — it
+    // Server participating set doesn't affect FindValue admission — it
     // gates STORE only. Spin up a fresh server and inject the
     // record directly.
     let provider = spin_up_server(HashSet::new()).await?;
@@ -305,16 +307,17 @@ async fn find_providers_returns_directly_reachable_provider() -> anyhow::Result<
         .unwrap()
         .insert(NodeId::from_bytes(*provider.id.as_bytes()));
 
-    // Client's view of the staker set: trust the provider.
-    let mut client_staked = HashSet::new();
-    client_staked.insert(NodeId::from_bytes(*provider.id.as_bytes()));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    // Client's view of the participating set: trust the provider.
+    let mut client_participating = HashSet::new();
+    client_participating.insert(NodeId::from_bytes(*provider.id.as_bytes()));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
     let neg = NegativeCandidateCache::new();
 
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -359,9 +362,10 @@ async fn find_providers_drops_providers_in_negative_cache() -> anyhow::Result<()
         .unwrap()
         .insert(NodeId::from_bytes(*provider.id.as_bytes()));
 
-    let mut client_staked = HashSet::new();
-    client_staked.insert(NodeId::from_bytes(*provider.id.as_bytes()));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(client_staked));
+    let mut client_participating = HashSet::new();
+    client_participating.insert(NodeId::from_bytes(*provider.id.as_bytes()));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(client_participating));
     let neg = NegativeCandidateCache::new();
     // Pre-record a failure for (provider, target).
     neg.record_failure(
@@ -372,7 +376,7 @@ async fn find_providers_drops_providers_in_negative_cache() -> anyhow::Result<()
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -391,11 +395,11 @@ async fn find_providers_drops_providers_in_negative_cache() -> anyhow::Result<()
     Ok(())
 }
 
-/// Filter 2: a provider whose `NodeId` is NOT in the staker set is
+/// Filter 2: a provider whose `NodeId` is NOT in the participating set is
 /// dropped from the wire response, even though the responder server
 /// has a record advertising it.
 #[tokio::test(flavor = "multi_thread")]
-async fn find_providers_drops_non_staked_provider() -> anyhow::Result<()> {
+async fn find_providers_drops_non_participating_provider() -> anyhow::Result<()> {
     let target: [u8; 32] = [0xCC; 32];
 
     let client_sk = fresh_key();
@@ -403,7 +407,7 @@ async fn find_providers_drops_non_staked_provider() -> anyhow::Result<()> {
     let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
 
     // Provider responds with a record, but the client's view of the
-    // staker set DOES NOT include it. The server's own staker set
+    // participating set DOES NOT include it. The server's own participating set
     // (used for STORE admission, not relevant here) is fine.
     let provider = spin_up_server(HashSet::new()).await?;
     insert_record(&provider.records, target, *provider.id.as_bytes());
@@ -417,14 +421,14 @@ async fn find_providers_drops_non_staked_provider() -> anyhow::Result<()> {
         .unwrap()
         .insert(NodeId::from_bytes(*provider.id.as_bytes()));
 
-    // Client's staker set is empty — every peer is filtered out.
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::empty());
+    // Client's participating set is empty — every peer is filtered out.
+    let participating_set: Arc<dyn ParticipatingSet> = Arc::new(ConfigParticipatingSet::empty());
     let neg = NegativeCandidateCache::new();
 
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -435,7 +439,7 @@ async fn find_providers_drops_non_staked_provider() -> anyhow::Result<()> {
 
     assert!(
         providers.is_empty(),
-        "non-staked provider must be dropped: got {providers:?}"
+        "non-participating provider must be dropped: got {providers:?}"
     );
 
     let (provider_task, provider_ep) = provider.into_teardown_parts();
@@ -485,15 +489,15 @@ async fn find_providers_drops_a_provider_whose_attestation_does_not_verify() -> 
         .lock()
         .unwrap()
         .insert(NodeId::from_bytes(*provider.id.as_bytes()));
-    let staker_set: Arc<dyn StakerSet> =
-        Arc::new(ConfigStakerSet::new(HashSet::from([NodeId::from_bytes(
-            *provider.id.as_bytes(),
-        )])));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(HashSet::from([
+            NodeId::from_bytes(*provider.id.as_bytes()),
+        ])));
 
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &NegativeCandidateCache::new(),
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -523,13 +527,13 @@ async fn find_providers_with_empty_routing_table_returns_empty() -> anyhow::Resu
     let routing = Arc::new(Mutex::new(RoutingTable::new(NodeId::from_bytes(
         *client_id.as_bytes(),
     ))));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::empty());
+    let participating_set: Arc<dyn ParticipatingSet> = Arc::new(ConfigParticipatingSet::empty());
     let neg = NegativeCandidateCache::new();
 
     let providers = find_providers(
         &support::dht_conns(&client_ep),
         &routing,
-        &staker_set,
+        &participating_set,
         &neg,
         NodeId::from_bytes(*client_id.as_bytes()),
         ContentHash::from_bytes(target),
@@ -590,7 +594,7 @@ async fn find_providers_stops_at_the_round_ceiling_even_while_still_finding_clos
     // Six servers, then SORTED by distance to the target — so the chain is strictly
     // converging without having to grind keys for it. Six because the ceiling is four: the
     // walk must want more rounds than it is allowed.
-    // Every server holds every chain id as bonded, so each one names the next.
+    // Every server holds every chain id as participating, so each one names the next.
     let keys: Vec<iroh::SecretKey> = (0..6).map(|_| fresh_key()).collect();
     let chain: HashSet<[u8; 32]> = keys.iter().map(|k| *k.public().as_bytes()).collect();
     let mut servers = Vec::new();
@@ -607,13 +611,14 @@ async fn find_providers_stops_at_the_round_ceiling_even_while_still_finding_clos
     // Farthest first: the client starts at the far end and walks inward.
     servers.reverse();
 
-    // Every server is staked and dialable-by-id from the client's view.
-    let mut staked = HashSet::new();
+    // Every server is participating and dialable-by-id from the client's view.
+    let mut participating = HashSet::new();
     for s in &servers {
-        staked.insert(NodeId::from_bytes(*s.id.as_bytes()));
+        participating.insert(NodeId::from_bytes(*s.id.as_bytes()));
         prime_iroh_cache(&client_ep, client_id.as_bytes(), s).await?;
     }
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
 
     // The chain: each server knows only the next, strictly-closer one.
     for i in 0..servers.len() - 1 {
@@ -648,7 +653,7 @@ async fn find_providers_stops_at_the_round_ceiling_even_while_still_finding_clos
         find_providers(
             &support::dht_conns(&client_ep),
             &routing,
-            &staker_set,
+            &participating_set,
             &neg,
             NodeId::from_bytes(*client_id.as_bytes()),
             ContentHash::from_bytes(target),

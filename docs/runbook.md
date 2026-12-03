@@ -89,11 +89,11 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 - The node reads chain state with `eth_call` refresh loops only; it reads no
   event logs. A dead governance-chain endpoint stops every refresh on that
   chain at once: `decdn_blacklist_watcher_last_tick_timestamp_seconds`,
-  `decdn_capacity_bond_registry_last_resync_timestamp_seconds` and (when
+  `decdn_operator_registry_last_resync_timestamp_seconds` and (when
   `blockchain.origin_assignment_address` is set)
   `decdn_origin_seat_last_reseed_timestamp_seconds` stop advancing, and
   `decdn_blacklist_ledger_poll_failures_total`,
-  `decdn_capacity_bond_registry_resync_failures_total` and
+  `decdn_operator_registry_resync_failures_total` and
   `decdn_origin_seat_reseed_failures_total` rise together.
   All of them rising together points at the RPC endpoint rather than at any
   one loop. A stale watcher timestamp matters most: the node may serve a hash
@@ -123,7 +123,7 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   origin-seat reads then pin at the head, where a load-balanced provider's
   upstream lag can fail them. At boot a failed read retries with backoff; on
   a refresh the node keeps its current view until the next interval and
-  counts `decdn_capacity_bond_registry_resync_failures_total` or
+  counts `decdn_operator_registry_resync_failures_total` or
   `decdn_origin_seat_reseed_failures_total`. Such a provider usually cannot
   serve the `safe` block either, so the boot then fails at the notice-list
   read (see above).
@@ -145,8 +145,8 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 
 - Provider status page.
 
-- A stale `decdn_capacity_bond_registry_last_resync_timestamp_seconds` (with
-  `decdn_capacity_bond_registry_resync_failures_total` advancing) means the
+- A stale `decdn_operator_registry_last_resync_timestamp_seconds` (with
+  `decdn_operator_registry_resync_failures_total` advancing) means the
   5-minute `getRegisteredNodes` refresh fails. One snapshot feeds both the
   participating set and the `NodeId → operator` bindings, so while it fails:
   - The cached participating set drifts from chain state and mis-admits
@@ -574,15 +574,16 @@ counts; see
 settling normally while the cached participating set drifts from chain state,
 gating DHT `Store` admission on stale membership.
 
-**Detect:** `DecdnCapacityBondRegistryResyncFailing` on
-`rate(decdn_capacity_bond_registry_resync_failures_total[15m]) > 0`, or
-`DecdnCapacityBondRegistryResyncStale` on
-`decdn_capacity_bond_registry_last_resync_timestamp_seconds` going stale, with
-`capacity-bond registry resync failed; keeping current projections` at `WARN`.
+**Detect:** `DecdnOperatorRegistryResyncFailing` on
+`rate(decdn_operator_registry_resync_failures_total[15m]) > 0`, or
+`DecdnOperatorRegistryResyncStale` on
+`decdn_operator_registry_last_resync_timestamp_seconds` going stale, with
+`operator registry re-read failed; keeping current projections` at `WARN`.
 
 **What it means:** the node reads the participating set as one
-`getRegisteredNodes` snapshot every 5 minutes, and again (at most once a
-minute) when a peer presents a `NodeId` the projection does not know. A failed
+`getRegisteredNodes` snapshot every 5 minutes, within seconds after each
+7-day epoch boundary (chain time), and again (at most once a minute) when a
+peer presents a `NodeId` the projection does not know. A failed
 read keeps the projection the node already has and bumps the counter. A stale
 gauge with a flat counter means the refresh loop itself stopped.
 
@@ -630,11 +631,18 @@ and restart the daemon. The boot read refills the set.
 it and its vote credit stops. `decdn node health` shows
 `registry_active: false`.
 
-**Detect:** `registry_active: false`, or
-`decdn node deposit fund --dry-run`, which prints the projected deposit
-(`deposit_before_base`), the effective capacity, the live rate (`rate_base`)
-and `participating_since` (`0`: no live run). One epoch burns
-`effective_mbps × rate_base`.
+**Detect:** `decdn_operator_deposit_epochs_remaining` below
+`blockchain.deposit_warn_epochs` (default 4) with
+`operator deposit covers fewer epochs than blockchain.deposit_warn_epochs` at
+`WARN`, or `decdn_operator_participating` at `0` with
+`operator is registered but does not participate` at `WARN`. The node sets
+both gauges on each registry read. It logs each warning when the alert changes
+and otherwise once per epoch. `registry_active: false` and
+`decdn node status`, which shows the projected deposit and the epochs it
+covers, tell the same story. `decdn node deposit fund --dry-run` prints the
+projected deposit (`deposit_before_base`), the effective capacity, the live
+rate (`rate_base`) and `participating_since` (`0`: no live run). One epoch
+burns `effective_mbps × rate_base`.
 
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
 `max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's

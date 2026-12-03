@@ -70,8 +70,8 @@ use tokio_util::sync::CancellationToken;
 use crate::attestations::Attestations;
 use crate::dht::chain_projection::with_lock;
 use crate::dht::client;
+use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::{NodeId, RoutingTable};
-use crate::dht::staker_set::StakerSet;
 use decdn_protocol::ContentHash;
 use decdn_protocol::Coverage;
 use decdn_protocol::OriginAttestation;
@@ -907,7 +907,7 @@ pub async fn run_republish(
     conns: Connections,
     self_id: PublicKey,
     routing: Arc<Mutex<RoutingTable>>,
-    staker_set: Arc<dyn StakerSet>,
+    participating_set: Arc<dyn ParticipatingSet>,
     scheduler: Arc<RepublishScheduler>,
     cache: decdn_cache::CacheEngine,
     attestations: Arc<Attestations>,
@@ -960,7 +960,7 @@ pub async fn run_republish(
                                 &conns,
                                 self_node_id,
                                 &routing,
-                                &*staker_set,
+                                &*participating_set,
                                 &cache,
                                 &attestations,
                                 hash_bytes,
@@ -1010,7 +1010,7 @@ pub async fn run_republish(
             }
             _ = ticker.tick() => {
                 let (due, budget) =
-                    plan_cycle(&scheduler, &routing, &*staker_set, now_us(), &mut last_cycle_us);
+                    plan_cycle(&scheduler, &routing, &*participating_set, now_us(), &mut last_cycle_us);
                 // ADR 022 §Content Records and TTL: "A node
                 // stops re-publishing when it evicts the blob." Keep only
                 // the still-held hashes; drop evicted ones from the
@@ -1109,7 +1109,7 @@ pub async fn run_republish(
 fn plan_cycle(
     scheduler: &RepublishScheduler,
     routing: &Mutex<RoutingTable>,
-    staker_set: &dyn StakerSet,
+    participating_set: &dyn ParticipatingSet,
     now_us: u64,
     last_cycle_us: &mut Option<u64>,
 ) -> (Vec<ContentHash>, ReceiverBudget) {
@@ -1124,7 +1124,7 @@ fn plan_cycle(
     let mut budget = ReceiverBudget::default();
     let drained = scheduler.drain_cycle(now_us, horizon_us, |hash, mandatory| {
         let receivers = with_lock(routing, "dht routing table", |table| {
-            table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, staker_set)
+            table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, participating_set)
         });
         budget.admit(*hash, &receivers, mandatory)
     });
@@ -1210,7 +1210,7 @@ async fn publish_hash(
     conns: &Connections,
     self_node_id: NodeId,
     routing: &Arc<Mutex<RoutingTable>>,
-    staker_set: &dyn StakerSet,
+    participating_set: &dyn ParticipatingSet,
     cache: &decdn_cache::CacheEngine,
     attestations: &Attestations,
     hash: ContentHash,
@@ -1228,13 +1228,13 @@ async fn publish_hash(
         // so an attacker suppressing receivers has to take down K+3
         // hosts rather than K. The default `closest` caps at K (=
         // wire `MAX_CLOSER_NODES`), which we MUST NOT use here;
-        // `closest_active_unbounded` returns up to `n` bonded peers
+        // `closest_active_unbounded` returns up to `n` participating peers
         // regardless of the wire cap.
-        table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, staker_set)
+        table.closest_active_unbounded(hash.as_bytes(), REPUBLISH_FANOUT, participating_set)
     });
     if targets.is_empty() {
-        // No bonded routing-table entries (boot before bootstrap, or every
-        // entry unbonded). Nothing to do this cycle; the scheduler will retry.
+        // No participating routing-table entries (boot before bootstrap, or
+        // every entry lapsed). Nothing to do this cycle; the scheduler will retry.
         return 0;
     }
     let mut handles = Vec::with_capacity(targets.len());
@@ -1270,7 +1270,7 @@ async fn publish_hash(
                     tracing::debug!(
                         peer = %peer,
                         hash = ?hash,
-                        "dht republish: peer rejected Store (not staked, over quota, etc)"
+                        "dht republish: peer rejected Store (not participating, over quota, etc)"
                     );
                     0
                 }
@@ -1401,7 +1401,7 @@ impl ReceiverBudget {
 /// wire cap (ADR 022 §STORE Flow Batched STORE). Each receiver's batches run
 /// in their own task so a
 /// slow peer doesn't stall the rest of the sweep. A rejected hash (peer
-/// not staked, over quota) or a failed exchange is logged at debug — the
+/// not participating, over quota) or a failed exchange is logged at debug — the
 /// record retries on the next cycle. Every DHT node implements
 /// `BatchStore`, so there is no per-hash fallback.
 ///
@@ -1483,7 +1483,7 @@ async fn publish_batch(
                                 peer = %peer,
                                 rejected,
                                 batch = chunk.len(),
-                                "dht republish: peer rejected some batched Stores (not staked, over quota, etc)"
+                                "dht republish: peer rejected some batched Stores (not participating, over quota, etc)"
                             );
                         }
                     }

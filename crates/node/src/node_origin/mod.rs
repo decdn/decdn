@@ -77,7 +77,7 @@ use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use crate::dht::{
     CachedCandidate, CandidateCache, LookupConfig, NegativeCandidateCache, NodeAddressResolver,
-    OriginDirectory, StakerSet,
+    OriginDirectory, ParticipatingSet,
 };
 use crate::metrics::Metrics;
 use crate::selection::{
@@ -635,8 +635,8 @@ pub struct NodeOriginDeps {
     pub dht_connections: Connections,
     /// DHT routing table handle for `find_providers`.
     pub routing_table: Arc<Mutex<RoutingTable>>,
-    /// Active-staker set (lookup integrity filter).
-    pub staker_set: Arc<dyn StakerSet>,
+    /// Participating set (lookup integrity filter).
+    pub participating_set: Arc<dyn ParticipatingSet>,
     /// The origin attestations this node holds and the verifier the lookup
     /// checks providers with (ADR 022 § Origin Attestation). A pull leg keeps
     /// the attestation its upstream offers.
@@ -645,7 +645,7 @@ pub struct NodeOriginDeps {
     /// and the supplement when a ranged pull's discovered holders do not span the
     /// blob.
     pub origin_directory: Arc<dyn OriginDirectory>,
-    /// Resolves a provider `NodeId` to its bonded operator Ethereum address.
+    /// Resolves a provider `NodeId` to its registered operator Ethereum address.
     pub addr_resolver: Arc<dyn NodeAddressResolver>,
     /// Buyer-side payment-pool service (opens/reuses this node's pool and pins a lane per
     /// provider).
@@ -659,12 +659,12 @@ pub struct NodeOriginDeps {
     /// EIP-712 domain verifying the delivery `operator_sig` (ADR 005 § Signer
     /// binding).
     pub stream_domain: Eip712Domain,
-    /// `CapacityBond` EIP-712 bind domain (ADR 005). Used to sign the client
+    /// `OperatorRegistry` EIP-712 bind domain (ADR 005). Used to sign the client
     /// identity binding this node attaches — over its OWN iroh `NodeId` with
     /// the buyer key — to every node→node pull, so an upstream node can prove
     /// this node signs for a known lane on the named pool at admission (#1117).
     /// Built from
-    /// `chain_id` + the `CapacityBond` address, identical to the domain the
+    /// `chain_id` + the `OperatorRegistry` address, identical to the domain the
     /// serving side verifies against.
     pub bind_domain: Eip712Domain,
     /// Local per-peer reputation score store (folded on each pull outcome).
@@ -681,7 +681,7 @@ pub struct NodeOriginDeps {
     pub candidate_cache: CandidateCache,
     /// Node metrics for the paid-pull observability counters (#831).
     pub metrics: Arc<Metrics>,
-    /// The `CapacityBond` registry's `NodeId → regionHint` projection (ADR 030),
+    /// The `OperatorRegistry`'s `NodeId → regionHint` projection (ADR 030),
     /// read on the selection/pull path to apply the region-latency penalty to a
     /// same-region peer that answers slower than the ceiling.
     pub registry_regions: Arc<std::sync::RwLock<HashMap<DhtNodeId, String>>>,
@@ -817,17 +817,18 @@ impl NodeOrigin {
         Arc::clone(&self.deps)
     }
 
-    /// Whether `requester` is an active staker: a node, not a client. The serve
+    /// Whether `requester` is a participating operator: a node, not a client. The serve
     /// path runs its network miss path only for a requester that is not one
     /// (ADR 005 § Discovery opens). A node that pulled for another node would
     /// chain proxies, and partial holders that pulled for each other would loop
     /// (#2224). Serving from this node's own origin backend is not a miss
     /// path, so an origin still answers a node. `false` on an unprovisioned
-    /// origin, which knows no staker set and whose pull leg finds no candidate.
-    pub(crate) fn is_active_staker(&self, requester: [u8; 32]) -> bool {
-        self.deps
-            .get()
-            .is_some_and(|deps| deps.staker_set.is_active(&DhtNodeId::from_bytes(requester)))
+    /// origin, which knows no participating set and whose pull leg finds no candidate.
+    pub(crate) fn is_participating(&self, requester: [u8; 32]) -> bool {
+        self.deps.get().is_some_and(|deps| {
+            deps.participating_set
+                .is_active(&DhtNodeId::from_bytes(requester))
+        })
     }
 
     /// The buyer-side cap on bytes held for one blob
@@ -913,7 +914,7 @@ async fn discover(
     let lookup = crate::dht::find_providers(
         &deps.dht_connections,
         &deps.routing_table,
-        &deps.staker_set,
+        &deps.participating_set,
         deps.attestations.verifier(),
         &deps.negative_cache,
         deps.self_id,
@@ -1497,7 +1498,7 @@ async fn discovery_answer(
             hash_bytes,
             spec.namespace_id,
             span,
-            // This node is an active staker, so a peer that misses answers at
+            // This node participates, so a peer that misses answers at
             // once and starts no upstream work for it.
             OPEN_TIMEOUT,
         )
@@ -1529,7 +1530,7 @@ async fn discovery_answer(
 type Opened = (Candidate, Option<Box<decdn_client::OpenedStream>>);
 
 /// Open one provider for discovery: a voucher-less `cdn/client/v1` stream of
-/// `spec`. This node is an active staker, so the provider runs no miss path
+/// `spec`. This node participates, so the provider runs no miss path
 /// for it: it answers from its store or its own origin backend. Returns a
 /// ranked-ready [`Candidate`], with the open's stream when it served the span,
 /// iff the peer answers as a holder: a served answer, which proves the blob
@@ -1554,8 +1555,8 @@ type Opened = (Candidate, Option<Box<decdn_client::OpenedStream>>);
 /// does not route it to the buyer pool is dropped as
 /// [`OpenDrop::PoolNotAccepted`].
 // Straight-line open → classify → build; the tracing macros and the sequential
-// drop conditions inflate the cognitive-complexity metric past the threshold
-// (same inflation noted in `chain_staker_set`), and splitting the classification
+// drop conditions inflate the cognitive-complexity metric past the threshold,
+// and splitting the classification
 // further would obscure the flow rather than clarify it.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn open_candidate(
@@ -1565,7 +1566,7 @@ async fn open_candidate(
     spec: &OpenSpec,
 ) -> Result<Opened, OpenDrop> {
     let Ok(pk) = PublicKey::from_bytes(peer.as_bytes()) else {
-        // A staker-filtered routing entry should always decode; a failure
+        // A participation-filtered routing entry should always decode; a failure
         // implies upstream state corruption — skip rather than panic.
         return Err(OpenDrop::NoAddress);
     };
@@ -1706,9 +1707,9 @@ async fn open_candidate(
     };
     let rtt = ms_to_u32(rtt_ms);
     // Peer's self-attested region (ADR 030), resolved from the on-chain
-    // `CapacityBond` registry projection; empty when the registry has no
+    // `OperatorRegistry` projection; empty when the registry has no
     // region hint for this peer.
-    let region = crate::dht::capacity_bond_registry::region_of(
+    let region = crate::dht::operator_registry::region_of(
         &deps.registry_regions,
         DhtNodeId::from_bytes(*peer.as_bytes()),
     )
@@ -1787,18 +1788,18 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         }
         // ADR 001 §Candidate cache: "verify the selected node_id is still active in
         // the local registry cache" before opening `cdn/client/v1`. The cold path
-        // applies this inside `find_providers` (`filter_active_stakers`); the hit
+        // applies this inside `find_providers` (`filter_participating`); the hit
         // path bypasses `find_providers`, so re-apply it here. `addr_resolver` is
-        // NOT this guard — the address binding survives ejection and unbonding
-        // (only deregistration clears it), which would otherwise let a node ejected inside the
+        // NOT this guard — the address binding survives a lapse (only
+        // deregistration clears it), which would otherwise let a node that lapsed inside the
         // TTL win a paid pull the cold path denies (#1223).
         //
-        // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that is
-        // not a staker is skipped here and falls through to the cold path, where
-        // that unfiltered fallback re-serves it — such directories get correctness,
-        // not hit acceleration. Production directories are chain-backed and
-        // staker-filtered, so their origins are stakers and this check is complete.
-        if !deps.staker_set.is_active(&provider.node_id) {
+        // NOTE: the origin directory filters on registration, not participation.
+        // An origin that does not participate (it registers with no deposit) is
+        // skipped here and falls through to the cold path, which serves it. This
+        // is the accepted design: an origin gets hit acceleration only while it
+        // participates.
+        if !deps.participating_set.is_active(&provider.node_id) {
             continue;
         }
         let Ok(pk) = PublicKey::from_bytes(provider.node_id.as_bytes()) else {
@@ -1807,7 +1808,7 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
             continue;
         };
         let region =
-            crate::dht::capacity_bond_registry::region_of(&deps.registry_regions, provider.node_id)
+            crate::dht::operator_registry::region_of(&deps.registry_regions, provider.node_id)
                 .unwrap_or_default();
         // Deliberately NOT re-running the ADR 030 region-latency penalty here,
         // unlike `open_candidate`. That penalty reads an open's `rtt` as EVIDENCE
@@ -2126,7 +2127,7 @@ fn heat_of(deps: &NodeOriginDeps, hash_bytes: [u8; 32]) -> u32 {
 
 /// Attach this node's ADR 005 client identity binding to an upstream pull's
 /// `PoolContext` (#1117). Signs over our OWN endpoint `NodeId` with the
-/// lane's buyer key (`ctx.client_signer`) under the `CapacityBond` bind
+/// lane's buyer key (`ctx.client_signer`) under the `OperatorRegistry` bind
 /// domain, so the upstream can prove at admission that we sign for a known
 /// lane on the named pool. A signing failure drops the candidate rather than
 /// sending an unbound request the upstream would refuse: try the next provider

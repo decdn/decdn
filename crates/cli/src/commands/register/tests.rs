@@ -134,7 +134,7 @@ fn sample_outcome(tx: Option<B256>) -> RegisterOutcome {
         node_id: B256::repeat_byte(0xAB),
         operator: Address::repeat_byte(0xCD),
         chain_id: 31337,
-        capacity_bond: Address::repeat_byte(0x01),
+        operator_registry: Address::repeat_byte(0x01),
         region: "DE".to_string(),
         registration_nonce: 0,
         multiaddr_count: 1,
@@ -176,8 +176,8 @@ mod fit {
     async fn fit(multiaddrs: &[String]) -> anyhow::Result<()> {
         let provider = ProviderBuilder::new().connect_mocked_client(Asserter::new());
         let addr = Address::repeat_byte(0xCB);
-        let bond = CapacityBond::new(addr, provider);
-        ensure_multiaddrs_fit(&bond, addr, multiaddrs).await
+        let registry = OperatorRegistry::new(addr, provider);
+        ensure_multiaddrs_fit(&registry, addr, multiaddrs).await
     }
 
     /// Packing runs before the chain read: a read would fail with an

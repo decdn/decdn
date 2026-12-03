@@ -5,9 +5,10 @@
 //! - The pull records, every [`PULLS_EVERY`].
 //! - The gateway's `/_status`, every [`GATEWAY_EVERY`].
 //! - The node's health, status and `/metrics`, every [`NODE_FAST_EVERY`].
-//! - The node's lanes, earnings and buyer pools, every
-//!   [`NODE_SLOW_EVERY`]: `lanes` may read the chain for a pool's owner, and
-//!   `earnings` reads the whole settlement ledger.
+//! - The node's lanes, earnings and buyer pools, and the operator's seat in
+//!   the registry, every [`NODE_SLOW_EVERY`]: `lanes` may read the chain for
+//!   a pool's owner, `earnings` reads the whole settlement ledger, and the
+//!   seat is a set of chain reads for the operator the node's status names.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -23,8 +24,10 @@ use reqwest::StatusCode;
 use url::Url;
 
 use super::super::activity;
+use super::super::chain_ctx;
 use super::super::node::{build_admin_client, classify_client_error, is_connection_refused};
 use super::super::node_top::{Snapshot, SnapshotDelta, fetch_metrics, hit_rate, parse_openmetrics};
+use super::super::seat::{ChainTarget, SeatView, one_line};
 use super::status::{
     GatewaySection, GatewayState, NodeMetrics, NodeSection, NodeState, Part, PullView,
     PullsSection, Read,
@@ -69,6 +72,8 @@ pub(super) struct Targets {
     pub(super) admin_url: String,
     /// The node's `/metrics` URL.
     pub(super) metrics_url: String,
+    /// The chain the seat is read from, or why the config names none.
+    pub(super) chain: Result<ChainTarget, String>,
 }
 
 impl Sources {
@@ -98,6 +103,7 @@ impl Sources {
                 lanes: Part::waiting(),
                 earnings: Part::waiting(),
                 pools: Part::waiting(),
+                seat: Part::waiting(),
             }),
         }
     }
@@ -130,7 +136,7 @@ pub(super) fn spawn(sources: &Arc<Sources>, targets: Targets) -> anyhow::Result<
     );
     supervise(
         "node ledgers",
-        poll_node_slow(Arc::clone(sources), slow, targets.admin_url),
+        poll_node_slow(Arc::clone(sources), slow, targets.admin_url, targets.chain),
     );
     Ok(())
 }
@@ -224,26 +230,76 @@ async fn poll_node_fast(
     }
 }
 
-/// Read the node's lanes, earnings and buyer pools every
-/// [`NODE_SLOW_EVERY`].
-async fn poll_node_slow(sources: Arc<Sources>, admin: HttpClient, admin_url: String) {
+/// Read the node's lanes, earnings and buyer pools, and the operator's seat
+/// on `chain`, every [`NODE_SLOW_EVERY`].
+async fn poll_node_slow(
+    sources: Arc<Sources>,
+    admin: HttpClient,
+    admin_url: String,
+    chain: Result<ChainTarget, String>,
+) {
+    let chain = Arc::new(chain);
     every(NODE_SLOW_EVERY, move || {
         let sources = Arc::clone(&sources);
         let admin = admin.clone();
         let admin_url = admin_url.clone();
+        let chain = Arc::clone(&chain);
         async move {
-            let (lanes, earnings, pools) = tokio::join!(
+            let (lanes, earnings, pools, seat) = tokio::join!(
                 admin.lanes(),
                 admin.earnings(EarningsRequest::default()),
                 admin.pools(),
+                // Boxed: the registry reads make a large future.
+                Box::pin(read_seat(&admin, &chain)),
             );
             let mut node = write(&sources.node);
             node.lanes = part(&admin_url, SLOW_TIMEOUT, lanes);
             node.earnings = part(&admin_url, SLOW_TIMEOUT, earnings);
             node.pools = part(&admin_url, SLOW_TIMEOUT, pools);
+            if let Some(seat) = seat {
+                node.seat = Part::now(seat);
+            }
         }
     })
     .await;
+}
+
+/// The seat of the operator the node's status names, on `chain`. `None`
+/// while the node gives no status: the seat keeps its last read, and the
+/// node's own panels say why.
+async fn read_seat(
+    admin: &HttpClient,
+    chain: &Result<ChainTarget, String>,
+) -> Option<Read<SeatView>> {
+    let target = match chain {
+        Ok(target) => target,
+        Err(message) => {
+            return Some(Read::Unconfigured {
+                message: message.clone(),
+            });
+        }
+    };
+    let status = admin.status().await.ok()?;
+    Some(seat_read(target, status.operator_address.as_deref()).await)
+}
+
+/// What a seat read of `operator` on `target` gives.
+pub(super) async fn seat_read(target: &ChainTarget, operator: Option<&str>) -> Read<SeatView> {
+    let Some(operator) = operator else {
+        return Read::Unconfigured {
+            message: "the node reports no operator address".to_owned(),
+        };
+    };
+    let read = async {
+        let operator = chain_ctx::parse_nonzero_address(operator, "operator_address")?;
+        target.read(operator, SLOW_TIMEOUT).await
+    };
+    match read.await {
+        Ok(seat) => Read::Ok { value: seat.view() },
+        Err(e) => Read::Error {
+            message: one_line(&e),
+        },
+    }
 }
 
 /// Run `tick` now and then every `period`, each run after the last ends.

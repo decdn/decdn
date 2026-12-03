@@ -1,12 +1,12 @@
 //! Startup self-check: is the local iroh key the one bound on-chain? (#1034)
 //!
 //! Peers and clients resolve a serving node to its operator through the
-//! on-chain *binding* (`CapacityBond.nodeIdToAddress`), not the key the daemon
+//! on-chain *binding* (`OperatorRegistry.nodeIdToAddress`), not the key the daemon
 //! happens to serve under. A node whose `node.secret` was replaced without a
 //! matching `bindNodeId` therefore serves under an id no client can tie to an
 //! operator. Nothing else in the runtime notices: the node is healthy, its
 //! existing lanes settle, and its peers simply stop routing to an id no longer
-//! in the staker set, which reads like ordinary churn.
+//! in the participating set, which reads like ordinary churn.
 //!
 //! That is the gap this check closes, and the reason it exists on the daemon at
 //! all rather than only in `decdn node rotate-key`. The command is written so
@@ -34,7 +34,7 @@ use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
 use decdn_common::admin::BindingStatus;
 use decdn_common::redact::sanitize_error_sources;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 /// Outcome of the bring-up binding check, as carried into `AdminState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub fn classify(bound: B256, local: B256) -> BindingReport {
     }
 }
 
-/// Read `CapacityBond.addressToNodeId(operator)` and compare it with the key
+/// Read `OperatorRegistry.addressToNodeId(operator)` and compare it with the key
 /// the daemon is about to serve under, logging the outcome.
 ///
 /// Never fails: a read error is [`BindingStatus::Unknown`], which is reported
@@ -90,12 +90,12 @@ pub fn classify(bound: B256, local: B256) -> BindingReport {
 /// "we could not check".
 pub async fn check<P: Provider>(
     provider: P,
-    capacity_bond: Address,
+    operator_registry: Address,
     operator: Address,
     local_node_id: [u8; 32],
 ) -> BindingReport {
     let local = B256::from(local_node_id);
-    let bound = match CapacityBond::new(capacity_bond, provider)
+    let bound = match OperatorRegistry::new(operator_registry, provider)
         .addressToNodeId(operator)
         .call()
         .await
@@ -105,7 +105,7 @@ pub async fn check<P: Provider>(
             tracing::warn!(
                 error = %sanitize_error_sources(&err),
                 %operator,
-                %capacity_bond,
+                %operator_registry,
                 "could not read the on-chain node-id binding at startup; the binding of this \
                  node's key is UNVERIFIED. Check it with `decdn node health`."
             );

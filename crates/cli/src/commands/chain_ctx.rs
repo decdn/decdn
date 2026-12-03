@@ -8,7 +8,7 @@
 //! coordinates from them, and `operator_session` runs that setup for the
 //! operator commands and builds a wallet-filled provider with
 //! [`decdn_client::provider::build_provider`], over which
-//! [`OperatorSession::capacity_bond`] reaches the `CapacityBond`.
+//! [`OperatorSession::operator_registry`] reaches the `OperatorRegistry`.
 
 use std::path::{Path, PathBuf};
 
@@ -21,8 +21,8 @@ use decdn_common::cli;
 use decdn_common::cli::common::expand_tilde;
 use decdn_common::config::types::PaymentChainConfig;
 use decdn_common::config::{DEFAULT_CHAIN_ID, FileConfig, load_file_config};
-use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::eth_identity::{self, PasswordSource, PasswordUse, ResolvedPassword};
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use super::buyer_store::DataDirSource;
 
@@ -209,7 +209,7 @@ pub struct Resolved {
     /// EVM chain id, checked against what the endpoint reports.
     pub chain_id: u64,
     /// Operator registry address the on-chain `node` commands act on.
-    pub capacity_bond_address: Address,
+    pub operator_registry_address: Address,
     /// Path to the operator's Ethereum keystore file.
     pub keystore: PathBuf,
     /// Node data directory; the keystore and node key default to paths
@@ -242,25 +242,26 @@ fn resolve_common(
 pub fn resolve(chain: &cli::ChainArgs, file: &FileConfig) -> anyhow::Result<Resolved> {
     // `resolve_common` first so `rpc_url` is the first missing field reported.
     let (rpc_url, chain_id, data_dir, keystore) = resolve_common(&chain.common, file)?;
-    let capacity_bond_raw = chain
-        .capacity_bond_address
+    let operator_registry_raw = chain
+        .operator_registry_address
         .clone()
         .or_else(|| {
             file.blockchain
                 .as_ref()
-                .and_then(|b| b.capacity_bond_address.clone())
+                .and_then(|b| b.operator_registry_address.clone())
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "capacity_bond_address not set (pass --capacity-bond-address or set \
-                 blockchain.capacity_bond_address)"
+                "operator_registry_address not set (pass --operator-registry-address or set \
+                 blockchain.operator_registry_address)"
             )
         })?;
-    let capacity_bond_address = parse_nonzero_address(&capacity_bond_raw, "capacity_bond_address")?;
+    let operator_registry_address =
+        parse_nonzero_address(&operator_registry_raw, "operator_registry_address")?;
     Ok(Resolved {
         rpc_url,
         chain_id,
-        capacity_bond_address,
+        operator_registry_address,
         keystore,
         data_dir,
     })
@@ -300,10 +301,10 @@ pub struct OperatorSession<P> {
 }
 
 impl<P: Provider + Clone> OperatorSession<P> {
-    /// The `CapacityBond` contract at `resolved.capacity_bond_address`, over
-    /// this session's provider.
-    pub const fn capacity_bond(&self) -> CapacityBond::CapacityBondInstance<&P> {
-        CapacityBond::new(self.resolved.capacity_bond_address, &self.provider)
+    /// The `OperatorRegistry` contract at
+    /// `resolved.operator_registry_address`, over this session's provider.
+    pub const fn operator_registry(&self) -> OperatorRegistry::OperatorRegistryInstance<&P> {
+        OperatorRegistry::new(self.resolved.operator_registry_address, &self.provider)
     }
 }
 

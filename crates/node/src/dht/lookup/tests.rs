@@ -1,6 +1,6 @@
 use super::*;
 use crate::dht::attestation::test_support::{ORIGIN, attest, verifier};
-use crate::dht::staker_set::{AllStaked, ConfigStakerSet};
+use crate::dht::participating_set::{AllParticipating, ConfigParticipatingSet};
 use std::collections::HashSet as StdHashSet;
 
 fn nid(byte: u8) -> NodeId {
@@ -45,13 +45,13 @@ fn filter_xor_closer_drops_at_or_beyond_responder_distance() {
 }
 
 #[test]
-fn filter_active_stakers_drops_non_staked() {
-    let mut staked = StdHashSet::new();
-    staked.insert(nid(1));
-    staked.insert(nid(3));
-    let set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+fn filter_participating_drops_non_participating() {
+    let mut participating = StdHashSet::new();
+    participating.insert(nid(1));
+    participating.insert(nid(3));
+    let set: Arc<dyn ParticipatingSet> = Arc::new(ConfigParticipatingSet::new(participating));
     let input = vec![nid(1), nid(2), nid(3), nid(4)];
-    let kept = filter_active_stakers(input, set.as_ref());
+    let kept = filter_participating(input, set.as_ref());
     assert_eq!(kept, vec![nid(1), nid(3)]);
 }
 
@@ -76,7 +76,7 @@ fn lookup_state_pick_returns_closest_alpha_marks_queried() {
         k: nz(20),
         round_timeout: Duration::from_secs(1),
     };
-    let mut state = LookupState::new(&routing, &AllStaked, &target, nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
     state.add_candidate(nid(0x10));
     state.add_candidate(nid(0x02));
     state.add_candidate(nid(0x40));
@@ -94,7 +94,7 @@ fn lookup_state_add_candidate_tracks_strictly_closer() {
     let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0))));
     let target = h(0);
     let cfg = LookupConfig::default();
-    let mut state = LookupState::new(&routing, &AllStaked, &target, nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
 
     // best_queried_distance starts at 0xFF…FF, so any peer wins.
     assert!(state.add_candidate(nid(0x80)));
@@ -108,7 +108,7 @@ fn lookup_state_add_candidate_tracks_strictly_closer() {
 fn lookup_state_record_provider_dedupes() {
     let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0))));
     let cfg = LookupConfig::default();
-    let mut state = LookupState::new(&routing, &AllStaked, &h(0), nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &h(0), nid(0xFF), cfg);
     state.record_provider(nid(1), cov());
     state.record_provider(nid(2), cov());
     state.record_provider(nid(1), cov());
@@ -134,7 +134,7 @@ fn into_randomised_providers_truncates_to_k_and_shuffles() {
             k: nz(10),
             round_timeout: Duration::from_secs(1),
         };
-        let mut state = LookupState::new(&routing, &AllStaked, &h(0), nid(0xFF), cfg);
+        let mut state = LookupState::new(&routing, &AllParticipating, &h(0), nid(0xFF), cfg);
         for &p in &canonical {
             state.record_provider(p, cov());
         }
@@ -166,10 +166,11 @@ fn fold_response_negative_cache_does_not_drop_closer_nodes() {
     let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0))));
     let target = h(0);
     let cfg = LookupConfig::default();
-    let mut state = LookupState::new(&routing, &AllStaked, &target, nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
 
-    let staked: StdHashSet<NodeId> = [nid(0x05), nid(0x10), nid(0x20)].into_iter().collect();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating: StdHashSet<NodeId> = [nid(0x05), nid(0x10), nid(0x20)].into_iter().collect();
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
 
     let cache = NegativeCandidateCache::new();
     // Both 0x05 and 0x10 are flagged negative for `target`.
@@ -185,7 +186,7 @@ fn fold_response_negative_cache_does_not_drop_closer_nodes() {
     };
     fold_response(
         &target,
-        staker_set.as_ref(),
+        participating_set.as_ref(),
         &verifier(),
         &cache,
         resp,
@@ -210,7 +211,7 @@ fn fold_response_drops_unattested_providers_and_keeps_their_origins() {
     let target = h(0);
     let mut state = LookupState::new(
         &routing,
-        &AllStaked,
+        &AllParticipating,
         &target,
         nid(0xFF),
         LookupConfig::default(),
@@ -229,7 +230,7 @@ fn fold_response_drops_unattested_providers_and_keeps_their_origins() {
     };
     let folded = fold_response(
         &target,
-        &AllStaked,
+        &AllParticipating,
         &verifier(),
         &cache,
         resp,
@@ -252,10 +253,11 @@ fn fold_response_records_providers_even_when_no_closer_node() {
     let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0))));
     let target = h(0);
     let cfg = LookupConfig::default();
-    let mut state = LookupState::new(&routing, &AllStaked, &target, nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
 
-    let staked: StdHashSet<NodeId> = [nid(0x05), nid(0x07)].into_iter().collect();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating: StdHashSet<NodeId> = [nid(0x05), nid(0x07)].into_iter().collect();
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
     let cache = NegativeCandidateCache::new();
 
     // Responder at 0x05 returns provider 0x07 and a closer_node
@@ -268,7 +270,7 @@ fn fold_response_records_providers_even_when_no_closer_node() {
     };
     let observed_closer = fold_response(
         &target,
-        staker_set.as_ref(),
+        participating_set.as_ref(),
         &verifier(),
         &cache,
         resp,
@@ -291,7 +293,7 @@ fn fold_response_records_providers_even_when_no_closer_node() {
 fn fold_response_all_filters_compose() {
     // target = 0x00, requester = 0x01 (so self appears strictly
     // closer than the responder 0x40 and would survive F1 if
-    // the self-filter weren't running). Stakers include only
+    // the self-filter weren't running). Participants include only
     // the would-be survivors plus requester / responder.
     let target = h(0x00);
     let requester = nid(0x01);
@@ -299,12 +301,13 @@ fn fold_response_all_filters_compose() {
 
     let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0))));
     let cfg = LookupConfig::default();
-    let mut state = LookupState::new(&routing, &AllStaked, &target, requester, cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &target, requester, cfg);
 
-    let staked: StdHashSet<NodeId> = [requester, responder, nid(0x10), nid(0x12)]
+    let participating: StdHashSet<NodeId> = [requester, responder, nid(0x10), nid(0x12)]
         .into_iter()
         .collect();
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(staked));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participating));
 
     // (nid(0x10), target) flagged negative — should drop from
     // providers but NOT from closer_nodes.
@@ -313,21 +316,21 @@ fn fold_response_all_filters_compose() {
 
     let resp = decdn_protocol::dht::FindValueResponse {
         hash: target,
-        // providers: [self, non-staked, neg-cached, survivor]
+        // providers: [self, non-participating, neg-cached, survivor]
         providers: vec![
             provider(requester),
             provider(nid(0x05)),
             provider(nid(0x10)),
             provider(nid(0x12)),
         ],
-        // closer_nodes: [self, non-staked, neg-cached (kept!),
+        // closer_nodes: [self, non-participating, neg-cached (kept!),
         //                not-strictly-closer (0x80 > 0x40),
         //                survivor]
         closer_nodes: closer(vec![requester, nid(0x05), nid(0x10), nid(0x80), nid(0x12)]),
     };
     fold_response(
         &target,
-        staker_set.as_ref(),
+        participating_set.as_ref(),
         &verifier(),
         &cache,
         resp,
@@ -358,7 +361,7 @@ fn have_enough_providers_is_inclusive_at_k() {
         k: nz(2),
         round_timeout: Duration::from_secs(1),
     };
-    let mut state = LookupState::new(&routing, &AllStaked, &h(0), nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &h(0), nid(0xFF), cfg);
     assert!(!state.have_enough_providers());
     state.record_provider(nid(1), cov());
     assert!(!state.have_enough_providers());
@@ -377,7 +380,7 @@ fn lookup_state_rejects_self_in_candidates_and_providers() {
     let routing = Arc::new(Mutex::new(RoutingTable::new(nid(0))));
     let cfg = LookupConfig::default();
     let me = nid(0xAA);
-    let mut state = LookupState::new(&routing, &AllStaked, &h(0), me, cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &h(0), me, cfg);
 
     // Both methods silently no-op for self.
     assert!(!state.add_candidate(me));
@@ -407,7 +410,7 @@ fn lookup_state_skips_cooling_peers_from_the_seed_and_from_responses() {
     let target = h(0);
     let mut state = LookupState::new(
         &routing,
-        &AllStaked,
+        &AllParticipating,
         &target,
         nid(0xFF),
         LookupConfig::default(),
@@ -449,7 +452,7 @@ fn lookup_state_seed_is_the_nearest_peers_that_are_not_cooling() {
         12,
         "the scenario is sized to the seed count"
     );
-    let mut state = LookupState::new(&routing, &AllStaked, &target, nid(0xFF), cfg);
+    let mut state = LookupState::new(&routing, &AllParticipating, &target, nid(0xFF), cfg);
     assert_eq!(
         state.pick_round_batch(),
         vec![live],
@@ -472,7 +475,7 @@ fn lookup_state_rejects_a_cooling_referral_that_is_not_in_the_table() {
     let target = h(0);
     let mut state = LookupState::new(
         &routing,
-        &AllStaked,
+        &AllParticipating,
         &target,
         nid(0xFF),
         LookupConfig::default(),
@@ -498,7 +501,7 @@ fn lookup_state_seeds_a_peer_whose_cooldown_lapsed() {
     let target = h(0);
     let mut state = LookupState::new(
         &routing,
-        &AllStaked,
+        &AllParticipating,
         &target,
         nid(0xFF),
         LookupConfig::default(),

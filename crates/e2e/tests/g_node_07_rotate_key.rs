@@ -642,10 +642,9 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
         .await
         .err()
         .context("a migrated-away address must never register again")?;
-    decdn_e2e::assert::expect_revert_anyhow::<decdn_e2e::bindings::CapacityBond::AddressMigrated>(
-        &err,
-        "registerNode from a migrated-away address",
-    )?;
+    decdn_e2e::assert::expect_revert_anyhow::<
+        decdn_e2e::bindings::OperatorRegistry::AddressMigrated,
+    >(&err, "registerNode from a migrated-away address")?;
 
     // ---- 6. The cost the runbook names: tenure restarts at the migration
     // epoch, so the governance age ramp starts over.

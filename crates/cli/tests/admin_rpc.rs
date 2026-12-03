@@ -39,7 +39,7 @@ use decdn_node::admin::{
 };
 use decdn_node::dht::routing::NodeId;
 use decdn_node::dht::{
-    ConfigStakerSet, RecordStore, RecordStoreConfig, RepublishScheduler, StakerSet,
+    ConfigParticipatingSet, ParticipatingSet, RecordStore, RecordStoreConfig, RepublishScheduler,
 };
 use decdn_node::metrics::Metrics;
 use decdn_node::pool_view::{Lifecycle, PoolProjection, PoolStatus};
@@ -71,7 +71,7 @@ async fn test_cache() -> anyhow::Result<(CacheEngine, tempfile::TempDir)> {
 }
 
 /// Build `DhtStatusHandles` seeded with two peers in distinct buckets
-/// (0 and 255), two stakers, one provider record, one scheduled republish,
+/// (0 and 255), two participants, one provider record, one scheduled republish,
 /// and a fixed refresh clock — enough for an end-to-end `admin_v1_status`
 /// round-trip over real HTTP. Mirrors the unit-level seed in `admin.rs`.
 fn seeded_dht_handles() -> DhtStatusHandles {
@@ -83,10 +83,11 @@ fn seeded_dht_handles() -> DhtStatusHandles {
     table.insert(NodeId::from_bytes(high));
     table.insert(NodeId::from_bytes(low));
 
-    let mut stakers = std::collections::HashSet::new();
-    stakers.insert(NodeId::from_bytes([1u8; 32]));
-    stakers.insert(NodeId::from_bytes([2u8; 32]));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(stakers));
+    let mut participants = std::collections::HashSet::new();
+    participants.insert(NodeId::from_bytes([1u8; 32]));
+    participants.insert(NodeId::from_bytes([2u8; 32]));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participants));
 
     let mut store = RecordStore::new(RecordStoreConfig::default());
     store.insert_at(
@@ -111,7 +112,7 @@ fn seeded_dht_handles() -> DhtStatusHandles {
 
     DhtStatusHandles {
         routing: Arc::new(std::sync::Mutex::new(table)),
-        staker_set,
+        participating_set,
         record_store: Arc::new(std::sync::Mutex::new(store)),
         republish,
         refresh_clock: Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000_000_000)),
@@ -852,7 +853,7 @@ async fn admin_shutdown_closes_listener() -> anyhow::Result<()> {
 }
 
 /// `admin_v1_status` round-trips through real HTTP: the seeded DHT health
-/// (routing fills, staker count, record-store utilization, republish
+/// (routing fills, participant count, record-store utilization, republish
 /// depth, last-refresh timestamp) must survive serde + the generated
 /// client bindings unchanged (issue #741).
 #[tokio::test]
@@ -890,7 +891,7 @@ async fn status_round_trips_dht_health() -> anyhow::Result<()> {
     assert_eq!(resp.routing.bucket_capacity, 20);
     assert_eq!(resp.routing.refresh_interval_s, 3_600);
     assert_eq!(resp.routing.last_refresh_us, Some(1_700_000_000_000_000));
-    assert_eq!(resp.known_stakers, 2);
+    assert_eq!(resp.known_participants, 2);
     assert_eq!(resp.record_store.records, 1);
     assert_eq!(resp.record_store.capacity, 1_000_000);
     assert_eq!(resp.republish.scheduled_records, 1);

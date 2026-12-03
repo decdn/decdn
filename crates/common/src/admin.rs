@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is a correctness signal, not a liveness one. Peers and clients resolve
 /// a serving node to its operator through the on-chain binding
-/// (`CapacityBond.nodeIdToAddress`), so a node serving under a key no binding
+/// (`OperatorRegistry.nodeIdToAddress`), so a node serving under a key no binding
 /// points at gets no routed traffic and no client accepts its signed
 /// responses — a fault with no error the operator would otherwise see. A key rotation that swapped
 /// `node.secret` without submitting `bindNodeId` lands exactly here, which is
@@ -100,22 +100,22 @@ pub struct HealthResponse {
     /// `node_id`) and, more usefully, for [`BindingStatus::Mismatch`], where it
     /// names the key to restore. `None` for `Unbound` and `Unknown`.
     pub bound_node_id: Option<String>,
-    /// Whether this node is in the on-chain active-staker set right now
+    /// Whether this node is in the on-chain participating set right now
     /// (ADR 019 §Phase 4, criterion 1; #1030).
     ///
     /// Purely diagnostic. The daemon does **not** gate delivery on it — a node
     /// policing its own registration constrains only operators who were never
     /// the threat (see ADR 019 §How criterion 1 is enforced). What `false`
-    /// means is that the two EXTERNAL constraints are in force: the operator
-    /// accrues no governance weight, because its declared capacity caps
-    /// credited bytes at zero, and peers route only to nodes in the active
-    /// set.
+    /// means is that the two EXTERNAL constraints are in force: `FeeRouter`
+    /// credits the operator no vote weight while it does not participate, and
+    /// peers admit only participating nodes to the DHT.
     ///
-    /// Unlike [`Self::binding`], this is read LIVE on every poll — it is a
-    /// lookup in the registry projection the daemon already keeps current off
-    /// `CapacityBond` events, not a chain round trip — so an operator who has
-    /// just run `decdn setup` watches it flip to `true` without restarting the
-    /// daemon.
+    /// Unlike [`Self::binding`], this is read LIVE on every poll: it is a
+    /// lookup in the registry projection the daemon keeps current with
+    /// `getRegisteredNodes` reads (every 5 minutes and just after each epoch
+    /// boundary), not a chain round trip per poll. An operator whose deposit
+    /// joins it from the next epoch watches it flip to `true` without
+    /// restarting the daemon.
     ///
     /// `false` is the answer to "my node is up and healthy, why is it earning
     /// nothing". Nothing on the wire says so; the traffic simply does not
@@ -342,9 +342,10 @@ pub struct StatusResponse {
     pub node_id: String,
     /// Kademlia routing-table health.
     pub routing: RoutingHealth,
-    /// Active stakers known to this node (the chain-backed `StakerSet`
-    /// cardinality — the set the DHT admits records and routes from).
-    pub known_stakers: u64,
+    /// Participating operators known to this node (the chain-backed
+    /// `ParticipatingSet` cardinality — the set the DHT admits records and
+    /// routes from).
+    pub known_participants: u64,
     /// DHT provider-record store utilization.
     pub record_store: RecordStoreHealth,
     /// Republish-scheduler depth.
@@ -884,7 +885,7 @@ pub trait AdminRpc {
 
     /// Return a snapshot of this node's DHT participation health (issue
     /// #741): routing-table bucket fill rates, the network-wide last
-    /// bucket-refresh timestamp, active-staker count, provider-record
+    /// bucket-refresh timestamp, participating-set count, provider-record
     /// store utilization, and republish-scheduler depth. Intended for
     /// `decdn node status`, giving operators a single human-readable (or
     /// `--json`) view to diagnose cold-start or routing-table

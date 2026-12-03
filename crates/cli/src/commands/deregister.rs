@@ -24,7 +24,7 @@ use std::path::Path;
 use alloy::primitives::{Address, B256, U256};
 use anyhow::Context;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond::CapacityBond;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
 use crate::commands::deposit::tx_hex;
@@ -33,8 +33,8 @@ use crate::commands::rotate_key::confirm_or_bail;
 /// Entry point for `decdn node deregister`.
 pub async fn run(args: &cli::DeregisterArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let (session, ()) = chain_ctx::operator_session(&args.chain, global_config, |_| Ok(())).await?;
-    let (operator, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
-    let registry = session.capacity_bond();
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
+    let registry = session.operator_registry();
 
     let mut plan = build_plan(&registry, operator, registry_addr).await?;
 
@@ -117,7 +117,7 @@ pub(crate) struct Plan {
 
 /// Read the operator's registry state.
 async fn build_plan<P: alloy::providers::Provider + Clone>(
-    registry: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
     registry_addr: Address,
 ) -> anyhow::Result<Plan> {

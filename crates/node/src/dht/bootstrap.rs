@@ -8,9 +8,9 @@
 //!     standard Kademlia self-lookup populates k-buckets with peers
 //!     close to the local id.
 //!
-//! Step 1 here reads from a [`StakerSet`]. The daemon supplies the
-//! chain-backed [`ChainStakerSet`](crate::dht::chain_staker_set::ChainStakerSet),
-//! projected from `CapacityBond`; `ConfigStakerSet` is the in-memory
+//! Step 1 here reads from a [`ParticipatingSet`]. The daemon supplies the
+//! chain-backed [`ChainParticipatingSet`](crate::dht::chain_participating_set::ChainParticipatingSet),
+//! projected from `OperatorRegistry`; `ConfigParticipatingSet` is the in-memory
 //! implementation of the same trait that tests seed directly.
 //!
 //! Step 2 runs in parallel against up to a small fan-out of the seed
@@ -30,11 +30,11 @@ use rand::seq::SliceRandom;
 
 use crate::dht::chain_projection::with_lock;
 use crate::dht::client;
+use crate::dht::participating_set::ParticipatingSet;
 use crate::dht::routing::{NodeId, RoutingTable};
-use crate::dht::staker_set::StakerSet;
 
 /// Cap on the number of seed peers we probe in parallel during the
-/// initial self-lookup. The full staker set may be hundreds of nodes;
+/// initial self-lookup. The full participating set may be hundreds of nodes;
 /// fanning out to all of them at boot would generate a synchronised
 /// connection storm against the responding subset. The first few
 /// successful responses are enough to seed the k-buckets — iterative
@@ -46,7 +46,7 @@ pub const BOOTSTRAP_FANOUT: usize = 8;
 /// Summary of a bootstrap run, returned for logs + tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootstrapOutcome {
-    /// Number of distinct seed `NodeId`s the staker set provided.
+    /// Number of distinct seed `NodeId`s the participating set provided.
     pub seeds_seen: usize,
     /// Number of seeds inserted into the routing table.
     pub seeds_inserted: usize,
@@ -63,7 +63,7 @@ pub struct BootstrapOutcome {
 /// summary so the runtime can log a single high-signal startup line.
 ///
 /// Bootstrap is *best-effort* — a node that fails every seed connection
-/// still has a populated routing table from the staker-set seed step.
+/// still has a populated routing table from the participating-set seed step.
 /// The runtime SHOULD NOT abort startup on bootstrap failure.
 //
 // Linear "seed → fanout → join" sequence; splitting would scatter the
@@ -74,10 +74,10 @@ pub async fn bootstrap(
     conns: &Connections,
     self_id: PublicKey,
     routing: &Arc<Mutex<RoutingTable>>,
-    staker_set: &Arc<dyn StakerSet>,
+    participating_set: &Arc<dyn ParticipatingSet>,
 ) -> BootstrapOutcome {
     let self_node_id = NodeId::from_bytes(*self_id.as_bytes());
-    let seeds = staker_set.active_nodes();
+    let seeds = participating_set.active_nodes();
     let mut outcome = BootstrapOutcome {
         seeds_seen: seeds.len(),
         seeds_inserted: 0,
@@ -88,7 +88,7 @@ pub async fn bootstrap(
 
     // Step 1: seed the routing table directly. This is the part that
     // works even when every seed is unreachable: the table now knows
-    // *who* the network's active stakers are, even if it can't talk to
+    // *who* the network's participating operators are, even if it can't talk to
     // them yet. Per ADR 022 §Bootstrap "no separate bootstrap window
     // during which content discovery is unavailable" — inbound DHT
     // traffic (probes, FindNode queries from other nodes) immediately
@@ -101,7 +101,7 @@ pub async fn bootstrap(
                 // but skip it here so the seeds_inserted count is honest.
                 continue;
             }
-            if table.insert_active(peer, staker_set.as_ref(), Instant::now()) {
+            if table.insert_active(peer, participating_set.as_ref(), Instant::now()) {
                 inserted += 1;
             }
         }
@@ -109,10 +109,10 @@ pub async fn bootstrap(
     });
 
     // Step 2: parallel self-lookup against a fan-out of the seed set.
-    // The `StakerSet` trait contract (line 30 of staker_set.rs) says:
+    // The `ParticipatingSet` trait contract (line 30 of participating_set.rs) says:
     // "Order is unspecified; the caller MUST randomize before any
     // selection step that an attacker could influence (e.g. bootstrap
-    // target picking)." A future chain-backed `StakerSet` may return
+    // target picking)." A future chain-backed `ParticipatingSet` may return
     // entries in on-chain insertion order, which an attacker who
     // submits transactions can influence — so we shuffle here to keep
     // the picks unpredictable from outside the node.
@@ -128,13 +128,13 @@ pub async fn bootstrap(
             let target_pk = match PublicKey::from_bytes(target_id.as_bytes()) {
                 Ok(k) => k,
                 Err(e) => {
-                    // A staker-set entry that doesn't decode as an
+                    // A participating-set entry that doesn't decode as an
                     // Ed25519 public key is operator config rot; log
                     // and skip rather than aborting bootstrap.
                     tracing::warn!(
                         peer = %target_id,
                         error = %e,
-                        "dht bootstrap: staker_set entry is not a valid Ed25519 public key"
+                        "dht bootstrap: participating_set entry is not a valid Ed25519 public key"
                     );
                     return (target_id, Err(anyhow::anyhow!("invalid pubkey: {e}")));
                 }
@@ -149,12 +149,12 @@ pub async fn bootstrap(
         match handle.await {
             Ok((_, Ok(resp))) => {
                 outcome.find_node_ok += 1;
-                // Insert every bonded peer the responder named — these are
+                // Insert every participating peer the responder named — these are
                 // the seed's K-closest to self.node_id, exactly what
                 // we want in our k-buckets. Response-learned ids inserted
                 // as probe candidates by design (not authenticated peers);
                 // the `AuthenticatedNodeId` boundary covers the handler's
-                // recency refresh, not this discovery path. An unbonded id is
+                // recency refresh, not this discovery path. A lapsed id is
                 // refused: the responder names whatever it likes.
                 let now = Instant::now();
                 outcome.closer_peers_inserted += with_lock(routing, "dht routing table", |table| {
@@ -163,7 +163,7 @@ pub async fn bootstrap(
                         if peer == self_node_id {
                             continue;
                         }
-                        if table.insert_active(peer, staker_set.as_ref(), now) {
+                        if table.insert_active(peer, participating_set.as_ref(), now) {
                             inserted += 1;
                         }
                     }

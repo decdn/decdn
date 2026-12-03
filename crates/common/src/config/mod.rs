@@ -212,6 +212,10 @@ pub const DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC: u64 = 10_000_000;
 /// Precise sizing per ADR 003 is governance/ops policy, not a build-time
 /// constant.
 pub const DEFAULT_POOL_MIN_REMAINING_DEPOSIT_MICRO_USDC: u64 = 1_000_000;
+/// Default `blockchain.deposit_warn_epochs`: the node warns when its
+/// operator's deposit pays fewer than 4 epochs (four weeks) at the current
+/// rate and capacity.
+pub const DEFAULT_DEPOSIT_WARN_EPOCHS: u64 = 4;
 /// Default size of each dispatch pool (work and idle).
 const DEFAULT_MAX_CONCURRENT_HANDLERS: u32 = 256;
 /// Egress ceiling off unless the operator sets one.
@@ -365,7 +369,7 @@ pub const DEFAULT_SERVE_ECONOMICS_WARMING_BUDGET: u64 = 5_000_000;
 /// ≤ $5/day/source. Base units/sec ≈ `5_000_000 / 86_400`.
 pub const DEFAULT_SERVE_ECONOMICS_WARMING_REFILL: u64 = 58;
 
-/// Default EIP-712 `chainId` for the `CapacityBond` signing domain (ADR 005
+/// Default EIP-712 `chainId` for the `OperatorRegistry` signing domain (ADR 005
 /// § Signer binding).
 /// Arbitrum Sepolia — the initial network target; matches the chain id bound
 /// on the runtime `PrivateKeySigner` (`decdn_incentive::eth_identity`). To
@@ -468,7 +472,7 @@ pub const DEFAULT_VOUCHER_COMMIT_INTERVAL_MS: u64 = 5_000;
 ///
 /// Returns an error if:
 /// - The config file exists but cannot be read or parsed.
-/// - A required field (`rpc_url`, `capacity_bond_address`, a
+/// - A required field (`rpc_url`, `operator_registry_address`, a
 ///   `[[blockchain.payment_chains]]` entry) is not provided by any source.
 /// - The home directory cannot be determined for default paths.
 pub fn resolve_config(
@@ -1362,34 +1366,34 @@ fn resolve_blockchain_into(
         );
     }
 
-    let capacity_bond_address = resolve_contract_address(
-        "blockchain.capacity_bond_address",
-        "capacity_bond_address",
-        "missing required option: --capacity-bond-address \
-         (or blockchain.capacity_bond_address in config file)",
-        cli.capacity_bond_address
+    let operator_registry_address = resolve_contract_address(
+        "blockchain.operator_registry_address",
+        "operator_registry_address",
+        "missing required option: --operator-registry-address \
+         (or blockchain.operator_registry_address in config file)",
+        cli.operator_registry_address
             .clone()
-            .or_else(|| file.and_then(|b| b.capacity_bond_address.clone())),
+            .or_else(|| file.and_then(|b| b.operator_registry_address.clone())),
         bag,
     );
 
     // The all-zero address checksum-validates cleanly but is never a real
-    // deployment; staking against a codeless address surfaces only as an
+    // deployment; registering against a codeless address surfaces only as an
     // opaque on-chain revert, and signing stream responses against it
     // produces `operator_sig`s no verifier accepts (ADR 005 § Signer binding).
     // Reject it here — mirroring `content_blacklist_address` below — so `decdn config check` catches it
     // and the daemon's runtime guard (#1219) is uniform defense-in-depth rather
     // than the sole check. Skipped when the value is an empty placeholder: the
     // missing/parse problem is already recorded.
-    if !capacity_bond_address.is_empty() {
+    if !operator_registry_address.is_empty() {
         bag.check(
-            capacity_bond_address
+            operator_registry_address
                 .trim_start_matches("0x")
                 .bytes()
                 .any(|b| b != b'0'),
-            "blockchain.capacity_bond_address",
-            "blockchain.capacity_bond_address must not be the zero address — \
-             set it to the deployed CapacityBond contract",
+            "blockchain.operator_registry_address",
+            "blockchain.operator_registry_address must not be the zero address — \
+             set it to the deployed OperatorRegistry contract",
         );
     }
 
@@ -1456,7 +1460,7 @@ fn resolve_blockchain_into(
     // The zero address is a fail-open trap for compliance (unlike the opt-in
     // origin-directory addresses): a node pointed at a codeless address would
     // follow no notice list while the operator believes compliance is active.
-    // Reject it explicitly, mirroring `capacity_bond_address`.
+    // Reject it explicitly, mirroring `operator_registry_address`.
     if !content_blacklist_address.is_empty() {
         bag.check(
             content_blacklist_address
@@ -1503,10 +1507,10 @@ fn resolve_blockchain_into(
         .chain_id
         .or_else(|| file.and_then(|b| b.chain_id))
         .unwrap_or(DEFAULT_CHAIN_ID);
-    // `chain_id` is bound into every `CapacityBond` EIP-712 domain separator
+    // `chain_id` is bound into every `OperatorRegistry` EIP-712 domain separator
     // (and the runtime signer). Chain id 0 is not a real network; signing
     // against it produces `operator_sig`s no verifier accepts — the same
-    // silently-broken-but-running failure mode the zero-`capacity_bond_address`
+    // silently-broken-but-running failure mode the zero-`operator_registry_address`
     // check above prevents.
     bag.check_with(chain_id != 0, "blockchain.chain_id", || {
         format!(
@@ -1635,6 +1639,10 @@ fn resolve_blockchain_into(
     let pool_min_remaining_deposit_micro_usdc = file
         .and_then(|b| b.pool_min_remaining_deposit_micro_usdc)
         .unwrap_or(DEFAULT_POOL_MIN_REMAINING_DEPOSIT_MICRO_USDC);
+    // `0` is legal: it turns the low-deposit warning off.
+    let deposit_warn_epochs = file
+        .and_then(|b| b.deposit_warn_epochs)
+        .unwrap_or(DEFAULT_DEPOSIT_WARN_EPOCHS);
 
     // CLI/env only — no TOML field. `expand_tilde` for parity with the
     // keystore path itself. Existence check is intentionally deferred to
@@ -1650,7 +1658,7 @@ fn resolve_blockchain_into(
         keystore_password_file,
         payment_chains,
         cctp_sweep_receiver_address,
-        capacity_bond_address,
+        operator_registry_address,
         origin_assignment_address,
         publisher_registry_address,
         content_blacklist_address,
@@ -1665,6 +1673,7 @@ fn resolve_blockchain_into(
         buyer_working_deposit_micro_usdc,
         buyer_max_approve,
         pool_min_remaining_deposit_micro_usdc,
+        deposit_warn_epochs,
     }
 }
 
@@ -3345,8 +3354,8 @@ fn expand_env(cfg: &mut FileConfig) -> anyhow::Result<()> {
         )?;
         expand_str(&mut b.cctp_iris_url, "blockchain.cctp_iris_url")?;
         expand_str(
-            &mut b.capacity_bond_address,
-            "blockchain.capacity_bond_address",
+            &mut b.operator_registry_address,
+            "blockchain.operator_registry_address",
         )?;
         expand_str(
             &mut b.origin_assignment_address,

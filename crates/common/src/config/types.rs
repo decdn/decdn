@@ -169,7 +169,7 @@ pub struct DiscoveryPeer {
 /// Blockchain section of the config file.
 ///
 /// The section's own fields name the **governance chain**: the chain that runs
-/// `CapacityBond`, `ContentBlacklist` and the other protocol contracts, whose
+/// `OperatorRegistry`, `ContentBlacklist` and the other protocol contracts, whose
 /// chain id binds every stream, attestation, bind-node and pointer
 /// signature. Payments run on one or more **payment
 /// chains**, each a `[[blockchain.payment_chains]]` entry naming its own RPC
@@ -194,11 +194,11 @@ pub struct BlockchainConfig {
     /// `https://iris-api.circle.com`. Optional; read only by the CLI command
     /// that submits attested sweeps, which defaults to the known target's.
     pub cctp_iris_url: Option<String>,
-    /// `CapacityBond` contract address. Also the EIP-712 `verifyingContract`
+    /// `OperatorRegistry` contract address. Also the EIP-712 `verifyingContract`
     /// for `StreamResponse` `operator_sig` signatures and origin attestations
     /// (ADR 005 § Signer binding). Required: a wrong address silently produces
     /// signatures no verifier accepts.
-    pub capacity_bond_address: Option<String>,
+    pub operator_registry_address: Option<String>,
     /// `OriginAssignment` contract address. Optional: when set, the node runs the
     /// chain-backed origin directory for node-to-node routing, resolving a
     /// request's namespace to its seated origins (`getOrigins`, ADR 022) for
@@ -310,6 +310,11 @@ pub struct BlockchainConfig {
     /// scale; sizing this precisely per ADR 003 is governance/ops policy, not a
     /// build-time constant.
     pub pool_min_remaining_deposit_micro_usdc: Option<u64>,
+    /// The node warns when its operator's `OperatorRegistry` deposit pays
+    /// fewer than this many 7-day epochs at the current rate and capacity.
+    /// Absent => [`super::DEFAULT_DEPOSIT_WARN_EPOCHS`] (4). `0` turns the
+    /// low-deposit warning off.
+    pub deposit_warn_epochs: Option<u64>,
 }
 
 /// One `[[blockchain.payment_chains]]` entry: a payment chain and the

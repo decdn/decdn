@@ -18,9 +18,9 @@
 //! | Spend delegation | [`capability`] (the signed capability), [`capability_grant`] (its transferable `dcap1:` form) |
 //! | Lane state | [`lane`] (the seller's per-lane watermark), [`store`] (persistence traits and in-memory stores, the settlement ledger among them), [`earnings`] (sums over the ledger for `decdn node earnings`), [`deployment`] (which `PaymentPool` a state belongs to) |
 //! | Buyer bookkeeping | [`buyer_pool`] (the buyer's pools and lanes), `buyer_pool_table` and `buyer_pool_redb` (an on-disk `redb` store, behind the `buyer-store-core` and `redb` features) |
-//! | Response signatures | [`stream_sig`] (the `operator_sig` on stream responses), [`origin_attestation`] (origin attestations), [`bind_sig`] (client bindings and the shared `CapacityBond` domain), [`sig_canon`] (canonical `s`) |
+//! | Response signatures | [`stream_sig`] (the `operator_sig` on stream responses), [`origin_attestation`] (origin attestations), [`bind_sig`] (client bindings and the shared `OperatorRegistry` domain), [`sig_canon`] (canonical `s`) |
 //! | Keys | [`eth_identity`] (Web3 Secret Storage keystores and the `PrivateKeySigner` they load) |
-//! | Contract bindings | [`payment_pool`] (`PaymentPool`, `FeeRouter`, `CctpSweepReceiver`),[`capacity_bond`], [`node_register`], [`erc20`], [`origin_assignment`], [`publisher_registry`], [`content_blacklist`] |
+//! | Contract bindings | [`payment_pool`] (`PaymentPool`, `FeeRouter`, `CctpSweepReceiver`),[`operator_registry`], [`node_register`], [`erc20`], [`origin_assignment`], [`publisher_registry`], [`content_blacklist`] |
 //! | Transactions | [`tx`] (send, await the receipt, fail on a revert), [`pool_open_error`] (`PaymentPool` revert decoding), [`log_scan`] (bounded `eth_getLogs` windows that learn a provider's range cap) |
 //!
 //! # Sign and verify a voucher
@@ -75,7 +75,6 @@ pub mod buyer_pool_redb;
 pub mod buyer_pool_table;
 pub mod capability;
 pub mod capability_grant;
-pub mod capacity_bond;
 pub mod chain;
 pub mod client_bridge;
 pub mod content_blacklist;
@@ -84,6 +83,7 @@ pub mod eth_identity;
 pub mod lane;
 pub mod lane_signer;
 pub mod node_register;
+pub mod operator_registry;
 pub mod origin_assignment;
 pub mod origin_attestation;
 pub mod payment_pool;
@@ -100,8 +100,8 @@ pub mod tx;
 pub mod voucher;
 
 pub use bind_sig::{
-    BindError, CAPACITY_BOND_DOMAIN_NAME, CAPACITY_BOND_DOMAIN_VERSION, binding_signing_hash,
-    capacity_bond_domain, verify_binding,
+    BindError, OPERATOR_REGISTRY_DOMAIN_NAME, OPERATOR_REGISTRY_DOMAIN_VERSION,
+    binding_signing_hash, operator_registry_domain, verify_binding,
 };
 pub use buyer_pool::{
     AdvanceOutcome, BuyerLaneProgress, BuyerLoad, BuyerPoolState, BuyerPoolStore,

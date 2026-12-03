@@ -2,7 +2,7 @@
 //! Discovery), mirrored into an iroh [`MemoryLookup`] that the runtime registers
 //! on the node's endpoint.
 //!
-//! The `CapacityBond` registry refresh keeps this directory in step with each
+//! The `OperatorRegistry` refresh keeps this directory in step with each
 //! node's on-chain `multiaddrs`. With its lookup on the endpoint, every
 //! `EndpointAddr::new(node_id)` dial (DHT RPCs, upstream discovery opens and pulls,
 //! waiver requests) resolves the registry addresses at once, alongside the
@@ -27,7 +27,7 @@ use crate::dht::routing::NodeId;
 
 /// Provenance tag on every address this directory hands iroh, so a connection's
 /// path source reads as the registry in iroh's own diagnostics.
-const PROVENANCE: &str = "capacity_bond_registry";
+const PROVENANCE: &str = "operator_registry";
 
 /// Lock label for [`with_read`] / [`with_write`] poison recovery logs.
 const LABEL: &str = "chain dial-address directory";

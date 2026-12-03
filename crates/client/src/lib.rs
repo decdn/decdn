@@ -181,7 +181,7 @@ pub(crate) mod coverage_plan;
 /// the capability runs low, and the funding signal that says when.
 pub mod credential;
 /// Client-side node discovery (#936): read + select the active node set from
-/// `CapacityBond.getRegisteredNodes`, then rank the blob-holders a discovery
+/// `OperatorRegistry.getRegisteredNodes`, then rank the blob-holders a discovery
 /// open finds.
 pub mod discovery;
 /// The `Downloader` consumption face (#1848): fetch a set of content-addressed
@@ -573,7 +573,7 @@ impl PoolContext {
     /// Bind `endpoint` to this context's signer, so a node that misses the blob
     /// in its cache may pull it from its origin for this buyer. Without a
     /// binding, such a node refuses the open as `NotFound`. `bind_domain` is
-    /// `decdn_incentive::capacity_bond_domain(chain_id, capacity_bond)`.
+    /// `decdn_incentive::operator_registry_domain(chain_id, operator_registry)`.
     ///
     /// # Errors
     ///
@@ -615,7 +615,7 @@ impl PoolContext {
 ///
 /// `own_node_id` MUST be the requester's own endpoint `NodeId` — what the peer
 /// authenticates as `conn.remote_id()` — NOT the target node's. `bind_domain` is
-/// `decdn_incentive::capacity_bond_domain(chain_id, capacity_bond)`.
+/// `decdn_incentive::operator_registry_domain(chain_id, operator_registry)`.
 ///
 /// # Errors
 ///

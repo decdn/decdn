@@ -21,6 +21,25 @@ export function formatUsdc(micro: number): string {
   return `${whole.toLocaleString("en-US")}.${fraction}`;
 }
 
+const TOKEN_UNIT = 10n ** 18n;
+
+/**
+ * A TOKEN amount in base units (a decimal string, 18 decimals) as whole
+ * TOKEN, grouped, with at most four decimals and none that are zero:
+ * `1,300.25`, `0.0001`. A non-zero amount below that shows as `<0.0001`.
+ */
+export function formatToken(base: string): string {
+  const units = BigInt(base);
+  const whole = units / TOKEN_UNIT;
+  const fraction = String(units % TOKEN_UNIT)
+    .padStart(18, "0")
+    .slice(0, 4)
+    .replace(/0+$/, "");
+  if (whole === 0n && fraction === "" && units !== 0n) return "<0.0001";
+  const grouped = whole.toLocaleString("en-US");
+  return fraction === "" ? grouped : `${grouped}.${fraction}`;
+}
+
 /** Seconds as their two largest units: `45s`, `3m 12s`, `2h 05m`, `3d 4h`. */
 export function formatDuration(secs: number): string {
   const s = Math.max(0, Math.floor(secs));

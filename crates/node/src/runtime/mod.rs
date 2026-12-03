@@ -35,7 +35,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::admin;
-use crate::dht::{DhtRateLimiter, RecordStore, RecordStoreConfig, StakerSet};
+use crate::dht::{DhtRateLimiter, ParticipatingSet, RecordStore, RecordStoreConfig};
 use crate::dispatch::ConnectionLimiter;
 use crate::handlers::client::{ClientHandler, ClientProtocol, MAX_CLIENT_STREAMS};
 use crate::handlers::dht::DhtHandler;
@@ -850,10 +850,10 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     receipt_poll_interval: Duration,
     stream_domain: alloy::dyn_abi::Eip712Domain,
     bind_domain: alloy::dyn_abi::Eip712Domain,
-    staker_set: Arc<dyn StakerSet>,
+    participating_set: Arc<dyn ParticipatingSet>,
     /// Stops the governance chain's refresh loops: registry, origin seats and
     /// blacklist. Cancelled once, late in shutdown (after
-    /// `router.shutdown`), because the registry's staker set gates DHT
+    /// `router.shutdown`), because the registry's participating set gates DHT
     /// admission through drain.
     chain_sync_stop: CancellationToken,
     /// The refresh loop tasks.
@@ -869,7 +869,7 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     attestations: Arc<crate::attestations::Attestations>,
     dht_handler: Arc<DhtHandler>,
     dht_routing: Arc<std::sync::Mutex<crate::dht::RoutingTable>>,
-    /// The `CapacityBond` registry's `NodeId → regionHint` projection (ADR 030),
+    /// The `OperatorRegistry`'s `NodeId → regionHint` projection (ADR 030),
     /// threaded to the node-origin pull path for the region-latency penalty.
     registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<crate::dht::NodeId, String>>>,
     client_handler: Arc<ClientHandler>,
@@ -933,7 +933,7 @@ struct SettlementWiring<P: Provider + Clone> {
 }
 
 /// Middle phase of [`run`] (#1253): parse the chain contract addresses and
-/// EIP-712 domains, take the `CapacityBond` registry / origin-seat /
+/// EIP-712 domains, take the `OperatorRegistry` / origin-seat /
 /// blacklist boot snapshots with their refresh loops, and construct the client
 /// and DHT handlers plus the seller-side [`PoolSettlementService`]. Borrows [`Infra`]; the buyer-side
 /// provider/store construction and the background tasks belong to
@@ -945,7 +945,7 @@ async fn build_chain_and_handlers(
     reload_state: &RuntimeReloadState,
     infra: &Infra,
 ) -> anyhow::Result<ChainHandlers<impl Provider + Clone + 'static>> {
-    // Chain-backed active-staker set. Bootstrap failure is fatal on a
+    // Chain-backed participating set. Bootstrap failure is fatal on a
     // deterministic fault or once its retries are exhausted (see the boot
     // budget below): an
     // empty set silently rejects every inbound `Store`, and once the
@@ -957,17 +957,17 @@ async fn build_chain_and_handlers(
             cfg.blockchain.rpc_url
         )
     })?;
-    let capacity_bond_addr = parse_nonzero_address(
-        &cfg.blockchain.capacity_bond_address,
-        "blockchain.capacity_bond_address",
+    let operator_registry_addr = parse_nonzero_address(
+        &cfg.blockchain.operator_registry_address,
+        "blockchain.operator_registry_address",
     )?;
-    // The `CapacityBond` EIP-712 domain the stream `operator_sig` and the origin
+    // The `OperatorRegistry` EIP-712 domain the stream `operator_sig` and the origin
     // attestations sign under (ADR 005 § Signer binding). Parsed through the
     // shared zero-address guard (#1219); `resolve_blockchain` already rejects
-    // a zero or malformed `capacity_bond_address` at config load, so here the
+    // a zero or malformed `operator_registry_address` at config load, so here the
     // guard is defense-in-depth rather than the sole check.
     let stream_domain =
-        decdn_incentive::capacity_bond_domain(cfg.blockchain.chain_id, capacity_bond_addr);
+        decdn_incentive::operator_registry_domain(cfg.blockchain.chain_id, operator_registry_addr);
     // Mandatory for paid delivery. Config resolution rejects absence; this
     // runtime guard preserves fail-closed behavior for directly constructed
     // `ResolvedConfig` values as well.
@@ -978,7 +978,7 @@ async fn build_chain_and_handlers(
             .context("missing mandatory blockchain.content_blacklist_address")?,
         "blockchain.content_blacklist_address",
     )?;
-    // Governance-chain providers: the bond, blacklist, registry and
+    // Governance-chain providers: the operator-registry, blacklist and
     // origin-seat reads. Every pool read and transaction uses its own payment
     // chain's providers ([`PoolInfra::providers`]).
     let providers = ProviderFactory::new(
@@ -992,7 +992,7 @@ async fn build_chain_and_handlers(
     // Every governance-chain snapshot reads by `eth_call` on its own refresh
     // loop; one token stops them all late in shutdown.
     let chain_sync_stop = CancellationToken::new();
-    let mut chain_sync_tasks: Vec<crate::dht::capacity_bond_registry::RefreshTask> = Vec::new();
+    let mut chain_sync_tasks: Vec<crate::dht::operator_registry::RefreshTask> = Vec::new();
 
     // One boot deadline for the four fail-closed chain bootstraps below (three
     // when no `origin_assignment_address` is set) — the registry, origin-seat
@@ -1005,25 +1005,49 @@ async fn build_chain_and_handlers(
     // waits on the blacklist enumeration and enforcement.
     let boot = BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, Arc::clone(&infra.node_metrics));
 
-    // One CapacityBond snapshot feeding every registry projection (#1110). The
+    // The seated-origin set every DHT record's attestation is checked against
+    // (ADR 022 § Origin Attestation). The `OriginAssignment` snapshot below
+    // fills it at boot and keeps it current. Without that address it stays
+    // empty, and no record is valid here: the check fails closed. The
+    // registry's own-operator check reads it too: a seated origin has no run
+    // by design.
+    let seated_origins = Arc::new(crate::dht::SeatedOriginSet::new());
+
+    // One OperatorRegistry snapshot feeding every registry projection (#1110). The
     // bindings half is built only when pull-through is on; it derives from page
-    // data already read here, so it has no RPC that can fail on its own.
-    let registry = crate::dht::capacity_bond_registry::bootstrap(
+    // data already read here, so it has no RPC that can fail on its own. Each
+    // read also checks this node's own operator deposit.
+    let registry = crate::dht::operator_registry::bootstrap(
         providers.read_only(receipt_poll_interval),
-        capacity_bond_addr,
+        operator_registry_addr,
         cfg.cache.node_to_node_pull_through_enabled,
+        Some(crate::dht::operator_registry::OwnOperator {
+            address: infra.eth_signer.address(),
+            warn_epochs: cfg.blockchain.deposit_warn_epochs,
+            seats: Arc::clone(&seated_origins) as Arc<dyn crate::dht::SeatedOrigins>,
+        }),
         Arc::clone(&infra.node_metrics),
         &boot,
         chain_sync_stop.clone(),
     )
     .await
-    .with_context(|| format!("CapacityBond registry bootstrap at {capacity_bond_addr}"))?;
-    let staker_set: Arc<dyn StakerSet> = registry.staker_set;
+    .with_context(|| format!("OperatorRegistry bootstrap at {operator_registry_addr}"))?;
+    let participating_set: Arc<dyn ParticipatingSet> = registry.participating_set;
     let registry_regions = Arc::clone(&registry.regions);
     // The shared `operator address → NodeId` reverse projection (#1110), kept
     // current by the same registry snapshot. The `ChainOriginDirectory` resolves
     // against it directly.
     let operator_to_node = Arc::clone(&registry.operator_to_node);
+    // The registered set the origin directory and the attestation check share:
+    // every registered operator, origins included (they register with no
+    // deposit and never participate). A seated operator with no binding pulls
+    // an early registry re-read.
+    let registered_operators =
+        crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node))
+            .with_refresh(
+                registry.unknown_operator.clone(),
+                Arc::clone(&registry.installs),
+            );
     // Registry multiaddrs as an endpoint address lookup (ADR 001 § Node
     // Discovery): every bare-`NodeId` dial resolves the node's registry
     // addresses alongside its pkarr record, so a peer stays directly dialable
@@ -1040,13 +1064,13 @@ async fn build_chain_and_handlers(
         &cfg.network,
         &registry.dial_addrs.get(&own_id).unwrap_or_default(),
     );
-    // The registry refresh MUST stay live through drain (its staker set gates
+    // The registry refresh MUST stay live through drain (its participating set gates
     // DHT admission), which forces the shared stop to the LATE point in
     // shutdown.
     chain_sync_tasks.push(registry.refresh);
 
-    // NodeId → bonded operator address resolver for node-to-node pulls (#831),
-    // produced by the same CapacityBond bootstrap as the staker set above and
+    // NodeId → registered operator address resolver for node-to-node pulls (#831),
+    // produced by the same OperatorRegistry bootstrap as the participating set above and
     // `Some` exactly when pull-through is enabled. Held to provision the
     // `NodeOrigin` below.
     let node_address_resolver: Option<Arc<dyn crate::dht::NodeAddressResolver>> =
@@ -1094,20 +1118,15 @@ async fn build_chain_and_handlers(
     let record_store = Arc::new(std::sync::Mutex::new(RecordStore::new(
         RecordStoreConfig::default(),
     )));
-    // The seated-origin set every DHT record's attestation is checked against
-    // (ADR 022 § Origin Attestation). The `OriginAssignment` snapshot fills it
-    // at boot and keeps it current. Without that address it stays empty, and no
-    // record is valid here: the check fails closed.
-    let seated_origins = Arc::new(crate::dht::SeatedOriginSet::new());
     // Origin directory for the node-origin FIND_VALUE reads — the last-resort
     // fallback when the DHT returns no providers, and the supplement when a ranged
     // pull's discovered holders do not span the blob (ADR 022 §FIND_VALUE Flow; #912,
     // #2195) — and for the reactive pull-through gate. With an OriginAssignment
     // address it is the `ChainOriginDirectory`, resolving namespace → seated
-    // operators (from the seat snapshot) → active NodeId, against the
-    // already-bootstrapped `staker_set` and `operator_to_node` reverse
-    // projection. Without that address it is an `EmptyOriginDirectory`: the
-    // FIND_VALUE fallback resolves nothing.
+    // operators (from the seat snapshot) → registered NodeId, against the
+    // already-bootstrapped `operator_to_node` reverse projection. Without that
+    // address it is an `EmptyOriginDirectory`: the FIND_VALUE fallback
+    // resolves nothing.
     let origin_directory: Arc<dyn crate::dht::origin::OriginDirectory> =
         if let Some(origin_addr) = cfg.blockchain.origin_assignment_address.as_deref() {
             let origin_assignment_addr =
@@ -1125,8 +1144,7 @@ async fn build_chain_and_handlers(
             chain_sync_tasks.push(seat_refresh);
             Arc::new(crate::dht::ChainOriginDirectory::new(
                 Arc::clone(&seated_origins) as Arc<dyn crate::dht::SeatedOrigins>,
-                Arc::clone(&operator_to_node),
-                Arc::clone(&staker_set),
+                registered_operators.clone(),
             ))
         } else {
             tracing::warn!(
@@ -1137,10 +1155,7 @@ async fn build_chain_and_handlers(
         };
     let attestation_verifier = crate::dht::AttestationVerifier::new(
         Arc::clone(&seated_origins) as Arc<dyn crate::dht::SeatedOrigins>,
-        crate::dht::attestation::RegisteredOperators::new(
-            Arc::clone(&operator_to_node),
-            Arc::clone(&staker_set),
-        ),
+        registered_operators,
         stream_domain.clone(),
     );
     let attestations = Arc::new(crate::attestations::Attestations::open(
@@ -1156,7 +1171,7 @@ async fn build_chain_and_handlers(
         Arc::clone(&dht_rate_limiter),
         Arc::clone(&infra.limiter),
         Arc::clone(&infra.node_metrics),
-        Arc::clone(&staker_set),
+        Arc::clone(&participating_set),
         attestation_verifier,
         Arc::clone(&record_store),
     ));
@@ -1220,13 +1235,13 @@ async fn build_chain_and_handlers(
     // the rotation that repairs the binding. See `crate::binding_check`.
     let binding_report = crate::binding_check::check(
         providers.read_only(receipt_poll_interval),
-        capacity_bond_addr,
+        operator_registry_addr,
         infra.eth_signer.address(),
         *infra.secret_key.public().as_bytes(),
     )
     .await;
 
-    // Client bindings sign under the same `CapacityBond` domain.
+    // Client bindings sign under the same `OperatorRegistry` domain.
     let bind_domain = stream_domain.clone();
 
     // Node→node pull-through deps (#831/#856/#821), all gated on
@@ -1407,7 +1422,7 @@ async fn build_chain_and_handlers(
     let client_handler = Arc::new(ClientHandler::new(client_deps)?);
 
     // On-chain seller-settlement service (#327). A wallet-filled provider
-    // (the staker-set provider above is read-only) signs the `redeemMany`
+    // (the participating-set provider above is read-only) signs the `redeemMany`
     // transactions with the same eth keystore signer. The bootstrap
     // self-checks the contract via `usdc()`; the service re-reads every pool
     // with a live lane so the serve path reads pool solvency in-memory, and
@@ -1465,7 +1480,7 @@ async fn build_chain_and_handlers(
         providers.read_only(receipt_poll_interval),
         crate::blacklist_watcher::SyncTarget {
             content_blacklist: content_blacklist_addr,
-            capacity_bond: capacity_bond_addr,
+            operator_registry: operator_registry_addr,
             operator: infra.eth_signer.address(),
             extra_regions: cfg.content.regions.clone(),
         },
@@ -1489,14 +1504,14 @@ async fn build_chain_and_handlers(
         chain_sync_tasks.into_iter().map(tokio::spawn).collect();
 
     // Bootstrap (ADR 022 §Bootstrap): seed the routing table from the
-    // active-staker set + parallel `FindNode(self.node_id)` against a
+    // participating set + parallel `FindNode(self.node_id)` against a
     // fan-out of seeds. Best-effort — failures here log but don't
     // abort startup.
     let bootstrap_outcome = crate::dht::bootstrap::bootstrap(
         &infra.dht_conns,
         infra.secret_key.public(),
         &dht_routing,
-        &staker_set,
+        &participating_set,
     )
     .await;
     tracing::info!(
@@ -1522,7 +1537,7 @@ async fn build_chain_and_handlers(
         receipt_poll_interval,
         stream_domain,
         bind_domain,
-        staker_set,
+        participating_set,
         chain_sync_stop,
         chain_sync_tasks,
         node_address_resolver,
@@ -1858,7 +1873,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         infra.dht_conns.clone(),
         infra.secret_key.public(),
         Arc::clone(&ch.dht_routing),
-        Arc::clone(&ch.staker_set),
+        Arc::clone(&ch.participating_set),
         Arc::clone(&republish_scheduler),
         infra.cache.clone(),
         Arc::clone(&ch.attestations),
@@ -1950,7 +1965,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         infra.dht_conns.clone(),
         infra.secret_key.public(),
         Arc::clone(&ch.dht_routing),
-        Arc::clone(&ch.staker_set),
+        Arc::clone(&ch.participating_set),
         bucket_refresh_stop_rx,
         crate::dht::bucket_refresh::BUCKET_REFRESH_TICK,
         Arc::clone(&bucket_refresh_clock),
@@ -2052,7 +2067,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     let buyer_wallet_for_buyer = Arc::clone(&buyer_wallet);
     let node_origin_self_id = crate::dht::NodeId::from_bytes(*infra.secret_key.public().as_bytes());
     let node_origin_stream_domain = ch.stream_domain.clone();
-    // #1117: the `CapacityBond` bind domain this node signs its node→node client
+    // #1117: the `OperatorRegistry` bind domain this node signs its node→node client
     // identity binding under — reuses the serving-side `bind_domain` constructed
     // once above so an upstream verifies against an identical domain.
     let node_origin_bind_domain = ch.bind_domain.clone();
@@ -2091,7 +2106,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     let dht_routing_c = Arc::clone(&ch.dht_routing);
     let dht_conns_c = infra.dht_conns.clone();
     let pull_conns_c = infra.pull_conns.clone();
-    let staker_set_c = Arc::clone(&ch.staker_set);
+    let participating_set_c = Arc::clone(&ch.participating_set);
     let attestations_c = Arc::clone(&ch.attestations);
     let origin_directory_c = Arc::clone(&ch.origin_directory);
     let local_reputation_c = Arc::clone(&local_reputation);
@@ -2153,7 +2168,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
                     connections: pull_conns_c,
                     dht_connections: dht_conns_c,
                     routing_table: dht_routing_c,
-                    staker_set: staker_set_c,
+                    participating_set: participating_set_c,
                     attestations: attestations_c,
                     // FIND_VALUE directory reads: the last-resort fallback when
                     // the DHT returns no providers, and the supplement when a
@@ -2243,7 +2258,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // are clones of state the DHT tasks already share — read-only here.
         .with_dht(admin::DhtStatusHandles {
             routing: Arc::clone(&ch.dht_routing),
-            staker_set: Arc::clone(&ch.staker_set),
+            participating_set: Arc::clone(&ch.participating_set),
             record_store: Arc::clone(&ch.record_store),
             republish: Arc::clone(&republish_scheduler),
             refresh_clock: Arc::clone(&bucket_refresh_clock),
@@ -2299,7 +2314,7 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // gate reads, so `decdn node health` cannot report a node as servable
         // while `serve_stream` is refusing it — and an operator who has just run
         // `decdn setup` sees `registry_active` flip without a restart.
-        .with_staker_set(Arc::clone(&ch.staker_set));
+        .with_participating_set(Arc::clone(&ch.participating_set));
         tasks.spawn(async move {
             if let Err(err) = admin::serve(listener, state, rx).await {
                 tracing::error!(error = %err, "admin server exited with error");
@@ -2508,7 +2523,7 @@ struct ShutdownHandles<P: Provider + Clone + 'static> {
     rpc_watchdog: Option<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
     /// Stops the governance-chain refresh loops (registry, origin seats,
     /// blacklist). Cancelled once, late (after `router.shutdown`), because the
-    /// registry's staker set gates DHT admission through drain — see the cancel
+    /// registry's participating set gates DHT admission through drain — see the cancel
     /// site in [`shutdown`].
     chain_sync_stop: CancellationToken,
     /// The refresh loop tasks, awaited after [`Self::chain_sync_stop`] fires.
@@ -2694,7 +2709,7 @@ async fn shutdown<P: Provider + Clone + 'static>(
     // then closes the endpoint. Bounded, so every step below still runs.
     close_router(&router, SHUTDOWN_DEADLINE).await;
     // The governance-chain refresh loops stop here, once, after
-    // `router.shutdown` deliberately: the registry's cached active-staker set
+    // `router.shutdown` deliberately: the registry's cached participating set
     // gates DHT `Store` admission, so freezing it before the drain would miss
     // a membership change for exactly the requests still in flight. The loops
     // end at their next await once cancelled.
@@ -3185,7 +3200,7 @@ async fn load_eth_signer(cfg: &ResolvedConfig) -> anyhow::Result<PrivateKeySigne
         .await
         .map_err(|e| anyhow::anyhow!("keystore decrypt task panicked: {e}"))??;
     // Bind the signer to the governance chain id, the chain id of the
-    // `CapacityBond` EIP-712 domain (see the `stream_domain` build). Raw EIP-712
+    // `OperatorRegistry` EIP-712 domain (see the `stream_domain` build). Raw EIP-712
     // `sign_hash_sync` does not consult the bound chain id. Every wallet
     // provider rebinds its clone to its own chain's id
     // (`ProviderFactory::wallet`), so a payment-chain transaction is signed
@@ -3775,7 +3790,7 @@ const DEPLOYMENT_PREFLIGHT_BUDGET: Duration = Duration::from_mins(1);
 /// configured address must have code, and that code must answer
 /// `PaymentPool.operatorBps()` and `PaymentPool.sweepDomain()` — a
 /// code-presence check alone would pass a sibling contract pasted from a
-/// deploy manifest (`CapacityBond`, `FeeRouter`, `CctpSweepReceiver`, the USDC
+/// deploy manifest (`OperatorRegistry`, `FeeRouter`, `CctpSweepReceiver`, the USDC
 /// token), and that is the likeliest wrong-address typo. The two views are the
 /// probe because only a `PaymentPool` declares them. The
 /// `deployment_preflight_guard` e2e boots against every contract in the deploy

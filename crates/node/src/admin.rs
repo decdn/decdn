@@ -40,7 +40,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::admin::pool_owners::PoolOwners;
 use crate::binding_check::BindingReport;
-use crate::dht::{RecordStore, RepublishScheduler, RoutingTable, StakerSet};
+use crate::dht::{ParticipatingSet, RecordStore, RepublishScheduler, RoutingTable};
 use crate::metrics::Metrics;
 use crate::payment_settlement::{RedeemSchedule, capability_expired, unix_now};
 
@@ -142,12 +142,12 @@ pub struct AdminState {
     /// spuriously credit its old source. `None` (unit tests that don't wire
     /// it) means the evict handler simply skips the forget.
     warming: Option<Arc<crate::warming_allowance::WarmingAllowance>>,
-    /// Live on-chain active-staker set, attached via
-    /// [`AdminState::with_staker_set`] (#1030). `None` (unit tests, and any
+    /// Live on-chain participating set, attached via
+    /// [`AdminState::with_participating_set`] (#1030). `None` (unit tests, and any
     /// build with no chain wiring) reports `registry_active: false`: an unwired
     /// `AdminState` cannot confirm registration, and the optimistic answer would
     /// tell an operator their node is registered when nothing checked.
-    staker_set: Option<Arc<dyn crate::dht::staker_set::StakerSet>>,
+    participating_set: Option<Arc<dyn crate::dht::participating_set::ParticipatingSet>>,
     /// The operator Ethereum address this node runs under, attached via
     /// [`AdminState::with_operator_address`]. Sampled once at bring-up from the
     /// loaded eth keystore — the same value the node-id binding check derives —
@@ -300,8 +300,8 @@ pub struct DhtStatusHandles {
     /// Kademlia routing table (same handle the DHT handler / bucket-refresh
     /// task mutate). Locked briefly to snapshot bucket fill counts.
     pub routing: Arc<StdMutex<RoutingTable>>,
-    /// Active-staker set (chain-backed in production). Read for its count.
-    pub staker_set: Arc<dyn StakerSet>,
+    /// Participating set (chain-backed in production). Read for its count.
+    pub participating_set: Arc<dyn ParticipatingSet>,
     /// Provider-record store. Locked briefly to read size + capacity.
     pub record_store: Arc<StdMutex<RecordStore>>,
     /// Republish scheduler. Read for its scheduled-record depth.
@@ -315,7 +315,7 @@ pub struct DhtStatusHandles {
 }
 
 // `AdminState` derives `Debug`, so the bundled handles must too. The
-// trait-object `Arc<dyn StakerSet>` carries no `Debug` bound, so hand-roll
+// trait-object `Arc<dyn ParticipatingSet>` carries no `Debug` bound, so hand-roll
 // a terse impl that names the struct without formatting the handles.
 impl std::fmt::Debug for DhtStatusHandles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -452,12 +452,12 @@ impl AdminState {
             earnings: None,
             binding: BindingReport::unknown(),
             warming: None,
-            staker_set: None,
+            participating_set: None,
             operator_address: None,
         }
     }
 
-    /// Whether this node is in the on-chain active-staker set right now
+    /// Whether this node is in the on-chain participating set right now
     /// (#1030), read from the same shared projection that feeds DHT admission
     /// so the two can never disagree.
     ///
@@ -469,7 +469,7 @@ impl AdminState {
     /// registration, and the optimistic answer would claim something nothing
     /// checked.
     fn registry_active(&self) -> bool {
-        self.staker_set.as_ref().is_some_and(|set| {
+        self.participating_set.as_ref().is_some_and(|set| {
             set.is_active(&crate::dht::routing::NodeId::from_bytes(self.node_id))
         })
     }
@@ -485,17 +485,17 @@ impl AdminState {
         self
     }
 
-    /// Attach the live active-staker set so `admin_v1_health` can report
+    /// Attach the live participating set so `admin_v1_health` can report
     /// whether this node is registered on-chain (#1030). The production runtime
     /// calls this once after `new` with the SAME `Arc` DHT admission holds. Not
     /// `const`: unlike [`Self::with_binding`]'s `Copy` report, assigning over an
     /// `Option<Arc<_>>` runs a destructor.
     #[must_use]
-    pub fn with_staker_set(
+    pub fn with_participating_set(
         mut self,
-        staker_set: Arc<dyn crate::dht::staker_set::StakerSet>,
+        participating_set: Arc<dyn crate::dht::participating_set::ParticipatingSet>,
     ) -> Self {
-        self.staker_set = Some(staker_set);
+        self.participating_set = Some(participating_set);
         self
     }
 
@@ -809,11 +809,11 @@ impl AdminRpcServer for AdminRpcImpl {
         // Poison reporting to the operator is *partial* by design. The
         // routing-table and record-store reads above go through
         // `lock_or_rpc_err`, so a poisoned lock there surfaces as
-        // `DHT_POISONED_CODE`. The `staker_set` / `republish` counts below
+        // `DHT_POISONED_CODE`. The `participating_set` / `republish` counts below
         // can't: their `len()` signatures own their own poison policy and
         // return a plain `usize`. `RepublishScheduler::len` degrades a
         // poisoned lock to `0` (so `scheduled_records` under-reports rather
-        // than failing the call); `ChainStakerSet::len` recovers the inner
+        // than failing the call); `ChainParticipatingSet::len` recovers the inner
         // set and warns (true count, no error). We can't change those
         // signatures from here, so these two fields trade poison-visibility
         // for not aborting the whole snapshot — accepted, documented.
@@ -827,7 +827,7 @@ impl AdminRpcServer for AdminRpcImpl {
                 refresh_interval_s: dht.refresh_interval.as_secs(),
                 last_refresh_us: last_refresh,
             },
-            known_stakers: u64::try_from(dht.staker_set.len()).unwrap_or(u64::MAX),
+            known_participants: u64::try_from(dht.participating_set.len()).unwrap_or(u64::MAX),
             record_store: RecordStoreHealth {
                 records: u64::try_from(records).unwrap_or(u64::MAX),
                 capacity: u64::try_from(records_capacity).unwrap_or(u64::MAX),

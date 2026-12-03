@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::super::activity::{PullRecord, Unreadable};
 use super::super::node_top::{Snapshot, SnapshotDelta};
+use super::super::seat::SeatView;
 
 /// The body of `GET /_status`.
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +98,9 @@ pub(super) struct NodeSection {
     pub(super) lanes: Part<LanesResponse>,
     pub(super) earnings: Part<EarningsResponse>,
     pub(super) pools: Part<BuyerPoolsResponse>,
+    /// The operator's seat in the registry, read from the chain the config
+    /// names for the operator the node reports.
+    pub(super) seat: Part<SeatView>,
 }
 
 /// Whether a node answers.
@@ -157,7 +161,7 @@ pub(super) enum Read<T> {
     /// The node answered.
     Ok { value: T },
     /// The node runs without what this read reports: no buyer pool, no
-    /// settlement ledger, no DHT.
+    /// settlement ledger, no DHT, no chain to read the seat from.
     Unconfigured { message: String },
     /// The read failed.
     Error { message: String },

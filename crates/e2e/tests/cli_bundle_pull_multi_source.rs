@@ -3,7 +3,7 @@
 //! TWO nodes pulls that blob fanned out across both, while each small entry in
 //! the same bundle pulls from its one holder.
 //!
-//! Shape: two independently-bonded nodes ("holder A" and "holder B") are each
+//! Shape: two independently registered nodes ("holder A" and "holder B") are each
 //! pre-warmed with the SAME large blob; A additionally holds `small-a.bin` and
 //! the bundle manifest, and B `small-b.bin`. The three-entry bundle is pulled by
 //! its manifest hash with `--jobs 3` and no `--node-id`, so every fetch
@@ -424,7 +424,7 @@ async fn run_pull_until_large_blob_splits(
 /// The `decdn get` argv (after the `get` subcommand) to pull the bundle whose
 /// manifest has hash `manifest` via AUTO-DISCOVERY — deliberately no
 /// `--node-id`/`--addr`/`--provider-address`, since multi-source only ever runs
-/// on the auto-discovered candidate set. `--capacity-bond-address` is what
+/// on the auto-discovered candidate set. `--operator-registry-address` is what
 /// discovery enumerates the active registry from (and the EIP-712
 /// `verifyingContract` the buyer signs its ADR 005 client identity binding
 /// against). Carries an explicit `--max-sources`/`--jobs` so the journey's
@@ -442,8 +442,8 @@ fn bundle_get_argv(
         out_dir.display().to_string(),
         "--jobs".into(),
         "3".into(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),

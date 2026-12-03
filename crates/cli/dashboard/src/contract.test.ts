@@ -31,6 +31,7 @@ import type {
   NodeSection,
   Paid,
   Part,
+  Participation,
   PendingRedeem,
   Payer,
   Pointer,
@@ -43,6 +44,7 @@ import type {
   RecordStoreHealth,
   RepublishHealth,
   RoutingHealth,
+  SeatView,
   Status,
   StatusResponse,
   UnreadableRecord,
@@ -236,6 +238,7 @@ const NODE_BASE = {
   lanes: true,
   earnings: true,
   pools: true,
+  seat: true,
 } as const;
 const NODE: Variants<NodeSection> = {
   waiting: NODE_BASE,
@@ -261,7 +264,7 @@ const HEALTH: Keys<HealthResponse> = {
 const NODE_STATUS: Keys<StatusResponse> = {
   node_id: true,
   routing: true,
-  known_stakers: true,
+  known_participants: true,
   record_store: true,
   republish: true,
   chain_deny_tags: true,
@@ -321,6 +324,28 @@ const EARNINGS: Keys<EarningsResponse> = {
   last_settlement: true,
   pending: true,
   pools: true,
+};
+const SEAT: Keys<SeatView> = {
+  operator: true,
+  registered: true,
+  participation: true,
+  participating: true,
+  lapsed: true,
+  participating_since: true,
+  deposit_base: true,
+  rate_base: true,
+  burn_per_epoch_base: true,
+  epochs_left: true,
+  low_deposit: true,
+  effective_mbps: true,
+  declared_mbps: true,
+  floor_mbps: true,
+};
+const PARTICIPATION: Record<Participation, true> = {
+  unregistered: true,
+  participating: true,
+  joining: true,
+  lapsed: true,
 };
 const PERIOD: Keys<EarningsPeriod> = {
   from_unix: true,
@@ -471,6 +496,10 @@ function expectNode(n: NodeSection) {
       expectShape(pool, BUYER_POOL, "pools.pools[]");
       pool.lanes.forEach((l) => expectShape(l, BUYER_LANE, "pool lanes[]"));
     }
+  });
+  expectPart(n.seat, "node.seat", (s) => {
+    expectShape(s, SEAT, "seat");
+    expect(Object.keys(PARTICIPATION)).toContain(s.participation);
   });
 }
 

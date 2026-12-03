@@ -460,7 +460,10 @@ async fn a_census_opens_each_node_and_cancels_every_stream() -> anyhow::Result<(
             blob: blob.clone(),
             rate: 9,
         },
-        capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond),
+        operator_registry_domain(
+            chain.governance.chain_id,
+            chain.governance.operator_registry,
+        ),
     )
     .await?;
     let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)

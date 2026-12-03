@@ -9,7 +9,7 @@ pay them down, spend-delegation capabilities, and the contract bindings and sign
 that tie them to the chain. Talks to the chain through [`alloy`](https://docs.rs/alloy).
 The `redb` feature adds a persistent buyer-pool store.
 
-deCDN is dual-currency — TOKEN for staking and governance, USDC for payments. Every byte
+deCDN is dual-currency — TOKEN for participation, USDC for payments. Every byte
 transfer is paid, including node-to-node cache-miss pulls.
 
 ## License

@@ -28,7 +28,7 @@ fn config(home: &Path, rpc_url: &str) -> std::path::PathBuf {
     std::fs::write(
         &path,
         format!(
-            "[blockchain]\nrpc_url = \"{rpc_url}\"\nchain_id = 1\ncapacity_bond_address = \
+            "[blockchain]\nrpc_url = \"{rpc_url}\"\nchain_id = 1\noperator_registry_address = \
              \"0x0000000000000000000000000000000000000002\"\n\n\
              [[blockchain.payment_chains]]\nrpc_url = \"{rpc_url}\"\n\
              chain_id = 31337\npayment_pools = \

@@ -2,7 +2,7 @@
 //!
 //! Speculative "warming" buys pull a blob before any client asks for it. The buy
 //! can be wrong: a dud that never gets a second serve. This module bounds the
-//! resulting loss **per upstream source node** (a bonded seller identity), so a
+//! resulting loss **per upstream source node** (a registered seller identity), so a
 //! flood of at-market one-hit blobs from one attacker source can only drain that
 //! source's small allowance, never the operational deposit.
 //!
@@ -61,7 +61,7 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::Metrics;
 use crate::stop_handle::StopHandle;
 
-/// The bonded upstream seller node a speculative warming buy is charged to.
+/// The registered upstream seller node a speculative warming buy is charged to.
 ///
 /// A 32-byte node identity, kept distinct at the type level from a content
 /// [`struct@Hash`] so the serve-vindicated accounting can never transpose the two: the

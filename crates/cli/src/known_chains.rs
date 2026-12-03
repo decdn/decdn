@@ -1,7 +1,7 @@
 //! Registry of deployment targets `decdn config init --chain <name>` can bake in.
 //!
 //! A deployment target is one **governance chain** (the protocol contracts:
-//! `CapacityBond`, `ContentBlacklist`, `CctpSweepReceiver`, …)
+//! `OperatorRegistry`, `ContentBlacklist`, `CctpSweepReceiver`, …)
 //! and one or more **payment chains**, each running a `PaymentPool`. Each
 //! [`KnownChain`] pairs a small hand-written descriptor (name, label, chain
 //! ids, public RPC endpoints) with the deployment manifests embedded at compile
@@ -93,8 +93,8 @@ pub fn by_chain_id(chain_id: u64) -> Option<&'static KnownChain> {
 /// `0x` string exactly as the deploy script recorded it.
 #[derive(Debug)]
 pub struct ChainAddresses {
-    /// `blockchain.capacity_bond_address`.
-    pub capacity_bond: String,
+    /// `blockchain.operator_registry_address`.
+    pub operator_registry: String,
     /// `blockchain.content_blacklist_address`.
     pub content_blacklist: String,
     /// `blockchain.origin_assignment_address`.
@@ -170,7 +170,7 @@ pub(crate) fn parse_governance_manifest(
 ) -> anyhow::Result<ChainAddresses> {
     let manifest = DeploymentManifest::parse(json, chain_id, what)?;
     Ok(ChainAddresses {
-        capacity_bond: manifest.contract("CapacityBond", what)?,
+        operator_registry: manifest.contract("OperatorRegistry", what)?,
         content_blacklist: manifest.contract("ContentBlacklist", what)?,
         origin_assignment: manifest.contract("OriginAssignment", what)?,
         publisher_registry: manifest.contract("PublisherRegistry", what)?,

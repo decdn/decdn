@@ -178,7 +178,39 @@ fn sources() -> Sources {
         gateway: Url::parse("http://127.0.0.1:8484").unwrap(),
         admin_url: "http://127.0.0.1:9191".to_owned(),
         metrics_url: "http://127.0.0.1:9090/metrics".to_owned(),
+        chain: Err("no chain".to_owned()),
     })
+}
+
+/// A node that reports no operator has no seat to read, which is not a
+/// failure of the read.
+#[tokio::test]
+async fn a_seat_needs_the_reported_operator() {
+    let target = ChainTarget {
+        rpc_url: "http://127.0.0.1:1".to_owned(),
+        registry: alloy::primitives::Address::repeat_byte(0x01),
+    };
+    match seat_read(&target, None).await {
+        Read::Unconfigured { message } => assert!(message.contains("operator"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A seat read that fails says why, on one line.
+#[tokio::test]
+async fn a_failed_seat_read_is_an_error() {
+    let target = ChainTarget {
+        rpc_url: "http://127.0.0.1:1".to_owned(),
+        registry: alloy::primitives::Address::repeat_byte(0x01),
+    };
+    match seat_read(&target, Some("0x0202020202020202020202020202020202020202")).await {
+        Read::Error { message } => assert!(!message.contains('\n'), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    match seat_read(&target, Some("not an address")).await {
+        Read::Error { message } => assert!(message.contains("operator_address"), "{message}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// One ask records what the gateway answered and when.

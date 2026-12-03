@@ -15,6 +15,7 @@ import { NodeEarnings } from "./components/NodeEarnings";
 import { NodeHealth } from "./components/NodeHealth";
 import { NodeLanes } from "./components/NodeLanes";
 import { NodePools } from "./components/NodePools";
+import { NodeSeat } from "./components/NodeSeat";
 import { Empty, Group } from "./components/Panel";
 import { RecentPulls } from "./components/RecentPulls";
 import { SectionBoundary } from "./components/SectionBoundary";
@@ -261,6 +262,7 @@ function NodeGroup(props: { node: NodeSection; now: number }) {
         )}
       />
       <NodeEarnings part={n.earnings} stale={slow(n.earnings)} />
+      <NodeSeat part={n.seat} earnings={n.earnings} stale={slow(n.seat)} />
       <NodeLanes part={n.lanes} stale={slow(n.lanes)} />
       <NodePools part={n.pools} stale={slow(n.pools)} />
     </Group>

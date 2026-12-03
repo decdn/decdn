@@ -78,7 +78,7 @@ fn default_config_template_covers_every_wired_field() {
         payment_chains,
         cctp_sweep_receiver_address,
         cctp_iris_url,
-        capacity_bond_address,
+        operator_registry_address,
         origin_assignment_address,
         publisher_registry_address,
         content_blacklist_address,
@@ -94,6 +94,7 @@ fn default_config_template_covers_every_wired_field() {
         buyer_working_deposit_micro_usdc,
         buyer_max_approve,
         pool_min_remaining_deposit_micro_usdc,
+        deposit_warn_epochs,
     } = &config::types::BlockchainConfig::default();
     // Each payment-chain table field is named too, so a new one fails here.
     let config::types::PaymentChainConfig {
@@ -118,7 +119,10 @@ fn default_config_template_covers_every_wired_field() {
             cctp_sweep_receiver_address.is_none(),
         ),
         ("cctp_iris_url =", cctp_iris_url.is_none()),
-        ("capacity_bond_address =", capacity_bond_address.is_none()),
+        (
+            "operator_registry_address =",
+            operator_registry_address.is_none(),
+        ),
         (
             "origin_assignment_address =",
             origin_assignment_address.is_none(),
@@ -170,6 +174,7 @@ fn default_config_template_covers_every_wired_field() {
             "pool_min_remaining_deposit_micro_usdc =",
             pool_min_remaining_deposit_micro_usdc.is_none(),
         ),
+        ("deposit_warn_epochs =", deposit_warn_epochs.is_none()),
     ];
 
     let config::types::CacheConfig {
@@ -332,7 +337,7 @@ fn render_config_for_a_known_chain_is_runnable() {
     // Every manifest-derived address is filled in (not left commented), and
     // equals the manifest exactly.
     let a = chain.addresses().expect("addresses");
-    assert_eq!(bc.capacity_bond_address, Some(a.capacity_bond));
+    assert_eq!(bc.operator_registry_address, Some(a.operator_registry));
     assert_eq!(bc.content_blacklist_address, Some(a.content_blacklist));
     assert_eq!(bc.origin_assignment_address, Some(a.origin_assignment));
     assert_eq!(bc.publisher_registry_address, Some(a.publisher_registry));
@@ -538,7 +543,7 @@ fn render_client_config_for_a_known_chain_bakes_addresses() {
     assert_payment_chains(&bc, chain);
     // Required by the daemon resolver — kept active so `config validate`
     // accepts the client file.
-    assert_eq!(bc.capacity_bond_address, Some(a.capacity_bond));
+    assert_eq!(bc.operator_registry_address, Some(a.operator_registry));
     assert_eq!(bc.content_blacklist_address, Some(a.content_blacklist));
 
     // Still the trimmed shape: no daemon sections appear.

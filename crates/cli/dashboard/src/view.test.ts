@@ -10,6 +10,7 @@ import type {
   PullTarget,
   Pulls,
   RunningPull,
+  SeatView,
 } from "./api";
 import {
   capabilities,
@@ -22,6 +23,7 @@ import {
   partValue,
   pools,
   recentPulls,
+  seatLine,
   severity,
   staleSecs,
   stalestSecs,
@@ -535,6 +537,7 @@ function node(
     lanes: waiting,
     earnings: waiting,
     pools: waiting,
+    seat: waiting,
     ...overrides,
   };
 }
@@ -636,6 +639,107 @@ describe("partNote and partValue", () => {
   it("give a read's value only once it has one", () => {
     expect(partValue({ updated_unix_ms: 1, state: "ok", value: 3 })).toBe(3);
     expect(partValue(waiting)).toBeNull();
+  });
+});
+
+describe("seatLine", () => {
+  const seat: SeatView = {
+    operator: "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    registered: true,
+    participation: "participating",
+    participating: true,
+    lapsed: false,
+    participating_since: 2960,
+    deposit_base: "1300250000000000000000",
+    rate_base: "500000000000000000",
+    burn_per_epoch_base: "50000000000000000000",
+    epochs_left: 26,
+    low_deposit: false,
+    effective_mbps: 100,
+    declared_mbps: 100,
+    floor_mbps: 50,
+  };
+
+  it("needs no fix for a funded participant", () => {
+    expect(seatLine(seat)).toEqual({
+      text: "Participating since epoch 2960.",
+      alert: false,
+      fix: null,
+    });
+  });
+
+  it("asks for a top-up when the deposit runs low", () => {
+    const low = seatLine({ ...seat, epochs_left: 3, low_deposit: true });
+    expect(low.alert).toBe(true);
+    expect(low.fix).toBe("decdn node deposit fund");
+    expect(low.text).toBe(
+      "Participating since epoch 2960. The deposit lasts 3 more epochs.",
+    );
+  });
+
+  it("says one more epoch in the singular", () => {
+    const low = seatLine({ ...seat, epochs_left: 1, low_deposit: true });
+    expect(low.text).toBe(
+      "Participating since epoch 2960. The deposit lasts 1 more epoch.",
+    );
+  });
+
+  it("gives the reason for a low deposit with no epoch count", () => {
+    const low = seatLine({ ...seat, epochs_left: null, low_deposit: true });
+    expect(low.text).toBe(
+      "Participating since epoch 2960. The deposit runs low.",
+    );
+  });
+
+  it("gives the reason for a joining operator's low deposit", () => {
+    const joining = seatLine({
+      ...seat,
+      participation: "joining",
+      participating: false,
+      participating_since: 2961,
+      epochs_left: 2,
+      low_deposit: true,
+    });
+    expect(joining.text).toBe(
+      "Joins at epoch 2961. The deposit lasts 2 more epochs.",
+    );
+    expect(joining.alert).toBe(true);
+  });
+
+  it("names fund and rejoin for a lapse", () => {
+    const lapsed = seatLine({
+      ...seat,
+      participation: "lapsed",
+      participating: false,
+      lapsed: true,
+      participating_since: null,
+    });
+    expect(lapsed.alert).toBe(true);
+    expect(lapsed.fix).toContain("decdn node deposit fund");
+    expect(lapsed.fix).toContain("decdn node deposit rejoin");
+  });
+
+  it("names register for an unregistered operator", () => {
+    const none = seatLine({
+      ...seat,
+      registered: false,
+      participation: "unregistered",
+      participating: false,
+      participating_since: null,
+    });
+    expect(none.alert).toBe(true);
+    expect(none.fix).toBe("decdn node register");
+  });
+
+  it("names the epoch a joining operator starts", () => {
+    const joining = seatLine({
+      ...seat,
+      participation: "joining",
+      participating: false,
+      participating_since: 2961,
+    });
+    expect(joining.text).toBe("Joins at epoch 2961.");
+    expect(joining.alert).toBe(false);
   });
 });
 

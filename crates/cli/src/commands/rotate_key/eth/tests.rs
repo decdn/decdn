@@ -81,7 +81,7 @@ fn every_used_target_state_is_named() {
         ),
         (
             TargetState {
-                migrated_away: true,
+                migrated: true,
                 ..TargetState::default()
             },
             "migrated",
@@ -208,7 +208,7 @@ async fn send_migrate_sends_one_migrate_call() {
 
     let registry_addr = Address::repeat_byte(0xCB);
     let rpc = ScriptedRpc::mined(mined_receipt(registry_addr, Vec::new()));
-    let registry = CapacityBond::new(registry_addr, rpc.clone().provider());
+    let registry = OperatorRegistry::new(registry_addr, rpc.clone().provider());
     let new_operator = Address::repeat_byte(0x0F);
     let acceptance = Bytes::from(vec![0x11; 65]);
     let mut tx = None;
@@ -220,7 +220,7 @@ async fn send_migrate_sends_one_migrate_call() {
     assert_eq!(
         sent.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
         vec![
-            CapacityBond::migrateCall {
+            OperatorRegistry::migrateCall {
                 newAddress: new_operator,
                 acceptance,
             }

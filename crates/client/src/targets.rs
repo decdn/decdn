@@ -19,7 +19,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::{Address, Bytes};
-use decdn_incentive::capacity_bond_domain;
+use decdn_incentive::operator_registry_domain;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -111,7 +111,7 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
              verify: their signatures did not recover to the operator address each is \
              registered under, or their coverage disagreed with the signed answer. That is \
              usually local configuration rather than missing content: check that \
-             blockchain.capacity_bond_address and blockchain.chain_id match the deployment \
+             blockchain.operator_registry_address and blockchain.chain_id match the deployment \
              these nodes registered against. Version skew is the other cause: the nodes may \
              run a decdn release that signs under a different EIP-712 domain than this one \
              verifies, so check that this client and the nodes run compatible releases"
@@ -477,7 +477,7 @@ struct OpenTally {
     answers: Vec<Answer>,
     /// The ways a candidate drops out, counted separately: the terminal error
     /// has to name the one that actually happened. A wrong
-    /// `capacity_bond_address` or `chain_id` makes EVERY honest node fail
+    /// `operator_registry_address` or `chain_id` makes EVERY honest node fail
     /// verification, and reporting that as "nobody holds the blob" sends the
     /// operator hunting for missing content instead of a local
     /// misconfiguration; a node shedding this client's request rate is
@@ -1046,7 +1046,7 @@ pub(crate) fn failover_order(
 }
 
 /// Auto-discover the failover order to fetch `hash` from (#936): read the
-/// active set from `CapacityBond`, take a random, region-first sample of
+/// active set from `OperatorRegistry`, take a random, region-first sample of
 /// [`discovery::SELECT_K`] candidates, and [`open_and_order`] them. Returns the
 /// ordered candidate list `fetch` tries in turn (#1174).
 async fn discover_provider(
@@ -1090,8 +1090,10 @@ async fn discover_provider(
         );
         let selected = cached.allowed(site, discovery::SELECT_K);
         if selected.len() >= store_cfg.min_fresh_candidates {
-            let stream_dom =
-                capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+            let stream_dom = operator_registry_domain(
+                chain.governance.chain_id,
+                chain.governance.operator_registry,
+            );
             mark_round_start();
             // The fetch files the answers' stats once its lanes have run
             // ([`ResolvedTargets::answers`]). It never files identity, which
@@ -1113,8 +1115,10 @@ async fn discover_provider(
     let selected = read_registry(chain, site, opts.registry_timeout)
         .await?
         .allowed(site, discovery::SELECT_K);
-    let stream_dom =
-        capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+    let stream_dom = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
     mark_round_start();
     // Identity is harvested ONLY against a live registry read, and
     // `resolve_bootstrap` already does that: on a `Bootstrap::Live` read it
@@ -1222,7 +1226,7 @@ pub fn identity_fresh_candidates(
 /// Where a [`Registry`] list came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Provenance {
-    /// A live read of the `CapacityBond` registry.
+    /// A live read of the `OperatorRegistry`.
     Live,
     /// The peer store's identity-fresh records, which stand in for a live
     /// read. The list can be empty.
@@ -1280,7 +1284,7 @@ impl Registry {
     }
 }
 
-/// Read the `CapacityBond` registry of `chain` once, bounded by `timeout`,
+/// Read the `OperatorRegistry` of `chain` once, bounded by `timeout`,
 /// falling back to the peer store's surviving identities on an outage
 /// ([`discovery::bootstrap_nodes`]). A degraded read is logged at `warn`: the
 /// client returns the provenance rather than logging it, and a silently stale
@@ -1295,10 +1299,10 @@ pub(crate) async fn read_registry(
     site: &PullSite,
     timeout: Duration,
 ) -> anyhow::Result<Registry> {
-    let capacity_bond = chain.governance.capacity_bond;
+    let operator_registry = chain.governance.operator_registry;
     let bootstrap = discovery::bootstrap_nodes(
         &chain.governance.rpc_url,
-        capacity_bond,
+        operator_registry,
         &site.data_dir,
         timeout,
     )
@@ -1313,7 +1317,7 @@ pub(crate) async fn read_registry(
     };
     let nodes = bootstrap.into_peers();
     if nodes.is_empty() {
-        anyhow::bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
+        anyhow::bail!("no active nodes in the OperatorRegistry at {operator_registry}");
     }
     Ok(Registry::new(nodes, provenance))
 }
@@ -1426,7 +1430,7 @@ pub fn now_secs() -> u64 {
 }
 
 /// A holder resolution that only the user's configuration can fix: a missing
-/// `capacity_bond_address`, a malformed `--node-id` or `--provider-address`,
+/// `operator_registry_address`, a malformed `--node-id` or `--provider-address`,
 /// or answers whose signatures do not recover to their operators.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -1720,8 +1724,10 @@ pub(crate) async fn open_pinned(
         marks.discovery_started();
     }
     let started = std::time::Instant::now();
-    let stream_dom =
-        capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+    let stream_dom = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
     let res = crate::discovery_open(
         open.spec.conns,
         &target,

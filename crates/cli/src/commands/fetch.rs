@@ -68,7 +68,7 @@ use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::eth_identity::{PasswordUse, load_signer};
 use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::rate::min_payment;
-use decdn_incentive::{CapabilityGrant, PoolId, capacity_bond_domain};
+use decdn_incentive::{CapabilityGrant, PoolId, operator_registry_domain};
 use decdn_protocol::client::StreamError;
 use iroh::{Endpoint, PublicKey, RelayUrl};
 
@@ -123,8 +123,8 @@ fn new_progress_bar() -> indicatif::ProgressBar {
 #[derive(Debug)]
 pub(crate) struct ResolvedChain {
     /// The governance chain and the payment pools the command can pay
-    /// through. The governance `capacity_bond` comes from the flag or
-    /// `blockchain.capacity_bond_address`, and resolving fails without it.
+    /// through. The governance `operator_registry` comes from the flag or
+    /// `blockchain.operator_registry_address`, and resolving fails without it.
     pub(crate) config: ChainConfig,
     /// Where the command keeps its state, and the client's region. The data
     /// dir holds the buyer-pool redb store and (by default) the keystore. It
@@ -237,19 +237,20 @@ pub(crate) fn resolve_chain(
     let (governance_chain_id, governance_rpc_url) = resolve_governance(&args.governance, file)?;
     let payment_pools = chain_ctx::resolve_payment_pools(&args.payment, file, governance_chain_id)?;
 
-    // Required: every answer's signature verifies under the `CapacityBond`
+    // Required: every answer's signature verifies under the `OperatorRegistry`
     // domain, and auto-discovery reads its registry.
     let cb_raw = args
-        .capacity_bond_address
+        .operator_registry_address
         .clone()
-        .or_else(|| bc.and_then(|b| b.capacity_bond_address.clone()))
+        .or_else(|| bc.and_then(|b| b.operator_registry_address.clone()))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "capacity_bond_address not set (--capacity-bond-address or \
-                 blockchain.capacity_bond_address)"
+                "operator_registry_address not set (--operator-registry-address or \
+                 blockchain.operator_registry_address)"
             )
         })?;
-    let capacity_bond = super::chain_ctx::parse_nonzero_address(&cb_raw, "capacity_bond_address")?;
+    let operator_registry =
+        super::chain_ctx::parse_nonzero_address(&cb_raw, "operator_registry_address")?;
 
     let region = args
         .region
@@ -300,7 +301,7 @@ pub(crate) fn resolve_chain(
             GovernanceChain {
                 rpc_url: governance_rpc_url,
                 chain_id: governance_chain_id,
-                capacity_bond,
+                operator_registry,
             },
             payment_pools,
         )?,
@@ -515,7 +516,7 @@ pub(crate) fn manifest_cap_mb(max_blob_mb: u64) -> u64 {
 /// once.
 ///
 /// With `--node-id` the node is dialed explicitly. Without it, `fetch`
-/// auto-discovers (#936): read the active set from `CapacityBond`, open a
+/// auto-discovers (#936): read the active set from `OperatorRegistry`, open a
 /// random, region-first sample of candidates, and derive `--provider-address` from each
 /// candidate's registry entry, striping across them (#1174).
 ///
@@ -1352,8 +1353,10 @@ pub(crate) async fn fetch_on(
     let config = &chain.config;
     // Every discovery answer and stream response verifies on the governance
     // chain.
-    let stream_dom =
-        capacity_bond_domain(config.governance.chain_id, config.governance.capacity_bond);
+    let stream_dom = operator_registry_domain(
+        config.governance.chain_id,
+        config.governance.operator_registry,
+    );
 
     let max_blob_bytes = held_cap(common.max_blob_mb, args.size_cap);
     // The namespace routing hint (ADR 005 § Namespace routing): the URI's

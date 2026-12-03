@@ -295,7 +295,7 @@ pub fn chain_flags(chain: &ChainFixture) -> Vec<String> {
     .concat()
 }
 
-/// The paid-pull flags that pin `node`. `--capacity-bond-address` is the
+/// The paid-pull flags that pin `node`. `--operator-registry-address` is the
 /// EIP-712 `verifyingContract` of the client identity binding a node requires.
 #[must_use]
 pub fn node_flags(chain: &ChainFixture, node: &NodeFixture) -> Vec<String> {
@@ -306,8 +306,8 @@ pub fn node_flags(chain: &ChainFixture, node: &NodeFixture) -> Vec<String> {
         format!("127.0.0.1:{}", node.bind_port()),
         "--provider-address".into(),
         format!("{}", node.operator_addr()),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
     ]
 }
 

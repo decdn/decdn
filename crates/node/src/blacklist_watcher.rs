@@ -10,7 +10,7 @@
 //!
 //! **Boot snapshot.** At the governance chain's `safe` block the node reads
 //! `mutationCount` as its ledger cursor, reads its own `regionHint` from
-//! `CapacityBond`, and pages the tag set of each followed region. A tag set
+//! `OperatorRegistry`, and pages the tag set of each followed region. A tag set
 //! removes by swap-and-pop, so every page and its count come from the one
 //! pinned block, and a `seen != count` mismatch aborts the snapshot rather
 //! than seat a partial set. A fail-closed readiness gate keeps every ALPN
@@ -47,9 +47,9 @@ use alloy::providers::Provider;
 use anyhow::{Context as _, Result};
 use decdn_cache::{CacheEngine, Hash};
 use decdn_common::redact::sanitize_err_chain;
-use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::content_blacklist::ContentBlacklist;
 use decdn_incentive::content_blacklist::ContentBlacklist::MutationKind;
+use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_protocol::Region;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -189,7 +189,7 @@ pub(crate) trait BlacklistReads: Send + Sync {
         limit: u64,
         at: u64,
     ) -> impl Future<Output = Result<Vec<B256>>> + Send;
-    /// The operator's `regionHint` from `CapacityBond.getNodeByAddress`.
+    /// The operator's `regionHint` from `OperatorRegistry.getNodeByAddress`.
     fn region_hint(
         &self,
         operator: Address,
@@ -201,7 +201,7 @@ pub(crate) trait BlacklistReads: Send + Sync {
 /// bounded by the shared [`timed`] per-call timeout.
 pub(crate) struct ContractReads<P: Provider + Clone> {
     contract: ContentBlacklist::ContentBlacklistInstance<P>,
-    bond: CapacityBond::CapacityBondInstance<P>,
+    registry: OperatorRegistry::OperatorRegistryInstance<P>,
 }
 
 impl<P: Provider + Clone> BlacklistReads for ContractReads<P> {
@@ -273,7 +273,7 @@ impl<P: Provider + Clone> BlacklistReads for ContractReads<P> {
         let node = timed(
             None,
             "getNodeByAddress",
-            self.bond
+            self.registry
                 .getNodeByAddress(operator)
                 .block(BlockId::number(at))
                 .call(),
@@ -559,8 +559,8 @@ impl<R: BlacklistReads> BlacklistSync<R> {
 pub(crate) struct SyncTarget {
     /// The `ContentBlacklist` deployment.
     pub(crate) content_blacklist: Address,
-    /// The `CapacityBond` deployment, for the operator's `regionHint`.
-    pub(crate) capacity_bond: Address,
+    /// The `OperatorRegistry` deployment, for the operator's `regionHint`.
+    pub(crate) operator_registry: Address,
     /// This node's operator address.
     pub(crate) operator: Address,
     /// `[content] regions`: regions followed beyond the node's own.
@@ -591,7 +591,7 @@ where
 {
     let reads = ContractReads {
         contract: ContentBlacklist::new(target.content_blacklist, provider.clone()),
-        bond: CapacityBond::new(target.capacity_bond, provider),
+        registry: OperatorRegistry::new(target.operator_registry, provider),
     };
     let result = boot_sync(
         reads,

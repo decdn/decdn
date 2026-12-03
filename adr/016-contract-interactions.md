@@ -510,7 +510,7 @@ Enumerable state carries a `count()` + paged `getter(offset, limit)` pair so a c
 
 (per [ADR 012 § Bootstrap](012-client.md#bootstrap-procedure)): paginated `getRegisteredNodes(offset, 100)` calls until a page returns fewer than `limit` results. For PoC scale (tens of nodes) a single call suffices; the pagination pattern is preserved so the same code works at production scale.
 
-**Liveness caveat:** the registry is a cold-start *seed list*, not a liveness oracle. The chain has no liveness signal, so returned operators include staked-but-offline nodes. Clients filter to live peers via the path RTT of discovery opens after bootstrap.
+**Liveness caveat:** the registry is a cold-start *seed list*, not a liveness oracle. The chain has no liveness signal, so returned operators include participating but offline nodes. Clients filter to live peers via the path RTT of discovery opens after bootstrap.
 
 ##### Bootstrap Ranking
 

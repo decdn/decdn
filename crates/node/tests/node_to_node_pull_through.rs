@@ -41,7 +41,7 @@ use decdn_cache::CacheEngine;
 use decdn_client::{PoolContext, stream_fetch};
 use decdn_incentive::{
     LaneKey, LaneState, MemoryPoolStateStore, PoolStateStore, binding_signing_hash,
-    capacity_bond_domain, voucher_domain,
+    operator_registry_domain, voucher_domain,
 };
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
@@ -90,7 +90,7 @@ const fn domain_verifying() -> Address {
 }
 
 fn stream_domain() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, domain_verifying())
+    operator_registry_domain(CHAIN_ID, domain_verifying())
 }
 
 /// The fixed EIP-712 domains shared by both hops' handlers. The hops are
@@ -99,7 +99,7 @@ fn hop_domains() -> HandlerDomains {
     HandlerDomains {
         stream_dom: stream_domain(),
         voucher: voucher_domain(CHAIN_ID, Address::repeat_byte(0x34)),
-        binding: capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x99)),
+        binding: operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x99)),
     }
 }
 

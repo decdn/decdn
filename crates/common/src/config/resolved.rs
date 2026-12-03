@@ -96,8 +96,8 @@ pub struct ResolvedBlockchain {
     /// Governance-chain `CctpSweepReceiver` contract address, when configured.
     /// Read only by the CLI command that submits attested sweeps.
     pub cctp_sweep_receiver_address: Option<String>,
-    /// `CapacityBond` contract address.
-    pub capacity_bond_address: String,
+    /// `OperatorRegistry` contract address.
+    pub operator_registry_address: String,
     /// `OriginAssignment` contract address. `Some` only when the operator opts
     /// into the chain-backed origin directory; `None` => empty directory, so
     /// the `FIND_VALUE` routing fallback (ADR 022) resolves nothing.
@@ -166,6 +166,10 @@ pub struct ResolvedBlockchain {
     /// remaining on-chain balance minus `M` can no longer cover one chunk.
     /// Defaults to 1 USDC (`1_000_000` `µUSDC`).
     pub pool_min_remaining_deposit_micro_usdc: u64,
+    /// The node warns when its operator's deposit pays fewer than this many
+    /// epochs. Defaults to [`super::DEFAULT_DEPOSIT_WARN_EPOCHS`]; `0` turns
+    /// the low-deposit warning off.
+    pub deposit_warn_epochs: u64,
 }
 
 /// One resolved `[[blockchain.payment_chains]]` entry.
@@ -698,7 +702,7 @@ impl Default for ResolvedLoadShed {
 /// CLI flag > config file > built-in default.
 ///
 /// Required fields that have no default (`rpc_url`,
-/// `capacity_bond_address`, a `[[blockchain.payment_chains]]` entry) cause
+/// `operator_registry_address`, a `[[blockchain.payment_chains]]` entry) cause
 /// [`super::resolve_config`] to return an error if not provided.
 #[derive(Debug)]
 pub struct ResolvedConfig {

@@ -5,11 +5,12 @@
 //!
 //! - its namespace is not 0, and its signature recovers to an operator that
 //!   holds an origin seat in that namespace now;
-//! - the operator's `NodeId` is in the node's current registered set: the
-//!   `CapacityBond` registry snapshot binds the operator to a `NodeId`, and
-//!   the staker set reports that `NodeId` active. A seat outlives its
-//!   operator's registration until someone prunes it, so the seat alone does
-//!   not admit;
+//! - the operator is in the node's current registered set: the
+//!   `OperatorRegistry` snapshot binds it to a `NodeId`. Registration is the
+//!   whole test. An origin registers with no deposit and never participates,
+//!   so the participating set does not gate an attestation. A seat outlives
+//!   its operator's registration until someone prunes it, so the seat alone
+//!   does not admit;
 //! - this node's deny-set does not name the operator;
 //! - its lifetime lies in `[MIN_ATTESTATION_TTL_SEC, MAX_ATTESTATION_TTL_SEC]`;
 //! - it is live: `now − ttl < timestamp ≤ now + MAX_ATTESTATION_FUTURE_SKEW_US`.
@@ -23,64 +24,128 @@
 //! upstream's attestation, and the serve gate before it serves a hash.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
 use decdn_protocol::OriginAttestation;
 
+use crate::chain_events::refresh::RefreshTrigger;
 use crate::dht::routing::NodeId;
 use crate::dht::seated_origins::SeatedOrigins;
-use crate::dht::staker_set::StakerSet;
 
-/// The node's current registered set, read per operator: the registry
-/// snapshot's `operator → NodeId` binding and the staker set's liveness. Both
-/// halves are live, so a registry refresh takes effect at the next check.
+/// The node's current registered set, read per operator from the registry
+/// snapshot's `operator → NodeId` binding. The snapshot holds every registered
+/// node, origins and lapsed operators included, and the binding is live, so a
+/// registry refresh takes effect at the next check.
 #[derive(Clone)]
 pub struct RegisteredOperators {
     operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-    staker_set: Arc<dyn StakerSet>,
+    on_miss: Option<MissRefresh>,
+}
+
+/// The early re-read a binding miss asks for, and the asks already made.
+#[derive(Clone)]
+struct MissRefresh {
+    trigger: RefreshTrigger,
+    /// How many registry snapshots are installed.
+    installs: Arc<AtomicU64>,
+    /// Operator → the install count when the check last asked for it.
+    asked: Arc<Mutex<HashMap<Address, u64>>>,
+}
+
+/// Whether a binding miss for an operator asks for an early re-read now.
+/// `asked_at` is the install count when the check last asked for it, and
+/// `installs` the count now. The check asks once, then stays quiet through
+/// the snapshot that answers the ask: an operator still absent from that
+/// fresh snapshot asks again only after one more install.
+pub(crate) const fn asks_for_refresh(asked_at: Option<u64>, installs: u64) -> bool {
+    match asked_at {
+        Some(asked_at) => installs > asked_at.saturating_add(1),
+        None => true,
+    }
 }
 
 impl std::fmt::Debug for RegisteredOperators {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let registered = crate::dht::chain_projection::with_read(
+            &self.operator_to_node,
+            "chain operator reverse map",
+            HashMap::len,
+        );
         f.debug_struct("RegisteredOperators")
-            .field("active", &self.staker_set.len())
+            .field("registered", &registered)
             .finish_non_exhaustive()
     }
 }
 
 impl RegisteredOperators {
-    /// The registered set over the registry snapshot's reverse projection and
-    /// the shared staker set.
+    /// The registered set over the registry snapshot's reverse projection.
     #[must_use]
-    pub fn new(
-        operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-        staker_set: Arc<dyn StakerSet>,
-    ) -> Self {
+    pub const fn new(operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>) -> Self {
         Self {
             operator_to_node,
-            staker_set,
+            on_miss: None,
         }
     }
 
-    /// Whether `operator` is bound to a `NodeId` the staker set reports
-    /// active. An operator with no binding is not registered.
+    /// Ask `trigger` for an early registry re-read when a lookup finds no
+    /// binding: the operator may have registered since the last snapshot.
+    /// `installs` counts installed snapshots; an operator asks at most once
+    /// per snapshot ([`asks_for_refresh`]), so a seat whose operator left
+    /// the registry does not pull a re-read on every check.
     #[must_use]
-    pub fn is_registered(&self, operator: &Address) -> bool {
-        self.active_node(operator).is_some()
+    pub(crate) fn with_refresh(
+        mut self,
+        trigger: RefreshTrigger,
+        installs: Arc<AtomicU64>,
+    ) -> Self {
+        self.on_miss = Some(MissRefresh {
+            trigger,
+            installs,
+            asked: Arc::new(Mutex::new(HashMap::new())),
+        });
+        self
     }
 
-    /// The `NodeId` a registered `operator` is bound to, or `None` when
-    /// [`Self::is_registered`] is false for it.
+    /// Whether the registry snapshot binds `operator` to a `NodeId`.
     #[must_use]
-    pub fn active_node(&self, operator: &Address) -> Option<NodeId> {
-        crate::dht::chain_projection::with_read(
+    pub fn is_registered(&self, operator: &Address) -> bool {
+        self.node_of(operator).is_some()
+    }
+
+    /// The `NodeId` the registry snapshot binds `operator` to, or `None` when
+    /// it holds no binding for it.
+    #[must_use]
+    pub fn node_of(&self, operator: &Address) -> Option<NodeId> {
+        let node = crate::dht::chain_projection::with_read(
             &self.operator_to_node,
             "chain operator reverse map",
             |rev| rev.get(operator).copied(),
-        )
-        .filter(|node_id| self.staker_set.is_active(node_id))
+        );
+        if node.is_none()
+            && let Some(miss) = &self.on_miss
+        {
+            miss.on_miss(operator);
+        }
+        node
+    }
+}
+
+impl MissRefresh {
+    /// Ask for an early re-read for `operator` unless [`asks_for_refresh`]
+    /// holds it back. Entries that no longer hold an ask back are dropped.
+    fn on_miss(&self, operator: &Address) {
+        let installs = self.installs.load(Ordering::Acquire);
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if !asks_for_refresh(asked.get(operator).copied(), installs) {
+            return;
+        }
+        asked.retain(|_, at| !asks_for_refresh(Some(*at), installs));
+        asked.insert(*operator, installs);
+        drop(asked);
+        self.trigger.request();
     }
 }
 
@@ -104,7 +169,7 @@ impl std::fmt::Debug for AttestationVerifier {
 
 impl AttestationVerifier {
     /// Build a verifier over the seated-origin set, the registered set and
-    /// the `CapacityBond` EIP-712 domain the signatures use.
+    /// the `OperatorRegistry` EIP-712 domain the signatures use.
     #[must_use]
     pub fn new(
         seated: Arc<dyn SeatedOrigins>,

@@ -54,7 +54,7 @@ use iroh::{EndpointAddr, PublicKey};
 pub const DHT_CLIENT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Budget for the QUIC dial of an outbound DHT exchange: the connect and the
-/// handshake, before any request byte. A bonded peer that is offline still
+/// handshake, before any request byte. A participating peer that is offline still
 /// resolves an address from the registry mirror ([`super::dial_addrs`]), so
 /// the handshake goes out and nothing answers it, and iroh's own connect bound
 /// is 10 s. Two seconds is two inter-continental round trips with relay slack.

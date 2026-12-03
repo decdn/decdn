@@ -5,6 +5,7 @@ import {
   formatDuration,
   formatRate,
   formatShare,
+  formatToken,
   formatUsdc,
   formatWhen,
   shortHex,
@@ -28,6 +29,17 @@ describe("formatUsdc", () => {
     expect(formatUsdc(1_234)).toBe("0.001234");
     expect(formatUsdc(10_000_000)).toBe("10.00");
     expect(formatUsdc(191_205)).toBe("0.191205");
+  });
+});
+
+describe("formatToken", () => {
+  it("shows whole TOKEN, grouped, with up to four decimals", () => {
+    expect(formatToken("0")).toBe("0");
+    expect(formatToken("1300250000000000000000")).toBe("1,300.25");
+    expect(formatToken("500000000000000000")).toBe("0.5");
+    expect(formatToken("100000000000000")).toBe("0.0001");
+    expect(formatToken("1")).toBe("<0.0001");
+    expect(formatToken("2600000000000000000000")).toBe("2,600");
   });
 });
 

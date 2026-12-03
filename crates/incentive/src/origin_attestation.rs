@@ -8,8 +8,8 @@
 //! ```
 //!
 //! The signature is checked off-chain only, by the nodes that keep, serve and
-//! publish the hash. It uses the `CapacityBond` EIP-712 domain
-//! ([`crate::capacity_bond_domain`]), which every node already holds and which
+//! publish the hash. It uses the `OperatorRegistry` EIP-712 domain
+//! ([`crate::operator_registry_domain`]), which every node already holds and which
 //! binds the signature to one chain and one deployment. Its type name differs
 //! from every other type signed under that domain, so no other signature
 //! verifies as an attestation.

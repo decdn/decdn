@@ -671,12 +671,12 @@ async fn admin_reload_with_missing_config_returns_reload_error() {
 }
 
 /// Build a `DhtStatusHandles` seeded with two peers in distinct
-/// buckets, a fixed staker set, one provider record, one scheduled
+/// buckets, a fixed participating set, one provider record, one scheduled
 /// republish, and a non-zero refresh clock — enough to exercise every
 /// field of `StatusResponse`.
 fn seeded_dht_handles() -> DhtStatusHandles {
     use crate::dht::routing::NodeId;
-    use crate::dht::{ConfigStakerSet, RecordStore, RecordStoreConfig, RepublishScheduler};
+    use crate::dht::{ConfigParticipatingSet, RecordStore, RecordStoreConfig, RepublishScheduler};
     use decdn_protocol::{ContentHash, Coverage};
 
     // self_id = all-zero; p_high lands in bucket 255 (top bit set),
@@ -690,10 +690,11 @@ fn seeded_dht_handles() -> DhtStatusHandles {
     assert!(table.insert(NodeId::from_bytes(high)));
     assert!(table.insert(NodeId::from_bytes(low)));
 
-    let mut stakers = std::collections::HashSet::new();
-    stakers.insert(NodeId::from_bytes([1u8; 32]));
-    stakers.insert(NodeId::from_bytes([2u8; 32]));
-    let staker_set: Arc<dyn StakerSet> = Arc::new(ConfigStakerSet::new(stakers));
+    let mut participants = std::collections::HashSet::new();
+    participants.insert(NodeId::from_bytes([1u8; 32]));
+    participants.insert(NodeId::from_bytes([2u8; 32]));
+    let participating_set: Arc<dyn ParticipatingSet> =
+        Arc::new(ConfigParticipatingSet::new(participants));
 
     let mut store = RecordStore::new(RecordStoreConfig::default());
     store.insert_at(
@@ -713,7 +714,7 @@ fn seeded_dht_handles() -> DhtStatusHandles {
 
     DhtStatusHandles {
         routing: Arc::new(StdMutex::new(table)),
-        staker_set,
+        participating_set,
         record_store: Arc::new(StdMutex::new(store)),
         republish,
         refresh_clock: Arc::new(AtomicU64::new(1_700_000_000_000_000)),
@@ -740,7 +741,7 @@ async fn status_reports_routing_and_dht_health() {
     assert_eq!(resp.routing.bucket_capacity, 20);
     assert_eq!(resp.routing.refresh_interval_s, 3_600);
     assert_eq!(resp.routing.last_refresh_us, Some(1_700_000_000_000_000));
-    assert_eq!(resp.known_stakers, 2);
+    assert_eq!(resp.known_participants, 2);
     assert_eq!(resp.record_store.records, 1);
     assert_eq!(resp.record_store.capacity, 1_000_000);
     assert_eq!(resp.republish.scheduled_records, 1);

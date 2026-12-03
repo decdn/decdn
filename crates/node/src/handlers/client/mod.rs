@@ -641,9 +641,9 @@ impl ServeRejectReason {
 enum MissPath {
     /// This node runs no network miss path: no pull-through is wired.
     NoPullThrough,
-    /// The requester is an active staker, so this node runs no network miss
+    /// The requester is a participating operator, so this node runs no network miss
     /// path for it (ADR 005 § Discovery opens).
-    StakerRequester,
+    ParticipatingRequester,
     /// The pull leg opened, but its ranked candidates do not cover part of the
     /// range this node does not hold (#2195).
     CoverageGate(CoverageShortfall),
@@ -671,14 +671,14 @@ impl MissPath {
     /// Whether the exit runs no network miss path, so any remote peer reaches
     /// it at will with a free discovery open, and its log line is throttled.
     const fn is_peer_reachable(self) -> bool {
-        matches!(self, Self::NoPullThrough | Self::StakerRequester)
+        matches!(self, Self::NoPullThrough | Self::ParticipatingRequester)
     }
 
     /// The `path` value the refusal's log line records.
     const fn as_str(self) -> &'static str {
         match self {
             Self::NoPullThrough => "no_pull_through",
-            Self::StakerRequester => "staker_requester",
+            Self::ParticipatingRequester => "participating_requester",
             Self::UnprovenSize => "unproven_size",
             Self::CoverageGate(_) => "coverage_gate",
             Self::PullLegMiss(_) => "pull_leg_miss",
@@ -757,7 +757,7 @@ pub struct ClientHandlerDeps {
     /// `StreamResponse`; every other use reads it only for its address.
     /// Client bindings are verified here, never signed.
     pub eth_signer: Arc<PrivateKeySigner>,
-    /// `CapacityBond` EIP-712 domain for the `StreamResponse` `operator_sig`.
+    /// `OperatorRegistry` EIP-712 domain for the `StreamResponse` `operator_sig`.
     pub stream_domain: Eip712Domain,
     /// EIP-712 domain for lane bindings.
     pub bind_domain: Eip712Domain,
@@ -1031,11 +1031,11 @@ pub struct ClientHandler {
     shed: Arc<crate::load_shed::LoadShedController>,
     cache: CacheEngine,
     eth_signer: Arc<PrivateKeySigner>,
-    /// `CapacityBond` EIP-712 domain for `StreamResponse.operator_sig`.
+    /// `OperatorRegistry` EIP-712 domain for `StreamResponse.operator_sig`.
     stream_domain: Eip712Domain,
     /// Held origin attestations, forwarded on `ok: true` responses.
     attestations: Option<Arc<crate::attestations::Attestations>>,
-    /// `CapacityBond` EIP-712 domain for ephemeral `BindNodeId` verification.
+    /// `OperatorRegistry` EIP-712 domain for ephemeral `BindNodeId` verification.
     bind_domain: Eip712Domain,
     /// The pools this node accepts, in configuration order (see
     /// [`ClientHandlerDeps::pools`]). Fixed at construction.
@@ -1086,7 +1086,7 @@ pub struct ClientHandler {
     pull_through: Option<Duration>,
     /// Window-paced node→node pull-through provider (#856), set at construction
     /// via [`ClientHandlerDeps`]. When `Some`, a cache miss from a requester that
-    /// is not an active staker looks upstream before it answers, and after the
+    /// is not a participating operator looks upstream before it answers, and after the
     /// first voucher fuses a progressive upstream pull with downstream delivery,
     /// forwarding each chunk to the paying client and teeing it into the cache,
     /// so per-request upstream spend is bounded to the credit the downstream
@@ -1133,7 +1133,7 @@ pub struct ClientHandler {
     wrong_owner_warn: WarnThrottle,
     /// Throttle for the serve-miss refusal line on a miss this node runs no
     /// network miss path for ([`MissPath::NoPullThrough`],
-    /// [`MissPath::StakerRequester`]). A remote
+    /// [`MissPath::ParticipatingRequester`]). A remote
     /// peer triggers it at will, with a free discovery open.
     no_miss_path_log: WarnThrottle,
     /// Throttle for the `warn!` on a mid-stream pool re-check that reads the

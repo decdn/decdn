@@ -36,15 +36,16 @@ use decdn_client::LocalPullFault;
 use decdn_client::{PoolContext, Recovery};
 use decdn_incentive::{
     LaneKey, LaneState, MemoryPoolStateStore, PoolStateStore, StreamSigData, Voucher,
-    binding_signing_hash, capacity_bond_domain, min_payment, signed_to_wire_voucher,
+    binding_signing_hash, min_payment, operator_registry_domain, signed_to_wire_voucher,
     voucher_domain,
 };
 use decdn_node::buyer_pool::{OpenReported, PoolOpenPending, PoolOpener};
 use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use decdn_node::dht::{
-    CachedCandidate, CandidateCache, ConfigStakerSet, NegativeCandidateCache, NodeAddressResolver,
-    OriginDirectory, StakerSet, StaticNodeAddressDirectory, StaticOriginDirectory,
+    CachedCandidate, CandidateCache, ConfigParticipatingSet, NegativeCandidateCache,
+    NodeAddressResolver, OriginDirectory, ParticipatingSet, StaticNodeAddressDirectory,
+    StaticOriginDirectory,
 };
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
@@ -124,7 +125,7 @@ const fn domain_verifying() -> Address {
     Address::repeat_byte(0x11)
 }
 fn stream_domain() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, domain_verifying())
+    operator_registry_domain(CHAIN_ID, domain_verifying())
 }
 fn voucher_dom() -> Eip712Domain {
     voucher_domain(CHAIN_ID, Address::repeat_byte(0x34))
@@ -140,7 +141,7 @@ fn buyer_pool() -> decdn_node::node_origin::BuyerPool {
         .unwrap_or_else(|| unreachable!("one accepted pool"))
 }
 fn binding_dom() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x99))
+    operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x99))
 }
 
 /// A recorded `record_progress` call: `(provider, bytes_delivered, amount)`.
@@ -770,20 +771,20 @@ async fn build_origin_with_discovery_caches(
     .await
 }
 
-/// The discovery state a fixture `NodeOrigin` sees: its staker set, what the
+/// The discovery state a fixture `NodeOrigin` sees: its participating set, what the
 /// origin directory answers per namespace, and the DHT peers that seed its
 /// routing table.
 struct FixtureDiscovery {
-    /// Active stakers. A candidate-cache HIT re-checks `is_active` and
-    /// `find_providers` drops a non-staked holder, so every provider a test
+    /// Participating operators. A candidate-cache HIT re-checks `is_active` and
+    /// `find_providers` drops a non-participating holder, so every provider a test
     /// expects to be pulled from belongs here.
-    stakers: HashSet<DhtNodeId>,
+    participants: HashSet<DhtNodeId>,
     /// The origin directory's answer per namespace.
     directory: HashMap<U256, Vec<DhtNodeId>>,
     /// DHT servers to seed the routing table with, as `(id, socket)`. The
     /// builder primes the endpoint's address cache for each one, so the lookup
-    /// can dial it by id, and adds each to the active stakers: the lookup
-    /// seeds only from bonded routing peers.
+    /// can dial it by id, and adds each to the participating operators: the lookup
+    /// seeds only from participating routing peers.
     dht_peers: Vec<(iroh::PublicKey, std::net::SocketAddr)>,
     /// `NodeOriginConfig::open_fanout`: how many peers one discovery round may
     /// open.
@@ -794,12 +795,12 @@ struct FixtureDiscovery {
 }
 
 impl FixtureDiscovery {
-    /// Directory-only discovery: `providers` are active stakers, the routing
+    /// Directory-only discovery: `providers` are participating operators, the routing
     /// table is empty so `find_providers` returns nothing, and the directory
     /// answers `providers` under `namespace`.
     fn directory_only(providers: Vec<DhtNodeId>, namespace: U256) -> Self {
         Self {
-            stakers: providers.iter().copied().collect(),
+            participants: providers.iter().copied().collect(),
             directory: HashMap::from([(namespace, providers)]),
             dht_peers: Vec::new(),
             open_fanout: 5,
@@ -826,7 +827,7 @@ async fn build_origin_with_discovery(
     candidate_cache: CandidateCache,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
     let FixtureDiscovery {
-        mut stakers,
+        mut participants,
         directory,
         dht_peers,
         open_fanout,
@@ -835,7 +836,7 @@ async fn build_origin_with_discovery(
     let mut routing = RoutingTable::new(b_dht);
     for (peer_id, peer_addr) in dht_peers {
         let peer = DhtNodeId::from_bytes(*peer_id.as_bytes());
-        stakers.insert(peer);
+        participants.insert(peer);
         decdn_node::dht::client::find_node(
             &support::dht_conns(ep_b),
             EndpointAddr::new(peer_id).with_ip_addr(peer_addr),
@@ -866,7 +867,8 @@ async fn build_origin_with_discovery(
             None,
         ),
         routing_table: Arc::new(Mutex::new(routing)),
-        staker_set: Arc::new(ConfigStakerSet::new(stakers)) as Arc<dyn StakerSet>,
+        participating_set: Arc::new(ConfigParticipatingSet::new(participants))
+            as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(directory))
             as Arc<dyn OriginDirectory>,
@@ -941,7 +943,7 @@ async fn build_origin_with_discovery(
 /// re-open: it rebuilds reputation and region fresh but reuses the cached
 /// `(rate_per_mb, rtt_ms)`, then re-runs `rank_candidates` — so the seeded rate + fixed
 /// RTT are what feed the score. The slice order is only the provider set (also used to
-/// build the active staker set the cached path re-checks); the rank is recomputed.
+/// build the participating set the cached path re-checks); the rank is recomputed.
 #[allow(clippy::too_many_arguments, clippy::expect_used)]
 async fn build_origin_seeded_ranking(
     ep_b: &iroh::Endpoint,
@@ -1036,12 +1038,13 @@ async fn build_origin_multi_hash(
             None,
         ),
         routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
-        // Providers are active stakers, matching production (a candidate-cache HIT
+        // Providers are participating operators, matching production (a candidate-cache HIT
         // re-checks `is_active`, so an empty set would make every cached provider
         // un-servable on a hit). `find_providers` still returns empty for them —
         // no routing entries — so fetch #1 resolves via the directory as before.
-        staker_set: Arc::new(ConfigStakerSet::new(providers.iter().copied().collect()))
-            as Arc<dyn StakerSet>,
+        participating_set: Arc::new(ConfigParticipatingSet::new(
+            providers.iter().copied().collect(),
+        )) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
         addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
@@ -1590,8 +1593,8 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
         routing_table: Arc::new(Mutex::new(RoutingTable::new(DhtNodeId::from_bytes(
             *b_id.as_bytes(),
         )))),
-        staker_set: Arc::new(ConfigStakerSet::new(providers.into_iter().collect()))
-            as Arc<dyn StakerSet>,
+        participating_set: Arc::new(ConfigParticipatingSet::new(providers.into_iter().collect()))
+            as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
         addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
@@ -3204,7 +3207,7 @@ async fn node_origin_an_unverifiable_voucher_is_a_local_fault_not_a_payment_one(
 ///   no-providers arm — which must still report the fault the CACHED walk latched. That
 ///   cross-walk carry is the part nothing else covers, and a partial candidate-cache list is
 ///   routine rather than exotic: `cached_candidates` filters on the negative cache, the
-///   wedged-provider map, and staker liveness.
+///   wedged-provider map, and participation liveness.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pull_leg_that_exhausts_its_budget_on_local_faults_refuses_rather_than_missing()
 -> Result<()> {
@@ -10637,7 +10640,7 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
         routing_table: Arc::new(Mutex::new(RoutingTable::new(DhtNodeId::from_bytes(
             *b_id.as_bytes(),
         )))),
-        staker_set: Arc::new(ConfigStakerSet::empty()) as Arc<dyn StakerSet>,
+        participating_set: Arc::new(ConfigParticipatingSet::empty()) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(HashMap::from([
             (U256::ZERO, providers.clone()),
@@ -11755,16 +11758,16 @@ async fn a_candidate_cache_hit_still_honours_the_wedged_provider_filter() -> Res
     Ok(())
 }
 
-/// A [`StakerSet`] whose active set can be mutated mid-test, so a fetch can eject a
+/// A [`ParticipatingSet`] whose active set can be mutated mid-test, so a fetch can eject a
 /// provider between the candidate-cache write and a later hit inside the same TTL
-/// (#1223). Models a chain ejection the cold path's `filter_active_stakers` would
+/// (#1223). Models a chain ejection the cold path's `filter_participating` would
 /// deny — the hit path (`cached_candidates`) must deny it too.
 #[derive(Debug)]
-struct MutableStakerSet {
+struct MutableParticipatingSet {
     active: Mutex<HashSet<DhtNodeId>>,
 }
 
-impl MutableStakerSet {
+impl MutableParticipatingSet {
     const fn new(active: HashSet<DhtNodeId>) -> Self {
         Self {
             active: Mutex::new(active),
@@ -11781,7 +11784,7 @@ impl MutableStakerSet {
     }
 }
 
-impl StakerSet for MutableStakerSet {
+impl ParticipatingSet for MutableParticipatingSet {
     fn is_active(&self, node_id: &DhtNodeId) -> bool {
         self.active
             .lock()
@@ -11800,7 +11803,7 @@ impl StakerSet for MutableStakerSet {
 }
 
 /// An [`OriginDirectory`] whose hash → origins map can be mutated mid-test, so a
-/// fetch can drop the fallback entry alongside the staker ejection (#1223). Removing
+/// fetch can drop the fallback entry alongside the participant ejection (#1223). Removing
 /// the entry is what stops the cold fall-through — after the hit-path skip — from
 /// re-serving the ejected provider, isolating the hit-path filter as the thing
 /// under test.
@@ -11841,14 +11844,14 @@ impl OriginDirectory for MutableOriginDirectory {
     }
 }
 
-/// A cached entry can be disowned INSIDE its own 15s: a node ejected from the active
-/// set (chain ejection / an unbond below the floor) while its candidate-cache entry is still live. The
-/// cold path denies it via `filter_active_stakers`; the hit path bypasses
-/// `find_providers`, so it must re-apply `staker_set.is_active` itself (#1223). This
+/// A cached entry can be disowned INSIDE its own 15s: a node that leaves the active
+/// set (its deposit lapses) while its candidate-cache entry is still live. The
+/// cold path denies it via `filter_participating`; the hit path bypasses
+/// `find_providers`, so it must re-apply `participating_set.is_active` itself (#1223). This
 /// proves that re-check FIRES — the ejected provider is skipped on the hit and NOT
 /// re-served at the wire — rather than winning a paid pull the cold path would deny.
 ///
-/// The provider is ejected from BOTH the staker set and the origin directory, as a
+/// The provider is ejected from BOTH the participating set and the origin directory, as a
 /// chain ejection is atomic across the two. The directory removal is load-bearing:
 /// without it the cold fall-through (after the hit-path skip) would re-serve A
 /// through the unfiltered directory, masking whether the hit-path check ran at all.
@@ -11920,9 +11923,9 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
     let b_dht = DhtNodeId::from_bytes(*b_id.as_bytes());
 
-    // A starts admitted: in the staker set AND in the directory for the hash.
+    // A starts admitted: in the participating set AND in the directory for the hash.
     // Handles are cloned so the test can eject A between the two fetches.
-    let mutable_staker = Arc::new(MutableStakerSet::new(HashSet::from([a_dht])));
+    let mutable_set = Arc::new(MutableParticipatingSet::new(HashSet::from([a_dht])));
     let mutable_dir = Arc::new(MutableOriginDirectory::new(HashMap::from([(
         U256::ZERO,
         vec![a_dht],
@@ -11938,7 +11941,7 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
         recorded: Arc::new(Mutex::new(Vec::new())),
     }) as Arc<dyn PoolOpener>;
 
-    // Provisioned inline (the shared builders hardcode `ConfigStakerSet` /
+    // Provisioned inline (the shared builders hardcode `ConfigParticipatingSet` /
     // `StaticOriginDirectory`, which cannot be mutated mid-test). A default 15s
     // positive-cache TTL keeps the fetch #1 entry live through the ejection and
     // fetch #2, so only the `is_active` re-check can drop it.
@@ -11959,7 +11962,7 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
             None,
         ),
         routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
-        staker_set: Arc::clone(&mutable_staker) as Arc<dyn StakerSet>,
+        participating_set: Arc::clone(&mutable_set) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::clone(&mutable_dir) as Arc<dyn OriginDirectory>,
         addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
@@ -12040,10 +12043,10 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
     assert_counter(&b_metrics, "candidate_cache_misses_total", 1)?;
     assert_counter(&b_metrics, "candidate_cache_hits_total", 0)?;
 
-    // Eject A inside the live TTL: a chain ejection drops it from BOTH the staker
+    // Eject A inside the live TTL: a chain ejection drops it from BOTH the participating
     // set and the directory atomically. The candidate-cache entry for [A] is untouched
     // and still live, so nothing but the hit-path `is_active` re-check can deny it.
-    mutable_staker.remove(&a_dht);
+    mutable_set.remove(&a_dht);
     mutable_dir.remove(U256::ZERO);
 
     // Fetch #2: the entry is still live, so the hit path walks [A] — but A is no
@@ -13457,7 +13460,7 @@ async fn build_origin_economics(
     warming: Arc<decdn_node::warming_allowance::WarmingAllowance>,
     frequency_estimator: Option<Arc<dyn decdn_cache::FrequencyEstimator>>,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
-    let stakers = ConfigStakerSet::new(providers.iter().copied().collect());
+    let participants = ConfigParticipatingSet::new(providers.iter().copied().collect());
     let mut dir = HashMap::new();
     dir.insert(U256::ZERO, providers);
     let (engine, engine_tmp) = throwaway_engine()
@@ -13479,7 +13482,7 @@ async fn build_origin_economics(
             None,
         ),
         routing_table: Arc::new(Mutex::new(RoutingTable::new(b_dht))),
-        staker_set: Arc::new(stakers) as Arc<dyn StakerSet>,
+        participating_set: Arc::new(participants) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
         addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
@@ -14419,7 +14422,7 @@ async fn spawn_holder_on(
                             };
                             // An open of a span the holder does not cover is
                             // answered `NotFound` with its blocks, as the real
-                            // handler answers a staker: an honest answer, not a
+                            // handler answers a participant: an honest answer, not a
                             // refusal, so it gives its slot back.
                             let served = answer_open(
                                 &mut send,
@@ -14807,7 +14810,7 @@ async fn spawn_dht_record_server(
         rate_limiter,
         permissive_limiter(&metrics),
         Arc::clone(&metrics),
-        Arc::new(ConfigStakerSet::new(HashSet::new())) as Arc<dyn StakerSet>,
+        Arc::new(ConfigParticipatingSet::new(HashSet::new())) as Arc<dyn ParticipatingSet>,
         test_support::verifier(),
         records,
     ));
@@ -14918,7 +14921,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
     .await?;
     let p_dht = DhtNodeId::from_bytes(*p_id.as_bytes());
     let o_dht = DhtNodeId::from_bytes(*o_id.as_bytes());
-    // A staked peer with no endpoint: every open to it fails.
+    // A participating peer with no endpoint: every open to it fails.
     let d_dht = DhtNodeId::from_bytes(*fresh_key().public().as_bytes());
     let opened = |node_id: DhtNodeId, coverage: Coverage| CachedCandidate {
         node_id,
@@ -14942,7 +14945,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         DiscoveryCase::DeadOnly => vec![d_dht],
     };
     let mut discovery = FixtureDiscovery {
-        stakers: HashSet::from([p_dht, o_dht, d_dht]),
+        participants: HashSet::from([p_dht, o_dht, d_dht]),
         directory: HashMap::from([(U256::ZERO, directory)]),
         dht_peers: Vec::new(),
         open_fanout: if case == DiscoveryCase::DirectoryPastFanout {
@@ -14982,7 +14985,7 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         discovery.dht_peers.push((dht_id, dht_addr));
         dht_server = Some((dht_ep, dht_task));
     }
-    // D has a bonded operator address, so S opens it, and the open fails.
+    // D has a registered operator address, so S opens it, and the open fails.
     let addr_map = HashMap::from([
         (p_dht, p_eth),
         (o_dht, o_eth),
@@ -15421,7 +15424,7 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     };
     let candidate_cache = CandidateCache::new();
     let discovery = FixtureDiscovery {
-        stakers: HashSet::from([f_dht, o_dht]),
+        participants: HashSet::from([f_dht, o_dht]),
         directory: HashMap::from([(U256::ZERO, vec![o_dht])]),
         dht_peers: Vec::new(),
         open_fanout: 5,
@@ -15563,14 +15566,14 @@ async fn a_serve_miss_handshakes_with_the_first_runs_holder() -> Result<()> {
     Ok(())
 }
 
-/// S runs its network miss path only for a requester that is not an active
-/// staker (ADR 005 § Discovery opens). A staker's request for a blob S lacks
+/// S runs its network miss path only for a requester that is not a
+/// participating operator (ADR 005 § Discovery opens). A participant's request for a blob S lacks
 /// gets a signed `NotFound` at once and opens no upstream leg, so proxies never
 /// chain and partial holders never pull for each other (#2224). A client's
 /// request for the same blob opens S's upstream leg.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()> {
+async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Result<()> {
     let (_block_guard, _payload, hash) = two_block_blob()?;
     let ab_pool_id = B256::repeat_byte(0xA5);
     let s_buyer = Arc::new(PrivateKeySigner::random());
@@ -15585,9 +15588,9 @@ async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()>
     let task_u = spawn_a_counting_stalling_server(ep_u.clone(), Arc::clone(&u_streams));
     let u_dht = DhtNodeId::from_bytes(*u_id.as_bytes());
 
-    // Two leaves, each on its own lane at S: the staker is an active staker (a
-    // node), the client is not.
-    let (staker_sk, staker_eth, staker_ch) = (
+    // Two leaves, each on its own lane at S: the participant is a participating
+    // operator (a node), the client is not.
+    let (participant_sk, participant_eth, participant_ch) = (
         fresh_key(),
         Arc::new(PrivateKeySigner::random()),
         B256::repeat_byte(0x60),
@@ -15599,8 +15602,8 @@ async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()>
     );
     let mut discovery = FixtureDiscovery::directory_only(vec![u_dht], U256::ZERO);
     discovery
-        .stakers
-        .insert(DhtNodeId::from_bytes(*staker_sk.public().as_bytes()));
+        .participants
+        .insert(DhtNodeId::from_bytes(*participant_sk.public().as_bytes()));
 
     let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, s_metrics, _) =
         build_serving_node(
@@ -15611,7 +15614,7 @@ async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()>
             HashMap::from([(u_dht, u_eth.address())]),
             &[(u_id, addr_u)],
             &[
-                (staker_ch, staker_eth.address()),
+                (participant_ch, participant_eth.address()),
                 (client_ch, client_eth.address()),
             ],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -15619,30 +15622,30 @@ async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()>
         .await?;
     let task_s = spawn_server_concurrent(ep_s.clone(), handler_s);
 
-    let (ep_staker, _) = local_endpoint(staker_sk.clone(), vec![]).await?;
+    let (ep_participant, _) = local_endpoint(participant_sk.clone(), vec![]).await?;
     let (ep_client, _) = local_endpoint(client_sk.clone(), vec![]).await?;
 
-    // The staker asks for the whole blob: refused at once, with no upstream
+    // The participant asks for the whole blob: refused at once, with no upstream
     // open.
     let refused = tokio::time::timeout(
         Duration::from_secs(5),
         leaf_paced_pull(
-            &ep_staker,
+            &ep_participant,
             s_target.clone(),
-            B256::from(*staker_sk.public().as_bytes()),
-            &staker_eth,
+            B256::from(*participant_sk.public().as_bytes()),
+            &participant_eth,
             s_operator,
-            staker_ch,
+            participant_ch,
             hash,
             RATE,
             None,
         ),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("the staker's request was not answered at once"))?;
+    .map_err(|_| anyhow::anyhow!("the participant's request was not answered at once"))?;
     let err = refused
         .err()
-        .ok_or_else(|| anyhow::anyhow!("the staker's request was served"))?;
+        .ok_or_else(|| anyhow::anyhow!("the participant's request was served"))?;
     anyhow::ensure!(
         format!("{err:#}").contains("NotFound"),
         "the refusal is a miss on the wire: {err:#}"
@@ -15650,7 +15653,7 @@ async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()>
     tokio::time::sleep(Duration::from_millis(250)).await;
     anyhow::ensure!(
         u_streams.load(Ordering::SeqCst) == 0,
-        "the staker's request opened an upstream leg"
+        "the participant's request opened an upstream leg"
     );
     anyhow::ensure!(
         counter_value(&s_metrics, "serve_stream_rejected_cache_miss_total")? == 1,
@@ -15677,7 +15680,11 @@ async fn a_staker_requester_gets_not_found_with_no_upstream_open() -> Result<()>
     .map_err(|_| anyhow::anyhow!("the client's request opened no upstream leg"))?;
 
     client.abort();
-    shutdown([task_s, task_u], [&ep_staker, &ep_client, &ep_s, &ep_u]).await?;
+    shutdown(
+        [task_s, task_u],
+        [&ep_participant, &ep_client, &ep_s, &ep_u],
+    )
+    .await?;
     Ok(())
 }
 

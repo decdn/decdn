@@ -466,7 +466,7 @@ async fn run_fetch_until_ready(data_dir: &std::path::Path, args: &[String]) -> a
 
 /// The `decdn get` argv (after the `get` subcommand) to pull `hash` from
 /// `node` over the explicit-node path, with chain coordinates as flags so no
-/// config file is needed. `--capacity-bond-address` is required: it is the
+/// config file is needed. `--operator-registry-address` is required: it is the
 /// EIP-712 `verifyingContract` the buyer signs its ADR 005 client identity
 /// binding against, and the node refuses to serve a paid request that carries no
 /// verified binding — even for a blob it already holds.
@@ -500,8 +500,8 @@ fn fetch_argv(
         ),
         "--pool-rpc-url".into(),
         chain.rpc_url(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--data-dir".into(),
         data_dir.display().to_string(),
         "--keystore".into(),

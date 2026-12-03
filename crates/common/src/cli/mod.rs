@@ -37,10 +37,10 @@ pub use get::GetArgs;
 pub use key_gen::KeyGenArgs;
 pub use node::{
     ChainArgs, DEFAULT_DEPOSIT_EPOCHS, DeclareArgs, DepositArgs, DepositCommand, DepositFundArgs,
-    DepositWithdrawArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs, EvictArgs,
-    HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, ReceiveSweepsArgs,
-    RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs, SweepArgs, TopArgs,
-    UpdateMultiaddrsArgs, UpdateRegionArgs,
+    DepositRejoinArgs, DepositWithdrawArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs,
+    EvictArgs, HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs,
+    ReceiveSweepsArgs, RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs,
+    SweepArgs, TopArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
 };
 pub use origin::{OriginArgs, OriginBundleArgs, OriginCommand, OriginIndexArgs};
 pub use pool::{

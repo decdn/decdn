@@ -9,7 +9,7 @@
 //! `cast send … updateMultiaddrs(bytes)` reproducing `pack_multiaddrs`'s framing
 //! by hand. This command is the one-command fix: it packs the addresses with the
 //! exact `node_register::pack_multiaddrs` encoding `register` uses and submits
-//! `CapacityBond.updateMultiaddrs` from the operator Ethereum key.
+//! `OperatorRegistry.updateMultiaddrs` from the operator Ethereum key.
 //!
 //! The set fully REPLACES what is on-chain — the contract stores the field
 //! verbatim rather than merging.
@@ -29,8 +29,8 @@ use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
 use decdn_common::cli;
-use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::node_register;
+use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
 
@@ -53,10 +53,17 @@ pub async fn run(
         node_register::pack_multiaddrs(&args.multiaddrs)
     })
     .await?;
-    let (operator, cb_addr) = (session.operator, session.resolved.capacity_bond_address);
-    let bond = session.capacity_bond();
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
+    let registry = session.operator_registry();
 
-    let plan = build_plan(&bond, operator, cb_addr, args.multiaddrs.len(), &packed).await?;
+    let plan = build_plan(
+        &registry,
+        operator,
+        registry_addr,
+        args.multiaddrs.len(),
+        &packed,
+    )
+    .await?;
 
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
@@ -75,7 +82,7 @@ pub async fn run(
     // the hash rather than read as "nothing happened".
     let mut tx = None;
     let result = chain_ctx::send(
-        bond.updateMultiaddrs(Bytes::from(packed)),
+        registry.updateMultiaddrs(Bytes::from(packed)),
         "updateMultiaddrs",
         Some(
             "the node must be active and within the maxMultiaddrSize ceiling, and the \
@@ -97,8 +104,8 @@ pub async fn run(
 /// [`ensure_submittable`] are testable without a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// The `CapacityBond` the transaction targets.
-    pub(crate) capacity_bond: Address,
+    /// The `OperatorRegistry` the transaction targets.
+    pub(crate) operator_registry: Address,
     /// The operator Ethereum address signing the update.
     pub(crate) operator: Address,
     /// The node id whose addresses are being (re)published. Zero when the
@@ -129,30 +136,31 @@ pub(crate) struct Plan {
 /// Read the operator's registry state and the two governable guardrails, plus
 /// the head block timestamp the cooldown is measured against.
 async fn build_plan<P: Provider + Clone>(
-    bond: &CapacityBond::CapacityBondInstance<P>,
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
-    capacity_bond: Address,
+    operator_registry: Address,
     multiaddr_count: usize,
     packed: &[u8],
 ) -> anyhow::Result<Plan> {
-    let ctx = |what: &str| format!("failed to read {what} from CapacityBond at {capacity_bond}");
+    let ctx =
+        |what: &str| format!("failed to read {what} from OperatorRegistry at {operator_registry}");
 
-    let info = bond
+    let info = registry
         .getNodeByAddress(operator)
         .call()
         .await
         .with_context(|| ctx("getNodeByAddress"))?;
-    let max_multiaddr_size = bond
+    let max_multiaddr_size = registry
         .maxMultiaddrSize()
         .call()
         .await
         .with_context(|| ctx("maxMultiaddrSize"))?;
-    let cooldown = bond
+    let cooldown = registry
         .multiaddrUpdateCooldown()
         .call()
         .await
         .with_context(|| ctx("multiaddrUpdateCooldown"))?;
-    let head_timestamp = chain_ctx::head_timestamp(bond.provider()).await?;
+    let head_timestamp = chain_ctx::head_timestamp(registry.provider()).await?;
 
     // Saturating rather than `try_into`: the cooldown is a governance parameter
     // bounded far below `u64::MAX`, so a value past `u64` is unreachable — and
@@ -162,7 +170,7 @@ async fn build_plan<P: Provider + Clone>(
     let packed_size = packed.len();
 
     Ok(Plan {
-        capacity_bond,
+        operator_registry,
         operator,
         node_id: info.nodeId,
         active: info.active,
@@ -262,7 +270,7 @@ pub(crate) fn write_plan(
         let value = serde_json::json!({
             "submitted": tx.is_some(),
             "dry_run": dry_run,
-            "capacity_bond": format!("{:#x}", p.capacity_bond),
+            "operator_registry": format!("{:#x}", p.operator_registry),
             "operator": format!("{:#x}", p.operator),
             "node_id": format!("{:#x}", p.node_id),
             "active": p.active,
@@ -277,7 +285,7 @@ pub(crate) fn write_plan(
         });
         return writeln!(w, "{value}");
     }
-    writeln!(w, "capacity_bond={:#x}", p.capacity_bond)?;
+    writeln!(w, "operator_registry={:#x}", p.operator_registry)?;
     writeln!(w, "operator={:#x}", p.operator)?;
     writeln!(w, "node_id={:#x}", p.node_id)?;
     writeln!(w, "active={}", p.active)?;

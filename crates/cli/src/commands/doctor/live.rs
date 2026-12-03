@@ -15,6 +15,19 @@ pub(crate) struct LiveInfo {
     pub(crate) daemon_running: bool,
     /// The daemon's reported `decdn_cache_bytes` gauge, when scraped.
     pub(crate) cache_bytes: Option<u64>,
+    /// The operator address the daemon's `admin_v1_status` reports.
+    pub(crate) operator: Option<String>,
+}
+
+impl LiveInfo {
+    /// No daemon answered, or none was asked.
+    pub(crate) const fn offline() -> Self {
+        Self {
+            daemon_running: false,
+            cache_bytes: None,
+            operator: None,
+        }
+    }
 }
 
 /// Extract the `decdn_cache_bytes` gauge value from Prometheus text. Matches
@@ -77,10 +90,7 @@ pub(crate) async fn probe_live(
             detail: None,
             remediation: None,
         });
-        return LiveInfo {
-            daemon_running: false,
-            cache_bytes: None,
-        };
+        return LiveInfo::offline();
     };
 
     let Ok(client) = crate::commands::node::build_admin_client(&admin_url, dur) else {
@@ -92,10 +102,7 @@ pub(crate) async fn probe_live(
             detail: None,
             remediation: None,
         });
-        return LiveInfo {
-            daemon_running: false,
-            cache_bytes: None,
-        };
+        return LiveInfo::offline();
     };
 
     let Ok(health) = client.health().await else {
@@ -108,10 +115,7 @@ pub(crate) async fn probe_live(
             detail: None,
             remediation: None,
         });
-        return LiveInfo {
-            daemon_running: false,
-            cache_bytes: None,
-        };
+        return LiveInfo::offline();
     };
 
     let mismatch = matches!(health.binding, BindingStatus::Mismatch);
@@ -145,8 +149,8 @@ pub(crate) async fn probe_live(
             title: "node is not active in the on-chain registry".into(),
             detail: None,
             remediation: Some(
-                "run `decdn node register`, and check the deposit covers an epoch with \
-                 `decdn node deposit fund --dry-run`"
+                "the Operator finding names the cause: run `decdn node register`, `decdn node \
+                 deposit fund` or `decdn node deposit rejoin`"
                     .into(),
             ),
         });
@@ -154,10 +158,18 @@ pub(crate) async fn probe_live(
 
     // Scrape decdn_cache_bytes from the metrics endpoint (best-effort).
     let cache_bytes = scrape_cache_bytes(cfg, dur).await;
+    // The operator the seat check reads (best-effort: a node without chain
+    // wiring reports none).
+    let operator = client
+        .status()
+        .await
+        .ok()
+        .and_then(|status| status.operator_address);
 
     LiveInfo {
         daemon_running: true,
         cache_bytes,
+        operator,
     }
 }
 

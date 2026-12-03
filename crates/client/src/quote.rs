@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use alloy::primitives::{Address, U256};
-use decdn_incentive::capacity_bond_domain;
+use decdn_incentive::operator_registry_domain;
 use decdn_incentive::rate::min_payment;
 use futures_util::StreamExt as _;
 use iroh::{EndpointAddr, PublicKey, RelayUrl};
@@ -206,7 +206,7 @@ impl CensusNodes {
 
 /// The nodes a pull of `discovery` can draw from, for a [`census`]: a bundle
 /// pull's list ([`crate::bundle::select_nodes`]), the peer store's
-/// identity-fresh records, else one `CapacityBond` read. The site's region
+/// identity-fresh records, else one `OperatorRegistry` read. The site's region
 /// allowlist narrows the list, with a single fetch's widening rule, unless it
 /// is the registry-outage fallback; the list is not sampled down. A pinned
 /// node is the list alone. Resolve the nodes before you unlock a key, so a
@@ -253,7 +253,7 @@ pub async fn census_nodes(
 /// `NotFound` when it finds none. The census cancels
 /// every stream once it has answered, so it pays nothing. `namespace_id` is
 /// the routing hint each open carries. Every answer is verified against its
-/// operator's address under `chain`'s `CapacityBond` domain before it counts
+/// operator's address under `chain`'s `OperatorRegistry` domain before it counts
 /// (ADR 005 § Signer binding), and every verified answer is recorded in `site`'s peer store, so a
 /// pull that follows ranks on fresh RTTs.
 ///
@@ -273,8 +273,10 @@ pub async fn census(
         outage_fallback,
     } = nodes;
     let outage_fallback = *outage_fallback;
-    let stream_dom =
-        capacity_bond_domain(chain.governance.chain_id, chain.governance.capacity_bond);
+    let stream_dom = operator_registry_domain(
+        chain.governance.chain_id,
+        chain.governance.operator_registry,
+    );
     // The whole blob, with no rate ceiling: the census keeps every answer,
     // and `serve_order` applies the ceiling the pull would.
     let spec = OpenSpec {

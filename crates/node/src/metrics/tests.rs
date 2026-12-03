@@ -426,24 +426,24 @@ fn adr_registry_names_are_exported() {
 /// A republish overwrites counts and removes a region that left, rather
 /// than leaving it exported at its last value.
 #[test]
-fn staker_set_active_by_region_replaces_the_previous_map() {
+fn participating_set_by_region_replaces_the_previous_map() {
     let metrics = Metrics::new();
     let de = Region::parse("DE").unwrap();
     let us = Region::parse("US").unwrap();
-    metrics.staker_set_active_by_region(&BTreeMap::from([(de, 2), (us, 1)]), 1);
-    metrics.staker_set_active_by_region(&BTreeMap::from([(de, 1)]), 0);
+    metrics.participating_set_by_region(&BTreeMap::from([(de, 2), (us, 1)]), 1);
+    metrics.participating_set_by_region(&BTreeMap::from([(de, 1)]), 0);
 
     let text = metrics.encode().unwrap();
     let has = |line: &str| text.lines().any(|l| l == line);
     assert!(
-        has(r#"decdn_staker_set_active_by_region{node_region="DE"} 1"#),
+        has(r#"decdn_participating_set_by_region{node_region="DE"} 1"#),
         "{text}"
     );
     assert!(
         !text.contains(r#"node_region="US""#),
         "a departed region kept its series"
     );
-    assert!(has("decdn_staker_set_active_unknown_region 0"), "{text}");
+    assert!(has("decdn_participating_set_unknown_region 0"), "{text}");
 }
 
 /// Every `reason` of `decdn_capability_intake_dropped_total` exports at zero
@@ -1004,8 +1004,8 @@ fn chain_refresh_metrics_start_at_zero_and_move() {
     let metrics = Metrics::new();
     let text = metrics.encode().unwrap();
     for name in [
-        "decdn_staker_set_active_count",
-        "decdn_capacity_bond_registry_resync_failures_total",
+        "decdn_participating_set_count",
+        "decdn_operator_registry_resync_failures_total",
         "decdn_blacklist_ledger_poll_failures_total",
         "decdn_blacklist_enforcement_failures_total",
         "decdn_chain_snapshot_head_fallbacks_total",
@@ -1016,16 +1016,16 @@ fn chain_refresh_metrics_start_at_zero_and_move() {
             "{name} should be exposed at zero:\n{text}"
         );
     }
-    metrics.staker_set_active_count(7);
-    metrics.capacity_bond_registry_resync_failure();
+    metrics.participating_set_count(7);
+    metrics.operator_registry_resync_failure();
     metrics.blacklist_ledger_poll_failure();
     metrics.blacklist_enforcement_failure(2);
     metrics.chain_snapshot_head_fallback();
     metrics.origin_seat_reseed_failure();
     let text = metrics.encode().unwrap();
     for (name, value) in [
-        ("decdn_staker_set_active_count", 7),
-        ("decdn_capacity_bond_registry_resync_failures_total", 1),
+        ("decdn_participating_set_count", 7),
+        ("decdn_operator_registry_resync_failures_total", 1),
         ("decdn_blacklist_ledger_poll_failures_total", 1),
         ("decdn_blacklist_enforcement_failures_total", 2),
         ("decdn_chain_snapshot_head_fallbacks_total", 1),
@@ -1043,13 +1043,13 @@ fn chain_refresh_liveness_gauges_stamp_wall_clock() {
     let before = unix_now_secs();
 
     metrics.blacklist_watcher_tick();
-    metrics.capacity_bond_registry_resync();
+    metrics.operator_registry_resync();
     metrics.origin_seat_reseed();
 
     let text = metrics.encode().unwrap();
     for name in [
         "decdn_blacklist_watcher_last_tick_timestamp_seconds",
-        "decdn_capacity_bond_registry_last_resync_timestamp_seconds",
+        "decdn_operator_registry_last_resync_timestamp_seconds",
         "decdn_origin_seat_last_reseed_timestamp_seconds",
     ] {
         let floor = u64::try_from(before).unwrap();

@@ -20,13 +20,13 @@ pub struct GovernanceChain {
     /// The JSON-RPC endpoint of the governance chain: every registry read
     /// goes through it.
     pub rpc_url: String,
-    /// The governance chain id. The `CapacityBond` domain (discovery answers,
+    /// The governance chain id. The `OperatorRegistry` domain (discovery answers,
     /// stream responses and the client identity binding) is built for it.
     pub chain_id: u64,
-    /// The `CapacityBond` registry discovery reads, and the `verifyingContract`
+    /// The `OperatorRegistry` discovery reads, and the `verifyingContract`
     /// of the domain every discovery answer, stream response and client
     /// identity binding signs under.
-    pub capacity_bond: Address,
+    pub operator_registry: Address,
 }
 
 /// One `PaymentPool` contract a pull can pay through, and the RPC endpoint of

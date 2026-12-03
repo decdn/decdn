@@ -18,15 +18,15 @@
 //!
 //! ```text
 //! EIP712Domain {
-//!     name: "CapacityBond",
+//!     name: "OperatorRegistry",
 //!     version: "1",
 //!     chainId: <governance chain id>,
-//!     verifyingContract: <CapacityBond deployment address>,
+//!     verifyingContract: <OperatorRegistry deployment address>,
 //! }
 //! ```
 //!
-//! The signature shares the `CapacityBond` domain
-//! ([`crate::capacity_bond_domain`]) with the client-binding signatures, which
+//! The signature shares the `OperatorRegistry` domain
+//! ([`crate::operator_registry_domain`]) with the client-binding signatures, which
 //! binds it to one chain and one deployment. The `StreamResponse` type name
 //! differs from every other type signed under that domain, so no other
 //! signature verifies as a stream response.

@@ -283,7 +283,7 @@ fn billed_bytes(data_dir: &std::path::Path, provider: Address) -> anyhow::Result
 /// journey, with the pool's single `--working-deposit-micro-usdc` as a parameter.
 /// The pool opens at this deposit and every recovery top-up restores it back
 /// toward it, so a blob whose cost exceeds it exhausts the deposit mid-stream and
-/// the funding recovery step tops up. `--capacity-bond-address` is required: it is the
+/// the funding recovery step tops up. `--operator-registry-address` is required: it is the
 /// EIP-712 `verifyingContract` the buyer signs its ADR 005 client identity
 /// binding against, and the node refuses to serve a paid request that carries no
 /// verified binding — even for a blob it already holds.
@@ -318,8 +318,8 @@ fn topup_fetch_argv_with_deposits(
         ),
         "--pool-rpc-url".into(),
         chain.rpc_url(),
-        "--capacity-bond-address".into(),
-        format!("{}", chain.addrs().capacity_bond),
+        "--operator-registry-address".into(),
+        format!("{}", chain.addrs().operator_registry),
         "--data-dir".into(),
         data_dir.display().to_string(),
         "--keystore".into(),

@@ -802,7 +802,7 @@ impl NodeOrigin {
     /// `requester` is the node the serve answers. It is never a candidate: pulling
     /// from it would hand it back its own bytes, and two nodes that each lack part
     /// of the blob would pull from each other in a loop. An upstream runs no miss
-    /// path for this node, an active staker ([`NodeOrigin::is_active_staker`]),
+    /// path for this node, a participating operator ([`NodeOrigin::is_participating`]),
     /// so no longer loop forms either.
     ///
     /// The walk is cached-first: a candidate-cache entry that spans the blob is

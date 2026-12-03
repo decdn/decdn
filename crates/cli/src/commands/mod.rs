@@ -37,6 +37,7 @@ pub mod pull_progress;
 pub mod receipt;
 pub mod register;
 pub mod rotate_key;
+pub(crate) mod seat;
 pub mod self_update;
 pub mod setup;
 pub mod sponsor;

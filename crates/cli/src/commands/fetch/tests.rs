@@ -5,8 +5,8 @@ use decdn_client::NoSourceHasBlob;
 use decdn_client::ProvenSize;
 use decdn_client::bundle::parse_hash;
 use decdn_common::config::DEFAULT_CHAIN_ID;
-use decdn_incentive::capacity_bond_domain;
 use decdn_incentive::eth_identity;
+use decdn_incentive::operator_registry_domain;
 use std::assert_matches;
 
 fn common() -> cli::ClientFetchArgs {
@@ -18,7 +18,7 @@ fn common() -> cli::ClientFetchArgs {
         provider_address: Some("0x0000000000000000000000000000000000000001".into()),
         governance: cli::GovernanceChainArgs::default(),
         payment: cli::PoolSelectArgs::default(),
-        capacity_bond_address: None,
+        operator_registry_address: None,
         region: None,
         proxy_warming: false,
         proxy_warming_rtt_threshold_ms: 150,
@@ -52,7 +52,7 @@ fn keystore_password_file_flows_through_and_defaults_to_none() {
     let file = config(
         "[blockchain]\nrpc_url = \"http://config:8545\"\n\
          payment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\n\
-         capacity_bond_address = \"0x4444444444444444444444444444444444444444\"\n",
+         operator_registry_address = \"0x4444444444444444444444444444444444444444\"\n",
     );
     assert!(
         resolve_chain(&common(), &file)
@@ -135,7 +135,7 @@ fn ctx() -> PoolContext {
         provider: Address::ZERO,
         deposit: U256::ZERO,
         client_signer: Arc::new(PrivateKeySigner::random()),
-        voucher_domain: capacity_bond_domain(1, Address::ZERO),
+        voucher_domain: operator_registry_domain(1, Address::ZERO),
         prior_bytes_delivered: U256::ZERO,
         prior_amount: U256::ZERO,
         client_binding: None,
@@ -320,7 +320,7 @@ fn signed_open(rate_per_mb: u64, error: StreamError) -> anyhow::Error {
     };
     let operator = PrivateKeySigner::random();
     let sig = StreamSigData::from_response_body(&body)
-        .sign(&operator, &capacity_bond_domain(1, Address::ZERO))
+        .sign(&operator, &operator_registry_domain(1, Address::ZERO))
         .unwrap();
     let response = StreamResponse {
         body,
@@ -433,9 +433,9 @@ fn flags_override_config() {
     let pp = "0x1111111111111111111111111111111111111111";
     c.payment.pool = Some(format!("eip155:421614:{pp}"));
     c.payment.pool_rpc_url = Some("http://flag:8545".into());
-    c.capacity_bond_address = Some("0x2222222222222222222222222222222222222222".into());
+    c.operator_registry_address = Some("0x2222222222222222222222222222222222222222".into());
     let file = config(
-        "[blockchain]\nrpc_url = \"http://config:8545\"\nchain_id = 1\npayment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\ncapacity_bond_address = \"0x4444444444444444444444444444444444444444\"\n",
+        "[blockchain]\nrpc_url = \"http://config:8545\"\nchain_id = 1\npayment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\noperator_registry_address = \"0x4444444444444444444444444444444444444444\"\n",
     );
     let r = resolve_chain(&c, &file).unwrap();
     assert_eq!(
@@ -456,7 +456,7 @@ fn flags_override_config() {
 #[test]
 fn the_governance_rpc_is_required() {
     let file = config(
-        "[blockchain]\npayment_chains = [{ rpc_url = \"http://pay:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\ncapacity_bond_address = \"0x4444444444444444444444444444444444444444\"\n",
+        "[blockchain]\npayment_chains = [{ rpc_url = \"http://pay:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\noperator_registry_address = \"0x4444444444444444444444444444444444444444\"\n",
     );
     let err = resolve_chain(&common(), &file).expect_err("no governance rpc");
     assert!(err.to_string().contains("--governance-rpc-url"), "{err}");
@@ -469,13 +469,13 @@ fn the_governance_rpc_is_required() {
 }
 
 /// The governance chain and each payment chain keep their own RPC endpoint
-/// and chain id: registry reads and the `CapacityBond` domain use the
+/// and chain id: registry reads and the `OperatorRegistry` domain use the
 /// governance chain, vouchers each pool's payment chain.
 #[test]
 fn governance_and_payment_chains_stay_apart() {
     let file = config(
         "[blockchain]\nrpc_url = \"http://gov:8545\"\nchain_id = 11155111\n\
-         capacity_bond_address = \"0x5555555555555555555555555555555555555555\"\n\
+         operator_registry_address = \"0x5555555555555555555555555555555555555555\"\n\
          [[blockchain.payment_chains]]\nrpc_url = \"http://arb:8545\"\nchain_id = 421614\n\
          payment_pools = [\"0x3333333333333333333333333333333333333333\", \
          \"0x6666666666666666666666666666666666666666\"]\n\
@@ -510,7 +510,7 @@ fn governance_and_payment_chains_stay_apart() {
 #[test]
 fn config_fills_unset_flags_and_defaults() {
     let file = config(
-        "[blockchain]\nrpc_url = \"http://config:8545\"\npayment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\ncapacity_bond_address = \"0x4444444444444444444444444444444444444444\"\nbuyer_working_deposit_micro_usdc = 5000000\n",
+        "[blockchain]\nrpc_url = \"http://config:8545\"\npayment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\noperator_registry_address = \"0x4444444444444444444444444444444444444444\"\nbuyer_working_deposit_micro_usdc = 5000000\n",
     );
     let r = resolve_chain(&common(), &file).unwrap();
     assert_eq!(r.config.first_pool().unwrap().rpc_url, "http://config:8545");
@@ -533,7 +533,7 @@ fn config_fills_unset_flags_and_defaults() {
 /// and surface as an opaque `openPool` `ZeroAmount` revert.
 #[test]
 fn resolve_chain_rejects_deposits_the_daemon_resolver_would_reject() {
-    let base = "[blockchain]\nrpc_url = \"http://config:8545\"\npayment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\ncapacity_bond_address = \"0x4444444444444444444444444444444444444444\"\n";
+    let base = "[blockchain]\nrpc_url = \"http://config:8545\"\npayment_chains = [{ rpc_url = \"http://config:8545\", payment_pools = [\"0x3333333333333333333333333333333333333333\"] }]\noperator_registry_address = \"0x4444444444444444444444444444444444444444\"\n";
 
     // A zero working deposit can never open a pool.
     let err = resolve_chain(
@@ -729,7 +729,7 @@ fn a_delegated_slot_rejects_a_key_the_capability_does_not_name() {
         pool_id: B256::repeat_byte(0x11),
         expiry: u64::MAX,
     }
-    .sign(&delegate, &capacity_bond_domain(1, Address::ZERO))
+    .sign(&delegate, &operator_registry_domain(1, Address::ZERO))
     .unwrap();
     let grant = CapabilityGrant::from_signed_capability(&capability);
     assert!(delegated_slot(&grant, Arc::new(delegate.clone())).is_ok());

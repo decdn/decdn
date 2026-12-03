@@ -58,7 +58,7 @@ use decdn_client::{
 };
 use decdn_incentive::{
     LaneKey, LaneState, MemoryPoolStateStore, PoolStateStore, Voucher, binding_signing_hash,
-    capacity_bond_domain, min_payment, signed_to_wire_voucher, stream_sig::StreamSigData,
+    min_payment, operator_registry_domain, signed_to_wire_voucher, stream_sig::StreamSigData,
     voucher_domain,
 };
 use decdn_node::dispatch::ConnectionLimiter;
@@ -89,7 +89,7 @@ const CHAIN_ID: u64 = 421_614;
 const RATE_PER_MB: u64 = 10;
 
 fn stream_domain() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x11))
+    operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x11))
 }
 
 fn payment_domain() -> Eip712Domain {
@@ -114,7 +114,7 @@ fn lane_id(signer: Address) -> decdn_node::handlers::client::LaneId {
 }
 
 fn binding_domain() -> Eip712Domain {
-    capacity_bond_domain(CHAIN_ID, Address::repeat_byte(0x99))
+    operator_registry_domain(CHAIN_ID, Address::repeat_byte(0x99))
 }
 
 /// The loopback suite's fixed EIP-712 domains.

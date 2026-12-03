@@ -3,8 +3,8 @@ use crate::ProvenSize;
 use alloy::primitives::{Bytes, FixedBytes};
 use std::assert_matches;
 
-fn node_info(node_id: [u8; 32], active: bool) -> CapacityBond::NodeInfo {
-    CapacityBond::NodeInfo {
+fn node_info(node_id: [u8; 32], active: bool) -> OperatorRegistry::NodeInfo {
+    OperatorRegistry::NodeInfo {
         nodeId: FixedBytes::from(node_id),
         ethAddress: Address::repeat_byte(0xab),
         active,
@@ -61,7 +61,7 @@ fn with_dial_addrs_is_noop_without_registry_addresses() {
 
 /// The filter keys on the on-chain `isActive` (the `active[]` column of
 /// `getRegisteredNodes`), NOT the raw `NodeInfo.active` registration flag. A
-/// node whose bond sits below its floor is still `NodeInfo.active == true` but
+/// node whose deposit lapsed is still `NodeInfo.active == true` but
 /// `isActive == false`, and the client must drop it up front rather than defer
 /// to probing.
 #[test]
@@ -87,7 +87,7 @@ fn carries_eth_address_and_region() {
 }
 
 /// An unrecognized on-chain hint must cost the node its locality bonus, not
-/// its place in the candidate set — `CapacityBond` accepts any string up to
+/// its place in the candidate set — `OperatorRegistry` accepts any string up to
 /// 16 bytes and ADR 030 declines to tighten it (#1348).
 #[test]
 fn an_unparseable_region_keeps_the_candidate_with_no_region() {
@@ -571,7 +571,9 @@ fn valid_node_id(seed: u8) -> [u8; 32] {
 /// mirroring what `getRegisteredNodes` returns for a page of active operators.
 /// These pagination tests exercise the retry/cursor control flow, not the
 /// active-filter, so every entry is active.
-fn active_page(infos: Vec<CapacityBond::NodeInfo>) -> (Vec<CapacityBond::NodeInfo>, Vec<bool>) {
+fn active_page(
+    infos: Vec<OperatorRegistry::NodeInfo>,
+) -> (Vec<OperatorRegistry::NodeInfo>, Vec<bool>) {
     let n = infos.len();
     (infos, vec![true; n])
 }
@@ -665,7 +667,7 @@ async fn the_retry_budget_is_spent_across_pages_not_refilled() {
 
 #[tokio::test(start_paused = true)]
 async fn a_permanent_failure_is_not_retried() {
-    // A typo'd capacity_bond_address must not cost the user 36 s of silence
+    // A typo'd operator_registry_address must not cost the user 36 s of silence
     // before being told what is wrong.
     let calls = std::cell::Cell::new(0usize);
     let start = tokio::time::Instant::now();
@@ -680,7 +682,7 @@ async fn a_permanent_failure_is_not_retried() {
     assert_eq!(calls.get(), 1, "a deterministic failure is not repeated");
     assert_eq!(tokio::time::Instant::now() - start, Duration::ZERO);
     assert!(format!("{err:#}").contains("will not succeed on retry"));
-    assert!(format!("{err:#}").contains("capacity_bond_address"));
+    assert!(format!("{err:#}").contains("operator_registry_address"));
 }
 
 /// `getRegisteredNodes` returns `page` and `active` as equal-length arrays by
@@ -815,7 +817,7 @@ fn registry_failure_warning_reports_identity_staleness() {
 }
 
 /// Identity past the prune horizon is dropped from the fallback set — a
-/// node absent from the registry this long has likely left the bond set.
+/// node absent from the registry this long has likely left the participating set.
 #[test]
 fn registry_failure_excludes_prunable_identities_from_the_fallback() {
     let cfg = crate::StoreConfig::default();

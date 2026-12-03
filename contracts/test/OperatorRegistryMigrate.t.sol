@@ -308,7 +308,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(dep, 1000e18 + 7);
     }
 
-    function test_migrate_migratedAwayAddressIsNoTarget() public {
+    function test_migrate_migratedAddressIsNoTarget() public {
         _migrate();
         address next = _onboard("next", 0, 0);
         vm.prank(next);

@@ -65,7 +65,7 @@
 // The `sol!`-generated bindings include macro-emitted code that uses
 // patterns workspace clippy denies (raw indexing into ABI fixed-size byte
 // arrays, `unwrap` on infallible conversions). These allows scope the
-// relaxation to this module only — same posture as `capacity_bond`.
+// relaxation to this module only — same posture as `operator_registry`.
 #[allow(
     clippy::expect_used,
     clippy::indexing_slicing,

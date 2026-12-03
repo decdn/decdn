@@ -36,7 +36,7 @@ pub use decdn_incentive::payment_pool::PaymentPool;
 pub use decdn_incentive::content_blacklist::ContentBlacklist;
 
 alloy::sol! {
-    /// Mintable ERC-20 surface (mock USDC + the staking TOKEN). `mint` exists
+    /// Mintable ERC-20 surface (mock USDC + the participation TOKEN). `mint` exists
     /// only on the test MintableUSDC and on Token-with-a-minter; the fixtures
     /// fund accounts through it.
     #[sol(rpc)]
@@ -50,7 +50,7 @@ alloy::sol! {
     /// `OperatorRegistry` operator-onboarding writes, deposit writes and
     /// participation reads.
     #[sol(rpc)]
-    contract CapacityBond {
+    contract OperatorRegistry {
         function fund(address operator, uint256 amount) external;
         function withdraw(uint256 amount, address to) external;
         function pause() external;

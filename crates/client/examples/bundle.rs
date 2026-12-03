@@ -7,7 +7,7 @@
 //! ```
 //!
 //! The governance chain comes from `DECDN_RPC_URL`, `DECDN_CHAIN_ID` and
-//! `DECDN_CAPACITY_BOND`. The payment pool comes from
+//! `DECDN_OPERATOR_REGISTRY`. The payment pool comes from
 //! `DECDN_PAYMENT_RPC_URL`, `DECDN_PAYMENT_CHAIN_ID` and `DECDN_PAYMENT_POOL`.
 //! The local state lives in `DECDN_DATA_DIR`. The delegate is the keystore at
 //! `DECDN_KEYSTORE` (password in `DECDN_KEYSTORE_PASSWORD`) with the `dcap1:`
@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
         GovernanceChain {
             rpc_url: var("DECDN_RPC_URL")?,
             chain_id: var("DECDN_CHAIN_ID")?.parse()?,
-            capacity_bond: var("DECDN_CAPACITY_BOND")?.parse()?,
+            operator_registry: var("DECDN_OPERATOR_REGISTRY")?.parse()?,
         },
         vec![PaymentPoolChain {
             rpc_url: var("DECDN_PAYMENT_RPC_URL")?,
