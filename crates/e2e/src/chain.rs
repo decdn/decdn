@@ -1450,14 +1450,15 @@ impl ChainFixture {
             .context("read TOKEN totalSupply")
     }
 
-    /// `OperatorRegistry.migratedAway(operator)`: the address moved its
-    /// registration away and can never register again.
-    pub async fn migrated_away(&self, operator: Address) -> anyhow::Result<bool> {
+    /// `OperatorRegistry.migratedTo(operator)`: the address the operator
+    /// moved its registration to, or zero. A migrated address can never
+    /// register again.
+    pub async fn migrated_to(&self, operator: Address) -> anyhow::Result<Address> {
         OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
-            .migratedAway(operator)
+            .migratedTo(operator)
             .call()
             .await
-            .context("read migratedAway")
+            .context("read migratedTo")
     }
 
     /// `OperatorRegistry.declaredMbps(operator)`: the self-attested capacity.

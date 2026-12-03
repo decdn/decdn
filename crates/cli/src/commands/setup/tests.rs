@@ -513,6 +513,8 @@ fn sample_plan_with(deposit: u64, target: u64, old_mbps: u64) -> OnboardPlan {
             registry,
             old_mbps: U256::from(old_mbps),
             new_mbps: U256::from(1000u64),
+            run_floor: U256::ZERO,
+            min_declared: U256::from(100u64),
         },
         fund: deposit::FundPlan {
             operator,
@@ -525,6 +527,8 @@ fn sample_plan_with(deposit: u64, target: u64, old_mbps: u64) -> OnboardPlan {
                 rate: U256::from(2u64),
                 effective_mbps: U256::from(1000u64),
                 deposit: U256::from(deposit),
+                since: 0,
+                registered: false,
             },
         },
         target: U256::from(target),
@@ -539,56 +543,11 @@ fn sample_readiness() -> Readiness {
     Readiness {
         registered: true,
         participating: false,
+        participating_since: 0,
         deposit: U256::from(52_000u64),
         declared_mbps: U256::from(1000u64),
         node_id: B256::repeat_byte(0xAB),
     }
-}
-
-#[test]
-fn effective_mbps_with_no_run_takes_the_join_floor() {
-    let e = projected_effective_mbps(
-        U256::ZERO,
-        U256::from(50u64),
-        U256::ZERO,
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(100u64));
-    let e = projected_effective_mbps(
-        U256::ZERO,
-        U256::from(500u64),
-        U256::ZERO,
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(500u64));
-}
-
-#[test]
-fn effective_mbps_during_a_run_keeps_or_lowers_the_floor() {
-    // Unchanged declaration: the run's own floor stands.
-    let e = projected_effective_mbps(
-        U256::from(50u64),
-        U256::from(50u64),
-        U256::from(200u64),
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(200u64));
-    // A new declaration lowers the floor to a lower `minDeclaredMbps`.
-    let e = projected_effective_mbps(
-        U256::from(60u64),
-        U256::from(50u64),
-        U256::from(200u64),
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(100u64));
-    // ...and never raises it.
-    let e = projected_effective_mbps(
-        U256::from(60u64),
-        U256::from(50u64),
-        U256::from(80u64),
-        U256::from(100u64),
-    );
-    assert_eq!(e, U256::from(80u64));
 }
 
 #[test]
@@ -652,6 +611,7 @@ fn onboard_resume_hint_names_the_latest_step() {
         fund: deposit::FundOutcome {
             approve: None,
             fund: Some(fund_tx),
+            since_after: None,
         },
     });
     assert!(funded.contains(&format!("{fund_tx:#x}")), "{funded}");
@@ -676,6 +636,7 @@ fn build_summary_partial_keeps_the_shape_and_the_landed_hashes() {
         fund: deposit::FundOutcome {
             approve: Some(B256::repeat_byte(0xA1)),
             fund: Some(B256::repeat_byte(0xB2)),
+            since_after: None,
         },
     };
     let v = build_summary(
@@ -813,6 +774,7 @@ fn build_summary_register_skipped() {
     assert_eq!(v["preflight"]["clock_ok"], serde_json::json!(true));
     assert_eq!(v["readiness"]["registered"], serde_json::json!(true));
     assert_eq!(v["readiness"]["participating"], serde_json::json!(false));
+    assert_eq!(v["readiness"]["participating_since"], serde_json::json!(0));
     assert_eq!(v["readiness"]["deposit_base"], "52000");
 }
 

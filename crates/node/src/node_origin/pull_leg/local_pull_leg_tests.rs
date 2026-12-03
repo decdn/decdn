@@ -301,34 +301,3 @@ fn an_internal_fault_in_the_chain_is_internal() {
     assert!(!super::is_internal_fault(&origin));
     assert!(!super::is_internal_fault(&anyhow::anyhow!("bare")));
 }
-
-/// The store's import failure as iroh-blobs reports a failed data-file write
-/// (a full disk among them): a kind-less I/O error under a context, inside
-/// [`CacheError::Store`].
-fn full_disk_store_fault() -> decdn_cache::CacheError {
-    let io = iroh_blobs::api::Error::from(std::io::Error::other("write batch failed"));
-    decdn_cache::CacheError::Store(anyhow::Error::new(io).context("admit_bao_stream: store import"))
-}
-
-/// A fault of this node's own store ends the assembly instead of moving the
-/// range to the next holder: every holder's bytes land in the same store. It
-/// holds whether the `CacheError` is the root (an admit) or boxed under a
-/// `RangedStoreError::Backend` (a store query).
-#[test]
-fn a_full_disk_under_a_store_fault_ends_the_assembly() {
-    let admitted = anyhow::Error::from(full_disk_store_fault());
-    assert!(super::ends_the_assembly(&admitted), "{admitted:#}");
-
-    let ranged = anyhow::Error::new(decdn_bao_range::RangedStoreError::Backend(Box::new(
-        full_disk_store_fault(),
-    )));
-    assert!(super::ends_the_assembly(&ranged), "{ranged:#}");
-
-    let fed = anyhow::Error::from(decdn_cache::CacheError::Feed(anyhow::anyhow!(
-        "stream ended early"
-    )));
-    assert!(
-        !super::ends_the_assembly(&fed),
-        "a short delivery is the holder's, so the range moves on: {fed:#}"
-    );
-}

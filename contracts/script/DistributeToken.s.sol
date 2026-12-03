@@ -11,7 +11,7 @@ import { BetaToken } from "../src/BetaToken.sol";
 ///         testnet or the closed beta. Each operator receives one budget: a
 ///         100 Mbps seat for `EPOCHS` epochs at the launch burn share `K_WAD`,
 ///         plus `BUFFER_BPS` on top. There are no top-ups.
-/// @dev    The budget follows the burn `d × k × totalSupply` per epoch
+/// @dev    The budget follows the burn `d × k × totalSupply / 1e18` per epoch
 ///         (ADR 042 § The burn), read against the token's supply at run time.
 ///
 ///         Required env vars:

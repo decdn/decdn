@@ -912,7 +912,7 @@ impl DhtHandler {
             // `closest_active` already caps at `K_BUCKET_SIZE == MAX_CLOSER_NODES`,
             // so the `CloserNodes` invariant always holds; `unwrap_or_default` is
             // a belt-and-braces fallback that can't actually fire. It skips an
-            // entry that lapsed after it entered the table.
+            // entry that lapsed or left after it entered the table.
             wire::CloserNodes::try_new(table.closest_active(
                 target,
                 MAX_CLOSER_NODES,

@@ -43,6 +43,27 @@ fn distinct_address_migration_is_allowed() {
         .expect("a genuinely different address is the whole point of this path");
 }
 
+/// A re-run after a landed migration reports `complete` only for the address
+/// the registration moved to.
+#[test]
+fn the_complete_phase_checks_where_the_registration_went() {
+    let (old, new, other) = (
+        Address::repeat_byte(0x0E),
+        Address::repeat_byte(0x0F),
+        Address::repeat_byte(0x10),
+    );
+    ensure_migrated_here(old, new, new, true).expect("migrated here and registered");
+    let never = ensure_migrated_here(old, Address::ZERO, new, true).unwrap_err();
+    assert!(format!("{never}").contains("not registered"), "{never}");
+    let elsewhere = ensure_migrated_here(old, other, new, true).unwrap_err();
+    assert!(
+        format!("{elsewhere}").contains(&format!("{other:#x}")),
+        "names where it went: {elsewhere}"
+    );
+    let gone = ensure_migrated_here(old, new, new, false).unwrap_err();
+    assert!(format!("{gone}").contains("deregistered"), "{gone}");
+}
+
 #[test]
 fn a_fresh_target_has_no_problem() {
     assert_eq!(TargetState::default().problem(), None);
@@ -60,7 +81,7 @@ fn every_used_target_state_is_named() {
         ),
         (
             TargetState {
-                migrated_away: true,
+                migrated: true,
                 ..TargetState::default()
             },
             "migrated",
@@ -79,31 +100,24 @@ fn every_used_target_state_is_named() {
     }
 }
 
+/// `migrate` folds a deposit the target already holds into the moved one, so
+/// a target someone funded is still a valid target.
 #[test]
-fn a_target_deposit_merges_into_the_moved_one() {
-    let p = Plan {
-        target_deposit: U256::from(7_000u64),
+fn a_target_deposit_joins_the_moved_deposit() {
+    let silent = disclosure(&plan(Phase::Migrate));
+    assert!(!silent.contains("already holds"), "{silent}");
+    let s = disclosure(&Plan {
+        target_deposit: U256::from(7u64),
         ..plan(Phase::Migrate)
-    };
-    assert_eq!(p.deposit_after(), U256::from(57_000u64));
-    let s = disclosure(&p);
+    });
     assert!(
-        s.contains("7000 base units"),
+        s.contains(&format!(
+            "{:#x} already holds 7 base units",
+            Address::repeat_byte(0x0F)
+        )),
         "names the target's deposit: {s}"
     );
-    assert!(s.contains("merges"), "{s}");
-    assert!(
-        s.contains("57000 base units"),
-        "names the merged total: {s}"
-    );
-    let kv = rendered(&p, false, None, true);
-    assert!(kv.lines().any(|l| l == "target_deposit_base=7000"), "{kv}");
-}
-
-#[test]
-fn disclosure_names_no_merge_for_an_empty_target() {
-    let s = disclosure(&plan(Phase::Migrate));
-    assert!(!s.contains("merges"), "{s}");
+    assert!(s.contains("joins the moved deposit"), "{s}");
 }
 
 #[test]

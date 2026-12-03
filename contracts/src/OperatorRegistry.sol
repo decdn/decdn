@@ -20,14 +20,15 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 /// @title OperatorRegistry
 /// @notice Binds iroh NodeIds to operator addresses (ADR 003 § Node Registry)
 ///         and holds each operator's TOKEN deposit. Every 7-day epoch the
-///         registry burns `d × k × totalSupply` from the deposit of each
+///         registry burns `d × k × totalSupply / 1e18` from the deposit of each
 ///         participating operator, where `d = max(declaredMbps, floor)`
 ///         (ADR 042). Participation gates the DHT and vote credit.
 /// @dev    The charge is lazy. The registry keeps a cumulative rate index
 ///         `I(e) = Σ rate(e')`, one append-only entry per epoch, with
 ///         `rate(e) = k × totalSupply / 1e18` read when epoch `e` is first
-///         appended. The first state-changing call in an epoch appends it and
-///         any skipped epochs. An operator's charge since its last touch is
+///         appended. The first settling call (or `scaleK`) in an epoch
+///         appends it and any skipped epochs, all at the rate read then. An
+///         operator's charge since its last touch is
 ///         `d × (I(end) − I(paidThrough))`, where `end` is the current epoch
 ///         or the epoch before the lapse epoch, whichever comes first. The
 ///         lapse epoch is the first epoch whose cumulative charge exceeds the
@@ -125,9 +126,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///      `burnsCharges`.
     uint256 internal transient _pendingBurn;
 
-    /// @notice True for an address that migrated its registration away. It
-    ///         can never register, be funded or migrate again.
-    mapping(address operator => bool) public migratedAway;
+    /// @notice The address an operator migrated its registration to, or
+    ///         zero. An address that migrated can never register, be funded,
+    ///         declare or migrate again.
+    mapping(address operator => address newAddress) public migratedTo;
 
     /// @notice The epoch the operator's current NodeId was bound.
     mapping(address operator => uint64) public nodeIdBoundEpoch;
@@ -261,8 +263,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice `scaleK` would leave `k` outside 50%-120% of its value at the
     ///         start of the epoch, or at 0.
     error KStepOutOfBounds(uint256 newK, uint256 kAtEpochStart);
-    /// @notice `migrate` targets an address that registered, holds a deposit
-    ///         or migrated before.
+    /// @notice `migrate` targets the caller, or an address that registered,
+    ///         holds a node id or migrated before.
     error MigrationTargetUsed(address target);
     /// @notice The new address did not sign the migration.
     error InvalidAcceptance();
@@ -336,7 +338,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     function fund(address operator, uint256 amount) external nonReentrant burnsCharges {
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
-        if (migratedAway[operator]) revert AddressMigrated(operator);
+        if (migratedTo[operator] != address(0)) revert AddressMigrated(operator);
         token.safeTransferFrom(msg.sender, address(this), amount);
         Account memory a = _settle(operator);
         a.deposit = (uint256(a.deposit) + amount).toUint128();
@@ -348,19 +350,23 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     }
 
     /// @notice Settle the caller's charges, then send `amount` of its deposit
-    ///         to `to`. `type(uint256).max` withdraws all of it. The current
+    ///         to `to`. `type(uint256).max` withdraws all of it, and reverts
+    ///         `ZeroAmount` when the settled deposit is 0. The current
     ///         epoch is already paid, so a withdrawal never escapes a charge;
     ///         a deposit left short of the next epoch lapses at that epoch.
     ///         Never paused.
     function withdraw(uint256 amount, address to) external nonReentrant burnsCharges {
         if (to == address(0)) revert ZeroAddress();
-        if (amount == 0) revert ZeroAmount();
         Account memory a = _settle(msg.sender);
         if (amount == type(uint256).max) amount = a.deposit;
+        // A zero-amount guard, never a compared balance: `max` resolves to the
+        // deposit first, so an empty deposit withdraws nothing and reverts.
+        // slither-disable-next-line incorrect-equality
+        if (amount == 0) revert ZeroAmount();
         if (amount > a.deposit) revert InsufficientDeposit(amount, a.deposit);
         a.deposit -= uint128(amount);
         _accounts[msg.sender] = a;
-        if (amount != 0) token.safeTransfer(to, amount);
+        token.safeTransfer(to, amount);
         emit Withdrawn(msg.sender, to, amount, a.deposit);
     }
 
@@ -380,9 +386,11 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice Declare serving capacity in Mbps. The operator pays for
     ///         `max(mbps, floor)` from the next epoch. During a run the
     ///         declaration also lowers the operator's floor to the live
-    ///         `minDeclaredMbps` when that is lower.
+    ///         `minDeclaredMbps` when that is lower. An address that migrated
+    ///         away cannot declare.
     function declareMbps(uint256 mbps) external nonReentrant whenNotPaused burnsCharges {
         if (mbps > MAX_DECLARED_MBPS) revert DeclaredMbpsTooHigh(mbps, MAX_DECLARED_MBPS);
+        if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         Account memory a = _settle(msg.sender);
         uint256 old = a.mbps;
         a.mbps = uint32(mbps);
@@ -427,7 +435,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         bytes calldata ed25519Signature
     ) external nonReentrant whenNotPaused burnsCharges {
         if (termsHash != currentTermsHash) revert TermsHashMismatch(termsHash, currentTermsHash);
-        if (migratedAway[msg.sender]) revert AddressMigrated(msg.sender);
+        if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         if (nodeId == bytes32(0)) revert ZeroNodeId();
         if (multiaddrs.length > maxMultiaddrSize) {
             revert MultiaddrsTooLarge({ size: multiaddrs.length, ceiling: maxMultiaddrSize });
@@ -480,7 +488,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         the bind epoch.
     function bindNodeId(bytes32 nodeId, bytes calldata ed25519Signature) external nonReentrant whenNotPaused {
         if (nodeId == bytes32(0)) revert ZeroNodeId();
-        if (migratedAway[msg.sender]) revert AddressMigrated(msg.sender);
+        if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         address nodeIdOwner = nodeIdToAddress[nodeId];
         if (nodeIdOwner != address(0) && nodeIdOwner != msg.sender) revert NodeIdAlreadyBound(nodeIdOwner);
 
@@ -548,7 +556,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (!oldInfo.active) revert NodeNotActive();
         if (newAddress == address(0)) revert ZeroAddress();
         if (
-            newAddress == from || _nodes[newAddress].ethAddress != address(0) || migratedAway[newAddress]
+            newAddress == from || _nodes[newAddress].ethAddress != address(0) || migratedTo[newAddress] != address(0)
                 || addressToNodeId[newAddress] != bytes32(0)
         ) revert MigrationTargetUsed(newAddress);
         if (!SignatureChecker.isValidSignatureNow(newAddress, migrationDigest(from, newAddress), acceptance)) {
@@ -559,7 +567,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         uint64 epoch = _epoch();
         if (a.since != 0) {
             // The current epoch is paid; tenure restarts with it.
-            if (a.since < epoch) {
+            if (a.since <= epoch) {
                 // The current epoch keeps the capacity it was charged at; a
                 // declaration made earlier in it applies from the next epoch.
                 a.since = uint32(epoch);
@@ -574,7 +582,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.deposit += _accounts[newAddress].deposit;
         _accounts[newAddress] = a;
         delete _accounts[from];
-        migratedAway[from] = true;
+        migratedTo[from] = newAddress;
 
         bytes32 nodeId = oldInfo.nodeId;
         NodeInfo storage info = _nodes[newAddress];
@@ -960,7 +968,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     }
 
     /// @dev Start a run from the next epoch when the deposit covers one epoch
-    ///      at the current rate. `a` must be settled and hold no run.
+    ///      at the current rate. `a` must be settled and hold no run. The
+    ///      settle sets `paidThrough` to the current epoch, which keeps the
+    ///      invariant the index reads need: `since != 0` implies
+    ///      `paidThrough >= startEpoch - 1`.
     function _tryJoin(address operator, Account memory a) internal returns (bool) {
         uint256 floor = minDeclaredMbps;
         uint256 d = _effectiveMbps(a.mbps, floor);

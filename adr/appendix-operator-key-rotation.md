@@ -121,7 +121,7 @@ What follows from the call:
 
 - **The NodeId stays.** The node key on disk keeps serving under the same wire identity. Reputation observations keyed on the NodeId stay.
 - **Tenure restarts.** A run in progress carries over, but `participatingSince` moves to the current epoch, so the `age_ramp` rebuilds from zero ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
-- **The old address is barred.** `migratedAway(old)` becomes true. The old address can never register, be funded, bind a NodeId or migrate again.
+- **The old address is barred.** `migratedTo(old)` records the new address. The old address can never register, be funded, declare, bind a NodeId or migrate again.
 - **Pause.** `migrate` is pause-gated. During a pause, wait for the unpause.
 
 Procedure:

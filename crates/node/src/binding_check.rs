@@ -144,8 +144,8 @@ fn log(status: BindingStatus, local: B256, bound: B256, operator: Address) {
             local_node_id = %local,
             %operator,
             "this operator address has no on-chain node-id binding, so peers will not route to \
-             this node and clients will not accept its responses. Register it with `decdn node register` \
-             (after `decdn node deposit fund`)."
+             this node and clients will not accept its responses. Register it with `decdn setup`, \
+             or `decdn node register` after `decdn node deposit fund`."
         ),
         // `check` never produces `Unknown` past its early return.
         BindingStatus::Unknown => {}

@@ -934,10 +934,11 @@ impl ClientHandler {
     /// counting only the chunks this node does not already hold (#2195). `None`
     /// when this serve drives no pull or the candidates cover the whole gap.
     ///
-    /// It is the test the ranged assembly's first round applies, judged against the
-    /// signed `total_bytes`, so `Some` means the pull cannot fill the range and the
-    /// serve must refuse before `ok: true`. A store read fault fails open (`None`):
-    /// the assembly's own read raises and classifies it.
+    /// It applies the coverage rule the covered-only miss pull runs on (#2227),
+    /// judged against the signed `total_bytes`, so `Some` means the pull cannot
+    /// fill the range and the serve must refuse before `ok: true`. A store read
+    /// fault fails open (`None`): the miss pull's own read raises and classifies
+    /// it.
     async fn pull_range_uncovered(
         &self,
         hash: Hash,

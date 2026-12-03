@@ -11,22 +11,22 @@
 //!    answers with its signed quote, its proven size of the blob and its
 //!    coverage, and ranks them by the quote, the path RTT and the local
 //!    reputation score ([`crate::selection::rank_candidates`]),
-//! 3. pins each planned run's lane on the node's buyer pool, adopts the first
-//!    holder's discovery stream as the first leg, and streams the missing
-//!    ranges straight into the local cache via the gap-driven
-//!    [`decdn_client::drive`] loop (#1682 — resumable, so a pool that runs dry
-//!    mid-blob is topped up and the pull continues at the paid frontier; no
-//!    whole-blob buffer is ever held in RAM), reassigning a faulted range to
-//!    another holder and searching for more holders when none is left,
+//! 3. pulls the missing ranges straight into the local cache on the client's
+//!    acquire loop ([`decdn_client::acquire`], `miss_pull`): each holder's lane
+//!    pins on the node's buyer pool, the first holder's discovery stream is
+//!    its first leg, a faulted range moves to another holder, and more holders
+//!    are discovered when none is left (#1682 — resumable, so a pool that runs
+//!    dry mid-blob is topped up and the pull continues at the paid frontier; no
+//!    whole-blob buffer is ever held in RAM),
 //! 4. records the per-provider [`Outcome`] into the local reputation score
 //!    (ADR 008 §Local Score Calculation).
 //!
 //! Every chunk group of the bao verified-stream is verified against the content
 //! root as it lands and admitted straight into the cache (ADR 038), so a
 //! dishonest provider is detected (and scored [`Outcome::Corruption`]) rather
-//! than surfaced to the caller. The corruption detector is the cache TEE's
-//! verifying decoder; its verdict reaches the scorer via the pull leg's
-//! post-drive `record_outcome` (#915).
+//! than surfaced to the caller. The corruption detector is the cache's
+//! verifying decoder; its verdict reaches the scorer through the lane's
+//! outcome (#915).
 //!
 //! # Deferred initialisation
 //!
@@ -41,19 +41,17 @@ mod backend_source;
 mod buyer_route;
 pub use buyer_route::BuyerPool;
 mod funder;
+mod miss_pull;
+pub(crate) use miss_pull::{planned_len, run_pull_leg};
 mod pull_leg;
-mod ranged_pull;
-pub(crate) use ranged_pull::planned_len;
 mod timed_source;
 
 pub(crate) use backend_source::BackendSource;
 pub(crate) use decdn_cache::CacheStore;
-pub(crate) use funder::NodeFunder;
 #[cfg(any(test, feature = "test-support"))]
 pub use pull_leg::TestPull;
 pub(crate) use pull_leg::{
     CandidateSource, PrimeLeg, PullLegMiss, PullLegTarget, PullLegTrail, run_local_pull_leg,
-    run_pull_leg,
 };
 
 use std::collections::HashMap;
@@ -63,12 +61,11 @@ use std::time::{Duration, Instant};
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256, U256};
 use decdn_cache::Hash;
-use decdn_client::{Connections, RecoveryGate, Stepped};
+use decdn_client::Connections;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_protocol::client::{StreamError, VoucherRejectReason};
 use iroh::{Endpoint, EndpointAddr, PublicKey};
-use timed_source::UpstreamUnattested;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use decdn_reputation::{LocalReputation, Outcome};
 
@@ -88,10 +85,9 @@ use crate::selection::{
 };
 use decdn_client::buyer_pool::ProgressWrite;
 use decdn_client::{
-    BlobTooLarge, Cumulative, HashMismatch, LegNoProgress, LocalPullFault, PoolContext, PoolLedger,
-    PullDeadlines, PullStalled, PullTimeout, RateAboveCeiling, ResumeOffsetPastEnd,
-    UpstreamRateLimited, UpstreamRefused, UpstreamTimestampRejected, UpstreamVoucherRejected,
-    VoucherProgress, sign_client_binding,
+    Cause, Cumulative, LegNoProgress, LocalPullFault, PoolContext, PoolLedger, PullDeadlines,
+    RefusalCause, UpstreamRateLimited, UpstreamRefused, UpstreamTimestampRejected, VoucherProgress,
+    sign_client_binding,
 };
 
 /// The lower of two per-MB rate ceilings, `0` meaning "unbounded" on each
@@ -1169,7 +1165,7 @@ async fn discovery_ctx(deps: &NodeOriginDeps) -> Result<PoolContext, (PullMiss, 
             "node-origin: LOCAL fault signing the discovery binding — this node cannot \
              open any upstream"
         );
-        (PullMiss::LocalFault, PullVerdict::OurLocalFault.as_str())
+        (PullMiss::LocalFault, Cause::OurFault.as_str())
     })
 }
 
@@ -1205,7 +1201,7 @@ struct Gathered {
 /// `attested` origins and the origin directory's candidates for
 /// `namespace_id` that the first round did not resolve (ADR 022
 /// §`FIND_VALUE` Flow, #2195). A DHT answer can hold only partial holders,
-/// and the ranged assembly needs a candidate set that covers every block. An
+/// and the miss pull needs a candidate set that covers every block. An
 /// origin past the first round's `open_fanout` cut is opened here even when
 /// `providers` named it; an origin the first round skipped as suppressed or
 /// wedged is not asked again. An origin answers as a holder of every block,
@@ -1379,8 +1375,8 @@ async fn open_round(
     // the stop condition simply drains to the ceiling; a healthy round selects at the speed
     // of its fastest good answers.
     //
-    // The round stops once the admitted holders' coverage union spans the blob (ranged
-    // assembly, #1506): a set of partial holders whose fastest answers all cover the same
+    // The round stops once the admitted holders' coverage union spans the blob (the
+    // miss pull, #1506): a set of partial holders whose fastest answers all cover the same
     // block must not stop short of the holders that cover the rest.
     while let Some(result) = opens.next().await {
         let (candidate, stream) = match result {
@@ -1763,7 +1759,7 @@ async fn open_candidate(
 /// and all three count as `candidate_cache_miss` — a hit that saves no network
 /// work is not a hit in any sense a dashboard cares about. The ranged pull leg
 /// treats a returned list whose coverage does not span the blob the same way
-/// (#2195): it cannot complete the ranged assembly, so it costs the same fresh
+/// (#2195): it cannot complete the miss pull, so it costs the same fresh
 /// lookup.
 ///
 /// The cache stores the ADR triple plus the answer's unsigned `Coverage` and
@@ -1880,19 +1876,16 @@ struct PullOutcome<T> {
 /// this node that cannot sign a voucher for it. A broken node answers `Declined`
 /// rather than launder its own defect into a signed claim about content.
 ///
-/// Deliberately NOT a per-verdict taxonomy. The crate-private `PullVerdict`
-/// already carries the full one, and it answers a different question ("what does
-/// this failure say about the PEER?"); this answers "what may we tell the
-/// client?". Only its `OurLocalFault` arm changes that answer: a wedged lane to
-/// ONE provider is not node-wide degradation, and it already has its
-/// own remedy (keep the row, suppress the provider).
+/// Deliberately NOT a per-cause taxonomy. The client's [`Cause`] already carries
+/// the full one, and it answers a different question ("what does this failure say
+/// about the PEER?"); this answers "what may we tell the client?". Only its
+/// [`Cause::OurFault`] arm changes that answer: a wedged lane to ONE provider is
+/// not node-wide degradation, and it already has its own remedy (keep the row,
+/// suppress the provider).
 ///
-/// `#[must_use]`: a classifier's verdict dropped rather than propagated silently
-/// reintroduces the #1560 mis-attribution at that call site — this node's own
-/// fault signed to a client as an absent blob. Dropping a `PullVerdict` is
-/// legitimate at the two
-/// mid-stream sites (the answer is already on the wire) and they say so with `let _ =`,
-/// which satisfies this attribute; dropping a `PullMiss` never is.
+/// `#[must_use]`: a miss dropped rather than propagated silently reintroduces the
+/// #1560 mis-attribution at that call site — this node's own fault signed to a
+/// client as an absent blob.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PullMiss {
@@ -1936,43 +1929,38 @@ impl PullMiss {
 
     /// Which miss a classified failure is.
     ///
-    /// Exhaustive on purpose, like [`classify_refusal`] and [`voucher_verdict`]: a
-    /// new [`PullVerdict`] must DECIDE whether it is honest enough to sign a
-    /// `NotFound` over, rather than inheriting [`Self::Clean`] by falling into a
-    /// catch-all — which is exactly how the local-fault case went unnoticed.
-    // `match_same_arms`: the `Refused(OurFault)` arm reaches `Clean` like the block above it,
-    // but for an unrelated reason — node-wide-but-not-broken, rather than not-about-this-node.
-    // Merging them would erase the only rationale that makes a future variant's arm
-    // decidable, which is the same trade `classify_refusal` makes for the same reason.
-    #[allow(clippy::match_same_arms)]
-    const fn for_verdict(verdict: PullVerdict) -> Self {
-        match verdict {
-            PullVerdict::OurLocalFault => Self::LocalFault,
-            // Every other verdict is either about the peer (`Refused` of the first three
-            // kinds, `Stalled`, `RateLimited`, `Corruption`, `Unreachable`), about OUR
-            // configuration of what we will accept from it (`Oversize`, `RateCeiling`,
-            // `OurDeadline`), or about one lane to one provider (the two voucher arms).
-            // `TimestampRejected` is usually this node's clock, but a wrong clock does not
-            // make a `NotFound` false: it says nothing about the content.
-            // None of them is evidence that THIS node is broken for every client and
-            // every blob, so none earns a `Declined`: a node with one wedged lane
-            // is still a healthy node that simply cannot serve this blob right now.
-            PullVerdict::Oversize
-            | PullVerdict::RateCeiling
-            | PullVerdict::OurDeadline
-            | PullVerdict::Stalled
-            | PullVerdict::RateLimited
-            | PullVerdict::TimestampRejected
-            | PullVerdict::OurDeadLane(_)
-            | PullVerdict::OurVoucherRetryable(_)
-            | PullVerdict::Refused(RefusalVerdict::DurableMiss | RefusalVerdict::Transient)
-            | PullVerdict::Corruption
-            | PullVerdict::LegNoProgress
-            | PullVerdict::Unreachable => Self::Clean,
-            // A defensive backstop: `pull_verdict` unwraps a `VoucherRejected` to
-            // `voucher_verdict` first, so this arm is not reached in practice. A
-            // rejected voucher is about one lane, not this node.
-            PullVerdict::Refused(RefusalVerdict::OurFault) => Self::Clean,
+    /// Exhaustive on purpose: a new [`Cause`] must DECIDE whether it is honest
+    /// enough to sign a `NotFound` over, rather than inheriting [`Self::Clean`] by
+    /// falling into a catch-all — which is exactly how the local-fault case went
+    /// unnoticed.
+    const fn for_cause(cause: Cause) -> Self {
+        match cause {
+            Cause::OurFault => Self::LocalFault,
+            // Every other cause is either about the peer (`Refused`, `Stalled`,
+            // `RateLimited`, `Corruption`, `Unreachable`), about OUR configuration of
+            // what we will accept from it (`Oversize`, `RateCeiling`, `OfferRefused`,
+            // `OurDeadline`), about one lane to one provider (the two voucher arms), or
+            // names no source (`Stopped`, `LaneBuild`). `TimestampRejected` is usually
+            // this node's clock, but a wrong clock does not make a `NotFound` false: it
+            // says nothing about the content. None of them is evidence that THIS node
+            // is broken for every client and every blob, so none earns a `Declined`: a
+            // node with one wedged lane is still a healthy node that simply cannot
+            // serve this blob right now.
+            Cause::Stopped
+            | Cause::LaneBuild
+            | Cause::Oversize
+            | Cause::RateCeiling
+            | Cause::OfferRefused
+            | Cause::OurDeadline
+            | Cause::Stalled
+            | Cause::RateLimited
+            | Cause::TimestampRejected
+            | Cause::DeadLane(_)
+            | Cause::VoucherRetryable(_)
+            | Cause::Refused(_)
+            | Cause::Corruption
+            | Cause::LegNoProgress
+            | Cause::Unreachable => Self::Clean,
         }
     }
 
@@ -2138,69 +2126,6 @@ fn heat_of(deps: &NodeOriginDeps, hash_bytes: [u8; 32]) -> u32 {
         .map_or(0, |e| e.estimate(Hash::from(hash_bytes)))
 }
 
-/// Run one funding recovery step of a fill under `gate`, for `candidates`
-/// candidates that refused this node's funding. `seen` is the deposit the fill
-/// last saw. A pool row above it is a sibling fill's step: the gate takes it as
-/// raised and runs no step of its own. `Ok` is the deposit the fill sees next;
-/// `Err` names the fill's end: no step allowed or possible, or a step that
-/// failed.
-pub(super) async fn node_step(
-    gate: &RecoveryGate,
-    deps: &NodeOriginDeps,
-    seen: U256,
-    candidates: usize,
-) -> Result<U256, PullMiss> {
-    let funder = NodeFunder::new(Arc::clone(&deps.buyer), Arc::clone(&deps.metrics), seen);
-    // The node's step sizes itself from its pool row, so the spend it is
-    // handed is not read.
-    let current = || deps.buyer.pool_deposit().unwrap_or(seen);
-    // One fill runs its steps one after another, so it has seen every top-up
-    // its gate took; a sibling fill's step reaches it through the pool row.
-    let mut top_ups = gate.top_ups();
-    match gate
-        .step(&funder, seen, &mut top_ups, current, U256::ZERO)
-        .await
-    {
-        Stepped::Raised(deposit) => Ok(deposit),
-        Stepped::Replaced(replaced) => {
-            info!(
-                closed = %replaced.closed,
-                opened = %replaced.opened,
-                "node-origin: the buyer pool accepts no more funds; a new pool replaces it"
-            );
-            gate.start_next_pass();
-            Ok(deps.buyer.pool_deposit().unwrap_or(seen))
-        }
-        end @ (Stepped::NoProgress | Stepped::Unavailable) => {
-            info!(
-                candidates,
-                why = no_step_why(&end),
-                "node-origin: no candidate serves at this node's funding; the fill ends funding \
-                 needed"
-            );
-            Err(PullMiss::FundingNeeded)
-        }
-        Stepped::Failed(err) => {
-            warn!(
-                error = %sanitize_err_chain(&err),
-                "node-origin: the funding recovery step failed"
-            );
-            Err(PullMiss::LocalFault)
-        }
-    }
-}
-
-/// Why a fill's funding recovery step let no candidate be asked again: the
-/// progress rule allowed no step, or the step could not add funds (which the
-/// funder counted as `node_pull_recovery_step_refused`).
-const fn no_step_why(stepped: &Stepped) -> &'static str {
-    if matches!(stepped, Stepped::NoProgress) {
-        "no byte was verified since the last recovery step"
-    } else {
-        "the recovery step could not add funds"
-    }
-}
-
 /// Attach this node's ADR 005 client identity binding to an upstream pull's
 /// `PoolContext` (#1117). Signs over our OWN endpoint `NodeId` with the
 /// lane's buyer key (`ctx.client_signer`) under the `OperatorRegistry` bind
@@ -2286,6 +2211,9 @@ struct SettleOnDrop {
     /// whether this stream advanced the watermark past its seed before persisting.
     prior_amount: U256,
     ledger: Arc<PoolLedger>,
+    /// The settlement the last persist wrote, so a settle with nothing new
+    /// writes nothing.
+    persisted: Mutex<Option<Cumulative>>,
 }
 
 impl std::fmt::Debug for SettleOnDrop {
@@ -2299,6 +2227,15 @@ impl std::fmt::Debug for SettleOnDrop {
 
 impl Drop for SettleOnDrop {
     fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+impl SettleOnDrop {
+    /// Persist the lane's watermark now. A lane outlives each of its legs, so
+    /// the pull persists it at each lane outcome too: a funding recovery step
+    /// sizes its top-up from the pool's recorded spend.
+    fn settle(&self) {
         let Some(deps) = self.deps.get() else {
             return;
         };
@@ -2309,6 +2246,17 @@ impl Drop for SettleOnDrop {
         // voucher still on the wire, which is what we actually owe (#1122). Settling at
         // `committed` there re-signs a spent cumulative on the next reuse, which the
         // upstream rejects as a regression — stranding lane progress.
+        let settlement = self.ledger.settlement();
+        {
+            let mut persisted = self
+                .persisted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *persisted == Some(settlement) {
+                return;
+            }
+            *persisted = Some(settlement);
+        }
         let progress = VoucherProgress::from_ledger(&self.ledger, self.prior_amount);
         persist_buyer_progress(deps, self.provider_addr, self.pool_id, &progress);
     }
@@ -2336,30 +2284,8 @@ fn persist_buyer_progress(
     }
 }
 
-/// What a refusal tells us about the peer, and therefore what we should do with it
-/// (#1144, refined in the #1145 review).
-///
-/// Deliberately an exhaustive match rather than a `matches!`: a new `StreamError` variant
-/// must not silently inherit any of these — not "honest" (a future failure code would go
-/// unscored), not "fault" (honest peers get tarred), and not "durable" (a transient
-/// condition would suppress a healthy peer for minutes). It has to be a decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RefusalVerdict {
-    /// A true, lasting fact about this (peer, hash) pair: the peer answered
-    /// `Declined`. Suppress the pair for the full [`NegativeCandidateCache`] TTL,
-    /// because asking again soon gets the same answer.
-    DurableMiss,
-    /// Transient, or not attributable to the peer at all. Suppress the pair only briefly
-    /// ([`REFUSAL_SUPPRESSION_TTL`]) — long enough that a peer serving nothing stops
-    /// burning a candidate slot on every miss in a retry burst, short enough that we do
-    /// not blackhole a healthy peer over a condition that has already passed.
-    Transient,
-    /// OUR fault. Score nothing, suppress nothing.
-    OurFault,
-}
-
 /// How long a (peer, hash) pair is suppressed after a refusal we cannot attribute to the
-/// peer, or that we expect to pass on its own ([`RefusalVerdict::Transient`]).
+/// peer, or that we expect to pass on its own ([`RefusalCause::Transient`]).
 ///
 /// Much shorter than the negative cache's own TTL (5 min), and the asymmetry is the
 /// point. A discovery open's `NotFound` with no held block is an authoritative
@@ -2379,153 +2305,11 @@ enum RefusalVerdict {
 /// ([`record_backpressure_refusal`]). The refusal is usually the peer's per-signer
 /// cap, filled by this node's own other pulls, and a suppression would take the
 /// peer out of every other pull's candidate walk on the hash before that cap
-/// clears. The assembly may wait and ask the same peer again. It suppresses the
-/// pair only when the peer refuses past the wait budget
-/// ([`record_backpressure_exhausted`]).
+/// clears. The pull cools the peer and asks it again once its cooldown ends.
 ///
 /// It is the candidate cache's TTL ([`crate::dht::DISCOVERY_ANSWER_TTL`]), so a
 /// peer's positive and negative answers age on one clock.
 const REFUSAL_SUPPRESSION_TTL: Duration = crate::dht::DISCOVERY_ANSWER_TTL;
-
-// `match_same_arms`: `NotFound` and `Unfunded` both map to `Transient`, but for
-// different reasons; each arm carries its own reasoning, so keep them apart.
-#[allow(clippy::match_same_arms)]
-const fn classify_refusal(error: &StreamError) -> RefusalVerdict {
-    match error {
-        // "No, and stop asking" (ADR 005 §Open-time refusal classes). Asking this
-        // peer for this hash again inside the TTL gets the same answer, so don't
-        // spend a candidate slot finding out.
-        StreamError::Declined => RefusalVerdict::DurableMiss,
-        // "Not now", and not attributable: see `REFUSAL_SUPPRESSION_TTL`.
-        StreamError::NotFound => RefusalVerdict::Transient,
-        // Our OWN upstream buyer pool or capability falls short at this peer
-        // (ADR 003 §Funding recovery). It says nothing about the peer, so it is
-        // `Transient`: the remedy is our own funding recovery.
-        StreamError::Unfunded => RefusalVerdict::Transient,
-        // `VoucherRejected` does not reach here: `pull_verdict` unwraps it out of
-        // `UpstreamRefused` and routes it to `voucher_verdict`, which is the only place that
-        // decides what a rejected voucher costs the lane (#1145 review).
-        //
-        // The arm stays because the match is exhaustive on purpose — a new `StreamError` must
-        // break this build — and because `RefusalVerdict::OurFault` is still the right answer
-        // to the question THIS function asks ("what does this refusal say about the peer?"):
-        // nothing. It just is not the whole answer, and this function is not the one that can
-        // give it. Routing a mid-stream rejection through here alone is what let a wedged
-        // lane skip its remedy entirely and be handed back on every subsequent miss.
-        StreamError::VoucherRejected { .. } => RefusalVerdict::OurFault,
-    }
-}
-
-/// What a failed pull was actually caused by — the whole classification decision, as a
-/// value.
-///
-/// Separated from the *acting* on it ([`classify_pull_failure`]) so the decision can be
-/// tested without a live `NodeOriginDeps`, which needs an iroh endpoint. That matters more
-/// than it sounds. The ladder below is an ORDERED chain of `downcast_ref`s whose order is
-/// load-bearing and invisible to the compiler, ending in a catch-all that scores the peer
-/// `Unreachable`. Every mis-attribution this module is prone to is an error falling one
-/// arm further than it should and landing there: an honest `NotFound` refusal (#1144),
-/// a mid-stream `StreamError`, a broken local signer. Making the decision a pure function
-/// means "which arm does this error land in?" is a question a test can just ask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PullVerdict {
-    /// The pull ended at OUR cap on bytes held for one blob (#1895) — the blob may
-    /// be fine for other nodes with a wider cap. The peer's `total_bytes` claim
-    /// never triggers this; only bytes received and stored do.
-    Oversize,
-    /// The provider quoted a per-MB rate above the buyer's ceiling — our configured
-    /// absolute cap, folded with the serve-economics buy cap under the `margin` policy
-    /// (#1375). We refused before paying. Reputation-neutral, and metered + suppressed:
-    /// the ceiling is our policy, not proof the provider is bad. The rate is durable for
-    /// this (peer, hash) — asking again gets the same quote — so we suppress the pair
-    /// (like [`Self::OurDeadline`]) rather than tar the peer, and count it (like
-    /// [`Self::Oversize`], which meters but does not suppress).
-    RateCeiling,
-    /// OUR deadline fired: a possibly mis-sized local budget, not evidence about the peer.
-    OurDeadline,
-    /// The peer went SILENT mid-stream (#1134). Unlike [`Self::OurDeadline`] this IS about
-    /// the peer: a clock that resets on every byte can only fire on one that stopped.
-    Stalled,
-    /// The peer shed the connection or stream at the transport with
-    /// `APP_ERR_RATE_LIMITED` (ADR 013 §Application Error Codes) before any signed
-    /// message existed (#1986). The transport-level twin of
-    /// `Refused(Transient)` for a load-shed `StreamError::NotFound`, and it gets the same
-    /// treatment: backpressure is respected, not punished. Metered and suppressed for
-    /// [`REFUSAL_SUPPRESSION_TTL`], never scored — the peer answered, it just declined
-    /// the work, and the `global-full` layer is not about this caller at all.
-    RateLimited,
-    /// The peer refused this node's request timestamp with `APP_ERR_TIMESTAMP_SKEW`
-    /// (ADR 013 §Application Error Codes) before any signed message existed. The usual
-    /// cause is this node's own clock, which makes every honest upstream refuse alike, so
-    /// it is never scored. It is metered, logged (throttled), and suppressed for
-    /// [`REFUSAL_SUPPRESSION_TTL`] like [`Self::RateLimited`], because any peer can send
-    /// the unsigned code.
-    TimestampRejected,
-    /// The peer rejected a voucher and this lane to this provider is finished, but the
-    /// shared pool deposit is NOT: it still backs every other lane and is refundable through
-    /// the pool's own grace-window close and reclaim.
-    ///
-    /// Split from [`Self::OurVoucherRetryable`] because the two want opposite actions, and
-    /// collapsing them makes a drained lane invisible. `UpstreamVoucherRejected` carries a
-    /// `VoucherRejectReason` whose variants prescribe *different* remedies — resend, top
-    /// up, suppress, stop — so discarding the reason with a bare `.is_some()` would collapse
-    /// every one of them to "skip this candidate, say nothing".
-    ///
-    /// The pool row is the node's handle on the deposit, and the recovery sweeps enumerate
-    /// the store (`load_all`), so it is KEPT rather than deleted. The provider is SUPPRESSED
-    /// for a bounded window instead: the pool has no per-provider deadline to key a horizon
-    /// on — the shared deposit fans out across every provider — so a lane-terminal rejection
-    /// takes the provider out of ranking for a fixed window while the pool's deposit stays
-    /// intact and available to every other lane.
-    OurDeadLane(VoucherRejectReason),
-    /// The peer rejected a voucher we presented, but the peer is FINE — the fault is in
-    /// OUR buyer pool. `PoolExhausted` lands here: the pool WE fund the upstream from can
-    /// no longer cover further credit (ADR 003 §Pool solvency). The remedy is a top-up of
-    /// our pool and a retry, keeping the healthy peer rather than suppressing it.
-    OurVoucherRetryable(VoucherRejectReason),
-    /// The peer refused delivery, carrying the wire code's own verdict (#1144).
-    Refused(RefusalVerdict),
-    /// A fault in THIS node — a broken signer, a bad encode, a bad range, or its own
-    /// cache store failing under the pull (a full or read-only disk, a cache code bug).
-    /// It says nothing about the peer, and a node in this state would otherwise tar
-    /// every honest provider it meets.
-    OurLocalFault,
-    /// Reachable, paid, and served the wrong bytes.
-    Corruption,
-    /// A leg finished cleanly but moved neither the paid nor the delivered frontier
-    /// ([`LegNoProgress`], #2194): this node's store did not keep the bytes, its ledger
-    /// did not record the payment, or the upstream ended the stream without taking the
-    /// final proof. Metered, logged and suppressed for the pair, never scored: the
-    /// likelier cause is on this node, and the pair would only repeat the paid leg.
-    LegNoProgress,
-    /// Everything else: a failed dial, a dropped connection, a bad stream signature, an
-    /// unexpected frame. The residual — and the arm that actually scores a dead node.
-    Unreachable,
-}
-
-impl PullVerdict {
-    /// The `last_fault` value a pull-leg trail records for a handshake that
-    /// ended on this verdict (#2366).
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Oversize => "oversize",
-            Self::RateCeiling => "rate_ceiling",
-            Self::OurDeadline => "our_deadline",
-            Self::Stalled => "stalled",
-            Self::RateLimited => "rate_limited",
-            Self::TimestampRejected => "timestamp_rejected",
-            Self::OurDeadLane(_) => "dead_lane",
-            Self::OurVoucherRetryable(_) => "voucher_retryable",
-            Self::Refused(RefusalVerdict::DurableMiss) => "declined",
-            Self::Refused(RefusalVerdict::Transient) => "refused",
-            Self::Refused(RefusalVerdict::OurFault) => "refused_our_fault",
-            Self::OurLocalFault => "local_fault",
-            Self::Corruption => "corruption",
-            Self::LegNoProgress => "no_progress",
-            Self::Unreachable => "unreachable",
-        }
-    }
-}
 
 /// A buyer lane that can no longer pay but whose shared pool DEPOSIT is still escrowed.
 /// Keep the pool row, stop using the provider, and say so loudly.
@@ -2589,223 +2373,12 @@ const WEDGED_PROVIDER_SUPPRESSION_SECS: u64 = 3600;
 // negative cache does not already give for the blob that wedged it.
 const _: () = assert!(WEDGED_PROVIDER_SUPPRESSION_SECS > REFUSAL_SUPPRESSION_TTL.as_secs());
 
-/// What a voucher rejection tells us, and therefore what to do about it.
-///
-/// Exhaustive on purpose, like [`classify_refusal`]: a new `VoucherRejectReason` must break
-/// this build rather than silently inherit a verdict. The reasons are not variations on one
-/// theme — three genuinely different things arrive on this wire code:
-///
-/// - **Our signer is broken.** `BadSignature`/`WrongSigner` mean the upstream could not
-///   verify a signature WE produced. That is not a payment problem, it is a defect in this
-///   node, and it hits every candidate we try — so it belongs in the loud
-///   [`PullVerdict::OurLocalFault`] arm, which exists for exactly this. Routing it to the
-///   payment bucket also *hides* it: the ladder checks `UpstreamVoucherRejected` before
-///   `LocalPullFault`, so a broken buyer key produces a `debug!` about payments instead of
-///   the `warn!` about a node that cannot pay anyone.
-/// - **This lane to this provider is finished, but the pool's DEPOSIT is not gone.** The
-///   signer's spending cap is exhausted (`SpendingCapExhausted`) or its capability expired
-///   (`CapabilityExpired`), our accounting drifted (`AmountRegression`/`BytesRegression`/
-///   `UnderFold`), or the voucher was addressed to the wrong pool or a different provider
-///   (`WrongPool`/`WrongProvider`). No further voucher on this lane is accepted, but the
-///   pool row still holds a deposit worth keeping — so the provider is suppressed for a
-///   bounded window and the pool row is KEPT rather than deleted.
-/// - **Try again.** `PoolExhausted` — the pool WE fund the upstream from can no longer
-///   cover further credit (ADR 003 §Pool solvency). Every upstream returns it, so it is a
-///   statement about us, not the peer. The fill's funding recovery step tops our pool up
-///   (ADR 003 § Funding recovery) and asks again, rather than suppress a healthy peer.
-///
-/// Wallet-less resume: this classifier does NOT special-case a bundled
-/// `SpendingCapExhausted`/`AmountRegression`/`BytesRegression`/`UnderFold`/`Underpaid`, and it does
-/// not need to. The gap-driven `decdn_client::drive` loop (this node's own cache-miss buyer leg)
-/// already retries a resumable rejection in its own loop before it can ever surface here: it
-/// reseeds the pool's ledger and reopens the pull, transparently, and this classifier sees only the
-/// FINAL outcome. So by the time `pull_verdict` downcasts an
-/// error to `UpstreamVoucherRejected` and reaches this function, the rejection is genuinely
-/// terminal: either the reason was never gated, it carried no bundle, the bundle failed shape
-/// validation or authentication, the bundle did not advance our ledger (an echo, or a bytes-only
-/// `UnderFold`), or the bounded resume attempts were exhausted. `OurDeadLane` remains the correct
-/// verdict for every lane-terminal reason in that case — the lane really is unusable, and the
-/// deposit worth keeping the pool row for is not what needs reclaiming.
-const fn voucher_verdict(reason: VoucherRejectReason, has_bundle: bool) -> PullVerdict {
-    match reason {
-        // An `Underpaid` with no watermark comes from a lane that has accepted no
-        // voucher yet, so no watermark can have diverged: our own pricing is below
-        // the quote, and every candidate refuses it the same way. Suppressing the
-        // peer would blame the wrong party.
-        VoucherRejectReason::Underpaid if !has_bundle => PullVerdict::OurLocalFault,
-
-        // Our own signing or metering is broken, and it hits every candidate.
-        // `BadPreimage` and `ChainIndexZero` belong here for the same reason
-        // a bad signature does: both mean this node released a proof no upstream
-        // can accept — a wrong seed, a wrong chain, or an index that never
-        // travels the wire — so suppressing the peer would blame the wrong party
-        // and hide a buyer-side bug. `ChunkPriceMismatch` is the same shape: we
-        // signed a price that is not the rate this node was quoted.
-        VoucherRejectReason::BadSignature
-        | VoucherRejectReason::WrongSigner
-        | VoucherRejectReason::BadPreimage
-        | VoucherRejectReason::ChainIndexZero
-        | VoucherRejectReason::ChunkPriceMismatch => PullVerdict::OurLocalFault,
-
-        // Our OWN buyer pool, not the upstream — retry, do not suppress the peer.
-        // `PoolExhausted` says the pool WE fund the upstream from can no longer cover
-        // further credit; it is a statement about us, so every upstream returns it and
-        // routing it to `OurDeadLane` would walk the candidate list suppressing each
-        // healthy peer for an hour, outliving any top-up. The remedy is the fill's
-        // funding recovery step on our pool and one more ask, so keep the peer.
-        // Not fatal, and not the peer's fault: this stream had not carried the
-        // current epoch's `chain_root` voucher before its first reveal. The fix
-        // is to re-anchor and resend, which is what a retry does — and the
-        // resend costs nothing, because a metering voucher at or below the
-        // watermark is already-satisfied and pays no whole chunk.
-        VoucherRejectReason::PoolExhausted | VoucherRejectReason::UnanchoredPreimage => {
-            PullVerdict::OurVoucherRetryable(reason)
-        }
-        // Terminal for THIS lane while the pool row is still worth keeping. The signer's
-        // cap is spent — either the upstream's voucher-amount check
-        // (`SpendingCapExhausted`) or its mid-stream cross-provider cap-headroom
-        // re-check (`SignerCapExhausted`) — or its capability expired
-        // (`CapabilityExpired`), our accounting drifted and no resync healed it
-        // (`AmountRegression`/`BytesRegression`/`UnderFold`/a bundled `Underpaid`), or
-        // the voucher named the wrong pool or a different provider
-        // (`WrongPool`/`WrongProvider`). None of these has surrendered
-        // the pool row's value outright — a mis-addressed or drifted voucher spends
-        // nothing, and an exhausted cap or expired capability means too little for THIS
-        // signer right now — so the provider is suppressed and the pool row is KEPT.
-        VoucherRejectReason::WrongPool
-        | VoucherRejectReason::WrongProvider
-        | VoucherRejectReason::AmountRegression
-        | VoucherRejectReason::BytesRegression
-        | VoucherRejectReason::UnderFold
-        | VoucherRejectReason::Underpaid
-        | VoucherRejectReason::SpendingCapExhausted
-        | VoucherRejectReason::SignerCapExhausted
-        | VoucherRejectReason::CapabilityExpired => PullVerdict::OurDeadLane(reason),
-    }
-}
-
-/// The ordered sentinel ladder. Pure: no metrics, no reputation, no I/O.
-fn pull_verdict(err: &anyhow::Error) -> PullVerdict {
-    if err.downcast_ref::<BlobTooLarge>().is_some() {
-        return PullVerdict::Oversize;
-    }
-    if err.downcast_ref::<RateAboveCeiling>().is_some() {
-        return PullVerdict::RateCeiling;
-    }
-    // Above the peer-blaming arms, alongside the other local faults: the upstream
-    // answered honestly ("the blob is only N bytes"), and the offset it refused is one
-    // WE computed — a resume frontier that overran the blob (#1530). Without an arm of
-    // its own it falls through to `Unreachable`, which marks an honest peer down with a
-    // local EWMA hit (ADR 008 scoring is local-only) on the strength of our own
-    // arithmetic. `ResumeOffsetPastEnd`'s own doc says it: "this is a statement about
-    // the offset, not about the peer".
-    if err.downcast_ref::<ResumeOffsetPastEnd>().is_some() {
-        return PullVerdict::OurLocalFault;
-    }
-    // Ahead of the catch-all, which would score an honest upstream `Unreachable` for a
-    // leg it served and was paid for.
-    if err.downcast_ref::<LegNoProgress>().is_some() {
-        return PullVerdict::LegNoProgress;
-    }
-    if err.downcast_ref::<PullTimeout>().is_some() {
-        return PullVerdict::OurDeadline;
-    }
-    if err.downcast_ref::<PullStalled>().is_some() {
-        return PullVerdict::Stalled;
-    }
-    // Ahead of the catch-all, deliberately: a `0x10` close is the ONE transport failure
-    // that is a statement by the peer rather than an absence of one (#1986). Left to the
-    // residual it scores `Unreachable` for exactly the condition a handler-level
-    // load-shed `NotFound` is exonerated for, and a `global-full` shed scores every
-    // concurrent requester at once.
-    if err.downcast_ref::<UpstreamRateLimited>().is_some() {
-        return PullVerdict::RateLimited;
-    }
-    // Ahead of the catch-all for the same reason: a `0x04` close or reset is the peer
-    // refusing this node's timestamp. The usual cause is this node's clock, so the
-    // residual would score every honest upstream `Unreachable` at once.
-    if err.downcast_ref::<UpstreamTimestampRejected>().is_some() {
-        return PullVerdict::TimestampRejected;
-    }
-    if let Some(rejected) = err.downcast_ref::<UpstreamVoucherRejected>() {
-        return voucher_verdict(rejected.reason, rejected.bundle.is_some());
-    }
-    // This node's own pool cannot cover the next voucher (the pacer refused the
-    // leg): a statement about us, never the peer, exactly like an upstream's
-    // `PoolExhausted`. Ahead of the catch-all, which would score the peer.
-    if err.downcast_ref::<decdn_client::PoolExhausted>().is_some() {
-        return PullVerdict::OurVoucherRetryable(VoucherRejectReason::PoolExhausted);
-    }
-    // Ahead of `UpstreamRefused` and the catch-all, deliberately: a local signing or encode
-    // fault surfaces while we are talking to a peer, and every arm below this one blames
-    // the peer to some degree. A node with a broken buyer key hits this on EVERY candidate,
-    // so getting the order wrong here does not mis-score one provider — it tars the whole
-    // candidate list with a local `Unreachable` EWMA hit (ADR 008 scoring is local-only,
-    // no cross-node propagation) on the strength of our own defect.
-    if err.downcast_ref::<LocalPullFault>().is_some() {
-        return PullVerdict::OurLocalFault;
-    }
-    // Ahead of the catch-all: the peer answered, and this node refused the
-    // attestation it offered by its own reading of the seat set. That is no
-    // evidence the peer is down, so it is a transient refusal, never scored.
-    if err.downcast_ref::<UpstreamUnattested>().is_some() {
-        return PullVerdict::Refused(RefusalVerdict::Transient);
-    }
-    if let Some(refused) = err.downcast_ref::<UpstreamRefused>() {
-        // A `VoucherRejected` arriving as a mid-stream refusal is the SAME event as one
-        // arriving in reply to a voucher, and must get the same remedy (#1145 review).
-        //
-        // The client's `resolve_voucher_slot` types a `VoucherRejected` into
-        // `UpstreamVoucherRejected` wherever it lands, so this unwrap is a defensive backstop
-        // for any `VoucherRejected` that still reaches here inside `UpstreamRefused`: were it
-        // left folded into the refusal ladder it would be ruled `OurFault` — score nothing,
-        // suppress nothing, do nothing — and skip the whole lane remedy above, leaving a
-        // wedged or settled lane in the store to be handed straight back on the next miss,
-        // forever, on a `debug!` line invisible at the project's default `RUST_LOG=info`.
-        //
-        // Unwrap it here rather than in `classify_refusal`, because the answer is not a
-        // refusal verdict at all: it is a statement about our LANE, and `voucher_verdict`
-        // is the one place that decides what a rejected voucher costs.
-        if let StreamError::VoucherRejected { reason, bundle } = refused.error() {
-            return voucher_verdict(*reason, bundle.is_some());
-        }
-        return PullVerdict::Refused(classify_refusal(refused.error()));
-    }
-    if err.downcast_ref::<HashMismatch>().is_some() {
-        return PullVerdict::Corruption;
-    }
-    // Ahead of the catch-all: this node's own store failed under the pull (#2286).
-    // A stream the peer ended early is `CacheError::Feed`, not a store fault, so it
-    // still falls through and scores `Unreachable`.
-    if is_local_store_fault(err) {
-        return PullVerdict::OurLocalFault;
-    }
-    PullVerdict::Unreachable
-}
-
-/// Whether `err`'s chain holds a fault of this node's own cache store: a
-/// [`decdn_cache::CacheError::Store`] (a full, read-only or broken disk, a store
-/// actor fault) or a [`decdn_cache::CacheError::Internal`] (a cache code bug).
-///
-/// It walks the chain because a store query fails with the `CacheError` boxed
-/// under a `RangedStoreError::Backend`. It does not rest on the `io::ErrorKind`
-/// under the `CacheError`: iroh-blobs reports a failed data-file write as a
-/// kind-less `Other`, so a full disk does not say so.
-fn is_local_store_fault(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<decdn_cache::CacheError>(),
-            Some(decdn_cache::CacheError::Store(_) | decdn_cache::CacheError::Internal(_))
-        )
-    })
-}
-
 /// Meter a backpressure refusal on a node-origin leg — a first-leg or header
-/// handshake, or a ranged run — and return its verdict, or `None` when `err` is
+/// handshake, or a pull lane — and return its cause, or `None` when `err` is
 /// not backpressure (#2178).
 ///
 /// Backpressure is a refusal to admit a stream that usually clears with time: a
-/// transport rate-limit ([`PullVerdict::RateLimited`]), or a `NotFound` before
+/// transport rate-limit ([`Cause::RateLimited`]), or a `NotFound` before
 /// any delivered byte. That `NotFound` is the signed answer to the stream open, or
 /// the frame that answers the stream's first proof: an upstream admits a stream
 /// it serves at once (a hit, a covering partial, its own origin) only at that
@@ -2816,13 +2389,12 @@ fn is_local_store_fault(err: &anyhow::Error) -> bool {
 /// onto `NotFound`, and the common ones are a load shed and the seller's
 /// pull-loop guard while its own upstream open for the blob is in progress
 /// (#2224). The collapse also carries refusals that do not
-/// clear by waiting (an unconfirmed pool, a chain-stale seller); the assembly's
-/// wait budget bounds what those cost.
+/// clear by waiting (an unconfirmed pool, a chain-stale seller); the pull's
+/// source cooldown bounds what those cost.
 ///
 /// Two refusals stay out. `Unfunded`: another provider may reserve a smaller
 /// floor and admit the pool, so the caller moves on. A `NotFound` after delivered
-/// bytes: the per-signer cap refuses only at admission, and a source that serves
-/// some bytes and then refuses must not reset the wait budget on every round.
+/// bytes: the per-signer cap refuses only at admission.
 ///
 /// On `Some`, this meters the refusal exactly as [`classify_pull_failure`] does but
 /// records no `(peer, hash)` suppression (see [`REFUSAL_SUPPRESSION_TTL`]). On
@@ -2831,43 +2403,22 @@ fn record_backpressure_refusal(
     deps: &NodeOriginDeps,
     provider_addr: Address,
     err: &anyhow::Error,
-) -> Option<PullVerdict> {
-    let verdict = backpressure_verdict(err)?;
-    if verdict == PullVerdict::RateLimited {
+    cause: Cause,
+) -> Option<Cause> {
+    let cause = backpressure_cause(err, cause)?;
+    if cause == Cause::RateLimited {
         deps.metrics.node_upstream_rate_limited();
     } else {
         deps.metrics.node_pull_refused();
         deps.metrics.node_pull_refused_unattributable();
     }
     debug!(%provider_addr, error = %err, "node-origin: upstream refused a leg for backpressure; not suppressing it, as the refusal usually clears with time");
-    Some(verdict)
+    Some(cause)
 }
 
-/// The pure half of [`record_backpressure_refusal`]: the backpressure verdict
-/// `err` carries, or `None` when it is not backpressure.
-fn backpressure_verdict(err: &anyhow::Error) -> Option<PullVerdict> {
-    let verdict = pull_verdict(err);
-    match verdict {
-        PullVerdict::RateLimited => Some(verdict),
-        PullVerdict::Refused(RefusalVerdict::Transient) => {
-            let at_admission = err.downcast_ref::<UpstreamRefused>().is_some_and(|r| {
-                r.before_delivery() && !matches!(r.error(), StreamError::Unfunded)
-            });
-            at_admission.then_some(verdict)
-        }
-        _ => None,
-    }
-}
-
-/// Record that a ranged assembly dropped `pk`, the only holder of a
-/// still-missing range, after it refused `waits` backpressure waits in a row with
-/// no gap progress (#2178).
-///
-/// By this point the refusal has outlasted the time this node's own other pulls
-/// need to pay and release the holder's per-signer cap, so it is probably not
-/// ours. Suppress the `(peer, hash)` pair for [`REFUSAL_SUPPRESSION_TTL`], so the
-/// next miss on the hash does not spend the whole wait budget on it again. Score
-/// nothing: a refusal is still an answer.
+/// Record that a pull's source kept refusing for backpressure through the
+/// whole wait budget (#2178): meter it, suppress the `(peer, hash)` pair for
+/// [`REFUSAL_SUPPRESSION_TTL`], and name the peer. The pull drops the source.
 fn record_backpressure_exhausted(
     deps: &NodeOriginDeps,
     pk: PublicKey,
@@ -2884,38 +2435,53 @@ fn record_backpressure_exhausted(
         peer = %pk,
         hash = %Hash::from(hash_bytes),
         waits,
-        "node-origin: the only holder of a still-missing range kept refusing for \
-         backpressure; dropping it and ending the assembly short"
+        "node-origin: a pull holder kept refusing for backpressure through every wait; \
+         dropping it from the pull"
     );
 }
 
+/// The pure half of [`record_backpressure_refusal`]: `cause`, the cause `err`
+/// carries, when it is backpressure, or `None`.
+fn backpressure_cause(err: &anyhow::Error, cause: Cause) -> Option<Cause> {
+    match cause {
+        Cause::RateLimited => Some(cause),
+        Cause::Refused(RefusalCause::Transient) => {
+            let at_admission = err.downcast_ref::<UpstreamRefused>().is_some_and(|r| {
+                r.before_delivery() && !matches!(r.error(), StreamError::Unfunded)
+            });
+            at_admission.then_some(cause)
+        }
+        _ => None,
+    }
+}
+
 /// Classify a failed pull and fold the appropriate (or no) reputation outcome,
-/// for the pull leg's handshakes and runs (#856). Buyer-side faults are
+/// for the pull leg's handshakes and lanes (#856). Buyer-side faults are
 /// exonerated (don't tar the provider); a refusal is exonerated too (#1144 — a
 /// peer that answers is reachable, whatever it answers); a transport-level
 /// rate-limit shed is exonerated the same way (#1986); a hash mismatch is
 /// `Corruption`; everything else is `Unreachable`.
 ///
-/// [`pull_verdict`] makes the decision; this acts on it, and RETURNS it so the
-/// caller can act on it too (#1560). The two consumers want different halves of the
-/// same answer: this function asks "what does this failure say about the PEER?" and
-/// spends the reputation/suppression/lane remedies accordingly, while the caller
-/// asks "what may we tell our own client?" and folds the verdict into a
-/// [`PullMiss`]. Returning it is what stops the second question being answered by
-/// silence: without it every non-hit looks identical to the serve path, and a fault in
-/// this node is signed to a client as a clean `NotFound` about the content.
+/// `cause` is the client's one judgement of `err` ([`decdn_client::verdict`]); this
+/// acts on it, and RETURNS it so the caller can act on it too (#1560). The two
+/// consumers want different halves of the same answer: this function asks "what
+/// does this failure say about the PEER?" and spends the reputation/suppression/lane
+/// remedies accordingly, while the caller asks "what may we tell our own client?"
+/// and folds the cause into a [`PullMiss`]. Returning it is what stops the second
+/// question being answered by silence: without it every non-hit looks identical to
+/// the serve path, and a fault in this node is signed to a client as a clean
+/// `NotFound` about the content.
 ///
-/// A caller that has already answered on the wire may drop the verdict: by then
+/// A caller that has already answered on the wire may drop the cause: by then
 /// the `StreamResponse` is signed `ok: true` and sent, so the failure is an abort, not a
 /// refusal code, and there is no answer left to pick. A caller that has NOT yet answered
-/// owes the verdict a [`PullMiss`]; dropping it there signs this node's own fault to a
+/// owes the cause a [`PullMiss`]; dropping it there signs this node's own fault to a
 /// client as an absent blob (#1560).
 ///
 /// `pool_id` names the buyer pool the pull was paying from, or `None` for the failures that
 /// happen before there is one to pay from (a pool open that never completed, a local
-/// binding-signature fault). It is `Option` rather than plumbed unconditionally because the
-/// distinction is real: only a pull that presented a voucher can have one rejected, so only
-/// those sites can reach [`PullVerdict::OurDeadLane`] and name the pool to suppress against.
+/// binding-signature fault). Only a pull that presented a voucher can have one rejected, so
+/// only those sites reach [`Cause::DeadLane`] and name the pool to suppress against.
 // The tracing macros inflate the cognitive-complexity metric past threshold.
 #[allow(clippy::cognitive_complexity)]
 fn classify_pull_failure(
@@ -2925,7 +2491,8 @@ fn classify_pull_failure(
     hash_bytes: [u8; 32],
     pool_id: Option<B256>,
     err: &anyhow::Error,
-) -> PullVerdict {
+    cause: Cause,
+) -> Cause {
     let suppress = |ttl: Option<Duration>| {
         let node = DhtNodeId::from_bytes(*pk.as_bytes());
         let hash = DhtHash::from_bytes(hash_bytes);
@@ -2935,14 +2502,18 @@ fn classify_pull_failure(
         }
     };
 
-    let verdict = pull_verdict(err);
-    match verdict {
+    match cause {
+        // The whole pull stopped, or a lane build failed before any source was
+        // talked to: nothing about this source.
+        Cause::Stopped | Cause::LaneBuild => {
+            debug!(%provider_addr, cause = cause.as_str(), error = %err, "node-origin: pull failure names no source");
+        }
         // OUR ceiling, not the provider's fault — it may legitimately serve larger blobs to
         // nodes configured with a higher `max_blob_size`. Metered, not scored (#1895). The
         // pull ends once no room is left under the cap on bytes held, so we paid the
         // upstream for about the cap's worth (each leg widens to whole chunk groups and
         // carries its proof), never for the peer's claim.
-        PullVerdict::Oversize => {
+        Cause::Oversize => {
             deps.metrics.node_pull_too_large();
             debug!(%provider_addr, error = %err, "node-origin: pull ended at our cap on bytes held for the blob");
         }
@@ -2951,7 +2522,7 @@ fn classify_pull_failure(
         // `OurDeadline` does, NOT `Oversize`, which only meters): the quote is a lasting
         // fact about this (peer, hash) — asking again gets the same rate.
         // Reputation-neutral: the ceiling is our policy, so we do not tar the peer.
-        PullVerdict::RateCeiling => {
+        Cause::RateCeiling => {
             deps.metrics.node_pull_rate_above_ceiling();
             suppress(Some(REFUSAL_SUPPRESSION_TTL));
             debug!(%provider_addr, error = %err, "node-origin: upstream quoted above our rate ceiling; refused before paying, suppressing the pair");
@@ -2975,7 +2546,7 @@ fn classify_pull_failure(
         // silent one its permanent free lunch, without broadcasting a judgement about either.
         // That neutrality is what lets it be applied to a verdict we cannot attribute: we
         // are not saying the peer is bad, only that we will not keep waiting on it.
-        PullVerdict::OurDeadline => {
+        Cause::OurDeadline => {
             deps.metrics.node_pull_timeout();
             suppress(Some(REFUSAL_SUPPRESSION_TTL));
             debug!(%provider_addr, error = %err, "node-origin: pull hit our local deadline; suppressing briefly, not tarring upstream reputation");
@@ -2989,7 +2560,7 @@ fn classify_pull_failure(
         // miss — but no `Outcome` is recorded and reputation is untouched. `PullStalled` and
         // `PullTimeout` stay distinct metrics; the only difference from `OurDeadline` here is
         // the counter.
-        PullVerdict::Stalled => {
+        Cause::Stalled => {
             deps.metrics.node_pull_stalled();
             suppress(Some(REFUSAL_SUPPRESSION_TTL));
             debug!(%provider_addr, error = %err, "node-origin: upstream fell below the throughput floor; suppressing briefly, not tarring upstream reputation");
@@ -3000,7 +2571,7 @@ fn classify_pull_failure(
         // from burning a candidate slot on every retry of this miss; scoring it would tar
         // a peer for honestly saying "not now" — and, for the node-wide `global-full`
         // layer, tar every peer probing it in that window at once.
-        PullVerdict::RateLimited => {
+        Cause::RateLimited => {
             deps.metrics.node_upstream_rate_limited();
             suppress(Some(REFUSAL_SUPPRESSION_TTL));
             debug!(%provider_addr, error = %err, ttl = ?REFUSAL_SUPPRESSION_TTL, "node-origin: upstream shed the pull at the transport (rate-limited); suppressing briefly, not tarring upstream reputation");
@@ -3009,7 +2580,7 @@ fn classify_pull_failure(
         // this node's clock, and then every upstream refuses alike. Suppressed briefly, as
         // for a shed: the code is unsigned, so a peer that never serves could otherwise
         // send it at will and keep winning selection on a neutral score.
-        PullVerdict::TimestampRejected => {
+        Cause::TimestampRejected => {
             record_upstream_timestamp_rejected(
                 &deps.metrics,
                 &deps.negative_cache,
@@ -3028,7 +2599,7 @@ fn classify_pull_failure(
         // provider is suppressed instead of the row being deleted. `warn!`, not `debug!`, for
         // the same reason the local-fault arm is: at the default `RUST_LOG=info` a `debug!`
         // is invisible, and money is at stake.
-        PullVerdict::OurDeadLane(reason) => {
+        Cause::DeadLane(reason) => {
             deps.metrics.node_pull_voucher_rejected();
             wedged_lane(deps, pk, provider_addr, hash_bytes, reason, pool_id);
         }
@@ -3036,7 +2607,7 @@ fn classify_pull_failure(
         // fund the upstream from can no longer cover further credit, cleared by a top-up and a
         // retry. Skip the candidate this once and leave the peer alone — suppressing here would
         // throw away a healthy provider over our own funding gap.
-        PullVerdict::OurVoucherRetryable(reason) => {
+        Cause::VoucherRetryable(reason) => {
             deps.metrics.node_pull_voucher_rejected();
             debug!(
                 %provider_addr, ?reason, error = %err,
@@ -3053,31 +2624,26 @@ fn classify_pull_failure(
         // itself, and recording nothing would let a peer that advertises everything and serves
         // nothing keep winning the ranker and burn a `MAX_PROVIDER_ATTEMPTS` slot on every
         // miss, forever. The negative cache is the right instrument — scoped to (peer, hash),
-        // TTL'd, reputation-neutral — and `RefusalVerdict` decides what the suppression is
+        // TTL'd, reputation-neutral — and `RefusalCause` decides what the suppression is
         // worth: five minutes for a peer that truthfully says the blob is gone, far less for
         // a `NotFound`, which can be a load shed, a stale chain, or a pool the peer has not
-        // confirmed yet.
-        PullVerdict::Refused(verdict) => {
+        // confirmed yet. This node refusing the attestation a peer offered is the same
+        // short, unscored suppression: the peer answered.
+        Cause::Refused(_) | Cause::OfferRefused => {
             deps.metrics.node_pull_refused();
-            match verdict {
-                RefusalVerdict::DurableMiss => {
-                    suppress(None);
-                    debug!(%provider_addr, error = %err, "node-origin: upstream declined this blob; negative-caching this (peer, hash) for the full TTL without tarring reputation");
-                }
-                RefusalVerdict::Transient => {
-                    // Metered (#1520). This arm is where a *buyer-side* problem
-                    // lands: a seller refusing our pool or signer answers
-                    // `Unfunded`, or `NotFound` when the state is one it collapses,
-                    // so without a counter here a node whose own deposit cannot
-                    // buy anything sees every pull refused with nothing in its
-                    // telemetry saying why.
-                    deps.metrics.node_pull_refused_unattributable();
-                    suppress(Some(REFUSAL_SUPPRESSION_TTL));
-                    debug!(%provider_addr, error = %err, ttl = ?REFUSAL_SUPPRESSION_TTL, "node-origin: upstream refused for a reason we cannot attribute to it; briefly suppressing this (peer, hash) without tarring reputation");
-                }
-                RefusalVerdict::OurFault => {
-                    debug!(%provider_addr, error = %err, "node-origin: upstream refused on OUR payment fault; exonerating and leaving it selectable");
-                }
+            if cause == Cause::Refused(RefusalCause::DurableMiss) {
+                suppress(None);
+                debug!(%provider_addr, error = %err, "node-origin: upstream declined this blob; negative-caching this (peer, hash) for the full TTL without tarring reputation");
+            } else {
+                // Metered (#1520). This arm is where a *buyer-side* problem
+                // lands: a seller refusing our pool or signer answers
+                // `Unfunded`, or `NotFound` when the state is one it collapses,
+                // so without a counter here a node whose own deposit cannot
+                // buy anything sees every pull refused with nothing in its
+                // telemetry saying why.
+                deps.metrics.node_pull_refused_unattributable();
+                suppress(Some(REFUSAL_SUPPRESSION_TTL));
+                debug!(%provider_addr, error = %err, ttl = ?REFUSAL_SUPPRESSION_TTL, "node-origin: upstream refused for a reason we cannot attribute to it; briefly suppressing this (peer, hash) without tarring reputation");
             }
         }
         // A broken signer, a bad encode, a bad range, a failed cache store — none of it
@@ -3086,7 +2652,7 @@ fn classify_pull_failure(
         // hit; ADR 008 scoring is local-only, with no cross-node propagation) on the
         // strength of its own defect. `warn!`, not `debug!`: a node that cannot sign or
         // store cannot complete a pull, so this is operator-actionable — and it is about US.
-        PullVerdict::OurLocalFault => {
+        Cause::OurFault => {
             deps.metrics.node_pull_local_fault();
             warn!(
                 %provider_addr, error = %format_args!("{err:#}"),
@@ -3094,22 +2660,22 @@ fn classify_pull_failure(
                  upstream's; exonerating it"
             );
         }
-        PullVerdict::LegNoProgress => {
+        Cause::LegNoProgress => {
             if let Some(stuck) = err.downcast_ref::<LegNoProgress>() {
                 warn_leg_no_progress(&deps.metrics, hash_bytes, Some((pk, provider_addr)), stuck);
             }
             suppress(Some(REFUSAL_SUPPRESSION_TTL));
         }
-        PullVerdict::Corruption => {
+        Cause::Corruption => {
             debug!(peer = %pk, %provider_addr, error = %err, "node-origin: upstream served corrupt bytes; scoring corruption");
             record_outcome(deps, pk, &Outcome::Corruption);
         }
-        PullVerdict::Unreachable => {
+        Cause::Unreachable => {
             debug!(peer = %pk, %provider_addr, error = %format_args!("{err:#}"), "node-origin: upstream pull failed; scoring unreachable");
             record_outcome(deps, pk, &Outcome::Unreachable);
         }
     }
-    verdict
+    cause
 }
 
 /// Meter and log a [`LegNoProgress`] (#2194): a leg that finished cleanly but moved

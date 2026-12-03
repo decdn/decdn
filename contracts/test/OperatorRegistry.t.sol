@@ -578,6 +578,118 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         c.charge = c.d * (registry.cumulativeRate(c.end) - base);
     }
 
+    /// @notice A `k` raise mid-run applies from the next epoch, so it moves
+    ///         the lapse earlier; the views and the settlement agree with a
+    ///         scan over the index.
+    function test_lapse_kRaiseMidRunMovesLapseEarlier() public {
+        address op = _onboard("op", 0, 1000e18);
+        _warpEpochs(2);
+        // 100 TOKEN an epoch covers e0+1 .. e0+10.
+        assertTrue(registry.isParticipating(op, e0 + 10));
+        assertFalse(registry.isParticipating(op, e0 + 11));
+
+        vm.prank(admin);
+        registry.scaleK(12_000, e0 + 2);
+        // e0+1 and e0+2 cost 100 each; from e0+3 an epoch costs 120, so the
+        // 800 left covers e0+3 .. e0+8.
+        assertTrue(registry.isParticipating(op, e0 + 8));
+        assertFalse(registry.isParticipating(op, e0 + 9));
+
+        _warpEpochs(10);
+        LapseCase memory c;
+        c.op = op;
+        c.d = 100;
+        c.dep = 1000e18;
+        c.p = e0;
+        c.cur = _ep();
+        _scanLapse(c);
+        assertEq(c.lapse, e0 + 9, "scan agrees");
+        for (uint64 e = e0 + 1; e <= c.cur; e++) {
+            assertEq(registry.isParticipating(op, e), e < c.lapse, "isParticipating vs scan");
+        }
+        assertEq(registry.projectedDeposit(op), 80e18);
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Lapsed(op, e0 + 9);
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Charged(op, 920e18, e0 + 8);
+        _poke(op);
+        assertEq(_deposit(op), 80e18);
+        assertEq(registry.participatingSince(op), 0);
+    }
+
+    /// @notice A deposit of exactly three epochs covers three epochs, and the
+    ///         settlement long after charges all of it.
+    function test_lapse_exactMultiEpochDeposit() public {
+        address op = _onboard("op", 0, 300e18);
+        assertTrue(registry.isParticipating(op, e0 + 3));
+        assertFalse(registry.isParticipating(op, e0 + 4));
+
+        _warpEpochs(10);
+        assertEq(registry.projectedDeposit(op), 0);
+        assertTrue(registry.isParticipating(op, e0 + 3), "unsettled: covered past epoch");
+        assertEq(registry.participatingSince(op), 0);
+
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Lapsed(op, e0 + 4);
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Charged(op, 300e18, e0 + 3);
+        _poke(op);
+        assertEq(_deposit(op), 0);
+    }
+
+    /// @notice The views an operator reads before a settling call
+    ///         (`projectedDeposit`, `participatingSince`, `isActive`) match
+    ///         the state the settlement writes, after `k` steps and holder
+    ///         burns, including both in the current epoch before anything
+    ///         appends it.
+    function testFuzz_views_matchSettlement(
+        uint256 mbps,
+        uint256 depositSeed,
+        uint256 skip,
+        uint256 burnMask,
+        uint256 bpsSeed,
+        bool burnNow,
+        bool stepNow
+    ) public {
+        uint256 m = bound(mbps, 0, 10_000);
+        uint256 d = m > 100 ? m : 100;
+        uint256 dep = bound(depositSeed, d * RATE0, d * RATE0 * 30);
+        address op = makeAddr("views-op");
+        vm.prank(admin);
+        token.transfer(op, dep);
+        vm.startPrank(op);
+        token.approve(address(registry), dep);
+        registry.declareMbps(m);
+        registry.fund(op, dep);
+        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH, hex"01");
+        vm.stopPrank();
+
+        _idleWithBurns(uint64(bound(skip, 1, 40)), burnMask);
+        if (stepNow) {
+            vm.prank(admin);
+            registry.scaleK(bound(bpsSeed, 5000, 12_000), _ep());
+        }
+        if (burnNow) {
+            // A holder burn with no touch after it: the current epoch is
+            // projected and appended at the lower supply.
+            vm.startPrank(admin);
+            token.burn(token.balanceOf(admin) / 50);
+            vm.stopPrank();
+        }
+
+        uint256 projected = registry.projectedDeposit(op);
+        uint64 since = registry.participatingSince(op);
+        bool active = registry.isActive(op);
+
+        _poke(op);
+        (uint256 settled, uint64 paidThrough) = registry.depositOf(op);
+        assertEq(settled, projected, "settled deposit vs projectedDeposit");
+        assertEq(paidThrough, _ep());
+        assertEq(registry.participatingSince(op), since, "run vs participatingSince");
+        assertEq(registry.isActive(op), active, "run vs isActive");
+    }
+
     function test_lapse_isSticky_fundRejoins() public {
         address op = _onboard("op", 0, 250e18);
         // e0+1 and e0+2 are covered; e0+3 is not.
@@ -700,6 +812,20 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.prank(op);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, 1000e18, 900e18));
         registry.withdraw(1000e18, op);
+    }
+
+    function test_withdraw_maxOnEmptyDepositReverts() public {
+        address op = _onboard("op", 0, 100e18);
+        _warpEpochs(3);
+        assertEq(registry.projectedDeposit(op), 0);
+        vm.prank(op);
+        vm.expectRevert(OperatorRegistry.ZeroAmount.selector);
+        registry.withdraw(type(uint256).max, op);
+
+        address bare = _newOp("bare");
+        vm.prank(bare);
+        vm.expectRevert(OperatorRegistry.ZeroAmount.selector);
+        registry.withdraw(type(uint256).max, bare);
     }
 
     function test_withdraw_revertsOnZeroAmountOrRecipient() public {
