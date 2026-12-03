@@ -58,9 +58,8 @@
 //!
 //! The store is generic over [`crate::source::IngestStore`] (`RangedStore` +
 //! `ingest_stream`), not the concrete `&ClientRangedStore` — [`crate::ClientRangedStore`]
-//! is one implementer (the CLI/client backend, writing `.partial`/`.ranges`); a
-//! node backend admits to the cache and tees to its downstream client
-//! through the same seam.
+//! is one implementer (the CLI/client backend); a node backend admits to the
+//! cache and tees to its downstream client through the same seam.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -77,7 +76,7 @@ use decdn_protocol::VoucherRejectReason;
 
 use crate::fault::HealExhausted;
 use crate::pacer::{DownstreamFrontier, PaceDecision, PaceState};
-use crate::source::{BlobSource, IngestEnd, IngestStore, SourceFuture};
+use crate::source::{BlobSource, IngestEnd, IngestStore};
 use crate::{
     MAX_RESUME_ATTEMPTS, Pacer, PoolContext, PoolLedger, UpstreamPullHeader,
     UpstreamVoucherRejected, heal_watermark_desync, reject_empty_claim_for_nonempty_root,
@@ -92,7 +91,11 @@ use crate::{
 /// [`crate::Fault::Unaffordable`]: the source is priced out at the current
 /// deposit, and the acquire loop adds funds only through its funding recovery
 /// step (ADR 003 § Funding recovery).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "gap [{gap_start}, +{gap_len}) of blob cannot be funded: the remaining deposit cannot \
+     cover the next voucher"
+)]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct PoolExhausted {
     /// Start of the gap that could not be funded.
@@ -100,19 +103,6 @@ pub struct PoolExhausted {
     /// Length of the gap that could not be funded.
     pub gap_len: u64,
 }
-
-impl std::fmt::Display for PoolExhausted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "gap [{}, +{}) of blob cannot be funded: the remaining deposit cannot cover the \
-             next voucher",
-            self.gap_start, self.gap_len
-        )
-    }
-}
-
-impl std::error::Error for PoolExhausted {}
 
 /// A leg of a gap opened, streamed and finished cleanly, yet left both the gap's
 /// paid frontier and the store's delivered frontier where they were.
@@ -132,7 +122,12 @@ impl std::error::Error for PoolExhausted {}
 /// [`crate::classify`] rules it [`crate::Fault::Source`]. The cause may be the
 /// source, and each further source costs at most one more leg before it ends the
 /// same way.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "leg [{offset}, +{len}) finished cleanly but advanced neither the paid frontier \
+     ({paid_frontier}) nor the delivered frontier ({delivered_frontier}), with {paid_wire} wire \
+     bytes credited; refusing to re-open and re-pay the same range"
+)]
 #[doc(hidden)]
 pub struct LegNoProgress {
     /// Start of the range the leg opened.
@@ -152,20 +147,6 @@ pub struct LegNoProgress {
     /// ledger or the upstream (the leg's payment was never recorded).
     pub paid_wire: u64,
 }
-
-impl std::fmt::Display for LegNoProgress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "leg [{}, +{}) finished cleanly but advanced neither the paid frontier ({}) nor \
-             the delivered frontier ({}), with {} wire bytes credited; refusing to re-open \
-             and re-pay the same range",
-            self.offset, self.len, self.paid_frontier, self.delivered_frontier, self.paid_wire
-        )
-    }
-}
-
-impl std::error::Error for LegNoProgress {}
 
 /// The last leg of a gap that finished cleanly, as the pass that opened it saw the
 /// gap. [`fill_gap`]'s next pass must see one of the two frontiers move.
@@ -296,77 +277,13 @@ fn locked_deposit(ctx: &Mutex<PoolContext>) -> anyhow::Result<U256> {
 /// chunk-range boundaries scaled by this.
 const CHUNK_BYTES: u64 = 1024;
 
-/// How often a fetch's single flush owner persists the `.ranges` present record
-/// while sources are still delivering. The ranged store's ingest `checkpoint`
-/// fsyncs data and outboard every ~4 MiB but never writes the record, so this
-/// interval bounds crash-loss of resume progress to at most one interval (spec
-/// §5.5): a killed fetch resumes from the last flushed frontier instead of
-/// refetching — and re-paying for — the whole in-flight download. 5 seconds
-/// mirrors the voucher-flush cadence.
-pub(crate) const PRESENT_RECORD_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Drive `fut` (a fetch's whole gap/worker set) to completion while a single
-/// periodic tick flushes the store's `.ranges` present record every `interval`,
-/// so a crash mid-fetch costs at most one `interval` of resume progress (spec
-/// §5.5). `fut` is the SOLE work driver and this loop is the SOLE periodic flush
-/// owner — nothing inside `fut` flushes — which preserves the single-writer
-/// property the ranged store's ingest `checkpoint` relies on. Returns once `fut`
-/// resolves; the caller does the final flush.
-///
-/// `tokio::time::interval`'s first tick fires immediately, so it is consumed
-/// before the loop to avoid a redundant flush at start.
-pub(crate) async fn drive_with_interval_flush<St, Fut>(
-    store: &St,
-    interval: Duration,
-    fut: Fut,
-) -> anyhow::Result<()>
-where
-    St: IngestStore,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
-    tokio::pin!(fut);
-    let mut tick = tokio::time::interval(interval);
-    tick.tick().await; // consume the immediate first tick
-    // The record write in flight, if any. It runs beside `fut`, never instead
-    // of it: `fut` carries every lane's pay loop, so pausing it for a record
-    // fsync would stall voucher sends. A tick that finds a write still in
-    // flight skips, which keeps this the single record writer.
-    let mut flush: Option<SourceFuture<'_, ()>> = None;
-    loop {
-        tokio::select! {
-            // Prefer completion: if the work is done, finish rather than flush —
-            // the caller's final flush persists the terminal snapshot. Land the
-            // write in flight first, so it cannot rename an older snapshot over
-            // the caller's final one.
-            biased;
-            res = &mut fut => {
-                if let Some(pending) = flush.take() {
-                    let flushed = pending.await;
-                    res?;
-                    return flushed;
-                }
-                return res;
-            }
-            flushed = await_flush(&mut flush), if flush.is_some() => {
-                flush = None;
-                flushed?;
-            }
-            _ = tick.tick() => {
-                if flush.is_none() {
-                    flush = Some(store.flush_present_record());
-                }
-            }
-        }
-    }
-}
-
-/// Await the record write in `flush`. Only polled while one is in flight.
-async fn await_flush(flush: &mut Option<SourceFuture<'_, ()>>) -> anyhow::Result<()> {
-    match flush {
-        Some(pending) => pending.await,
-        None => std::future::pending().await,
-    }
-}
+/// How often the acquire loop wakes on its own, for every fetch: it
+/// re-checks its lanes and stores, which is how a lone source that cooled
+/// after a stall comes back, and a delegated fetch reports what it still
+/// needs to its credential slot ([`crate::CredentialSlot::report`]). Gating
+/// the wake on the slot leaves a cooled lone source idle until its stall
+/// ends.
+pub(crate) const ACQUIRE_WAKE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A multi-source unit's live progress across its gaps, which [`fill_gap`]
 /// writes as each verified leaf lands, before the store's checkpoint makes it
@@ -568,10 +485,11 @@ where
 ///    finishes the pull. A mid-gap fault re-enters with the checkpointed prefix
 ///    already held, so the re-open covers only the un-checkpointed tail.
 /// 3. When the request's gaps are all filled AND the whole blob is present,
-///    [`finalize`](decdn_bao_range::RangedStore::finalize) it (promoting `.partial` to its
-///    final path). For a partial `R` that does not complete the blob, `drive`
-///    returns `Ok(())` and leaves finalization to a later whole-blob fetch — the
-///    store cannot promote a blob that is still missing bytes outside `R`.
+///    [`finalize`](decdn_bao_range::RangedStore::finalize) it (verify it
+///    complete, and promote it on a backend that needs that). For a partial `R`
+///    that does not complete the blob, `drive` returns `Ok(())` and leaves
+///    finalization to a later whole-blob fetch — the store cannot finalize a
+///    blob that is still missing bytes outside `R`.
 ///
 /// # Errors
 ///
@@ -635,65 +553,44 @@ where
             .collect(),
     );
 
-    // Fill every gap while a single periodic tick flushes the `.ranges` present
-    // record (the single-writer flush point). The ranged store's ingest
-    // `checkpoint` never persists the record, so without this interval flush
-    // a crash mid-fetch would leave `.ranges` at pre-session state and re-download
-    // (and re-pay for) the whole in-flight range on resume; the interval bounds
-    // that loss to one `PRESENT_RECORD_FLUSH_INTERVAL`. This loop is the
-    // single-source path's sole periodic flush owner — `fill_gap` never flushes.
-    let outcome = drive_with_interval_flush(store, PRESENT_RECORD_FLUSH_INTERVAL, async move {
-        let mut counters = DriveCounters::new();
-        for (gap_start, gap_len) in gaps {
-            fill_gap(
-                store,
-                source,
-                pacer,
-                ctx,
-                ledger,
-                hash,
-                gap_start,
-                gap_len,
-                &mut counters,
-                on_progress,
-                // `None`: `drive` is the single-source path, whose one lane reports
-                // its own present base directly — there is no cross-lane total to
-                // aggregate. Only the multi-source scheduler passes an aggregator.
-                None,
-                // No unit watchdog and no steal on the single-source path.
-                None,
-                pacing_wait,
-                downstream,
-                // `None` on the single-source path: this one lane IS the pool,
-                // so its own ledger already holds the spend. The node's
-                // ranged-drive loop injects a shared spend view across its
-                // per-provider lanes here instead (#1506); the client's
-                // multi-source scheduler calls `fill_gap` directly with the
-                // same view.
-                pool,
-                // No steal on the single-source path.
-                None,
-            )
-            .await?;
-        }
-        Ok(())
-    })
-    .await;
+    let mut counters = DriveCounters::new();
+    for (gap_start, gap_len) in gaps {
+        fill_gap(
+            store,
+            source,
+            pacer,
+            ctx,
+            ledger,
+            hash,
+            gap_start,
+            gap_len,
+            &mut counters,
+            on_progress,
+            // `None`: `drive` is the single-source path, whose one lane reports
+            // its own present base directly — there is no cross-lane total to
+            // aggregate. Only the multi-source scheduler passes an aggregator.
+            None,
+            // No unit watchdog and no steal on the single-source path.
+            None,
+            pacing_wait,
+            downstream,
+            // `None` on the single-source path: this one lane IS the pool,
+            // so its own ledger already holds the spend. The node's
+            // ranged-drive loop injects a shared spend view across its
+            // per-provider lanes here instead (#1506); the client's
+            // multi-source scheduler calls `fill_gap` directly with the
+            // same view.
+            pool,
+            // No steal on the single-source path.
+            None,
+        )
+        .await?;
+    }
 
-    // Final flush of whatever landed — on the FAILURE path too. The bytes a
-    // failed drive did deliver are paid for, and the interval owner's last tick
-    // can be up to one interval stale, so skipping this on `Err` discards
-    // already-bought resume progress the next invocation would have to re-pay
-    // for. The drive's own error is the more informative one, so it wins when
-    // both fail; a flush failure alone still surfaces.
-    let flushed = store.flush_present_record().await;
-    outcome?;
-    flushed?;
-
-    // Promote only when the WHOLE blob is present — `finalize` verifies and
-    // renames the whole `.partial`, which it cannot do while bytes outside `R`
-    // are still missing. A whole-blob `R` reaches this complete; a partial `R`
-    // leaves the `.partial` in place for a later fetch to finish.
+    // Finalize only when the WHOLE blob is present — `finalize` verifies the
+    // whole blob, which it cannot do while bytes outside `R` are still
+    // missing. A whole-blob `R` reaches this complete; a partial `R` leaves
+    // the held ranges in the store for a later fetch to finish.
     if store.is_complete().await.map_err(store_query_fault)? {
         store.finalize().await?;
     }

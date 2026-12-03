@@ -198,7 +198,7 @@ signal](039-multi-source-parallel-fetch.md#client-sdk-funding-signal)). `decdn p
 reads and writes `buyer-pools.redb`. A `decdn pool` command whose data dir holds any
 of the daemon's stores (`decdn_common::data_dir::DAEMON_STORE_FILES` — `buyer.redb`,
 `lanes.redb`, `settle.redb`) is pointed at a node: it reports the
-node's pools through the admin RPC (`decdn node pools`) and refuses to escrow into a
+node's pools through the admin RPC (`admin_v1_pools`) and refuses to escrow into a
 store the node never reads. The daemon holds its lock only while it runs, so with the
 daemon stopped `decdn pool list` reads `buyer.redb` directly and marks the listing as
 a disk read. It never falls back to the client's file, because that file holds

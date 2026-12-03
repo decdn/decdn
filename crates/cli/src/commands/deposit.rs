@@ -226,21 +226,17 @@ impl FundOutcome {
 }
 
 async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.operator_registry_address;
-    let request = FundAmount::from_args(args)?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let payer = signer.address();
+    let (session, request) =
+        chain_ctx::operator_session(&args.chain, global_config, |_| FundAmount::from_args(args))
+            .await?;
+    let registry_addr = session.resolved.operator_registry_address;
+    let payer = session.operator;
     let operator = match &args.for_operator {
         Some(raw) => chain_ctx::parse_nonzero_address(raw, "--for")?,
         None => payer,
     };
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = OperatorRegistry::new(registry_addr, &provider);
+    let provider = &session.provider;
+    let registry = session.operator_registry();
 
     let migrated = registry
         .migratedAway(operator)
@@ -270,7 +266,7 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
     }
 
     let mut outcome = FundOutcome::default();
-    let result = execute_fund(&registry, &provider, &plan, &mut outcome).await;
+    let result = execute_fund(&registry, provider, &plan, &mut outcome).await;
 
     let mut out = io::stdout().lock();
     let write_result = write_fund_plan(&mut out, &plan, json, &outcome, false);
@@ -471,21 +467,17 @@ async fn run_withdraw(
     args: &cli::DepositWithdrawArgs,
     global_config: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.operator_registry_address;
-    let requested = args.amount.as_deref().map(parse_token_amount).transpose()?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
+    let (session, requested) = chain_ctx::operator_session(&args.chain, global_config, |_| {
+        args.amount.as_deref().map(parse_token_amount).transpose()
+    })
+    .await?;
+    let registry_addr = session.resolved.operator_registry_address;
+    let operator = session.operator;
     let to = match &args.to {
         Some(raw) => chain_ctx::parse_nonzero_address(raw, "--to")?,
         None => operator,
     };
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = OperatorRegistry::new(registry_addr, &provider);
+    let registry = session.operator_registry();
 
     let state = read_state(&registry, operator).await?;
     let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;
@@ -644,16 +636,9 @@ async fn run_rejoin(
     args: &cli::DepositRejoinArgs,
     global_config: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.operator_registry_address;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = OperatorRegistry::new(registry_addr, &provider);
+    let (session, ()) = chain_ctx::operator_session(&args.chain, global_config, |_| Ok(())).await?;
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
+    let registry = session.operator_registry();
 
     let seat = seat::read(&registry, operator).await?;
     let plan = RejoinPlan::new(registry_addr, seat)?;

@@ -121,11 +121,11 @@ fn the_block_names_what_landed_and_what_it_paid() {
     );
     let expected = "\
 decdn receipt v1
-hash        91919191…9191  (bundle, 21.0 GB, 2 entries)
+hash        91919191…9191  (bundle, 21.00 GB, 2 entries)
 status      incomplete: the pull ended early; this is what it paid for (1 started blob(s) did not land)
 namespace   1
 bytes       21,000,002,000 verified · 21,000,000,000 paid
-nodes       2   0x2a2a…2a2a 11.2 GB · 0x9c9c…9c9c 9.8 GB
+nodes       2   0x2a2a…2a2a 11.20 GB · 0x9c9c…9c9c 9.80 GB
 paid        0.21 USDC from pool 0x7d7d…7d7d
 started     2026-10-24T14:02:11Z   finished 2026-10-24T14:09:48Z
 evidence    0 node + 2 payer signatures · decdn receipt verify r.json
@@ -182,12 +182,12 @@ fn the_block_of_a_blob_with_two_pools_and_a_settled_lane() {
     });
     receipt.lanes.push(second);
     let text = rendered(&receipt, ReceiptFile::Unrequested);
-    assert!(text.contains("(blob, 5.0 MB)"), "{text}");
+    assert!(text.contains("(blob, 5.00 MB)"), "{text}");
     assert!(text.contains("from 2 pools"), "{text}");
     assert!(text.contains("settled     1 of 3 lanes"), "{text}");
     // Both of provider A's lanes add up on one line.
     assert!(
-        text.contains("nodes       2   0x2a2a…2a2a 11.2 GB"),
+        text.contains("nodes       2   0x2a2a…2a2a 11.20 GB"),
         "{text}"
     );
 }

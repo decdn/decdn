@@ -1,5 +1,7 @@
 use alloy::primitives::address;
 
+use decdn_common::config::types::BlockchainConfig;
+
 use super::*;
 use std::assert_matches;
 
@@ -80,115 +82,144 @@ fn empty_chain() -> cli::ChainArgs {
     }
 }
 
-fn file_with(bc: FileBlockchain) -> FileConfig {
+fn file_with(bc: BlockchainConfig) -> FileConfig {
     FileConfig {
         blockchain: Some(bc),
-        identity: None,
-        network: None,
-        cache: None,
-        source: ConfigSource::NoPath,
+        ..FileConfig::default()
     }
+}
+
+fn parse(body: &str) -> FileConfig {
+    toml::from_str(body).unwrap()
 }
 
 #[test]
 fn bind_port_reads_the_network_section() {
-    let file: FileConfig = toml::from_str("[network]\nbind_port = 5000\n").unwrap();
+    let file = parse("[network]\nbind_port = 5000\n");
     assert_eq!(file.network.and_then(|n| n.bind_port), Some(5000));
 }
 
 #[test]
 fn external_addrs_read_the_network_section() {
-    let file: FileConfig = toml::from_str(
+    let file = parse(
         "[network]\nexternal_addrs = [\"8.8.8.8:30443\", \"8.8.8.8:30443\", \"1.1.1.1:4433\"]\n",
-    )
-    .unwrap();
+    );
     assert_eq!(
-        file.external_addrs().unwrap(),
+        external_addrs(&file).unwrap(),
         vec![
             "8.8.8.8:30443".parse::<std::net::SocketAddr>().unwrap(),
             "1.1.1.1:4433".parse().unwrap(),
         ]
     );
-    assert!(FileConfig::default().external_addrs().unwrap().is_empty());
+    assert!(external_addrs(&FileConfig::default()).unwrap().is_empty());
 }
 
 #[test]
 fn external_addrs_refuse_a_private_entry() {
-    let file: FileConfig =
-        toml::from_str("[network]\nexternal_addrs = [\"192.168.1.2:4433\"]\n").unwrap();
-    let msg = format!("{:#}", file.external_addrs().unwrap_err());
+    let file = parse("[network]\nexternal_addrs = [\"192.168.1.2:4433\"]\n");
+    let msg = format!("{:#}", external_addrs(&file).unwrap_err());
     assert!(msg.contains("network.external_addrs[0]"), "{msg}");
     assert!(msg.contains("192.168.1.2"), "{msg}");
 }
 
 #[test]
 fn external_addrs_name_every_bad_entry() {
-    let file: FileConfig = toml::from_str(
-        "[network]\nexternal_addrs = [\"192.168.1.2:4433\", \"8.8.8.8:4433\", \"${LB_IP}:4433\"]\n",
-    )
-    .unwrap();
-    let msg = format!("{:#}", file.external_addrs().unwrap_err());
+    let file = parse(
+        "[network]\nexternal_addrs = [\"192.168.1.2:4433\", \"8.8.8.8:4433\", \"node.example:4433\"]\n",
+    );
+    let msg = format!("{:#}", external_addrs(&file).unwrap_err());
     assert!(msg.contains("network.external_addrs[0]"), "{msg}");
     assert!(msg.contains("192.168.1.2"), "{msg}");
     assert!(!msg.contains("network.external_addrs[1]"), "{msg}");
     assert!(msg.contains("network.external_addrs[2]"), "{msg}");
 }
 
-/// A misspelt `[network]` key stops the CLI before it registers the wrong
-/// addresses, as it stops the daemon.
-#[test]
-fn network_section_refuses_an_unknown_key() {
-    let err = toml::from_str::<FileConfig>("[network]\nexternal_addr = [\"8.8.8.8:4433\"]\n")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("external_addr"), "{err}");
-}
-
-/// Every key the daemon's `[network]` table accepts also parses here, so the
-/// strict reader refuses only what the daemon refuses.
-#[test]
-fn network_section_accepts_every_daemon_key() {
-    let toml = "[network]\nbind_port = 4433\nrelay_urls = [\"https://relay.example\"]\n\
-                external_addrs = [\"8.8.8.8:4433\"]\n\
-                [network.discovery]\ndns_origin = \"dns.example\"\n";
-    toml::from_str::<decdn_common::config::FileConfig>(toml).unwrap();
-    toml::from_str::<FileConfig>(toml).unwrap();
-}
-
 /// Pull-through resolves by the daemon's role rule: on with no origin, off with
 /// one, and an explicit value wins either way. Both origin forms count.
 #[test]
 fn pull_through_follows_the_role_rule() {
-    let parse = |body: &str| toml::from_str::<FileConfig>(body).unwrap().pull_through();
-    assert!(parse(""), "no [cache] at all is a cache node");
-    assert!(parse("[cache]\ncache_size_mb = 10\n"), "no origin");
-    assert!(!parse("[cache.origin]\nkind = \"fs\"\npath = \"/o\"\n"));
-    assert!(!parse("[[cache.origins]]\nkind = \"fs\"\npath = \"/o\"\n"));
-    assert!(parse(
-        "[cache]\nnode_to_node_pull_through_enabled = true\n[cache.origin]\nkind = \"fs\"\n"
+    let on = |body: &str| pull_through(&parse(body));
+    assert!(on(""), "no [cache] at all is a cache node");
+    assert!(on("[cache]\ncache_size_mb = 10\n"), "no origin");
+    assert!(!on("[cache.origin]\nkind = \"fs\"\npath = \"/o\"\n"));
+    assert!(!on("[[cache.origins]]\nkind = \"fs\"\npath = \"/o\"\n"));
+    assert!(on(
+        "[cache]\nnode_to_node_pull_through_enabled = true\n[cache.origin]\nkind = \"fs\"\n\
+         path = \"/o\"\n"
     ));
-    assert!(!parse(
-        "[cache]\nnode_to_node_pull_through_enabled = false\n"
-    ));
-}
-
-/// The origin tables are read for presence only: a shape the full resolver
-/// would reject still parses here and still counts as an origin.
-#[test]
-fn pull_through_ignores_the_origin_tables_contents() {
-    let file: FileConfig = toml::from_str("[cache]\norigin = 7\n").unwrap();
-    assert!(!file.pull_through());
+    assert!(!on("[cache]\nnode_to_node_pull_through_enabled = false\n"));
 }
 
 #[test]
 fn buyer_working_deposit_defaults_and_reads_the_file() {
     assert_eq!(
-        FileConfig::default().buyer_working_deposit_micro_usdc(),
+        buyer_working_deposit_micro_usdc(&FileConfig::default()),
         decdn_common::config::DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC
     );
-    let file: FileConfig =
-        toml::from_str("[blockchain]\nbuyer_working_deposit_micro_usdc = 2500000\n").unwrap();
-    assert_eq!(file.buyer_working_deposit_micro_usdc(), 2_500_000);
+    let file = parse("[blockchain]\nbuyer_working_deposit_micro_usdc = 2500000\n");
+    assert_eq!(buyer_working_deposit_micro_usdc(&file), 2_500_000);
+}
+
+/// An explicit path is read through the shared loader: its `${VAR}`
+/// references expand, and the source names the file.
+#[test]
+fn load_config_reads_an_explicit_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.toml");
+    std::fs::write(&path, "[identity]\ndata_dir = \"${HOME}/decdn\"\n").unwrap();
+    let loaded = load_config(Some(&path)).unwrap();
+    assert_eq!(loaded.source, ConfigSource::Read(path.clone()));
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    assert_eq!(
+        loaded.file.identity.and_then(|i| i.data_dir),
+        Some(home.join("decdn"))
+    );
+}
+
+/// A missing explicit file, a misspelt key and an unset `${VAR}` each stop
+/// the command, naming the file.
+#[test]
+fn load_config_refuses_a_bad_explicit_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent.toml");
+    let err = format!("{:#}", load_config(Some(&missing)).unwrap_err());
+    assert!(err.contains("failed to read config file"), "{err}");
+
+    let typo = dir.path().join("typo.toml");
+    std::fs::write(&typo, "[network]\nexternal_addr = [\"8.8.8.8:4433\"]\n").unwrap();
+    let err = format!("{:#}", load_config(Some(&typo)).unwrap_err());
+    assert!(err.contains("external_addr"), "{err}");
+
+    let unset = dir.path().join("unset.toml");
+    std::fs::write(
+        &unset,
+        "[blockchain]\nrpc_url = \"${DECDN_CHAIN_CTX_TEST_UNSET_VAR}\"\n",
+    )
+    .unwrap();
+    let err = format!("{:#}", load_config(Some(&unset)).unwrap_err());
+    assert!(err.contains("DECDN_CHAIN_CTX_TEST_UNSET_VAR"), "{err}");
+}
+
+/// The data dir resolves flag > `identity.data_dir` > default, tilde-expanded,
+/// and reports which step won.
+#[test]
+fn resolve_data_dir_precedence() {
+    let file = parse("[identity]\ndata_dir = \"/config/dir\"\n");
+    let default = || Some(PathBuf::from("/default/dir"));
+    assert_eq!(
+        resolve_data_dir(Some(Path::new("/flag/dir")), &file, default).unwrap(),
+        (PathBuf::from("/flag/dir"), DataDirSource::Flag)
+    );
+    assert_eq!(
+        resolve_data_dir(None, &file, default).unwrap(),
+        (PathBuf::from("/config/dir"), DataDirSource::Config)
+    );
+    assert_eq!(
+        resolve_data_dir(None, &FileConfig::default(), default).unwrap(),
+        (PathBuf::from("/default/dir"), DataDirSource::Default)
+    );
+    let err = resolve_data_dir(None, &FileConfig::default(), || None).unwrap_err();
+    assert!(err.to_string().contains("data_dir not set"), "{err}");
 }
 
 #[test]
@@ -197,18 +228,11 @@ fn flags_override_config() {
     chain.common.rpc_url = Some("http://flag:8545".to_string());
     chain.operator_registry_address = Some(FLAG_ADDR.to_string());
     chain.common.chain_id = Some(99);
-    let file = file_with(FileBlockchain {
+    let file = file_with(BlockchainConfig {
         rpc_url: Some("http://config:8545".to_string()),
         chain_id: Some(1),
         operator_registry_address: Some(CONFIG_ADDR.to_string()),
-        eth_keystore: None,
-        publisher_registry_address: None,
-        origin_assignment_address: None,
-        payment_chains: Vec::new(),
-        cctp_sweep_receiver_address: None,
-        cctp_iris_url: None,
-        get_logs_max_block_span: None,
-        buyer_working_deposit_micro_usdc: None,
+        ..BlockchainConfig::default()
     });
     let r = resolve(&chain, &file).unwrap();
     assert_eq!(r.rpc_url, "http://flag:8545");
@@ -219,18 +243,11 @@ fn flags_override_config() {
 #[test]
 fn config_fills_unset_flags() {
     let chain = empty_chain();
-    let file = file_with(FileBlockchain {
+    let file = file_with(BlockchainConfig {
         rpc_url: Some("http://config:8545".to_string()),
-        chain_id: None,
         operator_registry_address: Some(CONFIG_ADDR.to_string()),
         eth_keystore: Some(PathBuf::from("/keys/ks.json")),
-        publisher_registry_address: None,
-        origin_assignment_address: None,
-        payment_chains: Vec::new(),
-        cctp_sweep_receiver_address: None,
-        cctp_iris_url: None,
-        get_logs_max_block_span: None,
-        buyer_working_deposit_micro_usdc: None,
+        ..BlockchainConfig::default()
     });
     let r = resolve(&chain, &file).unwrap();
     assert_eq!(r.rpc_url, "http://config:8545");
@@ -243,18 +260,10 @@ fn config_fills_unset_flags() {
 #[test]
 fn keystore_defaults_under_data_dir() {
     let chain = empty_chain();
-    let file = file_with(FileBlockchain {
+    let file = file_with(BlockchainConfig {
         rpc_url: Some("http://x".to_string()),
-        chain_id: None,
         operator_registry_address: Some(CONFIG_ADDR.to_string()),
-        eth_keystore: None,
-        publisher_registry_address: None,
-        origin_assignment_address: None,
-        payment_chains: Vec::new(),
-        cctp_sweep_receiver_address: None,
-        cctp_iris_url: None,
-        get_logs_max_block_span: None,
-        buyer_working_deposit_micro_usdc: None,
+        ..BlockchainConfig::default()
     });
     let r = resolve(&chain, &file).unwrap();
     assert_eq!(r.keystore, PathBuf::from("/tmp/decdn-test/keystore.json"));
@@ -282,8 +291,8 @@ fn resolve_rejects_zero_operator_registry_address() {
 }
 
 /// Publish-side counterpart of [`empty_chain`], so the publish resolver's
-/// precedence can be exercised as thoroughly as the node resolver's — both
-/// now route through `resolve_common`, so a regression there hits both.
+/// precedence can be exercised as thoroughly as the node resolver's: both
+/// route through `resolve_common`, so a regression there hits both.
 fn empty_publish_chain() -> cli::PublishChainArgs {
     cli::PublishChainArgs {
         common: cli::CommonChainArgs {
@@ -319,13 +328,12 @@ fn resolve_publish_keystore_defaults_under_data_dir() {
 #[test]
 fn resolve_publish_config_fills_unset_flags() {
     let args = empty_publish_chain();
-    let file = file_with(FileBlockchain {
+    let file = file_with(BlockchainConfig {
         rpc_url: Some("http://config:8545".to_string()),
-        chain_id: None,
         eth_keystore: Some(PathBuf::from("/keys/ks.json")),
         publisher_registry_address: Some(CONFIG_ADDR.to_string()),
         origin_assignment_address: Some(OA_ADDR.to_string()),
-        ..Default::default()
+        ..BlockchainConfig::default()
     });
     let r = resolve_publish(&args, &file).unwrap();
     assert_eq!(r.rpc_url, "http://config:8545");
@@ -359,18 +367,12 @@ fn resolve_publish_flag_beats_config() {
         publisher_registry_address: Some(FLAG_ADDR.to_string()),
         origin_assignment_address: None,
     };
-    let file = file_with(FileBlockchain {
+    let file = file_with(BlockchainConfig {
         rpc_url: Some("http://config:8545".to_string()),
         chain_id: Some(1),
-        operator_registry_address: None,
-        eth_keystore: None,
         publisher_registry_address: Some(CONFIG_ADDR.to_string()),
         origin_assignment_address: Some(OA_ADDR.to_string()),
-        payment_chains: Vec::new(),
-        cctp_sweep_receiver_address: None,
-        cctp_iris_url: None,
-        get_logs_max_block_span: None,
-        buyer_working_deposit_micro_usdc: None,
+        ..BlockchainConfig::default()
     });
     let r = resolve_publish(&args, &file).unwrap();
     assert_eq!(r.rpc_url, "http://flag:8545");

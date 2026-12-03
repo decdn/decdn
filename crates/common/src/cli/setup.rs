@@ -37,9 +37,9 @@ pub struct SetupArgs {
     /// behind NAT registers none, and peers reach it through the relay; set the forwarded
     /// address in `network.external_addrs` or pass it here if UDP
     /// `network.bind_port` is forwarded. Without this flag, when setup
-    /// registers the node, a bad `network.external_addrs` entry, or one that
-    /// holds `${VAR}`, stops it before any key generation or transaction; the
-    /// error names every such entry.
+    /// registers the node, a bad `network.external_addrs` entry stops it
+    /// before any key generation or transaction; the error names every such
+    /// entry.
     #[arg(long = "multiaddr", value_name = "MA")]
     pub multiaddrs: Vec<String>,
 

@@ -277,8 +277,14 @@ pub(crate) fn spawn_server_counting(
 
 /// A connection limiter with all gates wide open (the common-case test setup).
 pub(crate) fn permissive_limiter(metrics: &Arc<Metrics>) -> Arc<ConnectionLimiter> {
+    capped_limiter(metrics, u32::MAX)
+}
+
+/// A dispatch limiter of `max_concurrent_handlers = cap`: `cap` work slots
+/// and `cap` idle slots.
+pub(crate) fn capped_limiter(metrics: &Arc<Metrics>, cap: u32) -> Arc<ConnectionLimiter> {
     let cfg = ResolvedSecurity {
-        max_concurrent_handlers: u32::MAX,
+        max_concurrent_handlers: cap,
     };
     Arc::new(ConnectionLimiter::new(&cfg, Arc::clone(metrics)))
 }
@@ -939,6 +945,26 @@ pub(crate) fn spawn_server(
             };
             let Ok(conn) = connecting.await else { continue };
             let _ = ClientProtocol::new(Arc::clone(&handler)).accept(conn).await;
+        }
+    })
+}
+
+/// [`spawn_server`] that serves each connection on its own task, so several
+/// connections are live at once, as under iroh's `Router`.
+pub(crate) fn spawn_server_concurrent(
+    server_ep: Endpoint,
+    handler: Arc<ClientHandler>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(incoming) = server_ep.accept().await {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Ok(connecting) = incoming.accept() else {
+                    return;
+                };
+                let Ok(conn) = connecting.await else { return };
+                let _ = ClientProtocol::new(handler).accept(conn).await;
+            });
         }
     })
 }

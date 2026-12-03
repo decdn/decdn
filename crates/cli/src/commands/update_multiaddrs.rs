@@ -39,27 +39,22 @@ pub async fn run(
     args: &cli::UpdateMultiaddrsArgs,
     global_config: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.operator_registry_address;
-
-    // Reject empty / whitespace-only entries before packing. `--multiaddr` is
-    // required, but clap accepts `--multiaddr ""`, and a blank string packs to a
-    // zero-length entry — an on-chain address no peer can dial, which recreates
-    // the exact relay-pinned footgun this command exists to fix.
-    reject_blank_multiaddrs(&args.multiaddrs)?;
-
-    // Pack next: an oversized single entry (past the `uint16` length prefix)
-    // is a local encoding error, caught before any keystore decrypt or chain
-    // read. The total-size ceiling is a separate, chain-read guardrail below.
-    let packed = node_register::pack_multiaddrs(&args.multiaddrs)?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = OperatorRegistry::new(registry_addr, &provider);
+    let (session, packed) = chain_ctx::operator_session(&args.chain, global_config, |_| {
+        // Reject empty / whitespace-only entries before packing. `--multiaddr`
+        // is required, but clap accepts `--multiaddr ""`, and a blank string
+        // packs to a zero-length entry — an on-chain address no peer can dial,
+        // which recreates the exact relay-pinned footgun this command exists to
+        // fix.
+        reject_blank_multiaddrs(&args.multiaddrs)?;
+        // Pack next: an oversized single entry (past the `uint16` length
+        // prefix) is a local encoding error, caught before any keystore decrypt
+        // or chain read. The total-size ceiling is a separate, chain-read
+        // guardrail below.
+        node_register::pack_multiaddrs(&args.multiaddrs)
+    })
+    .await?;
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
+    let registry = session.operator_registry();
 
     let plan = build_plan(
         &registry,

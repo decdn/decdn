@@ -170,6 +170,8 @@ futures-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
+# `decdn setup`'s clock-skew check parses the RPC host's `Date` header.
+httpdate = { workspace = true }
 bytes = { workspace = true }
 mime_guess = { workspace = true }
 data-encoding = { workspace = true }

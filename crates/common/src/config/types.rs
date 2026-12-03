@@ -111,9 +111,8 @@ pub struct NetworkConfig {
     /// addresses as public in place of the host's own. When the list
     /// holds any address, `decdn setup` and `decdn node register` register
     /// these addresses if no `--multiaddr` is given; an empty list counts as
-    /// unset. The daemon expands `${VAR}` in an entry; `decdn setup` and
-    /// `decdn node register` read the file raw and refuse such an entry. A
-    /// change takes effect on restart.
+    /// unset. The daemon and the CLI expand `${VAR}` in an entry. A change
+    /// takes effect on restart.
     pub external_addrs: Option<Vec<String>>,
     /// Operator-configurable address discovery (#818 scope 1). Absent => the
     /// node uses the n0-hosted pkarr/DNS discovery (`presets::N0`, unchanged).
@@ -943,9 +942,10 @@ pub struct PaymentConfig {
 /// the box.
 ///
 /// **All fields are hot-reloadable** on SIGHUP and via `admin_v1_reload`.
-/// The live `ConnectionLimiter` swaps in a fresh `Arc<Semaphore>` of the new
-/// capacity; every in-flight `OwnedSemaphorePermit` keeps draining into the
-/// semaphore it was acquired from.
+/// When `max_concurrent_handlers` changes, the live `ConnectionLimiter` swaps
+/// in fresh work and idle pools of the new capacity; every held
+/// `OwnedSemaphorePermit` keeps draining into the semaphore it was acquired
+/// from. A reload that keeps the value keeps the pools.
 ///
 /// The node keys no limit on the source address: a relay-routed connection
 /// carries no client address, so such a key binds no attacker, while honest
@@ -953,10 +953,17 @@ pub struct PaymentConfig {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
-    /// Maximum number of concurrently in-flight QUIC handler tasks across
-    /// all deCDN-authored ALPNs. New connections beyond this limit are
-    /// closed immediately with `APP_ERR_RATE_LIMITED`. Default: 256.
-    /// `0` disables the global cap (no concurrency limit).
+    /// Size of each of the two dispatch pools, across all deCDN-authored
+    /// ALPNs. The work pool caps connections that have work: a new
+    /// connection beyond it is closed immediately with
+    /// `APP_ERR_RATE_LIMITED`. The idle pool caps warm connections that a
+    /// handler keeps open between streams; with it full, such a connection
+    /// closes soon after its last answer. So at most twice this many
+    /// connections are live (ADR 013 § Wire Framing). A reload that changes
+    /// the value builds new pools; a connection from before it holds its old
+    /// slot, uncounted by the new pools, until it closes or next moves between
+    /// pools. Default: 256.
+    /// `0` disables both caps (no concurrency limit).
     pub max_concurrent_handlers: Option<u32>,
 }
 

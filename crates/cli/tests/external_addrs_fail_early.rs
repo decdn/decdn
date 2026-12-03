@@ -37,7 +37,16 @@ fn write_config(dir: &Path, external_addrs: &str) -> PathBuf {
 }
 
 fn run(data_dir: &Path, config: &Path, args: &[&str]) -> Output {
-    common::decdn_command(data_dir)
+    run_with(common::decdn_command(data_dir), data_dir, config, args)
+}
+
+fn run_with(
+    mut command: std::process::Command,
+    data_dir: &Path,
+    config: &Path,
+    args: &[&str],
+) -> Output {
+    command
         .args(args)
         .arg("--config")
         .arg(config)
@@ -200,4 +209,37 @@ fn register_note_names_the_missing_default_config() {
         home.path().join(".decdn").join("node.toml").display()
     );
     assert!(stderr.contains(&want), "{stderr}");
+}
+
+/// A `${VAR}` entry expands from the environment of the shell that runs the
+/// command, and the note names the address it registers before the signer
+/// loads. An unset variable fails the command and names the entry.
+#[test]
+fn register_expands_a_var_entry_from_the_callers_environment() {
+    let var = "DECDN_TEST_REGISTER_EXTERNAL_ADDR";
+    let data_dir = TempDir::new().expect("temp data dir");
+    let config = write_config(data_dir.path(), &format!(r#"["${{{var}}}"]"#));
+    let args = ["node", "register", "--region", "US"];
+
+    let mut set = common::decdn_command(data_dir.path());
+    set.env(var, "8.8.4.4:30443");
+    let output = run_with(set, data_dir.path(), &config, &args);
+    assert!(
+        !output.status.success(),
+        "register still fails without a keystore"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("registering network.external_addrs from")
+            && stderr.contains(": /ip4/8.8.4.4/udp/30443/quic-v1"),
+        "{stderr}"
+    );
+
+    let mut unset = common::decdn_command(data_dir.path());
+    unset.env_remove(var);
+    let output = run_with(unset, data_dir.path(), &config, &args);
+    assert!(!output.status.success(), "an unset variable fails register");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("network.external_addrs[0]"), "{stderr}");
+    assert!(stderr.contains(var), "{stderr}");
 }

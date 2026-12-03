@@ -477,85 +477,44 @@ fn admin_url_from_env_zero_and_malformed_error() {
     assert!(ADMIN_PORT.url_from_env(Some("70000".to_string())).is_err());
 }
 
-/// No path reads nothing, whatever the source. Tested at the helper rather
-/// than the resolver because `resolve_url(None, None)` reads
+/// The port `port` reads from a config file holding `body`.
+fn port_in(port: &LoopbackPort, body: &str) -> anyhow::Result<Option<u16>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("node.toml");
+    std::fs::write(&path, body)?;
+    port.port_from_config(&chain_ctx::load_config(Some(&path))?)
+}
+
+/// No file read means no port, whatever the reason. Tested at the helper
+/// rather than the resolver because `resolve_url(None, None)` reads
 /// `~/.decdn/node.toml` if it exists, which is non-hermetic on a developer
 /// machine with a real config file.
 #[test]
-fn port_from_config_file_returns_none_when_path_is_none() -> anyhow::Result<()> {
+fn port_from_config_is_none_without_a_file() -> anyhow::Result<()> {
     assert_eq!(
-        ADMIN_PORT.port_from_config_file(None, ConfigPathSource::Default)?,
+        ADMIN_PORT.port_from_config(&chain_ctx::LoadedConfig::default())?,
         None
     );
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(None, ConfigPathSource::Explicit)?,
-        None
-    );
+    let missing = chain_ctx::LoadedConfig {
+        source: chain_ctx::ConfigSource::Missing("/nonexistent/node.toml".into()),
+        ..chain_ctx::LoadedConfig::default()
+    };
+    assert_eq!(ADMIN_PORT.port_from_config(&missing)?, None);
     Ok(())
 }
 
 #[test]
-fn port_from_config_file_missing_default_returns_none() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("absent.toml");
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Default)?,
-        None
-    );
+fn port_from_config_reads_each_listener_port() -> anyhow::Result<()> {
+    let body = "[observability]\nadmin_port = 7777\nmetrics_port = 9999\n";
+    assert_eq!(port_in(&ADMIN_PORT, body)?, Some(7777));
+    assert_eq!(port_in(&METRICS_PORT, body)?, Some(9999));
+    assert_eq!(port_in(&ADMIN_PORT, "")?, None);
     Ok(())
 }
 
 #[test]
-fn port_from_config_file_missing_explicit_errors() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("absent.toml");
-    let err = ADMIN_PORT
-        .port_from_config_file(Some(&path), ConfigPathSource::Explicit)
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected explicit-missing error"))?
-        .to_string();
-    assert!(
-        err.contains("failed to read config file"),
-        "missing context: {err}"
-    );
-    Ok(())
-}
-
-#[test]
-fn port_from_config_file_reads_admin_port_default_path() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    std::fs::write(&path, b"[observability]\nadmin_port = 12345\n")?;
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Default)?,
-        Some(12345)
-    );
-    Ok(())
-}
-
-#[test]
-fn port_from_config_file_reads_admin_port_explicit_path() -> anyhow::Result<()> {
-    // Explicit-source + valid file must succeed the same way as the
-    // default-source case. Without this test, a regression that
-    // broadened the explicit-source error arm to swallow successes
-    // would still pass CI.
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    std::fs::write(&path, b"[observability]\nadmin_port = 7777\n")?;
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Explicit)?,
-        Some(7777)
-    );
-    Ok(())
-}
-
-#[test]
-fn port_from_config_file_errors_on_explicit_zero() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    std::fs::write(&path, b"[observability]\nadmin_port = 0\n")?;
-    let err = ADMIN_PORT
-        .port_from_config_file(Some(&path), ConfigPathSource::Default)
+fn port_from_config_errors_on_explicit_zero() -> anyhow::Result<()> {
+    let err = port_in(&ADMIN_PORT, "[observability]\nadmin_port = 0\n")
         .err()
         .ok_or_else(|| anyhow::anyhow!("expected error for explicit 0"))?
         .to_string();
@@ -567,40 +526,58 @@ fn port_from_config_file_errors_on_explicit_zero() -> anyhow::Result<()> {
 }
 
 #[test]
-fn port_from_config_file_errors_on_invalid_toml() -> anyhow::Result<()> {
+fn resolve_url_errors_on_a_missing_or_invalid_explicit_file() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("broken.toml");
-    std::fs::write(&path, b"not = valid = toml")?;
-    let err = ADMIN_PORT
-        .port_from_config_file(Some(&path), ConfigPathSource::Default)
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("expected parse error"))?
-        .to_string();
+    let missing = dir.path().join("absent.toml");
+    let err = format!(
+        "{:#}",
+        ADMIN_PORT
+            .resolve_url(None, Some(&missing))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected explicit-missing error"))?
+    );
+    assert!(err.contains("failed to read config file"), "{err}");
+
+    let broken = dir.path().join("broken.toml");
+    std::fs::write(&broken, b"not = valid = toml")?;
+    let err = format!(
+        "{:#}",
+        ADMIN_PORT
+            .resolve_url(None, Some(&broken))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected parse error"))?
+    );
     assert!(err.contains("parse"), "missing context: {err}");
     Ok(())
 }
 
-// Locks in the partial-deserializer choice: a wrong type in some
-// unrelated section (here, a malformed `[network]` field that the
-// full FileConfig would reject) must not stop these commands from
-// resolving the admin port. If a future refactor reverts to
-// parsing FileConfig, this test fails.
+/// The whole config is read strictly, so a `${VAR}` the shell does not set,
+/// in a section that has nothing to do with the port, fails the lookup. The
+/// error names the variable and both ways to skip the file.
 #[test]
-fn port_from_config_file_ignores_unrelated_field_errors() -> anyhow::Result<()> {
+fn resolve_url_names_the_skips_when_an_unrelated_field_fails() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("node.toml");
-    // `network.bind_addr` would be a string in the real schema;
-    // making it an integer is a guaranteed type-mismatch for the
-    // full FileConfig, but the bare-table read never looks at
-    // `network` so it must round-trip fine.
+    let config = dir.path().join("node.toml");
+    let var = "DECDN_TEST_UNSET_ADMIN_PORT_LOOKUP_VAR";
     std::fs::write(
-        &path,
-        b"[observability]\nadmin_port = 4242\n[network]\nbind_addr = 7\n",
+        &config,
+        format!("[observability]\nadmin_port = 4444\notlp_endpoint = \"${{{var}}}\"\n"),
     )?;
-    assert_eq!(
-        ADMIN_PORT.port_from_config_file(Some(&path), ConfigPathSource::Default)?,
-        Some(4242)
+    let err = format!(
+        "{:#}",
+        ADMIN_PORT
+            .resolve_url(None, Some(&config))
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected an unset-variable error"))?
     );
+    for part in [
+        var,
+        "observability.admin_port",
+        "--admin-url",
+        "DECDN_ADMIN_PORT",
+    ] {
+        assert!(err.contains(part), "{part:?} missing from: {err}");
+    }
     Ok(())
 }
 
@@ -1225,14 +1202,14 @@ mod earnings {
         let day = lines.get(2).copied().unwrap_or_default();
         assert!(day.starts_with("last 24h "), "{day}");
         assert!(
-            day.contains("4.120000") && day.contains("412.3 GB") && day.trim_end().ends_with('9'),
+            day.contains("4.120000") && day.contains("412.30 GB") && day.trim_end().ends_with('9'),
             "{day}"
         );
         let week = lines.get(3).copied().unwrap_or_default();
         assert!(
             week.starts_with("last 7d ")
                 && week.contains("29.070000")
-                && week.contains("2.9 TB")
+                && week.contains("2.90 TB")
                 && week.contains("61"),
             "{week}"
         );
@@ -1240,7 +1217,7 @@ mod earnings {
         assert!(
             all.starts_with("since 2026-05-28 ")
                 && all.contains("121.410000")
-                && all.contains("12.4 TB")
+                && all.contains("12.40 TB")
                 && all.contains("1160"),
             "{all}"
         );
@@ -1522,143 +1499,4 @@ mod earnings {
         assert_eq!(v["seat"]["reason"], "the node reports no operator address");
         Ok(())
     }
-}
-
-/// A loopback `cdn/client/v1` node that answers every open with a signed
-/// `NotFound` from `operator` under `domain`, and counts the opens.
-async fn not_found_node(
-    operator: alloy::signers::local::PrivateKeySigner,
-    domain: alloy::sol_types::Eip712Domain,
-) -> (
-    iroh::Endpoint,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) {
-    use decdn_protocol::client::{
-        ClientMessage, StreamError, StreamResponse, StreamResponseBody, StreamResponseExt,
-    };
-    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![decdn_protocol::ALPN_CLIENT.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .bind_addr(std::net::SocketAddrV4::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            0,
-        ))
-        .unwrap()
-        .bind()
-        .await
-        .unwrap();
-    let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (server, seen) = (ep.clone(), std::sync::Arc::clone(&opens));
-    tokio::spawn(async move {
-        while let Some(incoming) = server.accept().await {
-            let Ok(conn) = incoming.await else { continue };
-            let (operator, domain, seen) = (
-                operator.clone(),
-                domain.clone(),
-                std::sync::Arc::clone(&seen),
-            );
-            tokio::spawn(async move {
-                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                    let Ok(frame) = decdn_protocol::read_frame(&mut recv, 4096).await else {
-                        continue;
-                    };
-                    let Ok((ClientMessage::StreamRequest(req), _)) =
-                        decdn_protocol::decode_message::<ClientMessage>(&frame)
-                    else {
-                        continue;
-                    };
-                    let body = StreamResponseBody {
-                        hash: req.hash,
-                        ok: false,
-                        rate_per_mb: 7,
-                        timestamp_us: req.timestamp_us,
-                    };
-                    let sig = decdn_incentive::stream_sig::StreamSigData::from_response_body(&body)
-                        .sign(&operator, &domain)
-                        .unwrap();
-                    let resp = StreamResponse {
-                        body,
-                        operator_sig: sig.as_bytes().to_vec(),
-                    };
-                    let ext = StreamResponseExt::refused(
-                        StreamError::NotFound,
-                        decdn_protocol::Coverage::empty(),
-                    );
-                    let payload =
-                        decdn_protocol::client::encode_stream_response(&resp, Some(&ext)).unwrap();
-                    let _ = decdn_protocol::write_frame(&mut send, &payload).await;
-                    let _ = send.finish();
-                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            });
-        }
-    });
-    (ep, opens)
-}
-
-/// `node lookup --probe` ranks the nodes with no keystore, no buyer store and
-/// no `PaymentPool`: the opens sign under a throwaway key and name a
-/// placeholder pool, and a node answers the sentinel miss before any funding
-/// gate. A node that answers gets an RTT and leads; one that is unreachable
-/// sorts last with none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lookup_ranking_needs_no_keystore() {
-    let chain = decdn_client::session::GovernanceChain {
-        // Nothing reads the chain: a dead RPC proves it.
-        rpc_url: "http://127.0.0.1:1".to_owned(),
-        chain_id: 31_337,
-        operator_registry: Address::repeat_byte(0x03),
-    };
-    let operator = alloy::signers::local::PrivateKeySigner::random();
-    let domain = decdn_incentive::operator_registry_domain(chain.chain_id, chain.operator_registry);
-    let (node, opens) = not_found_node(operator.clone(), domain).await;
-    let socket = node
-        .bound_sockets()
-        .into_iter()
-        .find(std::net::SocketAddr::is_ipv4)
-        .unwrap();
-    let packed = decdn_incentive::node_register::pack_multiaddrs(&[format!(
-        "/ip4/{}/udp/{}/quic-v1",
-        socket.ip(),
-        socket.port()
-    )])
-    .unwrap();
-    let answering = NodeCandidate {
-        node_id: node.id(),
-        eth_address: operator.address(),
-        region_hint: None,
-        multiaddrs: alloy::primitives::Bytes::from(packed),
-    };
-    let silent = NodeCandidate {
-        node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
-        eth_address: Address::repeat_byte(9),
-        region_hint: None,
-        multiaddrs: alloy::primitives::Bytes::new(),
-    };
-    let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .relay_mode(iroh::RelayMode::Disabled)
-        .bind()
-        .await
-        .unwrap();
-    let conns = decdn_client::Connections::new(client.clone());
-
-    let rows = rank_by_open(
-        vec![silent.clone(), answering.clone()],
-        &conns,
-        None,
-        &chain,
-        Duration::from_millis(500),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(
-        rows.iter().map(|r| r.node_id).collect::<Vec<_>>(),
-        vec![answering.node_id, silent.node_id]
-    );
-    assert!(rows[0].rtt_ms.is_some(), "the answering node has an RTT");
-    assert!(rows[1].rtt_ms.is_none(), "the silent node has none");
-    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
-    client.close().await;
-    node.close().await;
 }

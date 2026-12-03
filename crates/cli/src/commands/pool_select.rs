@@ -12,41 +12,11 @@
 use anyhow::Context as _;
 use decdn_client::session::PaymentPoolChain;
 use decdn_common::cli;
+use decdn_common::config::types::PaymentChainConfig;
 use decdn_incentive::Deployment;
 use decdn_protocol::PoolAccount;
 
 use super::chain_ctx::parse_nonzero_address;
-
-/// One configured payment chain, as either config reader holds it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ConfiguredChain<'a> {
-    /// The chain's JSON-RPC endpoint.
-    pub(crate) rpc_url: Option<&'a str>,
-    /// The chain's EIP-155 id; `None` reads as the governance chain id.
-    pub(crate) chain_id: Option<u64>,
-    /// The `PaymentPool` addresses on it, as written.
-    pub(crate) payment_pools: &'a [String],
-}
-
-impl<'a> From<&'a decdn_common::config::types::PaymentChainConfig> for ConfiguredChain<'a> {
-    fn from(entry: &'a decdn_common::config::types::PaymentChainConfig) -> Self {
-        Self {
-            rpc_url: entry.rpc_url.as_deref(),
-            chain_id: entry.chain_id,
-            payment_pools: &entry.payment_pools,
-        }
-    }
-}
-
-impl<'a> From<&'a super::chain_ctx::FilePaymentChain> for ConfiguredChain<'a> {
-    fn from(entry: &'a super::chain_ctx::FilePaymentChain) -> Self {
-        Self {
-            rpc_url: entry.rpc_url.as_deref(),
-            chain_id: entry.chain_id,
-            payment_pools: &entry.payment_pools,
-        }
-    }
-}
 
 /// Parse a `--pool` value: a CAIP-10 account naming a nonzero EVM contract.
 ///
@@ -81,26 +51,27 @@ pub(crate) fn parse_pool_flag(raw: &str) -> anyhow::Result<Deployment> {
 ///
 /// A malformed `--pool` or configured address; a pool with no RPC endpoint;
 /// no pool at all.
-pub(crate) fn resolve_pools<'a>(
+pub(crate) fn resolve_pools(
     select: &cli::PoolSelectArgs,
-    configured: impl IntoIterator<Item = ConfiguredChain<'a>>,
+    configured: &[PaymentChainConfig],
     governance_chain_id: u64,
 ) -> anyhow::Result<Vec<PaymentPoolChain>> {
     let mut pools: Vec<(Deployment, Option<&str>)> = Vec::new();
     let mut chain_rpcs: Vec<(u64, &str)> = Vec::new();
     for entry in configured {
         let chain_id = entry.chain_id.unwrap_or(governance_chain_id);
-        if let Some(rpc) = entry.rpc_url {
+        let rpc_url = entry.rpc_url.as_deref();
+        if let Some(rpc) = rpc_url {
             chain_rpcs.push((chain_id, rpc));
         }
-        for raw in entry.payment_pools {
+        for raw in &entry.payment_pools {
             let payment_pool = parse_nonzero_address(raw, "payment_pools")?;
             pools.push((
                 Deployment {
                     chain_id,
                     payment_pool,
                 },
-                entry.rpc_url,
+                rpc_url,
             ));
         }
     }

@@ -72,10 +72,16 @@ decdn-node = { path = "crates/node", version = "0.3.1" }
 # in the workspace depends on it, so it needs no `[workspace.dependencies]`
 # alias. Add one back only alongside a real dependant.
 
-# Networking (iroh ecosystem, pinned per ADR 000). The committed Cargo.lock
-# is the true pin; these caret constraints just bound the major. Upgrades are
-# deliberate — bump Cargo.lock and record the new baseline in ADR 000.
-iroh = "1.3"
+# Networking (iroh ecosystem, pinned per ADR 000). The committed Cargo.lock is
+# the true pin for this workspace, but a consumer of a published crate resolves
+# these floors, not our lock. Keep iroh at or above 1.5: it requires noq-proto
+# 1.5, which merges an unread stream's contiguous receive chunks. noq-proto 1.4
+# retains at most 1024 receive buffers per stream and closes the connection
+# ("too many gaps in stream buffer") once an unread, gap-free backlog reaches
+# that count, about 2.4 MiB of full-size packets. Upgrades are deliberate:
+# `cargo update -p iroh` moves iroh and its noq crates together, iroh-blobs
+# moves on its own, and each new baseline is recorded in ADR 000.
+iroh = "1.5"
 # No default features: the `rpc` default links `irpc`'s remote transport and
 # `rcgen`, and nothing here serves the store over RPC.
 iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }
@@ -87,9 +93,10 @@ iroh-metrics = "1"
 # has to come from here. It MUST resolve to the same version iroh pulls (one lock
 # entry, one crate instance), or the `ControllerFactory` trait object built here
 # will not match the one iroh's builder expects. Pinned via Cargo.lock with the
-# rest of the iroh ecosystem (ADR 000); `default-features = false` mirrors iroh's
-# own dependency on it.
-noq-proto = { version = "1", default-features = false }
+# rest of the iroh ecosystem (ADR 000); its floor matches iroh's, for the
+# receive-buffer fix noted on `iroh` above. `default-features = false` mirrors
+# iroh's own dependency on it.
+noq-proto = { version = "1.5", default-features = false }
 # bao verified-range codec (#823). Pinned to the version `iroh-blobs` 0.105
 # carries transitively (0.17) so the on-disk outboard / interleaved-stream
 # encoding the cache produces is byte-identical to what `import_bao_bytes`
@@ -340,6 +347,8 @@ arc-swap = "1.7"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+# `decdn setup` reads the RPC host's `Date` header for its clock-skew check.
+httpdate = "1.0.3"
 # `decdn gateway` guesses an entry's `Content-Type` from its file name.
 mime_guess = "2"
 # `decdn gateway` names a site origin by its bundle hash in lowercase base32.

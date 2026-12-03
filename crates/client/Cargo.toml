@@ -74,6 +74,7 @@ serde_json = { workspace = true }
 # Also used by `endpoint`'s relay-resolution tests for throwaway TOML config
 # files.
 tempfile = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

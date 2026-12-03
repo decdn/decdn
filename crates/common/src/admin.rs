@@ -83,11 +83,12 @@ pub struct HealthResponse {
     /// so wall-clock skew can't produce a negative or non-monotonic
     /// value.
     pub uptime_s: u64,
-    /// Currently in-flight QUIC handler tasks holding a dispatch permit
-    /// (read off the `decdn_dispatch_in_flight` gauge — see
-    /// `ConnectionLimiter` in `decdn-node`). Polled by `decdn node drain
-    /// --wait` (issue #604) to detect when all client streams have
-    /// completed during a graceful drain.
+    /// QUIC connections holding a dispatch work slot (read off the
+    /// `decdn_dispatch_in_flight` gauge — see `ConnectionLimiter` in
+    /// `decdn-node`). A warm connection parked between streams is not
+    /// counted: it carries no stream. Polled by `decdn node drain --wait`
+    /// (issue #604) to detect when all client streams have completed during
+    /// a graceful drain.
     pub in_flight_streams: u64,
     /// Whether `node_id` is the key bound to this operator on-chain (#1034).
     /// Sampled once at bring-up — the binding only changes by an explicit

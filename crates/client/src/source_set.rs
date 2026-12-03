@@ -213,39 +213,21 @@ impl<P: SourceProvider> SourceProvider for &P {
 /// Funding needed: no known source serves at the pool's current funding, a
 /// fresh discovery found no other source, and no funding recovery step could
 /// raise the deposit (ADR 003 § Funding recovery).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("funding needed: no provider serves at the pool's deposit of {deposit} (micro-USDC)")]
 pub struct NoAffordableSource {
     /// The pool deposit every source refused at.
     pub deposit: U256,
 }
 
-impl std::fmt::Display for NoAffordableSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "funding needed: no provider serves at the pool's deposit of {} (micro-USDC)",
-            self.deposit
-        )
-    }
-}
-
-impl std::error::Error for NoAffordableSource {}
-
 /// Every known source says it does not hold the blob, and a fresh discovery
 /// found no other holder. The acquire loop raises it as context on the last
 /// refusal that marked a source absent, so the error chain also holds that
 /// [`UpstreamRefused`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("no provider holds this blob; check the hash")]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct NoSourceHasBlob;
-
-impl std::fmt::Display for NoSourceHasBlob {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no provider holds this blob; check the hash")
-    }
-}
-
-impl std::error::Error for NoSourceHasBlob {}
 
 /// Why one source declined this fetch (ADR 005 §Open-time refusal classes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +250,7 @@ pub enum DeclineReason {
 /// Every known source declined this fetch (ADR 039 §Failure handling). The
 /// fetch ends at once, without a fresh discovery. `reasons` are the reasons the
 /// client collected, each once, in the order it first saw them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct NoNodeWillServe {
     /// The reasons the sources declined, each once.
@@ -329,8 +311,6 @@ impl std::fmt::Display for NoNodeWillServe {
         Ok(())
     }
 }
-
-impl std::error::Error for NoNodeWillServe {}
 
 /// A backoff that doubles from `base` to `cap`.
 #[derive(Debug, Clone, Copy)]

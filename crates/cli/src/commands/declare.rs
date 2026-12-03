@@ -20,16 +20,9 @@ use crate::commands::deposit::{tx_hex, write_tx_line};
 
 /// Entry point for `decdn node declare`.
 pub async fn run(args: &cli::DeclareArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.operator_registry_address;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = OperatorRegistry::new(registry_addr, &provider);
+    let (session, ()) = chain_ctx::operator_session(&args.chain, global_config, |_| Ok(())).await?;
+    let operator = session.operator;
+    let registry = session.operator_registry();
 
     let plan = build_plan(&registry, operator, args.mbps).await?;
     let json = args.chain.common.json;

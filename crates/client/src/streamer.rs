@@ -39,6 +39,7 @@ use tokio::sync::Notify;
 use decdn_protocol::Coverage;
 
 use crate::credential::CredentialSlot;
+use crate::downloader::PullParts;
 use crate::driver::{PacingWait, WaitReason};
 use crate::health::PeerHealth;
 use crate::pacer::{DownstreamFrontier, PULL_WINDOW_FLOOR, WindowPacer};
@@ -318,20 +319,6 @@ impl<S> std::fmt::Debug for StreamCandidate<S> {
     }
 }
 
-/// What one stream's drive fetches with: the sources, the payment seams and
-/// the stop, moved into the drive future.
-struct DriveInputs<P, F> {
-    provider: P,
-    holders: Vec<Holder>,
-    health: Arc<PeerHealth>,
-    funder: F,
-    recovery: Arc<RecoveryGate>,
-    credentials: Option<CredentialSlot>,
-    stop: StopPolicy,
-    /// The largest blob accepted, or `0` for no cap.
-    max_blob_bytes: u64,
-}
-
 /// The pacer a streamed drive under `read_ahead` runs on: a window of the
 /// read-ahead. Below one pull-window floor (one payment interval plus the
 /// chunk-group roundings, see [`PULL_WINDOW_FLOOR`]) the window can floor a
@@ -357,7 +344,8 @@ pub(crate) const fn stream_pacer(read_ahead: u64) -> WindowPacer {
 /// is re-pulled or re-paid.
 async fn run_drive<P, F, S>(
     state: Arc<StreamState<S>>,
-    inputs: DriveInputs<P, F>,
+    parts: PullParts<P, F>,
+    stop: StopPolicy,
     read_ahead: u64,
     lane_cap: usize,
     cache: Arc<dyn BlobCache>,
@@ -368,16 +356,15 @@ where
     F: Funder,
     S: StreamStore,
 {
-    let DriveInputs {
+    let PullParts {
         provider,
         holders,
         health,
         funder,
         recovery,
         credentials,
-        stop,
         max_blob_bytes,
-    } = inputs;
+    } = parts;
     let pacer = stream_pacer(read_ahead);
     let on_progress = {
         let state = Arc::clone(&state);
@@ -501,28 +488,17 @@ where
 /// }
 /// ```
 pub struct Streamer<'a, P, F, O = ScratchStores<'a>> {
-    provider: P,
-    holders: Vec<Holder>,
-    health: Arc<PeerHealth>,
-    funder: F,
-    recovery: Arc<RecoveryGate>,
-    /// A delegated stream's swappable voucher credential.
-    credentials: Option<CredentialSlot>,
+    /// The sources, payment seams and cap the stream fetches with.
+    parts: PullParts<P, F>,
     /// Opens each stream's fill store.
     stores: O,
-    /// The largest blob accepted, in bytes, or `0` for no cap
-    /// ([`Self::max_blob_bytes`]).
-    max_blob_bytes: u64,
     /// The borrow the default [`ScratchStores`] holds.
     scratch: PhantomData<&'a Path>,
 }
 
 impl<P, F, O> std::fmt::Debug for Streamer<'_, P, F, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Streamer")
-            .field("holders", &self.holders.len())
-            .field("recovery", &self.recovery)
-            .finish_non_exhaustive()
+        self.parts.debug("Streamer", f)
     }
 }
 
@@ -545,14 +521,8 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     #[must_use]
     pub fn with_stores(provider: P, funder: F, stores: O) -> Self {
         Self {
-            provider,
-            holders: Vec::new(),
-            health: Arc::default(),
-            funder,
-            recovery: Arc::default(),
-            credentials: None,
+            parts: PullParts::new(provider, funder),
             stores,
-            max_blob_bytes: 0,
             scratch: PhantomData,
         }
     }
@@ -561,7 +531,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     /// discovering them. A discovery round's measured holders go here.
     #[must_use]
     pub fn holders(mut self, holders: Vec<Holder>) -> Self {
-        self.holders = holders;
+        self.parts.holders = holders;
         self
     }
 
@@ -571,7 +541,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     /// whole fetch.
     #[must_use]
     pub fn recovery(mut self, recovery: Arc<RecoveryGate>) -> Self {
-        self.recovery = recovery;
+        self.parts.recovery = recovery;
         self
     }
 
@@ -579,7 +549,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     /// [`crate::Downloader::credentials`] does.
     #[must_use]
     pub fn credentials(mut self, slot: CredentialSlot) -> Self {
-        self.credentials = Some(slot);
+        self.parts.credentials = Some(slot);
         self
     }
 
@@ -588,7 +558,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     #[doc(hidden)]
     #[must_use]
     pub fn health(mut self, health: Arc<PeerHealth>) -> Self {
-        self.health = health;
+        self.parts.health = health;
         self
     }
 
@@ -598,7 +568,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     /// ([`crate::AcquireEnv::max_blob_bytes`]).
     #[must_use]
     pub const fn max_blob_bytes(mut self, max_blob_bytes: u64) -> Self {
-        self.max_blob_bytes = max_blob_bytes;
+        self.parts.max_blob_bytes = max_blob_bytes;
         self
     }
 }
@@ -734,16 +704,8 @@ where
         });
         let fetch = Box::pin(run_drive(
             Arc::clone(&state),
-            DriveInputs {
-                provider: self.provider,
-                holders: self.holders,
-                health: self.health,
-                funder: self.funder,
-                recovery: self.recovery,
-                credentials: self.credentials,
-                stop,
-                max_blob_bytes: self.max_blob_bytes,
-            },
+            self.parts,
+            stop,
             config.read_ahead_bytes,
             config.streamer_lane_cap,
             cache,

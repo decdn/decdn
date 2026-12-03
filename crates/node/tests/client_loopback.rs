@@ -2087,6 +2087,16 @@ impl IdleFixture {
 /// Build an [`IdleFixture`] serving `payload` with `idle` injected as the
 /// app-layer idle-close window (so a test need not wait the production 30s).
 async fn idle_fixture(payload: &[u8], idle: Duration) -> anyhow::Result<IdleFixture> {
+    idle_fixture_capped(payload, idle, u32::MAX).await
+}
+
+/// [`idle_fixture`] with a dispatch limiter of `max_concurrent_handlers = cap`
+/// and a server that serves its connections concurrently.
+async fn idle_fixture_capped(
+    payload: &[u8],
+    idle: Duration,
+    cap: u32,
+) -> anyhow::Result<IdleFixture> {
     let (cache, hash, cache_tmp) = cache_with_blob(payload).await?;
 
     idle_fixture_with_cache(
@@ -2097,6 +2107,7 @@ async fn idle_fixture(payload: &[u8], idle: Duration) -> anyhow::Result<IdleFixt
         }],
         cache_tmp,
         idle,
+        Some(cap),
     )
     .await
 }
@@ -2122,17 +2133,22 @@ async fn idle_fixture_with_two_blobs(
         ],
         cache_tmp,
         idle,
+        None,
     )
     .await
 }
 
 /// Wire an idle-close handler around a pre-populated cache without duplicating
-/// the loopback endpoint and payment pool setup.
+/// the loopback endpoint and payment pool setup. `cap: None` is a permissive
+/// limiter and a server that serves one connection at a time; `Some(cap)` is
+/// a dispatch limiter of that cap and a server that serves connections
+/// concurrently.
 async fn idle_fixture_with_cache(
     cache: CacheEngine,
     blobs: Vec<IdleBlob>,
     cache_tmp: tempfile::TempDir,
     idle: Duration,
+    cap: Option<u32>,
 ) -> anyhow::Result<IdleFixture> {
     let client_signer = Arc::new(PrivateKeySigner::random());
     let store = Arc::new(MemoryPoolStateStore::new());
@@ -2152,7 +2168,7 @@ async fn idle_fixture_with_cache(
     let server_id = server_sk.public();
     let server_eth = operator_signer();
     let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
+    let limiter = support::capped_limiter(&metrics, cap.unwrap_or(u32::MAX));
     let store_dyn: Arc<dyn PoolStateStore> = store.clone();
     let handler = build_handler_configured(
         server_id,
@@ -2166,7 +2182,11 @@ async fn idle_fixture_with_cache(
     )?;
 
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
+    let server_task = if cap.is_some() {
+        support::spawn_server_concurrent(server_ep.clone(), handler)
+    } else {
+        spawn_server(server_ep.clone(), handler)
+    };
 
     Ok(IdleFixture {
         target: EndpointAddr::new(server_id).with_ip_addr(server_addr),
@@ -14488,7 +14508,7 @@ async fn a_burst_of_unpaid_opens_all_answer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A connection that has never carried a voucher closes a few seconds
+/// A connection on which no proof has credited the lane closes a few seconds
 /// (`UNPAID_IDLE_TIMEOUT`, 3 s) after its last unpaid stream ends, though
 /// the handler's idle close is much longer.
 #[tokio::test(flavor = "multi_thread")]
@@ -14521,7 +14541,7 @@ async fn a_connection_with_no_voucher_closes_soon_after_its_last_stream() -> any
     Ok(())
 }
 
-/// A connection that has carried a voucher keeps the handler's idle close:
+/// A connection on which the node accepted a voucher keeps the handler's idle close:
 /// it stays open past the unpaid idle window once its paid stream ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_carried_a_voucher_keeps_its_idle_close() -> anyhow::Result<()> {
@@ -14543,7 +14563,356 @@ async fn a_connection_that_carried_a_voucher_keeps_its_idle_close() -> anyhow::R
     let closed = tokio::time::timeout(Duration::from_secs(6), conn.closed()).await;
     anyhow::ensure!(
         closed.is_err(),
-        "a connection that carried a voucher closed in the unpaid idle window: {closed:?}"
+        "a connection with an accepted voucher closed in the unpaid idle window: {closed:?}"
+    );
+
+    conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// Connect a fresh client endpoint to `fx`'s server.
+async fn connect_fresh(fx: &IdleFixture) -> anyhow::Result<(Endpoint, Connection, B256)> {
+    let client_sk = fresh_key();
+    let client_node_id = B256::from(*client_sk.public().as_bytes());
+    let (client_ep, _) = local_endpoint(client_sk, vec![]).await?;
+    let conn = client_ep
+        .connect(fx.target.clone(), ALPN_CLIENT)
+        .await
+        .map_err(|e| anyhow::anyhow!("connect: {e}"))?;
+    Ok((client_ep, conn, client_node_id))
+}
+
+/// A paid warm connection waiting between streams holds no work slot
+/// (#2541): at `max_concurrent_handlers = 1`, a second client is served
+/// while the first client's connection waits parked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_paid_connection_frees_its_work_slot() -> anyhow::Result<()> {
+    let fx = idle_fixture_capped(&vec![0x5Au8; 64 * 1024], Duration::from_mins(1), 1).await?;
+    let blob = fx.blob(0)?;
+    let (a_ep, a_conn, a_node_id) = connect_fresh(&fx).await?;
+    let ext = binding_ext(&fx.client_signer, a_node_id)?;
+    stall_delivery_at_closing_voucher(&a_conn, *blob.hash.as_bytes(), blob.wire_bytes, Some(&ext))
+        .await?
+        .pay_and_finish(&fx.client_signer, VoucherTotals::default())
+        .await?;
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || {
+            fx.metrics.dispatch_parked_value() == 1 && fx.metrics.dispatch_in_flight_value() == 0
+        })
+        .await,
+        "the paid connection parks once its stream ends"
+    );
+
+    let (b_ep, b_conn, _) = connect_fresh(&fx).await?;
+    let mut open =
+        stall_delivery_at_closing_voucher(&b_conn, *blob.hash.as_bytes(), blob.wire_bytes, None)
+            .await
+            .map_err(|e| e.context("B is served while A is parked"))?;
+    open.send.reset(0u32.into())?;
+    let _ = open.recv.stop(0u32.into());
+
+    a_conn.close(0u32.into(), b"done");
+    b_conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&a_ep, &b_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A paid connection that finds the idle pool full keeps its work slot only
+/// for the unpaid idle, then closes with `idle-full`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_park_closes_after_the_unpaid_idle() -> anyhow::Result<()> {
+    let fx = idle_fixture_capped(&vec![0x5Bu8; 64 * 1024], Duration::from_mins(1), 1).await?;
+    let blob = fx.blob(0)?;
+    let (a_ep, a_conn, a_node_id) = connect_fresh(&fx).await?;
+    let a_ext = binding_ext(&fx.client_signer, a_node_id)?;
+    let (_, totals) = stall_delivery_at_closing_voucher(
+        &a_conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&a_ext),
+    )
+    .await?
+    .pay_and_finish(&fx.client_signer, VoucherTotals::default())
+    .await?;
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || fx
+            .metrics
+            .dispatch_parked_value()
+            == 1)
+        .await,
+        "A parks"
+    );
+
+    let (b_ep, b_conn, b_node_id) = connect_fresh(&fx).await?;
+    let b_ext = binding_ext(&fx.client_signer, b_node_id)?;
+    let (paid_at, _) = stall_delivery_at_closing_voucher(
+        &b_conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&b_ext),
+    )
+    .await?
+    .pay_and_finish(&fx.client_signer, totals)
+    .await?;
+
+    let err = tokio::time::timeout(Duration::from_secs(10), b_conn.closed())
+        .await
+        .map_err(|_| anyhow::anyhow!("B stayed open past 10 s with the idle pool full"))?;
+    match &err {
+        ConnectionError::ApplicationClosed(ac) => {
+            anyhow::ensure!(ac.error_code.into_inner() == 0, "{err:?}");
+            anyhow::ensure!(ac.reason.as_ref() == b"idle-full", "{err:?}");
+        }
+        other => anyhow::bail!("expected an idle-full close, got {other:?}"),
+    }
+    let closed_after = paid_at.elapsed();
+    anyhow::ensure!(
+        closed_after >= Duration::from_secs(2) && closed_after < Duration::from_secs(10),
+        "B closes after the unpaid idle (3 s), not at once and not after the paid one: \
+         closed {closed_after:?} after its last stream"
+    );
+    anyhow::ensure!(
+        metric_line_present(&fx.metrics.encode()?, "decdn_dispatch_park_refused_total 1"),
+        "the refused park is counted"
+    );
+
+    a_conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&a_ep, &b_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A stream on a parked connection while every work slot is taken closes the
+/// connection with `RATE_LIMITED` and `global-full`, the signal a fresh dial
+/// gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_wake_closes_with_global_full() -> anyhow::Result<()> {
+    let fx = idle_fixture_capped(&vec![0x5Cu8; 64 * 1024], Duration::from_mins(1), 1).await?;
+    let blob = fx.blob(0)?;
+    let (a_ep, a_conn, a_node_id) = connect_fresh(&fx).await?;
+    let ext = binding_ext(&fx.client_signer, a_node_id)?;
+    stall_delivery_at_closing_voucher(&a_conn, *blob.hash.as_bytes(), blob.wire_bytes, Some(&ext))
+        .await?
+        .pay_and_finish(&fx.client_signer, VoucherTotals::default())
+        .await?;
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || fx
+            .metrics
+            .dispatch_parked_value()
+            == 1)
+        .await,
+        "A parks"
+    );
+
+    // B holds the only work slot with a stream in flight.
+    let (b_ep, b_conn, _) = connect_fresh(&fx).await?;
+    let _held =
+        stall_delivery_at_closing_voucher(&b_conn, *blob.hash.as_bytes(), blob.wire_bytes, None)
+            .await?;
+
+    let (mut send, _recv) = a_conn
+        .open_bi()
+        .await
+        .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
+    // A stream is announced to the peer only once it carries data.
+    send.write_all(&[0]).await?;
+    let err = tokio::time::timeout(Duration::from_secs(10), a_conn.closed())
+        .await
+        .map_err(|_| anyhow::anyhow!("A stayed open with no work slot"))?;
+    match &err {
+        ConnectionError::ApplicationClosed(ac) => {
+            anyhow::ensure!(
+                ac.error_code.into_inner() == u64::from(decdn_protocol::APP_ERR_RATE_LIMITED),
+                "{err:?}"
+            );
+            anyhow::ensure!(ac.reason.as_ref() == b"global-full", "{err:?}");
+        }
+        other => anyhow::bail!("expected a global-full close, got {other:?}"),
+    }
+    anyhow::ensure!(
+        metric_line_present(&fx.metrics.encode()?, "decdn_dispatch_wake_refused_total 1"),
+        "the refused wake is counted"
+    );
+
+    b_conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&a_ep, &b_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A proof the node rejects is not payment: a connection whose only proof
+/// was rejected does not park in the idle pool, and closes after the unpaid
+/// idle (#2541).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_proof_does_not_park_the_connection() -> anyhow::Result<()> {
+    let fx = idle_fixture(&vec![0x5Du8; 64 * 1024], Duration::from_mins(1)).await?;
+    let blob = fx.blob(0)?;
+    let (client_ep, conn, client_node_id) = connect_fresh(&fx).await?;
+    let ext = binding_ext(&fx.client_signer, client_node_id)?;
+    let stranger = PrivateKeySigner::random();
+    // The voucher's signer is not the lane's: the node rejects it.
+    let _ = stall_delivery_at_closing_voucher(
+        &conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&ext),
+    )
+    .await?
+    .pay_and_finish(&stranger, VoucherTotals::default())
+    .await;
+    let ended_at = tokio::time::Instant::now();
+
+    // Inside the unpaid idle, once the stream has ended, the connection
+    // still holds its work slot.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    anyhow::ensure!(
+        fx.metrics.dispatch_parked_value() == 0 && fx.metrics.dispatch_in_flight_value() == 1,
+        "a rejected proof never parks the connection: parked {}, in flight {}",
+        fx.metrics.dispatch_parked_value(),
+        fx.metrics.dispatch_in_flight_value()
+    );
+
+    let err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+        .await
+        .map_err(|_| anyhow::anyhow!("a connection with only a rejected proof stayed open"))?;
+    ensure_graceful_idle_close(&err)?;
+    anyhow::ensure!(
+        ended_at.elapsed() < Duration::from_secs(10),
+        "closed after the unpaid idle"
+    );
+
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// An unpaid connection keeps its work slot through the unpaid idle and
+/// never parks: it closes soon anyway, so it does not take an idle slot from
+/// a paid warm connection (#2541).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpaid_connection_never_parks() -> anyhow::Result<()> {
+    let fx = idle_fixture_capped(&vec![0x5Eu8; 64 * 1024], Duration::from_mins(1), 2).await?;
+    let blob = fx.blob(0)?;
+    let (client_ep, conn, _) = connect_fresh(&fx).await?;
+    let mut open =
+        stall_delivery_at_closing_voucher(&conn, *blob.hash.as_bytes(), blob.wire_bytes, None)
+            .await?;
+    open.send.reset(0u32.into())?;
+    let _ = open.recv.stop(0u32.into());
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    anyhow::ensure!(
+        fx.metrics.dispatch_parked_value() == 0 && fx.metrics.dispatch_in_flight_value() == 1,
+        "the unpaid connection keeps its work slot: parked {}, in flight {}",
+        fx.metrics.dispatch_parked_value(),
+        fx.metrics.dispatch_in_flight_value()
+    );
+    let err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+        .await
+        .map_err(|_| anyhow::anyhow!("an unpaid connection stayed open past 10 s"))?;
+    ensure_graceful_idle_close(&err)?;
+    anyhow::ensure!(
+        fx.metrics.dispatch_parked_value() == 0,
+        "the unpaid connection never parked"
+    );
+
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A paid connection parks only once no stream is in flight: when one of two
+/// paid streams ends, the other keeps the work slot until it ends too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_with_a_stream_in_flight_does_not_park() -> anyhow::Result<()> {
+    let fx = idle_fixture_capped(&vec![0x5Fu8; 64 * 1024], Duration::from_mins(1), 1).await?;
+    let blob = fx.blob(0)?;
+    let (client_ep, conn, node_id) = connect_fresh(&fx).await?;
+    let ext = binding_ext(&fx.client_signer, node_id)?;
+    let first = stall_delivery_at_closing_voucher(
+        &conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&ext),
+    )
+    .await?;
+    let second = stall_delivery_at_closing_voucher(
+        &conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&ext),
+    )
+    .await?;
+    let (_, totals) = first
+        .pay_and_finish(&fx.client_signer, VoucherTotals::default())
+        .await?;
+
+    // The first stream is paid and over; the second waits for its voucher.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    anyhow::ensure!(
+        fx.metrics.dispatch_parked_value() == 0 && fx.metrics.dispatch_in_flight_value() == 1,
+        "a stream in flight keeps the work slot: parked {}, in flight {}",
+        fx.metrics.dispatch_parked_value(),
+        fx.metrics.dispatch_in_flight_value()
+    );
+
+    second.pay_and_finish(&fx.client_signer, totals).await?;
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || {
+            fx.metrics.dispatch_parked_value() == 1 && fx.metrics.dispatch_in_flight_value() == 0
+        })
+        .await,
+        "the connection parks once its last stream ends"
+    );
+
+    conn.close(0u32.into(), b"done");
+    shutdown([fx.server_task], [&client_ep, &fx.server_ep]).await?;
+    Ok(())
+}
+
+/// A parked connection wakes for its next paid stream and parks again when
+/// that stream ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_connection_wakes_and_parks_again() -> anyhow::Result<()> {
+    let fx = idle_fixture_capped(&vec![0x60u8; 64 * 1024], Duration::from_mins(1), 1).await?;
+    let blob = fx.blob(0)?;
+    let (client_ep, conn, node_id) = connect_fresh(&fx).await?;
+    let ext = binding_ext(&fx.client_signer, node_id)?;
+    let (_, totals) = stall_delivery_at_closing_voucher(
+        &conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&ext),
+    )
+    .await?
+    .pay_and_finish(&fx.client_signer, VoucherTotals::default())
+    .await?;
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || fx
+            .metrics
+            .dispatch_parked_value()
+            == 1)
+        .await,
+        "the connection parks after its first stream"
+    );
+
+    let second = stall_delivery_at_closing_voucher(
+        &conn,
+        *blob.hash.as_bytes(),
+        blob.wire_bytes,
+        Some(&ext),
+    )
+    .await?;
+    anyhow::ensure!(
+        fx.metrics.dispatch_parked_value() == 0 && fx.metrics.dispatch_in_flight_value() == 1,
+        "the second stream wakes the connection: parked {}, in flight {}",
+        fx.metrics.dispatch_parked_value(),
+        fx.metrics.dispatch_in_flight_value()
+    );
+    second.pay_and_finish(&fx.client_signer, totals).await?;
+    anyhow::ensure!(
+        eventually(Duration::from_secs(5), || {
+            fx.metrics.dispatch_parked_value() == 1 && fx.metrics.dispatch_in_flight_value() == 0
+        })
+        .await,
+        "the connection parks again after its second stream"
     );
 
     conn.close(0u32.into(), b"done");

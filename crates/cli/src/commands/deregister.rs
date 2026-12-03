@@ -32,16 +32,9 @@ use crate::commands::rotate_key::confirm_or_bail;
 
 /// Entry point for `decdn node deregister`.
 pub async fn run(args: &cli::DeregisterArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let registry_addr = resolved.operator_registry_address;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let operator = signer.address();
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let registry = OperatorRegistry::new(registry_addr, &provider);
+    let (session, ()) = chain_ctx::operator_session(&args.chain, global_config, |_| Ok(())).await?;
+    let (operator, registry_addr) = (session.operator, session.resolved.operator_registry_address);
+    let registry = session.operator_registry();
 
     let mut plan = build_plan(&registry, operator, registry_addr).await?;
 
