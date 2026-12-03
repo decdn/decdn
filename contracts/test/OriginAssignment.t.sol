@@ -7,27 +7,15 @@ import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.so
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
-import { ICapacityBondActivity } from "../src/interfaces/ICapacityBondActivity.sol";
 import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistryOwnership.sol";
 import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
+import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// A policy that vets nobody — used to prove `setVettingPolicy` changes the
 /// decision `addOrigin` reads.
 contract RejectAllVettingPolicy is IVettingPolicy {
     function isVetted(address) external pure returns (bool) {
         return false;
-    }
-}
-
-contract MockBondActivity is ICapacityBondActivity {
-    mapping(address => bool) internal _active;
-
-    function setActive(address op, bool a) external {
-        _active[op] = a;
-    }
-
-    function isActive(address op) external view override returns (bool) {
-        return _active[op];
     }
 }
 
@@ -53,7 +41,7 @@ contract MockPublisherRegistry is IPublisherRegistryOwnership {
 }
 
 contract OriginAssignmentTest is Test {
-    MockBondActivity internal bond;
+    MockOperatorRegistry internal opReg;
     MockPublisherRegistry internal registry;
     ManualVettingPolicy internal policy;
     OriginAssignment internal oa;
@@ -69,19 +57,19 @@ contract OriginAssignmentTest is Test {
     bytes32 internal constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
 
     function setUp() public {
-        bond = new MockBondActivity();
+        opReg = new MockOperatorRegistry(7 days);
         registry = new MockPublisherRegistry();
         // admin holds GOVERNANCE_ROLE and, as `initialVetter`, VETTER_ROLE — so it
         // can vet directly in these origin-plane tests.
         policy = new ManualVettingPolicy(admin, admin);
 
-        oa = new OriginAssignment(bond, registry, IVettingPolicy(address(policy)), admin);
+        oa = new OriginAssignment(opReg, registry, IVettingPolicy(address(policy)), admin);
 
         registry.setOwner(NS, publisher);
         registry.setNamespaceCount(publisher, 1);
-        bond.setActive(opA, true);
-        bond.setActive(opB, true);
-        bond.setActive(opC, true);
+        opReg.setRegistered(opA, true);
+        opReg.setRegistered(opB, true);
+        opReg.setRegistered(opC, true);
 
         vm.warp(1_000_000);
     }
@@ -174,7 +162,7 @@ contract OriginAssignmentTest is Test {
     function test_constructor_rejectsNonContractPolicy() public {
         address eoa = address(0xE0A);
         vm.expectRevert(abi.encodeWithSelector(OriginAssignment.VettingPolicyNotAContract.selector, eoa));
-        new OriginAssignment(bond, registry, IVettingPolicy(eoa), admin);
+        new OriginAssignment(opReg, registry, IVettingPolicy(eoa), admin);
     }
 
     // -----------------------------------------------------------------
@@ -200,12 +188,23 @@ contract OriginAssignmentTest is Test {
         oa.addOrigin(NS, opA);
     }
 
-    function test_addOrigin_revertsInactiveOperator() public {
+    function test_addOrigin_revertsUnregisteredOperator() public {
         _vet(publisher);
-        bond.setActive(opA, false);
+        opReg.setRegistered(opA, false);
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.OperatorNotActive.selector, opA));
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.OperatorNotRegistered.selector, opA));
         oa.addOrigin(NS, opA);
+    }
+
+    /// Seating reads registration only: an origin that holds no deposit and
+    /// does not participate in any epoch still seats.
+    function test_addOrigin_seatsRegisteredOriginWithoutDeposit() public {
+        address origin = address(0x0D);
+        opReg.setRegistered(origin, true);
+        assertFalse(opReg.isParticipating(origin, uint64(block.timestamp / 7 days)), "not participating");
+        _vet(publisher);
+        _seat(origin);
+        assertTrue(oa.isAuthorizedOrigin(NS, origin));
     }
 
     function test_addOrigin_revertsAlreadySeated() public {
@@ -242,13 +241,13 @@ contract OriginAssignmentTest is Test {
     }
 
     /// The #1107 regression, stated as an invariant: seating B validates B and
-    /// nothing else. A live origin A that has gone inactive cannot block the
+    /// nothing else. A live origin A that has deregistered cannot block the
     /// publisher from adding a redundant origin.
     function test_addOrigin_deltaSeatIsIndependentOfLiveOriginState() public {
         _vet(publisher);
         _seat(opA);
 
-        bond.setActive(opA, false);
+        opReg.setRegistered(opA, false);
 
         _seat(opB);
 
@@ -332,13 +331,11 @@ contract OriginAssignmentTest is Test {
         oa.removeOrigin(NS, opC);
     }
 
-    function test_prune_removesInactiveOperator() public {
+    function test_prune_removesUnregisteredOperator() public {
         _vetAndSeatBoth();
 
-        // A seated operator leaves the active set (unbonded / deregistered /
-        // ejected — including an operator-level blacklist, which ejects from
-        // CapacityBond and so reads inactive here).
-        bond.setActive(opA, false);
+        // A seated operator leaves the registry.
+        opReg.setRegistered(opA, false);
         // Permissionless — any caller.
         vm.expectEmit(true, true, true, true);
         emit OriginAssignment.InactiveOriginPruned(NS, opA, stranger);
@@ -347,18 +344,28 @@ contract OriginAssignmentTest is Test {
         assertFalse(oa.isAuthorizedOrigin(NS, opA));
     }
 
-    function test_prune_revertsWhenStillActive() public {
+    function test_prune_revertsWhenStillRegistered() public {
         _vetAndSeatBoth();
-        // opA is still active, so a caller cannot grief by pruning it.
+        // opA is still registered, so a caller cannot grief by pruning it.
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.OperatorStillActive.selector, opA));
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.OperatorStillRegistered.selector, opA));
         oa.pruneInactiveOrigin(NS, opA);
     }
 
-    function test_prune_revertsForUnseatedInactiveOperator() public {
+    /// A registered origin that does not participate is no prune target.
+    function test_prune_revertsForRegisteredNonParticipatingOrigin() public {
         _vetAndSeatBoth();
-        // opC was never seated; even inactive, prune has nothing to remove.
-        bond.setActive(opC, false);
+        opReg.set(opA, false, 0);
+        assertTrue(opReg.isRegistered(opA));
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.OperatorStillRegistered.selector, opA));
+        oa.pruneInactiveOrigin(NS, opA);
+    }
+
+    function test_prune_revertsForUnseatedUnregisteredOperator() public {
+        _vetAndSeatBoth();
+        // opC was never seated; even unregistered, prune has nothing to remove.
+        opReg.setRegistered(opC, false);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotAuthorizedOrigin.selector, NS, opC));
         oa.pruneInactiveOrigin(NS, opC);
@@ -506,8 +513,8 @@ contract OriginAssignmentTest is Test {
     /// pruned namespace would linger in the enumeration forever.
     function test_assignedNamespaces_prunePathWithdrawsWhenEmptied() public {
         _vetAndSeatBoth();
-        bond.setActive(opA, false);
-        bond.setActive(opB, false);
+        opReg.setRegistered(opA, false);
+        opReg.setRegistered(opB, false);
 
         oa.pruneInactiveOrigin(NS, opA);
         assertEq(oa.assignedNamespaceCount(), 1);

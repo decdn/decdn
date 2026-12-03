@@ -47,6 +47,57 @@ contract TokenTest is Test {
     }
 
     // -----------------------------------------------------------------
+    // Burn: the only way the supply changes, and it only falls.
+    // -----------------------------------------------------------------
+
+    function test_burn_lowersSupplyAndBalance() public {
+        vm.prank(holder);
+        token.burn(100e18);
+        assertEq(token.totalSupply(), 1_000_000_000e18 - 100e18, "supply falls");
+        assertEq(token.balanceOf(holder), 1_000_000_000e18 - 100e18, "balance falls");
+        assertEq(token.TOTAL_SUPPLY(), 1_000_000_000e18, "genesis constant unchanged");
+    }
+
+    function test_burnFrom_spendsAllowance() public {
+        address spender = makeAddr("spender");
+        vm.prank(holder);
+        token.approve(spender, 300e18);
+        vm.prank(spender);
+        token.burnFrom(holder, 200e18);
+        assertEq(token.totalSupply(), 1_000_000_000e18 - 200e18, "supply falls");
+        assertEq(token.balanceOf(holder), 1_000_000_000e18 - 200e18, "holder debited");
+        assertEq(token.allowance(holder, spender), 100e18, "allowance spent");
+    }
+
+    function test_burnFrom_revertsWithoutAllowance() public {
+        address spender = makeAddr("spender");
+        vm.prank(spender);
+        vm.expectRevert(
+            abi.encodeWithSignature("ERC20InsufficientAllowance(address,uint256,uint256)", spender, 0, 1e18)
+        );
+        token.burnFrom(holder, 1e18);
+    }
+
+    function test_burn_revertsAboveBalance() public {
+        address poor = makeAddr("poor");
+        vm.prank(poor);
+        vm.expectRevert(abi.encodeWithSignature("ERC20InsufficientBalance(address,uint256,uint256)", poor, 0, 1));
+        token.burn(1);
+    }
+
+    /// A burn lowers the supply for good: a fresh token still mints exactly
+    /// the genesis supply, and nothing mints it back.
+    function test_burn_supplyNeverReturns() public {
+        vm.prank(holder);
+        token.burn(1_000_000_000e18);
+        assertEq(token.totalSupply(), 0);
+        (bool ok,) = address(token).call(abi.encodeWithSignature("mint(address,uint256)", holder, 1e18));
+        assertFalse(ok, "no mint");
+        assertEq(token.totalSupply(), 0);
+        assertEq(new Token(holder).totalSupply(), 1_000_000_000e18, "genesis still 1B");
+    }
+
+    // -----------------------------------------------------------------
     // ERC20Votes is intentionally not inherited (see Token.sol NatSpec).
     // Locked here so a future contributor doesn't silently re-add it:
     // `delegate`, `getVotes`, `getPastVotes`, `delegates` must not exist

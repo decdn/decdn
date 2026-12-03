@@ -113,7 +113,7 @@ impl NodeFixture {
         Ok((node, hash))
     }
 
-    /// The operator's Ethereum signer (also the on-chain bond/settlement key).
+    /// The operator's Ethereum signer (also the on-chain deposit/settlement key).
     #[must_use]
     pub const fn operator(&self) -> &PrivateKeySigner {
         &self.operator
@@ -348,8 +348,8 @@ impl NodeFixture {
         .await
     }
 
-    /// Provision and launch a node that is **not** onboarded on-chain: no bond,
-    /// no `registerNode`, no binding. Everything else matches
+    /// Provision and launch a node that is **not** onboarded on-chain: no
+    /// deposit, no `registerNode`, no binding. Everything else matches
     /// [`Self::launch_with_blobs`] — data dir, keystore, iroh key, seeded fs
     /// origin, rendered config, a live daemon whose admin RPC is healthy.
     ///
@@ -391,7 +391,7 @@ impl NodeFixture {
         Ok((node, hash))
     }
 
-    /// Launch an empty bonded cache node whose misses use paid node-to-node
+    /// Launch an empty participating cache node whose misses use paid node-to-node
     /// pull-through.
     pub async fn launch_pull_through_cache(
         chain: &ChainFixture,

@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 /// @title IEd25519Verifier
 /// @notice Stable surface for verifying an ed25519 signature against a 32-byte
-///         message digest. Used by `CapacityBond.registerNode` /
+///         message digest. Used by `OperatorRegistry.registerNode` /
 ///         `bindNodeId` / `reclaimNodeId` to prove ownership of the iroh
 ///         NodeId's private key without taking an audit-time dependency on
 ///         the concrete ed25519 library (ADR 019 § Node Onboarding —
@@ -22,7 +22,7 @@ interface IEd25519Verifier {
     ///                     for `messageHash` under `publicKey`.
     /// @dev    `view`: ed25519 verification is a pure computation. Declaring
     ///         it `view` means callers reach it via `STATICCALL`, which
-    ///         cannot reenter — so `CapacityBond.registerNode` is free of
+    ///         cannot reenter — so `OperatorRegistry.registerNode` is free of
     ///         the external-call-before-state-write reentrancy class even
     ///         though it commits the binding after verifying. Test mocks
     ///         assert call arguments via `vm.expectCall` rather than storing

@@ -5,7 +5,7 @@ import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { EnumerableSet } from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 
-import { ICapacityBondActivity } from "./interfaces/ICapacityBondActivity.sol";
+import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 import { IPublisherRegistryOwnership } from "./interfaces/IPublisherRegistryOwnership.sol";
 import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 
@@ -20,7 +20,7 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///           installed policy `isVetted(msg.sender)` and nothing more.
 ///         - **Origins (hot).** A vetted publisher seats and unseats origins for
 ///           its OWN namespaces instantly, one operator at a time, choosing
-///           freely among bonded operators.
+///           freely among registered nodes.
 ///         - **Suspension (emergency).** The emergency authority suspends one
 ///           namespace for `SUSPENSION_TERM`, once per namespace. While a
 ///           namespace is suspended its seats do not count: `getOrigins` is
@@ -37,8 +37,10 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         the guard matches the inventory and the repo's external-call-then-write
 ///         convention). Holds no funds. The seat set is a routing hint, and
 ///         consumers of `getOrigins` filter each operator against
-///         `CapacityBond.isActive` themselves. `pruneInactiveOrigin` keeps the
-///         set from accumulating operators that have left the active set.
+///         `OperatorRegistry.isRegistered` themselves. Origins register with
+///         no deposit, so seating checks registration only.
+///         `pruneInactiveOrigin` keeps the set from accumulating operators
+///         that have left the registry.
 contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.AddressSet;
     using EnumerableSet for EnumerableSet.UintSet;
@@ -71,7 +73,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // -----------------------------------------------------------------
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    ICapacityBondActivity public immutable capacityBond;
+    IOperatorRegistry public immutable operatorRegistry;
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     IPublisherRegistryOwnership public immutable publisherRegistry;
@@ -138,9 +140,9 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     error NotNamespaceOwner(uint256 namespaceId, address caller);
     error TooManyOrigins(uint256 count, uint256 cap);
     error DuplicateOperator(address operator);
-    error OperatorNotActive(address operator);
+    error OperatorNotRegistered(address operator);
     error NotAuthorizedOrigin(uint256 namespaceId, address operator);
-    error OperatorStillActive(address operator);
+    error OperatorStillRegistered(address operator);
     error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     error PublisherNotVetted(address publisher);
     /// @notice The vetting policy address holds no code. `addOrigin` would revert
@@ -156,29 +158,29 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // Constructor (ADR 016 § Deployment Order, step 10)
     // -----------------------------------------------------------------
 
-    /// @param capacityBond_       Operator activity source.
+    /// @param operatorRegistry_   Operator registration source.
     /// @param publisherRegistry_  Namespace ownership source.
     /// @param vettingPolicy_      Installed vetting authority. A concrete policy
     ///                            exists from genesis — no `address(0)` phase.
     /// @param admin               `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder.
     constructor(
-        ICapacityBondActivity capacityBond_,
+        IOperatorRegistry operatorRegistry_,
         IPublisherRegistryOwnership publisherRegistry_,
         IVettingPolicy vettingPolicy_,
         address admin
     ) {
         if (
-            address(capacityBond_) == address(0) || address(publisherRegistry_) == address(0)
+            address(operatorRegistry_) == address(0) || address(publisherRegistry_) == address(0)
                 || address(vettingPolicy_) == address(0) || admin == address(0)
         ) {
             revert ZeroAddress();
         }
         // The policy must be a contract: `addOrigin` calls `isVetted` on it, and a
         // non-contract address would revert on the ABI decode instead of failing
-        // here. `capacityBond_` / `publisherRegistry_` are likewise called, but
+        // here. `operatorRegistry_` / `publisherRegistry_` are likewise called, but
         // their own constructors already ran, so only the policy needs the guard.
         if (address(vettingPolicy_).code.length == 0) revert VettingPolicyNotAContract(address(vettingPolicy_));
-        capacityBond = capacityBond_;
+        operatorRegistry = operatorRegistry_;
         publisherRegistry = publisherRegistry_;
         vettingPolicy = vettingPolicy_;
 
@@ -198,7 +200,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @dev Validation covers ONLY `operator`. Operators already in the set are
     ///      never re-checked, so a transient failure on a live origin cannot
     ///      block seating a new one (issue #1107). External `ownerOf` /
-    ///      `isActive` reads precede the set write; safe under `nonReentrant`
+    ///      `isRegistered` reads precede the set write; safe under `nonReentrant`
     ///      (the reads are views).
     // slither-disable-next-line reentrancy-no-eth
     function addOrigin(uint256 namespaceId, address operator) external nonReentrant {
@@ -211,7 +213,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         // aderyn-ignore-next-line(reentrancy-state-change)
         if (publisherRegistry.ownerOf(namespaceId) != msg.sender) revert NotNamespaceOwner(namespaceId, msg.sender);
         // aderyn-ignore-next-line(reentrancy-state-change)
-        if (!capacityBond.isActive(operator)) revert OperatorNotActive(operator);
+        if (!operatorRegistry.isRegistered(operator)) revert OperatorNotRegistered(operator);
 
         // Duplicate BEFORE cap: re-adding an operator that is already seated is a
         // caller error whatever the set size, and reporting `TooManyOrigins` for
@@ -252,17 +254,18 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         emit OriginRemoved(namespaceId, operator, msg.sender);
     }
 
-    /// @notice Permissionless: remove an operator that has left the active set
-    ///         (unbonded or deregistered) from a namespace's set. The contract
-    ///         checks `CapacityBond.isActive` itself, so a caller cannot grief by
-    ///         naming a still-active operator. Storage hygiene, not enforcement:
-    ///         consumers already skip an inactive operator at routing time, so
+    /// @notice Permissionless: remove an operator that has left the registry
+    ///         from a namespace's set. The contract checks
+    ///         `OperatorRegistry.isRegistered` itself, so a caller cannot grief
+    ///         by naming a registered operator. Storage hygiene, not
+    ///         enforcement: consumers already skip an unregistered operator at
+    ///         routing time, so
     ///         this only keeps the on-chain set from accumulating dead entries
     ///         against the per-namespace cap.
     // slither-disable-next-line reentrancy-no-eth
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // aderyn-ignore-next-line(reentrancy-state-change)
-        if (capacityBond.isActive(operator)) revert OperatorStillActive(operator);
+        if (operatorRegistry.isRegistered(operator)) revert OperatorStillRegistered(operator);
         if (!_origins[namespaceId].remove(operator)) revert NotAuthorizedOrigin(namespaceId, operator);
         _pruneEmptyNamespace(namespaceId);
         emit InactiveOriginPruned(namespaceId, operator, msg.sender);

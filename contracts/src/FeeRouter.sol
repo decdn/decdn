@@ -11,19 +11,18 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { Time } from "@openzeppelin/contracts/utils/types/Time.sol";
 
 import { IFeeRouter } from "./interfaces/IFeeRouter.sol";
-import { ICapacityBondCredit } from "./interfaces/ICapacityBondCredit.sol";
+import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 
 /// @title FeeRouter
 /// @notice Governance-chain receiver of payment-chain sweeps and the canonical
-///         served-bytes accountant (ADR 016 § Contract: FeeRouter, ADR 026 §
-///         FeeRouter split, ADR 036). `deposit` is permissionless and knows no
-///         bridge: a bridge adapter receives a sweep and deposits the USDC that
-///         arrived (ADR 016 § Bridge adapters).
-/// @dev    Each deposit splits into a rebate to the operator (`rebateBps`, only
-///         while the operator is active) and a treasury remainder, in the same
-///         transaction. The weight credit is priced on the treasury leg, never
-///         on the rebate, and is clamped to the operator's declared capacity
-///         for the arrival epoch.
+///         served-bytes accountant (ADR 016 § Contract: FeeRouter, ADR 036).
+///         `deposit` is permissionless and knows no bridge: a bridge adapter
+///         receives a sweep and deposits the USDC that arrived (ADR 016 §
+///         Bridge adapters).
+/// @dev    Each deposit pays the whole amount to the fee recipient in the same
+///         call; the router holds no USDC. The deposit credits vote weight
+///         only while the operator participates, priced on the USDC paid and
+///         clamped to the operator's paid capacity for the arrival epoch.
 contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
     using Checkpoints for Checkpoints.Trace208;
@@ -39,18 +38,11 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Constants
     // -----------------------------------------------------------------
 
-    uint256 internal constant BPS_DENOMINATOR = 10_000;
-
     /// @dev 1 MiB in bytes, the unit `deliveryFloor` prices.
     uint256 internal constant BYTES_PER_MIB = 1_048_576;
 
     /// @dev Bytes per second carried by one Mbps (1e6 bits / 8).
     uint256 internal constant BYTES_PER_MBPS_SECOND = 125_000;
-
-    /// @dev Rebate ceiling. The treasury keeps at least 1% of each deposit,
-    ///      so weight credit always has a treasury leg to back it and an
-    ///      empty window never locks governance out (ADR 036).
-    uint256 internal constant MAX_REBATE_BPS = 9900;
 
     // Window bounds (ADR 036 § Governable parameters with safety bounds).
     uint64 internal constant WINDOW_EPOCHS_FLOOR = 4;
@@ -68,10 +60,9 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     IERC20 public immutable usdc;
 
-    /// @notice Operator registry read for the active gate and the capacity
-    ///         clamp.
+    /// @inheritdoc IFeeRouter
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    ICapacityBondCredit public immutable capacityBond;
+    IOperatorRegistry public immutable override operatorRegistry;
 
     /// @inheritdoc IFeeRouter
     /// @dev Immutable; changing it would shift every stored epoch index.
@@ -83,9 +74,7 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // -----------------------------------------------------------------
 
     /// @inheritdoc IFeeRouter
-    uint256 public override rebateBps;
-    /// @inheritdoc IFeeRouter
-    address public override treasury;
+    address public override feeRecipient;
     /// @inheritdoc IFeeRouter
     uint256 public override deliveryFloor;
 
@@ -111,12 +100,10 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
         uint256 credit,
         uint64 indexed epoch
     );
-    /// @notice The rebate share changed.
-    event SplitUpdated(uint256 rebateBps);
     /// @notice The weight-credit price changed.
     event DeliveryFloorUpdated(uint256 oldValue, uint256 newValue);
-    /// @notice The treasury destination changed.
-    event TreasuryUpdated(address indexed oldAddr, address indexed newAddr);
+    /// @notice The fee recipient changed.
+    event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
     /// @notice The trailing-window length changed.
     event WindowEpochsUpdated(uint64 oldValue, uint64 newValue);
 
@@ -128,55 +115,50 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     error ZeroAddress();
     /// @notice A deposit moved no USDC.
     error ZeroAmount();
-    /// @notice `rebateBps` exceeds 9900, which leaves the treasury less than 1%.
-    error RebateAboveCeiling(uint256 rebateBps);
     /// @notice `deliveryFloor` is outside [1, 1000].
     error DeliveryFloorOutOfBounds(uint256 value);
     /// @notice `windowEpochs` is outside [4, 26].
     error WindowOutOfBounds(uint64 value, uint64 floor, uint64 ceiling);
     /// @notice The constructor got a zero epoch length.
     error ZeroEpochLength();
-    /// @notice The bond and the router disagree on the epoch length.
-    error EpochLengthMismatch(uint64 capacityBondEpoch, uint64 routerEpoch);
+    /// @notice The registry and the router disagree on the epoch length.
+    error EpochLengthMismatch(uint64 registryEpoch, uint64 routerEpoch);
 
     // -----------------------------------------------------------------
     // Constructor
     // -----------------------------------------------------------------
 
-    /// @param usdc_          USDC token address.
-    /// @param capacityBond_  `CapacityBond`, read on every deposit.
-    /// @param treasury_      Treasury (`TimelockController`).
-    /// @param epochLength_   Epoch length (1 week). Must equal the bond's.
-    /// @param windowEpochs_  Initial trailing-window length (bounded [4, 26]).
-    /// @param deliveryFloor_ Initial weight-credit price (bounded [1, 1000]).
-    /// @param admin          `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder.
-    /// @param rebateBps_     Initial rebate share (at most 9900).
+    /// @param usdc_             USDC token address.
+    /// @param operatorRegistry_ `OperatorRegistry`, read on every deposit.
+    /// @param feeRecipient_     Receives every deposit.
+    /// @param epochLength_      Epoch length (1 week). Must equal the registry's.
+    /// @param windowEpochs_     Initial trailing-window length (bounded [4, 26]).
+    /// @param deliveryFloor_    Initial weight-credit price (bounded [1, 1000]).
+    /// @param admin             `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder.
     constructor(
         IERC20 usdc_,
-        ICapacityBondCredit capacityBond_,
-        address treasury_,
+        IOperatorRegistry operatorRegistry_,
+        address feeRecipient_,
         uint64 epochLength_,
         uint64 windowEpochs_,
         uint256 deliveryFloor_,
-        address admin,
-        uint256 rebateBps_
+        address admin
     ) {
         if (
-            address(usdc_) == address(0) || address(capacityBond_) == address(0) || treasury_ == address(0)
+            address(usdc_) == address(0) || address(operatorRegistry_) == address(0) || feeRecipient_ == address(0)
                 || admin == address(0)
         ) revert ZeroAddress();
         if (epochLength_ == 0) revert ZeroEpochLength();
-        uint64 bondEpoch = capacityBond_.epochLength();
-        if (bondEpoch != epochLength_) revert EpochLengthMismatch(bondEpoch, epochLength_);
+        uint64 registryEpoch = operatorRegistry_.epochLength();
+        if (registryEpoch != epochLength_) revert EpochLengthMismatch(registryEpoch, epochLength_);
         _enforceWindowBounds(windowEpochs_);
         _enforceFloorBounds(deliveryFloor_);
 
         usdc = usdc_;
-        capacityBond = capacityBond_;
+        operatorRegistry = operatorRegistry_;
         epochLength = epochLength_;
-        treasury = treasury_;
+        feeRecipient = feeRecipient_;
         deliveryFloor = deliveryFloor_;
-        _setSplit(rebateBps_);
         // The window is bounded to [4, 26], so the uint208 cast is exact.
         // slither-disable-next-line unused-return
         _windowEpochsHistory.push(Time.timestamp(), uint208(uint256(windowEpochs_)));
@@ -203,22 +185,14 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
 
-        usdc.safeTransferFrom(msg.sender, address(this), amount);
-
         // forge-lint: disable-next-line(block-timestamp)
         uint64 epoch = uint64(block.timestamp / epochLength);
-        bool active = capacityBond.isActive(operator);
-
-        uint256 rebate = active ? (amount * rebateBps) / BPS_DENOMINATOR : 0;
-        uint256 toTreasury = amount - rebate;
-
         uint256 credit = 0;
-        if (active) credit = _credit(operator, epoch, servedBytes, toTreasury);
+        if (operatorRegistry.isParticipating(operator, epoch)) {
+            credit = _credit(operator, epoch, servedBytes, amount);
+        }
 
-        // A rebate the operator cannot receive (a blocked address) joins the
-        // treasury leg, so one bad operator address never strands a sweep.
-        if (rebate != 0 && !_tryTransfer(operator, rebate)) toTreasury += rebate;
-        if (toTreasury != 0) usdc.safeTransfer(treasury, toTreasury);
+        usdc.safeTransferFrom(msg.sender, feeRecipient, amount);
 
         emit Deposited(msg.sender, operator, amount, servedBytes, credit, epoch);
     }
@@ -273,18 +247,13 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Governance
     // -----------------------------------------------------------------
 
-    /// @notice Set the rebate share (at most 9900). The treasury takes the
-    ///         remainder.
-    function setSplit(uint256 newRebateBps) external onlyRole(GOVERNANCE_ROLE) {
-        _setSplit(newRebateBps);
-    }
-
-    /// @notice Set the treasury destination.
-    function setTreasury(address newAddr) external onlyRole(GOVERNANCE_ROLE) {
+    /// @notice Set the address every deposit pays. A sensitive proposal in
+    ///         `DecdnGovernor` (ADR 009 § Sensitive proposals).
+    function setFeeRecipient(address newAddr) external onlyRole(GOVERNANCE_ROLE) {
         if (newAddr == address(0)) revert ZeroAddress();
-        address old = treasury;
-        treasury = newAddr;
-        emit TreasuryUpdated(old, newAddr);
+        address old = feeRecipient;
+        feeRecipient = newAddr;
+        emit FeeRecipientUpdated(old, newAddr);
     }
 
     /// @notice Set the weight-credit price (bounded [1, 1000]).
@@ -323,14 +292,16 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Internal
     // -----------------------------------------------------------------
 
-    /// @dev The USDC-backed, capacity-clamped credit, written to the operator
-    ///      and network counters for `epoch`. `backing` is the treasury leg.
+    /// @dev The USDC-backed credit, clamped to `d(operator, epoch) ×
+    ///      epochLength × 125 000` bytes, written to the operator and network
+    ///      counters for `epoch`.
     function _credit(address operator, uint64 epoch, uint256 servedBytes, uint256 backing)
         internal
         returns (uint256 credit)
     {
         credit = Math.min(servedBytes, Math.mulDiv(backing, BYTES_PER_MIB, deliveryFloor));
-        uint256 cap = capacityBond.declaredMbps(operator) * uint256(epochLength) * BYTES_PER_MBPS_SECOND;
+        uint256 cap =
+            operatorRegistry.declaredMbpsAtEpoch(operator, epoch) * uint256(epochLength) * BYTES_PER_MBPS_SECOND;
         uint256 used = _bytesPerEpoch[operator][epoch];
         uint256 room = cap > used ? cap - used : 0;
         if (credit > room) credit = room;
@@ -338,20 +309,6 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
             _bytesPerEpoch[operator][epoch] = used + credit;
             _totalBytesPerEpoch[epoch] += credit;
         }
-    }
-
-    /// @dev A USDC transfer that reports failure instead of reverting.
-    function _tryTransfer(address to, uint256 value) internal returns (bool) {
-        // slither-disable-next-line low-level-calls
-        (bool ok, bytes memory ret) = address(usdc).call(abi.encodeCall(IERC20.transfer, (to, value)));
-        if (!ok) return false;
-        return ret.length == 0 || (ret.length >= 32 && abi.decode(ret, (bool)));
-    }
-
-    function _setSplit(uint256 newRebateBps) internal {
-        if (newRebateBps > MAX_REBATE_BPS) revert RebateAboveCeiling(newRebateBps);
-        rebateBps = newRebateBps;
-        emit SplitUpdated(newRebateBps);
     }
 
     function _enforceWindowBounds(uint64 value) internal pure {

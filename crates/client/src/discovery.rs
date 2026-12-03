@@ -158,9 +158,9 @@ pub fn with_dial_addrs(mut target: iroh::EndpointAddr, cand: &NodeCandidate) -> 
 /// not currently active or its `nodeId` is not a valid ed25519 key.
 ///
 /// `is_active` is the on-chain `isActive` predicate that `getRegisteredNodes`
-/// returns per entry (registered AND bond ≥ the operator's floor) — NOT the
-/// raw `NodeInfo.active` registration flag, which stays
-/// `true` for an operator whose bond fell below its floor. Filtering on the strict predicate drops
+/// returns per entry (registered, and its deposit covers the current epoch)
+/// — NOT the raw `NodeInfo.active` registration flag, which stays `true` for
+/// a lapsed operator. Filtering on the strict predicate drops
 /// stale-active nodes up front rather than paying a discovery open to a node
 /// that is on its way out. The downstream open-and-rank step is still the final
 /// arbiter of who can actually serve.

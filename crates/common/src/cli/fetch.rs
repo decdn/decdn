@@ -118,7 +118,7 @@ pub struct ClientFetchArgs {
     pub region: Option<String>,
 
     /// Latency-driven proxy warming (#1174, ADR 037): on a cache miss whose only
-    /// holders are distant, route the paid request through a nearer bonded
+    /// holders are distant, route the paid request through a nearer registered
     /// non-holder so it caches the blob and becomes the first regional copy.
     /// Engages only when it strictly helps (see `--proxy-warming-rtt-threshold-ms`
     /// / `--proxy-warming-margin-ms`); otherwise routes direct.

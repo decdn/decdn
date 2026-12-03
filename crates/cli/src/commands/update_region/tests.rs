@@ -57,7 +57,7 @@ fn inactive_message_names_both_routes() {
     let msg = format!("{err}");
     assert!(msg.contains("NodeNotActive"), "names the revert: {msg}");
     assert!(msg.contains("node register"), "names re-entry: {msg}");
-    assert!(msg.contains("unbond --all"), "names the exit: {msg}");
+    assert!(msg.contains("deposit withdraw"), "names the exit: {msg}");
 }
 
 #[test]

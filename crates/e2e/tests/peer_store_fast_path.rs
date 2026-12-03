@@ -2,7 +2,7 @@
 //! (#1906): proves `decdn get` populates the store on a
 //! normal auto-discovered fetch, and that a second fetch against the same
 //! `data_dir` can be served straight from the store without a fresh
-//! `CapacityBond` registry read or a round of discovery opens.
+//! `OperatorRegistry` read or a round of discovery opens.
 //!
 //! Why the whole binary rather than a unit test: `store_fast_path`'s own unit
 //! tests (`crates/client/src/targets/tests.rs`) already prove the ranking and
@@ -10,8 +10,8 @@
 //! (`crates/client/src/peer_store.rs`) prove the on-disk record shape.
 //! What neither can reach is that a REAL `decdn get` subprocess — driven by
 //! `discover_provider` end to end — writes records a SEPARATE later
-//! `decdn get` subprocess can read back and act on, against a real `CapacityBond`
-//! registry and real iroh-dialed nodes. That cross-process round trip through
+//! `decdn get` subprocess can read back and act on, against a real
+//! `OperatorRegistry` and real iroh-dialed nodes. That cross-process round trip through
 //! the filesystem is the thing this file exists to prove.
 //!
 //! **Why three holders.** `crate::PeerStore`'s `MIN_FRESH_CANDIDATES` (the
@@ -20,7 +20,7 @@
 //! `eth_address` — so the fast path needs at least three *distinct-operator*
 //! candidates the store holds a fresh latency sample for. A single-node
 //! fixture (as `cli_fetch_resume`/`cli_fetch_multi_source` use) structurally
-//! cannot reach `MIN_FRESH_CANDIDATES`; three independently-bonded holders of
+//! cannot reach `MIN_FRESH_CANDIDATES`; three independently-funded holders of
 //! the SAME blob is the minimum fixture shape that can.
 //!
 //! Three journeys, sharing one chain, three holders, and one funded buyer:
@@ -59,7 +59,7 @@
 //!
 //! **Registry-outage fallback is NOT covered here —
 //! documented limitation, not a faked test.** `decdn get`'s CLI surface has
-//! no way to break the `CapacityBond` registry read in isolation:
+//! no way to break the `OperatorRegistry` read in isolation:
 //! `--capacity-bond-address` is also the ADR 005 client-binding EIP-712
 //! domain's `verifyingContract` (`crates/client/src/funding.rs`'s
 //! `attach_client_binding`:`capacity_bond_domain(chain.chain_id,
@@ -76,7 +76,7 @@
 //! fixture's own anvil hits the same wall, because one anvil serves both
 //! chains. Covering the fallback needs a governance RPC (`--governance-rpc-url`)
 //! that fails while the payment RPC answers, or a fixture seam that fails
-//! `CapacityBond.getRegisteredNodes` in isolation; the fixture has neither.
+//! `OperatorRegistry.getRegisteredNodes` in isolation; the fixture has neither.
 //! Items 1 and 2 are exercised in full below.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +

@@ -66,11 +66,22 @@ const DEPLOYER_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// script advances by ~25 — sharing it desyncs alloy's cached nonce).
 const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
-/// Deploy default `minBond` (50_000e18 TOKEN).
-const MIN_BOND_WEI: &str = "50000000000000000000000";
+/// The launch burn share `k` the deploy sets (`LAUNCH_K`, 18 decimals):
+/// `1e-9`, so at the 1B TOKEN supply one Mbps burns 1 TOKEN per epoch.
+const LAUNCH_K: &str = "1000000000";
 
-/// `FeeRouter`/`CapacityBond` epoch length, for the served-bytes read.
-const EPOCH_LENGTH_SECS: u64 = 7 * 24 * 60 * 60;
+/// Epochs of burn [`ChainFixture::onboard_operator`] deposits: a year, far
+/// more than any journey's warps add up to, so an onboarded operator never
+/// lapses mid-journey.
+pub const ONBOARD_DEPOSIT_EPOCHS: u64 = 52;
+
+/// `FeeRouter`/`OperatorRegistry` epoch length (seconds). The registry's epoch
+/// is `block.timestamp / EPOCH_LENGTH_SECS`.
+pub const EPOCH_LENGTH_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Seconds past an epoch boundary [`ChainFixture::warp_to_next_epoch`] lands
+/// on, so the first block it mines sits inside the new epoch.
+const EPOCH_WARP_SLACK_SECS: u64 = 5;
 
 // A cold compile of the full contracts suite can be slow; a single 180s cap with
 // no retry made an over-budget-but-progressing build a hard failure. Give it
@@ -128,7 +139,7 @@ const ANVIL_LISTENING: &str = "Listening on ";
 /// Deployed protocol contract addresses, read from the forge-script manifest.
 #[derive(Debug, Clone, Copy)]
 pub struct ContractAddrs {
-    /// `CapacityBond` — operator stake and the node registry.
+    /// `OperatorRegistry`: operator deposits, the burn and the node registry.
     pub capacity_bond: Address,
     /// `PaymentPool` — the shared USDC pools clients fund and sellers redeem.
     pub payment_pool: Address,
@@ -149,7 +160,7 @@ pub struct ContractAddrs {
     /// (ADR 002). Publisher identity is implicit on first `createNamespace`;
     /// vetting lives in the policy at `manual_vetting_policy` below.
     pub publisher_registry: Address,
-    /// `OriginAssignment` — which bonded operators a publisher has seated as
+    /// `OriginAssignment` — which registered operators a publisher has seated as
     /// authorized origins for each of its namespaces (ADR 011).
     pub origin_assignment: Address,
     /// `ManualVettingPolicy` — the genesis vetting policy `OriginAssignment`
@@ -554,11 +565,14 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "token.transfer")
     }
 
-    /// Take an operator from bare to on-chain `isActive`: fund gas, stake the
-    /// minimum bond (TOKEN transferred from admin → approve → `bond`), then
-    /// `registerNode` from the operator eth key with a real ed25519 ownership
-    /// proof (`node_secret`, the iroh node key) over the
-    /// production digest the `Ed25519Verifier` checks.
+    /// Take an operator from bare to on-chain `isActive`: register it with a
+    /// deposit (see [`Self::enrol_operator`]), then warp the chain into the
+    /// next epoch, the first one the operator participates in.
+    ///
+    /// The warp moves chain time ahead of the wall clock by up to one epoch.
+    /// Every expiry the journeys sign is anchored to the chain head (`decdn
+    /// pool assign` reads it), and the node checks those expiries against its
+    /// wall clock, so a chain that runs ahead only leaves them more headroom.
     pub async fn onboard_operator(
         &self,
         operator: &PrivateKeySigner,
@@ -566,55 +580,54 @@ impl ChainFixture {
         region: &str,
         multiaddr: &str,
     ) -> anyhow::Result<()> {
-        let op_addr = operator.address();
-        let min_bond: U256 = MIN_BOND_WEI.parse().context("parse min bond")?;
-
-        self.fund_eth(op_addr, 100).await?;
-        self.transfer_token(op_addr, min_bond).await?;
-
-        let op_provider = self.provider_for(operator);
-        let bond = CapacityBond::new(self.addrs.capacity_bond, &op_provider);
-        let approve_receipt = Erc20::new(self.addrs.token, &op_provider)
-            .approve(self.addrs.capacity_bond, min_bond)
-            .send()
-            .await
-            .context("token.approve send")?
-            .get_receipt()
-            .await
-            .context("token.approve receipt")?;
-        crate::ensure_mined(&approve_receipt, "token.approve")?;
-        let bond_receipt = bond
-            .bond(min_bond)
-            .send()
-            .await
-            .context("bond send")?
-            .get_receipt()
-            .await
-            .context("bond receipt")?;
-        crate::ensure_mined(&bond_receipt, "bond")?;
-
-        self.register_node_raw(operator, node_secret, region, multiaddr)
+        self.enrol_operator(operator, node_secret, region, multiaddr)
             .await?;
-
+        self.warp_to_next_epoch().await?;
         anyhow::ensure!(
-            bond.isActive(op_addr)
-                .call()
-                .await
-                .context("read isActive")?,
-            "operator must be active after bond + registerNode"
+            self.is_active(operator.address()).await?,
+            "operator must participate in the epoch after it registers with a deposit"
         );
         Ok(())
     }
 
-    /// Fund `operator` with gas and exactly `amount` TOKEN, then `approve` +
-    /// `bond` that whole amount. Returns once the bond is mined.
+    /// Register `operator` with a deposit of [`ONBOARD_DEPOSIT_EPOCHS`] epochs
+    /// at its effective capacity and the live rate, and leave the chain in the
+    /// current epoch: the operator joins from the next one, so `isActive`
+    /// stays false until a [`Self::warp_to_next_epoch`].
     ///
-    /// The bond-only half of [`Self::onboard_operator`], for journeys that need
-    /// an operator at a *chosen* bond rather than at `minBond` (#1030). The
-    /// amount is deliberately not clamped: `bond()` itself has no floor — it
-    /// guards only `ZeroAmount` — and the whole point of the under-bonded
-    /// negative is that the floor is enforced downstream, at `registerNode`.
-    pub async fn fund_and_bond(
+    /// For journeys that need several operators to join in the same epoch, or
+    /// that assert the pending state itself. Returns the deposit.
+    pub async fn enrol_operator(
+        &self,
+        operator: &PrivateKeySigner,
+        node_secret: &iroh::SecretKey,
+        region: &str,
+        multiaddr: &str,
+    ) -> anyhow::Result<U256> {
+        let amount = self
+            .deposit_for_epochs(operator.address(), ONBOARD_DEPOSIT_EPOCHS)
+            .await?;
+        self.fund_deposit(operator, amount).await?;
+        self.register_node_raw(operator, node_secret, region, multiaddr)
+            .await?;
+        Ok(amount)
+    }
+
+    /// The burn of `epochs` epochs at `operator`'s effective capacity and the
+    /// current rate (TOKEN base units).
+    pub async fn deposit_for_epochs(&self, operator: Address, epochs: u64) -> anyhow::Result<U256> {
+        let per_epoch = self.effective_mbps(operator).await? * self.current_rate().await?;
+        Ok(per_epoch * U256::from(epochs))
+    }
+
+    /// Fund `operator` with gas and exactly `amount` TOKEN, then `approve` the
+    /// registry and `fund(operator, amount)` from the operator's own wallet.
+    /// Returns once the deposit is mined.
+    ///
+    /// The deposit half of [`Self::enrol_operator`], for journeys that need an
+    /// operator at a chosen deposit (#1030). A registered operator with no run
+    /// joins from the next epoch once the deposit covers one epoch.
+    pub async fn fund_deposit(
         &self,
         operator: &PrivateKeySigner,
         amount: U256,
@@ -634,32 +647,56 @@ impl ChainFixture {
             .context("token.approve receipt")?;
         crate::ensure_mined(&approve_receipt, "token.approve")?;
 
-        let bond_receipt = CapacityBond::new(self.addrs.capacity_bond, &op_provider)
-            .bond(amount)
+        let fund_receipt = CapacityBond::new(self.addrs.capacity_bond, &op_provider)
+            .fund(op_addr, amount)
             .send()
             .await
-            .context("bond send")?
+            .context("fund send")?
             .get_receipt()
             .await
-            .context("bond receipt")?;
-        crate::ensure_mined(&bond_receipt, "bond")
+            .context("fund receipt")?;
+        crate::ensure_mined(&fund_receipt, "fund")
+    }
+
+    /// Warp chain time to a few seconds past the next epoch
+    /// boundary and mine a block there. Operators that registered or funded
+    /// in the epoch just left participate from this one.
+    pub async fn warp_to_next_epoch(&self) -> anyhow::Result<()> {
+        let now = self.head_timestamp().await?;
+        let next_boundary = (now / EPOCH_LENGTH_SECS + 1) * EPOCH_LENGTH_SECS;
+        self.advance_time(next_boundary + EPOCH_WARP_SLACK_SECS - now)
+            .await
+    }
+
+    /// The latest block's timestamp (Unix seconds).
+    pub async fn head_timestamp(&self) -> anyhow::Result<u64> {
+        Ok(self
+            .admin
+            .get_block(alloy::eips::BlockId::latest())
+            .await
+            .context("get latest block")?
+            .ok_or_else(|| anyhow::anyhow!("no latest block"))?
+            .header
+            .timestamp)
+    }
+
+    /// The registry epoch of the latest block.
+    pub async fn current_epoch(&self) -> anyhow::Result<u64> {
+        Ok(self.head_timestamp().await? / EPOCH_LENGTH_SECS)
     }
 
     /// Submit `registerNode` for `operator` with fully valid signatures, and
     /// surface a revert instead of hiding it.
     ///
-    /// The signing half of [`Self::onboard_operator`], split out so a journey
-    /// can drive `registerNode` on its own terms: as an arbitrary signer, at an
-    /// arbitrary bond, or against a node id someone else already owns (#1030).
-    /// `onboard_operator` is built on it, so the two can never disagree about
-    /// how a registration is signed.
+    /// The signing half of [`Self::enrol_operator`], split out so a journey
+    /// can drive `registerNode` on its own terms: as an arbitrary signer, with
+    /// or without a deposit, or against a node id someone else already owns
+    /// (#1030). `enrol_operator` is built on it, so the two can never disagree
+    /// about how a registration is signed.
     ///
-    /// Funds nothing and bonds nothing — the caller sets up the on-chain
-    /// preconditions it wants to test. That is the point: `registerNode`'s
-    /// guards fire in a fixed order (`_checkRegistrationPreconditions` before
-    /// `_checkBindingOneToOne`), so a negative that under-funds its impostor
-    /// reverts on the bond floor and never reaches the binding rule it meant to
-    /// exercise.
+    /// Funds nothing: the caller sets up the on-chain preconditions it wants
+    /// to test. Registration needs no deposit; a deposit that covers one epoch
+    /// also joins the operator from the next epoch.
     ///
     /// **The signature is always real.** The ed25519 ownership proof is made
     /// with `node_secret` over the production digest at a freshly-read nonce,
@@ -680,11 +717,11 @@ impl ChainFixture {
         let op_addr = operator.address();
         let node_id = B256::from_slice(node_secret.public().as_bytes());
         let op_provider = self.provider_for(operator);
-        let bond = CapacityBond::new(self.addrs.capacity_bond, &op_provider);
+        let registry = CapacityBond::new(self.addrs.capacity_bond, &op_provider);
 
         // The nonce feeds the ownership digest (fresh nodeId → 0, but read it
         // so a re-onboard converges rather than signing a stale nonce).
-        let registration_nonce = bond
+        let registration_nonce = registry
             .registrationNonce(node_id)
             .call()
             .await
@@ -693,7 +730,7 @@ impl ChainFixture {
         // ADR 019 § Terms Acceptance — registration names the on-chain
         // `currentTermsHash`; read it back so this matches whatever genesis
         // terms the deploy committed.
-        let terms_hash = bond
+        let terms_hash = registry
             .currentTermsHash()
             .call()
             .await
@@ -709,7 +746,7 @@ impl ChainFixture {
         let packed_multiaddrs =
             node_register::pack_multiaddrs(&[multiaddr.to_string()]).context("pack multiaddrs")?;
 
-        let register_receipt = bond
+        let register_receipt = registry
             .registerNode(
                 node_id,
                 Bytes::from(packed_multiaddrs),
@@ -730,10 +767,10 @@ impl ChainFixture {
     /// upstream `PaymentPool` and pay for a node-to-node cache-miss pull.
     ///
     /// [`Self::onboard_operator`] funds only the operator's *seller* role (a
-    /// TOKEN capacity bond); it never mints the USDC a buyer pool escrows, so
+    /// TOKEN deposit); it never mints the USDC a buyer pool escrows, so
     /// a node whose miss must pay an upstream peer would fail at pool open.
     /// This mints `usdc` settlement units to the operator address (the daemon
-    /// opens buyer pools under the same eth key it bonds and settles with).
+    /// opens buyer pools under the same eth key it registers and settles with).
     ///
     /// It deliberately does **not** set the `PaymentPool` allowance: the
     /// daemon does that itself, once, at buyer bootstrap (`blockchain.buyer_max_approve`
@@ -780,15 +817,15 @@ impl ChainFixture {
             .context("read nodeIdToAddress")
     }
 
-    /// Unix timestamp of the start of `operator`'s current tenure, or 0 while
-    /// none runs — the ADR 026 age-ramp anchor.
-    /// An iroh-key rotation must preserve it; an Ethereum-key migration cannot.
-    pub async fn first_bonded_at(&self, operator: Address) -> anyhow::Result<u64> {
+    /// First epoch of `operator`'s current run, or 0 while none runs: the
+    /// Governor tenure-ramp anchor. An iroh-key rotation keeps it; an
+    /// Ethereum-key migration restarts it at the migration epoch.
+    pub async fn participating_since(&self, operator: Address) -> anyhow::Result<u64> {
         CapacityBond::new(self.addrs.capacity_bond, &self.admin)
-            .firstBondedAt(operator)
+            .participatingSince(operator)
             .call()
             .await
-            .context("read firstBondedAt")
+            .context("read participatingSince")
     }
 
     /// Create a namespace owned by `owner` and return its id (parsed from the
@@ -1118,7 +1155,7 @@ impl ChainFixture {
         Ok(())
     }
 
-    /// Change an operator's self-attested region via `CapacityBond.updateRegion`
+    /// Change an operator's self-attested region via `OperatorRegistry.updateRegion`
     /// (ADR 030). Sent by the operator itself. Moves the notice list the node
     /// follows without any `ContentBlacklist` write.
     pub async fn update_region(
@@ -1138,16 +1175,70 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "updateRegion")
     }
 
-    /// `CapacityBond.activeBond(operator)` (TOKEN base units).
-    pub async fn active_bond(&self, operator: Address) -> anyhow::Result<U256> {
+    /// `OperatorRegistry.projectedDeposit(operator)`: the deposit after the
+    /// charges due through the current epoch (TOKEN base units).
+    pub async fn projected_deposit(&self, operator: Address) -> anyhow::Result<U256> {
         CapacityBond::new(self.addrs.capacity_bond, &self.admin)
-            .activeBond(operator)
+            .projectedDeposit(operator)
             .call()
             .await
-            .context("read activeBond")
+            .context("read projectedDeposit")
     }
 
-    /// `CapacityBond.declaredMbps(operator)` — the self-attested capacity tier.
+    /// `OperatorRegistry.currentRate()`: the burn per Mbps for the current
+    /// epoch (TOKEN base units). Read rather than recomputed, so a `k` step
+    /// or a supply change never desynchronises a journey from the contract.
+    pub async fn current_rate(&self) -> anyhow::Result<U256> {
+        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+            .currentRate()
+            .call()
+            .await
+            .context("read currentRate")
+    }
+
+    /// `OperatorRegistry.effectiveMbps(operator)`: `max(declaredMbps, floor)`,
+    /// the capacity the operator pays for (what a join would take while no
+    /// run).
+    pub async fn effective_mbps(&self, operator: Address) -> anyhow::Result<U256> {
+        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+            .effectiveMbps(operator)
+            .call()
+            .await
+            .context("read effectiveMbps")
+    }
+
+    /// `OperatorRegistry.minDeclaredMbps()`: the floor a joining operator
+    /// takes (Mbps).
+    pub async fn min_declared_mbps(&self) -> anyhow::Result<u64> {
+        let mbps = CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+            .minDeclaredMbps()
+            .call()
+            .await
+            .context("read minDeclaredMbps")?;
+        Ok(u64::try_from(mbps).unwrap_or(u64::MAX))
+    }
+
+    /// `OperatorRegistry.isParticipating(operator, epoch)`.
+    pub async fn is_participating(&self, operator: Address, epoch: u64) -> anyhow::Result<bool> {
+        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+            .isParticipating(operator, epoch)
+            .call()
+            .await
+            .context("read isParticipating")
+    }
+
+    /// `OperatorRegistry.migratedTo(operator)`: the address the operator
+    /// moved its registration to, or zero. A migrated address can never
+    /// register again.
+    pub async fn migrated_to(&self, operator: Address) -> anyhow::Result<Address> {
+        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
+            .migratedTo(operator)
+            .call()
+            .await
+            .context("read migratedTo")
+    }
+
+    /// `OperatorRegistry.declaredMbps(operator)`: the self-attested capacity.
     pub async fn declared_mbps(&self, operator: Address) -> anyhow::Result<u64> {
         let mbps = CapacityBond::new(self.addrs.capacity_bond, &self.admin)
             .declaredMbps(operator)
@@ -1157,26 +1248,16 @@ impl ChainFixture {
         Ok(u64::try_from(mbps).unwrap_or(u64::MAX))
     }
 
-    /// `CapacityBond.bondRequired(mbps)` — the ADR 026 capacity-bond curve.
-    /// Read rather than recomputed so a governance retune of `k`/`α` can't
-    /// desynchronise a journey's expectations from the deployed curve.
-    pub async fn bond_required(&self, mbps: u64) -> anyhow::Result<U256> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
-            .bondRequired(U256::from(mbps))
-            .call()
-            .await
-            .context("read bondRequired")
-    }
-
-    /// Emergency-multisig `CapacityBond.pause()`. The e2e deploy sets
+    /// Emergency-multisig `OperatorRegistry.pause()`. The e2e deploy sets
     /// `EMERGENCY_MULTISIG = DEPLOYER_ADDR` (anvil dev #0), so the deployer key
     /// holds `PAUSER_ROLE`.
     ///
     /// Exists so a journey can make a *write* revert while every read still
-    /// succeeds: `bond`/`declareMbps` are `whenNotPaused`, but the balance,
-    /// allowance and curve views a CLI pre-flight uses are not. That is the only
-    /// deterministic way to drive a command past its pre-flight gate and into a
-    /// mid-sequence on-chain failure.
+    /// succeeds: `declareMbps`/`registerNode` are `whenNotPaused`, but the
+    /// balance, allowance and rate views a CLI pre-flight uses are not, and
+    /// `fund`/`withdraw` never pause. That is the one deterministic way to
+    /// drive a command past its pre-flight gate and into a mid-sequence
+    /// on-chain failure.
     pub async fn pause_capacity_bond(&self) -> anyhow::Result<()> {
         let deployer: PrivateKeySigner = DEPLOYER_KEY.parse().context("parse deployer key")?;
         let provider = self.provider_for(&deployer);
@@ -1184,24 +1265,15 @@ impl ChainFixture {
             .pause()
             .send()
             .await
-            .context("CapacityBond.pause send")?
+            .context("OperatorRegistry.pause send")?
             .get_receipt()
             .await
-            .context("CapacityBond.pause receipt")?;
-        crate::ensure_mined(&receipt, "CapacityBond.pause")
+            .context("OperatorRegistry.pause receipt")?;
+        crate::ensure_mined(&receipt, "OperatorRegistry.pause")
     }
 
-    /// `CapacityBond.minBond()` — the global bond floor, independent of the
-    /// capacity curve.
-    pub async fn min_bond(&self) -> anyhow::Result<U256> {
-        CapacityBond::new(self.addrs.capacity_bond, &self.admin)
-            .minBond()
-            .call()
-            .await
-            .context("read minBond")
-    }
-
-    /// `CapacityBond.isActive(operator)` — the full active-bonder predicate.
+    /// `OperatorRegistry.isActive(operator)`: registered, with a run that
+    /// covers the current epoch.
     pub async fn is_active(&self, operator: Address) -> anyhow::Result<bool> {
         CapacityBond::new(self.addrs.capacity_bond, &self.admin)
             .isActive(operator)
@@ -1210,10 +1282,11 @@ impl ChainFixture {
             .context("read isActive")
     }
 
-    /// `CapacityBond.getNodeByAddress(operator).active` — raw registered-set
+    /// `OperatorRegistry.getNodeByAddress(operator).active`: raw registered-set
     /// membership, NOT the composite [`Self::is_active`]. An operator can be
-    /// registered while `isActive` is false (bond under `minBond`, or a request
-    /// in flight), and it is this flag that `deregisterNode` gates on, so a
+    /// registered while `isActive` is false (an origin with no deposit, a
+    /// lapsed run, or a join pending the next epoch), and it is this flag that
+    /// `deregisterNode` gates on, so a
     /// deregistration journey has to assert against it (#1359).
     pub async fn is_registered(&self, operator: Address) -> anyhow::Result<bool> {
         Ok(CapacityBond::new(self.addrs.capacity_bond, &self.admin)
@@ -1463,8 +1536,8 @@ async fn deploy_and_snapshot(
     let anvil = spawn_anvil(vec![forge_manifest.clone(), forge_payment.clone()]).await?;
 
     // Mock USDC and the loopback CCTP first, then the protocol with the
-    // initial TOKEN supply held by the admin EOA so it can distribute bond
-    // stake to N operators.
+    // initial TOKEN supply held by the admin EOA so it can fund N operators'
+    // deposits.
     let usdc = deploy_mock_usdc(&anvil.admin, contracts).await?;
     let cctp = deploy_artifact(
         &anvil.admin,
@@ -1653,8 +1726,11 @@ async fn run_deploy_script(
             // deployer plays it here; `vet_publisher` grants the role to the
             // Timelock and vets through it regardless.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
+            // The burn share. `FEE_RECIPIENT` stays unset, so the deploy
+            // routes fees to the Timelock.
+            .env("LAUNCH_K", LAUNCH_K)
             // ADR 019 § Terms Acceptance — DeployProtocol.s.sol requires a
-            // non-zero genesis terms hash (CapacityBond rejects the zero
+            // non-zero genesis terms hash (OperatorRegistry rejects the zero
             // sentinel); registration reads it back from the contract.
             //
             // Deployed as the REAL terms hash, not a sentinel: any journey that
@@ -1934,7 +2010,7 @@ fn read_manifest(path: &Path, payment: &Path) -> anyhow::Result<Manifest> {
     };
     let payment_pool = manifest_contract(payment, "PaymentPool")?;
     let addrs = ContractAddrs {
-        capacity_bond: get("CapacityBond")?,
+        capacity_bond: get("OperatorRegistry")?,
         payment_pool,
         fee_router: get("FeeRouter")?,
         token: get("Token")?,

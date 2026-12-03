@@ -36,10 +36,11 @@ pub use gateway::GatewayArgs;
 pub use get::GetArgs;
 pub use key_gen::KeyGenArgs;
 pub use node::{
-    BondArgs, ChainArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs, EvictArgs,
+    ChainArgs, DEFAULT_DEPOSIT_EPOCHS, DeclareArgs, DepositArgs, DepositCommand, DepositFundArgs,
+    DepositWithdrawArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs, EvictArgs,
     HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, ReceiveSweepsArgs,
     RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs, SweepArgs, TopArgs,
-    UnbondArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
+    UpdateMultiaddrsArgs, UpdateRegionArgs,
 };
 pub use origin::{OriginArgs, OriginBundleArgs, OriginCommand, OriginIndexArgs};
 pub use pool::{
@@ -135,9 +136,10 @@ pub enum Command {
     /// on-chain redemptions that settle it (`settle`).
     Receipt(ReceiptArgs),
     /// Guided node onboarding (ADR 019 Phases 1–2): pre-flight checks,
-    /// key generation, bond, and on-chain registration, with a final
-    /// readiness summary. Thin orchestration over `key-gen` / `node bond` /
-    /// `node register` — submits no transaction the primitives don't.
+    /// key generation, capacity declaration, the first deposit, and on-chain
+    /// registration, with a final readiness summary. Thin orchestration over
+    /// `key-gen` / `node declare` / `node deposit fund` / `node register`:
+    /// submits no transaction the primitives don't.
     Setup(SetupArgs),
     /// Operator-local admin commands that query a running node
     /// over its loopback HTTP surface (`appendix-local-admin-http.md`).

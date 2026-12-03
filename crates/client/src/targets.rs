@@ -462,7 +462,7 @@ pub(crate) fn cancel_all(opened: HashMap<PublicKey, OpenedStream>) {
 struct OpenTally {
     /// The verified holders.
     holders: Vec<discovery::DiscoveredHolder>,
-    /// Asked bonded nodes that answered a signed `NotFound` — reachable, with
+    /// Asked participating nodes that answered a signed `NotFound` — reachable, with
     /// a measured RTT, but not holding the blob in their cache store. They
     /// serve two roles: the proxy-warming candidate pool (ADR 037 § Candidate
     /// pool) when a holder exists but is distant, and — when NO holder answers
@@ -702,7 +702,7 @@ pub(crate) fn classify_open(
 /// provider-failover list (#1174, ADR 037 § Fallback): the sequence `fetch`
 /// tries in turn, each entry a fallback for the one before it, until one
 /// delivers the blob. Errors only when no asked candidate is reachable to
-/// serve at all — a cache holder OR a bonded non-holder that can pull through
+/// serve at all — a cache holder OR a participating non-holder that can pull through
 /// (#1911).
 ///
 /// Every open is voucher-less (`open_candidate`):
@@ -795,7 +795,7 @@ pub async fn open_and_order(
     // Terminal only when NOTHING can serve — no holder AND no reachable
     // non-holder to pull through. An empty holder set alone is not terminal: a
     // cold blob is origin-only with zero cache holders, the normal first-fetch
-    // state (#1911), so as long as one bonded node answered it is a serve target.
+    // state (#1911), so as long as one participating node answered it is a serve target.
     if holders.is_empty() && non_holders.is_empty() {
         return Err(no_serve_target_error(dropouts));
     }
@@ -804,7 +804,7 @@ pub async fn open_and_order(
         // No cache holder, but reachable non-holders can serve via pull-through.
         // Log why the fetch is talking to nodes that answered `NotFound`.
         tracing::info!(
-            "no asked node holds the blob in cache; starting on {} reachable bonded \
+            "no asked node holds the blob in cache; starting on {} reachable participating \
              non-holder(s) as pull-through serve targets: a node serves an authorized miss \
              from its own origin (#1911)",
             non_holders.len()
@@ -950,7 +950,7 @@ pub(crate) struct FailoverOrder {
 }
 
 /// Assemble the failover order (#1174, ADR 037 § Client selection policy) from
-/// the verified `holders` and the `non_holders` — asked bonded nodes that
+/// the verified `holders` and the `non_holders` — asked participating nodes that
 /// answered a signed `NotFound`.
 ///
 /// The holders form the backbone, in the order they answered, and, absent

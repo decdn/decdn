@@ -13,7 +13,7 @@
 //! - the run opens the buyer pool store and binds its iroh endpoint, as every
 //!   real pull does;
 //! - `--node-id` and `--provider-address` pin a node, so node selection reads
-//!   no `CapacityBond` registry, which lists no node here. No node runs under
+//!   no `OperatorRegistry`, which lists no node here. No node runs under
 //!   the pinned key, so a dial cannot succeed;
 //! - the run unlocks the buyer keystore, but sends no transaction;
 //! - the puller's build reads `PaymentPool.usdc()`, the run's one chain read,

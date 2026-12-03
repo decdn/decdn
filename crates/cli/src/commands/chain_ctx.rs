@@ -208,7 +208,7 @@ pub struct Resolved {
     pub rpc_url: String,
     /// EVM chain id, checked against what the endpoint reports.
     pub chain_id: u64,
-    /// `CapacityBond` address the bond and unbond commands act on.
+    /// Operator registry address the on-chain `node` commands act on.
     pub capacity_bond_address: Address,
     /// Path to the operator's Ethereum keystore file.
     pub keystore: PathBuf,
@@ -307,11 +307,11 @@ impl<P: Provider + Clone> OperatorSession<P> {
     }
 }
 
-/// Set up an operator command (`register`, `bond`, `unbond`, `deregister`,
-/// `update-multiaddrs`, `update-region`): load the config (`--config`, else
-/// `global_config`, else the default path) with [`load_config`], resolve the
-/// chain coordinates, run `prepare`, then unlock the operator keystore and
-/// build its provider.
+/// Set up an operator command (`register`, `declare`, `deposit fund`,
+/// `deposit withdraw`, `deregister`, `update-multiaddrs`, `update-region`):
+/// load the config (`--config`, else `global_config`, else the default path)
+/// with [`load_config`], resolve the chain coordinates, run `prepare`, then
+/// unlock the operator keystore and build its provider.
 ///
 /// `prepare` holds the command's local checks, so a bad argument fails before
 /// the keystore password prompt. Its value comes back beside the session.

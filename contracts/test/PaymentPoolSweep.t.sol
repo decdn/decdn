@@ -12,7 +12,7 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 import { MintableUSDC } from "./mocks/MintableUSDC.sol";
-import { MockCreditBond } from "./mocks/MockCreditBond.sol";
+import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 import { CctpMessage, MockMessageTransmitterV2, MockTokenMessengerV2 } from "./mocks/MockCctp.sol";
 
 /// @notice The payment-chain side of the split: the operator share paid at
@@ -38,7 +38,7 @@ contract PaymentPoolSweepTest is Test {
     MockTokenMessengerV2 internal srcMessenger;
     MockTokenMessengerV2 internal dstMessenger;
     MockMessageTransmitterV2 internal transmitter;
-    MockCreditBond internal bond;
+    MockOperatorRegistry internal opReg;
     FeeRouter internal router;
     CctpSweepReceiver internal receiver;
     PaymentPool internal pool;
@@ -48,7 +48,7 @@ contract PaymentPoolSweepTest is Test {
     address internal operator = address(0xB0B);
     address internal pauser = address(0xDEAD);
     address internal stranger = address(0x5747A);
-    address internal treasury = address(0xD7);
+    address internal feeRecipient = address(0xD7);
     uint64 internal expiry;
 
     event Swept(address indexed operator, uint256 servedBytes, uint256 amount);
@@ -70,17 +70,16 @@ contract PaymentPoolSweepTest is Test {
         dstMessenger.setLocalToken(CctpMessage.toBytes32(address(srcUsdc)), dstUsdc);
         srcMessenger.setRemote(DST, address(dstMessenger));
 
-        bond = new MockCreditBond(EPOCH);
-        bond.set(operator, true, 1000);
+        opReg = new MockOperatorRegistry(EPOCH);
+        opReg.set(operator, true, 1000);
         router = new FeeRouter({
             usdc_: dstUsdc,
-            capacityBond_: bond,
-            treasury_: treasury,
+            operatorRegistry_: opReg,
+            feeRecipient_: feeRecipient,
             epochLength_: EPOCH,
             windowEpochs_: 13,
             deliveryFloor_: 1,
-            admin: address(this),
-            rebateBps_: 7500
+            admin: address(this)
         });
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
         pool = _deploy(srcMessenger, address(receiver), OPERATOR_BPS, pauser);
@@ -185,7 +184,7 @@ contract PaymentPoolSweepTest is Test {
         ops = new address[](n);
         for (uint256 i = 0; i < n; i++) {
             ops[i] = address(uint160(0x10000 + i));
-            bond.set(ops[i], true, 1000);
+            opReg.set(ops[i], true, 1000);
             _redeem(poolId, ops[i], amount, servedBytes);
         }
     }
@@ -229,8 +228,8 @@ contract PaymentPoolSweepTest is Test {
         assertEq(srcUsdc.balanceOf(address(pool)), DEPOSIT - 60e6, "pool keeps deposit minus payout");
     }
 
-    /// Any address can be a payee: the pool reads no bond.
-    function test_redeem_needsNoBond() public {
+    /// Any address can be a payee: the pool reads no operator registry.
+    function test_redeem_needsNoRegistration() public {
         bytes32 id = _open();
         _redeem(id, stranger, 10e6, 1);
         assertEq(srcUsdc.balanceOf(stranger), 6e6);
@@ -410,7 +409,7 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_landsInFeeRouter() public {
         bytes32 id = _open();
         address other = address(0xCAFE);
-        bond.set(other, true, 1000);
+        opReg.set(other, true, 1000);
         _redeem(id, operator, 100e6, 5_000_000);
         _redeem(id, other, 50e6, 2_000_000);
         address[] memory ops = new address[](2);
@@ -420,9 +419,9 @@ contract PaymentPoolSweepTest is Test {
         receiver.receiveSweep(srcMessenger.lastMessage(), hex"01");
 
         uint64 epoch = uint64(block.timestamp / EPOCH);
-        assertEq(dstUsdc.balanceOf(operator), 30e6, "operator rebate on the governance chain");
-        assertEq(dstUsdc.balanceOf(other), 15e6, "other rebate on the governance chain");
-        assertEq(dstUsdc.balanceOf(treasury), 15e6, "treasury remainder");
+        assertEq(dstUsdc.balanceOf(feeRecipient), 60e6, "fee recipient takes the protocol share");
+        assertEq(dstUsdc.balanceOf(operator), 0, "operator paid only on the payment chain");
+        assertEq(dstUsdc.balanceOf(address(router)), 0, "router holds nothing");
         assertEq(router.bytesPerEpoch(operator, epoch), 5_000_000, "operator credit");
         assertEq(router.bytesPerEpoch(other, epoch), 2_000_000, "other credit");
     }
@@ -468,7 +467,7 @@ contract PaymentPoolSweepTest is Test {
         vm.cool(address(transmitter));
         vm.cool(address(router));
         vm.cool(address(receiver));
-        vm.cool(address(bond));
+        vm.cool(address(opReg));
     }
 
     function _sweepGas(address[] memory ops) internal returns (uint256) {

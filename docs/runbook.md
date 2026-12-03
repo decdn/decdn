@@ -148,8 +148,8 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 - A stale `decdn_capacity_bond_registry_last_resync_timestamp_seconds` (with
   `decdn_capacity_bond_registry_resync_failures_total` advancing) means the
   5-minute `getRegisteredNodes` refresh fails. One snapshot feeds both the
-  active-staker set and the `NodeId → operator` bindings, so while it fails:
-  - The cached active-staker set drifts from chain state and mis-admits
+  participating set and the `NodeId → operator` bindings, so while it fails:
+  - The cached participating set drifts from chain state and mis-admits
     DHT `Store`s.
   - New node registrations are missed, so those providers stay unpayable and
     are skipped — the pull path's reachable-provider set may be capped by
@@ -373,7 +373,7 @@ through to origin.
    read of an empty wallet. The balance is read once per reclaim sweep, so
    allow up to an hour after funding.
 2. Send USDC to the operator address. Circle's Sepolia faucet is the testnet
-   source (see [Testnet faucet](#testnet-faucet)); `decdn whoami` prints the
+   source (see [Testnet funds](#testnet-funds)); `decdn whoami` prints the
    address, given the keystore password.
 3. No restart is needed — the next miss opens the pool.
 
@@ -568,10 +568,10 @@ counts; see
    service is bounded by what a deposit funds, which is exactly what this refusal
    is enforcing.
 
-## Active-staker set repair not running
+## Participating set repair not running
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and
-settling normally while the cached active-staker set drifts from chain state,
+settling normally while the cached participating set drifts from chain state,
 gating DHT `Store` admission on stale membership.
 
 **Detect:** `DecdnCapacityBondRegistryResyncFailing` on
@@ -580,7 +580,7 @@ gating DHT `Store` admission on stale membership.
 `decdn_capacity_bond_registry_last_resync_timestamp_seconds` going stale, with
 `capacity-bond registry resync failed; keeping current projections` at `WARN`.
 
-**What it means:** the node reads the active-staker set as one
+**What it means:** the node reads the participating set as one
 `getRegisteredNodes` snapshot every 5 minutes, and again (at most once a
 minute) when a peer presents a `NodeId` the projection does not know. A failed
 read keeps the projection the node already has and bumps the counter. A stale
@@ -623,6 +623,49 @@ restart while the provider fails: the boot read cannot finish either, and the
 daemon exits once its 10-minute boot budget is spent. With a flat counter and a
 healthy provider, save the `panicked at` line from the daemon's log, report it,
 and restart the daemon. The boot read refills the set.
+
+## Deposit low or operator lapsed
+
+**Symptoms:** the node serves paid streams but peers stop storing records with
+it and its vote credit stops. `decdn node health` shows
+`registry_active: false`.
+
+**Detect:** `registry_active: false`, or
+`decdn node deposit fund --dry-run`, which prints the projected deposit
+(`deposit_before_base`), the effective capacity, the live rate (`rate_base`)
+and `participating_since` (`0`: no live run). One epoch burns
+`effective_mbps × rate_base`.
+
+**What it means:** each 7-day epoch, `OperatorRegistry` burns
+`max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
+deposit.
+An operator participates in an epoch only when its deposit paid it. At the
+first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
+earns no vote credit. A lapse is sticky. The operator stays out until it acts,
+also when the rate later falls. Lapsed epochs are not charged, and the rest of
+the deposit stays withdrawable. Payment is not gated: clients that reach the
+node still pay it.
+
+**Remediate:**
+
+1. Top up: `decdn node deposit fund` (26 epochs at the live rate by
+   default; `--epochs N` or `--amount X` to size it, `--for <addr>` to fund
+   another operator from this wallet). A `fund` for a registered operator with
+   no run also starts a new run from the next epoch.
+2. If the deposit already covers an epoch, start the run without new TOKEN
+   with a `rejoin()` call on `OperatorRegistry`.
+3. The node participates again from the next epoch. Tenure, and with it the
+   vote-weight ramp, restarts.
+4. To lower the burn instead, `decdn node declare --mbps <n>`. The new
+   capacity applies from the next epoch. A declaration also takes a cut of
+   `minDeclaredMbps` that governance made after the run began: re-running
+   `declare` with the same figure sends it when the figure is under the run's
+   floor (`floor_cut=true`).
+
+To leave for good, `decdn node deregister`, then
+`decdn node deposit withdraw` (everything by default; `--to <addr>` sends it
+elsewhere). A pause never blocks `fund`, `withdraw`, `rejoin` or
+`deregisterNode`.
 
 ## Origin rescan probes faulting
 
@@ -871,7 +914,8 @@ ignores a row from another deployment.
 Each `redeemMany` pays the operator share on the payment chain at once. The
 pool keeps the protocol share as `pending(operator)` until a sweep sends it
 over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
-`FeeRouter`. The sweep carries the operator's rebate and its vote weight. The
+`FeeRouter`, which pays it to the fee recipient in the same call. The sweep
+carries the operator's vote weight. The
 daemon does not sweep: run it by hand, about once per epoch.
 
 One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
@@ -957,12 +1001,11 @@ cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUN
 ```
 
 - Size `$BYTES` to about one normal epoch of the operator's traffic.
-- Only an operator `CapacityBond` reports as active earns the credit and the
-  rebate.
-- The credit is at most `net × 1 MiB / deliveryFloor`, and the capacity clamp
-  applies. `net` is the part of the deposit that is not rebated; the rebate
-  returns to the operator in the same transaction.
-- At least two active operators must deposit. The share cap sizes each
+- Only an operator that participates in the arrival epoch
+  (`OperatorRegistry.isParticipating`) earns the credit.
+- The credit is at most `amount × 1 MiB / deliveryFloor`, and the capacity
+  clamp applies. The whole amount goes to the fee recipient.
+- At least two participating operators must deposit. The share cap sizes each
   operator's weight from the other operators' bytes, so one depositor alone
   gets no weight.
 - The credit counts after its arrival epoch fully elapses.
@@ -992,41 +1035,17 @@ cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUN
 3. A share still unswept in the old pool stays there. Frequent batched sweeps
    keep that amount small.
 
-## Testnet faucet
+## Testnet funds
 
-**⚠️ Testnet only.** `contracts/testnet/TestnetFaucet.sol` is **not** part of
-the audited production surface
-([#452](https://github.com/decdn/decdn/issues/452)) and **must not be
-deployed to mainnet**. The CI gate in
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`solidity
-build+test` job) fails any PR that references `TestnetFaucet` outside
-`contracts/testnet/` or `contracts/script/TestnetFaucet.s.sol`.
+**TOKEN.** Each testnet or beta operator receives one TOKEN budget, once:
+a 100 Mbps seat for the length of the run at the launch `k`, plus a buffer.
+The TOKEN holder sends it with
+[`DistributeToken.s.sol`](../contracts/script/DistributeToken.s.sol) to the
+list of operators. There are no top-ups on request. An operator funds its
+deposit from the budget with `decdn node deposit fund`.
 
-**What it is.** A per-address TOKEN dispenser. Each address may call
-`claim()` to receive `claimAmount` TOKEN once per `cooldown` seconds.
-Defaults at deploy: `1_000 TOKEN` per `24h`.
-
-**Pre-funding.** The constructor pulls `initialFunding` TOKEN from a
-`treasury` address via `safeTransferFrom`. The treasury must `approve` the
-predicted faucet address before deployment; the
-[deploy script](../contracts/script/TestnetFaucet.s.sol) does this in a
-single broadcast under the treasury sender. Source the funding from the
-initial-holder multisig — there is no other TOKEN source pre-TGE.
-
-**USDC is not in scope.** Circle operates the canonical Sepolia USDC
-faucet: <https://faucet.circle.com>.
-The deCDN faucet only dispenses TOKEN.
-
-**Tuning at runtime.** `GOVERNANCE_ROLE` can adjust `claimAmount` and
-`cooldown` without redeploying. `PAUSER_ROLE` can halt claims via `pause()`
-(`withdraw` is intentionally pause-independent so governance can drain a
-paused faucet without unpausing it).
-
-**Abuse / drain escape hatch.** `withdraw(address to, uint256 amount)` is
-gated by `GOVERNANCE_ROLE` and sweeps any portion of the faucet's balance
-to a chosen destination. Use this to reclaim funds if the faucet is being
-abused (paired with `pause()`) or to retire it at the end of a testnet
-campaign.
+**USDC.** Circle operates the canonical Sepolia USDC faucet:
+<https://faucet.circle.com>.
 
 ## Where to ask for help
 

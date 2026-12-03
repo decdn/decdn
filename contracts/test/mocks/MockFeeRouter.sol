@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import { IFeeRouter } from "../../src/interfaces/IFeeRouter.sol";
+import { IOperatorRegistry } from "../../src/interfaces/IOperatorRegistry.sol";
 
 /// @notice Test-only stand-in for `FeeRouter`. Lets tests inject arbitrary
 ///         per-operator + global per-epoch byte counters and a window
@@ -38,11 +39,11 @@ contract MockFeeRouter is IFeeRouter {
         revert("MockFeeRouter: not implemented");
     }
 
-    function rebateBps() external pure override returns (uint256) {
-        return 0;
+    function operatorRegistry() external pure override returns (IOperatorRegistry) {
+        return IOperatorRegistry(address(0));
     }
 
-    function treasury() external pure override returns (address) {
+    function feeRecipient() external pure override returns (address) {
         return address(0);
     }
 

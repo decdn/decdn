@@ -3,7 +3,8 @@
 //!
 //! Starts where an operator actually starts — a provisioned data dir, a running
 //! daemon, and nothing on chain — and drives the production `decdn setup` CLI
-//! through `approve` → `bond` → `declareMbps` → `registerNode` until the same
+//! through `declareMbps` → `approve` → `fund` → `registerNode`, then into the
+//! next epoch (the first one the operator participates in), until the same
 //! process is selling bytes. Every other journey in this directory begins
 //! already onboarded (`NodeFixture::launch` onboards before the daemon spawns),
 //! so this is the only one that observes the bare state at all.
@@ -11,7 +12,7 @@
 //! # What this covers that nothing else does
 //!
 //! `cli_setup_partial` drives `decdn setup`, but only into a revert, and every
-//! delivery journey starts from an *already-bonded* node. Neither runs the
+//! delivery journey starts from an *already-participating* node. Neither runs the
 //! command to a clean finish, and neither starts from nothing. This does both,
 //! on **one process**: a daemon that is bare when it boots is selling by the
 //! end of the test, with no restart in between.
@@ -36,13 +37,13 @@
 //! vote weight; and a peer choosing an upstream pulls only from a node in the
 //! active set. See ADR 019 §Phase 4.
 //!
-//! # A correction to the issue text
+//! # Registration and participation are separate
 //!
-//! #1030 lists "under-bonded `bond()` reverts" as a negative. `bond()` has no
-//! floor at all — `CapacityBond.bond` guards only `ZeroAmount`, so bonding one
-//! wei below `minBond` **succeeds**. The floor is enforced downstream, at
-//! `registerNode`, and the forge suite pins its `BondBelowMinimum` revert
-//! (`CapacityBond.t.sol`).
+//! `registerNode` needs no deposit: an origin registers and never funds one. A
+//! registered operator whose deposit covers one epoch at the current rate joins
+//! from the next epoch, so the journey warps the chain one epoch boundary
+//! forward after `setup` and only then expects the daemon to see itself in the
+//! active set.
 //!
 //! Gated behind the `anvil-e2e` feature. Requires `anvil` + `forge` on `PATH`
 //! and BOTH binaries built:
@@ -87,12 +88,12 @@ const MIB: usize = 1024 * 1024;
 /// launch + forge deploy dominate the runtime.
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 
-/// Capacity tier `setup` declares. Inside the deployed
-/// `[minCapacityMbps, maxCapacityMbps]` band of `[10, 200_000]`. Low enough
-/// that `max(minBond, bondRequired(mbps))` resolves to `minBond` — this journey
-/// is about the sequence, not the bond curve, and `g_node_06_unbond` already
-/// covers the curve's crossover.
+/// Capacity `setup` declares: the deployed `minDeclaredMbps` floor, so the
+/// effective capacity a join pays for equals the declaration.
 const TARGET_MBPS: u64 = 100;
+
+/// Epochs of burn `decdn setup` funds by default.
+const SETUP_DEPOSIT_EPOCHS: u64 = 26;
 
 /// USDC the operator holds for the buyer-USDC pre-flight step: below the
 /// 10 USDC default working deposit, and not zero, so the asserted balance and
@@ -162,13 +163,18 @@ async fn run_journey() -> anyhow::Result<()> {
     // ---- 2. Run the real `decdn setup` against the LIVE daemon.
     //
     // `launch_bare` funds gas but not TOKEN, so the funding pre-flight has a
-    // genuine step to clear. Fund exactly the curve target and no more, so an
-    // over-bond cannot mask a wrong target computation.
-    let target_bond = chain
-        .min_bond()
-        .await?
-        .max(chain.bond_required(TARGET_MBPS).await?);
-    chain.transfer_token(operator, target_bond).await?;
+    // genuine step to clear. Fund exactly the default deposit (26 epochs at
+    // the effective capacity and the live rate) and no more, so an
+    // over-deposit cannot mask a wrong target computation.
+    assert_eq!(
+        chain.effective_mbps(operator).await?,
+        U256::from(TARGET_MBPS),
+        "a join at the floor pays for the declared capacity"
+    );
+    let target_deposit = chain
+        .deposit_for_epochs(operator, SETUP_DEPOSIT_EPOCHS)
+        .await?;
+    chain.transfer_token(operator, target_deposit).await?;
 
     // ---- 2a. The buyer-USDC pre-flight row (#2676). The fixture has an
     // origin and pins pull-through off, so a dry run against a copy of its
@@ -257,10 +263,14 @@ async fn run_journey() -> anyhow::Result<()> {
         Some(&serde_json::Value::Null),
         "the fixture's pull-through is off, so buyer_usdc is present and null: {summary}"
     );
-    for tx in ["approve_tx", "bond_tx", "declare_tx"] {
+    for (phase, tx) in [
+        ("declare", "declare_tx"),
+        ("deposit", "approve_tx"),
+        ("deposit", "fund_tx"),
+    ] {
         assert!(
-            summary["bond"].get(tx).is_some_and(|v| !v.is_null()),
-            "the bond phase must report a real `{tx}`: {summary}"
+            summary[phase].get(tx).is_some_and(|v| !v.is_null()),
+            "the {phase} phase must report a real `{tx}`: {summary}"
         );
     }
     assert_eq!(
@@ -288,20 +298,47 @@ async fn run_journey() -> anyhow::Result<()> {
     );
     assert_eq!(
         summary["readiness"]
-            .get("registry_active")
+            .get("registered")
             .and_then(serde_json::Value::as_bool),
         Some(true),
-        "setup's own read-back must see the operator active: {summary}"
+        "setup's own read-back must see the operator registered: {summary}"
+    );
+    assert_eq!(
+        summary["readiness"]
+            .get("participating")
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "the operator joins from the next epoch, so setup's read-back sees it \
+         registered but not yet participating: {summary}"
     );
 
     // ---- 4. Cross-check on chain, independently of what the CLI reported.
-    assert!(chain.is_active(operator).await?, "bonded + registered");
+    // Registered with the whole deposit, joining from the next epoch.
+    assert!(chain.is_registered(operator).await?, "registered");
+    assert!(
+        !chain.is_active(operator).await?,
+        "a join takes effect at the next epoch, not the current one"
+    );
+    let epoch = chain.current_epoch().await?;
+    assert!(
+        chain.is_participating(operator, epoch + 1).await?,
+        "the deposit covers the next epoch, so the operator participates in it"
+    );
     assert_eq!(chain.declared_mbps(operator).await?, TARGET_MBPS);
-    assert_eq!(chain.active_bond(operator).await?, target_bond);
+    assert_eq!(chain.projected_deposit(operator).await?, target_deposit);
     assert_eq!(
         chain.node_id_of(operator).await?,
         B256::from_slice(live_node_id.as_bytes()),
         "the on-chain binding must name the daemon's live key"
+    );
+    chain.warp_to_next_epoch().await?;
+    assert!(
+        chain.is_active(operator).await?,
+        "deposit + registered, one epoch on"
+    );
+    assert!(
+        chain.projected_deposit(operator).await? < target_deposit,
+        "the first participating epoch is charged"
     );
 
     // ---- 5. The load-bearing assertion. No restart anywhere in this test: the
@@ -334,8 +371,8 @@ async fn run_journey() -> anyhow::Result<()> {
     // that a servable node answers a discovery open with a real rate.
     //
     // A node serves its own backend's content only while it holds an origin
-    // seat to attest it with (ADR 022 § Origin Attestation). Seating needs an
-    // active bond, so a vetted publisher seats the operator now. The daemon
+    // seat to attest it with (ADR 022 § Origin Attestation). Seating needs a
+    // registration, so a vetted publisher seats the operator now. The daemon
     // reads the seat on its next snapshot: an open it cannot yet attest pulls
     // that re-read forward, at most once a minute.
     let publisher = PrivateKeySigner::random();
@@ -371,7 +408,7 @@ async fn run_journey() -> anyhow::Result<()> {
     assert_eq!(
         status.operator_address.as_deref(),
         Some(expected_operator.as_str()),
-        "status must report the operator address the node bonded and registered under: {status:?}"
+        "status must report the operator address the node registered under: {status:?}"
     );
 
     // ---- 7. Phase 4: a paid fetch delivers.
@@ -445,10 +482,9 @@ async fn run_journey() -> anyhow::Result<()> {
 /// node to its operator through the binding — so the victim's signed responses
 /// would be attributed to the impostor.
 ///
-/// The impostor is bonded to `minBond` FIRST, deliberately.
-/// `_checkRegistrationPreconditions` runs before `_checkBindingOneToOne`, so an
-/// unfunded impostor reverts on the bond floor and never reaches the guard this
-/// test is about — it would pass for entirely the wrong reason. For the same
+/// The impostor holds a full deposit, so the only thing between it and a
+/// registration is the binding rule: the test cannot pass because of some other
+/// guard. For the same
 /// reason both signatures are genuine (`register_node_raw` signs the EIP-712
 /// binding with the impostor's own eth key and the ed25519 proof with the
 /// victim's node key, which a test can do and a real attacker cannot): this must
@@ -484,12 +520,13 @@ async fn run_reregistration() -> anyhow::Result<()> {
         "the victim owns the id before the attempt"
     );
 
-    // The impostor: separately bonded to minBond so it clears every
-    // precondition and reaches the binding guard.
+    // The impostor: separately funded so it clears every precondition and
+    // reaches the binding guard.
     let impostor = PrivateKeySigner::random();
-    chain
-        .fund_and_bond(&impostor, chain.min_bond().await?)
+    let impostor_deposit = chain
+        .deposit_for_epochs(impostor.address(), decdn_e2e::chain::ONBOARD_DEPOSIT_EPOCHS)
         .await?;
+    chain.fund_deposit(&impostor, impostor_deposit).await?;
 
     let err = chain
         .register_node_raw(

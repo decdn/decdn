@@ -14,7 +14,7 @@ path = "src/main.rs"
 ed25519-dalek = "=3.0.0"
 curve25519-dalek = "=5.0.0"
 hex = "=0.4.3"
-# keccak256 for the CapacityBond.registerNode digest (section 4). Pinned to the
+# keccak256 for the OperatorRegistry.registerNode digest (section 4). Pinned to the
 # version already in the deCDN workspace Cargo.lock so the offline build resolves
 # from the fetched registry cache.
 sha3 = "=0.10.8"

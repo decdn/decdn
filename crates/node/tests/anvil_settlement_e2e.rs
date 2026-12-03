@@ -136,6 +136,12 @@ const TOPUP_MICRO_USDC: u64 = 2_000_000; // 2 USDC added via topUp in the buyer 
 // Warp past any governable pool grace window so `reclaim` is permitted on-chain
 // in the buyer-path reclaim assertion.
 const GRACE_WINDOW_WARP_SECS: u64 = 60 * 24 * 60 * 60;
+/// `OperatorRegistry` epoch length: the registry epoch is
+/// `block.timestamp / EPOCH_LENGTH_SECS`.
+const EPOCH_LENGTH_SECS: u64 = 7 * 24 * 60 * 60;
+/// Epochs of burn the node operator deposits: a year, well past the
+/// `GRACE_WINDOW_WARP_SECS` warp, so the operator never lapses mid-test.
+const OPERATOR_DEPOSIT_EPOCHS: u64 = 52;
 
 // Wall-clock bounds on the `forge` subprocesses (issue #785). `forge build`
 // compiles the contract set cold; the deploy normally finishes in ~1–5s but
@@ -407,7 +413,9 @@ alloy::sol! {
 
     #[sol(rpc)]
     contract CapacityBondWrite {
-        function bond(uint256 amount) external;
+        function fund(address operator, uint256 amount) external;
+        function effectiveMbps(address operator) external view returns (uint256);
+        function currentRate() external view returns (uint256);
         function currentTermsHash() external view returns (bytes32);
         function registerNode(
             bytes32 nodeId,
@@ -603,15 +611,22 @@ async fn run_e2e() -> anyhow::Result<()> {
     let pool_client = PaymentPool::new(payment_pool, client_provider.clone());
     let pool_read = PaymentPool::new(payment_pool, node_provider.clone());
 
-    // ---- 4. Activate the node operator: bond + registerNode → isActive.
-    let min_bond: U256 = "50000000000000000000000".parse()?; // 50_000e18 (deploy default)
+    // ---- 4. Activate the node operator: deposit + registerNode, then the
+    // next epoch → isActive.
+    let deposit = U256::from(OPERATOR_DEPOSIT_EPOCHS)
+        * bond.effectiveMbps(node_addr).call().await?
+        * bond.currentRate().call().await?;
     token_erc20
-        .approve(capacity_bond, min_bond)
+        .approve(capacity_bond, deposit)
         .send()
         .await?
         .get_receipt()
         .await?;
-    bond.bond(min_bond).send().await?.get_receipt().await?;
+    bond.fund(node_addr, deposit)
+        .send()
+        .await?
+        .get_receipt()
+        .await?;
 
     // `termsHash` is read from the deployed contract so registration matches
     // whatever genesis terms the deploy script committed (ADR 019 § Terms
@@ -642,9 +657,22 @@ async fn run_e2e() -> anyhow::Result<()> {
     .await?
     .get_receipt()
     .await?;
+    // The operator participates from the epoch after it registers with a
+    // deposit: warp to just past the next epoch boundary.
+    let head = admin
+        .get_block(alloy::eips::BlockId::latest())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no latest block"))?
+        .header
+        .timestamp;
+    let next_epoch_start = (head / EPOCH_LENGTH_SECS + 1) * EPOCH_LENGTH_SECS;
+    let _: serde_json::Value = admin
+        .raw_request("evm_increaseTime".into(), (next_epoch_start + 5 - head,))
+        .await?;
+    let _: serde_json::Value = admin.raw_request("evm_mine".into(), ()).await?;
     anyhow::ensure!(
         bond.isActive(node_addr).call().await?,
-        "node operator must be active after stake + registerNode"
+        "node operator must participate in the epoch after deposit + registerNode"
     );
 
     // ---- 5. Bring up the seller settlement service in-process.
@@ -1578,8 +1606,10 @@ async fn run_deploy_script(
             // with none can vet no publisher and is a governance deadlock). This
             // suite exercises settlement, not vetting; the deployer plays the role.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
+            // The burn share: 1 TOKEN per Mbps per epoch at the 1B supply.
+            .env("LAUNCH_K", "1000000000")
             // ADR 019 § Terms Acceptance — DeployProtocol.s.sol requires a
-            // non-zero genesis terms hash (CapacityBond rejects the zero
+            // non-zero genesis terms hash (OperatorRegistry rejects the zero
             // sentinel). The registration path reads it back from the contract.
             .env(
                 "CURRENT_TERMS_HASH",
@@ -1631,8 +1661,8 @@ async fn run_deploy_script(
     anyhow::bail!("DEPLOY_ATTEMPTS must be >= 1 (was {DEPLOY_ATTEMPTS})")
 }
 
-/// Read `(CapacityBond, Token)` from the governance deploy manifest.
+/// Read `(OperatorRegistry, Token)` from the governance deploy manifest.
 fn read_manifest(path: &Path) -> anyhow::Result<(Address, Address)> {
     let get = |k: &str| anvil_deploy::manifest_contract(path, k);
-    Ok((get("CapacityBond")?, get("Token")?))
+    Ok((get("OperatorRegistry")?, get("Token")?))
 }

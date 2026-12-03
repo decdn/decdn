@@ -766,7 +766,7 @@ fn failover_order_no_qualifying_proxy_is_holders_only() {
     assert_eq!(ids, vec![node_key(10)]);
 }
 
-/// With no holder, the failover order is the reachable bonded non-holders,
+/// With no holder, the failover order is the reachable participating non-holders,
 /// nearest RTT first, as pull-through serve targets (#1911): a cold blob is
 /// origin-only with zero cache holders, so an empty holder set is the normal
 /// first-fetch state, not a terminal error. The fallback is independent of
