@@ -331,6 +331,9 @@ const SEAT: Keys<SeatView> = {
   participation: true,
   participating: true,
   lapsed: true,
+  origin: true,
+  backed_namespaces: true,
+  seated_namespaces: true,
   participating_since: true,
   deposit_base: true,
   rate_base: true,
@@ -345,6 +348,7 @@ const PARTICIPATION: Record<Participation, true> = {
   unregistered: true,
   participating: true,
   joining: true,
+  origin: true,
   lapsed: true,
 };
 const PERIOD: Keys<EarningsPeriod> = {

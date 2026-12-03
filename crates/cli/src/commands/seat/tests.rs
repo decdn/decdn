@@ -19,7 +19,88 @@ fn seat() -> Seat {
         effective_mbps: U256::from(100u64),
         declared_mbps: U256::from(80u64),
         floor_mbps: U256::from(100u64),
+        origin: OriginNamespaces::default(),
     }
+}
+
+/// `backed` and `seated` as origin facts.
+fn origin(backed: &[u64], seated: &[u64]) -> OriginNamespaces {
+    OriginNamespaces {
+        backed: backed.to_vec(),
+        seated: seated.to_vec(),
+    }
+}
+
+/// Every combination of the three facts (backed, seated, participating) for
+/// a registered operator, with the state each one reads as.
+#[test]
+fn the_three_facts_decide_the_state() {
+    let cases = [
+        // (backed, seated, participating, state)
+        (false, false, false, Participation::Lapsed),
+        (false, false, true, Participation::Participating),
+        (false, true, false, Participation::Origin),
+        (false, true, true, Participation::Participating),
+        (true, false, false, Participation::Origin),
+        (true, false, true, Participation::Participating),
+        (true, true, false, Participation::Origin),
+        (true, true, true, Participation::Participating),
+    ];
+    for (backed, seated, participating, want) in cases {
+        let s = Seat {
+            participating,
+            participating_since: if participating { 2_900 } else { 0 },
+            origin: origin(
+                if backed { &[7] } else { &[] },
+                if seated { &[7] } else { &[] },
+            ),
+            ..seat()
+        };
+        let label = format!("backed={backed} seated={seated} participating={participating}");
+        assert_eq!(s.participation(), want, "{label}");
+        let view = s.view();
+        assert_eq!(view.origin, backed || seated, "{label}");
+        assert_eq!(view.lapsed, want == Participation::Lapsed, "{label}");
+        let mismatch = !s.origin.unseated().is_empty() || !s.origin.unbacked().is_empty();
+        assert_eq!(mismatch, backed != seated, "{label}");
+    }
+}
+
+#[test]
+fn an_origin_with_no_run_is_never_low_on_deposit() {
+    let s = Seat {
+        participating: false,
+        participating_since: 0,
+        deposit: U256::ZERO,
+        origin: origin(&[7], &[7]),
+        ..seat()
+    };
+    assert_eq!(s.participation(), Participation::Origin);
+    assert!(!s.low_deposit());
+}
+
+#[test]
+fn the_mismatch_lists_name_each_side() {
+    let o = origin(&[1, 2, 5], &[2, 5, 9]);
+    assert_eq!(o.unseated(), vec![1]);
+    assert_eq!(o.unbacked(), vec![9]);
+    assert!(origin(&[3], &[3]).unseated().is_empty());
+    assert_eq!(format_namespaces(&[1, 3]), "1,3");
+    assert_eq!(format_namespaces(&[]), "none");
+}
+
+#[test]
+fn backed_namespaces_come_from_every_origin_entry() {
+    let file: FileConfig = toml::from_str(
+        "[[cache.origins]]\nkind = \"fs\"\npath = \"/a\"\nnamespaces = [5, 2]\n\
+         [[cache.origins]]\nkind = \"http\"\nurl = \"https://o.example\"\nnamespaces = [2, 9]\n",
+    )
+    .unwrap();
+    assert_eq!(backed_in_file(&file), vec![2, 5, 9]);
+    let single: FileConfig =
+        toml::from_str("[cache.origin]\nkind = \"fs\"\npath = \"/a\"\nnamespaces = [4]\n").unwrap();
+    assert_eq!(backed_in_file(&single), vec![4]);
+    assert!(backed_in_file(&FileConfig::default()).is_empty());
 }
 
 #[test]
@@ -38,9 +119,18 @@ fn participation_follows_the_registry_reads() {
     assert_eq!(lapsed.participation(), Participation::Lapsed);
     let unregistered = Seat {
         registered: false,
-        ..lapsed
+        ..lapsed.clone()
     };
     assert_eq!(unregistered.participation(), Participation::Unregistered);
+    let unregistered_backed = Seat {
+        registered: false,
+        origin: origin(&[7], &[]),
+        ..lapsed
+    };
+    assert_eq!(
+        unregistered_backed.participation(),
+        Participation::Unregistered
+    );
 }
 
 #[test]
@@ -51,7 +141,7 @@ fn burn_and_epochs_left_come_from_the_rate_and_the_capacity() {
     assert!(s.covers_one_epoch());
     let short = Seat {
         deposit: base(99 * TOKEN),
-        ..s
+        ..s.clone()
     };
     assert_eq!(short.epochs_left(), Some(0));
     assert!(!short.covers_one_epoch());
@@ -99,6 +189,24 @@ fn the_view_carries_every_field() {
     assert_eq!(v["effective_mbps"], 100);
     assert_eq!(v["declared_mbps"], 80);
     assert_eq!(v["floor_mbps"], 100);
+    assert_eq!(v["origin"], false);
+    assert_eq!(v["backed_namespaces"], serde_json::json!([]));
+    assert_eq!(v["seated_namespaces"], serde_json::json!([]));
+    let origin = serde_json::to_value(
+        Seat {
+            participating: false,
+            participating_since: 0,
+            origin: origin(&[3], &[3, 4]),
+            ..seat()
+        }
+        .view(),
+    )
+    .unwrap();
+    assert_eq!(origin["participation"], "origin");
+    assert_eq!(origin["origin"], true);
+    assert_eq!(origin["lapsed"], false);
+    assert_eq!(origin["backed_namespaces"], serde_json::json!([3]));
+    assert_eq!(origin["seated_namespaces"], serde_json::json!([3, 4]));
     let lapsed = serde_json::to_value(
         Seat {
             participating: false,
@@ -161,6 +269,21 @@ fn the_seat_line_names_participation_and_the_burn() {
         ..seat()
     }));
     assert!(free.contains(" epochs_left=unbounded "), "{free}");
+    assert!(!line.contains("namespaces="), "{line}");
+    let origin = seat_line(&Ok(Seat {
+        participating: false,
+        participating_since: 0,
+        origin: origin(&[3], &[3, 4]),
+        ..seat()
+    }));
+    assert!(
+        origin.starts_with("seat=origin since_epoch=none "),
+        "{origin}"
+    );
+    assert!(
+        origin.ends_with(" backed_namespaces=3 seated_namespaces=3,4"),
+        "{origin}"
+    );
 }
 
 #[test]
@@ -182,6 +305,19 @@ fn the_chain_target_comes_from_the_config() {
     let target = ChainTarget::from_config(&file).unwrap();
     assert_eq!(target.rpc_url, "http://127.0.0.1:8545");
     assert_eq!(target.registry, Address::repeat_byte(0x01));
+    assert_eq!(target.origin_assignment, None);
+    assert!(target.backed.is_empty());
+
+    let origin: FileConfig = toml::from_str(
+        "[blockchain]\nrpc_url = \"http://127.0.0.1:8545\"\n\
+         operator_registry_address = \"0x0101010101010101010101010101010101010101\"\n\
+         origin_assignment_address = \"0x0202020202020202020202020202020202020202\"\n\
+         [cache.origin]\nkind = \"fs\"\npath = \"/a\"\nnamespaces = [6]\n",
+    )
+    .unwrap();
+    let target = ChainTarget::from_config(&origin).unwrap();
+    assert_eq!(target.origin_assignment, Some(Address::repeat_byte(0x02)));
+    assert_eq!(target.backed, vec![6]);
 
     let no_rpc: FileConfig = toml::from_str(
         "[blockchain]\noperator_registry_address = \"0x0101010101010101010101010101010101010101\"\n",

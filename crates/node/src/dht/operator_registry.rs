@@ -559,9 +559,15 @@ impl<R: RegistryChainReads> RegistrySync<R> {
                 return;
             }
         };
-        let epochs = reading.epochs_covered();
-        self.metrics.operator_deposit_epochs_remaining(epochs);
         let origin = own.seats.holds_seat(&own.address);
+        // Participation is optional for an origin. With no run it pays no
+        // burn, so no epoch drains its deposit.
+        let epochs = if origin && !participating && since == 0 {
+            None
+        } else {
+            reading.epochs_covered()
+        };
+        self.metrics.operator_deposit_epochs_remaining(epochs);
         match deposit_alert(participating, since, epochs, own.warn_epochs, origin) {
             DepositAlert::None => {}
             DepositAlert::Low { epochs } => warn!(

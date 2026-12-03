@@ -228,6 +228,7 @@ fn seat() -> SeatView {
         effective_mbps: U256::from(100u64),
         declared_mbps: U256::from(100u64),
         floor_mbps: U256::from(50u64),
+        origin: super::super::super::seat::OriginNamespaces::default(),
     }
     .view()
 }

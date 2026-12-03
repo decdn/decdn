@@ -1,8 +1,15 @@
 //! Operator group: the operator's seat in the registry (ADR 042). A
 //! registered operator participates while its TOKEN deposit covers the
-//! current epoch's burn. The group fails an unregistered operator and a
-//! lapsed one, and warns when the deposit lasts fewer than
-//! [`LOW_DEPOSIT_EPOCHS`] epochs. Read-only.
+//! current epoch's burn. Participation is optional for an origin: an
+//! operator backed or seated in a namespace passes with no run. The group
+//! fails an unregistered operator and a lapsed one, and warns when the
+//! deposit of a running seat lasts fewer than [`LOW_DEPOSIT_EPOCHS`] epochs.
+//! Read-only.
+//!
+//! The group also owns the origin mismatch findings, since it reads the
+//! seats: a namespace the config backs that does not seat the operator, and
+//! a namespace that seats the operator with no backend. The Origins group
+//! checks only that each configured backend is reachable.
 //!
 //! The operator is `--address`, else the one the running daemon reports.
 
@@ -13,7 +20,8 @@ use decdn_common::config::ResolvedConfig;
 
 use super::{Finding, Report, Severity};
 use crate::commands::seat::{
-    ChainTarget, LOW_DEPOSIT_EPOCHS, Participation, Seat, format_token, one_line,
+    ChainTarget, LOW_DEPOSIT_EPOCHS, Participation, Seat, backed_in_resolved, format_namespaces,
+    format_token, one_line,
 };
 
 /// The finding for `seat`.
@@ -23,12 +31,14 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
         .map_or_else(|| "unbounded".to_owned(), |n| n.to_string());
     let detail = Some(format!(
         "operator={:#x} participation={} deposit_token={} epochs_left={left} \
-         burn_per_epoch_token={} effective_mbps={}",
+         burn_per_epoch_token={} effective_mbps={} backed_namespaces={} seated_namespaces={}",
         seat.operator,
         seat.participation().label(),
         format_token(seat.deposit),
         format_token(seat.burn_per_epoch()),
         seat.effective_mbps,
+        format_namespaces(&seat.origin.backed),
+        format_namespaces(&seat.origin.seated),
     ));
     let (severity, title, remediation) = match seat.participation() {
         Participation::Unregistered => (
@@ -66,6 +76,13 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
             "operator joins at the next epoch".to_owned(),
             None,
         ),
+        Participation::Origin => (
+            Severity::Pass,
+            "operator is an origin and does not participate (participation is optional for an \
+             origin)"
+                .to_owned(),
+            None,
+        ),
     };
     Finding {
         group: "Operator",
@@ -77,8 +94,61 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
     }
 }
 
+/// The findings for namespaces the config backs and the chain does not seat,
+/// and the reverse; none when the two name the same namespaces.
+/// `assignment_configured` is whether the config names the origin
+/// assignment contract: without it the node sees no seat at all.
+pub(crate) fn classify_origin_mismatch(seat: &Seat, assignment_configured: bool) -> Vec<Finding> {
+    let operator = format!("{:#x}", seat.operator);
+    let mut findings = Vec::new();
+    let unseated = seat.origin.unseated();
+    if !unseated.is_empty() {
+        let list = format_namespaces(&unseated);
+        let remediation = if assignment_configured {
+            format!(
+                "have each namespace's publisher seat the operator (`decdn publish assign <ns> \
+                 {operator}`), or drop namespaces {list} from the origin's `namespaces` in the \
+                 config"
+            )
+        } else {
+            "set blockchain.origin_assignment_address so the node can see its seats".to_owned()
+        };
+        findings.push(Finding {
+            group: "Operator",
+            id: "operator.origin_unseated",
+            severity: Severity::Warn,
+            title: format!(
+                "origin backend for namespaces {list}, which do not seat this operator: no peer \
+                 accepts its attestations there"
+            ),
+            detail: Some(format!("operator={operator} unseated_namespaces={list}")),
+            remediation: Some(remediation),
+        });
+    }
+    let unbacked = seat.origin.unbacked();
+    if !unbacked.is_empty() {
+        let list = format_namespaces(&unbacked);
+        findings.push(Finding {
+            group: "Operator",
+            id: "operator.origin_unbacked",
+            severity: Severity::Fail,
+            title: format!(
+                "operator is seated in namespaces {list} with no origin backend: peers route \
+                 there to an origin that cannot serve"
+            ),
+            detail: Some(format!("operator={operator} unbacked_namespaces={list}")),
+            remediation: Some(format!(
+                "add namespaces {list} to an origin entry's `namespaces` in `[cache.origin]` or \
+                 `[[cache.origins]]`, or have each namespace's publisher unseat the operator \
+                 (`decdn publish revoke <ns> {operator}`)"
+            )),
+        });
+    }
+    findings
+}
+
 /// Read the seat of `operator` (or say why there is none) and push its
-/// finding. An unreadable seat warns: the chain group reports the RPC.
+/// findings. An unreadable seat warns: the chain group reports the RPC.
 pub(crate) async fn check_seat(
     report: &mut Report,
     cfg: &ResolvedConfig,
@@ -107,13 +177,31 @@ pub(crate) async fn check_seat(
                 &cfg.blockchain.operator_registry_address,
                 "operator_registry_address",
             )?,
+            origin_assignment: cfg
+                .blockchain
+                .origin_assignment_address
+                .as_deref()
+                .map(|raw| {
+                    crate::commands::chain_ctx::parse_nonzero_address(
+                        raw,
+                        "origin_assignment_address",
+                    )
+                })
+                .transpose()?,
+            backed: backed_in_resolved(cfg),
         };
         target
             .read(operator, Duration::from_millis(timeout_ms))
             .await
     };
     match read.await {
-        Ok(seat) => report.push(classify_seat(&seat)),
+        Ok(seat) => {
+            report.push(classify_seat(&seat));
+            let configured = cfg.blockchain.origin_assignment_address.is_some();
+            for finding in classify_origin_mismatch(&seat, configured) {
+                report.push(finding);
+            }
+        }
         Err(e) => report.push(Finding {
             group: "Operator",
             id: "operator.seat",

@@ -7,15 +7,26 @@
 //! `projectedDeposit / burn` more epochs. An epoch is seven days, so the `7d`
 //! USDC earnings figure beside the seat spans one epoch: the two together say
 //! whether the seat pays.
+//!
+//! Participation is optional for an origin. The seat therefore carries two
+//! more facts beside the registry reads: the namespaces the node config gives
+//! an origin backend for (backed), and the namespaces whose
+//! `OriginAssignment` set holds the operator (seated). A registered operator
+//! with no run that is backed or seated somewhere is an origin, not a lapsed
+//! operator.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use alloy::eips::BlockId;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
-use decdn_common::config::FileConfig;
+use decdn_common::config::types::OriginConfig;
+use decdn_common::config::{FileConfig, ResolvedConfig};
 use decdn_incentive::operator_registry::OperatorRegistry;
+use decdn_incentive::origin_assignment::OriginAssignment;
 use serde::Serialize;
 
 use crate::commands::chain_ctx;
@@ -34,8 +45,12 @@ pub(crate) enum Participation {
     Participating,
     /// The operator's run starts at the next epoch.
     Joining,
-    /// The operator is registered and holds no run: its deposit fell short of
-    /// an epoch's burn, or never covered one.
+    /// The operator is registered, holds no run, and is an origin: backed or
+    /// seated in at least one namespace. Participation is optional for an
+    /// origin, so this state needs no deposit.
+    Origin,
+    /// The operator is registered, holds no run, and is no origin: its
+    /// deposit fell short of an epoch's burn, or never covered one.
     Lapsed,
 }
 
@@ -46,13 +61,103 @@ impl Participation {
             Self::Unregistered => "unregistered",
             Self::Participating => "participating",
             Self::Joining => "joining",
+            Self::Origin => "origin",
             Self::Lapsed => "lapsed",
         }
     }
 }
 
-/// The registry's view of one operator's seat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The namespaces an operator is an origin for, from two independent
+/// sources. Both lists are ascending, with no repeats and no `0`. They name
+/// the same namespaces on a well-configured origin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OriginNamespaces {
+    /// The namespaces the node config gives an origin backend for.
+    pub(crate) backed: Vec<u64>,
+    /// The namespaces whose `OriginAssignment.getOrigins` set holds the
+    /// operator.
+    pub(crate) seated: Vec<u64>,
+}
+
+impl OriginNamespaces {
+    /// The operator is backed or seated in at least one namespace.
+    pub(crate) const fn is_origin(&self) -> bool {
+        !self.backed.is_empty() || !self.seated.is_empty()
+    }
+
+    /// Backed namespaces that do not seat the operator: the node holds a
+    /// backend there that no peer accepts attestations from.
+    pub(crate) fn unseated(&self) -> Vec<u64> {
+        difference(&self.backed, &self.seated)
+    }
+
+    /// Seated namespaces with no backend: peers route there to an origin that
+    /// cannot serve.
+    pub(crate) fn unbacked(&self) -> Vec<u64> {
+        difference(&self.seated, &self.backed)
+    }
+}
+
+/// The ids in `a` and not in `b`, in `a`'s order.
+fn difference(a: &[u64], b: &[u64]) -> Vec<u64> {
+    a.iter().copied().filter(|ns| !b.contains(ns)).collect()
+}
+
+/// `namespaces` as `1,3,7`, or `none` when empty.
+pub(crate) fn format_namespaces(namespaces: &[u64]) -> String {
+    if namespaces.is_empty() {
+        return "none".to_owned();
+    }
+    namespaces
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The namespaces `file` gives an origin backend for: every `namespaces`
+/// entry of `[cache.origin]` and `[[cache.origins]]`, ascending.
+pub(crate) fn backed_in_file(file: &FileConfig) -> Vec<u64> {
+    let Some(cache) = file.cache.as_ref() else {
+        return Vec::new();
+    };
+    let namespaces = cache
+        .origin
+        .iter()
+        .chain(cache.origins.iter().flatten())
+        .flat_map(|origin| match origin {
+            OriginConfig::Http { namespaces, .. } | OriginConfig::Fs { namespaces, .. } => {
+                namespaces.as_slice()
+            }
+            OriginConfig::S3(s3) => s3.namespaces.as_slice(),
+        });
+    ascending(namespaces.copied())
+}
+
+/// The namespaces the resolved config gives an origin backend for,
+/// ascending.
+pub(crate) fn backed_in_resolved(cfg: &ResolvedConfig) -> Vec<u64> {
+    // The resolver reads each id from a `u64`, so none saturates.
+    ascending(
+        cfg.cache
+            .origins
+            .iter()
+            .flat_map(|origin| origin.namespaces.iter())
+            .map(U256::saturating_to::<u64>),
+    )
+}
+
+/// `ids` ascending, with repeats and `0` removed.
+fn ascending(ids: impl Iterator<Item = u64>) -> Vec<u64> {
+    ids.filter(|ns| *ns != 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The registry's view of one operator's seat, with the origin facts that
+/// decide what a missing run means.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Seat {
     /// The operator.
     pub(crate) operator: Address,
@@ -75,6 +180,8 @@ pub(crate) struct Seat {
     /// The floor of the current run (`floorMbps`), or the floor a join takes
     /// (`minDeclaredMbps`) with no run.
     pub(crate) floor_mbps: U256,
+    /// The namespaces the operator is an origin for.
+    pub(crate) origin: OriginNamespaces,
 }
 
 impl Seat {
@@ -86,6 +193,8 @@ impl Seat {
             Participation::Participating
         } else if self.participating_since != 0 {
             Participation::Joining
+        } else if self.origin.is_origin() {
+            Participation::Origin
         } else {
             Participation::Lapsed
         }
@@ -130,6 +239,9 @@ impl Seat {
             participation,
             participating: self.participating,
             lapsed: participation == Participation::Lapsed,
+            origin: self.origin.is_origin(),
+            backed_namespaces: self.origin.backed.clone(),
+            seated_namespaces: self.origin.seated.clone(),
             participating_since: (self.participating_since != 0)
                 .then_some(self.participating_since),
             deposit_base: self.deposit.to_string(),
@@ -161,8 +273,15 @@ pub(crate) struct SeatView {
     pub(crate) participation: Participation,
     /// The operator participates in the current epoch.
     pub(crate) participating: bool,
-    /// The operator is registered and holds no run.
+    /// The operator is registered, holds no run, and is no origin.
     pub(crate) lapsed: bool,
+    /// The operator is backed or seated in at least one namespace, whether or
+    /// not it also participates.
+    pub(crate) origin: bool,
+    /// The namespaces the node config gives an origin backend for, ascending.
+    pub(crate) backed_namespaces: Vec<u64>,
+    /// The namespaces that seat the operator on-chain, ascending.
+    pub(crate) seated_namespaces: Vec<u64>,
     /// The first epoch of the current run; `None` with no run.
     pub(crate) participating_since: Option<u64>,
     /// The projected deposit, in base units.
@@ -183,7 +302,8 @@ pub(crate) struct SeatView {
     pub(crate) floor_mbps: u64,
 }
 
-/// Read `operator`'s [`Seat`] from `registry`.
+/// Read `operator`'s [`Seat`] from `registry`, with no origin facts:
+/// [`ChainTarget::read`] adds them.
 ///
 /// # Errors
 ///
@@ -219,17 +339,90 @@ pub(crate) async fn read<P: Provider>(
         effective_mbps: effective,
         declared_mbps: declared,
         floor_mbps: floor,
+        origin: OriginNamespaces::default(),
     })
 }
 
-/// The governance chain a read-only seat read goes to: the config file's
-/// `blockchain.rpc_url` and `blockchain.operator_registry_address`.
+/// Namespaces read per `assignedNamespaces` page.
+const SEAT_PAGE: u64 = 256;
+
+/// The namespaces whose `OriginAssignment` set holds `operator`, ascending.
+/// Every page and every `getOrigins` reads at one block, since a seat change
+/// reorders the namespace list.
+///
+/// # Errors
+///
+/// Any read fails, or a page ends the list below the count.
+pub(crate) async fn read_seated<P: Provider>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    operator: Address,
+) -> anyhow::Result<Vec<u64>> {
+    let at = *assignment.address();
+    let block = BlockId::number(
+        assignment
+            .provider()
+            .get_block_number()
+            .await
+            .context("failed to read the block number for the origin seat read")?,
+    );
+    let count = assignment
+        .assignedNamespaceCount()
+        .block(block)
+        .call()
+        .await
+        .with_context(|| format!("failed to read assignedNamespaceCount from {at}"))?;
+    let count: u64 = count.saturating_to();
+    let mut seated = Vec::new();
+    let mut offset = 0u64;
+    while offset < count {
+        let page = assignment
+            .assignedNamespaces(U256::from(offset), U256::from(SEAT_PAGE))
+            .block(block)
+            .call()
+            .await
+            .with_context(|| {
+                format!("failed to read assignedNamespaces(offset={offset}) from {at}")
+            })?;
+        anyhow::ensure!(
+            !page.is_empty(),
+            "assignedNamespaces(offset={offset}) at {at} ended below the count {count}"
+        );
+        offset = offset.saturating_add(page.len() as u64);
+        let holders =
+            futures_util::future::try_join_all(page.iter().map(|&namespace| async move {
+                assignment
+                    .getOrigins(namespace)
+                    .block(block)
+                    .call()
+                    .await
+                    .with_context(|| format!("failed to read getOrigins({namespace}) from {at}"))
+            }))
+            .await?;
+        for (namespace, origins) in page.iter().zip(holders) {
+            if origins.contains(&operator) {
+                // `createNamespace` mints `uint64` ids.
+                seated.push(namespace.saturating_to::<u64>());
+            }
+        }
+    }
+    Ok(ascending(seated.into_iter()))
+}
+
+/// What a read-only seat read needs: the governance chain the config names
+/// (`blockchain.rpc_url`, `blockchain.operator_registry_address` and the
+/// optional `blockchain.origin_assignment_address`) and the namespaces the
+/// config gives an origin backend for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChainTarget {
     /// The governance chain's JSON-RPC endpoint.
     pub(crate) rpc_url: String,
     /// The operator registry.
     pub(crate) registry: Address,
+    /// The origin assignment contract; with none, the operator holds no seat
+    /// the node can see.
+    pub(crate) origin_assignment: Option<Address>,
+    /// The namespaces the node config gives an origin backend for, ascending.
+    pub(crate) backed: Vec<u64>,
 }
 
 impl ChainTarget {
@@ -237,8 +430,8 @@ impl ChainTarget {
     ///
     /// # Errors
     ///
-    /// The file sets no RPC endpoint or no registry, or the registry is not
-    /// an address.
+    /// The file sets no RPC endpoint or no registry, or the registry or the
+    /// origin assignment contract is not an address.
     pub(crate) fn from_config(file: &FileConfig) -> anyhow::Result<Self> {
         let blockchain = file.blockchain.as_ref();
         let rpc_url = blockchain
@@ -248,10 +441,20 @@ impl ChainTarget {
             .and_then(|b| b.operator_registry_address.as_deref())
             .context("the config sets no blockchain.operator_registry_address")?;
         let registry = chain_ctx::parse_nonzero_address(raw, "operator_registry_address")?;
-        Ok(Self { rpc_url, registry })
+        let origin_assignment = blockchain
+            .and_then(|b| b.origin_assignment_address.as_deref())
+            .map(|raw| chain_ctx::parse_nonzero_address(raw, "origin_assignment_address"))
+            .transpose()?;
+        Ok(Self {
+            rpc_url,
+            registry,
+            origin_assignment,
+            backed: backed_in_file(file),
+        })
     }
 
-    /// Read `operator`'s seat, within `timeout`.
+    /// Read `operator`'s seat and the namespaces that seat it, within
+    /// `timeout`.
     ///
     /// # Errors
     ///
@@ -260,7 +463,24 @@ impl ChainTarget {
     pub(crate) async fn read(&self, operator: Address, timeout: Duration) -> anyhow::Result<Seat> {
         let provider = decdn_client::provider::build_read_provider(&self.rpc_url)?;
         let registry = OperatorRegistry::new(self.registry, &provider);
-        tokio::time::timeout(timeout, read(&registry, operator))
+        let reads = async {
+            let seated = async {
+                match self.origin_assignment {
+                    Some(at) => read_seated(&OriginAssignment::new(at, &provider), operator).await,
+                    None => Ok(Vec::new()),
+                }
+            };
+            let (seat, seated) = tokio::try_join!(read(&registry, operator), seated)?;
+            anyhow::Ok(Seat {
+                origin: OriginNamespaces {
+                    backed: self.backed.clone(),
+                    seated,
+                },
+                ..seat
+            })
+        };
+        // Boxed: the provider and the joined reads make a large future.
+        tokio::time::timeout(timeout, Box::pin(reads))
             .await
             .map_err(|_| {
                 anyhow::anyhow!(
@@ -329,7 +549,8 @@ pub(crate) enum SeatRead {
 
 /// The `seat=` line of `decdn node status`, as `key=value` tokens. TOKEN
 /// amounts are whole TOKEN: `deposit_token`, `burn_per_epoch_token`, and
-/// `rate_token_per_mbps`.
+/// `rate_token_per_mbps`. An origin's line ends with `backed_namespaces=` and
+/// `seated_namespaces=`.
 pub(crate) fn seat_line(seat: &Result<Seat, String>) -> String {
     let s = match seat {
         Ok(s) => s,
@@ -357,6 +578,12 @@ pub(crate) fn seat_line(seat: &Result<Seat, String>) -> String {
     );
     if s.low_deposit() {
         line.push_str(" low_deposit=true");
+    }
+    if s.origin.is_origin() {
+        line.push_str(" backed_namespaces=");
+        line.push_str(&format_namespaces(&s.origin.backed));
+        line.push_str(" seated_namespaces=");
+        line.push_str(&format_namespaces(&s.origin.seated));
     }
     line
 }

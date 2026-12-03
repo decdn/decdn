@@ -189,6 +189,8 @@ async fn a_seat_needs_the_reported_operator() {
     let target = ChainTarget {
         rpc_url: "http://127.0.0.1:1".to_owned(),
         registry: alloy::primitives::Address::repeat_byte(0x01),
+        origin_assignment: None,
+        backed: Vec::new(),
     };
     match seat_read(&target, None).await {
         Read::Unconfigured { message } => assert!(message.contains("operator"), "{message}"),
@@ -202,6 +204,8 @@ async fn a_failed_seat_read_is_an_error() {
     let target = ChainTarget {
         rpc_url: "http://127.0.0.1:1".to_owned(),
         registry: alloy::primitives::Address::repeat_byte(0x01),
+        origin_assignment: None,
+        backed: Vec::new(),
     };
     match seat_read(&target, Some("0x0202020202020202020202020202020202020202")).await {
         Read::Error { message } => assert!(!message.contains('\n'), "{message}"),

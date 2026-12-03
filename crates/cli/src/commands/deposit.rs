@@ -755,7 +755,7 @@ pub(crate) fn write_withdraw_plan(
 }
 
 /// What `rejoin` intends to do, computed from chain state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RejoinPlan {
     /// The operator registry.
     pub(crate) registry: Address,

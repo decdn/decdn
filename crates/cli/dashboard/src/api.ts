@@ -338,9 +338,13 @@ export interface EarningsResponse {
   pools: PoolEarnings[];
 }
 
-/** Where an operator stands in the registry this epoch. */
+/**
+ * Where an operator stands in the registry this epoch. `origin` is a
+ * registered operator with no run that is backed or seated in a namespace:
+ * participation is optional for an origin.
+ */
 export type Participation =
-  "unregistered" | "participating" | "joining" | "lapsed";
+  "unregistered" | "participating" | "joining" | "origin" | "lapsed";
 
 /**
  * The operator's seat in the registry: its TOKEN deposit, the per-epoch
@@ -352,8 +356,14 @@ export interface SeatView {
   registered: boolean;
   participation: Participation;
   participating: boolean;
-  /** Registered with no run. */
+  /** Registered with no run, and no origin. */
   lapsed: boolean;
+  /** Backed or seated in a namespace, whether or not it participates. */
+  origin: boolean;
+  /** The namespaces the node config gives an origin backend for. */
+  backed_namespaces: number[];
+  /** The namespaces that seat the operator on-chain. */
+  seated_namespaces: number[];
   /** The first epoch of the current run; null with no run. */
   participating_since: number | null;
   deposit_base: string;
