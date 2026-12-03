@@ -27,35 +27,26 @@ const fn share(operator: Address, micro_usdc: u64) -> PendingShare {
     }
 }
 
-/// A batch total under `minSweep`, or an empty one, sends nothing; a total at
-/// or above it is swept.
+/// An empty batch sends nothing; any non-zero total is swept, down to one
+/// micro-USDC.
 #[test]
-fn plan_sweep_sends_at_or_above_min_sweep_only() {
+fn plan_sweep_sends_any_non_zero_total_and_never_an_empty_batch() {
     assert_eq!(
-        plan_sweep(&[share(OPERATOR, 999)], 1_000, 32).unwrap(),
-        SweepPlan::Below {
-            total: 999,
-            min_sweep: 1_000
-        }
-    );
-    assert_eq!(
-        plan_sweep(&[share(OPERATOR, 1_000)], 1_000, 32).unwrap(),
+        plan_sweep(&[share(OPERATOR, 1)], 32).unwrap(),
         SweepPlan::Send {
             operators: vec![OPERATOR],
-            total: 1_000
+            total: 1
         }
     );
     assert_eq!(
-        plan_sweep(&[share(OPERATOR, 0)], 0, 32).unwrap(),
-        SweepPlan::Below {
-            total: 0,
-            min_sweep: 0
-        },
+        plan_sweep(&[share(OPERATOR, 0), share(OTHER, 0)], 32).unwrap(),
+        SweepPlan::Empty,
         "the pool never sends an empty batch"
     );
+    assert_eq!(plan_sweep(&[], 32).unwrap(), SweepPlan::Empty);
 }
 
-/// Small shares reach `minSweep` together; an operator with nothing pending
+/// Shares are swept together in one batch; an operator with nothing pending
 /// and a repeated one are left out, as the pool leaves them out.
 #[test]
 fn plan_sweep_batches_shares_and_leaves_out_empty_and_repeated_operators() {
@@ -66,14 +57,14 @@ fn plan_sweep_batches_shares_and_leaves_out_empty_and_repeated_operators() {
         share(OPERATOR, 400),
     ];
     assert_eq!(
-        plan_sweep(&shares, 1_000, 32).unwrap(),
+        plan_sweep(&shares, 32).unwrap(),
         SweepPlan::Send {
             operators: vec![OPERATOR, THIRD],
             total: 1_100
         }
     );
     assert_eq!(
-        plan_sweep(&[share(OTHER, 0), share(THIRD, 700)], 0, 32).unwrap(),
+        plan_sweep(&[share(OTHER, 0), share(THIRD, 700)], 32).unwrap(),
         SweepPlan::Send {
             operators: vec![THIRD],
             total: 700
@@ -86,15 +77,10 @@ fn plan_sweep_batches_shares_and_leaves_out_empty_and_repeated_operators() {
 #[test]
 fn plan_sweep_refuses_a_batch_over_the_maximum() {
     let shares = [share(OPERATOR, 1), share(OTHER, 1), share(THIRD, 1)];
-    let err = plan_sweep(&shares, 0, 2).unwrap_err();
+    let err = plan_sweep(&shares, 2).unwrap_err();
     assert!(err.to_string().contains("at most 2"), "{err}");
     assert!(
-        plan_sweep(
-            &[share(OPERATOR, 1), share(OTHER, 0), share(THIRD, 1)],
-            0,
-            2
-        )
-        .is_ok(),
+        plan_sweep(&[share(OPERATOR, 1), share(OTHER, 0), share(THIRD, 1)], 2).is_ok(),
         "an empty share does not count toward the maximum"
     );
 }

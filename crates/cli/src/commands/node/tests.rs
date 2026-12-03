@@ -1154,13 +1154,20 @@ mod earnings {
                 protocol_share: Some(decdn_common::admin::ProtocolShare {
                     pending_micro_usdc: 1_500_000,
                     pending_bytes: 4_096,
-                    min_sweep_micro_usdc: 1_000_000,
                 }),
             },
             decdn_common::admin::PoolEarnings {
                 pool: "eip155:421614:0xc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0".to_owned(),
                 settled: period(COVERED_FROM, 0, 0, 0),
                 protocol_share: None,
+            },
+            decdn_common::admin::PoolEarnings {
+                pool: "eip155:8453:0xd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0".to_owned(),
+                settled: period(COVERED_FROM, 0, 0, 0),
+                protocol_share: Some(decdn_common::admin::ProtocolShare {
+                    pending_micro_usdc: 0,
+                    pending_bytes: 0,
+                }),
             },
         ];
         let s = render(&resp);
@@ -1176,6 +1183,11 @@ mod earnings {
         );
         let second = lines.get(8).copied().unwrap_or_default();
         assert!(second.contains("protocol share unknown"), "{second}");
+        let third = lines.get(9).copied().unwrap_or_default();
+        assert!(
+            third.ends_with("protocol share 0.000000 USDC pending"),
+            "an empty share has nothing to sweep: {third}"
+        );
     }
 
     fn render(resp: &EarningsResponse) -> String {

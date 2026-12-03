@@ -452,7 +452,7 @@ impl ChainFixture {
     ///
     /// The new pool copies every constructor parameter of the snapshot pool:
     /// its USDC, its CCTP messenger and sweep recipient, its dispute window,
-    /// operator share, minimum sweep, minimum deposit and pauser. A node that
+    /// operator share, minimum deposit and pauser. A node that
     /// accepts it serves and redeems against it as against the snapshot pool.
     ///
     /// `ownerPoolNonce` starts at zero on the new pool, so every owner's Nth pool
@@ -462,7 +462,7 @@ impl ChainFixture {
         let snapshot = PaymentPoolParams::new(self.addrs.payment_pool, &self.admin);
         let read = |what: &str| format!("snapshot PaymentPool.{what}");
         // PaymentPool(usdc, tokenMessenger, sweepRecipient, sweepDomain,
-        //             disputeWindow, operatorBps, minSweep, minDeposit, pauser)
+        //             disputeWindow, operatorBps, minDeposit, pauser)
         let pool_args = (
             snapshot.usdc().call().await.context(read("usdc"))?,
             snapshot
@@ -490,7 +490,6 @@ impl ChainFixture {
                 .call()
                 .await
                 .context(read("operatorBps"))?,
-            snapshot.minSweep().call().await.context(read("minSweep"))?,
             snapshot
                 .minDeposit()
                 .call()
@@ -1827,9 +1826,6 @@ async fn run_payment_pool_script(
         .env("CCTP_TOKEN_MESSENGER", deps.cctp.to_string())
         .env("SWEEP_RECIPIENT", receiver.to_string())
         .env("PAUSER", DEPLOYER_ADDR)
-        // A journey's operators earn a few µUSDC, so any pending share sweeps
-        // ([`ChainFixture::sweep`]).
-        .env("MIN_SWEEP", "1")
         .env("FORCE_OVERWRITE_MANIFEST", "true");
     match forge_output(
         cmd,
