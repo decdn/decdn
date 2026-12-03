@@ -636,7 +636,8 @@ it and its vote credit stops. `decdn node health` shows
 `operator deposit covers fewer epochs than blockchain.deposit_warn_epochs` at
 `WARN`, or `decdn_operator_participating` at `0` with
 `operator is registered but does not participate` at `WARN`. The node sets
-both gauges on each registry read. `registry_active: false` and
+both gauges on each registry read. It logs each warning when the alert changes
+and otherwise once per epoch. `registry_active: false` and
 `decdn node status`, which shows the projected deposit and the epochs it
 covers, tell the same story. `decdn node deposit fund --dry-run` prints the
 projected deposit (`deposit_before_base`), the effective capacity, the live

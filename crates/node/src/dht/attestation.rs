@@ -24,7 +24,8 @@
 //! upstream's attestation, and the serve gate before it serves a hash.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, U256};
@@ -41,7 +42,29 @@ use crate::dht::seated_origins::SeatedOrigins;
 #[derive(Clone)]
 pub struct RegisteredOperators {
     operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-    on_miss: Option<RefreshTrigger>,
+    on_miss: Option<MissRefresh>,
+}
+
+/// The early re-read a binding miss asks for, and the asks already made.
+#[derive(Clone)]
+struct MissRefresh {
+    trigger: RefreshTrigger,
+    /// How many registry snapshots are installed.
+    installs: Arc<AtomicU64>,
+    /// Operator → the install count when the check last asked for it.
+    asked: Arc<Mutex<HashMap<Address, u64>>>,
+}
+
+/// Whether a binding miss for an operator asks for an early re-read now.
+/// `asked_at` is the install count when the check last asked for it, and
+/// `installs` the count now. The check asks once, then stays quiet through
+/// the snapshot that answers the ask: an operator still absent from that
+/// fresh snapshot asks again only after one more install.
+pub(crate) const fn asks_for_refresh(asked_at: Option<u64>, installs: u64) -> bool {
+    match asked_at {
+        Some(asked_at) => installs > asked_at.saturating_add(1),
+        None => true,
+    }
 }
 
 impl std::fmt::Debug for RegisteredOperators {
@@ -69,9 +92,20 @@ impl RegisteredOperators {
 
     /// Ask `trigger` for an early registry re-read when a lookup finds no
     /// binding: the operator may have registered since the last snapshot.
+    /// `installs` counts installed snapshots; an operator asks at most once
+    /// per snapshot ([`asks_for_refresh`]), so a seat whose operator left
+    /// the registry does not pull a re-read on every check.
     #[must_use]
-    pub(crate) fn with_refresh(mut self, trigger: RefreshTrigger) -> Self {
-        self.on_miss = Some(trigger);
+    pub(crate) fn with_refresh(
+        mut self,
+        trigger: RefreshTrigger,
+        installs: Arc<AtomicU64>,
+    ) -> Self {
+        self.on_miss = Some(MissRefresh {
+            trigger,
+            installs,
+            asked: Arc::new(Mutex::new(HashMap::new())),
+        });
         self
     }
 
@@ -91,11 +125,27 @@ impl RegisteredOperators {
             |rev| rev.get(operator).copied(),
         );
         if node.is_none()
-            && let Some(trigger) = &self.on_miss
+            && let Some(miss) = &self.on_miss
         {
-            trigger.request();
+            miss.on_miss(operator);
         }
         node
+    }
+}
+
+impl MissRefresh {
+    /// Ask for an early re-read for `operator` unless [`asks_for_refresh`]
+    /// holds it back. Entries that no longer hold an ask back are dropped.
+    fn on_miss(&self, operator: &Address) {
+        let installs = self.installs.load(Ordering::Acquire);
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if !asks_for_refresh(asked.get(operator).copied(), installs) {
+            return;
+        }
+        asked.retain(|_, at| !asks_for_refresh(Some(*at), installs));
+        asked.insert(*operator, installs);
+        drop(asked);
+        self.trigger.request();
     }
 }
 

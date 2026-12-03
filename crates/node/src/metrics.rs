@@ -3370,7 +3370,7 @@ recorders! {
     /// block fails with an error response and the read at the head succeeds.
     /// Pairs with the `warn!` in [`crate::chain_events::snapshot`].
     chain_snapshot_head_fallback => chain_snapshot_head_fallbacks.inc();
-    /// A operator registry re-read failed and the previous projections
+    /// An operator registry re-read failed and the previous projections
     /// were kept. Bumps `operator_registry_resync_failures_total`. Pairs
     /// with the `warn!` in [`crate::dht::operator_registry`].
     operator_registry_resync_failure => operator_registry_resync_failures.inc();

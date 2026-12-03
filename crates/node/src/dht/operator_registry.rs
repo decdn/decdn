@@ -24,9 +24,10 @@
 //! Each re-read also checks the node's own operator ([`OwnOperator`]): it
 //! reads `projectedDeposit`, `effectiveMbps` and `currentRate`, publishes
 //! `decdn_operator_deposit_epochs_remaining` and
-//! `decdn_operator_participating`, and warns when the deposit covers fewer
-//! epochs than `blockchain.deposit_warn_epochs` or when the operator is
-//! registered but has no run.
+//! `decdn_operator_participating` on every read. It warns when the deposit
+//! covers fewer epochs than `blockchain.deposit_warn_epochs` or when the
+//! operator is registered but has no run. A warning repeats when the alert
+//! changes (a `Low` count included) and otherwise once per epoch.
 //!
 //! Bindings is gated on `cache.node_to_node_pull_through_enabled`: when
 //! pull-through is off, the bindings projection is not built at all. Regions,
@@ -55,6 +56,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -144,9 +146,14 @@ pub struct RegistryHandles {
     /// built. Node-side admission policy reads it; the protocol sets no wait.
     pub participation: Arc<RwLock<HashMap<NodeId, Participation>>>,
     /// Asks the refresh loop for an early re-read, rate limited like a
-    /// participating-set miss. The attestation check pulls it when a seated signer has no
-    /// binding.
+    /// participating-set miss. The attestation check pulls it when a seated
+    /// signer has no binding, at most once per operator per installed
+    /// snapshot ([`RegisteredOperators::with_refresh`]).
+    ///
+    /// [`RegisteredOperators::with_refresh`]: crate::dht::attestation::RegisteredOperators::with_refresh
     pub(crate) unknown_operator: RefreshTrigger,
+    /// How many registry snapshots are installed; each install adds one.
+    pub(crate) installs: Arc<AtomicU64>,
     /// The refresh loop and the epoch watch. The runtime stops them after
     /// `router.shutdown`, because the participating set gates DHT admission during
     /// drain.
@@ -253,6 +260,17 @@ pub(crate) const fn deposit_alert(
     } else {
         DepositAlert::NoRun
     }
+}
+
+/// Whether the own-operator check logs `alert`, read in `epoch`. `last` is
+/// the alert it last logged and that alert's epoch, or `None` when the
+/// previous read raised none. A new or changed alert logs at once; an
+/// unchanged one logs again in a later epoch.
+pub(crate) fn warns(last: Option<(DepositAlert, u64)>, alert: DepositAlert, epoch: u64) -> bool {
+    if alert == DepositAlert::None {
+        return false;
+    }
+    last.is_none_or(|(prev, prev_epoch)| prev != alert || epoch > prev_epoch)
 }
 
 /// How long the epoch watch sleeps when the head reads `now` (chain time):
@@ -401,6 +419,12 @@ pub(crate) struct RegistrySync<R> {
     /// The node's own operator, checked on each read; `None` checks nothing.
     pub(crate) own: Option<OwnOperator>,
     installed: Mutex<Installed>,
+    /// How many snapshots are installed. The attestation check reads it to
+    /// ask for an early re-read at most once per operator per snapshot.
+    installs: Arc<AtomicU64>,
+    /// The deposit alert the own-operator check last logged and its epoch;
+    /// `None` when the last check raised none.
+    alerted: Mutex<Option<(DepositAlert, u64)>>,
 }
 
 impl<R: RegistryChainReads> RegistrySync<R> {
@@ -458,6 +482,7 @@ impl<R: RegistryChainReads> RegistrySync<R> {
         self.dial_addrs.replace_all(dial_addrs);
         publish_region_counts(&self.active, &self.regions, &self.metrics);
         self.metrics.operator_registry_resync();
+        self.installs.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -529,8 +554,24 @@ impl<R: RegistryChainReads> RegistrySync<R> {
         Ok(until_next_epoch(head.timestamp))
     }
 
+    /// Record `alert`, read in `epoch`, and return whether the check logs it
+    /// ([`warns`]). An unknown epoch counts as the last logged one, so only a
+    /// change logs then.
+    fn record_alert(&self, alert: DepositAlert, epoch: Option<u64>) -> bool {
+        let mut alerted = self.alerted.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = *alerted;
+        let epoch = epoch.or(last.map(|(_, e)| e)).unwrap_or(0);
+        let log = warns(last, alert, epoch);
+        if log {
+            *alerted = Some((alert, epoch));
+        }
+        log
+    }
+
     /// Publish the own operator's deposit gauges and warn on a low deposit
     /// or a missing run. A failed deposit read keeps the previous gauges.
+    /// The warning follows [`warns`]: on a new or changed alert, else once
+    /// per epoch.
     pub(crate) async fn check_own_operator(&self, at: u64) {
         let Some(own) = &self.own else {
             return;
@@ -562,26 +603,39 @@ impl<R: RegistryChainReads> RegistrySync<R> {
         let epochs = reading.epochs_covered();
         self.metrics.operator_deposit_epochs_remaining(epochs);
         let origin = own.seats.holds_seat(&own.address);
-        match deposit_alert(participating, since, epochs, own.warn_epochs, origin) {
-            DepositAlert::None => {}
-            DepositAlert::Low { epochs } => warn!(
-                operator = %own.address,
-                epochs,
-                warn_epochs = own.warn_epochs,
-                projected_deposit = %reading.projected,
-                effective_mbps = %reading.effective_mbps,
-                rate = %reading.rate,
-                "operator deposit covers fewer epochs than blockchain.deposit_warn_epochs; \
-                 top it up with `decdn node deposit fund`"
-            ),
-            DepositAlert::NoRun => warn!(
-                operator = %own.address,
-                projected_deposit = %reading.projected,
-                "operator is registered but does not participate: the deposit pays no \
-                 epoch, so peers do not admit this node to the DHT; fund it with \
-                 `decdn node deposit fund`"
-            ),
+        let alert = deposit_alert(participating, since, epochs, own.warn_epochs, origin);
+        if alert == DepositAlert::None {
+            *self.alerted.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            return;
         }
+        let epoch = self.installed_epoch().await.ok();
+        if self.record_alert(alert, epoch) {
+            log_deposit_alert(own, alert, &reading);
+        }
+    }
+}
+
+/// Log the own-operator check's `alert` at `WARN`.
+fn log_deposit_alert(own: &OwnOperator, alert: DepositAlert, reading: &DepositReading) {
+    match alert {
+        DepositAlert::None => {}
+        DepositAlert::Low { epochs } => warn!(
+            operator = %own.address,
+            epochs,
+            warn_epochs = own.warn_epochs,
+            projected_deposit = %reading.projected,
+            effective_mbps = %reading.effective_mbps,
+            rate = %reading.rate,
+            "operator deposit covers fewer epochs than blockchain.deposit_warn_epochs; \
+             top it up with `decdn node deposit fund`"
+        ),
+        DepositAlert::NoRun => warn!(
+            operator = %own.address,
+            projected_deposit = %reading.projected,
+            "operator is registered but does not participate: the deposit pays no \
+             epoch, so peers do not admit this node to the DHT; fund it with \
+             `decdn node deposit fund`"
+        ),
     }
 }
 
@@ -717,11 +771,11 @@ where
         metrics: Arc::clone(&metrics),
     };
     let (snapshot_block, snapshot) = boot
-        .run("OperatorRegistrysnapshot", || async {
+        .run("OperatorRegistry snapshot", || async {
             let snapshot_block = reads
                 .snapshot_block()
                 .await
-                .context("read the OperatorRegistrysnapshot block")?;
+                .context("read the OperatorRegistry snapshot block")?;
             let snapshot = reads.full_snapshot(snapshot_block).await.with_context(|| {
                 format!("paginated getRegisteredNodes from OperatorRegistry at {registry_addr}")
             })?;
@@ -735,7 +789,7 @@ where
         track_node_addresses,
         snapshot_block,
         %registry_addr,
-        "OperatorRegistrybootstrap complete"
+        "OperatorRegistry bootstrap complete"
     );
     let (handles, sync, trigger) = assemble(
         reads,
@@ -790,6 +844,8 @@ fn assemble<R: RegistryChainReads>(
         metrics,
         own,
         installed: Mutex::new(Installed::default()),
+        installs: Arc::new(AtomicU64::new(0)),
+        alerted: Mutex::new(None),
     };
     // The boot snapshot is a successful re-read: installing it stamps the
     // liveness gauge, which the staleness alert's `> 0` guard needs.
@@ -810,6 +866,7 @@ fn assemble<R: RegistryChainReads>(
         dial_addrs: sync.dial_addrs.clone(),
         participation: Arc::clone(&sync.participation),
         unknown_operator: trigger.clone(),
+        installs: Arc::clone(&sync.installs),
         refresh: Box::pin(std::future::ready(())),
     };
     (handles, sync, trigger)
