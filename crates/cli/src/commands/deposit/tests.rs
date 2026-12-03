@@ -406,32 +406,11 @@ fn lapsed_seat() -> Seat {
 fn rejoin_accepts_a_lapsed_seat_that_covers_one_epoch() {
     let plan = RejoinPlan::new(addr(2), lapsed_seat()).unwrap();
     assert_eq!(plan.registry, addr(2));
-    assert_eq!(plan.shortfall_warning(), None);
     let exactly_one = Seat {
         deposit: base(100 * TOKEN),
         ..lapsed_seat()
     };
-    let plan = RejoinPlan::new(addr(2), exactly_one).expect("one epoch's burn is enough");
-    assert_eq!(plan.shortfall_warning(), None);
-}
-
-/// The contract checks the deposit against the live rate, which can sit
-/// below the epoch's stored rate, so a deposit that looks short still sends,
-/// with a warning.
-#[test]
-fn rejoin_warns_on_a_deposit_that_looks_short() {
-    let short = Seat {
-        deposit: base(99 * TOKEN),
-        ..lapsed_seat()
-    };
-    let plan = RejoinPlan::new(addr(2), short).expect("a short-looking deposit is not refused");
-    let msg = plan.shortfall_warning().expect("a short deposit warns");
-    assert!(!msg.contains('\n'), "{msg}");
-    assert!(msg.starts_with("warning: "), "{msg}");
-    assert!(msg.contains("99 TOKEN"), "{msg}");
-    assert!(msg.contains("100 TOKEN at 100 Mbps"), "{msg}");
-    assert!(msg.contains("may be short"), "{msg}");
-    assert!(msg.contains("decdn node deposit fund"), "{msg}");
+    RejoinPlan::new(addr(2), exactly_one).expect("one epoch's burn is enough");
 }
 
 #[test]
@@ -457,6 +436,16 @@ fn rejoin_refuses_what_the_contract_reverts() {
     };
     let err = RejoinPlan::new(addr(2), joining).unwrap_err();
     assert!(format!("{err}").contains("nothing to rejoin"), "{err}");
+
+    let short = Seat {
+        deposit: base(99 * TOKEN),
+        ..lapsed_seat()
+    };
+    let err = RejoinPlan::new(addr(2), short).unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("99 TOKEN"), "{msg}");
+    assert!(msg.contains("100 TOKEN at 100 Mbps"), "{msg}");
+    assert!(msg.contains("decdn node deposit fund"), "{msg}");
 }
 
 #[test]

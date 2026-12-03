@@ -5,7 +5,7 @@
 
 ## Context
 
-Each node declares a region at registration as `regionHint` on `CapacityBond` (see [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)). The region is an ISO 3166-1 alpha-2 country code. The `CapacityBond` registry refresh resolves the active set into a `NodeId → region` map. The declared region is load-bearing in two places:
+Each node declares a region at registration as `regionHint` on `OperatorRegistry` (see [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)). The region is an ISO 3166-1 alpha-2 country code. The `OperatorRegistry` refresh resolves the active set into a `NodeId → region` map. The declared region is load-bearing in two places:
 
 - **Regional notice lists.** A node follows the notice list of its declared region ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
 - **Peer-selection penalty.** A pulling node applies the RTT-vs-claim reputation penalty against a node whose measured latency contradicts its declared region ([ADR 001 § Node Selection Algorithm](001-network.md#node-selection-algorithm), implemented in `crates/node/src/node_origin/mod.rs`).
@@ -16,7 +16,7 @@ An oracle or a third-party attestation service could check a declared region aga
 
 ### Self-attestation is canonical
 
-A node's region is the value the operator declares at `CapacityBond.registerNode` and in `CapacityBond.updateRegion` calls ([§ Region update](#region-update)). The protocol accepts it at face value. It has no on-chain IP-geolocation check and no required third-party attestation signature. The contract stores `regionHint` as a `string` and validates only its length. It does not verify that the code names the node's physical location.
+A node's region is the value the operator declares at `OperatorRegistry.registerNode` and in `OperatorRegistry.updateRegion` calls ([§ Region update](#region-update)). The protocol accepts it at face value. It has no on-chain IP-geolocation check and no required third-party attestation signature. The contract stores `regionHint` as a `string` and validates only its length. It does not verify that the code names the node's physical location.
 
 ### Soft mitigation: latency-vs.-claim reputation penalty (canonical)
 
@@ -24,13 +24,13 @@ The penalty in [ADR 001 § Consequences](001-network.md#consequences) is the can
 
 ### Region update
 
-`updateRegion(string newRegion)` follows the operator-callable, no-bond shape of `updateMultiaddrs` ([ADR 019 § NAT and Multiaddr Handling](019-node-onboarding.md#nat-and-multiaddr-handling)). The caller must be the operator's registered Ethereum address. The call reverts `RegionHintTooLong` when `newRegion` is longer than `MAX_REGION_HINT_BYTES` (16 bytes). It has no cooldown. On success it sets `regionHint = newRegion` and emits `RegionUpdated(bytes32 indexed nodeId, string oldRegion, string newRegion)`. The `indexed nodeId` matches every other `CapacityBond` event ([ADR 003 § Interface](003-payments.md#interface-additions-to-capacitybond)).
+`updateRegion(string newRegion)` follows the operator-callable shape of `updateMultiaddrs` ([ADR 019 § NAT and Multiaddr Handling](019-node-onboarding.md#nat-and-multiaddr-handling)). The caller must be the operator's registered Ethereum address. The call reverts `RegionHintTooLong` when `newRegion` is longer than `MAX_REGION_HINT_BYTES` (16 bytes). It has no cooldown. On success it sets `regionHint = newRegion` and emits `RegionUpdated(bytes32 indexed nodeId, string oldRegion, string newRegion)`. The `indexed nodeId` matches every other `OperatorRegistry` node event ([ADR 003 § Interface](003-payments.md#interface-additions-to-operatorregistry)).
 
-A node reads its own `regionHint` from `CapacityBond` at each notice-list poll ([ADR 011 § Following the mutation ledger](011-content-takedown.md#following-the-mutation-ledger)). A region change moves the node to the new region's list at its next poll.
+A node reads its own `regionHint` from `OperatorRegistry` at each notice-list poll ([ADR 011 § Following the mutation ledger](011-content-takedown.md#following-the-mutation-ledger)). A region change moves the node to the new region's list at its next poll.
 
 ### Misdeclaration is operator legal exposure, not a protocol offense
 
-Regional notice lists are a compliance affordance for honest operators. They do not enforce against dishonest ones. An operator who misreports its region to avoid a regional list stays subject to the content law of its physical jurisdiction. Courts reach the operator through its deposited TOKEN, its registered Ethereum address and its registered multiaddrs, with no protocol-level geolocation. Every L1 takes this posture toward validator location: the protocol provides the mechanism, and jurisdictions provide enforcement.
+Regional notice lists are a compliance affordance for honest operators. They do not enforce against dishonest ones. An operator who misreports its region to avoid a regional list stays subject to the content law of its physical jurisdiction. Courts reach the operator through its TOKEN deposit, its registered Ethereum address and its registered multiaddrs, with no protocol-level geolocation. Every L1 takes this posture toward validator location: the protocol provides the mechanism, and jurisdictions provide enforcement.
 
 A false region, declared at registration or set later, takes the node out of the real region's list ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). The protocol does not prevent this. Two backstops apply, and both are off-protocol: (a) the operator's legal exposure in its real jurisdiction, and (b) the latency-vs.-claim reputation penalty ([§ Soft mitigation: latency-vs.-claim reputation penalty (canonical)](#soft-mitigation-latency-vs-claim-reputation-penalty-canonical)), which taxes the false claim continuously. Region misreporting is not a protocol offense. The protocol has no ground truth to measure it against, and a ground truth would need the oracle that this ADR rejects.
 
@@ -54,7 +54,7 @@ A false region, declared at registration or set later, takes the node out of the
 
 ### Risks
 
-- **Coordinated region-spoofing attack on a region's reputation.** A fleet of misdeclaring nodes could depress the measured reputation of a region. Three factors bound it: (a) the latency penalty, which collapses attacker reputation as fast as the network samples RTTs, (b) the capacity-bond cost per node ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)), and (c) the on-chain registration transaction cost per node.
+- **Coordinated region-spoofing attack on a region's reputation.** A fleet of misdeclaring nodes could depress the measured reputation of a region. Three factors bound it: (a) the latency penalty, which collapses attacker reputation as fast as the network samples RTTs, (b) the capacity burn each participating node pays per epoch ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)), and (c) the on-chain registration transaction cost per node.
 
 ## Cross-ADR Impact
 

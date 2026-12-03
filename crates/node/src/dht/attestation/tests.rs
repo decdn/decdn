@@ -96,12 +96,12 @@ fn a_registered_origin_attests_without_participating() {
 /// A seated signer with no binding asks the registry for an early re-read.
 #[tokio::test(start_paused = true)]
 async fn an_unbound_seated_signer_requests_a_registry_refresh() {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     let trigger = RefreshTrigger::new();
     let registered = RegisteredOperators::new(Arc::new(RwLock::new(HashMap::new())))
-        .with_refresh(trigger.clone(), Arc::new(AtomicU64::new(1)));
+        .with_refresh(trigger.clone());
     let runs = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&runs);
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -119,72 +119,6 @@ async fn an_unbound_seated_signer_requests_a_registry_refresh() {
     tokio::time::sleep(Duration::from_secs(61)).await;
     assert_eq!(runs.load(Ordering::SeqCst), 1, "a miss requests a re-read");
     shutdown.cancel();
-}
-
-/// A seat whose operator left the registry asks once per snapshot: the
-/// snapshot that answers the ask silences it, and the next install lets it
-/// ask once more.
-#[tokio::test(start_paused = true)]
-async fn an_unbound_signer_asks_once_per_installed_snapshot() {
-    use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
-
-    let trigger = RefreshTrigger::new();
-    let installs = Arc::new(AtomicU64::new(1));
-    let registered = RegisteredOperators::new(Arc::new(RwLock::new(HashMap::new())))
-        .with_refresh(trigger.clone(), Arc::clone(&installs));
-    let runs = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&runs);
-    let installed = Arc::clone(&installs);
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    tokio::spawn(crate::chain_events::refresh::run_refresh_loop(
-        Duration::from_secs(3600),
-        Duration::from_secs(60),
-        Some(trigger),
-        shutdown.clone(),
-        move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-            installed.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(())
-        },
-    ));
-    let gap = Duration::from_secs(61);
-
-    // The first miss asks; repeats before the answer add nothing.
-    assert!(!registered.is_registered(&ORIGIN.address()));
-    assert!(!registered.is_registered(&ORIGIN.address()));
-    tokio::time::sleep(gap).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "the first miss asks");
-
-    // Still absent from the fresh snapshot: no further ask.
-    assert!(!registered.is_registered(&ORIGIN.address()));
-    tokio::time::sleep(gap).await;
-    assert_eq!(
-        runs.load(Ordering::SeqCst),
-        1,
-        "the answering snapshot silences it"
-    );
-
-    // Another install (a periodic re-read) lets it ask once more.
-    installs.fetch_add(1, Ordering::SeqCst);
-    assert!(!registered.is_registered(&ORIGIN.address()));
-    tokio::time::sleep(gap).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 2, "a later install asks again");
-
-    // A different operator asks on its own account.
-    assert!(!registered.is_registered(&Address::repeat_byte(5)));
-    tokio::time::sleep(gap).await;
-    assert_eq!(runs.load(Ordering::SeqCst), 3, "another operator asks");
-    shutdown.cancel();
-}
-
-#[test]
-fn asks_for_refresh_holds_back_through_the_answering_snapshot() {
-    assert!(asks_for_refresh(None, 4), "a first miss asks");
-    assert!(!asks_for_refresh(Some(4), 4), "the ask is pending");
-    assert!(!asks_for_refresh(Some(4), 5), "the answering snapshot");
-    assert!(asks_for_refresh(Some(4), 6), "one more install");
-    assert!(!asks_for_refresh(Some(u64::MAX), u64::MAX));
 }
 
 #[test]

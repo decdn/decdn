@@ -33,8 +33,8 @@ Adopt the dockerd shape. Two binaries, one shared support crate:
   `get`, `gateway`, `dashboard`, `origin {index,bundle}`, `publish`, `pool`,
   `setup`, `key-gen`, `config {init,validate}`, and the `node`
   admin/on-chain subcommands (health, status, lanes, evict, reload,
-  drain, top, lookup, register, deregister, bond, unbond,
-  rotate-key).
+  drain, top, lookup, register, deregister, declare, deposit
+  {fund,withdraw}, rotate-key).
 - **`decdn-common`** (`crates/common`) — shared types both binaries
   need: the TOML config schema and resolver, identity loading, the
   `AdminRpc` trait + DTOs, and clap argument structs. No runtime, no

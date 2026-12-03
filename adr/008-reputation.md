@@ -5,13 +5,13 @@
 
 ## Context
 
-> **Tokenomics cross-reference.** Per [ADR 026](026-tokenomics.md#adr-026-tokenomics), operator return is entirely USDC-denominated: per-byte settlement (60% operator base paid by the pool at redemption). Reputation is **not** an eligibility gate, a governance input, or a component of settlement or vote weight. The on-chain defenses against capacity-inflation are structural and independent of reputation: vote weight is sourced from `FeeRouter.bytesInWindow` per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) (proven delivered bytes, not declared capacity), and the super-linear capacity-bond curve makes over-declared capacity dead capital. Reputation influences only a pulling node's own upstream-selection probability ([ADR 001](001-network.md#node-selection-algorithm)).
+> **Tokenomics cross-reference.** Per [ADR 026](026-tokenomics.md#adr-026-tokenomics), operator return is entirely USDC-denominated: per-byte settlement (the pool pays the operator its `operatorBps` share, 90% in the reference deployment, at redemption). Reputation is **not** an eligibility gate, a governance input, or a component of settlement or vote weight. The on-chain defenses against capacity-inflation are structural and independent of reputation: vote weight is sourced from `FeeRouter.bytesInWindow` per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) (proven delivered bytes, not declared capacity), and the capacity burn charges every declared Mbps each epoch, so over-declared capacity costs TOKEN and earns nothing ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Reputation influences only a pulling node's own upstream-selection probability ([ADR 001](001-network.md#node-selection-algorithm)).
 
 The network needs to rank nodes beyond participation alone. The participation burn provides Sybil resistance but does not measure service quality. Clients need to prefer fast, reliable nodes and avoid slow or unresponsive ones without on-chain proof for every quality metric.
 
 Reputation is **local-only**: each node scores its peers from its own direct delivery observations, and nothing else. There is no network propagation of reputation, no cross-node aggregation, and no network-wide reputation score. A node's ranking of a peer reflects only interactions that node has witnessed itself — the same tit-for-tat principle BitTorrent uses for peer selection, which needs no global reputation to function at scale.
 
-This is deliberate. Reputation is not the Sybil or corruption defense — stake, the capacity bond, mandatory progressive BLAKE3 verification, and no-payment-on-failed-delivery are (see [ADR 002](002-content-addressing.md#adr-002-content-addressing), [ADR 003](003-payments.md#adr-003-payment-model), [ADR 026](026-tokenomics.md#adr-026-tokenomics)). Reputation only tunes each client's selection probability among otherwise-eligible nodes. Keeping it local avoids the failure modes a shared, aggregated score would introduce: herding onto incumbents (a shared score concentrates load and starves cold nodes), an incumbency amplifier (credibility-weighted reporters), and a permanent attack surface (eclipse, coordinated negative reports, replay, clock-sync). A local score has none of these: a peer a node has never used stays neutral and fully selectable, so traffic keeps exploring rather than converging.
+This is deliberate. Reputation is not the Sybil or corruption defense. The capacity burn, mandatory progressive BLAKE3 verification and no payment on failed delivery are (see [ADR 002](002-content-addressing.md#adr-002-content-addressing), [ADR 003](003-payments.md#adr-003-payment-model), [ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)). Reputation only tunes each client's selection probability among otherwise-eligible nodes. Keeping it local avoids the failure modes a shared, aggregated score would introduce: herding onto incumbents (a shared score concentrates load and starves cold nodes), an incumbency amplifier (credibility-weighted reporters), and a permanent attack surface (eclipse, coordinated negative reports, replay, clock-sync). A local score has none of these: a peer a node has never used stays neutral and fully selectable, so traffic keeps exploring rather than converging.
 
 ## Decision
 
@@ -85,8 +85,7 @@ A single interaction can move a peer's `local_score` by at most 0.05 in either d
 When multiple nodes have the same unified selection score (within 1% — see [ADR 001, Node Selection Algorithm](001-network.md#node-selection-algorithm)), select by:
 
 1. Geographic diversity (prefer nodes in regions not already selected)
-2. Higher stake (more skin in the game)
-3. Random (final tiebreaker)
+2. Random (final tiebreaker)
 
 ```mermaid
 flowchart TD

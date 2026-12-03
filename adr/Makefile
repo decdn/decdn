@@ -67,7 +67,7 @@ BOOK_SRCS := \
   _build/part-3-payments.md \
   003-payments.md 012-client.md 024-account-abstraction.md \
   _build/part-4-tokenomics.md \
-  026-tokenomics.md \
+  026-tokenomics.md 042-participation-and-capacity-burn.md \
   _build/part-5-verification.md \
   008-reputation.md 011-content-takedown.md \
   030-node-region-self-attestation.md \

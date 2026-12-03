@@ -1794,11 +1794,12 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         // deregistration clears it), which would otherwise let a node that lapsed inside the
         // TTL win a paid pull the cold path denies (#1223).
         //
-        // NOTE: the origin directory filters on registration, not participation.
-        // An origin that does not participate (it registers with no deposit) is
-        // skipped here and falls through to the cold path, which serves it. This
-        // is the accepted design: an origin gets hit acceleration only while it
-        // participates.
+        // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that
+        // does not participate is skipped here and falls through to the cold path,
+        // where that unfiltered fallback re-serves it — such directories get
+        // correctness, not hit acceleration. Production directories are chain-backed
+        // and participation-filtered, so their origins participate and this check is
+        // complete.
         if !deps.participating_set.is_active(&provider.node_id) {
             continue;
         }

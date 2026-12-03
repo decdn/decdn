@@ -97,6 +97,7 @@ contract PaymentPoolTest is Test {
     uint32 internal constant DISPUTE_WINDOW = 48 hours;
     /// Share of each redemption paid to the redeemer in the same transaction.
     uint256 internal constant OPERATOR_BPS = 6000;
+    uint64 internal constant MIN_SWEEP = 1e6;
     /// The dormant `minDeposit`: any non-zero deposit opens. Tests that
     /// exercise an armed floor construct a pool with `ARMED_MIN`.
     uint64 internal constant MIN_DEPOSIT = 0;
@@ -186,6 +187,7 @@ contract PaymentPoolTest is Test {
             sweepDomain_: SWEEP_DOMAIN,
             disputeWindow_: DISPUTE_WINDOW,
             operatorBps_: OPERATOR_BPS,
+            minSweep_: MIN_SWEEP,
             minDeposit_: minDeposit_,
             pauser_: pauser
         });
@@ -386,6 +388,7 @@ contract PaymentPoolTest is Test {
             sweepDomain_: SWEEP_DOMAIN,
             disputeWindow_: DISPUTE_WINDOW,
             operatorBps_: OPERATOR_BPS,
+            minSweep_: MIN_SWEEP,
             minDeposit_: MIN_DEPOSIT,
             pauser_: pauser
         });
@@ -444,6 +447,7 @@ contract PaymentPoolTest is Test {
         assertEq(pool.sweepDomain(), SWEEP_DOMAIN);
         assertEq(pool.disputeWindow(), DISPUTE_WINDOW);
         assertEq(pool.operatorBps(), OPERATOR_BPS);
+        assertEq(pool.minSweep(), MIN_SWEEP);
         assertEq(pool.minDeposit(), MIN_DEPOSIT);
         assertEq(pool.pauser(), pauser);
     }
@@ -3109,11 +3113,20 @@ contract PaymentPoolHarness is PaymentPool {
         uint32 sweepDomain_,
         uint32 disputeWindow_,
         uint256 operatorBps_,
+        uint64 minSweep_,
         uint64 minDeposit_,
         address pauser_
     )
         PaymentPool(
-            usdc_, tokenMessenger_, sweepRecipient_, sweepDomain_, disputeWindow_, operatorBps_, minDeposit_, pauser_
+            usdc_,
+            tokenMessenger_,
+            sweepRecipient_,
+            sweepDomain_,
+            disputeWindow_,
+            operatorBps_,
+            minSweep_,
+            minDeposit_,
+            pauser_
         )
     { }
 

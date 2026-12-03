@@ -14,11 +14,11 @@ Two questions are in scope:
 
 ## Decision
 
-All bonded nodes form a flat peer mesh with no fixed routing hierarchy. Node discovery is the on-chain `CapacityBond` registry active set; content discovery uses `cdn/dht/v1` (a lightweight Kademlia subset — see [ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)), with the on-chain origin directory as the deterministic fallback when the DHT returns no providers, or when the holders that answer discovery opens do not cover every block of the blob:
+All participating nodes form a flat peer mesh with no fixed routing hierarchy. Node discovery is the on-chain `OperatorRegistry` active set ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). Content discovery uses `cdn/dht/v1` (a lightweight Kademlia subset, see [ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)), with the on-chain origin directory as the deterministic fallback when the DHT returns no providers, or when the holders that answer discovery opens do not cover every block of the blob:
 
 ```mermaid
 graph TD
-    REG["CapacityBond registry<br/>active set"]
+    REG["OperatorRegistry<br/>active set"]
     REG -->|bootstrap + watch events| RT["DHT routing table<br/>+ NodeId -> region map"]
 
     RT -->|cache miss| DHT["cdn/dht/v1<br/>FIND_VALUE for hash"]
@@ -32,7 +32,7 @@ graph TD
 
 ### Node Discovery (Registry)
 
-A node discovers its peers from the on-chain `CapacityBond` registry active set. The node reads the active set at startup. It keeps the set fresh by reading `getRegisteredNodes` again on a fixed interval, and early when a peer presents a `NodeId` that the set does not hold ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)). The same active set seeds the `cdn/dht/v1` routing table ([ADR 022 § Routing Table](022-content-discovery.md#routing-table)).
+A node discovers its peers from the on-chain `OperatorRegistry` active set: the registered operators that participate in the current epoch. The node reads the active set at startup. It keeps the set fresh by reading `getRegisteredNodes` again on a fixed interval, and early when a peer presents a `NodeId` that the set does not hold ([ADR 019 § Chain state reads](019-node-onboarding.md#chain-state-reads)). The same active set seeds the `cdn/dht/v1` routing table ([ADR 022 § Routing Table](022-content-discovery.md#routing-table)).
 
 A node dials any peer by its iroh `NodeId`. The registry supplies each active peer's `NodeId` and its reachable transport addresses in the `NodeInfo.multiaddrs` field. A node sets those addresses at registration and updates them with `updateMultiaddrs`. Registration defaults them to the `network.external_addrs` addresses when that list holds any address. Otherwise, registration defaults them to the host's public addresses on `network.bind_port` ([ADR 019 § Phase 2](019-node-onboarding.md#phase-2--on-chain-setup)). When the field carries addresses, the dialer feeds them to iroh as direct-address hints. The node daemon keeps every registered node's addresses in an address lookup on its iroh endpoint, so each dial by bare `NodeId` gets them.
 
@@ -40,11 +40,11 @@ iroh also runs its built-in discovery. Each node publishes a signed pkarr record
 
 iroh races all paths to the peer. A peer with a reachable address connects directly, with no relay. The relay path stays as the fallback for a peer behind NAT. A self-attested address never gates a dial: it is one path among several, so a stale or wrong address loses the race but never fails the connection.
 
-The active set is the sole membership source. A node checks it before it initiates a paid pull (see Content Discovery), and the `cdn/dht/v1` STORE path admits records only from an active-bonded `NodeId` ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). A `NodeDeregistered` event removes the peer from the local view in the same handler that updates the cached active set.
+The active set is the sole membership source. A node checks it before it initiates a paid pull (see Content Discovery), and the `cdn/dht/v1` STORE path admits records only from a participating `NodeId` ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). A `NodeDeregistered` event removes the peer from the local view in the same handler that updates the cached active set.
 
 ### Node Region Metadata
 
-Each node declares a region — an ISO 3166-1 alpha-2 country code — on-chain as `regionHint` at `CapacityBond.registerNode` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). The `CapacityBond` registry refresh resolves the active set into a `NodeId → region` map alongside the routing table. Region byte-accounting and the [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation) RTT-vs-claim selection penalty read this map. The region is self-attested and accepted at face value; a pulling node applies a reputation penalty when observed latency contradicts the claimed region.
+Each node declares a region — an ISO 3166-1 alpha-2 country code — on-chain as `regionHint` at `OperatorRegistry.registerNode` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). The `OperatorRegistry` refresh resolves the active set into a `NodeId → region` map alongside the routing table. Region byte-accounting and the [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation) RTT-vs-claim selection penalty read this map. The region is self-attested and accepted at face value; a pulling node applies a reputation penalty when observed latency contradicts the claimed region.
 
 ### Content Discovery (DHT + Discovery Open)
 
@@ -58,7 +58,7 @@ A short-lived LRU cache holds `hash → Vec<(NodeId, rate_per_mb, rtt)>` entries
 
 **Negative candidate cache.** A second LRU cache holds `(NodeId, hash)` keys — NodeIds that answered a discovery open for a given hash with a signed `NotFound` that names no held block, or with `Declined` — with TTL 5 minutes and max 1024 entries. Before it opens a stream to a NodeId returned in a DHT FIND_VALUE response ([ADR 022 § FIND_VALUE Flow](022-content-discovery.md#find_value-flow-cache-miss--dht-lookup)), the requester consults the negative cache and drops any `(NodeId, hash)` pair present. This bounds the cost of false-STORE publishers at the receivers closest to a hash in keyspace: a publisher advertising a hash it does not hold is exposed at the discovery open by a single signed refusal, and that exposure is then sticky for 5 minutes against the affected requester. Without this cache, every subsequent cache miss for the same hash would open a stream on the lying publisher again, wasting round-trips and miss-latency budget.
 
-An assigned origin is an origin that the origin directory or an origin attestation names for the content. It serves the blob from its backend for any requester, so it answers a discovery open as a holder. A peer runs no miss path for a requester that is a participating operator ([ADR 005 § Pull-through](005-protocol.md#pull-through)). For such a requester, a peer that answers `NotFound` with no held block lacks the blob, and is negative-cached. A registered node that does not participate, such as an origin with no deposit or a lapsed operator, gets the service of a client.
+An assigned origin is an origin that the origin directory or an origin attestation names for the content. It serves the blob from its backend for any requester, so it answers a discovery open as a holder. A peer runs no miss path for a participating node ([ADR 005 § Pull-through](005-protocol.md#pull-through)): a peer that answers `NotFound` with no held block lacks the blob, and is negative-cached.
 
 **Negative cache TTL is 5 minutes** — longer than the candidate cache (30 s) because false-STORE results are less time-sensitive than positive-availability snapshots, and shorter than the DHT record TTL (1h) so a publisher that genuinely acquires the blob during the negative window can re-establish reachability after one cache lifetime. The cache key is `(NodeId, hash)` only — the negative cache is purely a request-suppression structure.
 
@@ -92,7 +92,7 @@ For new nodes with the initial reputation of 0.5 ([ADR 008](008-reputation.md#ad
 
 **Inputs:** `rate_per_mb` comes from the signed `StreamResponse` of the discovery open, and `rtt_ms` is the path RTT of that open ([ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). `reputation` is the pulling node's own local score for the peer from [ADR 008 § Local Score Calculation](008-reputation.md#local-score-calculation) (a never-interacted peer is treated as the neutral 0.5).
 
-**Reputation is a graded weight, not a veto.** It enters selection only through the `1 / max(reputation, 0.1)²` term above, which caps the worst-case penalty at 100×. There is no pre-scoring minimum-reputation filter: a sufficiently cheap or close node can outrank a poorly-reputed one, and that is intended — [ADR 008](008-reputation.md#adr-008-reputation-system) treats the local score as a subjective preference signal, not admission control. Pool membership is decided by bonding and authorization, not by reputation.
+**Reputation is a graded weight, not a veto.** It enters selection only through the `1 / max(reputation, 0.1)²` term above, which caps the worst-case penalty at 100×. There is no pre-scoring minimum-reputation filter: a sufficiently cheap or close node can outrank a poorly-reputed one, and that is intended — [ADR 008](008-reputation.md#adr-008-reputation-system) treats the local score as a subjective preference signal, not admission control. Pool membership is decided by participation and authorization, not by reputation.
 
 #### Tie-breaking
 
@@ -102,15 +102,15 @@ This score orders a node's upstream candidates on its cache-miss pull leg — th
 
 ### On-chain Registration
 
-Node identity is the iroh `NodeId` (ed25519 public key). All bonded nodes register in `CapacityBond` — the on-chain contract holding `NodeId → (Ethereum address, multiaddrs, region, active flag)`. The contract surface (`NodeInfo` struct, `registerNode` with atomic NodeId↔Ethereum binding and ed25519 ownership proof, `updateMultiaddrs`, `deregisterNode`, `reclaimNodeId`, events, gas costs) is specified in [ADR 003 § Node Registry](003-payments.md#node-registry). Nodes and clients build their peer view from this registry on startup (see [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) and [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure)).
+Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in `OperatorRegistry`, the on-chain contract holding `NodeId → (Ethereum address, multiaddrs, region, active flag)`. The contract surface (`NodeInfo` struct, `registerNode` with atomic NodeId↔Ethereum binding and ed25519 ownership proof, `updateMultiaddrs`, `deregisterNode`, `reclaimNodeId`, events, gas costs) is specified in [ADR 003 § Node Registry](003-payments.md#node-registry). Nodes and clients build their peer view from this registry on startup (see [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) and [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure)).
 
 ## Consequences
 
 ### Positive
 
 - No external infrastructure is reachable — origin-backed nodes completely hide their backends, so no client or node can bypass the payment layer via a direct storage URL
-- All nodes share the same discovery and transport protocols. The cache-only role remains permissionless — any participating operator may pull cached blobs from authorized origins and re-serve them while it holds a live origin attestation for each ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). The origin role is DAO-governed: governance vets a publisher wallet in `OriginAssignment`, the vetted publisher seats its own operators, and namespace 0 (content published without a namespace) has no authorized origins. See [ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority) and [ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces)
-- Node discovery reads directly from the on-chain registry. Per-node discovery bandwidth is negligible and bounded by the bonded operator set. The active set is authoritative
+- All nodes share the same discovery and transport protocols. The cache-only role remains permissionless: any participating operator may pull cached blobs from authorized origins and re-serve them while it holds a live origin attestation for each ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). The origin role is DAO-governed: governance vets a publisher wallet in `OriginAssignment`, the vetted publisher seats its own operators, and namespace 0 (content published without a namespace) has no authorized origins. See [ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority) and [ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces)
+- Node discovery reads directly from the on-chain registry. Per-node discovery bandwidth is negligible and bounded by the registered operator set. The active set is authoritative
 - Content discovery via `cdn/dht/v1` provides targeted O(log N) provider lookup; a discovery open confirms live availability. No stale content inventory to maintain — stale DHT records self-expire within TTL (1 hour)
 - The candidate cache prevents redundant discovery rounds for popular content within a 30-second window
 - Once a node in a region caches a blob, other regional nodes pull from it at competitive rates rather than origin-backed prices — popular content gets cheaper as it spreads

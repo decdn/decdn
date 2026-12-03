@@ -41,6 +41,7 @@ contract PaymentPool is PaymentPoolBase {
     /// @param sweepDomain_    CCTP domain of the governance chain.
     /// @param disputeWindow_  Grace window in seconds.
     /// @param operatorBps_    Same-transaction operator share (at most 10000).
+    /// @param minSweep_       Smallest sweep batch total in USDC base units.
     /// @param minDeposit_     Minimum credited `openPool` deposit.
     /// @param pauser_         The address that may pause inflows.
     constructor(
@@ -50,9 +51,10 @@ contract PaymentPool is PaymentPoolBase {
         uint32 sweepDomain_,
         uint32 disputeWindow_,
         uint256 operatorBps_,
+        uint64 minSweep_,
         uint64 minDeposit_,
         address pauser_
-    ) PaymentPoolBase(usdc_, disputeWindow_, operatorBps_, minDeposit_, pauser_) {
+    ) PaymentPoolBase(usdc_, disputeWindow_, operatorBps_, minSweep_, minDeposit_, pauser_) {
         if (address(tokenMessenger_) == address(0) || sweepRecipient_ == address(0)) {
             revert ZeroAddress();
         }

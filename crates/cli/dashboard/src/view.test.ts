@@ -672,38 +672,6 @@ describe("seatLine", () => {
     const low = seatLine({ ...seat, epochs_left: 3, low_deposit: true });
     expect(low.alert).toBe(true);
     expect(low.fix).toBe("decdn node deposit fund");
-    expect(low.text).toBe(
-      "Participating since epoch 2960. The deposit lasts 3 more epochs.",
-    );
-  });
-
-  it("says one more epoch in the singular", () => {
-    const low = seatLine({ ...seat, epochs_left: 1, low_deposit: true });
-    expect(low.text).toBe(
-      "Participating since epoch 2960. The deposit lasts 1 more epoch.",
-    );
-  });
-
-  it("gives the reason for a low deposit with no epoch count", () => {
-    const low = seatLine({ ...seat, epochs_left: null, low_deposit: true });
-    expect(low.text).toBe(
-      "Participating since epoch 2960. The deposit runs low.",
-    );
-  });
-
-  it("gives the reason for a joining operator's low deposit", () => {
-    const joining = seatLine({
-      ...seat,
-      participation: "joining",
-      participating: false,
-      participating_since: 2961,
-      epochs_left: 2,
-      low_deposit: true,
-    });
-    expect(joining.text).toBe(
-      "Joins at epoch 2961. The deposit lasts 2 more epochs.",
-    );
-    expect(joining.alert).toBe(true);
   });
 
   it("names fund and rejoin for a lapse", () => {

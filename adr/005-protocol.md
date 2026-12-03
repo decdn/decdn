@@ -95,7 +95,7 @@ The coverage bitmap holds at most `MAX_COVERAGE_BLOCKS` blocks (1,600 blocks, 10
 
 #### Pull-through
 
-A node runs its network miss path only for a requester that is not a participating operator. The node knows the requester from the connection. A registered node that does not participate, such as an origin with no deposit or a lapsed operator, gets the service of a client. A node that pulls for another node would let proxies chain, and partial holders that pull for each other would loop. Serving from the node's own origin backend is not a miss path, so an origin answers a node as it answers a client. There is no request flag.
+A node runs its network miss path only for a requester that is not a participating operator ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). The node knows the requester from the connection. A node that pulls for another node would let proxies chain, and partial holders that pull for each other would loop. Serving from the node's own origin backend is not a miss path, so an origin answers a node as it answers a client. There is no request flag.
 
 Before the first voucher, a node does this for an open, and nothing more:
 
@@ -170,7 +170,7 @@ The client includes `ethereum_address` and `binding_signature` in the first `Str
 
 The delivering node advertises its `rate_per_mb` in `StreamResponse`. The payer accepts by sending the first voucher, or it cancels the stream and tries another node. There is no surprise pricing. `timestamp_us` in `StreamResponse` is the requester-generated microsecond timestamp from `StreamRequest`, echoed back unchanged.
 
-`operator_sig` is an EIP-712 secp256k1 signature over `{hash, ok, rate_per_mb, timestamp_us}`. The operator signs it with its Ethereum key. `CapacityBond.registerNode` binds that key to the node's NodeId ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)). `operator_sig` is mandatory and non-empty on every `StreamResponse`, including the answer to a discovery open. The signature covers the full signed body, so a party cannot alter a signed field and reuse a valid signature. `ok` is a message-integrity field: a node cannot change the delivery status of a signed answer.
+`operator_sig` is an EIP-712 secp256k1 signature over `{hash, ok, rate_per_mb, timestamp_us}`. The operator signs it with its Ethereum key. `OperatorRegistry.registerNode` binds that key to the node's NodeId ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)). `operator_sig` is mandatory and non-empty on every `StreamResponse`, including the answer to a discovery open. The signature covers the full signed body, so a party cannot alter a signed field and reuse a valid signature. `ok` is a message-integrity field: a node cannot change the delivery status of a signed answer.
 
 ```solidity
 bytes32 constant STREAM_RESPONSE_TYPEHASH = keccak256(
@@ -178,26 +178,26 @@ bytes32 constant STREAM_RESPONSE_TYPEHASH = keccak256(
 );
 
 EIP712Domain({
-    name: "CapacityBond",
+    name: "OperatorRegistry",
     version: "1",
     chainId: <deployment chain>,
-    verifyingContract: <CapacityBond address>
+    verifyingContract: <OperatorRegistry address>
 })
 ```
 
-The signature uses the `CapacityBond` EIP-712 domain. The client binding uses the same domain ([ADR 003 § Binding Message Format](003-payments.md#binding-message-format)). The origin attestation that a DHT record carries uses it too ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). Each message has its own type name, so a signature over one type never verifies as a signature over another type. The domain binds each signature to one chain and one deployment. A verifier identifies the deployment by the `CapacityBond` address. No contract reads a `StreamResponse` signature: it is off-chain evidence.
+The signature uses the `OperatorRegistry` EIP-712 domain. The client binding uses the same domain ([ADR 003 § Binding Message Format](003-payments.md#binding-message-format)). The origin attestation that a DHT record carries uses it too ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). Each message has its own type name, so a signature over one type never verifies as a signature over another type. The domain binds each signature to one chain and one deployment. A verifier identifies the deployment by the `OperatorRegistry` address. No contract reads a `StreamResponse` signature: it is off-chain evidence.
 
 `hash` echoes the hash of the `StreamRequest`. Implementers include it when they build and verify the typed data. The signed `StreamResponse` names no pool and no payer. It is a statement by the node about its own serve of a hash, so a third party can verify it without the request. A pull receipt carries it as portable evidence ([Appendix: Pull Receipts](appendix-pull-receipts.md#appendix-pull-receipts)). The signed-field set is the v1 baseline. Per [ADR 013 § Signed Field Freezing](013-schema-evolution.md#signed-field-freezing), any change to this set is a Tier 3 ALPN bump. No signed field holds the blob size. A response states the size only in its size proof, which the receiver verifies against `hash` ([§ Bounded byte ranges](#bounded-byte-ranges)).
 
 **The node signs only a timestamp near its own clock.** A requester MUST stamp `timestamp_us` from its current wall clock. The node refuses a `StreamRequest` whose `timestamp_us` differs from its own clock by more than 30 seconds. The refusal is a stream reset with the `TIMESTAMP_SKEW` error code ([ADR 013 § Application Error Codes](013-schema-evolution.md#application-error-codes)) and no signed response. So every timestamp the node signs lies within 30 seconds of its clock at admission. The bound matters because other parties read the signed timestamp: a pull receipt carries it as the approximate time of each serve. Without the bound, a node would sign a serve time that the requester chose. The node checks the timestamp once, at admission. Later responses on the stream sign the same timestamp as it ages, so a transfer can run longer than 30 seconds.
 
-Connection-level peer identity is authenticated by the iroh QUIC handshake against the registered NodeId (Ed25519). Message-body attribution relies on `operator_sig`: a verifier recovers the Ethereum address with `ecrecover` and confirms that it maps to the expected NodeId through `CapacityBond.nodeIdOf` ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)). Recovery is by ECDSA only, never ERC-1271 ([ADR 024 § The signature partition](024-account-abstraction.md#the-signature-partition)). There is no opt-out. Requesters MUST reject responses with missing or zero-length `operator_sig`, and MUST recover the signature to the peer's registered operator address before acting on the response. A length check alone leaves the quote unattributed: selection reads `ok` and `rate_per_mb` off the response, and neither binds the peer to anything until the signature recovers. A response that fails to verify is dropped as requester-local policy — it MUST NOT be scored against the peer, because a signature that does not recover attributes nothing to anyone.
+Connection-level peer identity is authenticated by the iroh QUIC handshake against the registered NodeId (Ed25519). Message-body attribution relies on `operator_sig`: a verifier recovers the Ethereum address with `ecrecover` and confirms that it maps to the expected NodeId through `OperatorRegistry.nodeIdOf` ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)). Recovery is by ECDSA only, never ERC-1271 ([ADR 024 § The signature partition](024-account-abstraction.md#the-signature-partition)). There is no opt-out. Requesters MUST reject responses with missing or zero-length `operator_sig`, and MUST recover the signature to the peer's registered operator address before acting on the response. A length check alone leaves the quote unattributed: selection reads `ok` and `rate_per_mb` off the response, and neither binds the peer to anything until the signature recovers. A response that fails to verify is dropped as requester-local policy — it MUST NOT be scored against the peer, because a signature that does not recover attributes nothing to anyone.
 
 The signature has three costs:
 
 - The node computes one secp256k1 EIP-712 signature for each `StreamResponse`, about 1 ms. A discovery round costs this signature on every candidate that answers, not only on the node that the requester pays.
 - `operator_sig` adds about 65 bytes to each `StreamResponse`. For a discovery answer that the requester cancels, this overhead is meaningful. Before a multi-MB delivery, it is negligible.
-- A verifier uses `ecrecover` and a `CapacityBond.nodeIdOf` lookup to attribute a message to a NodeId. It does not verify directly against the iroh key. Clients and requesting nodes already keep the binding cache for voucher attribution, so the extra cost is one map lookup for each verification.
+- A verifier uses `ecrecover` and an `OperatorRegistry.nodeIdOf` lookup to attribute a message to a NodeId. It does not verify directly against the iroh key. Clients and requesting nodes already keep the binding cache for voucher attribution, so the extra cost is one map lookup for each verification.
 
 #### Serving rule
 
@@ -306,7 +306,7 @@ Delivery and payment are not lock-stepped at the chunk. A payer pays ahead withi
 
 ### Node metadata
 
-Node-level metadata is a single field: the node's self-reported region. A node declares its region on-chain as `regionHint` at `CapacityBond.registerNode`. The `CapacityBond` registry refresh resolves the active set into a `NodeId → region` map. See [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata) and [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation).
+Node-level metadata is a single field: the node's self-reported region. A node declares its region on-chain as `regionHint` at `OperatorRegistry.registerNode`. The `OperatorRegistry` refresh resolves the active set into a `NodeId → region` map. See [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata) and [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation).
 
 The region is an ISO 3166-1 alpha-2 country code. It is self-attested and accepted at face value. A client penalizes a node whose observed RTT contradicts the claimed region (e.g., RTT > 150 ms to a node in the same claimed region). See [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh) for the region-misreporting mitigation.
 
@@ -348,7 +348,7 @@ Operators set the layers under `[serve.rate_limit]`. A rate of `0` turns a layer
 
 **Why these defaults.** One request is one stream, and an honest client opens one stream per pull leg, with up to 100 at once on one connection ([§ Concurrent stream limits](#concurrent-stream-limits)). A discovery open is one stream too, so a fetch spends one request on each candidate before it pays. A node pulling on a cache miss shares one `NodeId` across all its pulls. `decdn-client` reads a `RATE_LIMITED` reset as back-off, not as a fault.
 
-**Why NodeId and global, not signer or IP.** The layers key on the connection, not on the voucher signer. A signer key is free to rotate, and a node keeps no per-signer rate memory ([ADR 003](003-payments.md#adr-003-payment-model)). The per-peer layer bounds a peer that keeps its `NodeId`. Clients are not registered operators and can rotate `NodeId` for free ([ADR 003 § Discovery-open load](003-payments.md#discovery-open-load)), so a peer that rotates its `NodeId` meets only the global cap. The node keys no layer on the source IP. The relay does not show the client address to the node, so an attacker that dials through a relay skips such a layer at no cost. Honest peers behind one NAT share one address, so such a layer refuses them together ([#2505](https://github.com/decdn/decdn/issues/2505)).
+**Why NodeId and global, not signer or IP.** The layers key on the connection, not on the voucher signer. A signer key is free to rotate, and a node keeps no per-signer rate memory ([ADR 003](003-payments.md#adr-003-payment-model)). The per-peer layer bounds a peer that keeps its `NodeId`. Clients are unregistered and can rotate `NodeId` for free ([ADR 003 § Discovery-open load](003-payments.md#discovery-open-load)), so a peer that rotates its `NodeId` meets only the global cap. The node keys no layer on the source IP. The relay does not show the client address to the node, so an attacker that dials through a relay skips such a layer at no cost. Honest peers behind one NAT share one address, so such a layer refuses them together ([#2505](https://github.com/decdn/decdn/issues/2505)).
 
 **Metrics.** `decdn_serve_rate_limit_rejected_{per_peer,global}_total`, two sibling counters, unlabeled. Each refused stream counts on the counter of the layer that refused it first.
 

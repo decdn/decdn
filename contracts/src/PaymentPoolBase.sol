@@ -106,6 +106,12 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable operatorBps;
 
+    /// @notice Smallest batch total `sweep` sends, in USDC base units. Each
+    ///         sweep costs one receive on the governance chain, so the batch
+    ///         total, not each operator's share, must cover it.
+    // forge-lint: disable-next-line(screaming-snake-case-immutable)
+    uint64 public immutable minSweep;
+
     /// @notice Minimum credited `openPool` deposit in USDC base units. `0`
     ///         leaves the Sybil floor dormant. `topUp` is exempt.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
@@ -274,8 +280,8 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     error GraceWindowActive();
     /// @notice Batch view arrays differ in length.
     error LengthMismatch();
-    /// @notice No listed operator holds a pending share.
-    error NothingToSweep();
+    /// @notice The batch total is below `minSweep`.
+    error BelowMinSweep(uint256 total, uint256 minSweep);
     /// @notice A sweep batch is empty or longer than `MAX_SWEEP_BATCH`.
     error BadSweepBatch(uint256 length);
     /// @notice `pause` or `unpause` from an address other than `pauser`.
@@ -290,16 +296,23 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     /// @param usdc_          Native USDC on this chain.
     /// @param disputeWindow_ Grace window in seconds.
     /// @param operatorBps_   Same-transaction operator share (at most 10000).
+    /// @param minSweep_      Smallest sweep batch total in USDC base units.
     /// @param minDeposit_    Minimum credited `openPool` deposit (`0` is dormant).
     /// @param pauser_        The address that may pause inflows.
-    constructor(IERC20 usdc_, uint32 disputeWindow_, uint256 operatorBps_, uint64 minDeposit_, address pauser_)
-        EIP712("PaymentPool", "1")
-    {
+    constructor(
+        IERC20 usdc_,
+        uint32 disputeWindow_,
+        uint256 operatorBps_,
+        uint64 minSweep_,
+        uint64 minDeposit_,
+        address pauser_
+    ) EIP712("PaymentPool", "1") {
         if (address(usdc_) == address(0) || pauser_ == address(0)) revert ZeroAddress();
         if (operatorBps_ > BPS_DENOMINATOR) revert OperatorBpsAboveWhole(operatorBps_);
         usdc = usdc_;
         disputeWindow = disputeWindow_;
         operatorBps = operatorBps_;
+        minSweep = minSweep_;
         minDeposit = minDeposit_;
         pauser = pauser_;
         DOMAIN_SEPARATOR = _domainSeparatorV4();
@@ -519,10 +532,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     ///         bytes to the governance chain in one bridge transfer.
     ///         Permissionless. Takes 1 to `MAX_SWEEP_BATCH` operators. Skips an
     ///         entry with no pending share, so a repeated entry or an operator
-    ///         swept first by someone else never reverts the batch. Needs a
-    ///         non-zero batch total; the caller decides when a total is worth
-    ///         the receive on the governance chain. Resets every swept
-    ///         `pending` before the bridge call.
+    ///         swept first by someone else never reverts the batch. Needs the
+    ///         batch total to be non-zero and at least `minSweep`. Resets every
+    ///         swept `pending` before the bridge call.
     function sweep(address[] calldata operators) external nonReentrant {
         uint256 n = operators.length;
         if (n == 0 || n > MAX_SWEEP_BATCH) revert BadSweepBatch(n);
@@ -539,9 +551,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
             total += p.usdc;
             emit Swept(operator, p.servedBytes, p.usdc);
         }
-        // A zero test on a summed amount, not a balance comparison.
-        // slither-disable-next-line incorrect-equality
-        if (total == 0) revert NothingToSweep();
+        if (total == 0 || total < minSweep) revert BelowMinSweep(total, minSweep);
         SweepShare[] memory shares = new SweepShare[](k);
         for (uint256 i = 0; i < k; i++) {
             shares[i] = found[i];

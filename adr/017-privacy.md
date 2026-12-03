@@ -38,7 +38,7 @@ Each row is a discrete data exposure. **ID** back-references the analysis and di
 | P-09 | Discovery-open content leakage | Every node that gets a discovery open (the candidate set) learns which content hash the requester wants, and the pool and payer address that the open names | T2 | [005](005-protocol.md#discovery-opens) § Discovery opens |
 | P-10 | Cache miss detection | Discovery opens triggered by cache misses are visible to the targeted DHT candidate set, plus DHT FIND_VALUE traffic is visible to nodes close to the hash in keyspace — both reveal regionally uncommon content | T2 | [001](001-network.md#adr-001-network-topology-and-peer-mesh) § Content Discovery |
 | P-11 | Discovery-to-delivery correlation | The winner's discovery open becomes its paid stream, and a pull from the 30-second candidate cache ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh)) follows a recent discovery round, so the link between discovery and delivery is trivially observable | T2 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [005](005-protocol.md#adr-005-wire-protocol) |
-| P-12 | Registry node enumeration | Reading the on-chain `CapacityBond` active set (`getRegisteredNodes`) enumerates every active node with its self-reported `regionHint` | T1 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [003](003-payments.md#adr-003-payment-model) |
+| P-12 | Registry node enumeration | Reading the on-chain `OperatorRegistry` registered set (`getRegisteredNodes`) enumerates every registered node with its self-reported `regionHint` | T1 | [001](001-network.md#adr-001-network-topology-and-peer-mesh), [003](003-payments.md#adr-003-payment-model) |
 | P-13 | GeoIP inference | Self-reported `regionHint` combined with IP addresses from `multiaddrs` enables geolocation | T2 | [001](001-network.md#adr-001-network-topology-and-peer-mesh) |
 | P-15 | RPC provider query visibility | Registry queries, notice-list polling, and rate-bounds lookups are visible to the RPC provider | T3 | [architecture.md](architecture.md#architecture-overview) § Trust Assumptions |
 | P-17 | Relay connection metadata | iroh relays see source/destination IP pairs and connection timing for relayed connections | T3 | [architecture.md](architecture.md#architecture-overview) § Trust Assumptions |
@@ -60,7 +60,7 @@ BLAKE3 hashes are deterministic global identifiers; repeated requests are correl
 
 ##### Payment and identity linkability (P-02, P-03, P-07)
 
-On-chain data links a pool owner to the provider addresses it pays, revealed at redemption; settlement amounts make node revenue computable; `CapacityBond` publishes node identity and network location. Inherent to the accountability model — participation and settlement require on-chain identities and state. Acceptable for the PoC (testnet, no real economic value).
+On-chain data links a pool owner to the provider addresses it pays, revealed at redemption; settlement amounts make node revenue computable; `OperatorRegistry` publishes node identity and network location. Inherent to the accountability model: registration, the deposit and settlement require on-chain identities and state. Acceptable for the PoC (testnet, no real economic value).
 
 ##### Settlement volume leakage (P-22)
 

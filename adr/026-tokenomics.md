@@ -1,22 +1,21 @@
 # ADR 026: Tokenomics
 
-**Date:** 2026-05-27
 **Status:** Draft
 
 ## Context
 
-The economic model — sitting on top of paid byte delivery ([ADR 003](003-payments.md#adr-003-payment-model)) — must hold up against four objectives, all weighted equally:
+The economic model sits on top of paid byte delivery ([ADR 003](003-payments.md#adr-003-payment-model)). It must hold up against four objectives, all weighted equally:
 
-1. **Simplicity / smaller contract surface.** Audit burden and operational complexity scale with the number of cooperating contracts, epoch-bucket accounting paths, and pull-claim windows.
-2. **Token value accrual.** TOKEN demand must scale with network usage; the demand mechanism must be mechanically tied to capacity growth rather than to a promise of yield.
-3. **Operator decentralization.** Structurally favor a diverse operator set over a few large operators.
-4. **Regulatory defensibility.** Avoid framing that resembles an investment contract under the Howey test — particularly the "solely from the efforts of others" prong.
+1. **Simplicity / smaller contract surface.** Audit burden and operational complexity scale with the number of cooperating contracts, epoch-bucket accounting paths and pull-claim windows.
+2. **An operational use for TOKEN.** TOKEN demand must come from the use of the network's capacity, not from a promise of yield.
+3. **Operator decentralization.** The design must favor a diverse operator set over a few large operators.
+4. **Regulatory defensibility.** The design must not resemble an investment contract under the Howey test, in particular the "solely from the efforts of others" prong.
 
-This ADR is the canonical economic-model umbrella. It implements a **work-token model** (Livepeer / Helium / Filecoin lineage): every node operator bonds TOKEN proportional to the bandwidth capacity it serves, in a single capacity-gated contract. There is no passive yield to holders. Governance is operator-only.
+This ADR is the economic-model umbrella. TOKEN is an input that operators consume. Each operator holds a TOKEN deposit in `OperatorRegistry`, and each epoch the registry burns a share of TOKEN supply from it, in proportion to the operator's declared capacity ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)). Holding TOKEN earns nothing and gives no vote. Governance is operator-only.
 
 ### Inputs assumed by this ADR
 
-Pre-mainnet design with no holder-compensation or contract-migration concerns. ~$1M+ pre-seed USDC capital secured (planning target $3M); program structure is operational and tracked separately. 2026 unmetered-bandwidth provider economics (1 Gbps VPS, 10 Gbps dedicated, 100 Gbps edge tiers); dedicated-bandwidth nodes are realistic at every scale band the protocol is sized for.
+Pre-mainnet design with no holder-compensation or contract-migration concerns. About $1M+ pre-seed USDC capital is secured (planning target $3M); program structure is operational and tracked separately. 2026 unmetered-bandwidth provider economics (1 Gbps VPS, 10 Gbps dedicated, 100 Gbps edge tiers) apply; dedicated-bandwidth nodes are realistic at every scale band the protocol is sized for.
 
 ## Decision
 
@@ -24,132 +23,76 @@ The protocol's economic model is defined by the following sections.
 
 ### Supply and distribution
 
-**Supply.** 1,000,000,000 TOKEN, fixed at genesis. TOKEN is a plain `ERC20` with `ERC20Permit`. The genesis mint is the only mint, so `totalSupply` stays at 1B.
+**Supply.** 1,000,000,000 TOKEN at genesis. TOKEN is an `ERC20` with `ERC20Burnable` and `ERC20Permit`. The genesis mint is the only mint. Operators burn TOKEN from their deposits each epoch, so `totalSupply` only falls ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)).
 
-#### No auto-bond on vest
+#### Vesting releases liquid TOKEN
 
-Vesting contracts release TOKEN unlocked into the recipient's wallet. Bonding into `CapacityBond` is opt-in and requires operating a node. Recipients who do not operate hold liquid TOKEN; they have no passive-yield path and no governance weight (see [§ Governance](#governance)). This is the regulatory-cleanliness pillar: passive holding earns nothing.
+Vesting contracts release TOKEN unlocked into the recipient's wallet. Funding a deposit in `OperatorRegistry` is opt-in and needs a running node. A recipient that does not operate holds liquid TOKEN. It has no yield path and no governance weight (see [§ Governance](#governance)). Passive holding earns nothing.
 
 #### No protocol-issued node-bootstrap fund
 
-Bootstrap supply-side incentive is funded externally via $1M+ pre-seed USDC capital, eliminating TOKEN-price reflexivity in subsidy purchasing power. Program structure is operational and tracked separately. See [§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc).
+External pre-seed USDC capital ($1M+) funds the bootstrap supply-side incentive. Subsidy purchasing power therefore does not depend on TOKEN's price. Program structure is operational and tracked separately. See [§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc).
 
-### Capacity-bond curve
+### The capacity burn
 
-Every operator must bond TOKEN proportional to the bandwidth capacity it declares. The bond is the only TOKEN-side requirement on operators. There is no optional lock for additional yield. The global `minBond` entry floor also applies: entry needs a bond of at least `max(minBond, bond_required(declaredMbps))` (see [§ Minimum bond is non-retroactive](#minimum-bond-is-non-retroactive)).
+The deposit and its burn are TOKEN's one protocol use. [ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn) defines them. In summary:
 
-**Bond formula.**
+- Each epoch, a participating operator pays `d × k × totalSupply` TOKEN, where `d = max(declaredMbps, floor)` ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)).
+- The registry burns what it charges. The operator holds nothing from a used epoch that it can sell or redeem.
+- The deposit pays the burn and nothing else. It earns nothing. The operator can withdraw what has not been burned.
+- The charge is per declared Mbps, busy or idle. Traffic, revenue and other operators do not change it.
+- Governance moves only `k`, in steps of 50% to 120% per epoch, and the floor `minDeclaredMbps`, within [100, 1000] Mbps ([ADR 042 § k](042-participation-and-capacity-burn.md#k), [ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
+- Declared capacity is self-attested. It buys no traffic. It sets the per-epoch clamp on the operator's vote credit ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)).
 
-```
-bond_required(Mbps) = k × Mbps^α
-```
+**Decentralization pressure.** The burn is linear in declared capacity. Every identity pays for at least its floor, so splitting one operator into many never costs less than one identity at the same capacity. The per-operator vote cap bounds the weight of a large operator ([ADR 036 § Concentration](036-served-bytes-voting-weight.md#concentration)).
 
-| Parameter | Default | Governable range | Notes |
-|---|---:|---|---|
-| α (exponent) | 1.2 | [1.0, 1.8] | 1.0 = linear (no decentralization pressure); 1.8 = strong concentration penalty |
-| k (bond constant, TOKEN) | 12.6 | bounded by 1G tier ∈ [10K, 200K TOKEN] | Picked so `bond_required(1000) ≈ 50,000 TOKEN` |
-| `MAX_CAPACITY_PER_OPERATOR` | 200 Gbps | [50, 1000] Gbps | Prevents one operator cornering edge-tier capacity |
-| `MIN_CAPACITY_PER_OPERATOR` | 10 Mbps | [10, 1000] Mbps | Floor on declared capacity; bars sub-floor dust registration. ~200 TOKEN bond at the default. The lower bound equals the default, so governance can only raise the floor |
+**Supply impact.** At the example `k = 10⁻⁹` and a 1,000,000,000 supply, a 100 Mbps seat burns 100 TOKEN per epoch. 1,000 such seats burn about 0.5% of supply per year. Each epoch burns a share of the remaining supply, so supply decays and never runs out.
 
-**Worked numbers at α=1.2, k=12.6.**
-
-| Tier | Capacity | Bond | Bond per Mbps | Ratio vs 1G |
-|---|---:|---:|---:|---:|
-| Floor | 10 Mbps | 200 TOKEN | 20 | 0.4× |
-| Entry | 1 Gbps | 50,000 TOKEN | 50 | 1.0× |
-| Mid | 10 Gbps | 795,000 TOKEN | 80 | 1.6× |
-| Edge | 100 Gbps | 12,600,000 TOKEN | 126 | 2.5× |
-
-The super-linear curve makes high-capacity operators pay more per Mbps. At α=1.2 the 100G tier pays 2.5× the 1G per-Mbps rate — the curve's decentralization-pressure target.
-
-**Capacity floor.** `MIN_CAPACITY_PER_OPERATOR` bounds the curve from below, symmetric to `MAX_CAPACITY_PER_OPERATOR`. Without a floor the curve evaluates to ~13 TOKEN at 1 Mbps — far below the value of the registered-operator slot that bond buys. A slot counts toward operator-set cardinality (reputation diversity) and the governance vote-cap denominator (see [§ Governance](#governance) and [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)), and the entry `bond()` that lifts the bond to `minBond` stamps the `firstBondedAt` that anchors the operator's `age_ramp` governance weight (see [§ Governance](#governance)). The 10 Mbps default sets that entry bond at ~200 TOKEN: cheap enough for small and residential operators to test the waters, an order of magnitude above the sub-floor dust cost. Because the floor's governable lower bound equals its default, governance can only raise it — the sub-floor case never reopens — while the 1 Gbps ceiling on the floor keeps it far below `MAX_CAPACITY_PER_OPERATOR`'s 50 Gbps minimum, so the two bounds cannot cross.
-
-**Bond lifecycle.**
-
-- `CapacityBond.bond(amount)` deposits the bond (emitting `Bonded`) and `CapacityBond.declareMbps(declaredMbps)` self-attests capacity (emitting `MbpsDeclared`). Declared capacity is operator-self-attested; it is not verified at registration. Vote weight, per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight), is sourced from `FeeRouter.bytesInWindow` (proven delivered bytes), capped per epoch at what the operator's declared capacity could physically deliver over that epoch. Over-declaration still buys no weight — the cap only ever narrows counted bytes, never widens them — so the bond cost remains the primary structural disincentive against tier inflation. Under-declaration does cap weight: an operator that declares less capacity than it delivers has its vote weight clamped to the declared tier for that epoch.
-- Declared capacity must fall within `[MIN_CAPACITY_PER_OPERATOR, MAX_CAPACITY_PER_OPERATOR]`: `declareMbps(declaredMbps)` reverts on a declaration below the floor or above the ceiling (the band is validated, not silently coerced to a bound), so every registered slot carries at least `bond_required(MIN_CAPACITY_PER_OPERATOR)` of bond. The single exception is `declareMbps(0)` from an **inactive** operator — the tier-release path described under *Full exit* below, which by construction cannot apply to a registered slot.
-- **On-chain coupling enforcement and governance (shipped).** `bond_required` is evaluated on-chain by `BondMath.bondRequired(mbps, k, α)` — a linked library, so the fixed-point `pow` math stays out of `CapacityBond`'s near-EIP-170 runtime size — and exposed as `CapacityBond.bondRequired(mbps)` for off-chain bond-sizing. The coupling `activeBond ≥ bond_required(declaredMbps)` is enforced at the operator-initiated mutation sites — `declareMbps` (raising the tier), `unbond` (lowering the bond), and `registerNode` — so an operator cannot serve a tier it has not bonded for. The coefficients are governance-tunable via `CapacityBond.setK` / `setAlpha` (`GOVERNANCE_ROLE`): α is hard-bounded to `[1.0, 1.8]`, and `k` is bounded indirectly by requiring the resulting 1 Gbps-tier bond `bond_required(1000)` to stay within `[10K, 200K TOKEN]` against the live α (the bound that co-pins `k`). A combined retune must order the two `set*` calls so each individual step keeps the 1 Gbps tier in range.
-- **Tenure follows the bond.** An entry stamps `firstBondedAt` when no tenure runs. An `unbond` that leaves the active bond below `bondFloorAtActivation` ends the tenure and clears the stamp. The next entry stamps a new one. `deregisterNode` keeps the bond, so it keeps tenure. [ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula) defines an entry and the end of a tenure. Without the reset, one actor could age many addresses with the same TOKEN, because `unbond` returns it at once ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
-- Changing tiers is permitted at any time by re-calling `declareMbps(newMbps)`; raising bond uses `bond(...)`, and lowering it uses `unbond(amount)`, which returns the TOKEN in the same transaction. `unbond` is never pausable: a pause halts intake and serving, never an operator's exit. There is no atomic `register`-style deposit/refund on the shipped surface.
-- **Full exit runs through deregistration.** `unbond`'s floor is `bond_required(declaredMbps)`, so the declared tier is what pins the residual bond. `deregisterNode` clears `declaredMbps` — emitting `MbpsDeclared(operator, old, 0)` so tier indexers stay in sync — which is what makes the full-exit path [ADR 003 § Node Registry](003-payments.md#node-registry) describes actually reachable. The complete sequence is `deregisterNode()` → `unbond(activeBond)`. Deregistration does not move the bond, so an operator who re-registers instead of exiting needs no new funds — but must re-declare their tier.
-  **Inactive operators exit via `declareMbps(0)` instead.** `deregisterNode` requires an active node (it reverts `NodeNotActive`), and there are two states a tier can stand in that it cannot be called from:
-  - **Bonded and declared but never registered** — the state `decdn node bond --mbps N` leaves behind on its own.
-  - **Displaced by `reclaimNodeId`**: this deactivates without clearing the tier.
-
-  `declareMbps(0)` is therefore accepted from an operator that is **not active**, and only then: it is the one value below the band floor `MIN_CAPACITY_PER_OPERATOR` that does not revert, and it skips the curve check as well. An **active** operator's `declareMbps(0)` still reverts `DeclaredCapacityOutOfBand` — the release is not a second, unlogged way to leave the active set, and a registered node still exits through `deregisterNode` (which alone removes it from the registered set and bumps `registrationNonce`).
-
-  **Why the release exists.** An inactive operator can always declare *down* to `minCapacityMbps` and unbond everything above `bond_required(minCapacityMbps)`. Without the release, that residual stays locked, and the only other route to a full exit is to register again and then deregister.
-
-**Supply impact across scale scenarios.**
-
-Scale scenarios denote total monthly traffic delivered by the network. Peak capacity assumes ~30% average-of-peak utilization (`peak_Gbps ≈ PB/month × 10.3`). Operator mixes are illustrative — the design imposes no preferred mix.
-
-| Scenario | Monthly traffic | Peak capacity | Representative operator mix | Total bonded (α=1.2) | % of 1B supply |
-|---|---:|---:|---|---:|---:|
-| S1 | 1 PB | ~10 Gbps | 10 × 1G | 500K TOKEN | 0.05% |
-| S2 | 10 PB | ~100 Gbps | 50 × 1G + 5 × 10G | 6.475M TOKEN | ~0.6% |
-| S3 | 100 PB | ~1 Tbps | 100 × 1G + 30 × 10G + 5 × 100G | 91.85M TOKEN | ~9.2% |
-| S4 | 500 PB | ~5 Tbps | 500 × 1G + 100 × 10G + 30 × 100G | 482.5M TOKEN | ~48% |
-
-S1 and S2 leave essentially all TOKEN liquid; operators bond TOKEN purchased on market, with early operators' infrastructure costs subsidized off-chain in USDC per [§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc). S3 is the steady-state zone — ~9% bonded gives meaningful demand without supply-lockup pressure. S4 is the design-tension zone: at default α=1.2 the curve absorbs ~half of supply; α-tuning is the lever (at α=1.0 the same S4 mix bonds ~23%).
-
-### What the bond grants and does not grant
+### What participation grants and does not grant
 
 **Grants:**
 
-- Right to register as an active operator at the declared capacity tier.
-- 100% of the operator share of the fee split (60% — see [§ FeeRouter split](#feerouter-split)).
-- Governance voting weight (see [§ Governance](#governance)).
+- A place in the DHT: routing table, K-closest placement, `FIND_NODE` and STORE ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
+- Vote credit for the bytes the operator serves, up to its declared capacity (see [§ Governance](#governance)).
 
-**Does NOT grant:**
+**Does not grant:**
 
-- No passive yield. No gauge boost. No `working_bytes` formula. No vote-escrow time decay. No delegator pool. No epoch-snapshot accounting. None of that contract surface exists.
-- No optional locking for additional yield. The bond is binary: lock to operate; don't lock to not operate.
+- Payment. The operator share of every redemption it serves (90% in the reference deployment, see [§ Fee split](#fee-split)) is paid with or without participation.
+- Traffic. Requesters choose holders by their own RTT, price and reputation measurements.
+- Yield. No gauge boost, no vote-escrow time decay, no delegator pool, no claim on USDC. None of that contract surface exists.
 
-### FeeRouter split
+### Fee split
 
 Each redemption splits in two steps. The split runs on two chains ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
-1. **Operator share, payment chain.** `PaymentPool.redeemMany` pays `operatorBps` of the paid amount to the operator in the same transaction. The reference deployment sets `operatorBps` to 6000 (60%). `operatorBps` is an immutable of each pool, so governance cannot lower it.
-2. **Protocol share, governance chain.** The rest of the redemption accrues in the pool. A permissionless `sweep` sends it to the governance-chain `FeeRouter` over CCTP, together with the operator's served bytes ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
+1. **Operator share, payment chain.** `PaymentPool.redeemMany` pays `operatorBps` of the paid amount to the operator in the same transaction. The reference deployment sets `operatorBps` to 9000 (90%). `operatorBps` is an immutable of each pool, so governance cannot lower it.
+2. **Service fee, governance chain.** The rest of the redemption (10%) accrues in the pool. A permissionless `sweep` sends it over CCTP to `CctpSweepReceiver`, together with the operator's served bytes. The receiver calls `FeeRouter.deposit`, which pays the whole amount to the fee recipient in the same call. `FeeRouter` holds no USDC.
 
-`FeeRouter` splits each swept amount into two legs:
+**The payment path is immutable.** `PaymentPool.sweepRecipient → CctpSweepReceiver.feeRouter → FeeRouter → OperatorRegistry`. Each pointer is an immutable, and the deploy checks the governance-chain part ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
-- **Rebate leg.** `rebateBps` of the amount goes to the operator. The rebate applies only while the operator is active.
-- **Treasury leg.** The treasury (the Timelock) receives the remainder.
+**The fee recipient.** `FeeRouter.feeRecipient` receives every deposit. It is never zero. The deploy takes it as `FEE_RECIPIENT`. Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
 
-Governance sets `rebateBps` with `setSplit`. `rebateBps` is at most 9900, so the treasury leg keeps at least 1% of each deposit and vote weight stays earnable ([ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics)). The treasury address is never zero.
+**Weight credit.** Each deposit also credits served bytes to the operator for the arrival epoch. The credit is `min(servedBytes, amount × 1 MiB / deliveryFloor)`. The operator's paid capacity for the epoch then clamps it to `declaredMbpsAtEpoch × epochLength × 125 000` bytes. An operator that does not participate in the arrival epoch gets no credit. The USDC still goes to the fee recipient.
 
-**Weight credit.** Each deposit also credits served bytes to the operator for the current epoch. The treasury leg prices the credit. The rebate leg never prices it. The credit is `min(servedBytes, treasuryLeg × 1 MiB / deliveryFloor)`. The operator's declared capacity for the epoch then clamps it. An inactive operator gets no credit.
+The per-epoch served-bytes counters do not drive payouts. `DecdnGovernor` reads them as the voting-weight source ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)).
 
-The operator's total share is `operatorBps` plus the rebate leg. The operator is paid on the payment chain where the redemption lands. The rebate arrives on the governance chain.
+**No standing safety/insurance bucket.** There is no dedicated safety/insurance reserve and no `SafetyReserve` contract. User-facing incident recourse for downtime or bad-data delivery is not a protocol contract surface. See [§ Incident recourse](#incident-recourse-no-standing-reserve).
 
-| Setting | `rebateBps` | Operator | Treasury |
-|---|---:|---:|---:|
-| Launch example | 7500 | 60% + 30% = 90% | 10% |
-| Steady example | 0 | 60% | 40% |
+**Node-to-node cache-miss paid pulls follow the same path as every other redemption.** There is no bypass. A self-routed pull pays the service fee on every cycle. The fee is the wash-trading deterrent ([ADR 036 § Wash-trading as vote-buying](036-served-bytes-voting-weight.md#wash-trading-as-vote-buying)).
 
-The table shows example values, not code defaults.
+**Gross client rate.** $0.01/GB: at parity with Bunny.net's budget tier and 4–20× cheaper than major traditional CDNs. No deCDN-specific premium.
 
-The per-epoch served-bytes counters do not drive payouts. `DecdnGovernor` reads them as the voting-weight source per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight).
-
-**No standing safety/insurance bucket.** There is no dedicated safety/insurance reserve and no `SafetyReserve` contract (`ADR 033`). User-facing incident recourse for downtime or bad-data delivery is **not** a protocol contract surface — see [§ Incident recourse](#incident-recourse-no-standing-reserve).
-
-**Node-to-node cache-miss paid pulls follow the same path as every other redemption.** There is no bypass. A self-routed pull pays the protocol share on every cycle. The USDC that stays with the protocol (the treasury leg) is the wash-trading deterrent (see [ADR 036 § Wash-trading as vote-buying](036-served-bytes-voting-weight.md#wash-trading-as-vote-buying)).
-
-**Gross client rate.** $0.01/GB — at parity with Bunny.net's budget tier and 4–20× cheaper than major traditional CDNs. No deCDN-specific premium. The protocol share is absorbed by operator net revenue, recovered through TOKEN-economy exposure (capacity-growth lock demand) and externally-funded pre-seed USDC subsidies.
-
-**Value accrual mechanism.** Capacity-growth lock demand. Every new operator or tier upgrade is a new buyer of TOKEN to bond. The demand is mechanically tied to network capacity growth, not to a promise of yield.
+**TOKEN demand.** Operators buy TOKEN to burn it, in amounts set by the seats and capacity they run. Demand grows with the number of participating operators and their declarations. It does not change with traffic. No contract routes revenue to TOKEN.
 
 ### Recognizing testnet operators
 
-There is **no dedicated on-chain credit and no earmarked allocation** for testnet operators. The protocol has no on-chain operator grant. Any retroactive recognition of verified testnet contribution is a **discretionary off-chain Treasury TGE-unlock distribution** — liquid TOKEN on a cliff/linear schedule the foundation/Treasury sets — with **no protocol contract surface**. This keeps the contract set smaller and sidesteps on-chain grant/vest interactions; early-operator unit economics are carried by the off-chain USDC infrastructure subsidies in [§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc).
+There is **no dedicated on-chain credit and no earmarked allocation** for testnet operators. The protocol has no on-chain operator grant. Any retroactive recognition of verified testnet contribution is a **discretionary off-chain Treasury TGE-unlock distribution**: liquid TOKEN on a cliff/linear schedule that the Treasury allocation's holder sets, with **no protocol contract surface**. This keeps the contract set smaller and avoids on-chain grant/vest interactions. Off-chain USDC infrastructure subsidies carry early-operator unit economics ([§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc)).
 
-**Howey framing.** A discretionary off-chain distribution for prior verifiable work (testnet) is structurally distinct from ongoing service emission: the work that earned it is complete at TGE, and recipients receive liquid TOKEN, not a protocol-mediated yield. Shape matches a founding-contributor grant, not yield to passive bonders.
+**Howey framing.** A discretionary off-chain distribution for prior verifiable work (testnet) is distinct from ongoing service emission. The work that earned it is complete at TGE, and recipients receive liquid TOKEN, not a protocol-mediated yield. Its shape matches a founding-contributor grant.
 
 ### App Incentives
 
-App Incentives (19% / 190M TOKEN) funds demand-side adoption — publishers serving content via deCDN and apps that integrate deCDN as their CDN backend. A customer-acquisition incentive aimed at consumers of the service, not at TOKEN bonders. Publisher Rebates are the volume-scaling demand lever.
+App Incentives (19% / 190M TOKEN) funds demand-side adoption: publishers serving content via deCDN and apps that integrate deCDN as their CDN backend. It is a customer-acquisition incentive aimed at consumers of the service, not at TOKEN holders. Publisher Rebates are the volume-scaling demand lever.
 
 **Distribution mechanism.** 20% unlocked at TGE, then 48-month linear (monthly) into a dedicated Timelock-controlled multisig (separate wallet from operational Treasury for accounting cleanliness). No on-chain contract; both sub-programs are Treasury-multisig-administered.
 
@@ -167,12 +110,6 @@ App Incentives (19% / 190M TOKEN) funds demand-side adoption — publishers serv
 
 **Constraints.** Co-marketing spend (case studies, conferences, advertising) is funded from a separate marketing budget, not from App Incentives.
 
-### Minimum bond is non-retroactive
-
-`minBond` is the global entry floor. It gates only the entry transitions, a `bond` entry and `registerNode`, never ongoing active status. A `bond` entry and `registerNode` record the live `minBond` as the operator's `bondFloorAtActivation` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)). Ongoing active status (`isActive`) reads that recorded floor, not the live `minBond`.
-
-Governance may tighten `minBond` within the fixed `[10K, 1M TOKEN]` rail as the network matures. A raise applies to new entrants only. It never de-activates an already-active operator whose bond falls below the new floor — the electorate is not purged by a parameter change. A tenured operator's `bond` top-up records nothing, so the operator keeps its grandfathered floor, also through a raised `minBond`. Only an unbond that leaves the operator's active bond below its floor de-activates it. That unbond ends the tenure: it clears `firstBondedAt` ([§ Capacity-bond curve](#capacity-bond-curve)) and the recorded floor, so the operator re-enters at the live `minBond`. An operator that re-enters after ejection or deregistration calls `registerNode`, which records the then-current `minBond` afresh.
-
 ### Governance
 
 This is the design's strongest commitment.
@@ -182,143 +119,144 @@ This is the design's strongest commitment.
 ```
 vote_weight(op, t) = min(
     capped_served_window(op, t),
-    voteCapBps × total_bytes_window(t) / 10_000
+    voteCapBps × others_bytes_window(op, t) / (10_000 − voteCapBps)
 ) × age_ramp(op, t)
 
 capped_served_window(op, t) = Σ_{e = endEpoch(t)-N+1 .. endEpoch(t)} min(
     FeeRouter.bytesPerEpoch[op][e],
-    CapacityBond.declaredMbpsAtEpoch(op, e) × epochLength × 125_000
+    OperatorRegistry.declaredMbpsAtEpoch(op, e) × epochLength × 125_000
 )
-age_ramp(op, t)            = min((t − CapacityBond.firstBondedAt[op]) / (age_ramp_months × seconds_per_month), 1.0)
+age_ramp(op, t)            = min((t − OperatorRegistry.participatingSince(op) × epochLength) / (age_ramp_months × seconds_per_month), 1.0)
 endEpoch(t)                = (t / EPOCH_LENGTH) == 0 ? ∅ : (t / EPOCH_LENGTH) − 1   // last fully-elapsed epoch; ∅ ⇒ weight 0
 N                          = windowEpochs                                               // default 13 (~1 quarter)
 ```
 
-Each epoch's counted bytes are capped at what the operator's declared capacity tier at that epoch's close could physically deliver — see [ADR 036 § Formula](036-served-bytes-voting-weight.md#formula) for the full derivation, including the epoch-end checkpoint sampling and the megabits-to-bytes conversion constant.
+[ADR 036 § Formula](036-served-bytes-voting-weight.md#formula) gives the full derivation.
 
-- Fresh bonds vote at zero (no served bytes); full weight requires both `age_ramp_months` of tenure and sustained delivery across the `windowEpochs` trailing window.
-- Defends against "buy your way to instant governance" attacks on both axes: `age_ramp` gates speed-to-influence by tenure, and the rolling bytes window requires sustained activity.
-- Vote weight scales with demonstrated served bytes, capped per epoch by declared capacity, not by bond size — see [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) for the full derivation.
-- **Per-operator voting cap = 10% of total bytes-weighted weight** (launches at the 10% ceiling, decrease-only within `[1%, 10%]`). Single biggest carrier still capped at 10%; cap is the primary defense against bytes-weighted concentration in a power-law-skewed CDN traffic distribution. Launching at the ceiling keeps quorum reachable while the operator set is thin, and every later move only decentralizes.
+- A newly participating operator votes at zero. Full weight needs `age_ramp_months` of continuous participation and sustained delivery across the `windowEpochs` trailing window.
+- The design defends against "buy your way to instant governance" on both axes. `age_ramp` gates speed-to-influence by tenure, and the rolling bytes window requires sustained activity.
+- Vote weight scales with served, USDC-backed bytes, capped per epoch by declared capacity. TOKEN held counts for nothing.
+- **Per-operator voting cap = 10% of total bytes-weighted weight.** The cap launches at the 10% ceiling and is decrease-only within `[1%, 10%]`. It is the primary defense against bytes-weighted concentration in a power-law-skewed CDN traffic distribution. Launching at the ceiling keeps quorum reachable while the operator set is thin, and every later move only decentralizes.
 
-**Non-operator TOKEN holders have ZERO voting weight.** No TOKEN holder can vote unless it also bonds TOKEN to operate. Served-bytes voting weight per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) further ties weight to delivered bytes, so a TOKEN holder who bonds without actually delivering bytes still accrues zero vote weight.
+**Non-operator TOKEN holders have zero voting weight.** A TOKEN holder votes only when it also participates as an operator and serves bytes. A participating operator that delivers no bytes still has zero vote weight.
 
 **Why this is right:**
 
-- The moment seed/team/holder classes get to vote on bond parameters, fee splits, etc., the regulatory framing weakens (now there's a "common enterprise" voting on profit-like decisions).
-- Operator-only governance mirrors how Filecoin's storage-provider class and Helium's hotspot class are the load-bearing voting constituency in those networks.
-- It enforces the work-token framing structurally rather than rhetorically.
+- When seed, team or holder classes vote on protocol parameters, the regulatory framing weakens: a "common enterprise" then votes on profit-like decisions.
+- Operator-only governance mirrors how Filecoin's storage-provider class and Helium's hotspot class are the voting constituency in those networks.
+- It enforces the consumed-input framing structurally rather than rhetorically.
 
 **Operator guarantee.** The operator guarantee is the immutable `operatorBps` on each `PaymentPool`. Governance cannot lower it.
 
-**Investor disposition is consistent with the existing entity design.** Per the entity-structure design § Pattern A (Legal Fiction Separation), the existing structure already excludes investors and other non-operator holders from DAO voting by structure — DAO governance is permissionless and no-KYC; investor influence is routed to the Labs (C-Corp) equity layer (Series A+ board seats, standard preferred-stock protective provisions, indirect TOKEN exposure via Labs' TOKEN holdings). DAO voting is restricted to operators — a change to who-among-active-participants votes, not a removal of an investor right that ever existed in entity design. Term-sheet language should not promise a ve-lock passive-governance path, because that was never a designed-in investor right.
+**Investor disposition is consistent with the existing entity design.** Per the entity-structure design § Pattern A (Legal Fiction Separation), the existing structure already excludes investors and other non-operator holders from DAO voting by structure: DAO governance is permissionless and no-KYC, and investor influence is routed to the Labs (C-Corp) equity layer (Series A+ board seats, standard preferred-stock protective provisions, indirect TOKEN exposure via Labs' TOKEN holdings). DAO voting is restricted to operators. Term-sheet language should not promise a passive-governance path, because that was never a designed-in investor right.
 
 **Governance parameters.**
 
 | Parameter | Value | Source |
 |---|---|---|
-| Voting source | Governance-chain `FeeRouter.bytesInWindow` (fed by sweeps) capped per epoch by `CapacityBond.declaredMbpsAtEpoch`, + `FeeRouter.totalBytesInWindow` × `age_ramp(CapacityBond.firstBondedAt)` | [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) |
+| Voting source | Governance-chain `FeeRouter.bytesInWindow` (fed by sweeps) capped per epoch by `OperatorRegistry.declaredMbpsAtEpoch`, + `FeeRouter.totalBytesInWindow` × `age_ramp(OperatorRegistry.participatingSince)` | [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) |
 | Proposal threshold | 0.1% of total bytes-weighted weight | matches [ADR 009](009-governance.md#adr-009-governance-model) |
 | Quorum | 4% of total bytes-weighted weight | matches [ADR 009](009-governance.md#adr-009-governance-model) |
+| Sensitive proposals | `for ≥ 2/3 × (for + against + abstain)`, quorum 20% in votes for, 7-day Timelock delay | [ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals) |
 | Voting delay | 1 day | matches [ADR 009](009-governance.md#adr-009-governance-model) |
 | Voting period | 7 days | matches [ADR 009](009-governance.md#adr-009-governance-model) |
 | Timelock | 48 hours | matches [ADR 009](009-governance.md#adr-009-governance-model) |
 | Total governance latency | ≈10 days | matches [ADR 009](009-governance.md#adr-009-governance-model) |
-| Delegation | EIP-712 (Governor Bravo pattern) — voting power delegable, bond itself non-delegable | this ADR |
+| Delegation | EIP-712 (Governor Bravo pattern): voting power is delegable; the deposit is not | this ADR |
 | Per-operator voting cap | 10% of total bytes-weighted weight (launch value; decrease-only) | this ADR ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) for full formula) |
 | `windowEpochs` (served-bytes trailing window) | 13 (~1 quarter) | [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) |
 
-**Bootstrap governance — temporary multisig phase.**
+**Bootstrap governance: temporary multisig phase.**
 
-The voting set is narrow at launch (likely <50 operators in the first 6–12 months). Direct application of capacity-weighted governance pre-bootstrap risks hostile takeover via a cheap operator-fleet setup.
+The voting set is narrow at launch (likely <50 operators in the first 6–12 months). Served-bytes-weighted governance before the operator set is broad risks a hostile takeover through a cheap operator fleet.
 
-- For the first 6–12 months, governance proposals are scheduled by a bootstrap multisig rather than by operator vote, still subject to the standard timelock delay (see [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)). It is separate from the emergency multisig and holds no pause power.
-- Transition to full operator-weighted governance is triggered by a single Timelock batch the multisig schedules manually when it judges the operator set broad enough — it moves the Timelock's `PROPOSER_ROLE` and `CANCELLER_ROLE` from the multisig to `DecdnGovernor`, after which the multisig can no longer schedule anything — including its own reinstatement (see [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
-- Before transition, the multisig can execute parameter changes within the safety bounds in [§ Governable parameters with safety bounds](#governable-parameters-with-safety-bounds).
+- For the first 6–12 months, a bootstrap multisig schedules governance proposals instead of operator vote, still subject to the standard Timelock delay (see [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)). It is separate from the emergency multisig and holds no pause power.
+- The transition to operator-weighted governance is a single Timelock batch that the multisig schedules when it judges the operator set broad enough. The batch moves the Timelock's `PROPOSER_ROLE` and `CANCELLER_ROLE` from the multisig to `DecdnGovernor` and grants `CANCELLER_ROLE` to the canceller multisig. After it, the bootstrap multisig can no longer schedule anything, including its own reinstatement (see [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)).
+- Before the transition, the multisig can execute parameter changes within the safety bounds in [§ Governable parameters with safety bounds](#governable-parameters-with-safety-bounds).
 
 ### Operator economics
 
-**Bond is the only TOKEN-side requirement.** There is no optional lock for additional yield. At entry, the bond must meet the larger of the curve and the global `minBond` floor (see [§ Minimum bond is non-retroactive](#minimum-bond-is-non-retroactive)).
+**The deposit is the only TOKEN-side requirement.** There is no optional lock for additional yield. The deposit must cover at least one epoch at the current rate to join ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)).
 
-**Revenue stream.** **`operatorBps` (60% in the reference deployment) of every redemption** — direct USDC, same-tx, per-byte, paid on the payment chain where the redemption lands. The rebate arrives on the governance chain. There is no TOKEN-denominated operator emission or on-chain credit.
+**Revenue.** `operatorBps` (90% in the reference deployment) of every redemption: direct USDC, in the same transaction, per byte, on the payment chain where the redemption lands. There is no TOKEN-denominated operator emission and no on-chain credit.
 
-**Genesis-day operator math (1 Gbps operator, no starting TOKEN).**
+**Cost.** Each epoch, `d × k × totalSupply` TOKEN from the deposit, plus the operator's own hardware, bandwidth and power. The USDC cost of the burn per Mbps per epoch is `k × totalSupply × price`. Governance moves `k` to hold this cost near an off-chain target ([ADR 042 § k](042-participation-and-capacity-burn.md#k)).
 
-- Genesis: buys 50K TOKEN at market price (~$0.05–0.10 → $2,500–$5,000 capital outlay).
-- Months 1–12: earns USDC fees from delivery + pre-seed USDC subsidy → roughly cost-neutral on bandwidth.
-- Months 1–24: climbs the 1G → ~3G → 10G tier by purchasing TOKEN on market as service revenue accrues. Operators reinvest USDC fee income into bond rather than relying on any protocol-issued TOKEN credit.
-- Month 12: operating at 5–10G tier, paid in USDC fees, governance-eligible (with age-ramp at full weight from month 6).
-- Month 24: established mid-tier operator with bond financed primarily by service delivery, not capital injection.
+**Example (100 Mbps seat, no starting TOKEN).**
+
+- At `k = 10⁻⁹` and a 1,000,000,000 supply, the seat burns 100 TOKEN per epoch.
+- The operator buys 2,600 TOKEN on the market and funds 26 epochs (about six months), the CLI default.
+- The operator earns 90% of the bytes it serves in USDC, plus the off-chain pre-seed USDC subsidy in the first year.
+- At a 100 Mbps floor seat, the vote clamp is about 7.6 TB per epoch. A voting operator declares more only when it serves more than that.
 
 ### Incident recourse (no standing reserve)
 
-There is no standing safety/insurance reserve; the `SafetyReserve` contract and its FeeRouter bucket do not exist (`ADR 033`). Relay / sequencer / payment-pool downtime and bad-data delivery have **no protocol-funded recourse surface** — reputation decay ([ADR 008](008-reputation.md#adr-008-reputation-system)) is the standing deterrent, and any discretionary restitution is a slow DAO Treasury governance action funded from the treasury share (no emergency-multisig fast-track). This scope suits the testnet-scale launch; a future ADR may add a funded recourse surface before mainnet carries real customer SLAs.
+There is no standing safety/insurance reserve and no `SafetyReserve` contract. Relay, sequencer and payment-pool downtime and bad-data delivery have **no protocol-funded recourse surface**. Reputation decay ([ADR 008](008-reputation.md#adr-008-reputation-system)) is the standing deterrent. No protocol contract holds funds for restitution, so any discretionary restitution is paid outside the protocol. This scope suits the testnet-scale launch; a future ADR may add a funded recourse surface before mainnet carries real customer SLAs.
 
 ### Bootstrap mechanism — pre-seed USDC
 
-Bootstrap supply-side incentive is **$1M+ pre-seed USDC capital** (planning target: $3M), externally raised. USDC denomination insulates subsidy purchasing power from TOKEN price. The protocol commits to the funding mechanism (USDC, externally raised) and the size floor ($1M); the operational program structure is tracked separately as a foundation/team operational concern, not as a protocol decision.
+Bootstrap supply-side incentive is **$1M+ pre-seed USDC capital** (planning target: $3M), externally raised. USDC denomination insulates subsidy purchasing power from TOKEN price. The protocol commits to the funding mechanism (USDC, externally raised) and the size floor ($1M). The operational program structure is tracked separately as an operational concern, not as a protocol decision.
 
 Approximate use of pre-seed USDC:
 
 | Use | Approx allocation | Notes |
 |---|---:|---|
-| Operator infrastructure subsidies (direct USDC) | ~85% | Covers VPS/bandwidth for first 12 months for early operators; the primary lever making first-year operator unit economics positive (there is no on-chain TOKEN credit) |
-| Treasury incident-contingency buffer (USDC) | ~10% | Discretionary buffer for governance-approved incident restitution before fee inflows reach steady state (no dedicated reserve contract — held by the DAO Treasury) |
+| Operator infrastructure subsidies (direct USDC) | ~85% | Covers VPS/bandwidth for the first 12 months for early operators; the primary lever that makes first-year operator unit economics positive (there is no on-chain TOKEN credit) |
+| Incident-contingency buffer (USDC) | ~10% | Discretionary buffer for incident restitution before fee inflows reach steady state; held outside any protocol contract |
 | Audits, legal, contingency | ~5% | Operational, not protocol-bound |
 
 [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) is the canonical onboarding flow.
 
 ### Governable parameters with safety bounds
 
-Capacity-curve parameters and the `FeeRouter` split are governable, gated by 48-hour timelock per [ADR 009](009-governance.md#adr-009-governance-model). The split (`rebateBps` and the treasury remainder) has one bound: `rebateBps` is at most 9900. The parameters below carry bounds.
+Every economic parameter is governable through the Timelock ([ADR 009](009-governance.md#adr-009-governance-model)) within bounds that the contracts enforce. [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters) lists the burn parameters.
 
-| Parameter | Default | Min | Max |
-|---|---:|---:|---:|
-| α (capacity-curve exponent) | 1.2 | 1.0 | 1.8 |
-| k (capacity-curve constant, TOKEN) | 12.6 | bounded by 1G bond ∈ [10K, 200K] | — |
-| `MAX_CAPACITY_PER_OPERATOR` | 200 Gbps | 50 Gbps | 1000 Gbps |
-| `MIN_CAPACITY_PER_OPERATOR` | 10 Mbps | 10 Mbps | 1000 Mbps |
-| `age_ramp_months` | 6 | 1 | 24 |
-| Per-operator voting cap | 10% | 1% | 10% |
-| `windowEpochs` (served-bytes voting window, on `FeeRouter`) | 13 | 4 | 26 |
-| `deliveryFloor` (treasury-leg USDC micro-units per MiB of weight, on `FeeRouter`) | 1 | 1 | 1000 |
+| Parameter | Launch value | Bounds |
+|---|---:|---|
+| `k` (burn share per Mbps per epoch, on `OperatorRegistry`) | `LAUNCH_K` | Above 0; per epoch 50% to 120% of `k` at the epoch start; no fixed range |
+| `minDeclaredMbps` (on `OperatorRegistry`) | 100 Mbps | [100, 1000] Mbps |
+| `age_ramp_months` | 6 | [1, 24] |
+| Per-operator voting cap | 10% | [1%, 10%], decrease-only |
+| `windowEpochs` (served-bytes voting window, on `FeeRouter`) | 13 | [4, 26] |
+| `deliveryFloor` (USDC micro-units per MiB of weight, on `FeeRouter`) | 1 | [1, 1000] |
+| `feeRecipient` (on `FeeRouter`) | `FEE_RECIPIENT` | Never zero; sensitive proposal |
+| `operatorBps` (on each `PaymentPool`) | 9000 | Immutable per pool |
 
 #### Setter contract-level bound enforcement
 
-Parameter setters on `FeeRouter` and `CapacityBond` are role-gated via `AccessControl` and bound-checked at the contract level — bounds are enforced regardless of caller. Out-of-range writes revert.
+Parameter setters on `FeeRouter`, `OperatorRegistry` and `DecdnGovernor` are role-gated and bound-checked at the contract level. Bounds hold regardless of caller. Out-of-range writes revert.
 
 ## Consequences
 
 ### Positive
 
-- **Smaller contract surface.** The economic contract set is `CapacityBond` (operator registry, capacity-curve bond), `FeeRouter` (governance-chain sweep receiver and split), `DecdnGovernor`, `TimelockController`, `PaymentPool`, and `TOKEN`. The content and origin contracts (`ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`) and the bridge receiver `CctpSweepReceiver` sit outside it ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). No standing insurance reserve, no on-chain operator-credit grant/vest machinery, no epoch / claim / snapshot machinery, no separate emissions contract.
-- **Cleaner regulatory posture on Howey prong 4.** Passive holding earns nothing. No delegator pool, no ve-lock yield, no per-holder claim on revenue. Operator-only governance + entity design Pattern A's existing exclusion of investors from DAO voting closes both the cashflow-rights and common-enterprise vectors.
-- **Mechanical value-accrual lever.** Capacity-growth lock demand scales with network throughput.
-- **No cashflow crisis at the operator layer.** `operatorBps` (60% in the reference deployment) liquid USDC per redemption is comfortably above infrastructure-cost coverage at the reference 1 Gbps / 30K GB/mo node.
-- **USDC pre-seed eliminates TOKEN-price reflexivity in bootstrap.** Subsidy purchasing power does not collapse with TOKEN price.
-- **Wash-trading is structurally defeated.** Operator revenue is per-byte (the operator share is paid by the client, not pooled), so faking traffic does not raise revenue. Governance vote weight is sourced from the governance-chain `FeeRouter.bytesInWindow` per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) — proven delivered bytes, capped per epoch by declared capacity — so over-declaring a tier does not translate into governance influence either; the cap only narrows counted bytes, it never grants weight for capacity that was declared but not delivered. The super-linear bond curve makes over-declared capacity a dead-capital drag with no governance or revenue upside.
+- **Smaller contract surface.** The economic contract set is `OperatorRegistry` (node registry, deposit and burn), `FeeRouter` (governance-chain sweep receiver and served-bytes accountant), `DecdnGovernor`, `TimelockController`, `PaymentPool` and `TOKEN`. The content and origin contracts (`ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`) and the bridge receiver `CctpSweepReceiver` sit outside it ([ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory)). No protocol contract owns TOKEN or USDC: `OperatorRegistry` holds deposits for their operators, and `FeeRouter` pays the fee out in the call it arrives.
+- **TOKEN is a consumed input.** Operators burn TOKEN to hold a seat and declared capacity. Passive holding earns nothing. There is no delegator pool, no lock yield and no per-holder claim on revenue.
+- **Operator cash flow.** `operatorBps` (90% in the reference deployment) is liquid USDC per redemption.
+- **USDC pre-seed removes TOKEN-price reflexivity in bootstrap.** Subsidy purchasing power does not fall with TOKEN's price.
+- **Wash trading buys little.** Operator revenue is per byte and paid by the client, so faking traffic does not raise revenue. Each credited byte costs the service fee, and declared capacity caps the credit. Over-declaring capacity costs burn and grants no weight for bytes not delivered.
 
 ### Negative
 
-- **Capital-cost-to-operate at edge tier.** The super-linear curve makes 100 Gbps + tiers expensive: ~12.6M TOKEN bond at the 100G tier. Mitigated by α-tunability and by the off-chain USDC infrastructure subsidies for early operators; operators must otherwise buy TOKEN on market to climb tiers, by design (there is no on-chain TOKEN credit).
-- **Governance bootstrap depends on multisig discipline.** First 6–12 months run through a multisig; served-bytes-weighted DAO voting kicks in when the multisig executes the one-shot transition. Pre-transition parameter changes are constrained to the [§ Governable parameters with safety bounds](#governable-parameters-with-safety-bounds).
-- **Operator-only DAO is politically narrow.** Investors, team, and treasury hold TOKEN but cannot vote unless they also operate. This is the deliberate regulatory-cleanliness commitment; consistent with the entity design Pattern A.
+- **Operators need TOKEN before they serve.** A new operator buys TOKEN on the market for its first deposit. The off-chain USDC subsidies offset this for early operators.
+- **The seat's USDC price follows TOKEN's price.** Governance corrects it with `k` steps, within the step limit and the ~10-day proposal latency.
+- **Governance bootstrap depends on multisig discipline.** The first 6–12 months run through a multisig; served-bytes-weighted DAO voting starts when the multisig executes the one-shot transition. Pre-transition parameter changes stay within [§ Governable parameters with safety bounds](#governable-parameters-with-safety-bounds).
+- **Operator-only DAO is politically narrow.** Investors, team and other holders hold TOKEN but cannot vote unless they also operate. This is the deliberate regulatory-cleanliness commitment, consistent with entity design Pattern A.
 
 ### Risks
 
-- **k governance volatility.** k=12.6 is a discovered constant for the chosen 1G target bond (50K TOKEN). Governance changes to k can shift the entire bond curve. The k bound is parameterized via the 1G-tier bond range rather than as a raw range to constrain volatility; see [§ Deferred & Open](#deferred--open).
-- **Convex-capture-style wrappers.** A third-party contract could pool operator bonds and issue liquid receipts (analog to Convex/Lido). This is structurally limited because the bond is tied to a specific operator identity and capacity claim, but a registry of "bond-financed operators" backed by such wrappers is plausible. Tracked in [§ Deferred & Open](#deferred--open).
+- **Seat price drift.** A fast move in TOKEN's price changes every operator's USDC cost at once. `k` falls by at most half per epoch, so a tenfold correction takes 4 epochs ([ADR 042 § k](042-participation-and-capacity-burn.md#k)).
+- **Splitting above the floor.** Above the floor, several identities cost the same burn as one at the same total capacity. An operator that serves more than the vote cap can split past the cap. The cap and `age_ramp` still apply per identity.
 
 ## Cross-ADR Impact
 
-- **[ADR 003 — Payment Model](003-payments.md#adr-003-payment-model):** `PaymentPool` pays `operatorBps` in the redemption transaction and sweeps the protocol share to the governance-chain `FeeRouter` (see [§ FeeRouter Integration](003-payments.md#feerouter-integration)).
-- **[ADR 009 — Governance Model](009-governance.md#adr-009-governance-model):** Voting-weight source is served-bytes weight from the governance-chain `FeeRouter` bytes ledger, fed by sweeps, per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). Non-operator holders carry zero weight. The multisig bootstrap phase ends with a manual one-shot transition the multisig executes.
-- **[ADR 036 — Served-Bytes Voting Weight](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight):** Defines the canonical DAO voting-weight formula the §Governance "Voting weight" section above points to. Vote weight is `FeeRouter.bytesInWindow × age_ramp`, each epoch's bytes capped at what `CapacityBond.declaredMbpsAtEpoch` could physically deliver over that epoch, capped per-operator at `voteCapBps` against the bytes-weighted total. `windowEpochs` (default 13) is a governable parameter. Vote weight derives from proven delivered bytes, capped by declared capacity rather than granted by it, so the design has no capacity-shortfall penalty, no `min_delivery_ratio`, and no registration gate on discovery; discovery opens on `cdn/client/v1` serve operator latency and availability discovery, not declared-capacity enforcement.
-- **[ADR 016 — Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** `CapacityBond` is the operator registry and capacity-curve bond. `FeeRouter` is the governance-chain sweep receiver and split. Class diagrams reflect this surface.
+- **[ADR 003: Payment Model](003-payments.md#adr-003-payment-model):** `PaymentPool` pays `operatorBps` in the redemption transaction and sweeps the service fee to the governance-chain `FeeRouter` (see [§ FeeRouter Integration](003-payments.md#feerouter-integration)).
+- **[ADR 009: Governance Model](009-governance.md#adr-009-governance-model):** The voting-weight source is served-bytes weight from the governance-chain `FeeRouter` bytes ledger, fed by sweeps, per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). Non-operator holders carry zero weight. A change of fee recipient is a sensitive proposal.
+- **[ADR 036: Served-Bytes Voting Weight](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight):** Defines the voting-weight formula. Each epoch's bytes are capped at what `OperatorRegistry.declaredMbpsAtEpoch` could deliver over that epoch, and tenure ramps from `participatingSince`.
+- **[ADR 016: Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** `OperatorRegistry` is the node registry and holds the deposits. `FeeRouter` is the governance-chain sweep receiver and pays the fee recipient.
+- **[ADR 042: Participation and the Capacity Burn](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn):** Defines the deposit, the burn, participation and `k`.
 
 ## Deferred & Open
 
-1. **k governance volatility.** k=12.6 is a discovered constant for the chosen 1G-tier target bond (50K TOKEN). The current bound parameterizes k indirectly via the 1G-tier bond range [10K, 200K TOKEN]; an alternative is to make k immutable post-genesis and only governable via a one-shot setter behind a higher quorum. Recommend modeling impact in finance notebooks before locking the convention.
-2. **App Incentives 15/4 split governance.** The publisher-rebate / integration-grant split (150M / 40M indicative) is a governance norm, not on-chain enforced. Confirm DAO can rebalance within the 19% envelope without requiring an ADR amendment.
-3. **Liquid-bond wrappers.** A third-party contract could pool operator bonds and issue liquid receipts (analog to Convex/Lido). This isn't strictly possible under work-token because the bond is tied to a specific operator identity and capacity claim, but a registry of "bond-financed operators" backed by such wrappers is plausible. Flag for future ADR if observed.
-4. **Cross-chain TOKEN holders.** TOKEN may be bridged. Bridged holders cannot operate on the governance chain and so cannot vote — this is consistent with operator-only governance but worth being explicit about. Most relevant for any holder cohort distributed without an operating expectation (for example, public-sale buyers).
+1. **App Incentives 15/4 split governance.** The publisher-rebate / integration-grant split (150M / 40M indicative) is a governance norm, not on-chain enforced. Confirm DAO can rebalance within the 19% envelope without requiring an ADR amendment.
+2. **Cross-chain TOKEN holders.** TOKEN may be bridged. A bridged holder must bring TOKEN back to the governance chain to fund a deposit. This is consistent with operator-only governance but worth being explicit about. It is most relevant for any holder cohort distributed without an operating expectation (for example, public-sale buyers).

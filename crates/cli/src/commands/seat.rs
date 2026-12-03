@@ -11,7 +11,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use alloy::eips::BlockId;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
@@ -105,10 +104,8 @@ impl Seat {
         (!burn.is_zero()).then(|| (self.deposit / burn).saturating_to())
     }
 
-    /// Whether the deposit pays for one epoch at the rate the registry stores
-    /// for the current epoch. An estimate: a join checks the deposit against
-    /// the live rate (`k × totalSupply`), which moves with the TOKEN supply
-    /// inside an epoch.
+    /// The deposit pays for at least one epoch at the current rate: what
+    /// `rejoin` and a join take.
     pub(crate) fn covers_one_epoch(&self) -> bool {
         self.deposit >= self.burn_per_epoch()
     }
@@ -186,48 +183,32 @@ pub(crate) struct SeatView {
     pub(crate) floor_mbps: u64,
 }
 
-/// Read `operator`'s [`Seat`] from `registry`. Every read pins the head
-/// block read first, so the fields agree with each other.
+/// Read `operator`'s [`Seat`] from `registry`.
 ///
 /// # Errors
 ///
-/// The head read or any registry read fails.
+/// Any registry read fails.
 pub(crate) async fn read<P: Provider>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
 ) -> anyhow::Result<Seat> {
     let at = *registry.address();
-    let head = registry
-        .provider()
-        .get_block_number()
-        .await
-        .context("failed to read the head block number")?;
-    let block = BlockId::number(head);
-    let registered = registry.isRegistered(operator).block(block);
-    let participating = registry.isActive(operator).block(block);
-    let since = registry.participatingSince(operator).block(block);
-    let deposit = registry.projectedDeposit(operator).block(block);
-    let rate = registry.currentRate().block(block);
-    let effective = registry.effectiveMbps(operator).block(block);
-    let declared = registry.declaredMbps(operator).block(block);
     let (registered, participating, since, deposit, rate, effective, declared) = tokio::try_join!(
-        registered.call(),
-        participating.call(),
-        since.call(),
-        deposit.call(),
-        rate.call(),
-        effective.call(),
-        declared.call(),
+        async { registry.isRegistered(operator).call().await },
+        async { registry.isActive(operator).call().await },
+        async { registry.participatingSince(operator).call().await },
+        async { registry.projectedDeposit(operator).call().await },
+        async { registry.currentRate().call().await },
+        async { registry.effectiveMbps(operator).call().await },
+        async { registry.declaredMbps(operator).call().await },
     )
-    .with_context(|| {
-        format!("failed to read the operator's seat from the registry at {at}, block {head}")
-    })?;
+    .with_context(|| format!("failed to read the operator's seat from the registry at {at}"))?;
     let floor = if since == 0 {
-        registry.minDeclaredMbps().block(block).call().await
+        registry.minDeclaredMbps().call().await
     } else {
-        registry.floorMbps(operator).block(block).call().await
+        registry.floorMbps(operator).call().await
     }
-    .with_context(|| format!("failed to read the floor from the registry at {at}, block {head}"))?;
+    .with_context(|| format!("failed to read the floor from the registry at {at}"))?;
     Ok(Seat {
         operator,
         registered,
@@ -241,17 +222,8 @@ pub(crate) async fn read<P: Provider>(
     })
 }
 
-/// The environment variable that sets `blockchain.rpc_url` for the node.
-pub(crate) const RPC_URL_ENV: &str = "DECDN_RPC_URL";
-
-/// The environment variable that sets `blockchain.operator_registry_address`
-/// for the node.
-pub(crate) const OPERATOR_REGISTRY_ENV: &str = "DECDN_OPERATOR_REGISTRY_ADDRESS";
-
-/// The governance chain a read-only seat read goes to:
-/// `blockchain.rpc_url` and `blockchain.operator_registry_address` from the
-/// config file, else from the [`RPC_URL_ENV`] and [`OPERATOR_REGISTRY_ENV`]
-/// variables that configure the node.
+/// The governance chain a read-only seat read goes to: the config file's
+/// `blockchain.rpc_url` and `blockchain.operator_registry_address`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChainTarget {
     /// The governance chain's JSON-RPC endpoint.
@@ -261,46 +233,21 @@ pub(crate) struct ChainTarget {
 }
 
 impl ChainTarget {
-    /// The target `file` names, with the process environment filling a value
-    /// the file leaves unset.
+    /// The target `file` names.
     ///
     /// # Errors
     ///
-    /// See [`Self::from_sources`].
+    /// The file sets no RPC endpoint or no registry, or the registry is not
+    /// an address.
     pub(crate) fn from_config(file: &FileConfig) -> anyhow::Result<Self> {
-        Self::from_sources(file, |key| std::env::var(key).ok())
-    }
-
-    /// The target `file` names. `env` looks up [`RPC_URL_ENV`] and
-    /// [`OPERATOR_REGISTRY_ENV`] for a value the file leaves unset; the file
-    /// wins where it sets one, and an empty variable counts as unset.
-    ///
-    /// # Errors
-    ///
-    /// Neither the file nor the environment sets the RPC endpoint or the
-    /// registry, or the registry is not an address.
-    pub(crate) fn from_sources(
-        file: &FileConfig,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> anyhow::Result<Self> {
         let blockchain = file.blockchain.as_ref();
-        let env = |key: &str| env(key).filter(|v| !v.trim().is_empty());
         let rpc_url = blockchain
             .and_then(|b| b.rpc_url.clone())
-            .or_else(|| env(RPC_URL_ENV))
-            .with_context(|| {
-                format!("neither the config's blockchain.rpc_url nor {RPC_URL_ENV} is set")
-            })?;
+            .context("the config sets no blockchain.rpc_url")?;
         let raw = blockchain
-            .and_then(|b| b.operator_registry_address.clone())
-            .or_else(|| env(OPERATOR_REGISTRY_ENV))
-            .with_context(|| {
-                format!(
-                    "neither the config's blockchain.operator_registry_address nor \
-                     {OPERATOR_REGISTRY_ENV} is set"
-                )
-            })?;
-        let registry = chain_ctx::parse_nonzero_address(&raw, "operator_registry_address")?;
+            .and_then(|b| b.operator_registry_address.as_deref())
+            .context("the config sets no blockchain.operator_registry_address")?;
+        let registry = chain_ctx::parse_nonzero_address(raw, "operator_registry_address")?;
         Ok(Self { rpc_url, registry })
     }
 
@@ -326,8 +273,7 @@ impl ChainTarget {
 }
 
 /// Read the seat of the operator a running node reports, on the chain the
-/// config file at `config_path` names ([`ChainTarget::from_config`]), within
-/// `timeout`. `operator` is the
+/// config file at `config_path` names, within `timeout`. `operator` is the
 /// node's `operator_address`, `None` when it reports none. The error is one
 /// line, ready for a `reason=` token or a page.
 pub(crate) async fn read_reported(

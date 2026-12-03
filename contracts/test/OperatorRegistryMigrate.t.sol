@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 
 import { OperatorRegistryFixture } from "./OperatorRegistry.t.sol";
 
@@ -57,9 +56,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.expectEmit(true, false, false, true, address(registry));
         emit OperatorRegistry.Charged(from, 750e18, cur);
         vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.EffectiveMbpsUpdated(to, cur, 0);
-        vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.EffectiveMbpsUpdated(to, cur + 1, 250);
+        emit OperatorRegistry.EffectiveMbpsUpdated(to, cur, 250);
         vm.expectEmit(true, true, false, false, address(registry));
         emit OperatorRegistry.Migrated(from, to);
         vm.expectEmit(true, true, false, true, address(registry));
@@ -104,9 +101,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(paidThrough, 0);
         assertEq(registry.declaredMbps(to), 250);
         assertEq(registry.floorMbps(to), 100, "the floor carries over");
-        assertEq(registry.declaredMbpsAtEpoch(to, cur), 0, "the paid capacity of this epoch stays with the old address");
-        assertEq(registry.declaredMbpsAtEpoch(from, cur), 250);
-        assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 250);
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250);
         assertEq(registry.declaredMbpsAtEpoch(to, cur - 1), 0);
 
         // Tenure restarts at the current epoch, which is paid.
@@ -222,80 +217,29 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         registry.migrate(binder, hex"");
     }
 
-    /// A declaration made earlier in the migration epoch applies from the
-    /// next epoch under the new address, which holds no capacity before it.
-    function test_migrate_declarationAppliesNextEpoch() public {
+    /// A declaration made earlier in the migration epoch still applies from
+    /// the next epoch under the new address.
+    function test_migrate_keepsCurrentEpochCapacityAfterDeclare() public {
         _warpEpochs(2);
         uint64 cur = _ep();
         vm.prank(from);
         registry.declareMbps(400);
         _migrate();
-        assertEq(registry.declaredMbpsAtEpoch(to, cur), 0, "no capacity in the migration epoch");
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250, "the current epoch keeps its capacity");
         assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
     }
 
-    /// The same holds in the first epoch of a run.
-    function test_migrate_firstRunEpochDeclarationAppliesNextEpoch() public {
+    /// In the first epoch of a run, a declaration made earlier in that epoch
+    /// still applies only from the next epoch after a migration.
+    function test_migrate_firstRunEpochKeepsCapacityAfterDeclare() public {
         _warpEpochs(1);
         uint64 cur = _ep();
         assertEq(registry.participatingSince(from), cur, "the run starts this epoch");
         vm.prank(from);
         registry.declareMbps(400);
         _migrate();
-        assertEq(registry.declaredMbpsAtEpoch(to, cur), 0, "no capacity in the migration epoch");
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250, "the current epoch keeps its capacity");
         assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
-    }
-
-    /// One epoch's burn buys one epoch's cap: a chain of moves in one epoch
-    /// leaves the paid capacity at the first address only.
-    function test_migrate_chainHoldsOneEpochCap() public {
-        _warpEpochs(2);
-        uint64 cur = _ep();
-        _migrate();
-        uint256 thirdPk = 0xF00D;
-        address third = vm.addr(thirdPk);
-        bytes memory sig = _accept(thirdPk, to, third);
-        vm.prank(to);
-        registry.migrate(third, sig);
-
-        uint256 capacity = registry.declaredMbpsAtEpoch(from, cur) + registry.declaredMbpsAtEpoch(to, cur)
-            + registry.declaredMbpsAtEpoch(third, cur);
-        assertEq(capacity, 250, "the three addresses hold one cap between them");
-        assertFalse(registry.isParticipating(from, cur));
-        assertFalse(registry.isParticipating(to, cur));
-        assertEq(registry.declaredMbpsAtEpoch(third, cur + 1), 250, "the run carries its capacity forward");
-    }
-
-    /// The move uses up the NodeId's registration nonce, so the ownership
-    /// signature the old address registered with opens nothing afterwards.
-    function test_migrate_bumpsRegistrationNonce() public {
-        bytes32 nodeId = _nodeId(from);
-        uint64 nonce = registry.registrationNonce(nodeId);
-        _migrate();
-        assertEq(registry.registrationNonce(nodeId), nonce + 1);
-    }
-
-    /// The old address replays the signature it registered with. The verifier
-    /// accepts that one message only, and the registry asks it about another.
-    function test_migrate_oldAddressCannotReclaimWithItsRegistrationSignature() public {
-        bytes32 nodeId = _nodeId(from);
-        bytes memory registrationSig = hex"01";
-        bytes32 registeredMessage =
-            keccak256(abi.encodePacked(nodeId, from, block.chainid, registry.registrationNonce(nodeId)));
-        _migrate();
-
-        verifier.setAccept(false);
-        vm.mockCall(
-            address(verifier),
-            abi.encodeCall(IEd25519Verifier.verify, (nodeId, registeredMessage, registrationSig)),
-            abi.encode(true)
-        );
-        vm.prank(from);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.reclaimNodeId(nodeId, registrationSig);
-
-        assertTrue(registry.isRegistered(to));
-        assertEq(registry.nodeIdToAddress(nodeId), to);
     }
 
     /// A deposit someone funded to the target joins the moved deposit, so

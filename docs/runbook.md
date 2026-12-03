@@ -636,17 +636,18 @@ it and its vote credit stops. `decdn node health` shows
 `operator deposit covers fewer epochs than blockchain.deposit_warn_epochs` at
 `WARN`, or `decdn_operator_participating` at `0` with
 `operator is registered but does not participate` at `WARN`. The node sets
-both gauges on each registry read. It logs each warning when the alert changes
-and otherwise once per epoch. `registry_active: false` and
-`decdn node status`, which shows the projected deposit and the epochs it
-covers, tell the same story. `decdn node deposit fund --dry-run` prints the
-projected deposit (`deposit_before_base`), the effective capacity, the live
+both gauges on each registry read. `registry_active: false`, the `seat=` line
+of `decdn node status` (projected deposit, epochs left, burn per epoch), the
+seat panel of `decdn dashboard` and the `operator.seat` check of
+`decdn doctor` tell the same story. `decdn node deposit fund --dry-run` prints
+the projected deposit (`deposit_before_base`), the effective capacity, the live
 rate (`rate_base`) and `participating_since` (`0`: no live run). One epoch
 burns `effective_mbps × rate_base`.
 
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
 `max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
-deposit.
+deposit
+([ADR 042 § The burn](../adr/042-participation-and-capacity-burn.md#the-burn)).
 An operator participates in an epoch only when its deposit paid it. At the
 first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
 earns no vote credit. A lapse is sticky. The operator stays out until it acts,
@@ -661,7 +662,7 @@ node still pay it.
    another operator from this wallet). A `fund` for a registered operator with
    no run also starts a new run from the next epoch.
 2. If the deposit already covers an epoch, start the run without new TOKEN
-   with a `rejoin()` call on `OperatorRegistry`.
+   with `decdn node deposit rejoin`.
 3. The node participates again from the next epoch. Tenure, and with it the
    vote-weight ramp, restarts.
 4. To lower the burn instead, `decdn node declare --mbps <n>`. The new
@@ -928,18 +929,18 @@ daemon does not sweep: run it by hand, about once per epoch.
 
 One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
 transfer on the payment chain and one receive on the governance chain, whose
-cost the batch shares. A sweep sends any non-zero pending share: the pool sets
-no minimum, and the operator decides when a share is worth the receive gas.
-Operators with small shares batch them to split that gas.
+cost the batch shares. The batch total, not each share, must reach the pool's
+`minSweep`, so operators with small shares reach it together.
 
 1. Check what each pool holds: `decdn node earnings` prints one `pool …` line
-   per `PaymentPool` with the pending protocol share.
-2. Send it: `decdn node sweep` reads the operator's `pending` on every
-   configured pool and calls `sweep([operator])` where the share is non-zero.
-   To share the receive with other operators, list them with
-   `--with <address>` (repeat it for each). The command reads each listed
+   per `PaymentPool` with the pending protocol share and `minSweep`.
+2. Send it: `decdn node sweep` reads the operator's `pending` and `minSweep()`
+   on every configured pool and calls `sweep([operator])` where the share has
+   reached `minSweep`. To share the receive with other operators, list them
+   with `--with <address>` (repeat it for each). The command reads each listed
    operator's `pending`, leaves out an operator with nothing pending (the
-   pool skips one too), and sends the batch when its total is non-zero:
+   pool skips one too), and sends the batch when its total reaches
+   `minSweep`:
 
    ```bash
    decdn node sweep --with 0xAbc… --with 0xDef…

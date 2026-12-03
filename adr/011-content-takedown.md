@@ -24,7 +24,7 @@ Content takedown has three layers. Each layer acts on its own.
 - **Regional removal uses notice lists.** `ContentBlacklist` holds one list per region. Each list holds one-way tags of content hashes. Only the body that governance registers for a region writes that region's list. A node follows the list of its own region and of any extra regions its operator configures ([§ Regional notice lists](#regional-notice-lists)).
 - **Local removal uses the denylist.** Each operator refuses hashes on its own node through `[content] denied_hashes`, with no chain action ([§ Local Denylist](#local-denylist)).
 
-`OriginAssignment` is the positive authority over origins. A swappable vetting policy decides which publisher wallets may seat origins. A vetted publisher then picks its own origins from the bonded operator set ([§ Origin Assignment Authority](#origin-assignment-authority)).
+`OriginAssignment` is the positive authority over origins. A swappable vetting policy decides which publisher wallets may seat origins. A vetted publisher then picks its own origins from the registered operator set ([§ Origin Assignment Authority](#origin-assignment-authority)). An origin registers in `OperatorRegistry` with no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
 ## Regional notice lists
 
@@ -34,7 +34,7 @@ A publisher's attestation withdraws a hash everywhere or nowhere. Content that i
 
 Each list entry is a one-way tag of the hash, never the hash. The BLAKE3 hash is the fetch key. A list of hashes is a directory of illegal content, and each add transaction opens a fetch window for that content. A tag lets a node test a hash it already has. A tag tells a reader nothing unless the reader already knows the hash.
 
-The list informs honest operators. It does not punish. An operator who ignores its region's list answers to that region's law. The protocol does not eject operators: ejection is a weak tool against a determined offender, who registers again under a new address, and a strong weapon against an honest one.
+The list informs honest operators. It does not punish. An operator who ignores its region's list answers to that region's law. Takedown acts on content. No contract call removes a specific operator from the network.
 
 ### Tag derivation
 
@@ -58,8 +58,9 @@ interface IContentBlacklist {
     function addTag(bytes32 region, bytes32 tag, bytes32 noticeDigest) external;
     function removeTag(bytes32 region, bytes32 tag) external;
 
-    // Regional bodies. GOVERNANCE_ROLE only. One body per region, one region
-    // per body. Deregistration leaves the region's tags listed.
+    // Regional bodies. GOVERNANCE_ROLE only, through a sensitive proposal.
+    // One body per region, one region per body. Deregistration leaves the
+    // region's tags listed.
     function registerRegionalBody(bytes32 region, address body) external;
     function deregisterRegionalBody(bytes32 region) external;
 
@@ -100,7 +101,7 @@ The constructor takes one `admin`, which receives `DEFAULT_ADMIN_ROLE` and `GOVE
 
 ### Regional bodies
 
-A regional body is an address, for example a multisig or a governance contract. Governance registers it for one region with `registerRegionalBody(region, body)`. Registration binds the body to exactly one region, and that binding is the authority: `addTag` and `removeTag` require the caller to be the body registered for the region in the call. The rule holds in both directions. A region has at most one body, and a body writes at most one region.
+A regional body is an address, for example a multisig or a governance contract. Governance registers it for one region with `registerRegionalBody(region, body)`. A proposal that calls `registerRegionalBody` or `deregisterRegionalBody` is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). Registration binds the body to exactly one region, and that binding is the authority: `addTag` and `removeTag` require the caller to be the body registered for the region in the call. The rule holds in both directions. A region has at most one body, and a body writes at most one region.
 
 `deregisterRegionalBody(region)` unbinds the body. The region's tags stay listed. The next body that governance registers for the region inherits them and can edit them.
 
@@ -124,7 +125,7 @@ This section specifies the positive authority over origins: which operators may 
 
 ### Why positive authority is part of governance
 
-Without positive authority, origin assignment is purely off-protocol. Content owners configure backends on their own, and the network has no on-chain record of "this operator serves namespace X". Any bonded operator could then claim to be an origin, and no party could withhold the origin role. Positive authority gives the DAO a tool to grant and withhold the origin role. Because every cache serves only attested content, the same seat set is also the network-wide removal path.
+Without positive authority, origin assignment is purely off-protocol. Content owners configure backends on their own, and the network has no on-chain record of "this operator serves namespace X". Any registered operator could then claim to be an origin, and no party could withhold the origin role. Positive authority gives the DAO a tool to grant and withhold the origin role. Because every cache serves only attested content, the same seat set is also the network-wide removal path.
 
 The publisher and namespace primitives are defined in [ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces). Recap:
 
@@ -141,9 +142,9 @@ Origin authorization answers two different questions, and each one gets its own 
 
 The **cold plane** is publisher vetting, delegated to the policy. `addOrigin` seats an origin only when `vettingPolicy.isVetted(msg.sender)` is true. A concrete policy is always installed, never the zero address, so the check is unconditional and fails closed. "Deny everyone" is a policy whose `isVetted` returns false. Governance changes the vetting procedure by installing a different policy with `setVettingPolicy`, never by changing `OriginAssignment`.
 
-The **hot plane** is origin seating. A vetted publisher calls `addOrigin(namespaceId, operator)` for a namespace it owns. The contract validates that operator alone (active in `CapacityBond`, not already seated, within `maxOriginsPerNamespace`) and seats it immediately. `removeOrigin` unseats one operator the same way. Validation covers only the operator being added, so a transient failure on a live origin never blocks the seating of a redundant one.
+The **hot plane** is origin seating. A vetted publisher calls `addOrigin(namespaceId, operator)` for a namespace it owns. The contract validates that operator alone (registered in `OperatorRegistry`, not already seated, within `maxOriginsPerNamespace`) and seats it immediately. `removeOrigin` unseats one operator the same way. Validation covers only the operator being added, so a transient failure on a live origin never blocks the seating of a redundant one.
 
-This split preserves one guarantee. The network, through the policy that governance installs, decides who may seat origins. The publisher only chooses among bonded operators, and only for its own namespaces.
+This split preserves one guarantee. The network, through the policy that governance installs, decides who may seat origins. The publisher only chooses among registered operators, and only for its own namespaces. Seating checks registration only, because an origin registers with no deposit and never participates ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
 ### The vetting seam
 
@@ -189,8 +190,9 @@ interface IOriginAssignment {
 
     // Vetted namespace owner seats one more authorized origin. Effective
     // immediately. Reverts if msg.sender does not own the namespace, is not
-    // vetted (per the installed policy), or if the operator is not active in
-    // CapacityBond, is already seated, or would exceed maxOriginsPerNamespace.
+    // vetted (per the installed policy), or if the operator is not registered
+    // in OperatorRegistry (OperatorNotRegistered), is already seated, or would
+    // exceed maxOriginsPerNamespace.
     // Validation covers ONLY the operator being added: operators already in the
     // set are never re-checked, so a transient failure on a live origin cannot
     // block seating a new one.
@@ -205,13 +207,13 @@ interface IOriginAssignment {
     // unassigned state until the publisher seats another origin.
     function removeOrigin(uint256 namespaceId, address operator) external;
 
-    // Permissionless storage cleanup for operators that have left the active
-    // set. Reverts unless CapacityBond.isActive(operator) is false, so a caller
-    // cannot grief by naming a still-active operator. This reaches every exit:
-    // unbond and deregister. The contract performs the isActive lookup itself
+    // Permissionless storage cleanup for operators that have left the
+    // registry. Reverts OperatorStillRegistered while
+    // OperatorRegistry.isRegistered(operator) is true, so a caller cannot grief
+    // by naming a registered operator. The contract performs the lookup itself
     // rather than trusting the caller. Storage hygiene, not security: consumers
-    // already skip an inactive operator at routing time, so cleanup latency does
-    // not affect delivery. It keeps the on-chain set from accumulating dead
+    // already skip an unregistered operator at routing time, so cleanup latency
+    // does not affect delivery. It keeps the on-chain set from accumulating dead
     // entries against maxOriginsPerNamespace.
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
 
@@ -269,13 +271,13 @@ interface IOriginAssignment {
 - **`addOrigin` for an operator that is already seated**: reverts `DuplicateOperator`, whatever the current set size. The duplicate check precedes the cap check, so a re-add never reports `TooManyOrigins`.
 - **`maxOriginsPerNamespace` lowered below a live set**: nothing is evicted. The cap binds `addOrigin` only, so an existing set may exceed it until the publisher removes operators.
 - **A reverting or misconfigured policy**: `addOrigin` reverts and fails closed. Governance owns the policy address, so a loud failure is preferable to silently denying every publisher.
-- **A seated origin leaves the active set**: nothing on `OriginAssignment` reacts. The seat set is a routing hint, and consumers of `getOrigins` drop an inactive operator. `pruneInactiveOrigin` clears the stale entry.
+- **A seated origin leaves the registry**: nothing on `OriginAssignment` reacts. The seat set is a routing hint, and consumers of `getOrigins` drop an unregistered operator. `pruneInactiveOrigin` clears the stale entry.
 - **`removeOrigin` of a non-member operator**: reverts. This is typo protection: the explicit error surfaces an address mismatch that would otherwise pass silently.
 
 ### Lifecycle
 
 1. **Publisher vetting.** The publisher becomes vetted through the installed policy. Under the genesis `ManualVettingPolicy` a `VETTER_ROLE` holder approves the wallet off-chain. The holder either gives the publisher a signed `Vetting` approval, which the publisher submits with `claimVetting` (`decdn publish vet`), or calls `setVetted(publisher, true)` itself. Once the approval lands, the publisher can seat origins immediately. Vetting is per wallet and covers every namespace the publisher owns, now and later.
-2. **Origin seating.** The vetted publisher calls `addOrigin(namespaceId, operator)` for each operator it wants. The contract validates ownership of the namespace, the publisher's vetted status (via the policy), and that operator's activity, uniqueness and the per-namespace cap. The operator is authorized when the transaction confirms.
+2. **Origin seating.** The vetted publisher calls `addOrigin(namespaceId, operator)` for each operator it wants. The contract validates ownership of the namespace, the publisher's vetted status (via the policy), and that operator's registration, uniqueness and the per-namespace cap. The operator is authorized when the transaction confirms.
 3. **Operator notification.** Seated operators are authorized to act as origins for the namespace. They configure their origin store locally and begin serving the namespace's content. The wire protocol does not distinguish origins from cache nodes in a discovery answer. Origin status is a publisher-level commitment that `getOrigins(namespaceId)` surfaces for off-chain consumers.
 4. **Removal.** A publisher may unseat an operator from its own namespace at any time, for example when the operator performs poorly. Governance may unseat any operator from any namespace. Governance may also un-vet the publisher through the installed policy to stop further seating.
 
@@ -312,12 +314,12 @@ The contract rejects an `addOrigin` for an operator already seated in the namesp
 
 - `OriginAssignment` reads `PublisherRegistry.ownerOf(namespaceId)` to validate that the caller owns the namespace it seats or unseats an origin for.
 - `OriginAssignment` makes no `PublisherRegistry.namespaceCount` read. Vetting is the installed policy's concern, and `OriginAssignment` only asks it `isVetted(publisher)`. A policy that gates its own application on namespace ownership reads `namespaceCount` itself.
-- `OriginAssignment` reads `CapacityBond.isActive(operator)` to validate an origin candidate at seating time. The check runs at seating only. Consumers filter an operator that unbonds while seated through the standard bond-active check, so a lookup makes no cross-contract call. `pruneInactiveOrigin` reads the same `isActive` to clean up an entry once the operator leaves the active set, one (`namespaceId`, operator) pair at a time.
+- `OriginAssignment` reads `OperatorRegistry.isRegistered(operator)` to validate an origin candidate at seating time. The check runs at seating only. Consumers filter an operator that deregisters while seated through their own registration check, so a lookup makes no cross-contract call. `pruneInactiveOrigin` reads the same `isRegistered` to clean up an entry once the operator leaves the registry, one (`namespaceId`, operator) pair at a time.
 - `OriginAssignment` holds no `ContentBlacklist` binding, and `ContentBlacklist` holds no `OriginAssignment` binding.
 
 ### Permissionless property
 
-`OriginAssignment` makes the origin role DAO-gated for registered namespaces, through the publisher-vetting plane. Cache-only serving stays permissionless: any bonded operator may fetch cached blobs from authorized origins and re-serve them, whatever its `OriginAssignment` membership. Serving and discovery follow the origin role: a cached copy is servable and discoverable only while its holder holds a live attestation of a seated origin ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). Namespace 0 has no authorized origins at all. See [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh) for the permissionless-role model.
+`OriginAssignment` makes the origin role DAO-gated for registered namespaces, through the publisher-vetting plane. Cache-only serving stays permissionless: any operator may fetch cached blobs from authorized origins and re-serve them, whatever its `OriginAssignment` membership. Serving and discovery follow the origin role: a cached copy is servable and discoverable only while its holder holds a live attestation of a seated origin ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). Namespace 0 has no authorized origins at all. See [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh) for the permissionless-role model.
 
 ## Node Behavior
 
@@ -325,7 +327,7 @@ The contract rejects an `addOrigin` for an operator already seated in the namesp
 
 A node follows the list of each region in this set:
 
-- The canonical region of its own on-chain `regionHint`. The node reads `regionHint` from `CapacityBond` at the pinned block of each poll, so a region change takes effect at the next poll ([ADR 030 § Region update](030-node-region-self-attestation.md#region-update)).
+- The canonical region of its own on-chain `regionHint`. The node reads `regionHint` from `OperatorRegistry` at the pinned block of each poll, so a region change takes effect at the next poll ([ADR 030 § Region update](030-node-region-self-attestation.md#region-update)).
 - Each region in `[content] regions` in local config. The list holds ISO 3166-1 alpha-2 codes, and the node applies it at restart. It serves an operator with obligations in more than one jurisdiction.
 
 When `regionHint` is not a valid region code, the node follows only its configured regions. The set is local. It has no contract surface. A list outside the set does not change what the node serves. Regional compliance is the operator's legal obligation for its own node.
@@ -339,7 +341,7 @@ The node keeps a local tag set: the tags of every followed list. It reads all ch
 On boot, the node builds the tag set from a snapshot. It pins the governance chain's `safe` block and does all of these reads at that block:
 
 1. It reads `mutationCount` and keeps the value as its ledger cursor.
-2. It reads its own `regionHint` from `CapacityBond` and computes the followed regions ([§ Followed regions](#followed-regions)).
+2. It reads its own `regionHint` from `OperatorRegistry` and computes the followed regions ([§ Followed regions](#followed-regions)).
 3. For each followed region, it reads `tagCount(region)` and pages `tags(region, …)`. A page count that does not match `tagCount` aborts the snapshot. The node does not seat a partial set.
 
 The node persists no tag set and no cursor. Each boot builds a new snapshot, so a node that returns after downtime has no gap to recover.

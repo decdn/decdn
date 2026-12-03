@@ -462,24 +462,15 @@ export function seatLine(s: SeatView): SeatLine {
       };
     case "joining":
       return {
-        text: `Joins at epoch ${s.participating_since ?? "?"}.${lowDepositReason(s)}`,
+        text: `Joins at epoch ${s.participating_since ?? "?"}.`,
         alert: s.low_deposit,
         fix: s.low_deposit ? "decdn node deposit fund" : null,
       };
     case "participating":
       return {
-        text: `Participating since epoch ${s.participating_since ?? "?"}.${lowDepositReason(s)}`,
+        text: `Participating since epoch ${s.participating_since ?? "?"}.`,
         alert: s.low_deposit,
         fix: s.low_deposit ? "decdn node deposit fund" : null,
       };
   }
-}
-
-/** Why a low-deposit seat alerts, as a sentence after the seat text; empty when the deposit is not low. */
-function lowDepositReason(s: SeatView): string {
-  if (!s.low_deposit) return "";
-  if (s.epochs_left === null) return " The deposit runs low.";
-  const epochs =
-    s.epochs_left === 1 ? "1 more epoch" : `${s.epochs_left} more epochs`;
-  return ` The deposit lasts ${epochs}.`;
 }

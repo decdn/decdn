@@ -34,7 +34,7 @@ use decdn_incentive::node_register;
 use decdn_node::chain_events::snapshot::SNAPSHOT_LAG_MARGIN_BLOCKS;
 
 use crate::bindings::{
-    ContentBlacklist, Erc20, ManualVettingPolicy, OperatorRegistry, OriginAssignment,
+    ContentBlacklist, Erc20, FeeRouter, ManualVettingPolicy, OperatorRegistry, OriginAssignment,
     PaymentPoolParams, PublisherRegistry, Vetting,
 };
 
@@ -452,17 +452,35 @@ impl ChainFixture {
     ///
     /// The new pool copies every constructor parameter of the snapshot pool:
     /// its USDC, its CCTP messenger and sweep recipient, its dispute window,
-    /// operator share, minimum deposit and pauser. A node that
+    /// operator share, minimum sweep, minimum deposit and pauser. A node that
     /// accepts it serves and redeems against it as against the snapshot pool.
     ///
     /// `ownerPoolNonce` starts at zero on the new pool, so every owner's Nth pool
     /// here has the same id as its Nth pool on [`ContractAddrs::payment_pool`].
     pub async fn redeploy_payment_pool(&self) -> anyhow::Result<Address> {
+        self.deploy_payment_pool(None).await
+    }
+
+    /// Like [`Self::redeploy_payment_pool`], but with `min_sweep` as the
+    /// pool's minimum sweep (USDC base units). The snapshot pool's 1 USDC
+    /// minimum needs about 10 GB of paid delivery at the highest rate, so a
+    /// journey that sweeps the protocol share of one small fetch deploys a
+    /// pool with a lower minimum.
+    pub async fn redeploy_payment_pool_with_min_sweep(
+        &self,
+        min_sweep: u64,
+    ) -> anyhow::Result<Address> {
+        self.deploy_payment_pool(Some(min_sweep)).await
+    }
+
+    /// Deploy a `PaymentPool` with the snapshot pool's constructor
+    /// parameters, the minimum sweep replaced by `min_sweep` when given.
+    async fn deploy_payment_pool(&self, min_sweep: Option<u64>) -> anyhow::Result<Address> {
         let contracts = contracts_dir()?;
         let snapshot = PaymentPoolParams::new(self.addrs.payment_pool, &self.admin);
         let read = |what: &str| format!("snapshot PaymentPool.{what}");
         // PaymentPool(usdc, tokenMessenger, sweepRecipient, sweepDomain,
-        //             disputeWindow, operatorBps, minDeposit, pauser)
+        //             disputeWindow, operatorBps, minSweep, minDeposit, pauser)
         let pool_args = (
             snapshot.usdc().call().await.context(read("usdc"))?,
             snapshot
@@ -490,6 +508,10 @@ impl ChainFixture {
                 .call()
                 .await
                 .context(read("operatorBps"))?,
+            match min_sweep {
+                Some(min_sweep) => min_sweep,
+                None => snapshot.minSweep().call().await.context(read("minSweep"))?,
+            },
             snapshot
                 .minDeposit()
                 .call()
@@ -994,9 +1016,21 @@ impl ChainFixture {
     /// `decdn node receive-sweeps` do: `PaymentPool.sweep(operators)` burns
     /// through the loopback CCTP, and [`Self::receive_sweep`] delivers its
     /// message. The served bytes then count in `FeeRouter`'s epoch counter,
-    /// which governance vote weight reads.
-    pub async fn sweep(&self, operators: &[Address]) -> anyhow::Result<()> {
-        let receipt = crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
+    /// which governance vote weight reads. Returns the `FeeRouter` deposits
+    /// the delivery made, one per swept operator.
+    pub async fn sweep(&self, operators: &[Address]) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
+        self.sweep_pool(self.addrs.payment_pool, operators).await
+    }
+
+    /// [`Self::sweep`] from the `PaymentPool` at `pool`: one the fixture
+    /// deployed beside the snapshot's (see
+    /// [`Self::redeploy_payment_pool_with_min_sweep`]).
+    pub async fn sweep_pool(
+        &self,
+        pool: Address,
+        operators: &[Address],
+    ) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
+        let receipt = crate::bindings::PaymentPool::new(pool, &self.admin)
             .sweep(operators.to_vec())
             .send()
             .await
@@ -1011,8 +1045,8 @@ impl ChainFixture {
     /// Deliver the CCTP message of the sweep transaction `sweep_tx` with
     /// `CctpSweepReceiver.receiveSweep` (the loopback accepts any non-empty
     /// attestation), as `decdn node receive-sweeps` does after Circle
-    /// attests it.
-    pub async fn receive_sweep(&self, sweep_tx: B256) -> anyhow::Result<()> {
+    /// attests it. Returns the `FeeRouter` deposits the delivery made.
+    pub async fn receive_sweep(&self, sweep_tx: B256) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
         use decdn_incentive::payment_pool::{CctpSweepReceiver, MessageTransmitterV2};
         let receipt = self
             .admin
@@ -1034,7 +1068,117 @@ impl ChainFixture {
             .get_receipt()
             .await
             .context("CctpSweepReceiver.receiveSweep receipt")?;
-        crate::ensure_mined(&receipt, "CctpSweepReceiver.receiveSweep")
+        crate::ensure_mined(&receipt, "CctpSweepReceiver.receiveSweep")?;
+        Ok(fee_router_deposits(&receipt, self.addrs.fee_router))
+    }
+
+    /// `OperatorRegistry.scaleK(bps, epoch)`, sent as the Timelock (anvil
+    /// impersonation), the way an executed proposal sends it. The new `k`
+    /// applies from the next epoch. The error is the `anyhow`-wrapped
+    /// `alloy::contract::Error`, so [`crate::assert::expect_revert_anyhow`]
+    /// can match a revert.
+    pub async fn scale_k(&self, bps: u64, epoch: u64) -> anyhow::Result<()> {
+        self.impersonate(self.addrs.timelock).await?;
+        let raw = self.raw_provider();
+        let receipt = OperatorRegistry::new(self.addrs.operator_registry, &raw)
+            .scaleK(U256::from(bps), epoch)
+            .from(self.addrs.timelock)
+            .send()
+            .await
+            .context("scaleK send")?
+            .get_receipt()
+            .await
+            .context("scaleK receipt")?;
+        crate::ensure_mined(&receipt, "scaleK")
+    }
+
+    /// `FeeRouter.setDeliveryFloor(floor)`, sent as the Timelock (anvil
+    /// impersonation): the USDC base units one credited MiB costs.
+    pub async fn set_delivery_floor(&self, floor: u64) -> anyhow::Result<()> {
+        self.impersonate(self.addrs.timelock).await?;
+        let raw = self.raw_provider();
+        let receipt = FeeRouter::new(self.addrs.fee_router, &raw)
+            .setDeliveryFloor(U256::from(floor))
+            .from(self.addrs.timelock)
+            .send()
+            .await
+            .context("setDeliveryFloor send")?
+            .get_receipt()
+            .await
+            .context("setDeliveryFloor receipt")?;
+        crate::ensure_mined(&receipt, "setDeliveryFloor")
+    }
+
+    /// Deposit `amount` USDC into `FeeRouter` for `operator` with
+    /// `served_bytes`, as a bridge adapter does on a received sweep:
+    /// `FeeRouter.deposit` is permissionless. The admin mints and approves
+    /// the USDC. Returns the deposit's `Deposited` event.
+    pub async fn deposit_fee(
+        &self,
+        operator: Address,
+        served_bytes: U256,
+        amount: U256,
+    ) -> anyhow::Result<FeeRouter::Deposited> {
+        self.mint_usdc(self.admin_addr, amount).await?;
+        let approve = Erc20::new(self.usdc, &self.admin)
+            .approve(self.addrs.fee_router, amount)
+            .send()
+            .await
+            .context("usdc.approve FeeRouter send")?
+            .get_receipt()
+            .await
+            .context("usdc.approve FeeRouter receipt")?;
+        crate::ensure_mined(&approve, "usdc.approve FeeRouter")?;
+        let receipt = FeeRouter::new(self.addrs.fee_router, &self.admin)
+            .deposit(operator, served_bytes, amount)
+            .send()
+            .await
+            .context("FeeRouter.deposit send")?
+            .get_receipt()
+            .await
+            .context("FeeRouter.deposit receipt")?;
+        crate::ensure_mined(&receipt, "FeeRouter.deposit")?;
+        fee_router_deposits(&receipt, self.addrs.fee_router)
+            .pop()
+            .context("FeeRouter.deposit emitted no Deposited")
+    }
+
+    /// `FeeRouter.bytesPerEpoch(operator, epoch)`: the credited bytes that
+    /// count toward `operator`'s vote weight.
+    pub async fn bytes_per_epoch(&self, operator: Address, epoch: u64) -> anyhow::Result<U256> {
+        FeeRouter::new(self.addrs.fee_router, &self.admin)
+            .bytesPerEpoch(operator, epoch)
+            .call()
+            .await
+            .context("read bytesPerEpoch")
+    }
+
+    /// `FeeRouter.feeRecipient()`: the address every deposit pays.
+    pub async fn fee_recipient(&self) -> anyhow::Result<Address> {
+        FeeRouter::new(self.addrs.fee_router, &self.admin)
+            .feeRecipient()
+            .call()
+            .await
+            .context("read feeRecipient")
+    }
+
+    /// `FeeRouter.deliveryFloor()`: the USDC base units one credited MiB
+    /// costs.
+    pub async fn delivery_floor(&self) -> anyhow::Result<U256> {
+        FeeRouter::new(self.addrs.fee_router, &self.admin)
+            .deliveryFloor()
+            .call()
+            .await
+            .context("read deliveryFloor")
+    }
+
+    /// Mock-USDC balance of `who` (base units).
+    pub async fn usdc_balance(&self, who: Address) -> anyhow::Result<U256> {
+        Erc20::new(self.usdc, &self.admin)
+            .balanceOf(who)
+            .call()
+            .await
+            .context("read USDC balance")
     }
 
     /// Anvil-impersonate `who` and fund it for gas, so `from = who` transactions
@@ -1226,6 +1370,86 @@ impl ChainFixture {
             .context("read isParticipating")
     }
 
+    /// `OperatorRegistry.k()`: the burn share per Mbps per epoch (18
+    /// decimals).
+    pub async fn k(&self) -> anyhow::Result<U256> {
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
+            .k()
+            .call()
+            .await
+            .context("read k")
+    }
+
+    /// `OperatorRegistry.cumulativeRate(epoch)`: the rate index `I(epoch)`.
+    /// An epoch not yet appended is projected at the live rate.
+    pub async fn cumulative_rate(&self, epoch: u64) -> anyhow::Result<U256> {
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
+            .cumulativeRate(epoch)
+            .call()
+            .await
+            .context("read cumulativeRate")
+    }
+
+    /// `OperatorRegistry.declaredMbpsAtEpoch(operator, epoch)`: the capacity
+    /// the operator pays for in `epoch`.
+    pub async fn declared_mbps_at_epoch(
+        &self,
+        operator: Address,
+        epoch: u64,
+    ) -> anyhow::Result<U256> {
+        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
+            .declaredMbpsAtEpoch(operator, epoch)
+            .call()
+            .await
+            .context("read declaredMbpsAtEpoch")
+    }
+
+    /// `OperatorRegistry.declareMbps(mbps)` from `operator`'s own wallet. The
+    /// operator pays for `max(mbps, floor)` from the next epoch; with no run,
+    /// the declaration sets what a join takes.
+    pub async fn declare_mbps(&self, operator: &PrivateKeySigner, mbps: u64) -> anyhow::Result<()> {
+        let provider = self.provider_for(operator);
+        let receipt = OperatorRegistry::new(self.addrs.operator_registry, &provider)
+            .declareMbps(U256::from(mbps))
+            .send()
+            .await
+            .context("declareMbps send")?
+            .get_receipt()
+            .await
+            .context("declareMbps receipt")?;
+        crate::ensure_mined(&receipt, "declareMbps")
+    }
+
+    /// `OperatorRegistry.withdraw(amount, to)` from `operator`'s own wallet.
+    /// `U256::MAX` withdraws the whole deposit.
+    pub async fn withdraw_deposit(
+        &self,
+        operator: &PrivateKeySigner,
+        amount: U256,
+        to: Address,
+    ) -> anyhow::Result<()> {
+        let provider = self.provider_for(operator);
+        let receipt = OperatorRegistry::new(self.addrs.operator_registry, &provider)
+            .withdraw(amount, to)
+            .send()
+            .await
+            .context("withdraw send")?
+            .get_receipt()
+            .await
+            .context("withdraw receipt")?;
+        crate::ensure_mined(&receipt, "withdraw")
+    }
+
+    /// TOKEN total supply (base units). Every settled charge burns, so it
+    /// only falls.
+    pub async fn token_total_supply(&self) -> anyhow::Result<U256> {
+        Erc20::new(self.addrs.token, &self.admin)
+            .totalSupply()
+            .call()
+            .await
+            .context("read TOKEN totalSupply")
+    }
+
     /// `OperatorRegistry.migratedTo(operator)`: the address the operator
     /// moved its registration to, or zero. A migrated address can never
     /// register again.
@@ -1306,6 +1530,20 @@ impl ChainFixture {
             .await
             .context("read TOKEN balance")
     }
+}
+
+/// The `Deposited` events `fee_router` emitted in `receipt`, in log order.
+fn fee_router_deposits(
+    receipt: &alloy::rpc::types::TransactionReceipt,
+    fee_router: Address,
+) -> Vec<FeeRouter::Deposited> {
+    receipt
+        .logs()
+        .iter()
+        .filter(|log| log.address() == fee_router)
+        .filter_map(|log| log.log_decode::<FeeRouter::Deposited>().ok())
+        .map(|log| log.inner.data)
+        .collect()
 }
 
 /// `crates/<package>/ → ../../contracts`, from the running test's package
@@ -1826,6 +2064,9 @@ async fn run_payment_pool_script(
         .env("CCTP_TOKEN_MESSENGER", deps.cctp.to_string())
         .env("SWEEP_RECIPIENT", receiver.to_string())
         .env("PAUSER", DEPLOYER_ADDR)
+        // A journey's operators earn a few µUSDC, so any pending share sweeps
+        // ([`ChainFixture::sweep`]).
+        .env("MIN_SWEEP", "1")
         .env("FORCE_OVERWRITE_MANIFEST", "true");
     match forge_output(
         cmd,

@@ -764,11 +764,9 @@ pub(crate) struct RejoinPlan {
 }
 
 impl RejoinPlan {
-    /// Plan a rejoin of `seat`, refusing what the contract always reverts:
-    /// an unregistered operator, and a run in progress or starting at the
-    /// next epoch. A deposit that looks short of one epoch's burn is not
-    /// refused ([`Self::shortfall_warning`]): the contract checks it against
-    /// the live rate, which the CLI does not read.
+    /// Plan a rejoin of `seat`, refusing what the contract would revert:
+    /// an unregistered operator, a run in progress or starting at the next
+    /// epoch, and a deposit short of one epoch's burn.
     pub(crate) fn new(registry: Address, seat: Seat) -> anyhow::Result<Self> {
         let operator = seat.operator;
         anyhow::ensure!(
@@ -782,24 +780,16 @@ impl RejoinPlan {
              `decdn node status` shows the seat.",
             seat.participating_since
         );
+        anyhow::ensure!(
+            seat.covers_one_epoch(),
+            "the deposit ({} TOKEN) is short of one epoch's burn ({} TOKEN at {} Mbps). Top it \
+             up with `decdn node deposit fund` first; a deposit that covers one epoch joins on \
+             its own.",
+            format_token(seat.deposit),
+            format_token(seat.burn_per_epoch()),
+            seat.effective_mbps,
+        );
         Ok(Self { registry, seat })
-    }
-
-    /// A one-line warning when the deposit looks short of one epoch's burn
-    /// at the current epoch's stored rate ([`Seat::covers_one_epoch`]), else
-    /// `None`.
-    pub(crate) fn shortfall_warning(&self) -> Option<String> {
-        let seat = &self.seat;
-        (!seat.covers_one_epoch()).then(|| {
-            format!(
-                "warning: the deposit ({} TOKEN) may be short of one epoch's burn at the current \
-                 rate ({} TOKEN at {} Mbps); the rejoin reverts if it is. `decdn node deposit \
-                 fund` tops it up.",
-                format_token(seat.deposit),
-                format_token(seat.burn_per_epoch()),
-                seat.effective_mbps,
-            )
-        })
     }
 }
 
@@ -813,9 +803,6 @@ async fn run_rejoin(
 
     let seat = seat::read(&registry, operator).await?;
     let plan = RejoinPlan::new(registry_addr, seat)?;
-    if let Some(warning) = plan.shortfall_warning() {
-        eprintln!("{warning}");
-    }
 
     let json = args.chain.common.json;
     if args.chain.common.dry_run {

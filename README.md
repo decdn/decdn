@@ -8,10 +8,10 @@
   </a>
 </p>
 
-<h3 align="center">A decentralized CDN. Anyone who bonds can serve bytes; clients pay per megabyte.</h3>
+<h3 align="center">A decentralized CDN. Anyone can serve bytes; clients pay per megabyte.</h3>
 
 <p align="center">
-  Bonded operators cache and serve BLAKE3-addressed content over
+  Operators cache and serve BLAKE3-addressed content over
   <a href="https://iroh.computer/">iroh</a> QUIC. Clients pay for every megabyte in USDC
   and verify every byte against its content hash, so any node can serve any blob without
   being trusted.
@@ -85,16 +85,17 @@ of it.
   safe ([ADR 002](adr/002-content-addressing.md), [ADR 038](adr/038-bao-verified-range-streaming.md)).
 - **Pay per megabyte.** A client funds one shared `PaymentPool` in USDC and pays each node
   with cumulative off-chain vouchers ([ADR 003](adr/003-payments.md)).
-- **Anyone can serve.** Operators bond TOKEN against their declared bandwidth, register
-  on-chain, then cache and serve content ([ADR 001](adr/001-network.md),
-  [ADR 026](adr/026-tokenomics.md)).
+- **Anyone can serve.** Operators fund a TOKEN deposit, declare their bandwidth, register
+  on-chain, then cache and serve content. Each epoch burns a small share of TOKEN supply per
+  declared Mbps from the deposit ([ADR 001](adr/001-network.md),
+  [ADR 042](adr/042-participation-and-capacity-burn.md)).
 - **Multi-source fetch.** A large fetch spreads disjoint byte ranges across several
   holders and reassigns ranges as sources finish or stall
   ([ADR 039](adr/039-multi-source-parallel-fetch.md)).
 - **Private origins.** S3, R2, B2, HTTP, and filesystem backends are per-node config. No
   origin URL is ever exposed ([ADR 002](adr/002-content-addressing.md)).
 - **Signed and accountable.** Every quote and stream response carries the operator's
-  signature, so a client can attribute it to a bonded operator
+  signature, so a client can attribute it to a registered operator
   ([ADR 005](adr/005-protocol.md#signer-binding)). A publisher withdraws its content
   through origin attestations, and each node follows its region's notice list
   ([ADR 011](adr/011-content-takedown.md)).
@@ -230,9 +231,9 @@ has a new hash, so it lands in its own directory; to update the old directory in
 `-o <the old bundle's directory>`: the pull replaces the files that changed and skips the
 rest. `--overwrite` fetches every file again.
 
-`get` opens an unpaid stream to bonded nodes and pays on the one that holds the blob,
+`get` opens an unpaid stream to participating nodes and pays on the one that holds the blob,
 nearest first, cancelling the rest. When none holds it, `get` tries
-bonded non-holders nearest first. Each fills the miss from its own origin, or from a peer
+participating non-holders nearest first. Each fills the miss from its own origin, or from a peer
 if it has pull-through on. A node with neither answers not-found, and `get` moves to
 the next. One pool pays every provider, so there is no per-provider setup. Use
 `decdn pool {…}` to inspect, close, or reclaim a pool.
@@ -241,11 +242,10 @@ the next. One pool pays every provider, so there is no per-provider setup. Use
 
 ### Run a node
 
-You need Arbitrum Sepolia ETH for gas, TOKEN for the bond, and a keystore password source
+You need Arbitrum Sepolia ETH for gas, TOKEN for the deposit, and a keystore password source
 for the headless daemon. The [operator guide](https://docs.decdn.org/run-a-node/overview)
-covers [testnet funds](https://docs.decdn.org/run-a-node/testnet-funds), the
-[bond](https://docs.decdn.org/run-a-node/bond-and-earnings)
-([ADR 026 § Capacity-bond curve](adr/026-tokenomics.md#capacity-bond-curve)), and the
+covers [testnet funds](https://docs.decdn.org/run-a-node/testnet-funds), the deposit and the
+burn ([ADR 042 § The burn](adr/042-participation-and-capacity-burn.md#the-burn)), and the
 [full quickstart](https://docs.decdn.org/run-a-node/quickstart).
 
 ```bash
@@ -256,21 +256,23 @@ decdn node health            # then: node status, node lanes, node earnings, nod
 ```
 
 `setup` generates the node key and keystore when neither exists, shows the operator terms,
-bonds, registers the node, and prints a go/no-go summary
-([ADR 019](adr/019-node-onboarding.md)).
+declares the capacity, funds the first deposit (26 epochs by default), registers the node,
+and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
 
 <details>
-<summary><b>Bond size, pull-through, IPv6, and serving your own content</b></summary>
+<summary><b>Deposit, pull-through, IPv6, and serving your own content</b></summary>
 
-- **Bond.** The bond is `max(minBond, bondRequired(mbps))`, where `bondRequired` is a curve
-  over declared bandwidth, super-linear at the default exponent
-  ([ADR 026 § Capacity-bond curve](adr/026-tokenomics.md#capacity-bond-curve),
-  [§ Minimum bond](adr/026-tokenomics.md#minimum-bond-is-non-retroactive)). The deploy
-  script sets `minBond` at 50,000 TOKEN by default ([`DeployProtocol.s.sol`](contracts/script/DeployProtocol.s.sol)),
-  which at the default curve (k = 12.6, α = 1.2) covers declarations up to about
-  997 Mbps; 1,000 Mbps needs about 50,162 TOKEN. `decdn node bond --mbps <n> --dry-run`
-  prints the live target (it unlocks the keystore first). The maintainers send testnet TOKEN: send your EVM operator
-  address (`decdn whoami` prints it) through any channel on the
+- **Deposit.** Each 7-day epoch, the registry burns `d × k × totalSupply` from the deposit,
+  where `d = max(declaredMbps, floor)` and the floor is 100 Mbps at launch
+  ([ADR 042 § The burn](adr/042-participation-and-capacity-burn.md#the-burn),
+  [§ The floor](adr/042-participation-and-capacity-burn.md#the-floor)). The node joins the
+  DHT from the epoch after its deposit covers one epoch. `decdn node deposit fund
+  [--epochs N | --amount X] [--for <addr>]` tops it up (26 epochs by default, from any wallet),
+  `decdn node deposit withdraw [--amount X] [--to <addr>]` takes back what is not yet burned,
+  and `decdn node declare --mbps <n>` changes the declared capacity from the next epoch.
+  `--dry-run` prints the live amounts (it unlocks the keystore first). A deposit that runs out
+  lapses the node until the next `fund`. Testnet operators receive one TOKEN budget: send your
+  EVM operator address (`decdn whoami` prints it) through any channel on the
   [contact page](https://decdn.org/#contact).
 - **USDC.** The node's own buyer pool pays for cache-miss pulls from peers (10 USDC working
   deposit by default). The node spends it only with
@@ -301,7 +303,8 @@ bonds, registers the node, and prints a go/no-go summary
 
 ### Publish content
 
-A publisher creates a namespace and seats the bonded operators that serve as its origins.
+A publisher creates a namespace and seats the registered operators that serve as its origins.
+An origin registers with no deposit ([ADR 042 § Origins](adr/042-participation-and-capacity-burn.md#origins)).
 `publish` moves no bytes. A client passes the namespace with `get decdn:<hash>?ns=<id>`,
 and a node that misses the blob pulls it from one of the seated operators' origin backends
 ([ADR 005 § Namespace routing](adr/005-protocol.md#namespace-routing)).
@@ -340,10 +343,10 @@ cargo nextest run -p decdn-e2e --features anvil-e2e
 
 ```text
 ┌─────────────────── on-chain (Arbitrum) ────────────────────┐
-│  CapacityBond   bonded TOKEN · registry of active nodes    │
-│  PaymentPool    USDC deposits · voucher redemption         │
+│  OperatorRegistry  TOKEN deposits · burn · node registry   │
+│  PaymentPool       USDC deposits · voucher redemption      │
 └─────▲──────────────────▲──────────────────────────▲────────┘
-      │ deposit ·        │ bond · deposit · redeem  │ bond · redeem
+      │ deposit ·        │ fund · deposit · redeem  │ register · redeem
       │ close · reclaim  │                          │
 ┌─────┴──────┐    ┌──────┴───────┐    ┌─────────────┴─┐    ┌──────────────────┐
 │   Client   │◄──►│  Cache node  │◄──►│  Origin node  │◄───┤ S3/R2/B2/HTTP/fs │
@@ -351,9 +354,10 @@ cargo nextest run -p decdn-e2e --features anvil-e2e
     ◄─► bytes one way, USDC vouchers the other (cdn/client/v1)
 ```
 
-- **Nodes** bond TOKEN against their declared bandwidth, register on-chain, then cache
-  and serve content. The node set is the `CapacityBond` active set, read directly from the
-  contract ([ADR 001](adr/001-network.md)).
+- **Nodes** fund a TOKEN deposit, declare their bandwidth, register on-chain, then cache
+  and serve content. The node set is the set of operators that participate in the current
+  epoch, read directly from `OperatorRegistry` ([ADR 001](adr/001-network.md),
+  [ADR 042](adr/042-participation-and-capacity-burn.md)). Origin nodes register with no deposit.
 - **Clients** pick nodes from their peer store or the on-chain registry by measured RTT,
   stream content, and pay each node with signed vouchers drawn against one pool deposit
   ([ADR 012](adr/012-client.md), [ADR 003](adr/003-payments.md)).
@@ -378,8 +382,8 @@ subcommand, `run`; **`decdn`** is every command a human types. Run
 |-----------------|---------|
 | `key-gen`, `whoami` | Generate, then inspect, the Ed25519 node key and Ethereum keystore |
 | `config {init,validate}` | Write a config file; check one before the daemon reads it |
-| `setup` | Guided operator onboarding over `key-gen`, `node bond`, and `node register` |
-| `node {…}` | Admin of a running daemon (`health`, `status`, `lanes`, `top`, `evict`, `reload`, `drain`); the on-chain lifecycle (`bond`, `unbond`, `register`, `deregister`, `rotate-key`, `update-multiaddrs`, `update-region`); diagnostics (`doctor`, `lookup`) |
+| `setup` | Guided operator onboarding over `key-gen`, `node declare`, `node deposit fund`, and `node register` |
+| `node {…}` | Admin of a running daemon (`health`, `status`, `lanes`, `top`, `evict`, `reload`, `drain`); the on-chain lifecycle (`declare`, `deposit {fund,withdraw,rejoin}`, `register`, `deregister`, `rotate-key`, `update-multiaddrs`, `update-region`); diagnostics (`doctor`, `lookup`) |
 | `probe` | Open one unpaid `cdn/client/v1` stream to a node and print its signed answer: the quote, the proven size and the coverage |
 | `get` | Paid pull over `cdn/client/v1` of what a `decdn:` URI names: a blob, a directory bundle, or one file of a bundle ([appendix](adr/appendix-bundles.md)); `--dry-run` prices it from the rates the nodes sign, before any paid byte |
 | `receipt {verify,settle}` | Check the pull receipt `get --receipt` wrote, offline; add the on-chain redemptions that settle it ([appendix](adr/appendix-pull-receipts.md#appendix-pull-receipts)) |
@@ -438,7 +442,7 @@ The daemon is itself a paying client on its upstream cache-miss leg, so `node` d
 `client` like any other consumer. The leaf crates keep the publisher CLI and the client SDK
 free of any AWS SDK. `.github/scripts/check_crate_edges.py` enforces that boundary in CI.
 
-The contracts cover operator bonding, USDC settlement and the fee split,
+The contracts cover the operator registry with its TOKEN deposits and burn, USDC settlement and the fee split,
 served-bytes governance, content takedown, and publisher namespaces.
 [`contracts/README.md`](contracts/README.md) lists each contract, and
 [ADR 016 § Contract Inventory](adr/016-contract-interactions.md#contract-inventory) maps
@@ -452,12 +456,12 @@ how they interact.
 | Area | Design | ADRs |
 |------|--------|------|
 | Content | Blobs are BLAKE3-addressed, and the receiver verifies every byte. The hash is a Merkle root, so any byte range verifies on its own, which makes resume and multi-source fetch safe. Publishers may encrypt content before upload; key distribution stays outside the protocol. | [002](adr/002-content-addressing.md), [038](adr/038-bao-verified-range-streaming.md) |
-| Discovery | Clients never query the DHT: they pick bonded nodes from their peer store or the `CapacityBond` registry by measured RTT. Nodes find holders for a cache miss through the `cdn/dht/v1` Kademlia DHT; for a namespaced request, the on-chain origin set is the directory of last resort. Latency-driven proxy warming creates regional copies where demand is. | [012](adr/012-client.md), [022](adr/022-content-discovery.md), [037](adr/037-regional-proxy-warming.md) |
+| Discovery | Clients never query the DHT: they pick participating nodes from their peer store or the `OperatorRegistry` by measured RTT. Nodes find holders for a cache miss through the `cdn/dht/v1` Kademlia DHT; for a namespaced request, the on-chain origin set is the directory of last resort. Latency-driven proxy warming creates regional copies where demand is. | [012](adr/012-client.md), [022](adr/022-content-discovery.md), [037](adr/037-regional-proxy-warming.md) |
 | Delivery | A large fetch spreads disjoint byte ranges across several holders, at most one per operator, and reassigns ranges as sources finish or stall. Cache admission and eviction are node-local. A node refuses a cache miss whose upstream price leaves no margin after the fee split. | [039](adr/039-multi-source-parallel-fetch.md), [040](adr/040-cache-policy.md), [041](adr/041-refuse-to-serve.md) |
 | Payments | A client funds one shared `PaymentPool` and pays each provider with cumulative off-chain vouchers. Only the provider redeems its own vouchers, so a pool owner's close cannot understate what a node earned. A close starts a grace window in which nodes keep redeeming, and each node's periodic sweep redeems well inside it. | [003](adr/003-payments.md) |
-| Tokenomics | USDC pays for bytes. Operators bond TOKEN on a governance-tunable curve over declared bandwidth (super-linear at the default exponent), with a flat `minBond` floor. Each swept protocol share splits into an operator rebate and a treasury remainder, and governance tunes the rebate. | [026](adr/026-tokenomics.md), [016](adr/016-contract-interactions.md) |
-| Enforcement | Every `StreamResponse` carries a secp256k1 EIP-712 signature by the operator's Ethereum key, which `CapacityBond` binds to its NodeId. The client protects itself: it verifies every byte and signs the price into each voucher. The Ed25519 NodeId authenticates connections and the registration proof. A node serves a hash only under a live origin attestation, so a publisher withdraws content network-wide. Each node follows its region's notice list of one-way content tags. A deregistered operator withdraws its bond in one `unbond` call. Reputation is a local per-peer EWMA. | [005](adr/005-protocol.md#signer-binding), [011](adr/011-content-takedown.md), [026](adr/026-tokenomics.md#capacity-bond-curve), [008](adr/008-reputation.md) |
-| Governance | `DecdnGovernor` with a `TimelockController`. No TOKEN balance carries a vote. Vote weight is trailing-window served bytes, capped per epoch by declared capacity and overall by a per-operator share, and ramped by tenure: the time the operator has held its bond at or above the activation floor. An unbond below that floor ends the tenure. The process moves from admin key to bootstrap multisig to DAO; the contract set stays the same. | [009](adr/009-governance.md), [036](adr/036-served-bytes-voting-weight.md) |
+| Tokenomics | USDC pays for bytes: the operator keeps 90% of each redemption, and the 10% fee goes in full to the fee recipient. Each epoch, an operator burns `max(declaredMbps, floor) × k × totalSupply` TOKEN from its deposit, so TOKEN supply only falls. Participation (a paid epoch) gates the DHT and vote credit. Governance moves `k` by at most 50% down or 20% up per epoch. Origins register free. | [026](adr/026-tokenomics.md), [042](adr/042-participation-and-capacity-burn.md), [016](adr/016-contract-interactions.md) |
+| Enforcement | Every `StreamResponse` carries a secp256k1 EIP-712 signature by the operator's Ethereum key, which `OperatorRegistry` binds to its NodeId. The client protects itself: it verifies every byte and signs the price into each voucher. The Ed25519 NodeId authenticates connections and the registration proof. A node serves a hash only under a live origin attestation, so a publisher withdraws content network-wide. Each node follows its region's notice list of one-way content tags. An operator withdraws the unburned deposit at any time, also during a pause. Reputation is a local per-peer EWMA. | [005](adr/005-protocol.md#signer-binding), [011](adr/011-content-takedown.md), [042](adr/042-participation-and-capacity-burn.md#the-deposit), [008](adr/008-reputation.md) |
+| Governance | `DecdnGovernor` with a `TimelockController`. No TOKEN balance carries a vote. Vote weight is trailing-window served bytes, capped per epoch by declared capacity and overall by a per-operator share, and ramped by tenure: the time since the operator's current run of participation began. A lapse ends the run. Credit accrues only while the operator participates. Proposals that change the fee recipient or who may act on the protocol need two thirds of the votes cast and a 7-day delay. The process moves from admin key to bootstrap multisig to DAO; the contract set stays the same. | [009](adr/009-governance.md), [036](adr/036-served-bytes-voting-weight.md) |
 | Evolution | Varint-length framing, protocol enums, and a three-tier schema-evolution model. Governance runs on Ethereum L1 and payments run on any admitted chain. | [013](adr/013-schema-evolution.md), [chain admission appendix](adr/appendix-l2-deployment.md) |
 
 </details>

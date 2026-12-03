@@ -5,7 +5,7 @@
 
 ## Context
 
-Existing ADRs specify individual node-lifecycle components in isolation — the TOKEN deposit in [ADR 026](026-tokenomics.md#adr-026-tokenomics), on-chain registration in [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), NodeId bindings and payment pools in [ADR 003](003-payments.md#adr-003-payment-model), notice-list sync in [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), contract deployment order in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model). No single document describes the complete ordered procedure from "operator has a server" to "actively accepting paid delivery requests."
+Existing ADRs specify individual node-lifecycle components in isolation: the TOKEN deposit and participation in [ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn), on-chain registration in [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), NodeId bindings and payment pools in [ADR 003](003-payments.md#adr-003-payment-model), notice-list sync in [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), contract deployment order in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model). No single document describes the complete ordered procedure from "operator has a server" to "actively accepting paid delivery requests."
 
 This blocks PoC testnet participation: operators have no canonical reference, and missing or mis-ordered steps produce silent protocol failures (stream timestamps rejected because the clock is unsynchronized; connections refused because the notice lists were not fetched). This ADR defines the authoritative onboarding flow.
 
@@ -16,7 +16,7 @@ Node onboarding proceeds in four sequential phases. A node MUST NOT advance to t
 ```mermaid
 flowchart TD
     P1["Phase 1\nPre-flight\n(operator environment)"]
-    P2["Phase 2\nOn-chain setup\n(stake + register)"]
+    P2["Phase 2\nOn-chain setup\n(declare + fund + register)"]
     P3["Phase 3\nNode startup\n(sync state, configure)"]
     P4["Phase 4\nAccepting paid delivery\n(open for business)"]
 
@@ -36,20 +36,22 @@ Before any on-chain or protocol activity:
    - **Production:** platform keychain or HSM. See [ADR 012](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model) for key management guidance (the same tiers apply to node keys).
 
 4. **Prepare Ethereum key.** The operator needs an Ethereum address (`ethAddress`) with sufficient funds:
-   - **TOKEN:** at minimum **`max(minBond, k × declared_Mbps^α)`** for the capacity bond ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve), [ADR 026 § Minimum bond is non-retroactive](026-tokenomics.md#minimum-bond-is-non-retroactive)). At defaults `k=12.6`, `α=1.2`, the curve gives ~50K TOKEN for a 1 Gbps tier, ~795K TOKEN for 10 Gbps, and ~12.6M TOKEN for 100 Gbps. `minBond` is the global entry floor, and `registerNode` reverts below it. When the curve value for a tier is below `minBond`, the operator bonds `minBond`. Declared capacity must be at least `MIN_CAPACITY_PER_OPERATOR` (default 10 Mbps, ~200 TOKEN on the curve alone); a declaration below the floor reverts. There is no discount-stake threshold; operators do not earn additional yield by bonding above their declared capacity. Operators lacking the entry-tier bond may qualify for externally-funded operator-onboarding programs (see [ADR 026 § Bootstrap mechanism — pre-seed USDC](026-tokenomics.md#bootstrap-mechanism--pre-seed-usdc)).
-   - **Governance-chain gas:** ETH for the Phase 2 transactions. Registration and bond operations run on the governance chain ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
+   - **TOKEN:** enough for the deposit. Each epoch the registry burns `d × k × totalSupply` from it, where `d = max(declaredMbps, floor)` and the floor is at least 100 Mbps ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn), [ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). The deposit must cover at least one epoch at the current rate for the operator to participate. `decdn setup` funds 26 epochs by default. With `k = 10⁻⁹` and a 1,000,000,000 TOKEN supply, a 100 Mbps seat burns 100 TOKEN per epoch. The deposit earns nothing, and the operator withdraws the unburned rest at any time. Operators may qualify for externally funded operator-onboarding programs (see [ADR 026 § Bootstrap mechanism — pre-seed USDC](026-tokenomics.md#bootstrap-mechanism--pre-seed-usdc)).
+   - **Governance-chain gas:** ETH for the Phase 2 transactions. Registration and deposit operations run on the governance chain ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
    - **Payment-chain gas:** the operator also holds the native gas token on each payment chain where it redeems and sweeps.
    - **Optional USDC:** only required if the operator intends to open outbound payment pools immediately on a payment chain (e.g., to pay origin-backed nodes for cache-miss pulls). Clients open pools that pay the node without any USDC on the node side.
 
-   - **Wallet.** A plain EOA keystore is the documented default, and it is the only wallet that can sign `operator_sig` — a paying client verifies the `StreamResponse` signature off-chain by recovering the signer against the node's registered address, so a Safe-addressed operator cannot complete a paid delivery. A Safe is supported on the cold paths (bond, register, pool open/close, unbond) because every contract verifies through `SignatureChecker`, but a node cannot serve traffic from a Safe: separating a hot serving key from Safe-custodied funds is unimplemented ([ADR 024 § Unimplemented — Operator Custody While Serving](024-account-abstraction.md#unimplemented--operator-custody-while-serving)). Operators hold the native gas token for gas, the same assumption as the fees above. See [ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support) for the full design and the [Operator Key-Rotation Runbook](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook) for the optional EOA → Safe migration and its constraints.
+   - **Wallet.** A plain EOA keystore is the documented default, and it is the only wallet that can sign `operator_sig` — a paying client verifies the `StreamResponse` signature off-chain by recovering the signer against the node's registered address, so a Safe-addressed operator cannot complete a paid delivery. A Safe is supported on the cold paths (fund, register, pool open/close, withdraw) because every contract verifies through `SignatureChecker`, but a node cannot serve traffic from a Safe: separating a hot serving key from Safe-custodied funds is unimplemented ([ADR 024 § Unimplemented — Operator Custody While Serving](024-account-abstraction.md#unimplemented--operator-custody-while-serving)). Operators hold the native gas token for gas, the same assumption as the fees above. See [ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support) for the full design and the [Operator Key-Rotation Runbook](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook) for the optional EOA → Safe migration and its constraints.
 
 5. **Choose region.** Determine the ISO 3166-1 alpha-2 country code best representing the node's physical location. Self-reported, accepted at face value as the production posture ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh), [ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment), [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). Submitted on-chain as `regionHint`. The node follows the notice list of this region, plus any regions in `[content] regions` ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
 
 6. **Configure origin backend (optional).** If the node will act as an origin-backed
    node (serving specific content from S3/R2/B2/NFS/local disk), configure backend
-   credentials and content set before proceeding. Cache-only serving is permissionless
-   at the protocol layer — any participating node may serve cached blobs and pass them on for
-   payment, while it holds a live origin attestation for each blob. An origin node
+   credentials and content set before proceeding. An origin registers in
+   `OperatorRegistry` with no deposit and never participates
+   ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)). Cache-only
+   serving is permissionless at the protocol layer: any node may serve cached blobs and
+   pass them on for payment, while it holds a live origin attestation for each blob. An origin node
    serves its own backend content only while its operator holds an origin seat, or while it holds a live
    attestation for the hash from another origin. To be recognised as an *authorized origin* for a registered namespace, the
    namespace's publisher must seat the operator via `OriginAssignment.addOrigin`, which
@@ -66,34 +68,38 @@ Before any on-chain or protocol activity:
 
 All transactions must be confirmed on-chain before proceeding to Phase 3.
 
-Steps 2.1–2.2 assume the operator already holds the TOKEN the bond requires. The operator acquires that TOKEN out-of-band — on any exchange or DEX — before running `decdn setup`; `setup` funds the bond only in TOKEN, and submits no privileged transaction (the approve and bond calls are standard self-custodial transactions the operator signs).
+Steps 2.1 and 2.2 assume the operator already holds the TOKEN for its deposit. The operator buys that TOKEN on any exchange or DEX before it runs `decdn setup`. Every Phase 2 call is an ordinary self-custodial transaction that the operator signs.
 
-#### Step 2.1 — Approve TOKEN transfer
+`decdn setup` runs the whole phase. It asks for the declared capacity (`--mbps`), then runs `declareMbps` when the declaration differs, approve and `fund`, and `registerNode`, in that order. A second run converges: it skips each step that is already done (the capacity is declared, the deposit already meets the target, the node is registered).
 
-Call `TOKEN.approve(capacityBond, amount)` where `amount ≥ max(minBond, bond_required(declared_Mbps))`. The curve is `bond = k × Mbps^α` ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)), and `minBond` is the entry floor ([ADR 026 § Minimum bond is non-retroactive](026-tokenomics.md#minimum-bond-is-non-retroactive)). This ERC-20 approval authorizes `CapacityBond` to pull the bond deposit.
+An origin runs Step 2.3 only. Registration needs no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
-**Gas:** one ERC-20 approval, paid as governance-chain gas (one-time; re-registrations reuse the allowance if set high enough).
+#### Step 2.1: Declare capacity
 
-#### Step 2.2 — Register at declared capacity
+Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
 
-Call `CapacityBond.bond(amount)` to deposit `amount = max(minBond, bond_required(declaredMbps))` TOKEN, then `CapacityBond.declareMbps(declaredMbps)` to self-attest capacity (the band check lives on `declareMbps`). `declaredMbps` must fall within `[MIN_CAPACITY_PER_OPERATOR, MAX_CAPACITY_PER_OPERATOR]` (default `[10 Mbps, 200 Gbps]`); a declaration outside the band reverts. Declared capacity is operator-self-attested at registration; there is no on-chain verification against actual delivery (vote weight is sourced from `FeeRouter.bytesInWindow` per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight), not from `declaredMbps`, so over-declaration provides no governance upside; the super-linear bond curve is the structural disincentive). Changing tiers is permitted at any time by re-calling `declareMbps(newMbps)` — topping up bond via `bond(...)` or reducing it via `unbond(amount)`. There is no atomic `register`-style deposit/refund on the shipped surface.
+Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It caps the operator's vote credit per epoch at `d × epochLength × 125 000` bytes ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)). A higher declaration costs more burn and buys only a higher vote cap.
 
-The bond locks immediately. `unbond` returns it in one transaction, down to the floor that the declared tier sets ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)).
+**Gas:** one small governance-chain transaction.
 
-**No separate ve-position exists.** The bond is the only TOKEN-side requirement on operators. There is no optional lock for additional yield; non-operator TOKEN holders earn nothing and have no governance weight ([ADR 026 § Governance](026-tokenomics.md#governance)).
+#### Step 2.2: Fund the deposit
 
-**Gas:** two small governance-chain transactions.
+Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X] [--for <ADDR>]`). The CLI approves only when the allowance is short. By default it funds 26 epochs: `26 × effectiveMbps(operator) × currentRate()`, all read on chain. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)).
+
+The deposit earns nothing and gives no vote. Each epoch the registry burns that epoch's charge from it. The operator withdraws the rest at any time with `decdn node deposit withdraw [--amount X] [--to <ADDR>]`, which withdraws the whole deposit by default.
+
+**Gas:** one ERC-20 approval and one `fund`, both on the governance chain.
 
 #### Step 2.3 — Register node
 
-Call `CapacityBond.registerNode(nodeId, multiaddrs, regionHint, termsHash, ed25519Signature)` from the operator's Ethereum address.
+Call `OperatorRegistry.registerNode(nodeId, multiaddrs, regionHint, termsHash, ed25519Signature)` from the operator's Ethereum address.
 
 This single transaction atomically:
 
 - Requires `termsHash == currentTermsHash` and establishes the `nodeId → ethAddress` mapping for response attribution and payment attribution, with `ethAddress = msg.sender`. The operator's transaction carries `termsHash`, so it records the operator's terms acceptance ([§ Operator Safety Obligations](#operator-safety-obligations)).
 - Verifies the `ed25519Signature` over `keccak256(abi.encodePacked(nodeId, ethAddress, chainId, registrationNonce[nodeId]))`, proving the operator controls the iroh private key (prevents NodeId squatting). (`ethAddress` is `msg.sender` and `chainId` is `block.chainid` on-chain; this ADR uses operator-perspective names for consistency with the signing pseudo-code below.)
-- Records `NodeInfo` and the live `minBond` as `bondFloorAtActivation`. `firstBondedAt` anchors the operator's `age_ramp` governance weight ([ADR 026 § Governance](026-tokenomics.md#governance)). The Step 2.2 entry `bond()` usually set it already. If no tenure runs, `registerNode` stamps it ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
-- Sets `active = true` in the registry.
+- Records `NodeInfo` and sets `active = true` in the registry. When the NodeId is new to the address, it records the current epoch as the NodeId bind epoch ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)).
+- Joins the operator from the next epoch when its deposit covers one epoch at the current rate. The join fixes the operator's floor and starts its tenure ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). A node registered without such a deposit joins later through `fund` or `rejoin()`.
 - Emits `TermsAccepted(nodeId, termsHash, timestamp)`.
 
 **Constructing `multiaddrs`:** The operator passes each address with `--multiaddr`. Without `--multiaddr`, `decdn setup` and `decdn node register` read `network.external_addrs` from the config file. When the list holds any address, the CLI registers `/ip4|ip6/<address>/udp/<port>/quic-v1` for each entry, with the entry's own port. The CLI does not add the host's addresses to this set. The CLI expands `${VAR}` in an entry, as the daemon does. On a node with no key, a bad entry stops `decdn setup` before key generation. On a node with a key, a bad entry stops `decdn setup` only when a registration is due. It stops the command before the terms prompt and before any transaction. A bad entry stops `decdn node register` before the password prompt. When `network.external_addrs` is not set or is empty, the CLI uses the host's public addresses. For each address family, the CLI reads the source address of the default route. It keeps the address when it is a public IP, and registers `/ip4|ip6/<address>/udp/<network.bind_port>/quic-v1`. The CLI prints the addresses it chose.
@@ -115,7 +121,7 @@ The `decdn` CLI builds it (`decdn node register` prints the required parameters,
 
 **Gas:** about 1M governance-chain gas (includes on-chain ed25519 verification via Solidity library; one-time per node lifetime).
 
-**Emitted events:** `NodeRegistered`, `NodeIdBound`. Off-chain indexers and other nodes' registry caches pick them up from the governance chain.
+**Emitted events:** `NodeRegistered`, `NodeIdBound(ethAddress, nodeId, boundEpoch)`, and `Joined` when the deposit covers an epoch. Off-chain indexers and other nodes' registry caches pick them up from the governance chain.
 
 ### Phase 3 — Node Startup (State Synchronization)
 
@@ -123,7 +129,7 @@ The node process MUST complete all of the following steps before opening any QUI
 
 #### Step 3.1 — Sync regional notice lists
 
-Snapshot the followed regional lists from the `ContentBlacklist` contract at the governance chain's `safe` block. The node reads the ledger cursor (`mutationCount`) and its own `regionHint` from `CapacityBond`. It then pages `tags(region, …)` for each followed region, checked against `tagCount(region)`. The node MUST NOT accept connections until it enforces this snapshot ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
+Snapshot the followed regional lists from the `ContentBlacklist` contract at the governance chain's `safe` block. The node reads the ledger cursor (`mutationCount`) and its own `regionHint` from `OperatorRegistry`. It then pages `tags(region, …)` for each followed region, checked against `tagCount(region)`. The node MUST NOT accept connections until it enforces this snapshot ([ADR 011 § Enumerating the deny-set](011-content-takedown.md#enumerating-the-deny-set)).
 
 The snapshot and its enforcement pass retry on a transient RPC failure. See [Boot-time chain reads](#boot-time-chain-reads) below.
 
@@ -131,9 +137,9 @@ After the snapshot, the node polls the contract's mutation ledger at the `safe` 
 
 #### Step 3.2 — Build initial node view from on-chain registry
 
-Query `CapacityBond.getRegisteredNodes(offset=0, limit=100)` to bootstrap the local node view. For PoC (tens of nodes) a single call suffices; for larger networks, paginate until all active nodes are fetched.
+Query `OperatorRegistry.getRegisteredNodes(offset=0, limit=100)` to bootstrap the local node view. For PoC (tens of nodes) a single call suffices; for larger networks, paginate until all registered nodes are fetched. Each page carries `active[i] = isActive(operator)`, the operator's participation in the current epoch, plus `since[i] = participatingSince(operator)` and `boundEpoch[i] = nodeIdBoundEpoch(operator)` for the node's own admission policy.
 
-This registry snapshot is the initial node view. The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
+This registry snapshot is the initial node view. The node projects participation per epoch from it: the participating set changes only at an epoch boundary, and the node reads it again at each boundary ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)). The node keeps the view fresh by reading the snapshot again ([§ Chain state reads](#chain-state-reads)).
 
 If the read fails, the node retries it as [Boot-time chain reads](#boot-time-chain-reads) describes. If the retries do not succeed, the node cannot start: without a node view it cannot take part in DHT lookups or send discovery opens.
 
@@ -163,7 +169,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 | State | Interval | Read | Block |
 |-------|----------|------|-------|
-| Registry: active set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes | `getRegisteredNodes`, paged | Snapshot block |
+| Registry: participating set, `NodeId → operator` bindings, regions, multiaddrs | 5 minutes, and at each epoch boundary | `getRegisteredNodes`, paged | Snapshot block |
 | Seated origins | 10 minutes | The full seat set | Snapshot block |
 | `ContentBlacklist` tag set | `content_blacklist_poll_interval_sec`, at most 5 minutes | `mutationCount`, own `regionHint`, then `getMutations` for new records | `safe` |
 | Payment pools with a live lane | 30 seconds | `getPool` and `getAuthorizations` | Head |
@@ -179,14 +185,14 @@ Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This
 
 ### Phase 4 — Accepting Paid Delivery
 
-After Phases 1–3, the node is fully operational and should accept traffic. On-chain registration alone makes the node discoverable: peers reading the `CapacityBond` active set find it and begin sending it discovery opens for content.
+After Phases 1–3, the node is fully operational and should accept traffic. Participation makes the node discoverable: from the first epoch of its run, peers reading the `OperatorRegistry` participating set find it and begin sending it discovery opens for content.
 
-After Phase 3, the node can accept connections immediately, even before every peer's registry view reflects the new registration.
+After Phase 3, the node can accept connections immediately, even before its run starts and before every peer's registry view reflects it.
 **Acceptance criteria (all must hold):**
 
 | # | Check | How to verify |
 |---|-------|---------------|
-| 1 | Node is active in the on-chain registry | `CapacityBond.isActiveNode(nodeId)` returns `true` |
+| 1 | Node participates in the current epoch | `OperatorRegistry.isActiveNode(nodeId)` returns `true` |
 | 2 | Rate floor loaded | Node has `deliveryFloor` in memory |
 | 3 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
 | 4 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
@@ -210,10 +216,11 @@ the software grants itself.
 
 Two external mechanisms do the actual work, and both are already in place.
 
-**No governance weight.** Vote weight comes from `FeeRouter.bytesPerEpoch`,
-capped per epoch by the operator's declared capacity
-([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). An operator that never registered also never called `declareMbps`, so
-the cap is zero and every delivered byte credits zero weight.
+**No governance weight.** `FeeRouter` credits served bytes only while the
+operator participates, and caps them per epoch by the capacity the operator
+pays for ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
+An operator that never registered never participates, so every delivered byte
+credits zero weight.
 
 **No counterparty.** A client selects an upstream from the on-chain registry.
 It recovers each signed answer to the operator address that the registry binds
@@ -257,15 +264,19 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 ### Re-Onboarding after Deregistration
 
+`deregisterNode` (`decdn node deregister`) ends the operator's run and its floor. The deposit stays in the registry, settled through the current epoch, and the operator withdraws it with `decdn node deposit withdraw`. A pause never blocks `deregisterNode` or `withdraw` ([ADR 042 § Pause](042-participation-and-capacity-burn.md#pause)).
+
 A node that deregistered must re-onboard. The flow is identical to initial onboarding with three differences:
 
-1. **`firstBondedAt` is preserved while the bond stays.** Deregistration does not move the bond, so it does not touch `firstBondedAt`. The `age_ramp` ([ADR 026 § Governance](026-tokenomics.md#governance)) therefore resumes from the original bonded date. An `unbond` that leaves the active bond below `bondFloorAtActivation` is different: it ends the tenure and clears `firstBondedAt`. The next entry restarts the age-ramp clock. `registerNode` records the live `minBond` as the new `bondFloorAtActivation` in both cases ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+1. **Tenure restarts.** The new run starts in the epoch after the re-registration, and `participatingSince` moves to it. The `age_ramp` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)) restarts with it. The join takes the live `minDeclaredMbps` as the new floor ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
 
 2. **`registrationNonce` is incremented.** On deregistration, `registrationNonce[nodeId]` is incremented. The operator must sign a fresh `ed25519Signature` with the new nonce before calling `registerNode` again.
 
-3. **`declaredMbps` is cleared.** `deregisterNode` (`decdn node deregister`) resets the declared capacity tier to 0, releasing the `bond_required(declaredMbps)` floor on the bond ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). The bond itself is untouched, so re-registration needs no new funds (`registerNode` is gated only by `minBond` while the tier is 0), but Step 2.2's `declareMbps` must be repeated to serve at a tier again. An operator displaced by `reclaimNodeId` keeps its tier. To exit, it releases the tier with `declareMbps(0)`, which the contract accepts from any inactive operator (`decdn node unbond --all` issues it). Note the standing tier is not itself a trap on the bond: `declareMbps` enforces no monotonicity, so declaring *down* to `MIN_CAPACITY_PER_OPERATOR` has always released everything above that tier's curve cost.
+3. **The deposit and declaration stay.** The declared capacity survives deregistration. A deposit left in the registry that covers one epoch at the current rate rejoins the operator through `registerNode`. Otherwise the operator funds it first (Step 2.2).
 
-If the node's iroh identity was replaced (key rotation), use `CapacityBond.bindNodeId()` after re-registration to associate the new `nodeId` with the same `ethAddress` — see [ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding). The old `nodeId` mapping is cleared.
+A lapse is different from a deregistration. A lapsed operator stays registered but out of the participating set, also when the rate later falls. It comes back only through `fund` or `rejoin()` (`decdn node deposit fund` or `decdn node deposit rejoin`), from the next epoch, with a new tenure ([ADR 042 § Lapse](042-participation-and-capacity-burn.md#lapse)).
+
+If the node's iroh identity was replaced (key rotation), use `OperatorRegistry.bindNodeId()` after re-registration to associate the new `nodeId` with the same `ethAddress` (see [ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). The old `nodeId` mapping is cleared.
 
 ### Operator Safety Obligations
 
@@ -273,7 +284,7 @@ Cache-and-serve operators handle third-party content the network does not inspec
 
 **Acceptance at registration.** Accepting the network's operator terms is a precondition of registration. The terms ship as text embedded in the node software; `decdn node register` (and `decdn setup`) displays them and requires an explicit affirmative acknowledgement before proceeding — registration does not continue without it. Acceptance is carried in the registration transaction the operator signs at [Step 2.3](#step-23--register-node): its calldata carries `termsHash = keccak256(termsText)`, and the contract emits `TermsAccepted(nodeId, termsHash, timestamp)`. The displayed text is the exact preimage of the hash, so the operator assents to precisely the bytes recorded on-chain — there is no external document to fetch or substitute.
 
-**Governance-canonical terms version.** `CapacityBond` holds the canonical `currentTermsHash` as a governance parameter, swapped through `setCurrentTermsHash` under `GOVERNANCE_ROLE` (`DecdnGovernor` after timelock) — the same control surface as the other tunable parameters, with no privileged owner path. Registration enforces the current version: `registerNode` reverts if the submitted `termsHash` does not equal `currentTermsHash`. A hash carries no `[floor, ceiling]` safety rail because it has no monotonic direction; the rail is instead a governance norm that every proposal setting `currentTermsHash` references the document text and its review record. Governance *adopts* the canonical version — it does not author or adjudicate the wording. A terms revision is therefore an ordinary parameter change: the network may launch with an initial version and adopt a reviewed successor later by bumping the hash, with no contract migration.
+**Governance-canonical terms version.** `OperatorRegistry` holds the canonical `currentTermsHash` as a governance parameter, swapped through `setCurrentTermsHash` under `GOVERNANCE_ROLE` (`DecdnGovernor` after timelock) — the same control surface as the other tunable parameters, with no privileged owner path. Registration enforces the current version: `registerNode` reverts if the submitted `termsHash` does not equal `currentTermsHash`. A hash carries no `[floor, ceiling]` safety rail because it has no monotonic direction; the rail is instead a governance norm that every proposal setting `currentTermsHash` references the document text and its review record. Governance *adopts* the canonical version — it does not author or adjudicate the wording. A terms revision is therefore an ordinary parameter change: the network may launch with an initial version and adopt a reviewed successor later by bumping the hash, with no contract migration.
 
 Enforcement is evaluated **at registration only**. A later bump of `currentTermsHash` binds new registrants; operators already registered under a prior version keep their recorded acceptance, which continues to evidence notice and assent at the time they joined. Tooling may prompt existing operators to re-accept a new version, but the cache-serving role does not require it.
 
@@ -299,6 +310,7 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 ### Positive
 
 - Operators have a single, ordered reference for joining the PoC testnet.
+- A node participates from the epoch after its deposit covers one epoch, so every peer sees the same participating set for a whole epoch.
 - All startup prerequisites (rate floor, notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
 - Re-onboarding after deregistration is explicitly covered, preventing nonce confusion.
@@ -307,7 +319,7 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 
 ### Negative
 
-- Phase 2 requires three ordered on-chain transactions (`approve`, `stake`, `registerNode`), each confirmed before the node can start. Operator tooling must handle nonce management across them.
+- Phase 2 requires up to four ordered on-chain transactions (`declareMbps`, `approve`, `fund`, `registerNode`), each confirmed before the node can start. Operator tooling must handle nonce management across them.
 - Multiaddr registration before iroh starts requires either a static IP/port (suitable for most VPS deployments) or a two-step workflow (start node, observe addresses, then register or update).
 - Cold-start reputation (0.5, a 4× score penalty vs. a reputable node) means new nodes must price aggressively or build a track record before they compete for traffic. This is a known and accepted property of [ADR 008](008-reputation.md#adr-008-reputation-system).
 - The `TermsAccepted` record evidences assent, not compliance; substantive screening remains unverifiable on-chain and is enforced only by the operator's jurisdiction.

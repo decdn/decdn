@@ -94,10 +94,10 @@ attacker that is the sole source of many distinct one-hit blobs makes a node buy
 each at the market price and lose the fee skim on it. The per-blob loss is
 symmetric — the attacker burns the same skim — but a well-capitalized attacker
 could drain a node's whole deposit at a one-to-one cost, and the deposit is
-on-chain visible. A node cannot lose its bond this way, but it can lose its
-deposit.
+on-chain visible. A node cannot lose its TOKEN deposit this way, but it can lose
+its pool deposit.
 
-The warming allowance bounds this. Each upstream source, a bonded seller node,
+The warming allowance bounds this. Each upstream source, a participating seller node,
 carries an allowance capped at `B`. A source's allowance starts full at `B`. A
 one-hit dud reduces the allowance by its loss and does not cut the source off;
 the node stops warming from the source only when its duds exhaust `B`. The
@@ -126,7 +126,8 @@ the node buys from that source only at the profit-guarantee price.
 
 The allowance is keyed on the source node, never the client. Client identities
 are cheap, so a per-client allowance would reset on a fresh client. Source
-identities are bond-gated, so a multi-source attack costs one bond per source.
+identities pay the capacity burn, so a multi-source attack costs one participating
+seat per source.
 This caps grief to `B` per source per refill window and keeps the operational
 deposit untouchable. The allowance is node-local state; it is not a wire or
 governance concern.
@@ -247,12 +248,13 @@ sink at the market price. Each clears the warming band and costs the victim the
 fee skim. The per-source warming allowance bounds this: after the sink has spent
 its allowance `B` on duds that never re-serve, the victim buys from it only at
 the profit-guarantee price and stops speculating on it. The allowance is keyed
-on the sink's bonded node identity, so the attacker cannot reset it with fresh
-client identities, and a multi-source flood costs one bond per source. Grief is
-bounded to `B` per source per refill window, and the operational deposit — which
-the hard solvency floor ([ADR 003](003-payments.md#adr-003-payment-model)) already protects — is never
-the target. A node cannot lose its bond, and this keeps it from losing its
-deposit.
+on the sink's participating node identity, so the attacker cannot reset it with
+fresh client identities, and a multi-source flood costs one participating seat
+per source. Grief is bounded to `B` per source per refill window, and the
+operational pool deposit, which the hard solvency floor
+([ADR 003](003-payments.md#adr-003-payment-model)) already protects, is never
+the target. A node cannot lose its TOKEN deposit this way, and the allowance
+keeps it from losing its pool deposit.
 
 ## Consequences
 

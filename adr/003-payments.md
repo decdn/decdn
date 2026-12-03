@@ -31,14 +31,14 @@ The mechanism operates at two tiers, both on the same pool primitive:
 
 A node redeems a voucher on-chain at any time while the pool is open — redeeming a signed, monotone claim needs no dispute window (see [Redemption and Close](#redemption-and-close)). The owner closes the pool to reclaim the unspent remainder. A redemption grace window (`disputeWindow`, a per-deployment immutable, 48 hours in the reference deployment) lets each node redeem outstanding vouchers before the owner reclaims. Reclaim returns the deposit minus the total redeemed across all lanes.
 
-**Chain-agnostic.** The pool makes opens rare and moves them off the client's fetch path, so a pool open is not latency- or throughput-critical. The payment model therefore assumes no specific chain and does not require fast or cheap opens. A payment chain is any chain that meets the admission rule in [Appendix: Governance Chain and Payment Chain Admission](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission). A payment chain holds `PaymentPool` and USDC only. It holds no TOKEN, reads no bond, and has no governance. Each redemption pays the operator on the payment chain. The protocol share and the operator's served bytes leave by sweep to the governance chain. See [ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers).
+**Chain-agnostic.** The pool makes opens rare and moves them off the client's fetch path, so a pool open is not latency- or throughput-critical. The payment model therefore assumes no specific chain and does not require fast or cheap opens. A payment chain is any chain that meets the admission rule in [Appendix: Governance Chain and Payment Chain Admission](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission). A payment chain holds `PaymentPool` and USDC only. It holds no TOKEN, reads no participation state, and has no governance. Each redemption pays the operator on the payment chain. The protocol share and the operator's served bytes leave by sweep to the governance chain. See [ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers).
 
 Key parameters:
 
 - Payment quantum: `chunk_bytes` = 1 MiB delivered per meter tick, a fixed constant every signer and node reads directly — no negotiation, no wire field (see [Chunk Cadence](#chunk-cadence)). A tick is a released hash-chain preimage, not a signature: one signed voucher opens a 255-chunk chain and a second closes it, so signatures are O(1) per transfer rather than one per interval
 - Minimum deposit: none on-chain beyond non-zero. Deposit sizing is node-informed policy, not a contract floor (see [Deposit Economics](#deposit-economics))
-- Fee routing: each redemption pays the operator `operatorBps` (60% in the reference deployment) in the same transaction. The remainder accrues in the pool and a sweep sends it to the governance-chain `FeeRouter`. The `FeeRouter` splits it into a rebate to the operator and a treasury remainder, and the split is governable ([ADR 026 § FeeRouter split](026-tokenomics.md#feerouter-split)). See [FeeRouter Integration](#feerouter-integration).
-- Operator return is differentiated through the `CapacityBond` lock-to-capacity curve per [ADR 026](026-tokenomics.md#adr-026-tokenomics), not via a fee-discount mechanic on the payment contract.
+- Fee routing: each redemption pays the operator `operatorBps` (90% in the reference deployment) in the same transaction. The remainder is the service fee. It accrues in the pool, and a sweep sends it to the governance-chain `FeeRouter`, which pays all of it to the fee recipient in the same call ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). See [FeeRouter Integration](#feerouter-integration).
+- The payment contract has no fee-discount mechanic. An operator's TOKEN pays only for participation ([ADR 042](042-participation-and-capacity-burn.md#the-burn)).
 
 ### Capability delegation
 
@@ -263,7 +263,7 @@ Our own local fault, such as a signing failure, books no loss. `loss_weight` mak
 
 **A cache miss passes the credit upstream.** On a cache miss the node is the payer on its upstream leg ([ADR 037](037-regional-proxy-warming.md#adr-037-latency-driven-proxy-warming-for-regional-locality)). For one stream, the node pays its upstream ahead only up to the credit that the stream holds. Thus a payer that leaves costs the node no USDC. The node's exposure on the upstream leg is its own credit window toward the upstream node, under its own cap.
 
-**Exposure is on the payer, and the payer bounds it.** The node's exposure to unpaid delivery is zero by construction: on any pool, for any signer, from the first byte. The node keeps no ramp, no floor reservation, and no tally of a payer's abandoned streams. A lane holds its claimed count and nothing else about the payer. A fresh signer key gets nothing that it has not paid for. The payer's exposure at a node is its credit there, bounded by its credit window. A node that keeps the credit, delivers corrupt bytes, or leaves the network takes at most one window from each stream of the payer. The payer sets that bound locally, so the bound holds for any software that the node runs. The direction follows identity cost. A node is a bonded operator with a persistent address ([ADR 026](026-tokenomics.md#adr-026-tokenomics)), and a payer that it cheats does not ramp it again. A payer key costs nothing, so credit that a node gives to one payer is credit that it gives to every key. A proof that a node holds is a claim on a pool and not settled USDC. [Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m) bounds that exposure, and the credit window does not change it.
+**Exposure is on the payer, and the payer bounds it.** The node's exposure to unpaid delivery is zero by construction: on any pool, for any signer, from the first byte. The node keeps no ramp, no floor reservation, and no tally of a payer's abandoned streams. A lane holds its claimed count and nothing else about the payer. A fresh signer key gets nothing that it has not paid for. The payer's exposure at a node is its credit there, bounded by its credit window. A node that keeps the credit, delivers corrupt bytes, or leaves the network takes at most one window from each stream of the payer. The payer sets that bound locally, so the bound holds for any software that the node runs. The direction follows identity cost. A node is a registered operator with a persistent address and a TOKEN deposit ([ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn)), and a payer that it cheats does not ramp it again. A payer key costs nothing, so credit that a node gives to one payer is credit that it gives to every key. A proof that a node holds is a claim on a pool and not settled USDC. [Pool solvency and the refundable floor `M`](#pool-solvency-and-the-refundable-floor-m) bounds that exposure, and the credit window does not change it.
 
 **Payer-local policy, floored at one chunk plus one chunk group.** `pay_ahead_cap`, `pay_ahead_divisor` and `loss_weight` are payer configuration. They are not wire or governance parameters, they have no on-chain counterpart, and the two sides do not negotiate them. `pay_ahead_cap` bounds the credit that the payer holds at one node across all of its streams. A stream that holds less than one chunk group may always take one chunk past the cap, because the node sends no smaller frame, so the credit of other streams cannot starve it. A node has no parameter that lets it extend credit. A preimage pays for a whole chunk, and the last byte of a chunk is inside a bao leaf of up to one chunk group (16 KiB) that can extend past the chunk boundary. So the window is floored at one chunk plus one chunk group, and a stream can always make progress. A window at the floor gives the stop-and-wait cadence. A payer raises its cap as its confidence in the network grows, and it lowers the cap for a node that it has cause to doubt. Trust moves in one direction only: no rule lets a node extend more credit to a payer over time.
 
@@ -326,7 +326,7 @@ The floor `t` is a **gas knob**, not a security parameter: a larger `t` means fe
 **Residuals (honest):**
 
 - **Fan-out.** `M` gives a zero tail only up to fan-out `N = M/t`. A pool fanned wider than the `M` it reserves reopens a bounded tail. We accept this residual rather than build machinery against it: each node's exposure to a fresh pool is only its own small redemption threshold `t`. Enlarging the aggregate tail forces the attacker to fan across proportionally many nodes and to physically pull real bytes from each — a real egress cost. Self-dealing is separately taxed by the protocol share. Sizing `M` for the expected fan-out closes this residual in the common case: honest clients are sticky and do not fan a brand-new pool across hundreds of nodes at once. This vouchered tail is the node's only exposure to a payer. A node fronts no un-vouchered bytes ([Credit Window](#credit-window)), so there is no second tail.
-- **Self-dealing.** A client that also runs a node can serve itself below `M` and recover the deposit rather than spend it on honest service. Structurally unpreventable (no delivery oracle), but **taxed** by the protocol share. The part of the protocol share that does not return to the operator as a rebate is unrecoverable, so size the deposit against the recoverable fraction ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) owns the wash-trading economics). Escrow must be un-yankable — reclaim only after the close grace window — so the deposit cannot be pulled ahead of a redemption.
+- **Self-dealing.** A client that also runs a node can serve itself below `M` and recover the deposit rather than spend it on honest service. Structurally unpreventable (no delivery oracle), but **taxed** by the protocol share. The protocol share goes to the fee recipient and is unrecoverable, so size the deposit against the recoverable fraction ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) owns the wash-trading economics). Escrow must be un-yankable — reclaim only after the close grace window — so the deposit cannot be pulled ahead of a redemption.
 
 ### Concurrent Streams
 
@@ -425,7 +425,7 @@ A short-TTL `expiry` retires a compromised key on its own. Only a capability fro
 
 There is no per-key stop-serving signal. Vouchers under a refused key stay redeemable, so a node that ignores such a signal still gets paid. The owner gains from the refusal and the node loses revenue by it. So nodes have no reason to honor it, and the owner cannot depend on it.
 
-The governance token (TOKEN) is not used for delivery payments. It is reserved for operator capacity bonding (see [ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)) and governance (see [ADR 009](009-governance.md#adr-009-governance-model)).
+The governance token (TOKEN) is not used for delivery payments. Its one protocol use is the participation burn: an operator's deposit pays a per-epoch burn for its declared capacity (see [ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)).
 
 **Rate setting is entirely up to each node.** Nodes advertise their `rate_per_mb` in every signed `StreamResponse`, including the answer to a discovery open; the requester sees the rate before committing a voucher. The `FeeRouter` delivery floor prices vote weight and is not a quote gate. There is no governance ceiling. A requester that finds a rate too expensive refuses the response as local policy ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)), and the wire constant `MAX_RATE_PER_MB` bounds the field from above. This creates a market with natural arbitrage dynamics:
 
@@ -477,7 +477,7 @@ Surfacing these reasons off-chain saves both parties the gas of a doomed on-chai
 - Maximum risk per chunk (1 MiB) is $0.00001 at market rate ($0.00001/MB) — negligible. At the ceiling rate ($0.001/MB), worst-case risk is $0.001 per chunk — small against the reserve `M` a node keeps against a pool
 - One fungible deposit backs every node, versus one earmarked deposit per node — capital-efficient, and wallet-less signers (ephemeral keys the owner delegates a capped capability to) never touch the chain
 - Market-driven rate setting means replication happens organically: profitable content gets cached by more nodes, driving prices down without any coordination protocol
-- `PaymentPool` never reads `CapacityBond`, so bond status never affects a redemption. The audit surface of each contract stays bounded.
+- `PaymentPool` never reads `OperatorRegistry`, so participation never affects a redemption. The audit surface of each contract stays bounded.
 
 ### Negative
 
@@ -527,7 +527,7 @@ A node offline for the full grace window forfeits its unredeemed vouchers; this 
 
 A client sends discovery opens to many nodes at high frequency to map the network or exhaust node resources without ever paying.
 
-Per-NodeId rate limiting alone is bypassable: clients are not bonded, NodeIds are free to rotate, and iroh connection setup is cheap. A discovery open is an ordinary `cdn/client/v1` stream, so the request rate limit in [ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting) bounds it: per-peer (NodeId) plus a global node cap, applied before the node reads the request or signs an answer. The global cap binds a client that rotates `NodeId`. The node keys no layer on the client IP: a relay-routed connection carries no client IP, so such a layer binds no attacker. More bounds limit the work of one open. The node answers a miss at once and does no upstream work unless the request sets `pull_through` ([ADR 005 § Pull-through](005-protocol.md#pull-through)). It runs no chain read and takes no pin for an open until the first voucher arrives ([ADR 005 § Admission](005-protocol.md#admission)). An unpaid stream ends about 2 s after its answer, and a connection on which no proof has credited the lane closes a few seconds after its last stream ([ADR 005 § Unpaid streams](005-protocol.md#unpaid-streams)).
+Per-NodeId rate limiting alone is bypassable: clients are not registered, NodeIds are free to rotate, and iroh connection setup is cheap. A discovery open is an ordinary `cdn/client/v1` stream, so the request rate limit in [ADR 005 § Request rate limiting](005-protocol.md#request-rate-limiting) bounds it: per-peer (NodeId) plus a global node cap, applied before the node reads the request or signs an answer. The global cap binds a client that rotates `NodeId`. The node keys no layer on the client IP: a relay-routed connection carries no client IP, so such a layer binds no attacker. More bounds limit the work of one open. The node answers a miss at once and does no upstream work unless the request sets `pull_through` ([ADR 005 § Pull-through](005-protocol.md#pull-through)). It runs no chain read and takes no pin for an open until the first voucher arrives ([ADR 005 § Admission](005-protocol.md#admission)). An unpaid stream ends about 2 s after its answer, and a connection on which no proof has credited the lane closes a few seconds after its last stream ([ADR 005 § Unpaid streams](005-protocol.md#unpaid-streams)).
 
 **Note:** Discovery answers are public information (see [ADR 005 § Discovery opens](005-protocol.md#discovery-opens)). The concern here is resource exhaustion from bulk opens, not information leakage — content availability and pricing are in every signed `StreamResponse` by design.
 
@@ -616,23 +616,22 @@ BLAKE3 verification catches data corruption regardless of node-set composition; 
 
 #### Sybil nodes
 
-Attacker bonds many cheap nodes to dominate discovery answers for popular content, controlling pricing in a region.
+Attacker funds many cheap participating nodes to dominate discovery answers for popular content, controlling pricing in a region.
 
-The core weakness is governance-token-price dependency: at $0.001/TOKEN, the 1 Gbps entry-tier capacity bond (~50,000 TOKEN at default `k=12.6`, `α=1.2` per [ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)) costs $50 per sybil node. Higher tiers are super-linearly more expensive (10 Gbps ≈ 795K TOKEN; 100 Gbps ≈ 12.6M TOKEN), but a sybil fleet can be dominated by many entry-tier nodes. The unified selection score `rate_per_mb × rtt_ms × (1 / max(reputation, 0.1)²)` (see [ADR 001](001-network.md#node-selection-algorithm)) helps — a sybil fleet must be real hardware in the right geography, competitively priced, and build reputation over time — but does not eliminate the risk when the token is cheap. Options:
+Each identity pays the burn for at least its floor capacity in every epoch it participates ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). A fleet of `n` identities burns at least `n × minDeclaredMbps × rate` TOKEN per epoch, so its cost grows with its size and with time. The USDC value of that cost follows TOKEN's price. The unified selection score `rate_per_mb × rtt_ms × (1 / max(reputation, 0.1)²)` (see [ADR 001](001-network.md#node-selection-algorithm)) also helps: a sybil fleet must be real hardware in the right geography, competitively priced, and build reputation over time. These defenses apply:
 
-- **Option A — Governance raises the 1 Gbps-tier bond via the `k`-bound mechanism in [ADR 026 § Governable parameters with safety bounds](026-tokenomics.md#governable-parameters-with-safety-bounds).** The 1G-tier bond is governable within [10K, 200K TOKEN]; raising it lifts the whole curve. Governance is incentivised to do so when TOKEN price is low, since a sybil-dominated network reduces usage and TOKEN value. Reactive but aligned.
-- **Option B — Bond denominated in USD equivalent via oracle.** Requires a price oracle, which introduces oracle dependency, manipulation, and downtime risks (see the rate-floor discussion above). The same concerns apply here, but the impact of oracle failure is lower (new operators temporarily blocked, not payments broken).
-- **Option C — Reputation as a second filter.** New nodes (low reputation, few settled pools) are deprioritised in client selection even if their `rate_per_mb × rtt_ms × (1 / max(reputation, 0.1)²)` score is competitive. A sybil fleet takes time to build reputation, limiting its effectiveness during that window.
+- **Governance prices identities.** Governance steps `k` to keep the seat cost near its target as TOKEN's price moves ([ADR 042 § k](042-participation-and-capacity-burn.md#k)). It can also raise `minDeclaredMbps` within [100, 1000] Mbps. A raise prices new identities higher and leaves participating operators unchanged.
+- **Reputation as a second filter.** New nodes (low reputation, few settled pools) are deprioritised in client selection even if their `rate_per_mb × rtt_ms × (1 / max(reputation, 0.1)²)` score is competitive. A sybil fleet takes time to build reputation, limiting its effectiveness during that window.
 
 #### Rate-fixing cartel
 
 Colluding nodes in a region hold rates artificially high.
 
-Origin-backed nodes set the effective price ceiling for any blob. Clients can always open streams on origin-backed nodes directly and pay their rates as a guaranteed fallback. Any node outside the cartel that undercuts wins all local traffic — the incentive to defect is strong. New entrants can join the cache-only role permissionlessly by bonding; the origin role for content in registered namespaces requires `OriginAssignment` membership ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)), but cache-only competition is sufficient to discipline the rate cartel because cache delivery is interchangeable with origin delivery from the requester's perspective.
+Origin-backed nodes set the effective price ceiling for any blob. Clients can always open streams on origin-backed nodes directly and pay their rates as a guaranteed fallback. Any node outside the cartel that undercuts wins all local traffic — the incentive to defect is strong. New entrants can join the cache-only role permissionlessly by funding a deposit; the origin role for content in registered namespaces requires `OriginAssignment` membership ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)), but cache-only competition is sufficient to discipline the rate cartel because cache delivery is interchangeable with origin delivery from the requester's perspective.
 
 #### Content withholding
 
-A node bonds, answers discovery opens with `ok: true`, but refuses to serve — collecting credibility in clients' registry-derived node views without actually participating.
+A node participates, answers discovery opens with `ok: true`, but refuses to serve. It collects credibility in clients' registry-derived node views and delivers nothing.
 
 **Withholding is not an offense.** Operators may legitimately take content offline for maintenance, migration, or business reasons, and a penalty for availability creates perverse incentives. The protocol does not guarantee availability; publishers who want fault tolerance opt into it by seating multiple operators, and the network deprioritizes flaky nodes through reputation:
 
@@ -730,7 +729,7 @@ There is no pinned per-channel `voucherSigner`. Signers are authorized off-chain
 | Issuers | `setIssuer(poolId, issuer)` | Owner-only: make `issuer` an active capability signer (`issuerValidUntil = type(uint64).max`); emits `IssuerSet`. Also re-activates a revoked issuer. |
 | Issuers | `revokeIssuer(poolId, issuer)` | Owner-only: set an active issuer's `issuerValidUntil` to `block.timestamp + disputeWindow`; emits `IssuerRevoked`. Reverts `IssuerNotActive` on a key that is not active. |
 | Lifecycle | `redeemMany(batches[])` | The sole redemption entry point; a single lane is a one-pool batch of one. Per `{poolId, capabilities[], vouchers[]}` group: gate the pool's status once, register each capability (each field keeps the larger value; a capability that raises neither is a no-op), then redeem each voucher for `msg.sender`, paying `min(desired, capRoom, remaining)` — the still-unpaid portion, capped by the signer's remaining cap and the pool balance still unclaimed by earlier vouchers in the same group. The two arrays are independent: a node registers the signers it needs and redeems all its lanes in one transaction, and a skipped voucher never affects a registration. **Skip** (do not revert) any voucher that would pay `0` — drained pool, stale/already-paid voucher, expired capability, cap reached, or a signer neither registered nor present in `capabilities`. Each voucher resolves its claim first: `claimed = cumulative + chainIndex × chunkPrice` after a bounded walk verifies `preimage` against `chainRoot` ([Chain walk and redemption cost](#chain-walk-and-redemption-cost)). **Rejects** (skips with no state written, and reports in one `ClaimsRejected`) a closed pool's group, a capability signed by neither the owner nor a key the owner ever made an issuer, a bad voucher signature (which is also how a voucher signed for another node surfaces), `BadPreimage`, `ChainMeterReservedNonZero`, and `ClaimOverflow` ([Redemption and Close](#redemption-and-close)). Pays `msg.sender` `operatorBps` of the batch total in the same transaction and accrues the rest in `pending[msg.sender]`. Returns the total paid. No dispute window. See [Redemption and Close](#redemption-and-close). |
-| Lifecycle | `sweep(operators[])` | Permissionless. Takes 1 to `MAX_SWEEP_BATCH` (32) operators. Skips an operator with no pending share. Requires a non-zero batch total. Resets each swept `pending[operator]`, then burns the total through CCTP V2 in one transfer and carries one `(operator, bytes, usdc)` entry per swept operator as hook data. See [FeeRouter Integration](#feerouter-integration). |
+| Lifecycle | `sweep(operators[])` | Permissionless. Takes 1 to `MAX_SWEEP_BATCH` (32) operators. Skips an operator with no pending share. Requires the batch total to be non-zero and at least `minSweep`. Resets each swept `pending[operator]`, then burns the total through CCTP V2 in one transfer and carries one `(operator, bytes, usdc)` entry per swept operator as hook data. See [FeeRouter Integration](#feerouter-integration). |
 | Lifecycle | `closePool(poolId)` | Owner-only: start the grace window so nodes may redeem outstanding vouchers before reclaim; sets status `Closing`; emits `PoolCloseInitiated`. |
 | Lifecycle | `reclaim(poolId)` | After the grace window: transfer `deposit − totalRedeemed` to the owner; sets status `Closed`; emits `PoolReclaimed`. Callable by anyone; the refund always goes to `owner`. |
 | View | `getPool(poolId) → Pool` | Read the on-chain `Pool` struct. |
@@ -741,7 +740,7 @@ There is no pinned per-channel `voucherSigner`. Signers are authorized off-chain
 | View | `pending(operator) → (bytes, usdc)` | The served bytes and the unswept protocol-share USDC accrued for `operator`. |
 | View | `minDeposit() → uint64` | The immutable minimum credited `openPool` deposit in payment-token base units; `0` = dormant ([Minimum deposit](#minimum-deposit)). |
 
-`PaymentPool` has no governance and no setter. Every parameter is an immutable constructor argument. The operator share is the immutable `operatorBps`. The governance-chain `FeeRouter` governs the rest of the split ([ADR 026 § FeeRouter split](026-tokenomics.md#feerouter-split)).
+`PaymentPool` has no governance and no setter. Every parameter is an immutable constructor argument. The operator share is the immutable `operatorBps`. The rest is the service fee, which the governance-chain `FeeRouter` pays to the fee recipient ([ADR 026 § Fee split](026-tokenomics.md#fee-split)).
 
 > **Reentrancy protection:** All state-mutating functions that perform external calls (ERC-20 transfers, CCTP burns) — `openPool`, `topUp`, `redeemMany`, `reclaim`, `sweep` — MUST use `nonReentrant` guards and follow checks-effects-interactions. `redeemMany` commits *every* entry's effects (lane watermark, `spent`, `totalRedeemed`, `pending`) before its one operator `safeTransfer`.
 
@@ -781,9 +780,9 @@ Redemption resolves a claim before it pays it, so the question is what that reso
 
 #### Initial deployment values
 
-The constructor takes `(usdc, tokenMessenger, sweepRecipient, sweepDomain, disputeWindow, operatorBps, minDeposit, pauser)` per [ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory). Every one is an immutable. The constructor MUST reject a zero address among `(usdc, tokenMessenger, sweepRecipient, pauser)` and an `operatorBps` above 10000. `sweepRecipient` is the governance-chain `CctpSweepReceiver` and `sweepDomain` is its CCTP domain (Ethereum is domain 0). The receiver hands each sweep to `FeeRouter` ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)). A pool does not expire, so it configures no duration parameter.
+The constructor takes `(usdc, tokenMessenger, sweepRecipient, sweepDomain, disputeWindow, operatorBps, minSweep, minDeposit, pauser)` per [ADR 016 § Contract Inventory](016-contract-interactions.md#contract-inventory). Every one is an immutable. The constructor MUST reject a zero address among `(usdc, tokenMessenger, sweepRecipient, pauser)` and an `operatorBps` above 10000. `sweepRecipient` is the governance-chain `CctpSweepReceiver` and `sweepDomain` is its CCTP domain (Ethereum is domain 0). The receiver hands each sweep to `FeeRouter` ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)). A pool does not expire, so it configures no duration parameter.
 
-Reference deployment values: `disputeWindow` is **172800 seconds (48 hours)**, `operatorBps` is **6000** (60%), and `minDeposit` is **0**, so the Sybil floor is dormant (see [Minimum deposit](#minimum-deposit)). The operator guarantee is the immutable `operatorBps`, and governance cannot lower it. The rest of each redemption is the protocol share, split on the governance-chain `FeeRouter` (see [FeeRouter Integration](#feerouter-integration)).
+Reference deployment values: `disputeWindow` is **172800 seconds (48 hours)**, `operatorBps` is **9000** (90%), and `minDeposit` is **0**, so the Sybil floor is dormant (see [Minimum deposit](#minimum-deposit)). The operator guarantee is the immutable `operatorBps`, and governance cannot lower it. The rest of each redemption is the protocol share, which the governance-chain `FeeRouter` pays to the fee recipient (see [FeeRouter Integration](#feerouter-integration)).
 
 #### L2 sequencer censorship
 
@@ -822,7 +821,7 @@ The split of each sweep emits its own events from the governance-chain `FeeRoute
 - `redeemMany` → still callable while `Closing` and before `disputeDeadline`, so a node cashes outstanding vouchers after the owner closes. See [Redemption behavior](#paymentpool).
 - `reclaim(poolId)` → requires status `Closing` and `block.timestamp >= disputeDeadline`. Callable by any address; transfers `deposit − totalRedeemed` to `pool.owner`, sets status `Closed`, emits `PoolReclaimed`. Payouts already happened at each redemption.
 
-**Immutable parameters.** `disputeWindow`, `operatorBps` and `minDeposit` are constructor arguments of the deployment. No bound table applies. The admission rule for `disputeWindow` is in [L2 sequencer censorship](#l2-sequencer-censorship). The pool holds no fee-percentage parameter beyond `operatorBps`, and the protocol split is governed on the governance-chain `FeeRouter` per [ADR 026 § FeeRouter split](026-tokenomics.md#feerouter-split).
+**Immutable parameters.** `disputeWindow`, `operatorBps`, `minSweep` and `minDeposit` are constructor arguments of the deployment. No bound table applies. The admission rule for `disputeWindow` is in [L2 sequencer censorship](#l2-sequencer-censorship). The pool holds no fee-percentage parameter beyond `operatorBps`. The governance-chain `FeeRouter` pays the swept service fee to the fee recipient ([ADR 026 § Fee split](026-tokenomics.md#fee-split)).
 
 **Rate bound.** A node advertises whatever rate it configures. The buyer sees the signed rate in `StreamResponse` before it pays, so it protects itself by rejecting a rate it finds too expensive. The wire constant `MAX_RATE_PER_MB` = 1000 base units per MB (~$1/GB; [ADR 005](005-protocol.md#adr-005-wire-protocol)) is the absolute upper bound that honest requesters reject above. The expected market rate is $0.00001/MB (10 USDC base units per MB, or $0.01/GB). Node pricing is a market outcome: nodes compete on the rate they advertise, and a node that overprices loses selection ([ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh)).
 
@@ -830,7 +829,7 @@ The split of each sweep emits its own events from the governance-chain `FeeRoute
 
 The pool enforces no price floor and clamps no bytes. It settles each voucher's **cumulative** `amount` in full. It accrues the paid-proportional byte count in `pending`.
 
-The delivery floor is a governance-chain `FeeRouter` parameter. It prices vote weight: the `FeeRouter` credits `min(bytes, treasuryLeg * 1 MiB / deliveryFloor)` for each sweep, where `treasuryLeg` is the USDC that goes to the treasury (see [ADR 026 § FeeRouter split](026-tokenomics.md#feerouter-split)). This binds credited bytes to real USDC and restores the proportional-cost assumption that [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) relies on. A voucher cannot decouple a large `bytesDelivered` from a tiny `amount`, because the excess bytes earn no credit.
+The delivery floor is a governance-chain `FeeRouter` parameter. It prices vote weight: the `FeeRouter` credits `min(bytes, amount * 1 MiB / deliveryFloor)` for each swept share, where `amount` is the USDC that the share pays to the fee recipient (see [ADR 026 § Fee split](026-tokenomics.md#fee-split)). This binds credited bytes to real USDC and restores the proportional-cost assumption that [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) relies on. A voucher cannot decouple a large `bytesDelivered` from a tiny `amount`, because the excess bytes earn no credit.
 
 Each redemption's byte count is bounded by that redemption's own payment: `bytesPaid = mulDiv(bytesDelta, paid, desired)`. A partial-drain payment accrues only the bytes its money buys.
 
@@ -838,13 +837,13 @@ The node never mirrors the floor on the wire. It advertises its configured `rate
 
 ### FeeRouter Integration
 
-The pool and the governance-chain `FeeRouter` meet through a sweep. The pool pays the operator its share on the payment chain. The `FeeRouter` receives the protocol share on the governance chain and splits it. The split, its bounds and its checks live in [ADR 026 § FeeRouter split](026-tokenomics.md#feerouter-split).
+The pool and the governance-chain `FeeRouter` meet through a sweep. The pool pays the operator its share on the payment chain. The `FeeRouter` receives the protocol share on the governance chain and pays all of it to the fee recipient in the same call. It holds no USDC. The split and the vote-credit checks live in [ADR 026 § Fee split](026-tokenomics.md#fee-split).
 
 #### Redemption-path interface
 
-A redemption pays `msg.sender` `operatorBps` of the paid amount in the same transaction (the reference deployment uses 60%). The remainder and the paid-proportional byte count (`bytesPaid = mulDiv(bytesDelta, paid, delta)`) accrue in `pending[operator]`. `redeemMany` accrues the batch totals in one write, since every voucher in a batch is redeemed for the same payee.
+A redemption pays `msg.sender` `operatorBps` of the paid amount in the same transaction (the reference deployment uses 90%). The remainder and the paid-proportional byte count (`bytesPaid = mulDiv(bytesDelta, paid, delta)`) accrue in `pending[operator]`. `redeemMany` accrues the batch totals in one write, since every voucher in a batch is redeemed for the same payee.
 
-`sweep(operators[])` is permissionless. It sends the pending shares of 1 to `MAX_SWEEP_BATCH` (32) operators in one bridge transfer. The sweep skips a listed operator with no pending share. A repeated operator reads zero after its first entry, so the sweep skips it too. So a sweep of one listed operator by someone else never reverts the batch. The batch total must be non-zero. The pool sets no floor on it. Each sweep costs one receive on the governance chain, and the caller pays for that receive. The caller decides when a batch total is worth the cost. Many small operators share one receive in one batch. The sweep resets each `pending[operator]` before the external call. It calls CCTP V2 `depositForBurnWithHook` once for the total, with standard finality, with `mintRecipient` and `destinationCaller` set to `sweepRecipient`, and with `hookData = abi.encode(SweepShare[])`, one `(operator, servedBytes, amount)` entry per swept operator in input order. It sets `maxFee` to the messenger's `getMinFeeAmount(total)` at call time. When the messenger does not expose `getMinFeeAmount`, `maxFee` is 0. Circle charges no fee on standard transfers. The deployed `TokenMessengerV2` has no minimum fee and no `getMinFeeAmount`. Circle can add both through its proxy. The pool reads the fee at each sweep, so a pool with immutable parameters stays able to sweep after that change. The operator has its own reason to sweep: the sweep carries its rebate and its vote weight. The operator sends the sweep with `decdn node sweep`. By default the command sweeps only the operator. `--with` adds other operators to the same batch, so they share one receive. The node daemon does not sweep. An operator sweeps once per epoch, so its pending bytes stay within the capacity clamp of [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). The `CctpSweepReceiver` receives the message and calls `FeeRouter.deposit` once per entry. `FeeRouter` credits the bytes to `bytesPerEpoch[operator][epoch]` for the epoch of the arrival block, and splits the minted USDC. `DecdnGovernor._getVotes` reads that accumulator per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). The full `IFeeRouter` interface is canonical in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model).
+`sweep(operators[])` is permissionless. It sends the pending shares of 1 to `MAX_SWEEP_BATCH` (32) operators in one bridge transfer. The sweep skips a listed operator with no pending share. A repeated operator reads zero after its first entry, so the sweep skips it too. So a sweep of one listed operator by someone else never reverts the batch. The batch total must be non-zero and at least `minSweep`. Each sweep costs one receive on the governance chain, so the total, not each share, must cover that cost. Many small operators therefore reach the floor together. The sweep resets each `pending[operator]` before the external call. It calls CCTP V2 `depositForBurnWithHook` once for the total, with standard finality, with `mintRecipient` and `destinationCaller` set to `sweepRecipient`, and with `hookData = abi.encode(SweepShare[])`, one `(operator, servedBytes, amount)` entry per swept operator in input order. It sets `maxFee` to the messenger's `getMinFeeAmount(total)` at call time. When the messenger does not expose `getMinFeeAmount`, `maxFee` is 0. Circle charges no fee on standard transfers. The deployed `TokenMessengerV2` has no minimum fee and no `getMinFeeAmount`. Circle can add both through its proxy. The pool reads the fee at each sweep, so a pool with immutable parameters stays able to sweep after that change. The operator has its own reason to sweep: the sweep carries its vote weight. The operator sends the sweep with `decdn node sweep`. By default the command sweeps only the operator. `--with` adds other operators to the same batch, so they share one receive. The node daemon does not sweep. An operator sweeps once per epoch, so its pending bytes stay within the capacity clamp of [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). The `CctpSweepReceiver` receives the message and calls `FeeRouter.deposit` once per entry. While the operator participates, `FeeRouter` credits the bytes to `bytesPerEpoch[operator][epoch]` for the epoch of the arrival block. It pays the minted USDC to the fee recipient. `DecdnGovernor._getVotes` reads that accumulator per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). The full `IFeeRouter` interface is canonical in [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model).
 
 #### Redemption-path invariants
 
@@ -853,7 +852,7 @@ A redemption pays `msg.sender` `operatorBps` of the paid amount in the same tran
 3. **Accrued deltas partition each lane's cumulative.** Each redemption accrues a distinct, non-overlapping delta of the same lane, so each byte and USDC unit is counted exactly once.
 4. **A sweep never pauses.** `redeemMany` and `sweep` stay live when the pool is paused.
 
-Conservation and split invariants live with the `FeeRouter` in [ADR 026 § FeeRouter split](026-tokenomics.md#feerouter-split) and [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model).
+Conservation and split invariants live with the `FeeRouter` in [ADR 026 § Fee split](026-tokenomics.md#fee-split) and [ADR 016](016-contract-interactions.md#adr-016-smart-contract-interaction-model).
 
 #### Node-to-node redemptions
 
@@ -891,7 +890,7 @@ constructor() {
 }
 ```
 
-The domain separator binds every capability and voucher to a specific contract deployment on a specific chain. A signature made for one chain cannot be replayed on another, and one made for one `PaymentPool` deployment cannot be replayed against a redeployed contract at a different address. The voucher and capability domain binds the payment chain id and the pool address. The `CapacityBond` domain binds the governance chain. A node signs vouchers under the payment-chain domain and `operator_sig` under the `CapacityBond` domain ([ADR 005 § Signer binding](005-protocol.md#signer-binding)).
+The domain separator binds every capability and voucher to a specific contract deployment on a specific chain. A signature made for one chain cannot be replayed on another, and one made for one `PaymentPool` deployment cannot be replayed against a redeployed contract at a different address. The voucher and capability domain binds the payment chain id and the pool address. The `OperatorRegistry` domain binds the governance chain. A node signs vouchers under the payment-chain domain and `operator_sig` under the `OperatorRegistry` domain ([ADR 005 § Signer binding](005-protocol.md#signer-binding)).
 
 **Capability type** (signed by the owner or an issuer, verified once per signer on first redemption):
 
@@ -986,9 +985,9 @@ Vouchers carry **no nonce**. A voucher is ordered and replay-checked entirely by
 
 ### Node Registry
 
-The on-chain registry of bonded nodes is part of the `CapacityBond` contract, not a separate contract. The registry and the bindings below are governance-chain state. The payment chain never reads them. Bonding is a prerequisite for registration ([ADR 026 § Operator economics](026-tokenomics.md#operator-economics)), so co-locating them avoids cross-contract calls and simplifies the atomic bond-then-register flow.
+The on-chain node registry is part of the `OperatorRegistry` contract, which also holds each operator's TOKEN deposit and charges the per-epoch burn ([ADR 042](042-participation-and-capacity-burn.md#the-deposit)). The registry and the bindings below are governance-chain state. The payment chain never reads them. Participation needs both a registered node and a deposit that pays the epoch's burn, so one contract holds both and needs no cross-contract call to decide it ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). Registration itself needs no deposit: an origin registers and never funds one ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
-> **No fee-discount path on the pool contract.** Operator return is differentiated through the `CapacityBond` lock-to-capacity curve ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)), not via a bond-multiple fee toggle on the payment contract. `getEffectiveFee`, `getBondMultiple`, `DISCOUNT_MULTIPLE`, `feePercentage`, and `discountedFeePercentage` are not part of the interface. `CapacityBond` carries the registration and bond-bookkeeping responsibilities; the operator bond is `bond = k × Mbps^α` with defaults `k=12.6`, `α=1.2` (≈50K TOKEN at 1 Gbps) per [ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve).
+> **No fee-discount path on the pool contract.** The payment contract has no fee toggle tied to TOKEN. The operator's share is the immutable `operatorBps` of each pool. `OperatorRegistry` carries registration, the deposit and the burn ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)).
 
 #### Data Structure
 
@@ -1002,19 +1001,17 @@ struct NodeInfo {
     bytes   multiaddrs;          // packed QUIC multiaddrs (length-prefixed entries)
     string  regionHint;          // ISO 3166-1 alpha-2 code (self-reported, unverified)
 }
-
-// Tenure start per operator, outside NodeInfo; read through firstBondedAt(operator)
-mapping(address operator => uint64) internal _firstBondedAt;
 ```
 
-Field order is chosen for storage packing: `ethAddress` (20 B), `active` (1 B) and `lastMultiaddrUpdate` (8 B) share one 32-byte slot, so `NodeInfo` takes four slots. `firstBondedAt` is not a `NodeInfo` field. It is a separate `uint64` mapping keyed by the operator address, because tenure follows the bond, not the registration. `bond()` can start a tenure before `registerNode` runs, and a tenure survives `deregisterNode`. The `firstBondedAt(operator)` view reads the mapping. `multiaddrs` uses `bytes` rather than `string[]` for gas efficiency: a packed array of `(uint16 length, bytes data)` entries, parsed off-chain by clients. Maximum encoded size is bounded by the governable `maxMultiaddrSize` parameter (initial value 1024 bytes; safety bounds 64–1024 bytes per [ADR 009](009-governance.md#adr-009-governance-model)).
+Field order is chosen for storage packing: `ethAddress` (20 B), `active` (1 B) and `lastMultiaddrUpdate` (8 B) share one 32-byte slot, so `NodeInfo` takes four slots. `active` means registered. Participation is separate per-operator account state: the deposit, the run and the floor ([ADR 042 § The rate index and the lazy charge](042-participation-and-capacity-burn.md#the-rate-index-and-the-lazy-charge)). `multiaddrs` uses `bytes` rather than `string[]` for gas efficiency: a packed array of `(uint16 length, bytes data)` entries, parsed off-chain by clients. Maximum encoded size is bounded by the governable `maxMultiaddrSize` parameter (initial value 1024 bytes; safety bounds 64–1024 bytes per [ADR 009](009-governance.md#adr-009-governance-model)).
 
-#### Interface (additions to CapacityBond)
+#### Interface (additions to OperatorRegistry)
 
 ```solidity
 // --- Node Registry ---
 
-// Registration (requires active bond >= bond_required(declared_capacity))
+// Registration needs no deposit. A deposit that covers one epoch at the
+// current rate also joins the caller from the next epoch (ADR 042).
 function registerNode(
     bytes32 nodeId,
     bytes calldata multiaddrs,
@@ -1041,8 +1038,13 @@ function getNodeByAddress(address ethAddress) external view returns (NodeInfo me
 function isActiveNode(bytes32 nodeId) external view returns (bool);
 function getRegisteredNodeCount() external view returns (uint256);
 function getRegisteredNodes(uint256 offset, uint256 limit)
-    external view returns (NodeInfo[] memory page, bool[] memory active);
-function firstBondedAt(address operator) external view returns (uint64);
+    external view returns (
+        NodeInfo[] memory page,
+        bool[] memory active,      // isActive
+        uint64[] memory since,     // participatingSince
+        uint64[] memory boundEpoch // nodeIdBoundEpoch
+    );
+function isRegistered(address operator) external view returns (bool);
 
 // State — per-nodeId nonce for ed25519 registration replay protection
 mapping(bytes32 => uint64) public registrationNonce;
@@ -1065,10 +1067,10 @@ event NodeIdReclaimed(bytes32 indexed nodeId, address indexed previousOwner);
 
 #### Constraints
 
-- **One-to-one mapping.** Each `nodeId` maps to exactly one `ethAddress` and vice versa. Enforced with `require(nodeByAddress[msg.sender].nodeId == bytes32(0))` and `require(nodes[nodeId].ethAddress == address(0))`, where `bytes32(0)` is the sentinel for "unregistered". This enforces a one-bond-position-per-node invariant.
-- **`registerNode` rejects `nodeId == bytes32(0)`** (reserved as the unregistered sentinel). It binds `msg.sender` to `nodeId` — the caller's Ethereum address becomes `ethAddress`. This binding is on-chain and distinct from the ephemeral per-session `NodeId`-to-address binding in [§ Off-Chain (Ephemeral) Binding for Clients](#off-chain-ephemeral-binding-for-clients). `deregisterNode` does not clear `nodeIdToAddress`; only a rebind through `bindNodeId` or a `reclaimNodeId` clears it. The function performs one signature verification: the `ed25519Signature` parameter proves ownership of the NodeId's ed25519 private key — see [§ NodeId Ownership Verification](#nodeid-ownership-verification) below. `msg.sender` authenticates the Ethereum key, and the transaction carries `termsHash`, which records the operator's terms acceptance ([ADR 019 § Step 2.3 — Register node](019-node-onboarding.md#step-23--register-node)). `registerNode` then atomically writes the `nodeIdToAddress`/`addressToNodeId` mappings. There is no window in which a node is active in the mesh without a verifiable binding. The separate `CapacityBond.bindNodeId()` function in [§ On-Chain Registration](#on-chain-registration) remains available for rebinding (key rotation) after initial registration.
-- **`deregisterNode` deactivates without touching the bond.** Sets `active = false`, removes the operator from the active set, increments `registrationNonce[nodeId]` to invalidate any previously issued ed25519 registration signatures for this NodeId, and clears `declaredMbps` (emitting `MbpsDeclared(operator, old, 0)`). It does **not** return the bond — deactivation and bond exit are separate operations. An operator who changes their mind can re-register without re-funding — the retained bond clears `minBond` and, with the tier back at 0, the capacity curve as well; only the `declareMbps` call has to be repeated. Clearing the tier makes a full exit possible: the floor of `unbond` is `bond_required(declaredMbps)`, so an operator who left a tier standing would retain that much bond indefinitely. `deregisterNode` is the route to 0 for a *registered* node; an inactive operator (never registered, or displaced by `reclaimNodeId`) uses `declareMbps(0)`, which the contract accepts only from them ([ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)). To withdraw, the operator calls `unbond(amount)`, which returns the TOKEN in the same transaction. Separating the two lets an operator pause node duties (stop serving, leave the active set) and keep its bond, while a full exit is `deregisterNode` followed by `unbond(activeBond)`.
-- **`firstBondedAt` tracks continuous bonding.** An entry stamps `firstBondedAt = block.timestamp` when no tenure runs. An `unbond` that leaves the active bond below `bondFloorAtActivation` ends the tenure. It clears `firstBondedAt` and `bondFloorAtActivation` to 0, and the next entry stamps a new value. `deregisterNode` does not move the bond, so it keeps `firstBondedAt`. The value anchors the operator's `age_ramp` governance weight ([ADR 026 § Governance](026-tokenomics.md#governance)). [ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula) defines an entry and the end of a tenure, and gives the reason for the reset.
+- **One-to-one mapping.** Each `nodeId` maps to exactly one `ethAddress` and vice versa. Enforced with `require(nodeByAddress[msg.sender].nodeId == bytes32(0))` and `require(nodes[nodeId].ethAddress == address(0))`, where `bytes32(0)` is the sentinel for "unregistered". This enforces a one-deposit-per-node invariant.
+- **`registerNode` rejects `nodeId == bytes32(0)`** (reserved as the unregistered sentinel). It binds `msg.sender` to `nodeId` — the caller's Ethereum address becomes `ethAddress`. This binding is on-chain and distinct from the ephemeral per-session `NodeId`-to-address binding in [§ Off-Chain (Ephemeral) Binding for Clients](#off-chain-ephemeral-binding-for-clients). `deregisterNode` does not clear `nodeIdToAddress`; only a rebind through `bindNodeId` or a `reclaimNodeId` clears it. The function performs one signature verification: the `ed25519Signature` parameter proves ownership of the NodeId's ed25519 private key — see [§ NodeId Ownership Verification](#nodeid-ownership-verification) below. `msg.sender` authenticates the Ethereum key, and the transaction carries `termsHash`, which records the operator's terms acceptance ([ADR 019 § Step 2.3 — Register node](019-node-onboarding.md#step-23--register-node)). `registerNode` then atomically writes the `nodeIdToAddress`/`addressToNodeId` mappings. There is no window in which a node is active in the mesh without a verifiable binding. The separate `OperatorRegistry.bindNodeId()` function in [§ On-Chain Registration](#on-chain-registration) remains available for rebinding (key rotation) after initial registration.
+- **`deregisterNode` ends the run and keeps the deposit.** It sets `active = false`, removes the operator from the registered set, and increments `registrationNonce[nodeId]` to invalidate any previously issued ed25519 registration signatures for this NodeId. It settles the operator's charges and ends its run of participation (`Left`). The settled deposit stays withdrawable. A full exit is `deregisterNode` followed by `withdraw(type(uint256).max, to)` ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). A pause never blocks either call.
+- **Tenure follows participation.** `participatingSince(operator)` returns the first epoch of the operator's current run. It anchors the operator's `age_ramp` governance weight. A lapse, a deregistration or a `migrate` restarts it ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 #### Multiaddr Update Policy
 
@@ -1085,7 +1087,7 @@ These are governance-chain (L1) gas units. Operators also need gas on each payme
 | `deregisterNode()` | ~80k gas |
 | `reclaimNodeId()` | ~600k–1.1M gas |
 
-`registerNode` and `reclaimNodeId` include ~500k–1M gas for on-chain ed25519 signature verification (Solidity library) — a one-time cost per node lifetime, negligible vs. the entry-tier capacity bond. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total); larger payloads increase storage gas proportionally.
+`registerNode` and `reclaimNodeId` include ~500k–1M gas for on-chain ed25519 signature verification (Solidity library) — a one-time cost per node lifetime. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total); larger payloads increase storage gas proportionally.
 
 #### Client Query Patterns
 
@@ -1099,7 +1101,7 @@ Three tiers, from simplest to most scalable:
 
 #### NodeId Ownership Verification
 
-`registerNode` requires an ed25519 signature proving the caller controls the private key corresponding to `nodeId`. Without this proof, an attacker could front-run legitimate registrations by calling `registerNode` with someone else's NodeId — the attacker gains no traffic (cannot complete iroh QUIC handshakes with that identity), but under the one-to-one uniqueness constraint the legitimate owner is permanently blocked from registering. Even with the ed25519 verification overhead, the total `registerNode` cost (about 1M gas plus the recoverable entry-tier capacity bond) is low enough that squatting remains a cheap griefing/DoS vector without the ownership proof.
+`registerNode` requires an ed25519 signature proving the caller controls the private key corresponding to `nodeId`. Without this proof, an attacker could front-run legitimate registrations by calling `registerNode` with someone else's NodeId — the attacker gains no traffic (cannot complete iroh QUIC handshakes with that identity), but under the one-to-one uniqueness constraint the legitimate owner is permanently blocked from registering. Even with the ed25519 verification overhead, the total `registerNode` cost (about 1M gas, with no deposit required) is low enough that squatting remains a cheap griefing/DoS vector without the ownership proof.
 
 **Note:** The Ethereum key consents to the binding when it sends the transaction, because `registerNode` binds `msg.sender`. That consent does not prove ownership of the ed25519 NodeId. The ed25519 signature proves ownership and prevents NodeId squatting.
 
@@ -1119,14 +1121,14 @@ EVM has no native ed25519 precompile, and no such precompile is deployed on the 
 
 ##### Reclaim flow
 
-If a NodeId was squatted (e.g., during a transition period or via a contract bug), the legitimate ed25519 key holder calls `reclaimNodeId(nodeId, ed25519Signature)`. This verifies the ed25519 signature over `keccak256(abi.encodePacked(nodeId, msg.sender, block.chainid, registrationNonce[nodeId]))`, deactivates the current holder's node if the reclaimed NodeId was its bound id (clearing the active flag and removing it from the active set — the bond stays in place, as with `deregisterNode`; the holder exits the bond separately via `unbond`. Unlike `deregisterNode`, reclaim does **not** clear the holder's `declaredMbps`; the displaced holder is now inactive, so they clear it with `declareMbps(0)` — see [ADR 026 § Capacity-bond curve](026-tokenomics.md#capacity-bond-curve)), clears the NodeId↔address mappings (and zeroes the holder's now-stale `NodeInfo.nodeId` so the read views stay consistent with the cleared binding), increments `registrationNonce[nodeId]`, and emits `NodeIdReclaimed`. The caller can then call `registerNode` under their own address. Reclaim does not require the caller to have a bond — it only proves ed25519 key ownership and clears the squatter's binding. `reclaimNodeId` is the sole reclaim mechanism: there is no admin override. Reclaim authority is gated entirely by ed25519 wire-key ownership (the iroh NodeId private key), distinct from the secp256k1 `StreamResponse` signature ([ADR 005 § Signer binding](005-protocol.md#signer-binding)) and from the Ethereum key that sends a binding transaction ([§ NodeId-to-Ethereum Binding](#nodeid-to-ethereum-binding)).
+If a NodeId was squatted (e.g., during a transition period or via a contract bug), the legitimate ed25519 key holder calls `reclaimNodeId(nodeId, ed25519Signature)`. This verifies the ed25519 signature over `keccak256(abi.encodePacked(nodeId, msg.sender, block.chainid, registrationNonce[nodeId]))`, deactivates the current holder's node if the reclaimed NodeId was its bound id (clearing the active flag, removing it from the registered set and ending its run of participation; its settled deposit stays withdrawable, as with `deregisterNode`), clears the NodeId↔address mappings (and zeroes the holder's now-stale `NodeInfo.nodeId` so the read views stay consistent with the cleared binding), increments `registrationNonce[nodeId]`, and emits `NodeIdReclaimed`. The caller can then call `registerNode` under their own address. Reclaim does not require the caller to hold a deposit. It only proves ed25519 key ownership and clears the squatter's binding. `reclaimNodeId` is the sole reclaim mechanism: there is no admin override. Reclaim authority is gated entirely by ed25519 wire-key ownership (the iroh NodeId private key), distinct from the secp256k1 `StreamResponse` signature ([ADR 005 § Signer binding](005-protocol.md#signer-binding)) and from the Ethereum key that sends a binding transaction ([§ NodeId-to-Ethereum Binding](#nodeid-to-ethereum-binding)).
 
 ## Admission and Priority
 
 Node admission and queueing policy — how a node decides which requests to serve under congestion — is implementation-defined and lives outside the protocol. The wire format carries no priority bits, the pool and voucher mechanisms encode no per-stream priority state, and different operators are expected to tune their policy differently. Congestion is expressed through the refusal class for "cannot serve now", `NotFound` ([ADR 005 § Open-time refusal classes](005-protocol.md#open-time-refusal-classes)). Every stream answers before admission, and the node sheds load at the first voucher, with a `StreamError` before any chunk ([ADR 005 § Admission](005-protocol.md#admission)). So an unpaid discovery open takes no shed slot, and a flood of opens cannot suppress truthful availability answers. A signed refusal is safe to sign freely: it states that the node delivers nothing. Two signals inform an admission policy:
 
 - **Committed voucher rate.** The advertised `rate_per_mb` in `StreamResponse` is a **floor**, not equality — nodes verify `amount_delta / bytes_delta >= rate_per_mb`. Clients MAY commit at higher rates; nodes MAY use the committed rate as a per-stream priority key for **ordering admitted, in-flight streams** — it is a mid-stream signal (the first `Voucher` arrives only after `StreamResponse{ok: true}`), not an admission key — with the premium paid directly via [`FeeRouter.routeSettlement`](#feerouter-integration).
-- **Registered node-bond.** `CapacityBond.activeBond(address)` is readable on-chain, but only for requesters that are themselves registered operators — practically, node-to-node cache-miss pulls. Nodes MAY prioritize *admission* for addresses with `activeBond >= bond_required(declared_capacity)` ([ADR 026 § Operator economics](026-tokenomics.md#operator-economics)). A node bond is not a usable signal for end-client requests (clients are not registered); there, lane eligibility must come from reputation, region, or an allow-list.
+- **Participation.** `OperatorRegistry.isActive(address)` is readable on-chain, but only for requesters that are themselves registered operators, in practice node-to-node cache-miss pulls. Nodes MAY prioritize *admission* for participating operators, and MAY read `participatingSince` and `nodeIdBoundEpoch` for that policy ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)). Participation is not a usable signal for end-client requests (clients are not registered). There, lane eligibility must come from reputation, region, or an allow-list.
 
 ## NodeId-to-Ethereum Binding
 
@@ -1142,41 +1144,43 @@ BindNodeId(bytes32 nodeId)
 
 Where `nodeId` is the 32-byte ed25519 public key (iroh `NodeId`). The binding carries no nonce: the node applies it only to the authenticated connection whose remote id is `nodeId` ([ADR 012](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model)).
 
-The EIP-712 domain names the `CapacityBond` deployment (name `"CapacityBond"`, version `"1"`, chain ID, contract address). This prevents cross-chain replay. The domain is an off-chain namespace: no contract verifies this signature.
+The EIP-712 domain names the `OperatorRegistry` deployment (name `"OperatorRegistry"`, version `"1"`, chain ID, contract address). This prevents cross-chain replay. The domain is an off-chain namespace: no contract verifies this signature.
 
 On-chain binding takes no EIP-712 signature. `msg.sender` authenticates the Ethereum key.
 
 ### On-Chain Registration
 
-Node registration and NodeId binding are atomic. `CapacityBond.registerNode()` ([§ Node Registry](#node-registry)) accepts a `termsHash` parameter and an `ed25519Signature` parameter proving ownership of the NodeId's ed25519 private key (see [§ NodeId Ownership Verification](#nodeid-ownership-verification)). It requires `termsHash == currentTermsHash`, verifies the ed25519 signature, writes the `nodeIdToAddress`/`addressToNodeId` mappings, and emits `TermsAccepted(nodeId, termsHash, timestamp)` in the same transaction that adds the node to the mesh. This eliminates the window in which a node could be active without a binding that attributes its signed responses.
+Node registration and NodeId binding are atomic. `OperatorRegistry.registerNode()` ([§ Node Registry](#node-registry)) accepts a `termsHash` parameter and an `ed25519Signature` parameter proving ownership of the NodeId's ed25519 private key (see [§ NodeId Ownership Verification](#nodeid-ownership-verification)). It requires `termsHash == currentTermsHash`, verifies the ed25519 signature, writes the `nodeIdToAddress`/`addressToNodeId` mappings, and emits `TermsAccepted(nodeId, termsHash, timestamp)` in the same transaction that adds the node to the mesh. This eliminates the window in which a node could be active without a binding that attributes its signed responses.
 
-The standalone `CapacityBond.bindNodeId()` function below remains available for **rebinding only** (key rotation after initial registration). It is not needed at initial registration time.
+The standalone `OperatorRegistry.bindNodeId()` function below remains available for **rebinding only** (key rotation after initial registration). It is not needed at initial registration time.
 
 **Canonical source of truth:** The `nodeIdToAddress` / `addressToNodeId` mappings — written atomically by `registerNode` at initial registration and by `bindNodeId` on rebinding — are the authoritative source for payment attribution and response attribution. `NodeInfo.ethAddress` in [§ Data Structure](#data-structure) is always `msg.sender`, so the two are consistent by construction under the one-to-one constraint. If the implementation stores both, `NodeInfo.ethAddress` MUST equal `nodeIdToAddress[nodeId]` at all times.
 
 This creates an authoritative, publicly queryable mapping:
 
 ```solidity
-// CapacityBond additions
+// OperatorRegistry additions
 mapping(bytes32 => address) public nodeIdToAddress;
 mapping(address => bytes32) public addressToNodeId;
+// The epoch the operator's current NodeId was bound (ADR 042 § NodeId bind epoch)
+mapping(address => uint64) public nodeIdBoundEpoch;
 
-// Bundled per-operator binding + activity view (off-chain origin discovery;
+// Bundled per-operator binding + participation view (off-chain origin discovery;
 // ADR 016 § Off-Chain Read API, ADR 022 § Origin discovery). `nodeId` is
 // `bytes32(0)` if the operator never registered or cleared their binding via
-// rebinding; `active` is `false` if the operator is unbound
-// or holds an active bond below its floor.
+// rebinding; `active` is `isActive(operator)`.
 function nodeIdOf(address operator) external view returns (bytes32 nodeId, bool active);
 
-// Single-purpose per-operator activity check. Returns `true` iff `operator` is
-// currently registered with an active bond at or above its floor; `false`
-// for unregistered addresses and an active bond below the floor. A partial
-// unbond keeps the operator active while the retained bond covers the floor.
-// A pure single-contract storage read. Equivalent to `(_, active) = nodeIdOf(operator)` without reading the binding
-// slot. Consumed by `OriginAssignment.addOrigin`
-// per [ADR 011 § Origin Assignment
-// Authority](011-content-takedown.md#origin-assignment-authority).
+// True iff `operator` participates in the current epoch: it is registered and
+// its deposit paid this epoch's burn (ADR 042 § Participation). Equal to
+// `isParticipating(operator, currentEpoch)`.
 function isActive(address operator) external view returns (bool);
+
+// True while `operator` holds a registered node, with or without a deposit.
+// Consumed by `OriginAssignment.addOrigin` and `pruneInactiveOrigin` per
+// [ADR 011 § Origin Assignment
+// Authority](011-content-takedown.md#origin-assignment-authority).
+function isRegistered(address operator) external view returns (bool);
 
 // Intended for rebinding (key rotation) only — initial binding is performed
 // atomically inside registerNode(). Like registerNode, bindNodeId requires
@@ -1187,7 +1191,7 @@ function isActive(address operator) external view returns (bool);
 // path, no NodeId can be bound without proving ownership, so squatting is
 // impossible and reclaimNodeId is a defense-in-depth backstop (for buggy
 // bindings) rather than a routine remedy. Calling this before registerNode is
-// permitted but only records a binding without mesh membership or bond.
+// permitted but only records a binding without registration or participation.
 function bindNodeId(bytes32 nodeId, bytes calldata ed25519Signature) external {
     // Prove ownership of the new NodeId's ed25519 key (same message preimage
     // as registerNode; see § NodeId Ownership Verification).
@@ -1208,15 +1212,18 @@ function bindNodeId(bytes32 nodeId, bytes calldata ed25519Signature) external {
         registrationNonce[oldNodeId] += 1;
     }
 
+    // A new NodeId records its bind epoch (ADR 042 § NodeId bind epoch).
+    if (oldNodeId != nodeId) nodeIdBoundEpoch[msg.sender] = currentEpoch();
+
     nodeIdToAddress[nodeId] = msg.sender;
     addressToNodeId[msg.sender] = nodeId;
 
-    // Keep the registration record consistent for an already-active node.
+    // Keep the registration record consistent for a registered node.
     if (nodes[msg.sender].active) {
         nodes[msg.sender].nodeId = nodeId;
     }
 
-    emit NodeIdBound(msg.sender, nodeId);
+    emit NodeIdBound(msg.sender, nodeId, nodeIdBoundEpoch[msg.sender]);
 }
 
 function resolveNodeId(bytes32 nodeId) external view returns (address) {
@@ -1232,7 +1239,7 @@ Clients without on-chain registration MAY include a signed binding in their `Str
 
 | Role | On-chain binding required? | Rationale |
 | --- | --- | --- |
-| Node (bonded) | **Yes** — `registerNode` binds `msg.sender` atomically and checks `ed25519Signature` (proves NodeId ownership) | Signed responses are attributed through the on-chain NodeId→address mapping; atomic binding eliminates gap; ed25519 proof prevents NodeId squatting |
+| Node (registered) | **Yes** — `registerNode` binds `msg.sender` atomically and checks `ed25519Signature` (proves NodeId ownership) | Signed responses are attributed through the on-chain NodeId→address mapping; atomic binding eliminates gap; ed25519 proof prevents NodeId squatting |
 | Client (opening a pool) | No — the pool `owner` and voucher `signer` fields are Ethereum addresses directly | Pool operations use Ethereum addresses, not NodeIds |
 
 ### Rebinding
@@ -1263,15 +1270,14 @@ Full EIP-712 type definition and domain separator: [EIP-712 Voucher Signature](#
 - **Accrued at redemption.** The paid-proportional byte count (`bytesPaid`) accrues in `pending` on each redemption; a fully-paid draw accrues the whole byte delta.
 - **Cross-pool consistency.** A voucher signed for one pool, signer, and provider is bound by its EIP-712 typed data; `bytesDelivered` is part of that signed payload and cannot be replayed against a different lane.
 
-No contract validates `bytesDelivered` against any oracle of physical delivery — the value is whatever the signer signed. The defense is twofold. **Structurally**, per-byte revenue requires real client USDC inflow rather than self-attested byte counts (a redemption pays only what the pool holds, and accrues paid-proportional bytes). **Quantitatively**, the `FeeRouter` credits vote weight only against USDC that stays with the protocol (see [Rate-floor enforcement](#rate-floor-enforcement)), so a voucher cannot decouple a large credited `bytesDelivered` from a tiny `amount`. Both wash-trade revenue and vote-buying are bound by proportional real USDC ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)).
+No contract validates `bytesDelivered` against any oracle of physical delivery — the value is whatever the signer signed. The defense is twofold. **Structurally**, per-byte revenue requires real client USDC inflow rather than self-attested byte counts (a redemption pays only what the pool holds, and accrues paid-proportional bytes). **Quantitatively**, the `FeeRouter` credits vote weight only against the USDC it pays to the fee recipient (see [Rate-floor enforcement](#rate-floor-enforcement)), so a voucher cannot decouple a large credited `bytesDelivered` from a tiny `amount`. Both wash-trade revenue and vote-buying are bound by proportional real USDC ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)).
 
-## Bond Status and Pool Interactions
+## Participation and Pool Interactions
 
-The bond and the pools are independent by design. The bond is TOKEN in `CapacityBond` on the governance chain. Pool funds are owner deposits in `PaymentPool` on a payment chain. This follows from the functional separation in [Consequences](#consequences): `PaymentPool` never holds or moves TOKEN bond, and never reads `CapacityBond`, so bond status never affects a redemption.
+Participation and the pools are independent by design. The operator deposit is TOKEN in `OperatorRegistry` on the governance chain. Pool funds are owner deposits in `PaymentPool` on a payment chain. This follows from the functional separation in [Consequences](#consequences): `PaymentPool` never holds or moves TOKEN and never reads `OperatorRegistry`, so participation never affects a redemption. Payment is never gated by participation ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
 
-**Exit does not block redemption.** A node that is deregistered or unbonded keeps the revenue it already earned:
+**Exit does not block redemption.** A node that is deregistered or lapsed keeps the revenue it already earned:
 
 - Outstanding vouchers redeem normally. Owner funds are never trapped.
 - `redeemMany` remains callable on any pool a node holds vouchers against. It checks pool and register state, not registry status. `closePool` / `reclaim` are unaffected on the owner side.
-- An inactive node cannot be selected for new service (clients verify node registration, and nodes verify counterparty status before accepting a `StreamRequest`).
-- An inactive node is outside the registry active set, so it receives no new client connections.
+- A node that does not participate is outside the registry active set and the DHT, so requesters that discover nodes there do not find it. A requester that reaches it directly can still pay it.

@@ -574,6 +574,8 @@ pub struct ProtocolShare {
     /// The paid-proportional bytes that ride with it
     /// (`pending(operator).servedBytes`).
     pub pending_bytes: u64,
+    /// The smallest share `sweep` sends (`minSweep()`), micro-USDC.
+    pub min_sweep_micro_usdc: u64,
 }
 
 /// The settlements landed in one period, summed.

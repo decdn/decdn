@@ -42,6 +42,7 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
         assertEq(cfg.disputeWindow, DEFAULT_DISPUTE_WINDOW);
         assertEq(cfg.operatorBps, DEFAULT_OPERATOR_BPS);
         assertEq(cfg.operatorBps, 9000, "operator keeps 90%, the sweep carries the 10% fee");
+        assertEq(cfg.minSweep, DEFAULT_MIN_SWEEP);
         assertEq(cfg.minDeposit, DEFAULT_MIN_DEPOSIT);
     }
 

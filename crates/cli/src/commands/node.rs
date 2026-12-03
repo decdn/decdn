@@ -898,14 +898,17 @@ fn write_pool_earnings(
     let share = match &pool.protocol_share {
         None => "protocol share unknown".to_owned(),
         Some(share) => {
-            let ready = if share.pending_micro_usdc > 0 {
-                " (ready: decdn node sweep)"
+            let ready = if share.pending_micro_usdc > 0
+                && share.pending_micro_usdc >= share.min_sweep_micro_usdc
+            {
+                "ready: decdn node sweep"
             } else {
-                ""
+                "below min sweep"
             };
             format!(
-                "protocol share {} USDC pending{ready}",
+                "protocol share {} USDC pending (min sweep {}; {ready})",
                 format_usdc(share.pending_micro_usdc),
+                format_usdc(share.min_sweep_micro_usdc),
             )
         }
     };
