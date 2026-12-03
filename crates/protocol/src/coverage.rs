@@ -157,9 +157,9 @@ mod test_block_size;
 /// guard (test-support only).
 ///
 /// While the guard is held, [`discovery_block_bytes`] and [`num_blocks`] report
-/// `bytes` instead of [`DISCOVERY_BLOCK_BYTES`], so the block-spanning planner
-/// (`decdn_client::plan_covered_runs`) and the node's coverage-union
-/// gather split a tiny blob into several blocks. Dropping the guard restores the
+/// `bytes` instead of [`DISCOVERY_BLOCK_BYTES`], so the acquire loop's
+/// block-spanning planner and the node's coverage-union gather split a tiny
+/// blob into several blocks. Dropping the guard restores the
 /// production default.
 ///
 /// The override is process-global, so it assumes the one-process-per-test

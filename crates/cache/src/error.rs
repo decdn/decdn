@@ -83,8 +83,10 @@ pub enum CacheError {
     Feed(#[source] anyhow::Error),
 
     /// A code bug in the cache: a broken internal invariant or a caught panic.
-    /// Never an origin fault and never a store fault, so an operator reads it
-    /// as a bug to report, not as a backend to check.
+    /// Never an origin fault and never a [`Self::Store`] fault, so an operator
+    /// reads it as a bug to report, not as a backend to check. Like a store
+    /// fault, it is this node's own, never a source's
+    /// ([`decdn_bao_range::StoreFault`]).
     #[error("internal fault")]
     Internal(#[source] anyhow::Error),
 

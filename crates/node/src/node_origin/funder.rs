@@ -11,7 +11,7 @@
 //! The node's own low-water refill of its buyer pool is a separate, proactive
 //! node policy ([`crate::buyer_pool`]); it reacts to no upstream.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use alloy::primitives::U256;
@@ -57,25 +57,32 @@ pub(crate) fn settle_window(upstream_pool_refresh: Duration) -> Duration {
 /// fill ended, than kept alive on a client's clock.
 const MAX_SETTLE_WAITS: u32 = 60;
 
+/// The whole buyer pool's spend, read by [`Funder::pool_spent`].
+pub(crate) type PoolSpent = Box<dyn Fn() -> Option<U256> + Send + Sync>;
+
 /// The node's [`Funder`]: runs the funding recovery step on ITS OWN buyer pool
 /// through an injected [`PoolOpener`].
 ///
 /// The step sizes itself from the pool row the opener holds, so the
 /// `remaining` deposit [`Funder::recover`] receives is not read. `seen` is the
-/// deposit the fill saw: a row above it is a sibling fill's step, which this
-/// fill shares instead of funding its own ([`PoolOpener::recover_pool`]). It
-/// records `node_pull_recovery_step` on a step that funds or settles and
+/// deposit the fill last saw: a row above it is a sibling fill's step, which
+/// this fill shares instead of funding its own ([`PoolOpener::recover_pool`]).
+/// A step that raises the deposit moves `seen` to it. It records
+/// `node_pull_recovery_step` on a step that funds or settles and
 /// `node_pull_recovery_step_refused` on a step that cannot, or fails.
 pub(crate) struct NodeFunder {
     opener: Arc<dyn PoolOpener>,
     metrics: Arc<crate::metrics::Metrics>,
-    seen: U256,
+    seen: Mutex<U256>,
+    /// The pool's spend across every lane of this node, sibling pulls
+    /// included. The closure answers `None` before this fill pinned a lane.
+    spent: Option<PoolSpent>,
 }
 
 impl std::fmt::Debug for NodeFunder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeFunder")
-            .field("seen", &self.seen)
+            .field("seen", &self.seen())
             .finish_non_exhaustive()
     }
 }
@@ -89,17 +96,31 @@ impl NodeFunder {
         Self {
             opener,
             metrics,
-            seen,
+            seen: Mutex::new(seen),
+            spent: None,
         }
+    }
+
+    /// The same funder, reading the pool's whole spend through `spent`.
+    #[must_use]
+    pub(crate) fn with_pool_spent(mut self, spent: PoolSpent) -> Self {
+        self.spent = Some(spent);
+        self
+    }
+
+    /// The deposit the fill last saw.
+    fn seen(&self) -> U256 {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Funder for NodeFunder {
     fn recover(&self, _remaining: U256) -> SourceFuture<'_, Recovery> {
         Box::pin(async move {
-            match self.opener.recover_pool(self.seen).await {
+            match self.opener.recover_pool(self.seen()).await {
                 Ok(Recovery::ToppedUp(deposit)) => {
                     self.metrics.node_pull_recovery_step();
+                    *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = deposit;
                     Ok(Recovery::ToppedUp(deposit))
                 }
                 Ok(Recovery::Replaced(replaced)) => {
@@ -119,6 +140,10 @@ impl Funder for NodeFunder {
                 }
             }
         })
+    }
+
+    fn pool_spent(&self) -> Option<U256> {
+        self.spent.as_ref().and_then(|spent| spent())
     }
 }
 

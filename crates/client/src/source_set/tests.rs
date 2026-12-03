@@ -16,7 +16,7 @@ fn holder(provider: Address, rtt_ms: f64) -> Holder {
     Holder {
         provider,
         coverage: None,
-        rtt_ms,
+        rank: rtt_ms,
         discovered_holder: true,
     }
 }
@@ -32,6 +32,8 @@ fn non_holder(provider: Address, rtt_ms: f64) -> Holder {
 struct FakeProvider {
     discover: Mutex<Vec<anyhow::Result<Vec<Holder>>>>,
     faults: Mutex<Vec<Address>>,
+    /// What `on_outcome` answers a fault with.
+    action: super::OutcomeAction,
 }
 
 impl SourceProvider for FakeProvider {
@@ -52,10 +54,14 @@ impl SourceProvider for FakeProvider {
     ) -> SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         Box::pin(async { anyhow::bail!("tests call lane_built directly") })
     }
-    fn on_source_fault(&self, holder: &Holder) {
-        if let Ok(mut f) = self.faults.lock() {
+    fn on_outcome(&self, holder: &Holder, outcome: super::LaneOutcome<'_>) -> super::OutcomeAction {
+        if let super::LaneOutcome::Failed { verdict, .. } = outcome
+            && verdict.cause.blames_source()
+            && let Ok(mut f) = self.faults.lock()
+        {
             f.push(holder.provider);
         }
+        self.action
     }
 }
 
@@ -63,7 +69,160 @@ fn provider(discover: Vec<anyhow::Result<Vec<Holder>>>) -> FakeProvider {
     FakeProvider {
         discover: Mutex::new(discover),
         faults: Mutex::new(Vec::new()),
+        action: super::OutcomeAction::Keep,
     }
+}
+
+/// A provider that drops a faulted source takes it out of the fetch at once,
+/// instead of cooling it for another try. A fetch whose every source was
+/// dropped looks for others first, and ends `NoSourceHasBlob` once a
+/// discovery finds none. A non-source fault (a funding refusal) keeps the
+/// source whatever the provider answers.
+#[test]
+fn a_dropped_source_leaves_the_fetch() -> anyhow::Result<()> {
+    let p = FakeProvider {
+        action: super::OutcomeAction::Drop,
+        ..provider(vec![])
+    };
+    let mut set = SourceSet::new(
+        &p,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 10.0), holder(B, 20.0)],
+    );
+    let now = Instant::now();
+    let dead = anyhow::anyhow!("connection lost");
+    assert_eq!(
+        set.record_fault(A, &dead, None, now, U256::ZERO),
+        Fault::Source
+    );
+    assert!(set.dropped.contains(&A));
+    // Long past any cooldown, so only the drop keeps A out.
+    let later = now + Duration::from_secs(3600);
+    assert!(
+        set.next_to_start(later, U256::ZERO, &HashSet::new())
+            .is_some_and(|h| h.provider == B),
+        "a dropped source never starts again"
+    );
+    let unfunded = anyhow::Error::new(crate::UpstreamRefused::mid_stream(
+        decdn_protocol::client::StreamError::Unfunded,
+    ));
+    assert_eq!(
+        set.record_fault(B, &unfunded, None, now, U256::ZERO),
+        Fault::Unaffordable
+    );
+    assert!(
+        !set.dropped.contains(&B),
+        "only a source fault drops a source"
+    );
+    set.record_fault(B, &dead, None, now, U256::ZERO);
+    assert!(
+        set.exhausted(U256::ZERO, false).is_none(),
+        "the fetch looks for other sources before it ends"
+    );
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("every source was dropped"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoSourceHasBlob>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// A decline takes the set's own handling whatever the provider asks: a
+/// provider that drops every faulted source still sees a fetch that every
+/// node refused on this machine's clock end naming the clock, not
+/// `NoSourceHasBlob`.
+#[test]
+fn a_decline_wins_over_a_providers_drop() -> anyhow::Result<()> {
+    let p = FakeProvider {
+        action: super::OutcomeAction::Drop,
+        ..provider(vec![])
+    };
+    let mut set = SourceSet::new(
+        &p,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 10.0), holder(B, 20.0)],
+    );
+    let skewed = || anyhow::Error::new(crate::UpstreamTimestampRejected { label: None });
+    let now = Instant::now();
+    set.record_fault(A, &skewed(), None, now, U256::ZERO);
+    set.record_fault(B, &skewed(), None, now, U256::ZERO);
+    assert!(set.dropped.is_empty(), "a decline drops nothing");
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("every source declined"))?;
+    assert_eq!(
+        err.downcast_ref::<super::NoNodeWillServe>()
+            .map(|stop| stop.reasons.clone()),
+        Some(vec![super::DeclineReason::ClockSkew]),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// A provider that holds a faulted source keeps it in the fetch, off for
+/// exactly the wait it set, with no fault counted: its cooldown streak stays
+/// at zero, so the next fault it raises cools it from the base again.
+#[test]
+fn a_held_source_waits_its_providers_hold_with_no_fault_counted() {
+    let wait = Duration::from_millis(250);
+    let p = FakeProvider {
+        action: super::OutcomeAction::Hold(wait),
+        ..provider(vec![])
+    };
+    let health = Arc::new(PeerHealth::default());
+    let mut set = SourceSet::new(&p, [0; 32], Arc::clone(&health), vec![holder(A, 10.0)]);
+    let now = Instant::now();
+    let refused = anyhow::Error::new(crate::UpstreamRefused::at_admission(
+        decdn_protocol::client::StreamError::NotFound,
+    ));
+    assert_eq!(
+        set.record_fault(A, &refused, None, now, U256::ZERO),
+        Fault::Source
+    );
+    assert!(!set.dropped.contains(&A));
+    assert_eq!(health.cooling_until(A, now), Some(now + wait));
+    assert_eq!(
+        health.health(A),
+        crate::health::Health::Cooling {
+            until: now + wait,
+            streak: 0
+        }
+    );
+    assert!(
+        set.next_to_start(now + wait, U256::ZERO, &HashSet::new())
+            .is_some_and(|h| h.provider == A),
+        "the held source starts again once its hold ends"
+    );
+}
+
+/// In a covered-only set no holder pulls through, so a partial holder can
+/// serve none of the work its coverage leaves out. Once only such work is
+/// left and a discovery found no other source, the fetch ends
+/// `NoSourceHasBlob` rather than waiting for a pull-through bar to lapse.
+#[test]
+fn a_covered_only_set_ends_when_no_holder_covers_the_rest() -> anyhow::Result<()> {
+    let p = provider(vec![]);
+    let mut set =
+        SourceSet::new(&p, [0; 32], Arc::default(), vec![partial(A, 10.0, &[0])]).covered_only();
+    let now = Instant::now();
+    assert!(
+        set.exhausted(U256::ZERO, true).is_none(),
+        "the fetch looks for other sources first"
+    );
+    set.discovery_done(Ok(Vec::new()), now, U256::ZERO);
+    let err = set
+        .exhausted(U256::ZERO, true)
+        .ok_or_else(|| anyhow::anyhow!("no holder covers the work left"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::NoSourceHasBlob>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
 }
 
 fn candidate() -> anyhow::Result<StreamCandidate<ScriptedSource>> {
@@ -104,7 +263,7 @@ fn holders_arrived_updates_a_known_holder_in_place() {
     let mut set = SourceSet::new(&provider, [0; 32], Arc::default(), vec![holder(A, 10.0)]);
     set.holders_arrived(vec![holder(A, 4.0)]);
     assert_eq!(set.holders().len(), 1);
-    assert_eq!(set.holder(A).map(|h| h.rtt_ms), Some(4.0));
+    assert_eq!(set.holder(A).map(|h| h.rank), Some(4.0));
 }
 
 /// Two lanes on one provider would run two concurrent voucher streams on

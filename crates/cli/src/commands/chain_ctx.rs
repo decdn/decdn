@@ -308,11 +308,11 @@ impl<P: Provider + Clone> OperatorSession<P> {
     }
 }
 
-/// Set up an operator command (`register`, `deposit`, `declare`, `deregister`,
-/// `update-multiaddrs`, `update-region`): load the config (`--config`, else
-/// `global_config`, else the default path) with [`load_config`], resolve the
-/// chain coordinates, run `prepare`, then unlock the operator keystore and
-/// build its provider.
+/// Set up an operator command (`register`, `declare`, `deposit fund`,
+/// `deposit withdraw`, `deregister`, `update-multiaddrs`, `update-region`):
+/// load the config (`--config`, else `global_config`, else the default path)
+/// with [`load_config`], resolve the chain coordinates, run `prepare`, then
+/// unlock the operator keystore and build its provider.
 ///
 /// `prepare` holds the command's local checks, so a bad argument fails before
 /// the keystore password prompt. Its value comes back beside the session.

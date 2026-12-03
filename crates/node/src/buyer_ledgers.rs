@@ -91,13 +91,13 @@ impl BuyerLedgers {
     /// [`LaneKey::pool_id`] matches `pool_id`, of that lane's committed voucher
     /// amount.
     ///
-    /// This is the whole-pool spend the node's ranged-drive loop gates on
-    /// (#1506). One buyer pool backs a voucher lane per provider, and the loop
-    /// assembles a blob across those providers as a sequence of lanes drawing on
-    /// the SAME deposit. Each lane's live ledger stays in the map for the whole
-    /// assembly (a new provider's lane never evicts another provider's), so
-    /// summing them here — including the run currently issuing vouchers, which
-    /// seeded its own live ledger via [`Self::get_or_seed`] — yields the exact
+    /// This is the whole-pool spend the node's miss pull gates on (#1506), as
+    /// its funder's `pool_spent`. One buyer pool backs a voucher lane per
+    /// provider, and every pull draws its lanes on the SAME deposit. Each lane's
+    /// live ledger stays in the map for the whole pull (a new provider's lane
+    /// never evicts another provider's), so summing them here — including the
+    /// lane currently issuing vouchers, which seeded its own live ledger via
+    /// [`Self::get_or_seed`] — yields the exact
     /// cumulative spend against the shared deposit. The live ledgers are the
     /// authoritative in-memory watermarks (a persisted row lags, written on
     /// redeem, not on issue), so a solvency gate reading this never under-counts

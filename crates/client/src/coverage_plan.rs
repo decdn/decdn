@@ -1,22 +1,11 @@
-//! Shared coverage-map primitive plus two objective-specific planners over
-//! it (#1506).
+//! Coverage-map helpers and the acquire loop's planner over them (#1506).
 //!
-//! Both consumers walk the same [`decdn_protocol::Coverage`] discovery
-//! bitmaps against a byte-range gap, but want opposite outcomes: the node's
-//! ranged-drive loop wants to CONCENTRATE on as few sources as possible (a
-//! source flip costs a fresh lane and a mid-stream serve pause), while the
-//! client's multi-source scheduler wants to SPREAD across every admitted
-//! source so all lanes run concurrently. [`plan_covered_runs`] and
-//! `spread_segments` are the two assigners: the node's sticky
-//! [`plan_covered_runs`] builds on the shared best-ranked lookup
-//! `covering_sources`, while `spread_segments` needs every covering
-//! source per block (not just the best-ranked one) and so runs its own
-//! per-block candidate scan.
+//! The planner walks the [`decdn_protocol::Coverage`] discovery bitmaps of
+//! the lanes against a byte-range gap and SPREADS it across every lane that
+//! covers it, so all lanes run concurrently (`spread_segments`).
 //!
-//! Value ranking (`rank`) is always the existing unified selection score
-//! (ADR 001: rate + RTT + reputation) — passed in as source indices, best
-//! first. Neither planner ranks cost or latency on its own; the node's
-//! margin is enforced by the ADR 041 gate, not here.
+//! The caller's ranking (`rank`) is passed in as source indices, best first;
+//! the planner breaks ties by it and ranks nothing on its own.
 
 use bao_tree::{ChunkNum, ChunkRanges};
 use decdn_protocol::{Coverage, discovery_block_bytes, num_blocks};
@@ -40,12 +29,12 @@ fn chunks_per_block() -> u64 {
 /// the caller uses to identify it (a position in its own candidate list —
 /// this module never dereferences `source_ix`, it only carries it through).
 #[derive(Debug, Clone)]
-pub struct SourceCoverage {
+pub(crate) struct SourceCoverage {
     /// The caller's opaque handle for this source — a position in its own
     /// candidate list. This module carries it through untouched.
-    pub source_ix: usize,
+    pub(crate) source_ix: usize,
     /// The discovery-block bitmap this source advertises.
-    pub coverage: Coverage,
+    pub(crate) coverage: Coverage,
 }
 
 /// One contiguous byte run assigned to one source. `offset`/`len` are CLAMPED to
@@ -56,15 +45,15 @@ pub struct SourceCoverage {
 /// `total_bytes`. A run whose block span was covered by the gap in full is exactly
 /// that block span; one covering a partial in-block slice is exactly that slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoveredRun {
+pub(crate) struct CoveredRun {
     /// First byte of the run, clamped to the gap∩request start.
-    pub offset: u64,
+    pub(crate) offset: u64,
     /// Length of the run in bytes, clamped so `offset + len` never exceeds the
     /// gap∩request end (nor `total_bytes` at the blob tail).
-    pub len: u64,
+    pub(crate) len: u64,
     /// The source assigned to serve this run — the `source_ix` of the
     /// [`SourceCoverage`] whose coverage spans it.
-    pub source_ix: usize,
+    pub(crate) source_ix: usize,
 }
 
 /// The byte-offset start of discovery block `block`.
@@ -225,94 +214,7 @@ pub(crate) fn covered_part(
     chunks & &held
 }
 
-/// The best-`rank`ed source index whose coverage includes `block`, or `None`
-/// if no source in `rank` covers it.
-///
-/// `rank` lists source indices best-first (the existing unified selection
-/// score, ADR 001) — this never re-derives a ranking of its own.
-#[must_use]
-pub(crate) fn covering_sources(
-    block: u32,
-    sources: &[SourceCoverage],
-    rank: &[usize],
-) -> Option<usize> {
-    rank.iter().copied().find(|&ix| {
-        sources
-            .iter()
-            .any(|s| s.source_ix == ix && s.coverage.covers(block))
-    })
-}
-
-/// Node planner: concentrate on as few sources as possible, minimizing flips
-/// (#1506, ADR 001).
-///
-/// Walks the discovery blocks below `num_blocks(total_bytes)` that `gap`
-/// touches, in offset order, considering only blocks that intersect `gap`.
-/// For each such block, the
-/// CURRENT run's source is kept if it still covers this block — sticky, no
-/// flip — even when a higher-ranked source also covers it; only when the
-/// current source's coverage ends does `covering_sources` pick a
-/// replacement. Contiguous same-source blocks coalesce into one
-/// [`CoveredRun`]; a block no source covers breaks the run (if any) and its
-/// gap-intersecting chunks land in the returned `uncovered` set.
-///
-/// Every flip costs a fresh lane and a mid-stream serve pause on the node's
-/// ranged-drive loop, so stickiness here is load-bearing, not cosmetic.
-#[must_use]
-pub fn plan_covered_runs(
-    gap: &ChunkRanges,
-    total_bytes: u64,
-    sources: &[SourceCoverage],
-    rank: &[usize],
-) -> (Vec<CoveredRun>, ChunkRanges) {
-    let mut runs = Vec::new();
-    let mut uncovered = ChunkRanges::empty();
-    // Active run: (source_ix, first_block, last_block_so_far).
-    let mut current: Option<(usize, u32, u32)> = None;
-
-    for block in touched_blocks(gap, num_blocks(total_bytes)) {
-        let chunks = block_chunks(block);
-        if !gap.intersects(&chunks) {
-            continue;
-        }
-
-        let sticky = current.and_then(|(src, _, last)| {
-            (last.checked_add(1) == Some(block)
-                && sources
-                    .iter()
-                    .any(|s| s.source_ix == src && s.coverage.covers(block)))
-            .then_some(src)
-        });
-        let chosen = sticky.or_else(|| covering_sources(block, sources, rank));
-
-        if let Some(src) = chosen {
-            current = match current {
-                Some((cur_src, start, last))
-                    if cur_src == src && last.checked_add(1) == Some(block) =>
-                {
-                    Some((cur_src, start, block))
-                }
-                Some((cur_src, start, last)) => {
-                    runs.push(run_from(cur_src, start, last, total_bytes, gap));
-                    Some((src, block, block))
-                }
-                None => Some((src, block, block)),
-            };
-        } else {
-            if let Some((cur_src, start, last)) = current.take() {
-                runs.push(run_from(cur_src, start, last, total_bytes, gap));
-            }
-            uncovered |= &chunks & gap;
-        }
-    }
-    if let Some((cur_src, start, last)) = current.take() {
-        runs.push(run_from(cur_src, start, last, total_bytes, gap));
-    }
-
-    (runs, uncovered)
-}
-
-/// Client planner: spread across every covering source so all lanes run
+/// The planner: spread across every covering source so all lanes run
 /// concurrently, in CONTIGUOUS runs so a large gap plans about one run per source
 /// rather than one per block (#1506).
 ///
@@ -326,8 +228,8 @@ pub fn plan_covered_runs(
 /// holds the fewest assigned blocks (spreading the load), tied-broken by `rank`.
 /// A block only one source covers always lands on that source, whatever its share.
 /// A block no source covers contributes its gap-intersecting chunks to
-/// `uncovered`. Runs are then clamped to the gap exactly as [`plan_covered_runs`]
-/// does.
+/// `uncovered`. Each run is clamped to the bytes the gap misses inside its
+/// block span.
 ///
 /// The share cap is what turns the old block-by-block round-robin — which
 /// fragmented a whole-blob fan-out across N full holders into one single-block

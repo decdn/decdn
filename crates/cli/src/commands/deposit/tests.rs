@@ -92,6 +92,8 @@ fn fund_plan(epochs: Option<u64>) -> FundPlan {
             rate: U256::from(1u64),
             effective_mbps: U256::from(100u64),
             deposit: U256::from(400u64),
+            since: 0,
+            registered: true,
         },
     }
 }
@@ -115,6 +117,7 @@ fn fund_report_lists_every_key() {
         "effective_mbps=100",
         "deposit_before_base=400",
         "deposit_after_base=3000",
+        "participating_since=0",
         "approve_tx=skipped",
         "fund_tx=skipped",
         "submitted=false dry_run=true",
@@ -144,6 +147,7 @@ fn fund_json_carries_hashes_and_base_unit_strings() {
     let outcome = FundOutcome {
         approve: Some(B256::repeat_byte(0xa1)),
         fund: Some(B256::repeat_byte(0xb2)),
+        since_after: Some(12),
     };
     let v: serde_json::Value =
         serde_json::from_str(&render_fund(&fund_plan(Some(26)), true, &outcome, false)).unwrap();
@@ -154,6 +158,10 @@ fn fund_json_carries_hashes_and_base_unit_strings() {
     assert_eq!(v["deposit_after_base"], "3000");
     assert_eq!(v["effective_mbps"], "100");
     assert_eq!(v["epochs"], 26);
+    assert_eq!(
+        v["participating_since"], 12,
+        "the run read back after the send"
+    );
     assert_eq!(v["approve_tx"], format!("{:#x}", B256::repeat_byte(0xa1)));
     assert_eq!(v["fund_tx"], format!("{:#x}", B256::repeat_byte(0xb2)));
 }
@@ -164,7 +172,7 @@ fn fund_json_carries_hashes_and_base_unit_strings() {
 fn partial_fund_outcome_reports_the_approve() {
     let outcome = FundOutcome {
         approve: Some(B256::repeat_byte(0xa1)),
-        fund: None,
+        ..FundOutcome::default()
     };
     let s = render_fund(&fund_plan(Some(26)), false, &outcome, false);
     assert!(s.contains("submitted=true dry_run=false"), "{s}");
@@ -178,6 +186,7 @@ fn fund_resume_hint_names_the_latest_step() {
     let both = fund_resume_hint(&FundOutcome {
         approve: Some(approve),
         fund: Some(fund),
+        since_after: None,
     });
     assert!(both.contains(&format!("{fund:#x}")), "{both}");
     assert!(!both.contains(&format!("{approve:#x}")), "{both}");
@@ -186,7 +195,7 @@ fn fund_resume_hint_names_the_latest_step() {
 
     let only_approve = fund_resume_hint(&FundOutcome {
         approve: Some(approve),
-        fund: None,
+        ..FundOutcome::default()
     });
     assert!(
         only_approve.contains(&format!("{approve:#x}")),
@@ -212,8 +221,9 @@ fn addr(b: u8) -> Address {
 #[test]
 fn withdraw_all_takes_the_projected_deposit_and_sends_max() {
     let p = WithdrawPlan::new(addr(1), addr(2), addr(1), U256::from(900u64), None).unwrap();
-    assert!(p.all);
-    assert_eq!(p.amount, U256::from(900u64));
+    assert!(p.all());
+    assert_eq!(p.request, WithdrawAmount::All);
+    assert_eq!(p.amount(), U256::from(900u64));
     assert_eq!(p.call_amount(), U256::MAX);
     assert_eq!(p.deposit_after(), U256::ZERO);
 }
@@ -228,7 +238,9 @@ fn withdraw_exact_sends_the_amount() {
         Some(U256::from(300u64)),
     )
     .unwrap();
-    assert!(!p.all);
+    assert!(!p.all());
+    assert_eq!(p.request, WithdrawAmount::Exact(U256::from(300u64)));
+    assert_eq!(p.amount(), U256::from(300u64));
     assert_eq!(p.call_amount(), U256::from(300u64));
     assert_eq!(p.deposit_after(), U256::from(600u64));
 }
@@ -279,8 +291,10 @@ fn withdraw_report_lists_every_key() {
     assert_eq!(v["submitted"], false);
 }
 
+/// A live run includes one that joins from the next epoch: a withdrawal
+/// right after onboarding can lapse it before it starts.
 #[test]
-fn lapse_note_only_for_a_participant_left_short_of_one_epoch() {
+fn lapse_note_only_for_a_live_run_left_short_of_one_epoch() {
     let p = WithdrawPlan::new(
         addr(1),
         addr(2),
@@ -289,11 +303,87 @@ fn lapse_note_only_for_a_participant_left_short_of_one_epoch() {
         Some(U256::from(950u64)),
     )
     .unwrap();
-    // One epoch burns 100 × 1 = 100; 50 is left.
-    let note = lapse_note(&p, true, U256::from(100u64), U256::from(1u64)).unwrap();
-    assert!(note.contains("stops participating"), "{note}");
-    assert!(lapse_note(&p, false, U256::from(100u64), U256::from(1u64)).is_none());
-    assert!(lapse_note(&p, true, U256::from(10u64), U256::from(1u64)).is_none());
+    // One epoch burns 100; 50 is left.
+    let note = lapse_note(&p, true, U256::from(100u64)).unwrap();
+    assert!(note.contains("lapses at the next epoch"), "{note}");
+    assert!(lapse_note(&p, false, U256::from(100u64)).is_none());
+    assert!(lapse_note(&p, true, U256::from(10u64)).is_none());
+}
+
+#[test]
+fn the_live_rate_is_k_times_supply_over_one_token() {
+    let wad = U256::from(10u64).pow(U256::from(18u64));
+    // k = 2e-9 (2e9 wad-scaled) over a 1e27 supply: 2e18 base units per Mbps.
+    let k = U256::from(2_000_000_000u64);
+    let supply = U256::from(1_000_000_000u64) * wad;
+    assert_eq!(live_rate(k, supply), Some(U256::from(2u64) * wad));
+    // Rounds down, as `Math.mulDiv` does.
+    assert_eq!(
+        live_rate(U256::from(1u64), wad - U256::from(1u64)),
+        Some(U256::ZERO)
+    );
+    assert_eq!(live_rate(U256::MAX, U256::from(2u64)), None);
+}
+
+#[test]
+fn fund_amount_from_flags_defaults_and_conflicts() {
+    assert_eq!(
+        FundAmount::from_flags(None, None).unwrap(),
+        FundAmount::Epochs(cli::DEFAULT_DEPOSIT_EPOCHS)
+    );
+    assert_eq!(
+        FundAmount::from_flags(None, NonZeroU64::new(3)).unwrap(),
+        FundAmount::Epochs(3)
+    );
+    assert_eq!(
+        FundAmount::from_flags(Some("1.5"), None).unwrap(),
+        FundAmount::Exact(U256::from(1_500_000_000_000_000_000u64))
+    );
+    assert!(FundAmount::from_flags(Some("0"), None).is_err());
+    assert!(FundAmount::from_flags(Some("1"), NonZeroU64::new(2)).is_err());
+}
+
+#[test]
+fn an_unregistered_for_target_is_named() {
+    let mut p = fund_plan(None);
+    p.state.registered = false;
+    let note = unregistered_target_note(&p).unwrap();
+    assert!(note.contains(&format!("{:#x}", addr(1))), "{note}");
+    assert!(note.contains("--for"), "{note}");
+    // Funding one's own address, or a registered operator, needs no note.
+    p.payer = p.operator;
+    assert!(unregistered_target_note(&p).is_none());
+    assert!(unregistered_target_note(&fund_plan(None)).is_none());
+}
+
+#[test]
+fn a_registered_operator_left_without_a_run_is_told() {
+    let p = fund_plan(None);
+    let no_run = FundOutcome {
+        fund: Some(B256::repeat_byte(0xb2)),
+        since_after: Some(0),
+        ..FundOutcome::default()
+    };
+    let note = no_join_note(&p, &no_run).unwrap();
+    assert!(note.contains("does not participate"), "{note}");
+    assert!(
+        note.contains("100 base units"),
+        "names one epoch's burn: {note}"
+    );
+    let joined = FundOutcome {
+        since_after: Some(7),
+        ..no_run
+    };
+    assert!(no_join_note(&p, &joined).is_none());
+    // An unread outcome, or an unregistered operator, says nothing.
+    let unread = FundOutcome {
+        since_after: None,
+        ..no_run
+    };
+    assert!(no_join_note(&p, &unread).is_none());
+    let mut origin = fund_plan(None);
+    origin.state.registered = false;
+    assert!(no_join_note(&origin, &no_run).is_none());
 }
 
 /// A registered operator with no run, 100 Mbps at 1 TOKEN per Mbps, on a

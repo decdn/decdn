@@ -282,6 +282,56 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     // FeeRouter (3 setters)
     // =================================================================
 
+    // -----------------------------------------------------------------
+    // Vote weight against the real OperatorRegistry
+    // -----------------------------------------------------------------
+
+    /// @notice A lapse ends the run, so the operator's vote weight drops to 0
+    ///         although its window still holds credited bytes.
+    function test_votes_lapseZeroesWeight() public {
+        uint48 snap = gov.clock() - 1;
+        assertGt(gov.getVotes(voter2, snap), 0);
+        assertGt(router.bytesInWindow(voter2, uint64(block.timestamp / EPOCH) - 1, WINDOW_EPOCHS), 0);
+
+        // The current epoch is paid; nothing is left for the next one.
+        vm.prank(voter2);
+        operatorRegistry.withdraw(type(uint256).max, voter2);
+        vm.warp(block.timestamp + EPOCH);
+
+        assertEq(operatorRegistry.participatingSince(voter2), 0);
+        assertEq(gov.getVotes(voter2, gov.clock() - 1), 0, "a lapsed operator has no vote weight");
+        assertGt(gov.getVotes(voter1, gov.clock() - 1), 0, "other operators keep theirs");
+    }
+
+    /// @notice `migrate` restarts tenure at the current epoch. The old address
+    ///         loses its vote weight, and the new one builds weight only from
+    ///         bytes credited to it, ramped from the migration epoch.
+    function test_votes_migrateRestartsTenure() public {
+        uint256 newPk = 0xBEEF;
+        address moved = vm.addr(newPk);
+        uint64 epoch = uint64(block.timestamp / EPOCH);
+        uint256 before = gov.getVotes(voter1, gov.clock() - 1);
+        assertGt(before, 0);
+
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(newPk, operatorRegistry.migrationDigest(voter1, moved));
+        vm.prank(voter1);
+        operatorRegistry.migrate(moved, abi.encodePacked(r, s, v));
+
+        assertEq(operatorRegistry.participatingSince(moved), epoch, "tenure restarts at the current epoch");
+        assertEq(gov.getVotes(voter1, gov.clock() - 1), 0, "the old address has no vote weight");
+        assertEq(gov.getVotes(moved, gov.clock() - 1), 0, "the window's bytes stay with the old address");
+
+        for (uint256 i = 0; i < 3; i++) {
+            router.deposit(moved, 1_000_000, 1e6);
+            router.deposit(voter2, 1_000_000, 1e6);
+            vm.warp(block.timestamp + EPOCH);
+        }
+        uint256 movedVotes = gov.getVotes(moved, gov.clock() - 1);
+        assertGt(movedVotes, 0, "bytes credited after the move count");
+        assertLt(movedVotes, 3_000_000, "the ramp restarts: three epochs of tenure are far from full weight");
+        assertLt(movedVotes, gov.getVotes(voter2, gov.clock() - 1));
+    }
+
     function test_lifecycle_FeeRouter_setDeliveryFloor_happy() public {
         uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setDeliveryFloor, (uint256(250))));
         assertFalse(gov.isSensitive(id));

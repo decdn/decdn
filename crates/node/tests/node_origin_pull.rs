@@ -4883,7 +4883,7 @@ async fn node_origin_a_wedged_provider_is_skipped_for_other_hashes() -> Result<(
 /// assertion against `classify_pull_failure`'s ladder alone would pass with the bug restored,
 /// because the classifier was never the thing that was broken. The counter that proves the
 /// remedy ran is `node_pull_pool_wedged_total` — reachable only if the code survived the
-/// receive loop AND `pull_verdict` unwrapped it back out of the refusal.
+/// receive loop AND the client's verdict unwrapped it back out of the refusal.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // multi-node fixture setup, like its siblings above
 async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remedy() -> Result<()> {
@@ -4952,7 +4952,7 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
     );
 
     // The remedy ran: this is reachable only if the receive loop kept the wire code AND
-    // `pull_verdict` routed it to `voucher_verdict` rather than leaving it a bare refusal.
+    // the client's verdict judged it by its voucher reason rather than as a bare refusal.
     // With the bug, it is `node_pull_refused_total` that ticks and this stays 0 — the
     // lane is left in the store to be handed back on every subsequent miss.
     assert_counter(&b_metrics, "node_pull_pool_wedged_total", 1)?;
@@ -8320,16 +8320,12 @@ async fn window_pull_through_resumed_offset_is_served_by_the_fused_path() -> Res
 /// own, so this exercises `NodeRangedStore::missing_ranges`'s clamp on the actual
 /// pull-leg gap computation, not just the pre-flight bounds gate.
 ///
-/// The drained, byte-exact delivery alone does not pin the clamp: `assemble`'s
-/// `plan_over` step independently clips demand against `total_bytes`, so a
-/// `missing_ranges` that never shrinks toward empty (an unclamped one) can let
-/// ONE run complete before the no-progress guard on round two ends the
-/// assembly `Unavailable(NoProgress)`, which the leaf sees as a mid-stream
-/// fault, not necessarily as a wrong answer the byte comparison
-/// above would catch on its own. The relay's own outbound metrics are the load-
-/// bearing assertion: with the clamp, B's upstream pull leg ends Complete and B
-/// counts one completed (not failed) outbound stream; without it, round two
-/// fails no-progress and `streams_failed_total{direction="outbound"}` is 1.
+/// The drained, byte-exact delivery alone does not pin the clamp: the miss
+/// pull plans against `total_bytes` on its own, so the leaf can see the right
+/// bytes even when the clamp is wrong. The relay's own outbound metrics are
+/// the load-bearing assertion: with the clamp, B's miss pull ends complete and
+/// B counts one completed (not failed) outbound stream, and
+/// `streams_failed_total{direction="outbound"}` stays 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn window_pull_through_end_past_the_blob_is_served_by_the_fused_path_clamped() -> Result<()> {
     let payload = vec![0x7Eu8; PAYLOAD_LEN];
@@ -14169,21 +14165,20 @@ async fn attack_b_dud_flood_is_bounded_and_vindication_works() -> Result<()> {
 }
 
 // ===========================================================================
-// #1506 — two-holder ranged assembly over the REAL paid path (`PeerRunSink`).
+// #1506 — two-holder assembly over the REAL paid path (`run_pull_leg`).
 //
-// Every other multi-holder test in the tree drives `node_origin::ranged_pull`'s
-// pure loop through the `FakeSink` (which scripts run outcomes and never opens a
-// lane). This one drives the PAID half: node S serve-misses a blob held only as
-// A:{block 0} + B:{block 1}, so `run_pull_leg`'s `PeerRunSink` opens a real
-// buyer lane to EACH holder in turn — voucher payment, settle/watermark
-// hand-off, and cross-run shared-pool solvency — the surface where shared-pool
-// accounting, per-run range clamping, and run cancel can go wrong (#1506). The blob is
+// The acquire loop's own multi-holder tests script their sources and never open
+// a paid lane. This one drives the PAID path: node S serve-misses a blob held only
+// as A:{block 0} + B:{block 1}, so `run_pull_leg` opens a real buyer lane to EACH
+// holder — voucher payment, settle/watermark hand-off, and shared-pool solvency
+// across lanes — the surface where shared-pool accounting, per-lane range
+// clamping, and cancel can go wrong (#1506). The blob is
 // two DISCOVERY-block-sized slices; the block size is overridden to 16 KiB
 // (`override_discovery_block_bytes_for_test`) so "two blocks" is a 32 KiB blob,
 // not the 128 MiB a real two-block blob would need — the whole point of the
 // test-support seam. Both holders hold the whole (tiny) blob but ADVERTISE
-// partial coverage, so the planner concentrates each block onto its sole coverer
-// and the two lanes run sequentially on one shared pool.
+// partial coverage, so the covered-only pull asks each holder only for its
+// block, one lane at a time on one shared pool.
 // ===========================================================================
 
 /// Two providers for `NodeOrigin`'s discovery: `(dht, operator)` for each of A
@@ -15300,15 +15295,25 @@ async fn a_negative_cached_only_candidate_is_skipped_once_per_walk() -> Result<(
             "S must refuse before committing: {err:#}"
         );
     }
-    let lines: Vec<_> = spans
-        .events(
-            "serve-miss: refusing the request",
-            "hash",
-            &hash.to_string(),
-        )
-        .into_iter()
-        .filter(|l| l.get("path").map(String::as_str) == Some("pull_leg_miss"))
-        .collect();
+    // S logs each refusal after it has sent it, so the second line can land just
+    // after the leaf reads its refusal: wait for it.
+    let refusal_lines = || {
+        spans
+            .events(
+                "serve-miss: refusing the request",
+                "hash",
+                &hash.to_string(),
+            )
+            .into_iter()
+            .filter(|l| l.get("path").map(String::as_str) == Some("pull_leg_miss"))
+            .collect::<Vec<_>>()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut lines = refusal_lines();
+    while lines.len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        lines = refusal_lines();
+    }
     let [first, second] = lines.as_slice() else {
         anyhow::bail!("expected two pull_leg_miss refusal lines, got {lines:?}");
     };
@@ -15689,12 +15694,12 @@ async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Res
 /// leaf stream on the hash completes; none ends short after payment.
 ///
 /// Holder A covers block 0 only and holder B block 1 only, so B is the sole
-/// coverer of its run. B refuses its first TWO `cdn/client/v1` streams. The
+/// coverer of block 1. B refuses its first TWO `cdn/client/v1` streams. The
 /// live-open ranking decides whether S's handshake goes to A or to B, so B's
-/// first stream is either its run or the handshake; with two refusals, B's
-/// run is refused at least once on either order. Dropping B on that refusal
-/// would end the assembly `Unavailable` with block 1 unfetched, and suppressing
-/// B would take it out of every other stream's candidate walk on the hash.
+/// first stream is either its lane or the handshake; with two refusals, B's
+/// lane is refused at least once on either order. Dropping B on that refusal
+/// would end the miss pull with block 1 unfetched, and suppressing B would
+/// take it out of every other stream's candidate walk on the hash.
 #[allow(clippy::too_many_lines)]
 async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
     let block: u64 = 16 * 1024;
@@ -15841,6 +15846,116 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
     for leaf_ep in leaf_eps {
         leaf_ep.close().await;
     }
+    Ok(())
+}
+
+/// #2178: the sole coverer of block 1 refuses every stream for backpressure.
+/// The pull waits on it through the whole wait budget, then drops it: the
+/// leaf's stream ends short, the exhaustion is metered once, and the holder is
+/// suppressed for the hash so the next miss does not wait on it again. The
+/// budget bounds the pull well under the outer pull deadline. The other
+/// holder covers only block 0, so once the sole coverer leaves, the pull ends
+/// rather than wait on a holder that covers none of the work left.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
+    let block: u64 = 16 * 1024;
+    let _block_guard = decdn_protocol::override_discovery_block_bytes_for_test(block);
+    anyhow::ensure!(
+        decdn_protocol::discovery_block_bytes() == block,
+        "override did not take"
+    );
+    let payload_len = usize::try_from(2 * block).unwrap_or(usize::MAX);
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| u8::try_from(i % 251).unwrap_or(0))
+        .collect();
+    let hash = support::register_payload(&payload);
+
+    let ab_pool_id = B256::repeat_byte(0xA2);
+    let s_buyer = Arc::new(PrivateKeySigner::random());
+    let (a_id, a_addr, a_eth, ep_a, task_a, _store_a) = spawn_partial_holder(
+        &payload,
+        ab_pool_id,
+        s_buyer.address(),
+        Coverage::from_block_indices(2, [0].into_iter()),
+        0,
+    )
+    .await?;
+    let (b_id, b_addr, b_eth, ep_b, task_b, _store_b) = spawn_partial_holder(
+        &payload,
+        ab_pool_id,
+        s_buyer.address(),
+        Coverage::from_block_indices(2, [1].into_iter()),
+        usize::MAX,
+    )
+    .await?;
+    let (providers, addr_map) = two_providers(
+        DhtNodeId::from_bytes(*a_id.as_bytes()),
+        a_eth,
+        DhtNodeId::from_bytes(*b_id.as_bytes()),
+        b_eth,
+    );
+    let leaf_eth = Arc::new(PrivateKeySigner::random());
+    let leaf_pool = B256::repeat_byte(0x2F);
+    let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, s_metrics, origin_s) =
+        build_serving_node(
+            ab_pool_id,
+            &s_buyer,
+            FixtureDiscovery::directory_only(providers, U256::ZERO),
+            CandidateCache::new(),
+            addr_map,
+            &[(a_id, a_addr), (b_id, b_addr)],
+            &[(leaf_pool, leaf_eth.address())],
+            U256::from(DEPOSIT_MICRO_USDC),
+        )
+        .await?;
+    let task_s = spawn_server(ep_s.clone(), handler_s);
+
+    let leaf_sk = fresh_key();
+    let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
+    let (leaf_ep, _) = local_endpoint(leaf_sk, vec![]).await?;
+    let started = std::time::Instant::now();
+    let pulled = leaf_paced_pull(
+        &leaf_ep,
+        s_target,
+        leaf_node_id,
+        &leaf_eth,
+        s_operator,
+        leaf_pool,
+        hash,
+        RATE,
+        None,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    // Block 1 has no source left, so S ends the stream short with a
+    // mid-stream refusal after the block 0 it holds.
+    let Err(err) = pulled else {
+        anyhow::bail!("block 1 has no source that serves it, so the stream must end short");
+    };
+    anyhow::ensure!(
+        format!("{err:#}").contains("leaf saw stream error: Declined"),
+        "S must end the stream with a mid-stream refusal: {err:#}"
+    );
+    anyhow::ensure!(
+        counter_value(&s_metrics, "node_pull_backpressure_backoffs_total")? >= 6,
+        "the pull must wait out the whole budget before it drops the holder"
+    );
+    anyhow::ensure!(
+        counter_value(&s_metrics, "node_pull_backpressure_exhausted_total")? == 1,
+        "the exhausted budget is metered once"
+    );
+    anyhow::ensure!(
+        origin_s.is_suppressed(b_id, hash),
+        "a holder that outlasts the budget is suppressed for the hash"
+    );
+    anyhow::ensure!(
+        elapsed < std::time::Duration::from_secs(90),
+        "the wait budget bounds the pull, took {elapsed:?}"
+    );
+
+    shutdown([task_s, task_a, task_b], [&ep_s, &ep_a, &ep_b]).await?;
+    leaf_ep.close().await;
     Ok(())
 }
 

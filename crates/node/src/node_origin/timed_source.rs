@@ -27,21 +27,14 @@ use decdn_client::{BlobSource, UpstreamPullHeader, VoucherProgress};
 use crate::attestations::Attestations;
 use crate::metrics::Metrics;
 
-/// An upstream served a leg with no valid origin attestation, and this node
-/// holds no live one of its own for the hash (ADR 005 § Serving rule). It
-/// states what this node reads from its seat set, not whether the peer is
-/// reachable, so `pull_verdict` rules it a transient refusal: the pair is
-/// suppressed briefly and the peer's reputation is not scored.
-#[derive(Debug)]
-pub(crate) struct UpstreamUnattested;
-
-impl std::fmt::Display for UpstreamUnattested {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("upstream served without a valid origin attestation")
-    }
-}
-
-impl std::error::Error for UpstreamUnattested {}
+/// The refusal of a leg an upstream served with no valid origin attestation,
+/// while this node holds no live one of its own for the hash (ADR 005 § Serving
+/// rule). It states what this node reads from its seat set, not whether the peer
+/// is reachable, so it is this node's policy refusing the offer
+/// ([`decdn_client::Cause::OfferRefused`]): the pair is suppressed briefly and
+/// the peer's reputation is not scored.
+pub(crate) const UPSTREAM_UNATTESTED: decdn_client::OfferRefused =
+    decdn_client::OfferRefused("upstream served without a valid origin attestation");
 
 /// Drive `open` to its header and wrap its reader in a [`TimedReader`] whose
 /// clock starts before `open` is first polled.
@@ -70,6 +63,8 @@ pub(crate) struct TimedSource<S> {
     inner: S,
     metrics: Arc<Metrics>,
     attestations: Option<Arc<Attestations>>,
+    /// The span each open runs in, so the open's own spans nest under it.
+    span: tracing::Span,
 }
 
 impl<S> TimedSource<S> {
@@ -84,7 +79,15 @@ impl<S> TimedSource<S> {
             inner,
             metrics,
             attestations,
+            span: tracing::Span::none(),
         }
+    }
+
+    /// The same source, opening each leg inside `span`.
+    #[must_use]
+    pub(crate) fn in_span(mut self, span: tracing::Span) -> Self {
+        self.span = span;
+        self
     }
 }
 
@@ -96,16 +99,17 @@ impl<S: BlobSource> BlobSource for TimedSource<S> {
         hash: [u8; 32],
         range: AlignedRange,
     ) -> SourceFuture<'_, (UpstreamPullHeader, Self::Reader)> {
-        Box::pin(async move {
+        let open = async move {
             let opened =
                 timed_open(self.inner.open(hash, range), Arc::clone(&self.metrics)).await?;
             if let Some(attestations) = &self.attestations
                 && !attestations.keep_offered(hash, opened.0.origin_attestation.as_ref())
             {
-                return Err(UpstreamUnattested.into());
+                return Err(UPSTREAM_UNATTESTED.into());
             }
             Ok(opened)
-        })
+        };
+        Box::pin(tracing::Instrument::instrument(open, self.span.clone()))
     }
 
     fn finish(&self, reader: Self::Reader) -> SourceFuture<'_, VoucherProgress> {

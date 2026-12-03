@@ -141,8 +141,8 @@ async fn a_failed_step_is_a_local_fault() {
     assert!(format!("{err:#}").contains("chain rejected"), "{err:#}");
     assert!(err.downcast_ref::<LocalPullFault>().is_some());
     assert_eq!(
-        super::super::pull_verdict(&err),
-        super::super::PullVerdict::OurLocalFault
+        decdn_client::verdict(&err).cause,
+        decdn_client::Cause::OurFault
     );
 }
 

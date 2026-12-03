@@ -32,7 +32,7 @@
 //! `Coverage` and the proven size are exempt from that concern, not an
 //! exception to it: both ride the unsigned `StreamResponseExt`, outside the
 //! `operator_sig` set, so they carry no author. They ride the entry so a cache-hit candidate can still be
-//! range-planned (`plan_covered_runs`) against its coverage; without it a real
+//! range-planned against its coverage; without it a real
 //! partial holder would read as covering nothing on the hit path and be
 //! excluded from range assignment.
 //!

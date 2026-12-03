@@ -71,7 +71,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         // Registration and NodeId.
         assertFalse(registry.isRegistered(from));
         assertTrue(registry.isRegistered(to));
-        assertTrue(registry.migratedAway(from));
+        assertEq(registry.migratedTo(from), to);
         assertEq(registry.nodeIdToAddress(nodeId), to);
         assertEq(registry.addressToNodeId(to), nodeId);
         assertEq(registry.addressToNodeId(from), bytes32(0));
@@ -183,6 +183,10 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.prank(from);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, 1, 0));
         registry.withdraw(1, from);
+
+        vm.prank(from);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
+        registry.declareMbps(400);
     }
 
     function test_migrate_targetConstraints() public {
@@ -225,6 +229,19 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
     }
 
+    /// In the first epoch of a run, a declaration made earlier in that epoch
+    /// still applies only from the next epoch after a migration.
+    function test_migrate_firstRunEpochKeepsCapacityAfterDeclare() public {
+        _warpEpochs(1);
+        uint64 cur = _ep();
+        assertEq(registry.participatingSince(from), cur, "the run starts this epoch");
+        vm.prank(from);
+        registry.declareMbps(400);
+        _migrate();
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250, "the current epoch keeps its capacity");
+        assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
+    }
+
     /// A deposit someone funded to the target joins the moved deposit, so
     /// funding the target cannot block a migration.
     function test_migrate_targetDepositJoinsMovedDeposit() public {
@@ -235,7 +252,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(dep, 1000e18 + 7);
     }
 
-    function test_migrate_migratedAwayAddressIsNoTarget() public {
+    function test_migrate_migratedAddressIsNoTarget() public {
         _migrate();
         address next = _onboard("next", 0, 0);
         vm.prank(next);
