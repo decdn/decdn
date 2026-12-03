@@ -17,8 +17,7 @@ script = "script"
 test = "test"
 cache_path = "cache"
 # Testnet-only contracts live under `testnet/` (deliberately outside `src`)
-# and are pulled in transitively by `script/TestnetFaucet.s.sol` +
-# `test/TestnetFaucet.t.sol`. The on-disk separation pairs with the CI
+# and are pulled in by the tests and `dev-deploy.sh`. The on-disk separation pairs with the CI
 # grep gate (`.github/workflows/ci.yml` → `solidity build+test` job) to
 # enforce that `testnet/` references never leak into the production
 # deploy surface.

@@ -6,7 +6,6 @@
 //! a remote node.
 
 pub(crate) mod activity;
-pub mod bond;
 pub mod bundle_pull;
 pub(crate) mod buyer_store;
 pub(crate) mod capability_pool;
@@ -14,6 +13,8 @@ pub mod chain_ctx;
 pub(crate) mod civil_time;
 pub mod config;
 pub mod dashboard;
+pub mod declare;
+pub mod deposit;
 pub mod deregister;
 pub mod doctor;
 pub mod fetch;
@@ -29,10 +30,10 @@ pub mod node_top;
 pub mod origin;
 pub mod pool;
 pub(crate) mod pool_select;
+pub(crate) mod price;
 pub mod probe;
 pub mod publish;
 pub mod pull_progress;
-pub mod quote;
 pub mod receipt;
 pub mod register;
 pub mod rotate_key;
@@ -42,7 +43,6 @@ pub mod sponsor;
 pub mod sweep;
 pub(crate) mod tab_progress;
 pub mod terms;
-pub mod unbond;
 pub mod update_multiaddrs;
 pub mod update_region;
 pub mod whoami;

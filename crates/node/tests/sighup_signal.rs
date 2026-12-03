@@ -339,7 +339,7 @@ async fn sighup_applies_security_changes() {
     let limiter = Arc::new(ConnectionLimiter::new(&initial.security, metrics));
     state.attach_limiter(Some(Arc::clone(&limiter)));
 
-    // Tighten the global cap to 1.
+    // Tighten the dispatch cap to 1.
     write_config(&path, "[security]\nmax_concurrent_handlers = 1\n");
 
     let loop_state = Arc::clone(&state);
@@ -356,7 +356,7 @@ async fn sighup_applies_security_changes() {
         .expect("reload loop task panicked")
         .expect("reload loop returned Err");
 
-    // Live limiter now has a global cap of 1: the first acquire succeeds and
+    // Live limiter now has a dispatch cap of 1: the first acquire succeeds and
     // a second concurrent one rejects.
     let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
     let _p1 = limiter

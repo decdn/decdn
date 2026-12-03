@@ -5,7 +5,7 @@
 //! Drives the real `decdn` binary so the `main()` sanitizer boundary
 //! (`crates/cli/src/main.rs`, [`decdn_common::redact::sanitize_err_chain`]) is
 //! exercised end-to-end: `setup --dry-run` on a clean slate falls into
-//! `dry_run_without_keys`, whose first chain read (`minCapacityMbps`) fails
+//! `dry_run_without_keys`, whose first chain read (`minDeclaredMbps`) fails
 //! against an unreachable endpoint. The underlying `alloy`/`reqwest` error
 //! carries the URL through the `anyhow` chain until `main` strips it.
 
@@ -87,7 +87,7 @@ fn setup_dry_run_does_not_leak_rpc_url_on_unreachable_endpoint() {
         "expected the sanitized `main()` error prefix.\nstderr: {stderr}"
     );
     assert!(
-        stderr.contains("minCapacityMbps") || stderr.contains("RPC"),
+        stderr.contains("minDeclaredMbps") || stderr.contains("RPC"),
         "sanitized error dropped the actionable context.\nstderr: {stderr}"
     );
 }

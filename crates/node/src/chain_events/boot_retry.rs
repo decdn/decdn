@@ -195,7 +195,7 @@ impl BootRetry {
 /// which an inconsistent RPC view of the pinned block can trip. A response
 /// that is not JSON-RPC at all (`DeserError`) is transient as well: a proxy
 /// under load can return one, and the budget bounds a URL that always does.
-fn is_permanent_boot_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_permanent_boot_error(err: &anyhow::Error) -> bool {
     err.chain()
         .find_map(|cause| {
             if cause.is::<BootFault>() {

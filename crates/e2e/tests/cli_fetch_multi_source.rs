@@ -16,7 +16,7 @@
 //! Two independently-bonded nodes ("holder A" and "holder B") are launched,
 //! each seeded with the SAME blob on its own origin (so they share a hash and
 //! are both admissible sources: each serves it from its origin). The client never pins `--node-id`, so `decdn get`
-//! auto-discovers both via the on-chain `CapacityBond` registry, opens the
+//! auto-discovers both via the on-chain `OperatorRegistry`, opens the
 //! blob on each with no voucher, and runs the acquire loop
 //! (`decdn_client::acquire`, through the `Downloader` face in
 //! `crates/cli/src/commands/fetch.rs`) with one lane per holder.

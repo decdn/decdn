@@ -9,14 +9,11 @@ import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { SunsettingPausable } from "../src/SunsettingPausable.sol";
-import { ICapacityBondCredit } from "../src/interfaces/ICapacityBondCredit.sol";
-import { MockCreditBond } from "./mocks/MockCreditBond.sol";
+import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
+import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
-/// @dev USDC stand-in with Circle-style address blocking, so a test can make
-///      the rebate transfer to an operator fail.
-contract BlockingUSDC is ERC20 {
-    mapping(address => bool) public blocked;
-
+/// @dev Six-decimal USDC stand-in.
+contract TestUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") {
         _mint(msg.sender, 1_000_000_000e6);
     }
@@ -24,26 +21,17 @@ contract BlockingUSDC is ERC20 {
     function decimals() public pure override returns (uint8) {
         return 6;
     }
-
-    function setBlocked(address account, bool isBlocked) external {
-        blocked[account] = isBlocked;
-    }
-
-    function _update(address from, address to, uint256 value) internal override {
-        require(!blocked[to], "blocked");
-        super._update(from, to, value);
-    }
 }
 
 contract FeeRouterTest is Test {
-    BlockingUSDC internal usdc;
-    MockCreditBond internal bond;
+    TestUSDC internal usdc;
+    MockOperatorRegistry internal opReg;
     FeeRouter internal router;
 
     address internal admin = address(0xA11CE);
     address internal adapter = address(0xCAFE);
     address internal operator = address(0xB0B);
-    address internal treasury = address(0xD7);
+    address internal recipient = address(0xD7);
 
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant MIB = 1_048_576;
@@ -59,15 +47,14 @@ contract FeeRouterTest is Test {
         uint256 credit,
         uint64 indexed epoch
     );
+    event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
 
     function setUp() public {
-        usdc = new BlockingUSDC();
-        bond = new MockCreditBond(EPOCH);
-        bond.set(operator, true, MBPS);
+        usdc = new TestUSDC();
+        opReg = new MockOperatorRegistry(EPOCH);
+        opReg.set(operator, true, MBPS);
 
-        // Launch split from ADR 016 § Tunable Economics example: 75% rebate,
-        // 25% treasury. Floor 1 (the launch value).
-        router = _deployRouter(bond, EPOCH, 7500, 1);
+        router = _deployRouter(opReg, EPOCH, 1);
 
         usdc.transfer(adapter, 1_000_000e6);
         vm.prank(adapter);
@@ -75,19 +62,15 @@ contract FeeRouterTest is Test {
         vm.warp(EPOCH + 1);
     }
 
-    function _deployRouter(ICapacityBondCredit bond_, uint64 epochLength_, uint256 rebateBps_, uint256 floor_)
-        internal
-        returns (FeeRouter)
-    {
+    function _deployRouter(IOperatorRegistry opReg_, uint64 epochLength_, uint256 floor_) internal returns (FeeRouter) {
         return new FeeRouter({
             usdc_: usdc,
-            capacityBond_: bond_,
-            treasury_: treasury,
+            operatorRegistry_: opReg_,
+            feeRecipient_: recipient,
             epochLength_: epochLength_,
             windowEpochs_: 13,
             deliveryFloor_: floor_,
-            admin: admin,
-            rebateBps_: rebateBps_
+            admin: admin
         });
     }
 
@@ -104,62 +87,90 @@ contract FeeRouterTest is Test {
     // Constructor guards
     // -----------------------------------------------------------------
 
+    function test_constructor_storesWiring() public view {
+        assertEq(address(router.usdc()), address(usdc));
+        assertEq(address(router.operatorRegistry()), address(opReg));
+        assertEq(router.feeRecipient(), recipient);
+        assertEq(router.epochLength(), EPOCH);
+        assertEq(router.windowEpochs(), 13);
+        assertEq(router.deliveryFloor(), 1);
+    }
+
     function test_constructor_revertsOnEpochLengthMismatch() public {
-        MockCreditBond mismatched = new MockCreditBond(EPOCH + 1 days);
+        MockOperatorRegistry mismatched = new MockOperatorRegistry(EPOCH + 1 days);
         vm.expectRevert(abi.encodeWithSelector(FeeRouter.EpochLengthMismatch.selector, EPOCH + 1 days, EPOCH));
-        _deployRouter(mismatched, EPOCH, 7500, 1);
+        _deployRouter(mismatched, EPOCH, 1);
     }
 
-    function test_constructor_revertsOnZeroEpochLengthEvenWhenBondAgrees() public {
-        MockCreditBond zeroBond = new MockCreditBond(0);
+    function test_constructor_revertsOnZeroEpochLengthEvenWhenRegistryAgrees() public {
+        MockOperatorRegistry zeroReg = new MockOperatorRegistry(0);
         vm.expectRevert(FeeRouter.ZeroEpochLength.selector);
-        _deployRouter(zeroBond, 0, 7500, 1);
-    }
-
-    function test_constructor_revertsOnRebateAboveCeiling() public {
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RebateAboveCeiling.selector, uint256(9901)));
-        _deployRouter(bond, EPOCH, 9901, 1);
+        _deployRouter(zeroReg, 0, 1);
     }
 
     function test_constructor_revertsOnFloorOutOfBounds() public {
         vm.expectRevert(abi.encodeWithSelector(FeeRouter.DeliveryFloorOutOfBounds.selector, uint256(0)));
-        _deployRouter(bond, EPOCH, 7500, 0);
+        _deployRouter(opReg, EPOCH, 0);
         vm.expectRevert(abi.encodeWithSelector(FeeRouter.DeliveryFloorOutOfBounds.selector, uint256(1001)));
-        _deployRouter(bond, EPOCH, 7500, 1001);
+        _deployRouter(opReg, EPOCH, 1001);
+    }
+
+    function test_constructor_revertsOnZeroAddresses() public {
+        vm.expectRevert(FeeRouter.ZeroAddress.selector);
+        new FeeRouter(usdc, opReg, address(0), EPOCH, 13, 1, admin);
+        vm.expectRevert(FeeRouter.ZeroAddress.selector);
+        new FeeRouter(usdc, IOperatorRegistry(address(0)), recipient, EPOCH, 13, 1, admin);
+        vm.expectRevert(FeeRouter.ZeroAddress.selector);
+        new FeeRouter(usdc, opReg, recipient, EPOCH, 13, 1, address(0));
     }
 
     // -----------------------------------------------------------------
-    // deposit: split
+    // deposit: payment
     // -----------------------------------------------------------------
 
-    function test_deposit_activeOperatorGetsRebate() public {
+    function test_deposit_wholeAmountLandsAtRecipient() public {
+        uint256 adapterBefore = usdc.balanceOf(adapter);
         _deposit(0, 1000e6);
-        assertEq(usdc.balanceOf(operator), 750e6, "rebate");
-        assertEq(usdc.balanceOf(treasury), 250e6, "treasury remainder");
+        assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
+        assertEq(usdc.balanceOf(operator), 0, "operator paid nothing");
         assertEq(usdc.balanceOf(address(router)), 0, "router holds nothing");
+        assertEq(adapterBefore - usdc.balanceOf(adapter), 1000e6, "adapter debited");
     }
 
-    function test_deposit_inactiveOperatorRebateGoesToTreasury() public {
-        bond.set(operator, false, MBPS);
+    function test_deposit_dustLandsAtRecipient() public {
+        _deposit(0, 1);
+        assertEq(usdc.balanceOf(recipient), 1);
+        assertEq(usdc.balanceOf(address(router)), 0);
+    }
+
+    function test_deposit_nonParticipatingOperatorPaysRecipientWithoutCredit() public {
+        opReg.set(operator, false, MBPS);
         _deposit(5_000_000, 1000e6);
-        assertEq(usdc.balanceOf(operator), 0, "no rebate");
-        assertEq(usdc.balanceOf(treasury), 1000e6, "whole deposit to treasury");
+        assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
         assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "no credit");
         assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
     }
 
-    function test_deposit_failedRebateFallsBackToTreasury() public {
-        usdc.setBlocked(operator, true);
-        _deposit(100, 1000e6);
-        assertEq(usdc.balanceOf(operator), 0, "blocked operator");
-        assertEq(usdc.balanceOf(treasury), 1000e6, "rebate fell back");
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 100, "credit still lands");
+    function test_deposit_unknownOperatorPaysRecipientWithoutCredit() public {
+        address stranger = address(0x5EED);
+        vm.prank(adapter);
+        router.deposit(stranger, 5_000_000, 10e6);
+        assertEq(usdc.balanceOf(recipient), 10e6);
+        assertEq(router.bytesPerEpoch(stranger, _epoch()), 0);
     }
 
-    function test_deposit_dustRoundsToTreasury() public {
-        _deposit(0, 1);
-        assertEq(usdc.balanceOf(operator), 0, "rebate rounds down");
-        assertEq(usdc.balanceOf(treasury), 1, "remainder");
+    function test_deposit_creditOnlyInParticipatingEpochs() public {
+        uint64 e = _epoch();
+        opReg.setParticipatingAt(operator, e, false);
+        opReg.setParticipatingAt(operator, e + 1, true);
+
+        _deposit(100, 1e6);
+        assertEq(router.bytesPerEpoch(operator, e), 0, "lapsed epoch credits nothing");
+
+        vm.warp(block.timestamp + EPOCH);
+        _deposit(100, 1e6);
+        assertEq(router.bytesPerEpoch(operator, e + 1), 100, "participating epoch credits");
+        assertEq(usdc.balanceOf(recipient), 2e6, "both deposits paid");
     }
 
     function test_deposit_isPermissionless() public {
@@ -170,6 +181,7 @@ contract FeeRouterTest is Test {
         router.deposit(operator, 7, 10e6);
         vm.stopPrank();
         assertEq(router.bytesPerEpoch(operator, _epoch()), 7);
+        assertEq(usdc.balanceOf(recipient), 10e6);
     }
 
     function test_deposit_revertsOnZeroOperatorOrAmount() public {
@@ -199,41 +211,41 @@ contract FeeRouterTest is Test {
         _deposit(42, 1000e6);
     }
 
+    function test_deposit_emitsZeroCreditWhenNotParticipating() public {
+        opReg.set(operator, false, MBPS);
+        vm.expectEmit(true, true, true, true, address(router));
+        emit Deposited(adapter, operator, 1000e6, 42, 0, _epoch());
+        _deposit(42, 1000e6);
+    }
+
     // -----------------------------------------------------------------
     // deposit: credit
     // -----------------------------------------------------------------
 
-    /// The treasury leg is 25% of the deposit; at floor 1 one treasury-leg
-    /// base unit buys one MiB of credit, so `bytes` binds here.
-    function test_deposit_creditIsBytesWhenTreasuryLegCoversThem() public {
+    /// At floor 1 one USDC base unit buys one MiB of credit, so `bytes` binds here.
+    function test_deposit_creditIsBytesWhenDepositCoversThem() public {
         _deposit(1_000_000, 1000e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 1_000_000);
         assertEq(router.totalBytesPerEpoch(_epoch()), 1_000_000);
     }
 
-    /// A 25-base-unit treasury leg at floor 1 backs 25 MiB, below the claimed bytes.
-    function test_deposit_creditIsCappedByTreasuryLeg() public {
-        _deposit(1000 * MIB, 100);
+    /// A 25-base-unit deposit at floor 1 backs 25 MiB, below the claimed bytes.
+    function test_deposit_creditIsCappedByDeposit() public {
+        _deposit(1000 * MIB, 25);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 25 * MIB);
-    }
-
-    /// The rebate does not back credit: at the rebate ceiling only the 1%
-    /// treasury leg does.
-    function test_deposit_maxRebateCreditsFromTheTreasuryLeg() public {
-        vm.prank(admin);
-        router.setSplit(9900);
-        _deposit(1000 * MIB, 100e6);
-        // A 1e6 treasury leg at floor 1 backs 1e6 MiB, above the claimed bytes.
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 1000 * MIB);
-        assertEq(usdc.balanceOf(operator), 99e6);
     }
 
     function test_deposit_floorPricesCredit() public {
         vm.prank(admin);
         router.setDeliveryFloor(1000);
-        // A 250e6 treasury leg at 1000 base units per MiB backs 250_000 MiB.
+        // 1000e6 base units at 1000 per MiB back 1_000_000 MiB.
         _deposit(type(uint64).max, 1000e6);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 250_000 * MIB > CLAMP ? CLAMP : 250_000 * MIB);
+        uint256 backed = 1_000_000 * MIB;
+        assertEq(router.bytesPerEpoch(operator, _epoch()), backed > CLAMP ? CLAMP : backed);
+
+        vm.warp(block.timestamp + EPOCH);
+        _deposit(type(uint64).max, 1000);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), MIB, "1000 base units back 1 MiB");
     }
 
     function test_deposit_capacityClampBindsOperatorAndTotal() public {
@@ -246,10 +258,27 @@ contract FeeRouterTest is Test {
     }
 
     function test_deposit_zeroDeclaredCapacityCreditsNothing() public {
-        bond.set(operator, true, 0);
+        opReg.set(operator, true, 0);
         _deposit(1000, 1000e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 0);
-        assertEq(usdc.balanceOf(operator), 750e6, "rebate still paid");
+        assertEq(usdc.balanceOf(recipient), 1000e6, "deposit still paid");
+    }
+
+    /// The clamp reads the capacity of the arrival epoch: a change the
+    /// registry records for another epoch leaves this epoch's clamp alone.
+    function test_deposit_clampReadsArrivalEpochCapacity() public {
+        uint64 e = _epoch();
+        opReg.setDeclaredMbpsAtEpoch(operator, e, 1);
+        opReg.setDeclaredMbpsAtEpoch(operator, e + 1, MBPS);
+        uint256 smallClamp = uint256(EPOCH) * 125_000;
+
+        _deposit(CLAMP, 1_000_000e6 / 10);
+        assertEq(router.bytesPerEpoch(operator, e), smallClamp, "clamped to the arrival-epoch capacity");
+
+        vm.warp(block.timestamp + EPOCH);
+        _deposit(CLAMP, 1_000_000e6 / 10);
+        assertEq(router.bytesPerEpoch(operator, e + 1), CLAMP, "next epoch clamps to its own capacity");
+        assertEq(router.bytesPerEpoch(operator, e), smallClamp, "earlier epoch untouched");
     }
 
     function test_deposit_stampsArrivalEpoch() public {
@@ -305,23 +334,31 @@ contract FeeRouterTest is Test {
     // Governance setters
     // -----------------------------------------------------------------
 
-    /// A rebate above 99% would leave no treasury leg to back weight, so a
-    /// quiet window could empty the electorate for good.
-    function test_setSplit_keepsATreasuryShare() public {
-        vm.startPrank(admin);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RebateAboveCeiling.selector, uint256(9901)));
-        router.setSplit(9901);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RebateAboveCeiling.selector, uint256(10_000)));
-        router.setSplit(10_000);
-        router.setSplit(9900);
-        vm.stopPrank();
-        assertEq(router.rebateBps(), 9900);
+    function test_setFeeRecipient_redirectsDeposits() public {
+        address next = address(0xFEE);
+        vm.expectEmit(true, true, false, false, address(router));
+        emit FeeRecipientUpdated(recipient, next);
+        vm.prank(admin);
+        router.setFeeRecipient(next);
+        assertEq(router.feeRecipient(), next);
+
+        _deposit(0, 5e6);
+        assertEq(usdc.balanceOf(next), 5e6, "new recipient paid");
+        assertEq(usdc.balanceOf(recipient), 0, "old recipient unpaid");
     }
 
-    function test_setTreasury_rejectsZero() public {
+    function test_setFeeRecipient_rejectsZero() public {
         vm.prank(admin);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        router.setTreasury(address(0));
+        router.setFeeRecipient(address(0));
+    }
+
+    /// The registry pointer is immutable: the router exposes no setter for it.
+    function test_operatorRegistry_hasNoSetter() public {
+        vm.prank(admin);
+        (bool ok,) = address(router).call(abi.encodeWithSignature("setOperatorRegistry(address)", address(0x1234)));
+        assertFalse(ok, "setOperatorRegistry");
+        assertEq(address(router.operatorRegistry()), address(opReg));
     }
 
     function test_setDeliveryFloor_enforcesBounds() public {
@@ -339,9 +376,7 @@ contract FeeRouterTest is Test {
         bytes32 gov = router.GOVERNANCE_ROLE();
         vm.startPrank(operator);
         _expectMissingRole(operator, gov);
-        router.setSplit(0);
-        _expectMissingRole(operator, gov);
-        router.setTreasury(address(0x9999));
+        router.setFeeRecipient(address(0x9999));
         _expectMissingRole(operator, gov);
         router.setDeliveryFloor(2);
         _expectMissingRole(operator, gov);

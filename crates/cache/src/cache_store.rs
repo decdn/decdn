@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use decdn_bao_range::{
     AlignedRange, BaoRangeReader, HashMismatch, IngestEnd, IngestFuture, IngestStore, RangedFuture,
-    RangedStore, SourceFuture, StoreFault, StreamStore,
+    RangedStore, StoreFault, StreamStore,
 };
 use tokio::sync::Notify;
 
@@ -253,12 +253,6 @@ impl IngestStore for CacheStore {
                 }
             }
         })
-    }
-
-    /// Presence lives in the cache's own bookkeeping, so there is no record
-    /// to flush.
-    fn flush_present_record(&self) -> SourceFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
     }
 }
 

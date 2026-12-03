@@ -474,8 +474,10 @@ pub struct DecdnMetrics {
     pub unredeemed_usdc: Gauge,
     /// `cdn/client/v1` connections closed by the application-layer idle reaper
     /// (ADR 005 §Connection lifetime): no stream for `APP_IDLE_TIMEOUT` after the
-    /// last one closed, or for `UNPAID_IDLE_TIMEOUT` on a connection that has
-    /// never carried a voucher (ADR 005 § Unpaid streams). A sustained rate flags
+    /// last one closed, or for `UNPAID_IDLE_TIMEOUT` on a connection with no
+    /// payment proof that credited the lane (ADR 005 § Unpaid streams). A paid connection
+    /// that the full dispatch idle pool refused closes with `idle-full` and
+    /// does not count here: `decdn_dispatch_park_refused_total` covers it. A sustained rate flags
     /// peers parking streamless keep-alive'd connections, or opening streams
     /// they never pay for, invisible in `active_connections` alone.
     /// Operator-visible name: `decdn_client_idle_close_total`.
@@ -503,13 +505,26 @@ pub struct DecdnMetrics {
     /// `check_rpc_reachability` probe so dashboards/alerts can fire on
     /// a sustained outage rather than relying on a one-shot startup line.
     pub rpc_healthy: Gauge,
-    /// Connections rejected because the global concurrency semaphore was
+    /// New connections rejected because the dispatch work pool was
     /// exhausted. Field has no `_total` suffix because the `OpenMetrics`
     /// encoder appends it automatically; the operator-visible name is
     /// `decdn_dispatch_rejected_global_total`.
     pub dispatch_rejected_global: Counter,
-    /// Currently in-flight QUIC handler tasks holding a dispatch permit.
+    /// QUIC connections holding a dispatch work slot. A connection parked
+    /// between streams is not counted here; see `dispatch_parked`.
     pub dispatch_in_flight: Gauge,
+    /// QUIC connections a handler keeps open between streams, parked in the
+    /// dispatch idle pool with no work slot (#2541).
+    pub dispatch_parked: Gauge,
+    /// Parks the dispatch idle pool refused. One connection can count more
+    /// than once: a `cdn/client/v1` connection keeps its work slot for the
+    /// unpaid idle and tries again after any stream that arrives meanwhile.
+    /// Operator-visible name: `decdn_dispatch_park_refused_total`.
+    pub dispatch_park_refused: Counter,
+    /// Parked connections whose next stream found the dispatch work pool
+    /// exhausted; the handler closes the connection with `global-full`.
+    /// Operator-visible name: `decdn_dispatch_wake_refused_total`.
+    pub dispatch_wake_refused: Counter,
     /// Inbound connections (all ALPNs) that arrived with a direct IP path.
     /// Operator-visible name: `decdn_inbound_connections_direct_total`.
     pub inbound_connections_direct: Counter,
@@ -606,6 +621,15 @@ pub struct DecdnMetrics {
     /// no DHT record is valid here. Operator-visible name:
     /// `decdn_seated_origins`.
     pub seated_origins: Gauge,
+    /// Origin-seat re-reads that could not read chain state and kept the set
+    /// the node already had. A persistently failing re-read leaves the set
+    /// stale, so an unseated origin's records stay valid and a newly seated
+    /// origin's records stay invalid. Pairs with the `warn!` in
+    /// [`crate::origin_seat_watcher`] and with
+    /// [`Self::origin_seat_last_reseed_timestamp_seconds`]: a flat counter
+    /// with a stale timestamp means the refresh loop stopped. Operator-visible
+    /// name: `decdn_origin_seat_reseed_failures_total`.
+    pub origin_seat_reseed_failures: Counter,
     /// `Store` rejected because the publisher is at the per-publisher
     /// quota (ADR 022 §Content Records and TTL — 200-record hard cap).
     /// Normal load shouldn't trip this. Operator-visible name:
@@ -1965,6 +1989,13 @@ pub struct DecdnMetrics {
     /// refresh loop stops advancing it; alert when it trails `time()` by more
     /// than a few refresh intervals (5 min each).
     pub capacity_bond_registry_last_resync_timestamp_seconds: Gauge,
+    /// `decdn_origin_seat_last_reseed_timestamp_seconds`: Unix time of the
+    /// origin-seat set's last successful read, the boot read included. Reads
+    /// `0` until the boot read lands, and stays `0` on a node with no
+    /// `blockchain.origin_assignment_address`. A dead, wedged or failing
+    /// refresh loop stops advancing it; alert when it trails `time()` by more
+    /// than a few refresh intervals (10 min each).
+    pub origin_seat_last_reseed_timestamp_seconds: Gauge,
     /// `decdn_blacklist_watcher_last_tick_timestamp_seconds` (#1316, #1320): Unix
     /// time of the blacklist sync's last successful ledger poll, the boot
     /// snapshot included. It is the signal that tells a live blacklist loop from
@@ -1980,6 +2011,16 @@ pub struct DecdnMetrics {
     /// rises while they retry. A rise after a restart points at the RPC
     /// provider.
     pub chain_boot_read_retries: Counter,
+    /// `decdn_chain_snapshot_head_fallbacks_total` (#3073): registry and
+    /// origin-seat snapshot reads that pin at the head because the code read
+    /// at the lagged snapshot block fails with an error response and the code
+    /// read at the head succeeds. Each boot attempt and each refresh counts.
+    /// The usual cause is an RPC provider that keeps no state at the lagged
+    /// block; a single count can also come from a passing provider error. A
+    /// head-pinned read has no upstream-lag protection (#2164). A lagged block
+    /// with no contract code (a contract deployed inside the margin) also pins
+    /// at the head, and does not count.
+    pub chain_snapshot_head_fallbacks: Counter,
 
     /// `decdn_blacklist_enforcement_failures_total` (#1319): distinct hashes an
     /// enforcement pass could NOT evict (a disk error). They stay refused
@@ -2508,13 +2549,14 @@ impl Metrics {
 
     /// Current value of the `dispatch_in_flight` gauge as a `u64`. Read
     /// by `admin_v1_health.in_flight_streams` (issue #604) so the
-    /// `decdn node drain --wait` client can observe in-flight client
-    /// streams reach 0 during a graceful drain.
+    /// `decdn node drain --wait` client can observe working connections
+    /// reach 0 during a graceful drain. A connection parked between streams
+    /// carries no stream, so the drain does not wait on it.
     ///
-    /// A negative gauge reading is forbidden by the `Permit`
-    /// acquire/release RAII pair: `dispatch_permit_acquired` runs once
-    /// before each `Permit` exists and `dispatch_permit_released` runs
-    /// once on `Drop`. If the conversion fails the pair has been
+    /// A negative gauge reading is forbidden by the `Permit` pairing: each
+    /// move onto a work slot (`acquire`, `Permit::wake`) increments the gauge
+    /// once, and each move off it (`Permit::park`, or `Drop` while working)
+    /// decrements it once. If the conversion fails the pairing has been
     /// broken — we both `debug_assert!` (loud failure in tests/dev),
     /// log `tracing::error!` (visible in production), and return 0
     /// rather than wrapping to a huge `u64`. **Returning 0 here would
@@ -2537,6 +2579,12 @@ impl Metrics {
              underlying accounting bug is fixed."
         );
         0
+    }
+
+    /// Current value of the `dispatch_parked` gauge, clamped at 0.
+    #[must_use]
+    pub fn dispatch_parked_value(&self) -> u64 {
+        u64::try_from(self.decdn.dispatch_parked.get()).unwrap_or(0)
     }
 
     /// Read the current value of the `rpc_healthy` gauge. Test-only —
@@ -3169,14 +3217,26 @@ recorders! {
     /// `runtime::run`, just before the startup banner.
     node_boot_ready => node_boot_ready.set(1);
 
-    /// Record a connection rejected by the global concurrency semaphore.
+    /// Record a new connection rejected by the dispatch work pool.
     dispatch_rejected_global => dispatch_rejected_global.inc();
 
-    /// Increment the in-flight dispatch permit gauge.
+    /// Increment the working-connection gauge.
     dispatch_permit_acquired => dispatch_in_flight.inc();
 
-    /// Decrement the in-flight dispatch permit gauge.
+    /// Decrement the working-connection gauge.
     dispatch_permit_released => dispatch_in_flight.dec();
+
+    /// Increment the parked-connection gauge.
+    dispatch_parked_inc => dispatch_parked.inc();
+
+    /// Decrement the parked-connection gauge.
+    dispatch_parked_dec => dispatch_parked.dec();
+
+    /// Record a park refused by a full idle pool.
+    dispatch_park_refused => dispatch_park_refused.inc();
+
+    /// Record a wake refused by a full work pool.
+    dispatch_wake_refused => dispatch_wake_refused.inc();
 
     /// Record an inbound connection that arrived with a direct IP path.
     inbound_connection_direct => inbound_connections_direct.inc();
@@ -3237,6 +3297,10 @@ recorders! {
     /// Publish how many operators hold an origin seat.
     seated_origins(n: usize) => seated_origins.set(sat(n));
 
+    /// An origin-seat re-read failed and the current set was kept. Pairs with
+    /// the `warn!` in [`crate::origin_seat_watcher`].
+    origin_seat_reseed_failure => origin_seat_reseed_failures.inc();
+
     /// Record a `Store` rejected by the per-publisher quota (ADR 022
     /// §Content Records and TTL — 200-record hard cap).
     dht_store_rejected_quota => dht_store_rejected_quota.inc();
@@ -3275,6 +3339,11 @@ recorders! {
 
     /// Count one boot-time chain read retried after a transient error.
     chain_boot_read_retried => chain_boot_read_retries.inc();
+
+    /// A snapshot read pins at the head because the code read at the lagged
+    /// block fails with an error response and the read at the head succeeds.
+    /// Pairs with the `warn!` in [`crate::chain_events::snapshot`].
+    chain_snapshot_head_fallback => chain_snapshot_head_fallbacks.inc();
     /// A capacity-bond registry re-read failed and the previous projections
     /// were kept. Bumps `capacity_bond_registry_resync_failures_total`. Pairs
     /// with the `warn!` in [`crate::dht::capacity_bond_registry`].
@@ -3284,6 +3353,10 @@ recorders! {
     /// `> 0` guard.
     capacity_bond_registry_resync =>
         capacity_bond_registry_last_resync_timestamp_seconds.set(unix_now_secs());
+    /// Stamp the origin-seat liveness gauge on a successful seat read, the
+    /// boot read included. Reads `0` until the boot read lands, so any alert
+    /// on it needs a `> 0` guard.
+    origin_seat_reseed => origin_seat_last_reseed_timestamp_seconds.set(unix_now_secs());
     /// Stamp the blacklist sync's liveness gauge (#1316, #1320) on a successful
     /// ledger poll or boot snapshot.
     blacklist_watcher_tick => blacklist_watcher_last_tick_timestamp_seconds.set(unix_now_secs());

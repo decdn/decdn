@@ -10,7 +10,7 @@
 //! - `FindValue` consults the record store + the routing table. Its
 //!   `providers` leave out a record whose attestation expired or whose
 //!   attesting origin lost its seat in the attested namespace;
-//!   its `closer_nodes` name only bonded peers (ADR 022 §Routing Table); per
+//!   its `closer_nodes` name only participating peers (ADR 022 §Routing Table); per
 //!   ADR 022 §Lookup integrity the requester-side filters (XOR-distance,
 //!   active-staker, negative-cache, randomisation) stay the
 //!   requester's job and live in the iterative-lookup module
@@ -48,28 +48,31 @@ use crate::dht::{
 use crate::dispatch::ConnectionLimiter;
 use crate::metrics::Metrics;
 
-/// How long a fresh connection may sit before its first stream. A peer that
-/// dials and sends nothing frees its dispatch permit quickly.
+/// How long a fresh connection may sit before its first stream. The
+/// connection holds a dispatch work slot for this window, so a peer that dials
+/// and sends nothing frees it quickly.
 const FIRST_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection that has served a request stays open for the next
 /// one. The requester pools one `cdn/dht/v1` connection per peer, so bursty
-/// lookups and republish drains reuse it instead of redialling. It equals the
-/// `cdn/client/v1` idle reaper (`handlers::client::APP_IDLE_TIMEOUT`), so a
-/// parked DHT peer holds its dispatch permit no longer than an idle client.
+/// lookups and republish drains reuse it instead of redialling. The
+/// connection waits in the dispatch idle pool, not on a work slot
+/// ([`crate::dispatch::Permit::park`]). It equals the `cdn/client/v1` idle
+/// reaper (`handlers::client::APP_IDLE_TIMEOUT`), so a parked DHT peer holds
+/// its idle slot no longer than an idle client.
 const IDLE_BETWEEN_STREAMS: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Per-connection request cap (#845, ADR 022 §DHT Rate Limiting). The
 /// per-stream rate limiter throttles request *rate*, but a peer holding
-/// under the rate can still open streams forever and pin its dispatch
-/// permit (acquired once per connection in `serve`) for the whole process
-/// lifetime. Cap total served streams so the permit is recycled. Mirrors
+/// under the rate can still open streams forever and pin its dispatch slot
+/// (a work or idle slot, held from accept to close in `serve`) for the whole
+/// process lifetime. Cap total served streams so the slot is recycled. Mirrors
 /// the hardcoded-constant precedent in `handlers::client` (`MAX_CLIENT_STREAMS`).
 const MAX_DHT_REQUESTS_PER_CONN: u32 = 256;
 /// Per-connection age deadline (#845, ADR 022 §DHT Rate Limiting). Bounds
-/// dispatch-permit hold time independent of the request count: a peer that
-/// dribbles requests just under the cap still releases its permit once the
+/// dispatch-slot hold time independent of the request count: a peer that
+/// dribbles requests just under the cap still releases its slot once the
 /// connection reaches this age. The serve loop stops accepting new streams
 /// past it; the existing post-loop `conn.closed()` flush then releases.
 const MAX_DHT_CONN_AGE: Duration = Duration::from_mins(5);
@@ -104,6 +107,16 @@ const fn accept_timeout(served: u32) -> Duration {
 const APP_ERR_UNSUPPORTED_MESSAGE: u32 = 0x01;
 const APP_ERR_MESSAGE_TOO_LARGE: u32 = 0x02;
 const APP_ERR_MALFORMED_MESSAGE: u32 = 0x03;
+
+/// How [`DhtHandler::handle_one`] ended a stream it served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// A response frame went out and the stream finished.
+    Answered,
+    /// The stream was reset with no response frame (a deliberate protocol
+    /// rejection).
+    Refused,
+}
 
 /// Serves `cdn/dht/v1`. Owns the routing table + the per-request rate
 /// limiter; `accept()` is reentrant — many concurrent streams from
@@ -220,8 +233,10 @@ impl DhtHandler {
     // ADR 022 admission order in one auditable function.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn serve(&self, conn: Connection) -> anyhow::Result<()> {
-        // Layer 1: dispatch limiter (connection-level cap).
-        let _permit = match self.dispatch_limiter.acquire(&conn) {
+        // Layer 1: dispatch limiter (connection-level cap). The connection
+        // holds a work slot while it serves and parks in the idle pool
+        // between streams.
+        let mut permit = match self.dispatch_limiter.acquire(&conn) {
             Ok(p) => p,
             Err(reason) => {
                 conn.close(
@@ -253,14 +268,14 @@ impl DhtHandler {
         // in a loop until the peer closes, the accept window elapses, or the
         // per-connection budget is spent.
         //
-        // Permit hygiene (#845): the dispatch permit above is held for the
-        // whole `serve` call, so an unbounded accept loop lets a peer staying
-        // under the per-stream rate limit pin a permit indefinitely. Bound
-        // both the total served streams (`MAX_DHT_REQUESTS_PER_CONN`) and the
-        // connection age (`MAX_DHT_CONN_AGE`) so the permit is always
-        // recycled; the loop is sequential (`handle_one` is awaited, not
-        // spawned), so a count + age cap — not a concurrency semaphore — is
-        // the right tool.
+        // Slot hygiene (#845): the connection holds a dispatch slot (work or
+        // idle) for the whole `serve` call, so an unbounded accept loop lets a
+        // peer staying under the per-stream rate limit pin a slot
+        // indefinitely. Bound both the total served streams
+        // (`MAX_DHT_REQUESTS_PER_CONN`) and the connection age
+        // (`MAX_DHT_CONN_AGE`) so the slot is always recycled; the loop is
+        // sequential (`handle_one` is awaited, not spawned), so a count + age
+        // cap — not a concurrency semaphore — is the right tool.
         let conn_start = std::time::Instant::now();
         let mut served: u32 = 0;
         loop {
@@ -273,12 +288,12 @@ impl DhtHandler {
             // handler's permit-exhaustion close — signal the peer with
             // `APP_ERR_RATE_LIMITED` and log which bound tripped rather than
             // dropping further requests silently; the post-loop `conn.closed()`
-            // flush then returns and releases the dispatch permit.
+            // flush then returns and releases the dispatch slot.
             if accept_budget_reached(served, conn_start.elapsed()) {
                 tracing::debug!(
                     served,
                     age_secs = conn_start.elapsed().as_secs(),
-                    "dht per-connection budget reached; closing to recycle the dispatch permit (#845)"
+                    "dht per-connection budget reached; closing to recycle the dispatch slot (#845)"
                 );
                 conn.close(
                     VarInt::from_u32(APP_ERR_RATE_LIMITED),
@@ -289,13 +304,13 @@ impl DhtHandler {
             // The accept window is short before the first stream and the
             // client idle window after it (`accept_timeout`), so a
             // requester's pooled connection stays warm between requests
-            // while an idle one still releases its permit within
+            // while an idle one still releases its idle slot within
             // `handlers::client::APP_IDLE_TIMEOUT`. The requester keeps the
             // connection open on its side, so an elapsed window closes it
             // here: the requester's next call then meets a closed pin and
             // redials at once, rather than opening a stream nobody accepts
             // and reading until the close lands.
-            let (send, recv) =
+            let (mut send, recv) =
                 match tokio::time::timeout(accept_timeout(served), conn.accept_bi()).await {
                     Ok(Ok(streams)) => streams,
                     Ok(Err(e)) => {
@@ -316,28 +331,78 @@ impl DhtHandler {
                         break;
                     }
                 };
-            served = served.saturating_add(1);
-            // Rate-limit per request (ADR 022 §DHT Rate Limiting).
-            if let Err(layer) = self.rate_limiter.check(&peer.node_id()) {
-                Self::close_stream_with_rate_limit(send, recv, layer);
-                continue;
+            // A parked connection takes a work slot back for this stream (a
+            // no-op on the first stream, which still holds its work slot).
+            // With the work pool full it closes with the `global-full` signal
+            // a fresh dial would get; the close ends the stream with it.
+            if let Err(reason) = permit.wake(&self.dispatch_limiter) {
+                tracing::debug!(
+                    peer = %peer.node_id(),
+                    reason = reason.as_str(),
+                    "dht parked connection found no work slot; closing"
+                );
+                conn.close(
+                    VarInt::from_u32(APP_ERR_RATE_LIMITED),
+                    reason.as_str().as_bytes(),
+                );
+                break;
             }
-            // The requester authenticated its NodeId via QUIC and spent a
-            // rate-limit token; `note_peer_seen` adds or refreshes it only if
-            // the staker set holds it as bonded (ADR 022 §Routing Table).
-            self.note_peer_seen(peer);
-            if let Err(e) = self.handle_one(peer, send, recv).await {
-                // The per-request error already carries the ADR 013 app
-                // error code via the stream reset inside `handle_one` /
-                // `read_dht_request`; here we surface the failure to
-                // operators via a debug log AND a counter bump so a node
-                // running at default `RUST_LOG=info` still reflects "DHT
-                // requests are failing" in scrapes without needing log
-                // verbosity changes.
-                self.metrics.dht_request_failed();
-                tracing::debug!(error = %e, "dht request handling failed");
-                // Drop this stream and continue accepting; the peer may
-                // succeed on the next request.
+            served = served.saturating_add(1);
+            // `Some` when a response frame went out on this stream.
+            let answered = if let Err(layer) = self.rate_limiter.check(&peer.node_id()) {
+                // Rate-limit per request (ADR 022 §DHT Rate Limiting).
+                Self::close_stream_with_rate_limit(send, recv, layer);
+                None
+            } else {
+                // The requester authenticated its NodeId via QUIC and spent a
+                // rate-limit token; `note_peer_seen` adds or refreshes it only
+                // if the active set holds it as participating (ADR 022 §Routing
+                // Table).
+                self.note_peer_seen(peer);
+                match self.handle_one(peer, &mut send, recv).await {
+                    Ok(Handled::Answered) => Some(send),
+                    Ok(Handled::Refused) => None,
+                    Err(e) => {
+                        // The per-request error already carries the ADR 013
+                        // app error code via the stream reset inside
+                        // `handle_one` / `read_dht_request`; here we surface
+                        // the failure to operators via a debug log AND a
+                        // counter bump so a node running at default
+                        // `RUST_LOG=info` still reflects "DHT requests are
+                        // failing" in scrapes without needing log verbosity
+                        // changes. The connection keeps accepting; the peer
+                        // may succeed on the next request.
+                        self.metrics.dht_request_failed();
+                        tracing::debug!(error = %e, "dht request handling failed");
+                        None
+                    }
+                }
+            };
+            // Between streams the connection waits in the idle pool, so a
+            // warm connection holds no work slot (#2541). With the idle pool
+            // full it closes instead, once the peer has acknowledged the
+            // answer or `CLOSE_TIMEOUT` passes (`conn.close` would drop unsent
+            // stream data); the requester redials on its next call.
+            if let Err(reason) = permit.park(&self.dispatch_limiter) {
+                if let Some(send) = answered {
+                    match tokio::time::timeout(CLOSE_TIMEOUT, send.stopped()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::debug!(
+                            error = %e,
+                            "dht answer acknowledgement wait failed before an idle-full close"
+                        ),
+                        Err(_) => tracing::debug!(
+                            "dht answer not acknowledged within CLOSE_TIMEOUT; closing idle-full anyway"
+                        ),
+                    }
+                }
+                tracing::debug!(
+                    peer = %peer.node_id(),
+                    reason = reason.as_str(),
+                    "dht idle pool full; closing the kept connection"
+                );
+                conn.close(0u32.into(), reason.as_str().as_bytes());
+                break;
             }
         }
         // Best-effort flush of any in-flight stream-finish bytes.
@@ -362,7 +427,7 @@ impl DhtHandler {
         );
     }
 
-    /// Insert or refresh the peer in the routing table if it is bonded. Takes an
+    /// Insert or refresh the peer in the routing table if it participates. Takes an
     /// [`AuthenticatedNodeId`] — only the QUIC-bound identity may seed the
     /// table, never a wire-provided `requester`/`holder` (the
     /// routing-table-poisoning guard, ADR 022 §Lookup integrity). Silently
@@ -377,9 +442,9 @@ impl DhtHandler {
         // line per panic, not one per admitted request). A silent skip here
         // would drop every learned peer for the process lifetime after a
         // single panic elsewhere.
-        // Only a bonded peer enters the table (ADR 022 §Routing Table): a
-        // NodeId costs nothing, so admitting every inbound peer would let a
-        // stream of fresh ids displace the bonded entries.
+        // Only a participating peer enters the table (ADR 022 §Routing
+        // Table): a NodeId costs nothing, so admitting every inbound peer would
+        // let a stream of fresh ids displace the participating entries.
         with_lock(&self.routing, "dht routing table", |table| {
             table.insert_active(peer.node_id(), self.staker_set.as_ref(), Instant::now());
         });
@@ -390,14 +455,15 @@ impl DhtHandler {
     /// request/response pair. The authenticated `peer_node_id` is
     /// threaded in so `Store` / `BatchStore` admission can compare the
     /// wire-level `holder` against the QUIC-bound identity, and the
-    /// `BatchStore` stage-2 rate-limit accounting keys on it.
+    /// `BatchStore` stage-2 rate-limit accounting keys on it. Returns whether
+    /// a response frame went out.
     async fn handle_one(
         &self,
         peer: AuthenticatedNodeId,
-        mut send: SendStream,
+        send: &mut SendStream,
         mut recv: RecvStream,
-    ) -> anyhow::Result<()> {
-        let req = match read_dht_request(&mut send, &mut recv).await {
+    ) -> anyhow::Result<Handled> {
+        let req = match read_dht_request(send, &mut recv).await {
             Ok(req) => req,
             Err(DhtReadError { err, app_code }) => {
                 let _ = send.reset(VarInt::from_u32(app_code));
@@ -412,7 +478,7 @@ impl DhtHandler {
         // accounting step 2) — `dispatch` signals that with `Err(code)`.
         // That is a *deliberate* protocol rejection already counted by its
         // specific counter (`dht_store_rejected_holder_mismatch`), so we
-        // close the stream and return `Ok(())`: returning `Err` would make
+        // close the stream and return `Ok(Refused)`: returning `Err` would make
         // `serve` bump `dht_requests_failed`, which is reserved for
         // post-admission internal failures (decode/write/timeout), not
         // intentional rejections.
@@ -422,7 +488,7 @@ impl DhtHandler {
                 let _ = send.reset(VarInt::from_u32(app_code));
                 let _ = recv.stop(VarInt::from_u32(app_code));
                 tracing::debug!(app_code, "dht request rejected (stream-close-without-ack)");
-                return Ok(());
+                return Ok(Handled::Refused);
             }
         };
         // `FindValueResponse` carries a Tier-1 extension (ADR 013 §Tier 1), so it
@@ -435,12 +501,12 @@ impl DhtHandler {
             other => encode_message(other)
                 .map_err(|e| anyhow::anyhow!("dht response encode failed: {e}"))?,
         };
-        write_frame(&mut send, &payload)
+        write_frame(send, &payload)
             .await
             .map_err(|e| anyhow::anyhow!("dht response write failed: {e}"))?;
         send.finish()
             .map_err(|e| anyhow::anyhow!("dht stream finish failed: {e}"))?;
-        Ok(())
+        Ok(Handled::Answered)
     }
 
     /// Convert a decoded request into a response. The argument's enum
@@ -787,7 +853,7 @@ impl DhtHandler {
 
     /// `FindValue` flow (ADR 022 §FIND\_VALUE Flow, responder side):
     /// the responder returns its known holders for `hash` plus the
-    /// K-closest bonded peers from the routing table. Per ADR 022 §Lookup
+    /// K-closest participating peers from the routing table. Per ADR 022 §Lookup
     /// integrity, requester-side filtering (XOR-distance check, active-
     /// staker filter, negative-cache consultation, randomisation)
     /// stays the requester's job: this node filters only its own
@@ -828,7 +894,7 @@ impl DhtHandler {
         }
     }
 
-    /// The up-to-`MAX_CLOSER_NODES` bonded routing-table peers closest to
+    /// The up-to-`MAX_CLOSER_NODES` participating routing-table peers closest to
     /// `target` in XOR keyspace, ready to drop into a wire `closer_nodes` field. `target`
     /// is a raw keyspace point so both a `NodeId` (`FindNode`) and a
     /// `ContentHash` (`FindValue`) fit.
@@ -842,7 +908,7 @@ impl DhtHandler {
             // `closest_active` already caps at `K_BUCKET_SIZE == MAX_CLOSER_NODES`,
             // so the `CloserNodes` invariant always holds; `unwrap_or_default` is
             // a belt-and-braces fallback that can't actually fire. It skips an
-            // entry that unbonded after it entered the table.
+            // entry that lapsed or left after it entered the table.
             wire::CloserNodes::try_new(table.closest_active(
                 target,
                 MAX_CLOSER_NODES,

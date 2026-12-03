@@ -482,7 +482,7 @@ mod node_dir_guards {
     fn pool_open_is_refused() {
         let stderr = refused(&["pool", "open", "--deposit-micro-usdc", "1000000"]);
         assert!(stderr.contains("buyer.redb"), "{stderr}");
-        assert!(stderr.contains("decdn node pools"), "{stderr}");
+        assert!(stderr.contains("decdn pool list"), "{stderr}");
     }
 
     #[test]

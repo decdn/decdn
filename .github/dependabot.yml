@@ -29,12 +29,11 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     ignore:
-      # iroh ecosystem is pinned per ADR 001; upgrades require manual coordination
+      # The iroh family is pinned per ADR 000: each upgrade is a deliberate
+      # `cargo update` that records the new baseline there.
       - dependency-name: "iroh*"
-      # iroh's QUIC crates (noq, noq-proto, noq-udp) share iroh's pin: ADR 000
-      # records their baseline, and noq-proto 1.4 closes client pulls mid-leg
-      # ("too many gaps in stream buffer", #2585) until upstream ports the fix.
-      # .github/scripts/check_iroh_hold.py holds the exact versions in CI.
+      # iroh's QUIC crates (noq, noq-proto, noq-udp) move with iroh
+      # (`cargo update -p iroh`), never on their own.
       - dependency-name: "noq*"
 
   # Bumps the Dockerfile's pinned base-image digest. This only works because

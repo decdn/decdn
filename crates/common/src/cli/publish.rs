@@ -106,8 +106,8 @@ pub struct AssignArgs {
     #[arg(value_name = "NAMESPACE", value_parser = parse_namespace_id)]
     pub namespace: u64,
 
-    /// Operator Ethereum addresses to authorize. Each must be an active
-    /// bonded node and is seated by its own transaction, in the order given.
+    /// Operator Ethereum addresses to authorize. Each must be a registered
+    /// node and is seated by its own transaction, in the order given.
     /// At least one; no duplicates.
     #[arg(value_name = "OPERATORS", required = true, num_args = 1..)]
     pub operators: Vec<String>,

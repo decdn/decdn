@@ -10,7 +10,7 @@
 //! redirects to the bundle's site, at no cost.
 //!
 //! **Sites.** Every bundle is also a website on its own browser origin,
-//! `http://[<ns>.]<hash32>.localhost:<port>/` (`site`), so its pages run
+//! `http://[<ns>-]<hash32>.localhost:<port>/` (`site`), so its pages run
 //! isolated from every other bundle and from the gateway, with no extension.
 //! `/` serves the bundle's `index.html` (or a file list), `/<path>` the entry
 //! at `<path>`, and a directory path its `index.html`; HTML, SVG and scripts
@@ -74,7 +74,7 @@
 //!
 //! **Public.** With `--public-url <origin>` the gateway serves anyone at that
 //! origin, behind a proxy that terminates TLS: `<origin>/<hash>[/<path>]`,
-//! every bundle as a site at `<scheme>://[<ns>.]<hash32>.<host>/`, and a
+//! every bundle as a site at `<scheme>://[<ns>-]<hash32>.<host>/`, and a
 //! namespace at `<scheme>://<ns>.<host>/` once it has a pointer here. There
 //! is no token. It pays with the capabilities it holds, as a loopback gateway
 //! does, and with nothing else: a gateway holds no keystore and no pool of
@@ -1484,8 +1484,15 @@ impl Gateway {
 
     /// A redirect to the site that serves bundle `uri`, at its entry path.
     /// A request that `named` a directory, whose `index.html` `uri` names,
-    /// goes to the directory itself.
+    /// goes to the directory itself. A namespace hint above
+    /// [`site::MAX_HINT`] fits no site label and answers 400.
     fn to_site(&self, uri: &DecdnUri, named: Named) -> Response<Body> {
+        if uri.namespace.is_some_and(|ns| ns > site::MAX_HINT) {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "a site host carries a namespace hint of at most 10 digits\n",
+            );
+        }
         let site = Site {
             hash: uri.hash,
             namespace: uri.namespace,
@@ -3639,15 +3646,11 @@ fn write_listing(
         write_escaped(out, &entry.path)?;
         out.write_str("</a></td><td>")?;
         if let Some(size) = entry.size {
-            out.write_str(&human_bytes(size))?;
+            out.write_str(&indicatif::HumanBytes(size).to_string())?;
         }
         out.write_str("</td></tr>")?;
     }
     out.write_str("</table>")
-}
-
-fn human_bytes(n: u64) -> String {
-    indicatif::HumanBytes(n).to_string()
 }
 
 #[cfg(test)]

@@ -263,8 +263,8 @@ async fn run_holder_down_at_start() -> anyhow::Result<()> {
 }
 
 /// The `decdn get` argv (after the `get` subcommand) to pull `hash` by
-/// auto-discovery: no `--node-id`, so the CLI reads the `CapacityBond`
-/// registry and opens the blob on each node.
+/// auto-discovery: no `--node-id`, so the CLI reads the
+/// `OperatorRegistry` and opens the blob on each node.
 fn discovery_fetch_argv(
     chain: &ChainFixture,
     hash: &Hash,

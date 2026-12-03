@@ -7,10 +7,10 @@ use std::assert_matches;
 /// draw leaves out still reaches other entries.
 #[test]
 fn entry_candidates_resample_the_registry_for_each_entry() {
-    let registry = Registry {
-        nodes: (1u8..=7).map(|b| stripe_candidate(b, b)).collect(),
-        outage_fallback: false,
-    };
+    let registry = Registry::new(
+        (1u8..=7).map(|b| stripe_candidate(b, b)).collect(),
+        crate::targets::Provenance::Live,
+    );
     let site = site_allowing(&[]);
     let mut seen = HashSet::new();
     let mut draws = HashSet::new();
@@ -23,7 +23,7 @@ fn entry_candidates_resample_the_registry_for_each_entry() {
     }
     assert_eq!(
         seen.len(),
-        registry.nodes.len(),
+        registry.nodes().len(),
         "every node reaches some entry"
     );
     assert!(draws.len() > 1, "entries draw different samples");
@@ -56,10 +56,12 @@ fn two_region_registry(de: u8, us: u8, outage_fallback: bool) -> Registry {
         .map(|b| regional_candidate(b, "DE"))
         .chain((de + 1..=de + us).map(|b| regional_candidate(b, "US")))
         .collect();
-    Registry {
-        nodes,
-        outage_fallback,
-    }
+    let provenance = if outage_fallback {
+        crate::targets::Provenance::OutageFallback
+    } else {
+        crate::targets::Provenance::Live
+    };
+    Registry::new(nodes, provenance)
 }
 
 /// The allowlist narrows every entry's sample to the allowed regions when
@@ -182,9 +184,9 @@ async fn discover_candidates_skips_the_registry_read_on_fresh_identities() -> an
 
     let (chain, site, discovery) = chain_against(&rpc, dir.path(), false)?;
     let found = discover_candidates(&chain, &site, &discovery).await?;
-    assert_eq!(found.nodes.len(), usize::from(min));
+    assert_eq!(found.nodes().len(), usize::from(min));
     assert!(
-        !found.outage_fallback,
+        !found.is_outage_fallback(),
         "identity-fresh records stand in for a live read"
     );
     assert_matches!(
@@ -199,10 +201,10 @@ async fn discover_candidates_skips_the_registry_read_on_fresh_identities() -> an
     let found = discover_candidates(&chain, &site, &discovery).await?;
     assert!(rpc.accept().is_ok(), "--rediscover reads the registry");
     assert!(
-        found.outage_fallback,
+        found.is_outage_fallback(),
         "a timed-out read falls back to the store"
     );
-    assert_eq!(found.nodes.len(), usize::from(min));
+    assert_eq!(found.nodes().len(), usize::from(min));
     Ok(())
 }
 

@@ -23,14 +23,15 @@ import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 ///           - `SWEEP_DOMAIN`          (default 0, Ethereum's CCTP domain)
 ///           - `DISPUTE_WINDOW`        (default 48h; must exceed this chain's
 ///                                       censorship window, ADR 003)
-///           - `OPERATOR_BPS`          (default 6000)
+///           - `OPERATOR_BPS`          (default 9000: the operator keeps 90%
+///                                       and the sweep carries the 10% fee)
 ///           - `MIN_SWEEP`             (default 1_000_000 = 1 USDC; size it so one
 ///                                       sweep's batch total covers the
 ///                                       governance-chain receive gas)
 ///           - `MIN_DEPOSIT`           (default 0, the dormant Sybil floor)
 contract DeployPaymentPool is Script {
     uint256 internal constant DEFAULT_DISPUTE_WINDOW = 48 hours;
-    uint256 internal constant DEFAULT_OPERATOR_BPS = 6000;
+    uint256 internal constant DEFAULT_OPERATOR_BPS = 9000;
     uint256 internal constant DEFAULT_MIN_SWEEP = 1_000_000;
     uint256 internal constant DEFAULT_MIN_DEPOSIT = 0;
 

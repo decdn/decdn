@@ -83,7 +83,7 @@ pub struct CommonChainArgs {
 }
 
 /// The governance-chain coordinates of a command that reads both the
-/// governance chain and a payment chain (`get`, `gateway`, `quote`,
+/// governance chain and a payment chain (`get`, `gateway`,
 /// `node receive-sweeps`). Each overrides its `[blockchain]` key.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct GovernanceChainArgs {
@@ -171,21 +171,6 @@ pub fn default_config_path() -> Option<PathBuf> {
 /// Returns `None` if the home directory cannot be determined.
 pub fn default_client_data_dir() -> Option<PathBuf> {
     default_data_dir().map(|d| d.join("client"))
-}
-
-/// Whether a TOML config path was chosen by the operator or
-/// defaulted. Drives the "missing file" policy for config-file
-/// lookups in the `decdn node *` subcommands: an explicit path that
-/// isn't there is almost certainly a typo and should error, while a
-/// default path that isn't there is normal (operator just hasn't
-/// made a config yet).
-#[derive(Debug, Clone, Copy)]
-pub enum ConfigPathSource {
-    /// Path came from `--config` (subcommand) or the global
-    /// `decdn --config` flag.
-    Explicit,
-    /// Path came from the built-in default (`~/.decdn/node.toml`).
-    Default,
 }
 
 /// Expands a leading `~/` or bare `~` in a path to the user's home directory.

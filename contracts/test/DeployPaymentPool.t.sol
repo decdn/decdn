@@ -41,6 +41,7 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
         assertEq(cfg.sweepDomain, 0, "Ethereum domain");
         assertEq(cfg.disputeWindow, DEFAULT_DISPUTE_WINDOW);
         assertEq(cfg.operatorBps, DEFAULT_OPERATOR_BPS);
+        assertEq(cfg.operatorBps, 9000, "operator keeps 90%, the sweep carries the 10% fee");
         assertEq(cfg.minSweep, DEFAULT_MIN_SWEEP);
         assertEq(cfg.minDeposit, DEFAULT_MIN_DEPOSIT);
     }
@@ -48,7 +49,7 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
     function test_deployAndManifest() public {
         PoolConfig memory cfg = this.externalReadConfig();
         PaymentPool pool = deploy(cfg);
-        assertEq(pool.operatorBps(), 6000);
+        assertEq(pool.operatorBps(), 9000);
         assertEq(pool.sweepRecipient(), TEST_RECEIVER);
 
         vm.chainId(CHAIN_ID);
@@ -60,7 +61,7 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
         assertEq(json.readAddress(".contracts.PaymentPool"), address(pool), "pool");
         assertEq(json.readAddress(".externalDeps.sweepRecipient"), TEST_RECEIVER, "recipient");
         assertEq(json.readAddress(".externalDeps.cctpTokenMessenger"), TEST_MESSENGER, "messenger");
-        assertEq(json.readUint(".config.operatorBps"), 6000, "operatorBps");
+        assertEq(json.readUint(".config.operatorBps"), 9000, "operatorBps");
         assertEq(json.readUint(".config.sweepDomain"), 0, "sweepDomain");
         assertEq(json.readUint(".chainId"), CHAIN_ID, "chainId");
         vm.removeFile(path);

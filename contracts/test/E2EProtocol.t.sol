@@ -8,7 +8,6 @@ import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { PaymentPool } from "../src/PaymentPool.sol";
 import { PaymentPoolBase } from "../src/PaymentPoolBase.sol";
-import { ICapacityBondCredit } from "../src/interfaces/ICapacityBondCredit.sol";
 import { IMessageTransmitterV2, ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
 import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
@@ -28,12 +27,15 @@ contract E2EUSDC is ERC20 {
 ///        open a pool → a signer redeems a voucher against a node, self-
 ///        registering its owner-signed capability on first redemption →
 ///        sweep the protocol share through CCTP → `CctpSweepReceiver` deposits
-///        it into `FeeRouter` → rebate, treasury, and served-bytes credit.
+///        it into `FeeRouter` → the whole fee to the fee recipient, and
+///        served-bytes credit for an operator participating in the epoch.
 /// @dev   Runs the real `_runFullDeploy` pipeline (mock ed25519 verifier +
 ///        mock USDC) with `LoopbackCctp` as the governance chain's CCTP, and a
 ///        `PaymentPool` on the same chain that sweeps into the deployed
-///        receiver. The capability + voucher EIP-712 signing mirrors the
-///        helpers in `PaymentPool.t.sol`.
+///        receiver. The operator joins `OperatorRegistry` the real way: a TOKEN
+///        deposit plus a node registration, effective from the next epoch. The
+///        capability + voucher EIP-712 signing mirrors the helpers in
+///        `PaymentPool.t.sol`.
 contract E2EProtocolTest is Test, BaseProtocolDeploy {
     Deployment internal d;
     DeployConfig internal cfg;
@@ -49,8 +51,11 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     address internal emergencyMultisig = address(0xC0DE);
     address internal tokenHolder = address(0x70);
 
-    uint256 internal constant MIN_BOND = 50_000e18;
-    uint256 internal constant OPERATOR_BPS = 6000;
+    /// @dev k = 1e-9: with the 1B genesis supply, 1 TOKEN per Mbps per epoch,
+    ///      so the 100 Mbps floor seat burns 100 TOKEN an epoch.
+    uint256 internal constant LAUNCH_K = 1e9;
+    uint256 internal constant SEAT_PER_EPOCH = 100e18;
+    uint256 internal constant OPERATOR_BPS = 9000;
     uint64 internal constant DEPOSIT = 1000e6;
     uint64 internal constant SPENDING_CAP = 800e6;
     uint64 internal constant SETTLE_AMOUNT = 800e6;
@@ -66,6 +71,9 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         owner = vm.addr(OWNER_PK);
         signer = vm.addr(SIGNER_PK);
 
+        // A live chain is never in epoch 0; deploy where one would.
+        vm.warp(1_000_000);
+
         usdc = new E2EUSDC();
         cctp = new LoopbackCctp(0);
         cfg = DeployConfig({
@@ -74,19 +82,19 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             deployer: address(this),
             emergencyMultisig: emergencyMultisig,
             initialTokenHolder: tokenHolder,
+            betaToken: false,
+            // Testnet default: the Timelock receives every fee.
+            feeRecipient: address(0),
             initialVetter: address(0),
             timelockDelay: 48 hours,
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
-            minBond: MIN_BOND,
+            launchK: LAUNCH_K,
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
             currentTermsHash: keccak256("decdn operator terms v1"),
             feeRouterEpochLength: 7 days,
             feeRouterWindowEpochs: 13,
-            // Launch split: the operator gets 90% of a redemption end to end
-            // (6000 in the pool, then 7500 of the swept 40%), the treasury 10%.
-            feeRouterRebateBps: 7500,
             feeRouterDeliveryFloor: 1,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
@@ -105,8 +113,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             pauser_: emergencyMultisig
         });
 
-        vm.warp(1_000_000);
-
         // Fund the pool owner with the USDC it will deposit.
         usdc.transfer(owner, 10_000e6);
         vm.prank(owner);
@@ -117,41 +123,28 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     // Full redemption lifecycle
     // -----------------------------------------------------------------
 
+    uint256 internal constant OPERATOR_SHARE = uint256(SETTLE_AMOUNT) * OPERATOR_BPS / 10_000;
+    uint256 internal constant PROTOCOL_SHARE = SETTLE_AMOUNT - OPERATOR_SHARE;
+
+    /// @notice A participating operator: the pool pays its share at
+    ///         redemption, the sweep carries the fee to the recipient whole,
+    ///         and the operator's served bytes are credited for the epoch.
     function test_e2e_openPoolRedeemSweepSettlesThroughFeeRouter() public {
-        vm.prank(owner);
-        bytes32 poolId = pool.openPool(DEPOSIT);
+        _join(operator, 10 * SEAT_PER_EPOCH);
+        _warpToNextEpoch();
+        assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "operator participates");
 
-        _redeem(poolId);
+        bytes32 poolId = _redeemAndCheckPending();
+        _sweep();
 
-        uint256 operatorShare = uint256(SETTLE_AMOUNT) * OPERATOR_BPS / 10_000;
-        uint256 protocolShare = SETTLE_AMOUNT - operatorShare;
-        assertEq(usdc.balanceOf(operator), operatorShare, "same-transaction operator share");
-        (uint256 pendingBytes, uint256 pendingUsdc) = pool.pending(operator);
-        assertEq(pendingUsdc, protocolShare, "protocol share pending");
-        assertEq(pendingBytes, SETTLE_BYTES, "served bytes pending");
-
-        // `FeeRouter.deposit` rebates and credits only an active operator with
-        // a declared capacity; stand the operator up as both without a full
-        // onboarding. The floor tier's byte ceiling far exceeds SETTLE_BYTES.
-        vm.mockCall(address(d.bond), abi.encodeCall(ICapacityBondCredit.isActive, (operator)), abi.encode(true));
-        vm.mockCall(
-            address(d.bond), abi.encodeCall(ICapacityBondCredit.declaredMbps, (operator)), abi.encode(uint256(10))
-        );
-
-        vm.recordLogs();
-        address[] memory operators = new address[](1);
-        operators[0] = operator;
-        pool.sweep(operators);
-        d.sweepReceiver.receiveSweep(_lastCctpMessage(), hex"01");
-
-        // Launch split, read from cfg so the assertion tracks the deploy config.
-        uint256 rebate = protocolShare * cfg.feeRouterRebateBps / 10_000;
-        assertEq(usdc.balanceOf(operator), operatorShare + rebate, "operator share plus rebate");
-        assertEq(usdc.balanceOf(address(d.timelock)), protocolShare - rebate, "treasury share");
+        assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
+        assertEq(usdc.balanceOf(address(d.timelock)), PROTOCOL_SHARE, "whole fee to the recipient");
         assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
+        assertEq(usdc.balanceOf(address(d.sweepReceiver)), 0, "receiver holds nothing");
 
-        uint256 epoch = block.timestamp / cfg.feeRouterEpochLength;
-        assertEq(d.router.bytesPerEpoch(operator, uint64(epoch)), SETTLE_BYTES, "served bytes credited");
+        uint64 epoch = _epoch();
+        assertEq(d.router.bytesPerEpoch(operator, epoch), SETTLE_BYTES, "served bytes credited");
+        assertEq(d.router.totalBytesPerEpoch(epoch), SETTLE_BYTES, "network total credited");
 
         // Watermark + authorization advanced.
         PaymentPoolBase.Lane memory lane = pool.getWatermark(poolId, signer, operator);
@@ -159,9 +152,99 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         assertEq(lane.bytesDelivered, SETTLE_BYTES, "watermark bytes advanced");
     }
 
+    /// @notice An operator that never joined the registry is paid in the
+    ///         pool like any other, and its fee still reaches the recipient,
+    ///         but it earns no vote bytes.
+    function test_e2e_nonParticipatingOperatorEarnsNoCredit() public {
+        _redeemAndCheckPending();
+        _sweep();
+        _assertFeePaidWithoutCredit();
+    }
+
+    /// @notice Joining takes effect from the next epoch, so bytes swept in
+    ///         the joining epoch earn no credit.
+    function test_e2e_operatorBeforeItsFirstEpochEarnsNoCredit() public {
+        _join(operator, 10 * SEAT_PER_EPOCH);
+        assertTrue(d.operatorRegistry.isRegistered(operator), "registered");
+        assertFalse(d.operatorRegistry.isParticipating(operator, _epoch()), "joins next epoch");
+
+        _redeemAndCheckPending();
+        _sweep();
+        _assertFeePaidWithoutCredit();
+    }
+
+    /// @notice A deposit that covers one and a half epochs at the floor seat
+    ///         pays for the first epoch only; from the second the operator has
+    ///         lapsed and earns no credit, while its fee still reaches the
+    ///         recipient.
+    function test_e2e_lapsedOperatorEarnsNoCredit() public {
+        _join(operator, SEAT_PER_EPOCH * 3 / 2);
+        _warpToNextEpoch();
+        assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "first epoch paid");
+        _warpToNextEpoch();
+        assertFalse(d.operatorRegistry.isParticipating(operator, _epoch()), "lapsed in the second epoch");
+
+        _redeemAndCheckPending();
+        _sweep();
+        _assertFeePaidWithoutCredit();
+    }
+
+    function _assertFeePaidWithoutCredit() internal view {
+        assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
+        assertEq(usdc.balanceOf(address(d.timelock)), PROTOCOL_SHARE, "whole fee to the recipient");
+        assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
+        uint64 epoch = _epoch();
+        assertEq(d.router.bytesPerEpoch(operator, epoch), 0, "no served-bytes credit");
+        assertEq(d.router.totalBytesPerEpoch(epoch), 0, "no network credit");
+    }
+
     // -----------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------
+
+    function _epoch() internal view returns (uint64) {
+        return uint64(block.timestamp / cfg.feeRouterEpochLength);
+    }
+
+    function _warpToNextEpoch() internal {
+        vm.warp((uint256(_epoch()) + 1) * cfg.feeRouterEpochLength);
+    }
+
+    /// @dev `op` deposits `amount` TOKEN and registers its node. A deposit
+    ///      that covers one epoch at the floor seat joins from the next epoch.
+    function _join(address op, uint256 amount) internal {
+        vm.prank(tokenHolder);
+        assertTrue(d.token.transfer(op, amount), "TOKEN to operator");
+        vm.startPrank(op);
+        assertTrue(d.token.approve(address(d.operatorRegistry), amount), "approve registry");
+        d.operatorRegistry.fund(op, amount);
+        d.operatorRegistry
+            .registerNode(bytes32(uint256(uint160(op))), "", "", d.operatorRegistry.currentTermsHash(), "");
+        vm.stopPrank();
+    }
+
+    /// @dev Open a pool, redeem one voucher, and check the split the pool
+    ///      applies at redemption.
+    function _redeemAndCheckPending() internal returns (bytes32 poolId) {
+        vm.prank(owner);
+        poolId = pool.openPool(DEPOSIT);
+        _redeem(poolId);
+
+        assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "same-transaction operator share");
+        (uint256 pendingBytes, uint256 pendingUsdc) = pool.pending(operator);
+        assertEq(pendingUsdc, PROTOCOL_SHARE, "protocol share pending");
+        assertEq(pendingBytes, SETTLE_BYTES, "served bytes pending");
+    }
+
+    /// @dev Sweep `operator`'s pending share through CCTP and deliver it to
+    ///      the receiver, which deposits it into the router.
+    function _sweep() internal {
+        vm.recordLogs();
+        address[] memory operators = new address[](1);
+        operators[0] = operator;
+        pool.sweep(operators);
+        d.sweepReceiver.receiveSweep(_lastCctpMessage(), hex"01");
+    }
 
     /// @dev `operator` redeems one sealed voucher for `SETTLE_AMOUNT` against
     ///      `poolId`, registering the signer's capability in the same batch.

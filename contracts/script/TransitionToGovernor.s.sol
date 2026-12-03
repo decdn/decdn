@@ -7,8 +7,7 @@ import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.so
 
 /// @dev The one accessor this script needs off `DecdnGovernor` — declared locally
 ///      rather than importing the Governor so the runbook script does not carry the
-///      whole governance stack's bytecode. `DecdnGovernor` inherits it from OZ's
-///      `GovernorTimelockControl`.
+///      whole governance stack's bytecode.
 interface IGovernorTimelock {
     function timelock() external view returns (address);
 }
@@ -30,7 +29,9 @@ interface IGovernorTimelock {
 ///         The phase ends when the multisig judges the operator set broad enough and
 ///         schedules the batch this script prints — a manual decision with no
 ///         threshold automation (issue #1175). The batch grants the Governor both
-///         roles and revokes the multisig's, in that order.
+///         roles, revokes the bootstrap multisig's, and grants `CANCELLER_ROLE` to
+///         the canceller multisig, in that order. The canceller multisig may cancel
+///         a queued operation; it cannot propose or execute (ADR 009 § Canceller).
 ///
 /// @dev    This script BROADCASTS NOTHING. It prints `TimelockController.scheduleBatch`
 ///         and `executeBatch` calldata for the multisig to submit. Every leg targets the
@@ -50,7 +51,8 @@ interface IGovernorTimelock {
 ///           - `GOVERNANCE_TIMELOCK` — the deployed TimelockController
 ///           - `DECDN_GOVERNOR`      — the deployed DecdnGovernor
 ///           - `BOOTSTRAP_MULTISIG`  — the multisig being retired
-///         All three are in `deployments/<chainId>.json`
+///           - `CANCELLER_MULTISIG`  — the multisig that takes `CANCELLER_ROLE`
+///         The first three are in `deployments/<chainId>.json`
 ///         (`contracts.TimelockController`, `contracts.DecdnGovernor`, and
 ///         `externalDeps.bootstrapMultisig`).
 contract TransitionToGovernor is Script {
@@ -65,14 +67,17 @@ contract TransitionToGovernor is Script {
     ///         named (`address(0)` when the address holds no code at all). Guards
     ///         the one input whose correctness the role checks cannot establish.
     error GovernorNotBoundToTimelock(address governor, address boundTimelock);
+    /// @notice `CANCELLER_MULTISIG` holds no code, so it cannot be a multisig.
+    error CancellerNotAContract(address canceller);
 
     function run() external view {
         TimelockController timelock = TimelockController(payable(vm.envAddress("GOVERNANCE_TIMELOCK")));
         address governor = vm.envAddress("DECDN_GOVERNOR");
         address multisig = vm.envAddress("BOOTSTRAP_MULTISIG");
+        address canceller = vm.envAddress("CANCELLER_MULTISIG");
 
         (address[] memory targets, uint256[] memory values, bytes[] memory payloads) =
-            transitionBatchChecked(timelock, governor, multisig);
+            transitionBatchChecked(timelock, governor, multisig, canceller);
 
         uint256 delay = timelock.getMinDelay();
         bytes memory scheduleCalldata = abi.encodeCall(
@@ -85,6 +90,7 @@ contract TransitionToGovernor is Script {
         console2.log("Timelock:          ", address(timelock));
         console2.log("Governor (gains):  ", governor);
         console2.log("Multisig (loses):  ", multisig);
+        console2.log("Canceller (gains): ", canceller);
         console2.log("Timelock delay (s):", delay);
         console2.log("");
         console2.log("1) Submit from the bootstrap multisig, target the Timelock:");
@@ -103,11 +109,12 @@ contract TransitionToGovernor is Script {
     ///         on `governor` being the Governor this Timelock executes for. This is
     ///         what `run()` calls; it is `public` so the guards are testable without
     ///         env vars, which is the only reason they had no coverage before.
-    function transitionBatchChecked(TimelockController timelock, address governor, address multisig)
+    function transitionBatchChecked(TimelockController timelock, address governor, address multisig, address canceller)
         public
         view
         returns (address[] memory targets, uint256[] memory values, bytes[] memory payloads)
     {
+        if (canceller.code.length == 0) revert CancellerNotAContract(canceller);
         bytes32 proposerRole = timelock.PROPOSER_ROLE();
         bytes32 cancellerRole = timelock.CANCELLER_ROLE();
 
@@ -137,20 +144,23 @@ contract TransitionToGovernor is Script {
         address boundTimelock = IGovernorTimelock(governor).timelock();
         if (boundTimelock != address(timelock)) revert GovernorNotBoundToTimelock(governor, boundTimelock);
 
-        return transitionBatch(timelock, governor, multisig);
+        return transitionBatch(timelock, governor, multisig, canceller);
     }
 
-    /// @notice The four legs of the transition, in execution order: grant the
-    ///         Governor `PROPOSER_ROLE` + `CANCELLER_ROLE`, then revoke both from the
-    ///         multisig. Every leg targets the Timelock, which self-administers those
-    ///         roles, so the batch needs no privileged caller beyond the scheduler.
+    /// @notice The five legs of the transition, in execution order: grant the
+    ///         Governor `PROPOSER_ROLE` + `CANCELLER_ROLE`, revoke both from the
+    ///         bootstrap multisig, then grant `CANCELLER_ROLE` to the canceller
+    ///         multisig. The canceller grant comes last, so it holds even when the
+    ///         canceller is the bootstrap multisig. Every leg targets the Timelock,
+    ///         which self-administers those roles, so the batch needs no privileged
+    ///         caller beyond the scheduler.
     ///
     /// @dev    `public` rather than inlined into `run()` so the test suite can execute
     ///         the *actual* batch this script prints. A test that rebuilt the legs by
     ///         hand would be a second source of truth: reorder or retarget a leg here
     ///         and the hand-written twin still passes, leaving the one artifact a
     ///         human signs unverified.
-    function transitionBatch(TimelockController timelock, address governor, address multisig)
+    function transitionBatch(TimelockController timelock, address governor, address multisig, address canceller)
         public
         view
         returns (address[] memory targets, uint256[] memory values, bytes[] memory payloads)
@@ -158,15 +168,16 @@ contract TransitionToGovernor is Script {
         bytes32 proposerRole = timelock.PROPOSER_ROLE();
         bytes32 cancellerRole = timelock.CANCELLER_ROLE();
 
-        targets = new address[](4);
-        values = new uint256[](4);
-        payloads = new bytes[](4);
-        for (uint256 i = 0; i < 4; i++) {
+        targets = new address[](5);
+        values = new uint256[](5);
+        payloads = new bytes[](5);
+        for (uint256 i = 0; i < 5; i++) {
             targets[i] = address(timelock);
         }
         payloads[0] = abi.encodeCall(IAccessControl.grantRole, (proposerRole, governor));
         payloads[1] = abi.encodeCall(IAccessControl.grantRole, (cancellerRole, governor));
         payloads[2] = abi.encodeCall(IAccessControl.revokeRole, (proposerRole, multisig));
         payloads[3] = abi.encodeCall(IAccessControl.revokeRole, (cancellerRole, multisig));
+        payloads[4] = abi.encodeCall(IAccessControl.grantRole, (cancellerRole, canceller));
     }
 }

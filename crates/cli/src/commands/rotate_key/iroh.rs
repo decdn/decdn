@@ -1,13 +1,14 @@
 //! `decdn node rotate-key --key iroh` — rebind the wire `NodeId`
 //! (`appendix-operator-key-rotation.md` § iroh node-key rotation only).
 //!
-//! One transaction. `CapacityBond.bindNodeId` deletes the old
+//! One transaction. The registry's `bindNodeId` deletes the old
 //! `nodeId → address` mapping and writes the new one in the same call, so the
 //! two ids swap atomically and the operator always has exactly one bound id
-//! mid-rotation. Everything keyed on the Ethereum address — the bond, the
-//! declared tier, `firstBondedAt`, every open payment pool, and every
-//! voucher already signed against one — is untouched, because the address does
-//! not change.
+//! mid-rotation. Everything keyed on the Ethereum address (the deposit, the
+//! declared capacity, the tenure, every open payment pool, and every voucher
+//! already signed against one) is untouched, because the address does not
+//! change. The registry records the epoch of the new binding (`boundEpoch` in
+//! `NodeIdBound`).
 //!
 //! # Why the key file is committed last
 //!
@@ -66,7 +67,7 @@ pub(crate) async fn run(
     reject_eth_only_flags(args)?;
 
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
     let cb_addr = resolved.capacity_bond_address;
 
@@ -364,24 +365,13 @@ fn park_key(key: &mut NewKey, plan: &Plan) -> Option<PathBuf> {
 
 /// Refuse `--key eth` flags on the iroh path instead of ignoring them.
 ///
-/// They are not merely inert here: `--mbps` and `--region` describe a
-/// re-registration this path never performs, so silently dropping them would
-/// let an operator believe a tier or region change was applied. `--accept-terms`
-/// is the sharpest — rebinding names no terms, so passing it suggests an
-/// acceptance that never happens.
+/// They are not merely inert here: `--new-keystore` names a migration this
+/// path never performs, and `--accept-terms` suggests an acceptance that never
+/// happens, because rebinding names no terms.
 fn reject_eth_only_flags(args: &cli::RotateKeyArgs) -> anyhow::Result<()> {
     let mut offenders = Vec::new();
     if args.new_keystore.is_some() {
         offenders.push("--new-keystore");
-    }
-    if args.mbps.is_some() {
-        offenders.push("--mbps");
-    }
-    if args.region.is_some() {
-        offenders.push("--region");
-    }
-    if !args.multiaddrs.is_empty() {
-        offenders.push("--multiaddr");
     }
     if args.accept_terms {
         offenders.push("--accept-terms");
@@ -389,8 +379,7 @@ fn reject_eth_only_flags(args: &cli::RotateKeyArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         offenders.is_empty(),
         "{} apply to `--key eth` only. Rotating the iroh node key rebinds an existing \
-         registration: it does not re-register, so it changes no tier, region, or multiaddr, and \
-         does not re-accept terms.",
+         registration: it moves no address and does not re-accept terms.",
         offenders.join(", "),
     );
     Ok(())
@@ -586,7 +575,7 @@ async fn build_plan<P: Provider + Clone>(
         old_node_id != B256::ZERO,
         "operator {operator:#x} has no on-chain node binding, so there is nothing to rotate. \
          `decdn node rotate-key` rebinds an existing registration; the initial binding is made by \
-         `decdn node register` (after `decdn node bond`)."
+         `decdn node register`."
     );
 
     let new_node_id = new_key.node_id();
@@ -745,7 +734,7 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
     // getting it wrong is what makes people avoid rotating at all.
     writeln!(
         w,
-        "Your bond, declared capacity, firstBondedAt, and every open payment pool are NOT \
+        "Your deposit, declared capacity, tenure, and every open payment pool are NOT \
          affected — all of them key on the Ethereum address, which does not change. Vouchers \
          already signed against those pools still settle. The old and new node ids swap in \
          the same transaction, so there is no window without a bound node id."

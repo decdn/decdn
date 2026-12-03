@@ -2,7 +2,7 @@
 //!
 //! Sibling of [`super::fetch`]: where `decdn get` opens/reuses the caller's own
 //! `PaymentPool` deposit and pays for delivery from it, the `pool` subcommands
-//! manage that deposit directly. `list`/`status` is a read-only dump of the
+//! manage that deposit directly. `list` is a read-only dump of the
 //! tracked buyer pools and their per-lane voucher watermark; `open` escrows a
 //! fresh deposit (`openPool`); `top-up` adds funds to a pool the caller owns;
 //! `close` starts the on-chain grace-window close (`closePool`); `reclaim`
@@ -63,7 +63,6 @@ pub enum PoolCommand {
     ///
     /// The two stores are separate: a client listing says nothing about a node,
     /// and vice versa.
-    #[command(visible_alias = "status")]
     List(PoolListArgs),
     /// Open a fresh `PaymentPool` deposit, escrowing `--deposit-micro-usdc`
     /// USDC (`openPool`). The pool fans out to every provider paid from it
@@ -279,7 +278,7 @@ pub struct PoolChainArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-/// `decdn pool list` / `status` flags.
+/// `decdn pool list` flags.
 ///
 /// Read-only. The default listing needs no chain coordinates and no keystore:
 /// it reads the data dir's client buyer store — unless that data dir belongs to

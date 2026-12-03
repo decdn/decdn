@@ -245,9 +245,9 @@ async fn an_empty_call_return_is_permanent() {
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
     let bond = CapacityBond::new(alloy::primitives::Address::repeat_byte(0x11), provider);
 
-    let err = super::super::timed(None, "minBond", bond.minBond().call())
+    let err = super::super::timed(None, "minDeclaredMbps", bond.minDeclaredMbps().call())
         .await
-        .context("minBond")
+        .context("minDeclaredMbps")
         .unwrap_err();
     assert!(
         err.chain().any(|c| matches!(

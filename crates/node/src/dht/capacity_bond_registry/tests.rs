@@ -30,7 +30,8 @@ async fn a_transient_boot_snapshot_error_is_retried() {
     // The retry: the head, the code-presence `eth_getCode`, then one empty page.
     asserter.push_success(&U64::from(1_000));
     asserter.push_success(&Bytes::from_static(&[0x60]));
-    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>) = (Vec::new(), Vec::new());
+    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>, Vec<u64>, Vec<u64>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     asserter.push_success(&Bytes::from(
         CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
     ));
@@ -53,6 +54,47 @@ async fn a_transient_boot_snapshot_error_is_retried() {
     assert!(
         text.lines()
             .any(|l| l == "decdn_chain_boot_read_retries_total 1"),
+        "{text}"
+    );
+}
+
+/// The boot read passes the node's metrics to the snapshot block, so a head
+/// fallback there counts on the metrics `/metrics` serves.
+#[tokio::test]
+async fn a_boot_head_fallback_counts_on_the_shared_metrics() {
+    let asserter = Asserter::new();
+    asserter.push_success(&U64::from(1_000));
+    asserter.push_failure(
+        serde_json::from_value(serde_json::json!({
+            "code": 27,
+            "message": "Unknown state. First available state is 1",
+        }))
+        .unwrap(),
+    );
+    asserter.push_success(&Bytes::from_static(&[0x60]));
+    let empty: (Vec<CapacityBond::NodeInfo>, Vec<bool>, Vec<u64>, Vec<u64>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    asserter.push_success(&Bytes::from(
+        CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
+    ));
+    let metrics = Arc::new(Metrics::new());
+
+    bootstrap(
+        ProviderBuilder::new().connect_mocked_client(asserter.clone()),
+        Address::repeat_byte(0x11),
+        false,
+        Arc::clone(&metrics),
+        &BootRetry::new(BOOT_CHAIN_RETRY_BUDGET, Arc::clone(&metrics)),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(asserter.read_q().is_empty());
+    let text = metrics.encode().unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l == "decdn_chain_snapshot_head_fallbacks_total 1"),
         "{text}"
     );
 }
@@ -90,8 +132,12 @@ async fn a_page_length_mismatch_is_a_permanent_boot_fault() {
         regionHint: String::new(),
     }];
     let active: Vec<bool> = Vec::new();
+    let since: Vec<u64> = Vec::new();
+    let bound: Vec<u64> = Vec::new();
     asserter.push_success(&Bytes::from(
-        CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&(page, active)),
+        CapacityBond::getRegisteredNodesCall::abi_encode_returns_tuple(&(
+            page, active, since, bound,
+        )),
     ));
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
 

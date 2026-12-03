@@ -32,7 +32,7 @@ fn sample_manifest_json() -> String {
     format!(
         r#"{{
               "contracts": {{
-                "CapacityBond": "{}", "FeeRouter": "{}",
+                "OperatorRegistry": "{}", "FeeRouter": "{}",
                 "Token": "{}",
                 "DecdnGovernor": "{}", "TimelockController": "{}",
                 "PublisherRegistry": "{}", "OriginAssignment": "{}",
@@ -120,7 +120,7 @@ fn read_manifest_parses_contracts_and_usdc() {
     );
     assert_eq!(
         manifest.contracts.first(),
-        Some(&("CapacityBond".to_string(), Address::with_last_byte(1)))
+        Some(&("CctpSweepReceiver".to_string(), Address::with_last_byte(13)))
     );
     assert!(
         manifest.contracts.is_sorted_by(|a, b| a.0 < b.0),

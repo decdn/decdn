@@ -18,7 +18,6 @@ pub mod origin;
 pub mod pool;
 pub mod probe;
 pub mod publish;
-pub mod quote;
 pub mod receipt;
 pub mod run;
 pub mod self_update;
@@ -27,8 +26,8 @@ pub mod sponsor;
 pub mod whoami;
 
 pub use common::{
-    CommonChainArgs, ConfigPathSource, GovernanceChainArgs, LogFormat, PoolSelectArgs,
-    default_client_data_dir, default_config_path, default_data_dir,
+    CommonChainArgs, GovernanceChainArgs, LogFormat, PoolSelectArgs, default_client_data_dir,
+    default_config_path, default_data_dir,
 };
 pub use config_cmd::{ConfigArgs, ConfigCommand, ConfigInitArgs, ConfigValidateArgs};
 pub use dashboard::DashboardArgs;
@@ -37,10 +36,11 @@ pub use gateway::GatewayArgs;
 pub use get::GetArgs;
 pub use key_gen::KeyGenArgs;
 pub use node::{
-    BondArgs, ChainArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs, EvictArgs,
-    HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, PoolsArgs,
-    ReceiveSweepsArgs, RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs,
-    SweepArgs, TopArgs, UnbondArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
+    ChainArgs, DEFAULT_DEPOSIT_EPOCHS, DeclareArgs, DepositArgs, DepositCommand, DepositFundArgs,
+    DepositWithdrawArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs, EvictArgs,
+    HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, ReceiveSweepsArgs,
+    RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs, SweepArgs, TopArgs,
+    UpdateMultiaddrsArgs, UpdateRegionArgs,
 };
 pub use origin::{OriginArgs, OriginBundleArgs, OriginCommand, OriginIndexArgs};
 pub use pool::{
@@ -52,7 +52,6 @@ pub use publish::{
     AssignArgs, NamespaceArgs, NamespaceCommand, NamespaceCreateArgs, PointArgs, PublishArgs,
     PublishChainArgs, PublishCommand, RevokeArgs, VetArgs,
 };
-pub use quote::QuoteArgs;
 pub use receipt::{ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyArgs};
 pub use run::RunArgs;
 pub use self_update::SelfUpdateArgs;
@@ -133,16 +132,14 @@ pub enum Command {
     /// (`decdn:<hash>/`), or one bundle entry (`decdn:<hash>/<path>`), over the
     /// paid `cdn/client/v1` path, paying per-MB from a `PaymentPool`.
     Get(Box<GetArgs>),
-    /// Price a pull of what a `decdn:` URI names from the rates the nodes
-    /// sign in their answers to stream opens, before any paid byte.
-    Quote(Box<QuoteArgs>),
     /// Check a pull receipt `decdn get --receipt` wrote (`verify`), or add the
     /// on-chain redemptions that settle it (`settle`).
     Receipt(ReceiptArgs),
     /// Guided node onboarding (ADR 019 Phases 1–2): pre-flight checks,
-    /// key generation, bond, and on-chain registration, with a final
-    /// readiness summary. Thin orchestration over `key-gen` / `node bond` /
-    /// `node register` — submits no transaction the primitives don't.
+    /// key generation, capacity declaration, the first deposit, and on-chain
+    /// registration, with a final readiness summary. Thin orchestration over
+    /// `key-gen` / `node declare` / `node deposit fund` / `node register`:
+    /// submits no transaction the primitives don't.
     Setup(SetupArgs),
     /// Operator-local admin commands that query a running node
     /// over its loopback HTTP surface (`appendix-local-admin-http.md`).
@@ -151,8 +148,8 @@ pub enum Command {
     /// of its folders (`bundle`): offline, config-free work on a directory or
     /// S3 bucket the daemon serves blobs from (ADR 037).
     Origin(OriginArgs),
-    /// Client-side payment-pool lifecycle (`list`/`status`, `open`, `top-up`,
-    /// `close`, `reclaim`, `assign`).
+    /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
+    /// `reclaim`, `assign`).
     Pool(PoolArgs),
     /// Sign capabilities on a pool this keystore owns, over HTTP, for a
     /// backend holding the bearer token; optionally keep the pool topped up.

@@ -1,0 +1,767 @@
+//! `decdn node deposit {fund, withdraw}` — the operator's TOKEN deposit in the
+//! operator registry (ADR 042).
+//!
+//! The deposit pays a per-epoch burn of `effectiveMbps × rate`. An operator
+//! participates in an epoch while its deposit covers that epoch, and joins
+//! from the next epoch once registered with a deposit that covers one.
+//!
+//! - `fund` adds TOKEN to any operator's deposit. The signer pays, so a
+//!   cold wallet can top up a hot operator with `--for`. The default amount is
+//!   [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the operator's
+//!   effective capacity and the live rate (`k × totalSupply / 1e18`), the rate
+//!   the next epoch and a join are priced at. After the send it reads the
+//!   operator's run back, so a registered operator whose deposit still does
+//!   not cover one epoch hears that it does not participate.
+//! - `withdraw` sends TOKEN from the signer's own deposit to `--to` (default:
+//!   the operator). With no `--amount` it withdraws everything: the call
+//!   carries `type(uint256).max`, which the contract reads as "all of it".
+//!
+//! Both commands print the same `key=value` / `--json` report on success, on
+//! failure and under `--dry-run`, so the hashes of any transaction that may
+//! have landed always reach the operator.
+
+use std::io;
+use std::num::NonZeroU64;
+use std::path::Path;
+
+use alloy::primitives::{Address, B256, U256};
+use alloy::providers::Provider;
+use anyhow::Context;
+use decdn_common::cli;
+use decdn_incentive::Erc20;
+use decdn_incentive::capacity_bond::CapacityBond;
+
+use crate::commands::chain_ctx;
+
+/// Decimals of the deposit TOKEN: 1 TOKEN is `10^18` base units.
+pub(crate) const TOKEN_DECIMALS: usize = 18;
+
+/// Entry point for `decdn node deposit`.
+pub async fn run(args: &cli::DepositArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
+    match &args.command {
+        cli::DepositCommand::Fund(fund) => run_fund(fund, global_config).await,
+        cli::DepositCommand::Withdraw(withdraw) => run_withdraw(withdraw, global_config).await,
+    }
+}
+
+/// Parse a whole-TOKEN amount with up to [`TOKEN_DECIMALS`] decimals, such as
+/// `150.5`, into base units. Rejects zero, signs, exponents, separators and
+/// more than 18 decimals.
+pub(crate) fn parse_token_amount(raw: &str) -> anyhow::Result<U256> {
+    let s = raw.trim();
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    anyhow::ensure!(
+        !(whole.is_empty() && frac.is_empty()) && digits(whole) && digits(frac),
+        "`{raw}` is not a TOKEN amount: write whole TOKEN with up to {TOKEN_DECIMALS} \
+         decimals, e.g. `150.5`"
+    );
+    anyhow::ensure!(
+        frac.len() <= TOKEN_DECIMALS,
+        "`{raw}` has {} decimals; TOKEN has {TOKEN_DECIMALS}",
+        frac.len()
+    );
+    let ten = U256::from(10u64);
+    let parse = |part: &str| {
+        if part.is_empty() {
+            Ok(U256::ZERO)
+        } else {
+            U256::from_str_radix(part, 10)
+                .with_context(|| format!("`{raw}` is out of range for a TOKEN amount"))
+        }
+    };
+    let whole_units = parse(whole)?
+        .checked_mul(ten.pow(U256::from(TOKEN_DECIMALS)))
+        .with_context(|| format!("`{raw}` is out of range for a TOKEN amount"))?;
+    let frac_units = parse(frac)?
+        .checked_mul(ten.pow(U256::from(TOKEN_DECIMALS - frac.len())))
+        .with_context(|| format!("`{raw}` is out of range for a TOKEN amount"))?;
+    let total = whole_units
+        .checked_add(frac_units)
+        .with_context(|| format!("`{raw}` is out of range for a TOKEN amount"))?;
+    anyhow::ensure!(total > U256::ZERO, "the amount must be greater than zero");
+    Ok(total)
+}
+
+/// `epochs × effective_mbps × rate`: the burn of `epochs` epochs at `rate`,
+/// in base units. `None` on overflow.
+pub(crate) fn epochs_burn(epochs: u64, effective_mbps: U256, rate: U256) -> Option<U256> {
+    U256::from(epochs)
+        .checked_mul(effective_mbps)?
+        .checked_mul(rate)
+}
+
+/// What `fund` was asked to add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FundAmount {
+    /// This many epochs of burn at the effective capacity and live rate.
+    Epochs(u64),
+    /// Exactly this many base units.
+    Exact(U256),
+}
+
+impl FundAmount {
+    /// The request from the flags: `--amount` when given, else `--epochs`,
+    /// else the default epoch count.
+    fn from_args(args: &cli::DepositFundArgs) -> anyhow::Result<Self> {
+        Self::from_flags(args.amount.as_deref(), args.epochs)
+    }
+
+    /// [`Self::from_args`] over the two flag values.
+    pub(crate) fn from_flags(
+        amount: Option<&str>,
+        epochs: Option<NonZeroU64>,
+    ) -> anyhow::Result<Self> {
+        match (amount, epochs) {
+            (Some(raw), None) => Ok(Self::Exact(parse_token_amount(raw)?)),
+            (None, epochs) => Ok(Self::Epochs(
+                epochs.map_or(cli::DEFAULT_DEPOSIT_EPOCHS, NonZeroU64::get),
+            )),
+            // Clap's `conflicts_with` rejects this before `run`.
+            (Some(_), Some(_)) => anyhow::bail!("pass either --epochs or --amount, not both"),
+        }
+    }
+
+    /// The base units to fund, given the operator's effective capacity and
+    /// the live rate.
+    pub(crate) fn resolve(self, effective_mbps: U256, rate: U256) -> anyhow::Result<U256> {
+        let amount = match self {
+            Self::Exact(amount) => amount,
+            Self::Epochs(epochs) => {
+                epochs_burn(epochs, effective_mbps, rate).with_context(|| {
+                    format!("{epochs} epochs × {effective_mbps} Mbps × {rate} overflows")
+                })?
+            }
+        };
+        anyhow::ensure!(
+            amount > U256::ZERO,
+            "the amount to fund is zero (effective capacity {effective_mbps} Mbps at rate \
+             {rate} base units per Mbps); pass --amount"
+        );
+        Ok(amount)
+    }
+
+    /// The epoch count, when the amount came from one.
+    const fn epochs(self) -> Option<u64> {
+        match self {
+            Self::Epochs(epochs) => Some(epochs),
+            Self::Exact(_) => None,
+        }
+    }
+}
+
+/// The operator's deposit state, read from the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DepositState {
+    /// The deposit TOKEN.
+    pub(crate) token: Address,
+    /// The live burn per Mbps, `k × totalSupply / 1e18`, in base units: the
+    /// rate the next epoch is appended at and a join is checked against,
+    /// unless `k` or the supply moves first. The current epoch is already
+    /// charged at its own stored rate.
+    pub(crate) rate: U256,
+    /// The capacity the operator pays for each epoch, in Mbps: its live
+    /// run's, or the one a join would take when it has no live run.
+    pub(crate) effective_mbps: U256,
+    /// The deposit after the charges due through the current epoch.
+    pub(crate) deposit: U256,
+    /// The first epoch of the operator's live run (`participatingSince`), or
+    /// 0 with no live run (never joined, or lapsed).
+    pub(crate) since: u64,
+    /// The operator holds a registration, so a deposit that covers one epoch
+    /// joins it.
+    pub(crate) registered: bool,
+}
+
+impl DepositState {
+    /// The burn of one epoch at the effective capacity and the live rate.
+    pub(crate) const fn epoch_burn(&self) -> U256 {
+        self.effective_mbps.saturating_mul(self.rate)
+    }
+}
+
+/// `k × total_supply / 1e18`, the registry's `_rate()`. `None` on overflow.
+pub(crate) fn live_rate(k: U256, total_supply: U256) -> Option<U256> {
+    k.checked_mul(total_supply)?
+        .checked_div(U256::from(10u64).pow(U256::from(TOKEN_DECIMALS)))
+}
+
+/// Read [`DepositState`] for `operator`.
+pub(crate) async fn read_state<P: Provider + Clone>(
+    registry: &CapacityBond::CapacityBondInstance<P>,
+    operator: Address,
+) -> anyhow::Result<DepositState> {
+    let ctx = || {
+        format!(
+            "failed to read deposit state from the registry at {}",
+            registry.address()
+        )
+    };
+    let token = registry.token().call().await.with_context(ctx)?;
+    let k = registry.k().call().await.with_context(ctx)?;
+    let total_supply = Erc20::new(token, registry.provider())
+        .totalSupply()
+        .call()
+        .await
+        .with_context(|| format!("failed to read totalSupply from {token}"))?;
+    let rate = live_rate(k, total_supply)
+        .with_context(|| format!("k {k} × totalSupply {total_supply} overflows"))?;
+    let since = registry
+        .participatingSince(operator)
+        .call()
+        .await
+        .with_context(ctx)?;
+    // `effectiveMbps` reads a lapsed run's floor until the operator settles,
+    // and the settle inside `fund` or `declareMbps` ends that run: with no
+    // live run, the capacity is the one a join takes.
+    let effective_mbps = if since == 0 {
+        let declared = registry
+            .declaredMbps(operator)
+            .call()
+            .await
+            .with_context(ctx)?;
+        let min_declared = registry.minDeclaredMbps().call().await.with_context(ctx)?;
+        declared.max(min_declared)
+    } else {
+        registry
+            .effectiveMbps(operator)
+            .call()
+            .await
+            .with_context(ctx)?
+    };
+    Ok(DepositState {
+        token,
+        rate,
+        effective_mbps,
+        deposit: registry
+            .projectedDeposit(operator)
+            .call()
+            .await
+            .with_context(ctx)?,
+        since,
+        registered: registry
+            .isRegistered(operator)
+            .call()
+            .await
+            .with_context(ctx)?,
+    })
+}
+
+/// What `fund` intends to do, computed from chain state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FundPlan {
+    /// The operator whose deposit grows.
+    pub(crate) operator: Address,
+    /// The signer that pays.
+    pub(crate) payer: Address,
+    /// The operator registry.
+    pub(crate) registry: Address,
+    /// Base units to fund.
+    pub(crate) amount: U256,
+    /// Epochs of burn the amount buys, when it came from `--epochs`.
+    pub(crate) epochs: Option<u64>,
+    /// Chain state the amount was computed from.
+    pub(crate) state: DepositState,
+}
+
+impl FundPlan {
+    /// The projected deposit once the funding lands.
+    pub(crate) const fn deposit_after(&self) -> U256 {
+        self.state.deposit.saturating_add(self.amount)
+    }
+}
+
+/// Transaction hashes from a non-dry `fund`; `None` for a step that was
+/// skipped (allowance already sufficient) or is not recorded as applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FundOutcome {
+    /// The `approve` transaction, when one was sent.
+    pub(crate) approve: Option<B256>,
+    /// The `fund` transaction, when one was sent.
+    pub(crate) fund: Option<B256>,
+    /// `participatingSince` read back after a landed `fund` (0: no live
+    /// run); `None` when nothing landed or the read failed.
+    pub(crate) since_after: Option<u64>,
+}
+
+impl FundOutcome {
+    /// Whether any transaction may have taken effect.
+    pub(crate) const fn submitted(&self) -> bool {
+        self.approve.is_some() || self.fund.is_some()
+    }
+}
+
+async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
+    let (session, (request, for_operator)) =
+        chain_ctx::operator_session(&args.chain, global_config, |_| {
+            let request = FundAmount::from_args(args)?;
+            let for_operator = args
+                .for_operator
+                .as_deref()
+                .map(|raw| chain_ctx::parse_nonzero_address(raw, "--for"))
+                .transpose()?;
+            Ok((request, for_operator))
+        })
+        .await?;
+    let (payer, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let operator = for_operator.unwrap_or(payer);
+    let registry = session.capacity_bond();
+
+    let migrated = registry
+        .migratedTo(operator)
+        .call()
+        .await
+        .with_context(|| format!("failed to read migratedTo from {registry_addr}"))?
+        != Address::ZERO;
+    anyhow::ensure!(
+        !migrated,
+        "{operator:#x} migrated its registration to another address and takes no deposit"
+    );
+    let state = read_state(&registry, operator).await?;
+    let plan = FundPlan {
+        operator,
+        payer,
+        registry: registry_addr,
+        amount: request.resolve(state.effective_mbps, state.rate)?,
+        epochs: request.epochs(),
+        state,
+    };
+    if let Some(note) = unregistered_target_note(&plan) {
+        eprintln!("{note}");
+    }
+
+    let json = args.chain.common.json;
+    if args.chain.common.dry_run {
+        // The same balance check the live run makes, so a dry run that
+        // passes is one the live run does not refuse for funds.
+        let balance = check_balance(&session.provider, &plan).await;
+        let mut out = io::stdout().lock();
+        write_fund_plan(&mut out, &plan, json, &FundOutcome::default(), true)
+            .context("failed to write dry-run output")?;
+        drop(out);
+        return balance;
+    }
+
+    let mut outcome = FundOutcome::default();
+    let result = execute_fund(&registry, &session.provider, &plan, &mut outcome).await;
+    if result.is_ok() {
+        // A read failure keeps the outcome unknown: the transaction landed,
+        // and its receipt still prints.
+        match registry.participatingSince(operator).call().await {
+            Ok(since) => outcome.since_after = Some(since),
+            Err(err) => eprintln!(
+                "warning: fund landed, but participatingSince could not be read back: {err}"
+            ),
+        }
+        if let Some(note) = no_join_note(&plan, &outcome) {
+            eprintln!("{note}");
+        }
+    }
+
+    let mut out = io::stdout().lock();
+    let write_result = write_fund_plan(&mut out, &plan, json, &outcome, false);
+    drop(out);
+    // A failed stdout write (EPIPE under `| head`) must never displace the
+    // chain error, which carries the resume guidance.
+    if let Err(err) = &write_result {
+        eprintln!("warning: failed to write the fund result to stdout: {err}");
+    }
+    result.with_context(|| fund_resume_hint(&outcome))?;
+    write_result.context("failed to write result")?;
+    Ok(())
+}
+
+/// A note for `--for` naming an address with no registration: only that
+/// address can ever withdraw the deposit, so a mistyped address strands the
+/// payer's TOKEN.
+pub(crate) fn unregistered_target_note(plan: &FundPlan) -> Option<String> {
+    (plan.operator != plan.payer && !plan.state.registered).then(|| {
+        format!(
+            "note: {:#x} holds no registration, and only it can withdraw this deposit. Check \
+             the --for address; `--dry-run` sends nothing.",
+            plan.operator
+        )
+    })
+}
+
+/// A note for a registered operator that a landed `fund` left with no live
+/// run: the deposit does not cover one epoch at the rate the join was checked
+/// against, so it does not participate.
+pub(crate) fn no_join_note(plan: &FundPlan, outcome: &FundOutcome) -> Option<String> {
+    (plan.state.registered && outcome.since_after == Some(0)).then(|| {
+        format!(
+            "note: {:#x} has no live run: its deposit does not cover one epoch's burn at the \
+             live rate (about {} base units), so it does not participate. Fund more with \
+             `decdn node deposit fund`.",
+            plan.operator,
+            plan.state.epoch_burn(),
+        )
+    })
+}
+
+/// Refuse a payer whose TOKEN balance is short of the amount.
+async fn check_balance<P: Provider>(provider: P, plan: &FundPlan) -> anyhow::Result<()> {
+    let balance = Erc20::new(plan.state.token, provider)
+        .balanceOf(plan.payer)
+        .call()
+        .await
+        .with_context(|| format!("failed to read TOKEN balance from {}", plan.state.token))?;
+    anyhow::ensure!(
+        balance >= plan.amount,
+        "insufficient TOKEN: funding needs {} base units, {:#x} holds {balance}",
+        plan.amount,
+        plan.payer,
+    );
+    Ok(())
+}
+
+/// Submit `approve` (when the payer's allowance is short of the amount) and
+/// then `fund(operator, amount)`.
+///
+/// `outcome` is caller-owned so a partial sequence survives the error and the
+/// caller reports what may have landed.
+pub(crate) async fn execute_fund<P: Provider + Clone>(
+    registry: &CapacityBond::CapacityBondInstance<P>,
+    provider: P,
+    plan: &FundPlan,
+    outcome: &mut FundOutcome,
+) -> anyhow::Result<()> {
+    // Balance check before any send so a doomed run fails clean.
+    check_balance(provider.clone(), plan).await?;
+    let token = Erc20::new(plan.state.token, provider);
+    let allowance = token
+        .allowance(plan.payer, plan.registry)
+        .call()
+        .await
+        .with_context(|| format!("failed to read TOKEN allowance from {}", plan.state.token))?;
+    if allowance < plan.amount {
+        chain_ctx::send(
+            token.approve(plan.registry, plan.amount),
+            "approve",
+            None,
+            &mut outcome.approve,
+        )
+        .await?;
+    }
+    chain_ctx::send(
+        registry.fund(plan.operator, plan.amount),
+        "fund",
+        Some("an address that migrated away takes no deposit"),
+        &mut outcome.fund,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Guidance attached to a failed [`execute_fund`], naming the latest step that
+/// may have taken effect.
+///
+/// `Some` in [`FundOutcome`] means "may have taken effect": confirmed, or
+/// broadcast with an unreadable receipt. A re-run while a `fund` is still
+/// pending takes the next nonce and funds a second time, because `fund` adds
+/// rather than tops up to a target.
+pub(crate) fn fund_resume_hint(outcome: &FundOutcome) -> String {
+    match (outcome.fund, outcome.approve) {
+        (Some(tx), _) => format!(
+            "fund tx {tx:#x} may have taken effect: it was submitted, and if the error below is \
+             a receipt-fetch timeout rather than a revert its outcome is still unknown. Check \
+             `projectedDeposit` and {tx:#x} before re-running. Do NOT re-run until {tx:#x} has \
+             settled: `fund` adds to the deposit, so a re-run funds again."
+        ),
+        (None, Some(tx)) => format!(
+            "approve tx {tx:#x} may have taken effect: it only grants an allowance, and no \
+             TOKEN moves until `fund` lands. Do NOT re-run until {tx:#x} has settled. If the \
+             cause below says a send's outcome is unknown, a `fund` may have been broadcast: \
+             check this signer's pending and mined transactions and `projectedDeposit` first."
+        ),
+        (None, None) => "no transaction is recorded as having taken effect: either nothing \
+             was broadcast (a pre-flight check or gas estimate rejected the call), or one was \
+             broadcast and confirmed reverted. If the cause below says a send's outcome is \
+             unknown, a `fund` may have been broadcast: check this signer's pending and mined \
+             transactions and `projectedDeposit` before re-running, because a re-run funds \
+             again."
+            .to_string(),
+    }
+}
+
+/// Write the fund plan and outcome as JSON or `key=value` lines. Pure so the
+/// output shape is unit-testable without a chain. Base units are decimal
+/// strings in JSON: 1e18-scaled values overflow a JSON number.
+pub(crate) fn write_fund_plan(
+    w: &mut impl io::Write,
+    p: &FundPlan,
+    json: bool,
+    o: &FundOutcome,
+    dry_run: bool,
+) -> io::Result<()> {
+    let submitted = o.submitted();
+    if json {
+        let value = serde_json::json!({
+            "operator": format!("{:#x}", p.operator),
+            "token": format!("{:#x}", p.state.token),
+            "registry": format!("{:#x}", p.registry),
+            "amount_base": p.amount.to_string(),
+            "epochs": p.epochs,
+            "rate_base": p.state.rate.to_string(),
+            "effective_mbps": p.state.effective_mbps.to_string(),
+            "deposit_before_base": p.state.deposit.to_string(),
+            "deposit_after_base": p.deposit_after().to_string(),
+            "participating_since": o.since_after.unwrap_or(p.state.since),
+            "approve_tx": tx_hex(o.approve),
+            "fund_tx": tx_hex(o.fund),
+            "submitted": submitted,
+            "dry_run": dry_run,
+        });
+        return writeln!(w, "{value}");
+    }
+    writeln!(w, "operator={:#x}", p.operator)?;
+    writeln!(w, "token={:#x}", p.state.token)?;
+    writeln!(w, "registry={:#x}", p.registry)?;
+    writeln!(w, "amount_base={}", p.amount)?;
+    match p.epochs {
+        Some(epochs) => writeln!(w, "epochs={epochs}")?,
+        None => writeln!(w, "epochs=none")?,
+    }
+    writeln!(w, "rate_base={}", p.state.rate)?;
+    writeln!(w, "effective_mbps={}", p.state.effective_mbps)?;
+    writeln!(w, "deposit_before_base={}", p.state.deposit)?;
+    writeln!(w, "deposit_after_base={}", p.deposit_after())?;
+    writeln!(
+        w,
+        "participating_since={}",
+        o.since_after.unwrap_or(p.state.since)
+    )?;
+    write_tx_line(w, "approve_tx", o.approve)?;
+    write_tx_line(w, "fund_tx", o.fund)?;
+    writeln!(w, "submitted={submitted} dry_run={dry_run}")
+}
+
+/// What `withdraw` was asked to take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WithdrawAmount {
+    /// Everything: `type(uint256).max` on the wire, which the contract reads
+    /// as the deposit left after its own settle.
+    All,
+    /// Exactly this many base units.
+    Exact(U256),
+}
+
+/// What `withdraw` intends to do, computed from chain state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WithdrawPlan {
+    /// The operator withdrawing from its own deposit.
+    pub(crate) operator: Address,
+    /// The operator registry.
+    pub(crate) registry: Address,
+    /// Where the TOKEN goes.
+    pub(crate) to: Address,
+    /// The projected deposit before the withdrawal.
+    pub(crate) deposit_before: U256,
+    /// What the withdrawal takes.
+    pub(crate) request: WithdrawAmount,
+}
+
+impl WithdrawPlan {
+    /// Plan a withdrawal of `requested` (`None` = everything) from a projected
+    /// deposit of `deposit_before`, refusing what the contract would revert.
+    pub(crate) fn new(
+        operator: Address,
+        registry: Address,
+        to: Address,
+        deposit_before: U256,
+        requested: Option<U256>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            deposit_before > U256::ZERO,
+            "{operator:#x} holds no deposit to withdraw"
+        );
+        let request = match requested {
+            None => WithdrawAmount::All,
+            Some(amount) => {
+                anyhow::ensure!(
+                    amount <= deposit_before,
+                    "--amount {amount} base units exceeds the deposit ({deposit_before} base \
+                     units)"
+                );
+                WithdrawAmount::Exact(amount)
+            }
+        };
+        Ok(Self {
+            operator,
+            registry,
+            to,
+            deposit_before,
+            request,
+        })
+    }
+
+    /// Whether the withdrawal takes everything.
+    pub(crate) const fn all(&self) -> bool {
+        matches!(self.request, WithdrawAmount::All)
+    }
+
+    /// Base units withdrawn: the whole projected deposit for
+    /// [`WithdrawAmount::All`]. An epoch boundary between this read and the
+    /// send makes the contract take the deposit left after that epoch's
+    /// charge instead.
+    pub(crate) const fn amount(&self) -> U256 {
+        match self.request {
+            WithdrawAmount::All => self.deposit_before,
+            WithdrawAmount::Exact(amount) => amount,
+        }
+    }
+
+    /// The value the `withdraw` call carries.
+    pub(crate) const fn call_amount(&self) -> U256 {
+        match self.request {
+            WithdrawAmount::All => U256::MAX,
+            WithdrawAmount::Exact(amount) => amount,
+        }
+    }
+
+    /// The projected deposit left after the withdrawal.
+    pub(crate) const fn deposit_after(&self) -> U256 {
+        self.deposit_before.saturating_sub(self.amount())
+    }
+}
+
+async fn run_withdraw(
+    args: &cli::DepositWithdrawArgs,
+    global_config: Option<&Path>,
+) -> anyhow::Result<()> {
+    let (session, (requested, to)) =
+        chain_ctx::operator_session(&args.chain, global_config, |_| {
+            let requested = args.amount.as_deref().map(parse_token_amount).transpose()?;
+            let to = args
+                .to
+                .as_deref()
+                .map(|raw| chain_ctx::parse_nonzero_address(raw, "--to"))
+                .transpose()?;
+            Ok((requested, to))
+        })
+        .await?;
+    let (operator, registry_addr) = (session.operator, session.resolved.capacity_bond_address);
+    let to = to.unwrap_or(operator);
+    let registry = session.capacity_bond();
+
+    let state = read_state(&registry, operator).await?;
+    let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;
+    if let Some(note) = lapse_note(&plan, state.since != 0, state.epoch_burn()) {
+        eprintln!("{note}");
+    }
+
+    let json = args.chain.common.json;
+    if args.chain.common.dry_run {
+        let mut out = io::stdout().lock();
+        write_withdraw_plan(&mut out, &plan, json, None, true)
+            .context("failed to write dry-run output")?;
+        return Ok(());
+    }
+
+    let mut tx = None;
+    let result = chain_ctx::send(
+        registry.withdraw(plan.call_amount(), plan.to),
+        "withdraw",
+        Some("the amount must not exceed the deposit after this epoch's charge"),
+        &mut tx,
+    )
+    .await;
+
+    let mut out = io::stdout().lock();
+    let write_result = write_withdraw_plan(&mut out, &plan, json, tx, false);
+    drop(out);
+    if let Err(err) = &write_result {
+        eprintln!("warning: failed to write the withdraw result to stdout: {err}");
+    }
+    result.with_context(|| withdraw_resume_hint(&plan, tx))?;
+    write_result.context("failed to write result")?;
+    Ok(())
+}
+
+/// A note for an operator with a live run (participating now, or joining
+/// from the next epoch) whose withdrawal leaves less than `epoch_burn`, one
+/// epoch's burn at the live rate: the run lapses at the next epoch.
+pub(crate) fn lapse_note(plan: &WithdrawPlan, in_run: bool, epoch_burn: U256) -> Option<String> {
+    (in_run && plan.deposit_after() < epoch_burn).then(|| {
+        format!(
+            "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} \
+             base units), so the run lapses at the next epoch. \
+             `decdn node deposit fund` restores it.",
+            plan.deposit_after()
+        )
+    })
+}
+
+/// Guidance attached to a failed `withdraw`.
+fn withdraw_resume_hint(plan: &WithdrawPlan, tx: Option<B256>) -> String {
+    match tx {
+        Some(tx) => format!(
+            "withdraw tx {tx:#x} may have taken effect: it was submitted, and if the error \
+             below is a receipt-fetch timeout rather than a revert its outcome is still \
+             unknown. Check `projectedDeposit` and {tx:#x} before re-running.{}",
+            if plan.all() {
+                ""
+            } else {
+                " A re-run of the same --amount withdraws that amount again."
+            }
+        ),
+        None => "no withdraw is recorded as having taken effect; if the cause below says a \
+             send's outcome is unknown, check this signer's pending and mined transactions and \
+             `projectedDeposit` before re-running"
+            .to_string(),
+    }
+}
+
+/// Write the withdraw plan and outcome as JSON or `key=value` lines. Pure so
+/// the output shape is unit-testable without a chain.
+pub(crate) fn write_withdraw_plan(
+    w: &mut impl io::Write,
+    p: &WithdrawPlan,
+    json: bool,
+    tx: Option<B256>,
+    dry_run: bool,
+) -> io::Result<()> {
+    let submitted = tx.is_some();
+    if json {
+        let value = serde_json::json!({
+            "operator": format!("{:#x}", p.operator),
+            "registry": format!("{:#x}", p.registry),
+            "to": format!("{:#x}", p.to),
+            "amount_base": p.amount().to_string(),
+            "all": p.all(),
+            "deposit_before_base": p.deposit_before.to_string(),
+            "deposit_after_base": p.deposit_after().to_string(),
+            "withdraw_tx": tx_hex(tx),
+            "submitted": submitted,
+            "dry_run": dry_run,
+        });
+        return writeln!(w, "{value}");
+    }
+    writeln!(w, "operator={:#x}", p.operator)?;
+    writeln!(w, "registry={:#x}", p.registry)?;
+    writeln!(w, "to={:#x}", p.to)?;
+    writeln!(w, "amount_base={}", p.amount())?;
+    writeln!(w, "all={}", p.all())?;
+    writeln!(w, "deposit_before_base={}", p.deposit_before)?;
+    writeln!(w, "deposit_after_base={}", p.deposit_after())?;
+    write_tx_line(w, "withdraw_tx", tx)?;
+    writeln!(w, "submitted={submitted} dry_run={dry_run}")
+}
+
+/// `0x`-prefixed hex for a recorded transaction hash.
+pub(crate) fn tx_hex(tx: Option<B256>) -> Option<String> {
+    tx.map(|h| format!("{h:#x}"))
+}
+
+/// One `<key>=<tx|skipped>` line. `skipped` means "no hash recorded": the step
+/// was a no-op, or the run failed at or before it; the exit status says which.
+pub(crate) fn write_tx_line(w: &mut impl io::Write, key: &str, tx: Option<B256>) -> io::Result<()> {
+    match tx {
+        Some(h) => writeln!(w, "{key}={h:#x}"),
+        None => writeln!(w, "{key}=skipped"),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests;

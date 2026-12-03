@@ -94,25 +94,12 @@ pub struct DownloadTarget<'a> {
 /// }
 /// ```
 pub struct Downloader<P, F> {
-    /// Where the fetch finds holders and builds their lanes.
-    provider: P,
-    /// The holders every target starts from.
-    holders: Vec<Holder>,
-    /// The command-wide health every target's sources record into.
-    health: Arc<PeerHealth>,
-    /// The funding recovery seam an exhausted candidate set funds through.
-    funder: F,
-    /// The fetch's funding recovery state, shared by every target.
-    recovery: Arc<RecoveryGate>,
-    /// A delegated fetch's swappable voucher credential ([`Self::credentials`]).
-    credentials: Option<CredentialSlot>,
+    /// The sources, payment seams and cap every target fetches with.
+    parts: PullParts<P, F>,
     /// The most lanes that stream at once, for every target. Holders past it
     /// wait as reserves, and a holder discovery adds later can use a free
     /// lane.
     max_lanes: usize,
-    /// The largest blob accepted, in bytes, or `0` for no cap
-    /// ([`Self::max_blob_bytes`]).
-    max_blob_bytes: u64,
     /// What the caller's run still needs ([`Self::run_demand`]).
     run: Option<Arc<RunDemand>>,
     /// The store every target fetches into, which the caller owns
@@ -120,12 +107,53 @@ pub struct Downloader<P, F> {
     shared: Option<BlobDir>,
 }
 
-impl<P, F> std::fmt::Debug for Downloader<P, F> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Downloader")
+/// What a [`Downloader`] or a [`crate::Streamer`] fetches with, as their
+/// builder methods set it.
+pub(crate) struct PullParts<P, F> {
+    /// Where the fetch finds holders and builds their lanes.
+    pub(crate) provider: P,
+    /// The holders the fetch starts from, in preference order; empty to
+    /// discover them.
+    pub(crate) holders: Vec<Holder>,
+    /// The command-wide health the fetch's sources record into.
+    pub(crate) health: Arc<PeerHealth>,
+    /// The funding recovery seam an exhausted candidate set funds through.
+    pub(crate) funder: F,
+    /// The fetch's funding recovery state.
+    pub(crate) recovery: Arc<RecoveryGate>,
+    /// A delegated fetch's swappable voucher credential.
+    pub(crate) credentials: Option<CredentialSlot>,
+    /// The largest blob accepted, in bytes, or `0` for no cap.
+    pub(crate) max_blob_bytes: u64,
+}
+
+impl<P, F> PullParts<P, F> {
+    /// Parts that discover their holders, under a fresh [`RecoveryGate`] and
+    /// health, with no credential and no cap.
+    pub(crate) fn new(provider: P, funder: F) -> Self {
+        Self {
+            provider,
+            holders: Vec::new(),
+            health: Arc::default(),
+            funder,
+            recovery: Arc::default(),
+            credentials: None,
+            max_blob_bytes: 0,
+        }
+    }
+
+    /// Write the `Debug` of the face `name` that holds these parts.
+    pub(crate) fn debug(&self, name: &str, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(name)
             .field("holders", &self.holders.len())
             .field("recovery", &self.recovery)
             .finish_non_exhaustive()
+    }
+}
+
+impl<P, F> std::fmt::Debug for Downloader<P, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.parts.debug("Downloader", f)
     }
 }
 
@@ -139,14 +167,8 @@ impl<P, F> Downloader<P, F> {
     #[must_use]
     pub fn new(provider: P, funder: F) -> Self {
         Self {
-            provider,
-            holders: Vec::new(),
-            health: Arc::default(),
-            funder,
-            recovery: Arc::default(),
-            credentials: None,
+            parts: PullParts::new(provider, funder),
             max_lanes: usize::MAX,
-            max_blob_bytes: 0,
             run: None,
             shared: None,
         }
@@ -165,7 +187,7 @@ impl<P, F> Downloader<P, F> {
     /// discovering them. A discovery round's measured holders go here.
     #[must_use]
     pub fn holders(mut self, holders: Vec<Holder>) -> Self {
-        self.holders = holders;
+        self.parts.holders = holders;
         self
     }
 
@@ -184,7 +206,7 @@ impl<P, F> Downloader<P, F> {
     /// progress rule spans both passes.
     #[must_use]
     pub fn recovery(mut self, recovery: Arc<RecoveryGate>) -> Self {
-        self.recovery = recovery;
+        self.parts.recovery = recovery;
         self
     }
 
@@ -195,7 +217,7 @@ impl<P, F> Downloader<P, F> {
     /// of topping up, and ends with a [`crate::FundingNeeded`].
     #[must_use]
     pub fn credentials(mut self, slot: CredentialSlot) -> Self {
-        self.credentials = Some(slot);
+        self.parts.credentials = Some(slot);
         self
     }
 
@@ -216,7 +238,7 @@ impl<P, F> Downloader<P, F> {
     #[doc(hidden)]
     #[must_use]
     pub fn health(mut self, health: Arc<PeerHealth>) -> Self {
-        self.health = health;
+        self.parts.health = health;
         self
     }
 
@@ -226,7 +248,7 @@ impl<P, F> Downloader<P, F> {
     /// ([`crate::AcquireEnv::max_blob_bytes`]).
     #[must_use]
     pub const fn max_blob_bytes(mut self, max_blob_bytes: u64) -> Self {
-        self.max_blob_bytes = max_blob_bytes;
+        self.parts.max_blob_bytes = max_blob_bytes;
         self
     }
 }
@@ -402,10 +424,10 @@ where
             return Ok(());
         }
         let mut sources = SourceSet::new(
-            &self.provider,
+            &self.parts.provider,
             target.hash,
-            Arc::clone(&self.health),
-            self.holders.clone(),
+            Arc::clone(&self.parts.health),
+            self.parts.holders.clone(),
         );
         let run = Run {
             ledgers,
@@ -487,16 +509,16 @@ where
         }
         let env = AcquireEnv {
             pacer: run.pacer,
-            funder: &self.funder,
-            recovery: &self.recovery,
-            credentials: self.credentials.as_ref(),
+            funder: &self.parts.funder,
+            recovery: &self.parts.recovery,
+            credentials: self.parts.credentials.as_ref(),
             max_lanes: self.max_lanes.max(1),
             stop: run.stop,
             on_progress: run.on_progress,
             ledgers: run.ledgers,
             // No consumption pacing: a download runs at full throughput.
             pacing: None,
-            max_blob_bytes: self.max_blob_bytes,
+            max_blob_bytes: self.parts.max_blob_bytes,
             run: self.run.as_deref(),
         };
         // A store whose entry holds every range but is not recorded complete

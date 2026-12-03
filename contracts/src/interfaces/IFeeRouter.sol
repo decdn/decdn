@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import { IOperatorRegistry } from "./IOperatorRegistry.sol";
+
 /// @title IFeeRouter
 /// @notice External surface of `FeeRouter`: the governance-chain receiver of
 ///         payment-chain sweeps (ADR 016 § Contract: FeeRouter, ADR 026 §
-///         FeeRouter split) and the canonical served-bytes accountant that
+///         Fee split) and the canonical served-bytes accountant that
 ///         `DecdnGovernor` reads for voting weight (ADR 036).
 /// @dev    `deposit` is the one bytes path. It knows no bridge: a bridge
 ///         adapter (`CctpSweepReceiver` for CCTP V2) receives a sweep and
 ///         calls it with the USDC that arrived (ADR 016 § Bridge adapters).
-///         The weight credit is priced on USDC that stays with the protocol,
-///         so the caller needs no authorization.
+///         The weight credit is priced on USDC paid to the fee recipient, so
+///         the caller needs no authorization.
 interface IFeeRouter {
     // ─── Deposit entrypoint ───────────────────────────────────────────
 
-    /// @notice Pull `amount` USDC from the caller, split it into rebate and
-    ///         treasury legs, and credit up to `servedBytes` to
-    ///         `operator` in the arrival epoch. Permissionless.
+    /// @notice Move `amount` USDC from the caller to the fee recipient and,
+    ///         while `operator` participates, credit up to `servedBytes` to it
+    ///         in the arrival epoch. Permissionless.
     function deposit(address operator, uint256 servedBytes, uint256 amount) external;
 
     // ─── Per-epoch byte accounting (ADR 036) ──────────────────────────
@@ -49,19 +51,19 @@ interface IFeeRouter {
     function windowEpochsAt(uint48 timepoint) external view returns (uint64);
 
     /// @notice Constructor-immutable epoch length. Equals
-    ///         `CapacityBond.epochLength()` (7 days), so `declaredMbpsAtEpoch`
-    ///         and `bytesPerEpoch` index the same epochs.
+    ///         `OperatorRegistry.epochLength()` (7 days), so
+    ///         `declaredMbpsAtEpoch` and `bytesPerEpoch` index the same epochs.
     function epochLength() external view returns (uint64);
 
-    // ─── Split and pricing (ADR 016 § Tunable Economics) ──────────────
+    /// @notice The registry `deposit` reads for participation and the clamp.
+    ///         Immutable.
+    function operatorRegistry() external view returns (IOperatorRegistry);
 
-    /// @notice Share of each deposit returned to an active operator, in bps.
-    function rebateBps() external view returns (uint256);
+    // ─── Recipient and pricing (ADR 016 § Tunable Economics) ──────────
 
-    /// @notice Destination of the remainder (the `TimelockController`).
-    function treasury() external view returns (address);
+    /// @notice The address every deposit pays.
+    function feeRecipient() external view returns (address);
 
-    /// @notice Treasury-leg USDC base units per MiB of weight credit
-    ///         (bounded [1, 1000]).
+    /// @notice USDC base units per MiB of weight credit (bounded [1, 1000]).
     function deliveryFloor() external view returns (uint256);
 }

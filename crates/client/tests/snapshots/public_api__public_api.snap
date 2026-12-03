@@ -93,9 +93,6 @@ pub decdn_client::bundle::EntryLanded::size: u64
 pub decdn_client::bundle::ForeignPath::path: alloc::string::String
 pub decdn_client::bundle::ForeignPath::reason: decdn_client::bundle::ForeignReason
 pub struct decdn_client::bundle::MalformedManifest(_)
-impl core::error::Error for decdn_client::bundle::MalformedManifest
-impl core::fmt::Display for decdn_client::bundle::MalformedManifest
-pub fn decdn_client::bundle::MalformedManifest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::bundle::ManifestEntry
 pub decdn_client::bundle::ManifestEntry::hash: [u8; 32]
 pub decdn_client::bundle::ManifestEntry::path: alloc::string::String
@@ -106,9 +103,6 @@ pub fn decdn_client::bundle::ManifestEntry::manifest_path(&self) -> &str
 pub fn decdn_client::bundle::ManifestEntry::new(impl core::convert::Into<alloc::string::String>, [u8; 32], core::option::Option<u64>) -> Self
 pub struct decdn_client::bundle::NodeSelection
 pub struct decdn_client::bundle::NotAManifest(_)
-impl core::error::Error for decdn_client::bundle::NotAManifest
-impl core::fmt::Display for decdn_client::bundle::NotAManifest
-pub fn decdn_client::bundle::NotAManifest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::bundle::PlannedBlob
 pub decdn_client::bundle::PlannedBlob::hash: [u8; 32]
 pub decdn_client::bundle::PlannedBlob::size: core::option::Option<u64>
@@ -159,15 +153,9 @@ pub decdn_client::buyer_pool::WatermarkRow::Owned
 pub decdn_client::buyer_pool::WatermarkRow::Owned::deployment: decdn_incentive::deployment::Deployment
 pub decdn_client::buyer_pool::WatermarkRow::Owned::owner: alloy_primitives::bits::address::Address
 pub struct decdn_client::buyer_pool::AllowanceShortfall
-impl core::error::Error for decdn_client::buyer_pool::AllowanceShortfall
-impl core::fmt::Display for decdn_client::buyer_pool::AllowanceShortfall
-pub fn decdn_client::buyer_pool::AllowanceShortfall::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::EscrowUntracked
 impl decdn_client::buyer_pool::EscrowUntracked
 pub const fn decdn_client::buyer_pool::EscrowUntracked::tx(&self) -> alloy_primitives::aliases::TxHash
-impl core::error::Error for decdn_client::buyer_pool::EscrowUntracked
-impl core::fmt::Display for decdn_client::buyer_pool::EscrowUntracked
-pub fn decdn_client::buyer_pool::EscrowUntracked::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::NonceFloor(_)
 impl decdn_client::buyer_pool::NonceFloor
 pub const fn decdn_client::buyer_pool::NonceFloor::after_mined(u64) -> core::option::Option<Self>
@@ -177,7 +165,6 @@ pub decdn_client::buyer_pool::OpenUnconfirmed::nonce: u64
 pub decdn_client::buyer_pool::OpenUnconfirmed::tx: core::option::Option<alloy_primitives::aliases::TxHash>
 impl core::convert::From<decdn_client::buyer_pool::OpenUnconfirmed> for decdn_client::buyer_pool::EscrowUnconfirmed
 pub fn decdn_client::buyer_pool::EscrowUnconfirmed::from(decdn_client::buyer_pool::OpenUnconfirmed) -> Self
-impl core::error::Error for decdn_client::buyer_pool::OpenUnconfirmed
 impl core::fmt::Display for decdn_client::buyer_pool::OpenUnconfirmed
 pub fn decdn_client::buyer_pool::OpenUnconfirmed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::buyer_pool::OpenedPool
@@ -192,15 +179,11 @@ pub fn decdn_client::buyer_pool::OwnedPayer::sole(alloc::sync::Arc<alloy_signer_
 impl core::fmt::Debug for decdn_client::buyer_pool::OwnedPayer
 pub fn decdn_client::buyer_pool::OwnedPayer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::PoolNotOpen
-impl core::error::Error for decdn_client::buyer_pool::PoolNotOpen
-impl core::fmt::Display for decdn_client::buyer_pool::PoolNotOpen
-pub fn decdn_client::buyer_pool::PoolNotOpen::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::TopUpUnconfirmed
 pub decdn_client::buyer_pool::TopUpUnconfirmed::nonce: u64
 pub decdn_client::buyer_pool::TopUpUnconfirmed::tx: core::option::Option<alloy_primitives::aliases::TxHash>
 impl core::convert::From<decdn_client::buyer_pool::TopUpUnconfirmed> for decdn_client::buyer_pool::EscrowUnconfirmed
 pub fn decdn_client::buyer_pool::EscrowUnconfirmed::from(decdn_client::buyer_pool::TopUpUnconfirmed) -> Self
-impl core::error::Error for decdn_client::buyer_pool::TopUpUnconfirmed
 impl core::fmt::Display for decdn_client::buyer_pool::TopUpUnconfirmed
 pub fn decdn_client::buyer_pool::TopUpUnconfirmed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::buyer_pool::ToppedUpPool
@@ -221,9 +204,6 @@ pub decdn_client::buyer_pool::UntrackedEscrow::tx: alloy_primitives::aliases::Tx
 impl core::fmt::Display for decdn_client::buyer_pool::UntrackedEscrow
 pub fn decdn_client::buyer_pool::UntrackedEscrow::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::buyer_pool::WalletShortfall
-impl core::error::Error for decdn_client::buyer_pool::WalletShortfall
-impl core::fmt::Display for decdn_client::buyer_pool::WalletShortfall
-pub fn decdn_client::buyer_pool::WalletShortfall::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub async fn decdn_client::buyer_pool::ensure_allowance<P: alloy_provider::provider::trait::Provider + core::clone::Clone>(&P, alloy_primitives::bits::address::Address, alloy_primitives::bits::address::Address, alloy_primitives::bits::address::Address, core::option::Option<alloy_primitives::aliases::U256>) -> anyhow::Result<core::option::Option<decdn_client::buyer_pool::NonceFloor>>
 pub fn decdn_client::buyer_pool::escrowed_but_untracked(&str, alloy_primitives::aliases::TxHash, impl core::fmt::Display) -> anyhow::Error
 pub fn decdn_client::buyer_pool::grade_deposit_credit(anyhow::Result<decdn_incentive::buyer_pool::DepositOutcome, decdn_incentive::store::StoreError>, &str, alloy_primitives::aliases::TxHash) -> anyhow::Result<alloy_primitives::aliases::U256>
@@ -275,18 +255,12 @@ pub decdn_client::credential::FundingNeeded::NewCapability::cause: decdn_client:
 pub decdn_client::credential::FundingNeeded::NewCapability::pool: alloy_primitives::aliases::B256
 pub decdn_client::credential::FundingNeeded::PublisherPool
 pub decdn_client::credential::FundingNeeded::PublisherPool::pool: alloy_primitives::aliases::B256
-impl core::error::Error for decdn_client::credential::FundingNeeded
-impl core::fmt::Display for decdn_client::credential::FundingNeeded
-pub fn decdn_client::credential::FundingNeeded::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::credential::Credential
 pub decdn_client::credential::Credential::capability: decdn_incentive::capability::SignedCapability
 pub decdn_client::credential::Credential::signer: alloc::sync::Arc<alloy_signer_local::PrivateKeySigner>
 pub struct decdn_client::credential::CredentialMismatch
 pub decdn_client::credential::CredentialMismatch::capability_signer: alloy_primitives::bits::address::Address
 pub decdn_client::credential::CredentialMismatch::key: alloy_primitives::bits::address::Address
-impl core::error::Error for decdn_client::credential::CredentialMismatch
-impl core::fmt::Display for decdn_client::credential::CredentialMismatch
-pub fn decdn_client::credential::CredentialMismatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::credential::CredentialSlot
 impl decdn_client::credential::CredentialSlot
 pub fn decdn_client::credential::CredentialSlot::current(&self) -> decdn_client::credential::Credential
@@ -353,9 +327,6 @@ pub mod decdn_client::driver
 #[non_exhaustive] pub struct decdn_client::driver::PoolExhausted
 pub decdn_client::driver::PoolExhausted::gap_len: u64
 pub decdn_client::driver::PoolExhausted::gap_start: u64
-impl core::error::Error for decdn_client::driver::PoolExhausted
-impl core::fmt::Display for decdn_client::driver::PoolExhausted
-pub fn decdn_client::driver::PoolExhausted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub mod decdn_client::endpoint
 pub fn decdn_client::endpoint::client_discovery(core::option::Option<&std::path::Path>) -> anyhow::Result<decdn_common::config::resolved::ResolvedDiscovery>
 pub async fn decdn_client::endpoint::client_endpoint(&[iroh_base::relay_url::RelayUrl], &decdn_common::config::resolved::ResolvedDiscovery) -> anyhow::Result<iroh::endpoint::Endpoint>
@@ -400,9 +371,6 @@ pub struct decdn_client::provider::ChainMismatch
 pub decdn_client::provider::ChainMismatch::expected: u64
 pub decdn_client::provider::ChainMismatch::served: u64
 pub decdn_client::provider::ChainMismatch::what: alloc::string::String
-impl core::error::Error for decdn_client::provider::ChainMismatch
-impl core::fmt::Display for decdn_client::provider::ChainMismatch
-pub fn decdn_client::provider::ChainMismatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn decdn_client::provider::build_provider(&str, u64, &alloy_signer_local::PrivateKeySigner) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
 pub fn decdn_client::provider::build_read_provider(&str) -> anyhow::Result<impl alloy_provider::provider::trait::Provider + core::clone::Clone + use<>>
 pub fn decdn_client::provider::chain_id_matches(u64, u64, &impl core::fmt::Display) -> anyhow::Result<()>
@@ -665,9 +633,6 @@ pub fn decdn_client::source::PeerSource<'_>::fmt(&self, &mut core::fmt::Formatte
 pub struct decdn_client::source::PoolReplaced
 pub decdn_client::source::PoolReplaced::closed: decdn_incentive::lane::PoolId
 pub decdn_client::source::PoolReplaced::opened: decdn_incentive::lane::PoolId
-impl core::error::Error for decdn_client::source::PoolReplaced
-impl core::fmt::Display for decdn_client::source::PoolReplaced
-pub fn decdn_client::source::PoolReplaced::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub trait decdn_client::source::Funder: core::marker::Send + core::marker::Sync
 pub fn decdn_client::source::Funder::pool_spent(&self) -> core::option::Option<alloy_primitives::aliases::U256>
 pub fn decdn_client::source::Funder::recover(&self, alloy_primitives::aliases::U256) -> decdn_bao_range::ingest::SourceFuture<'_, decdn_client::source::Recovery>
@@ -684,18 +649,11 @@ pub decdn_client::source_set::Holder::provider: alloy_primitives::bits::address:
 pub decdn_client::source_set::Holder::rank: f64
 pub struct decdn_client::source_set::NoAffordableSource
 pub decdn_client::source_set::NoAffordableSource::deposit: alloy_primitives::aliases::U256
-impl core::error::Error for decdn_client::source_set::NoAffordableSource
-impl core::fmt::Display for decdn_client::source_set::NoAffordableSource
-pub fn decdn_client::source_set::NoAffordableSource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::source_set::NoNodeWillServe
 pub decdn_client::source_set::NoNodeWillServe::reasons: alloc::vec::Vec<decdn_client::source_set::DeclineReason>
-impl core::error::Error for decdn_client::source_set::NoNodeWillServe
 impl core::fmt::Display for decdn_client::source_set::NoNodeWillServe
 pub fn decdn_client::source_set::NoNodeWillServe::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::source_set::NoSourceHasBlob
-impl core::error::Error for decdn_client::source_set::NoSourceHasBlob
-impl core::fmt::Display for decdn_client::source_set::NoSourceHasBlob
-pub fn decdn_client::source_set::NoSourceHasBlob::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::source_set::StaticSources<S>
 impl<S> decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::holders(&self) -> alloc::vec::Vec<decdn_client::source_set::Holder>
@@ -709,7 +667,6 @@ impl core::ops::drop::Drop for decdn_client::stop::ClockHold<'_>
 pub fn decdn_client::stop::ClockHold<'_>::drop(&mut self)
 pub struct decdn_client::stop::GaveUp
 pub decdn_client::stop::GaveUp::idle: core::time::Duration
-impl core::error::Error for decdn_client::stop::GaveUp
 impl core::fmt::Display for decdn_client::stop::GaveUp
 pub fn decdn_client::stop::GaveUp::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::stop::ProgressClock
@@ -785,9 +742,6 @@ pub decdn_client::uri::UriError::MissingScheme
 pub decdn_client::uri::UriError::Namespace(alloc::string::String)
 pub decdn_client::uri::UriError::Path(alloc::string::String)
 pub decdn_client::uri::UriError::Query(alloc::string::String)
-impl core::error::Error for decdn_client::uri::UriError
-impl core::fmt::Display for decdn_client::uri::UriError
-pub fn decdn_client::uri::UriError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum decdn_client::uri::UriTarget
 pub decdn_client::uri::UriTarget::Blob
 pub decdn_client::uri::UriTarget::Bundle
@@ -816,9 +770,6 @@ pub decdn_client::DeadlineError::CapCannotOutlastItsStages::hard_cap: core::time
 pub decdn_client::DeadlineError::CapCannotOutlastItsStages::open: core::time::Duration
 pub decdn_client::DeadlineError::CapCannotOutlastItsStages::window: core::time::Duration
 pub decdn_client::DeadlineError::ZeroBudget
-impl core::error::Error for decdn_client::DeadlineError
-impl core::fmt::Display for decdn_client::DeadlineError
-pub fn decdn_client::DeadlineError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum decdn_client::FundingEvent
 pub decdn_client::FundingEvent::RunningLow
 pub decdn_client::FundingEvent::RunningLow::expires_at: u64
@@ -830,9 +781,6 @@ pub decdn_client::FundingNeeded::NewCapability::cause: decdn_client::credential:
 pub decdn_client::FundingNeeded::NewCapability::pool: alloy_primitives::aliases::B256
 pub decdn_client::FundingNeeded::PublisherPool
 pub decdn_client::FundingNeeded::PublisherPool::pool: alloy_primitives::aliases::B256
-impl core::error::Error for decdn_client::credential::FundingNeeded
-impl core::fmt::Display for decdn_client::credential::FundingNeeded
-pub fn decdn_client::credential::FundingNeeded::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum decdn_client::Recovery
 pub decdn_client::Recovery::Replaced(decdn_client::source::PoolReplaced)
 pub decdn_client::Recovery::ToppedUp(alloy_primitives::aliases::U256)
@@ -849,9 +797,6 @@ pub fn decdn_client::streamer::VerifiedReader<S>::fmt(&self, &mut core::fmt::For
 #[non_exhaustive] pub struct decdn_client::BlobTooLarge
 pub decdn_client::BlobTooLarge::ceiling: u64
 pub decdn_client::BlobTooLarge::reached: u64
-impl core::error::Error for decdn_client::BlobTooLarge
-impl core::fmt::Display for decdn_client::BlobTooLarge
-pub fn decdn_client::BlobTooLarge::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::ClockHold<'a>(_)
 impl core::ops::drop::Drop for decdn_client::stop::ClockHold<'_>
 pub fn decdn_client::stop::ClockHold<'_>::drop(&mut self)
@@ -865,9 +810,6 @@ pub decdn_client::Credential::signer: alloc::sync::Arc<alloy_signer_local::Priva
 pub struct decdn_client::CredentialMismatch
 pub decdn_client::CredentialMismatch::capability_signer: alloy_primitives::bits::address::Address
 pub decdn_client::CredentialMismatch::key: alloy_primitives::bits::address::Address
-impl core::error::Error for decdn_client::credential::CredentialMismatch
-impl core::fmt::Display for decdn_client::credential::CredentialMismatch
-pub fn decdn_client::credential::CredentialMismatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::CredentialSlot
 impl decdn_client::credential::CredentialSlot
 pub fn decdn_client::credential::CredentialSlot::current(&self) -> decdn_client::credential::Credential
@@ -907,7 +849,6 @@ impl<P, F> core::fmt::Debug for decdn_client::downloader::Downloader<P, F>
 pub fn decdn_client::downloader::Downloader<P, F>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::GaveUp
 pub decdn_client::GaveUp::idle: core::time::Duration
-impl core::error::Error for decdn_client::stop::GaveUp
 impl core::fmt::Display for decdn_client::stop::GaveUp
 pub fn decdn_client::stop::GaveUp::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::Holder
@@ -920,9 +861,6 @@ impl<S: decdn_bao_range::ingest::StreamStore> core::fmt::Debug for decdn_client:
 pub fn decdn_client::streamer::LiveReader<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::NoAffordableSource
 pub decdn_client::NoAffordableSource::deposit: alloy_primitives::aliases::U256
-impl core::error::Error for decdn_client::source_set::NoAffordableSource
-impl core::fmt::Display for decdn_client::source_set::NoAffordableSource
-pub fn decdn_client::source_set::NoAffordableSource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::NoCache
 impl decdn_client::sink::BlobCache for decdn_client::sink::NoCache
 pub fn decdn_client::sink::NoCache::caches(&self) -> bool
@@ -930,13 +868,9 @@ pub fn decdn_client::sink::NoCache::get(&self, [u8; 32], u64, u64) -> decdn_clie
 pub fn decdn_client::sink::NoCache::put(&self, [u8; 32], u64, bytes::bytes::Bytes) -> decdn_client::sink::SinkFuture<'_, ()>
 #[non_exhaustive] pub struct decdn_client::NoNodeWillServe
 pub decdn_client::NoNodeWillServe::reasons: alloc::vec::Vec<decdn_client::source_set::DeclineReason>
-impl core::error::Error for decdn_client::source_set::NoNodeWillServe
 impl core::fmt::Display for decdn_client::source_set::NoNodeWillServe
 pub fn decdn_client::source_set::NoNodeWillServe::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::NoSourceHasBlob
-impl core::error::Error for decdn_client::source_set::NoSourceHasBlob
-impl core::fmt::Display for decdn_client::source_set::NoSourceHasBlob
-pub fn decdn_client::source_set::NoSourceHasBlob::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::OpenedStream
 impl decdn_client::OpenedStream
 pub const fn decdn_client::OpenedStream::answered_at(&self) -> tokio::time::instant::Instant
@@ -989,9 +923,6 @@ pub fn decdn_client::PoolContext::fmt(&self, &mut core::fmt::Formatter<'_>) -> c
 #[non_exhaustive] pub struct decdn_client::PoolExhausted
 pub decdn_client::PoolExhausted::gap_len: u64
 pub decdn_client::PoolExhausted::gap_start: u64
-impl core::error::Error for decdn_client::driver::PoolExhausted
-impl core::fmt::Display for decdn_client::driver::PoolExhausted
-pub fn decdn_client::driver::PoolExhausted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::PoolLedger
 impl decdn_client::PoolLedger
 pub fn decdn_client::PoolLedger::attach_trust(&self, alloc::sync::Arc<decdn_client::payer_window::NodeTrust>)
@@ -1005,9 +936,6 @@ pub fn decdn_client::PoolLedger::wire_bytes(&self) -> u64
 pub struct decdn_client::PoolReplaced
 pub decdn_client::PoolReplaced::closed: decdn_incentive::lane::PoolId
 pub decdn_client::PoolReplaced::opened: decdn_incentive::lane::PoolId
-impl core::error::Error for decdn_client::source::PoolReplaced
-impl core::fmt::Display for decdn_client::source::PoolReplaced
-pub fn decdn_client::source::PoolReplaced::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::ProgressClock
 impl decdn_client::stop::ProgressClock
 pub fn decdn_client::stop::ProgressClock::hold(&self) -> decdn_client::stop::ClockHold<'_>
@@ -1041,21 +969,12 @@ pub const fn decdn_client::PullDeadlines::open(&self) -> core::time::Duration
 pub const fn decdn_client::PullDeadlines::window(&self) -> core::time::Duration
 #[non_exhaustive] pub struct decdn_client::PullStalled
 pub decdn_client::PullStalled::after: core::time::Duration
-impl core::error::Error for decdn_client::PullStalled
-impl core::fmt::Display for decdn_client::PullStalled
-pub fn decdn_client::PullStalled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::PullTimeout
 pub decdn_client::PullTimeout::after: core::time::Duration
-impl core::error::Error for decdn_client::PullTimeout
-impl core::fmt::Display for decdn_client::PullTimeout
-pub fn decdn_client::PullTimeout::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::RateAboveCeiling
 impl decdn_client::RateAboveCeiling
 pub const fn decdn_client::RateAboveCeiling::ceiling_rate_per_mb(&self) -> u64
 pub const fn decdn_client::RateAboveCeiling::quoted_rate_per_mb(&self) -> u64
-impl core::error::Error for decdn_client::RateAboveCeiling
-impl core::fmt::Display for decdn_client::RateAboveCeiling
-pub fn decdn_client::RateAboveCeiling::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::RateCeiling
 impl decdn_client::RateCeiling
 pub fn decdn_client::RateCeiling::bound(&self) -> core::option::Option<u64>
@@ -1123,13 +1042,7 @@ impl<P, F, O> core::fmt::Debug for decdn_client::streamer::Streamer<'_, P, F, O>
 pub fn decdn_client::streamer::Streamer<'_, P, F, O>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::UnprovenSize
 pub decdn_client::UnprovenSize::total_bytes: u64
-impl core::error::Error for decdn_client::UnprovenSize
-impl core::fmt::Display for decdn_client::UnprovenSize
-pub fn decdn_client::UnprovenSize::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::UnverifiedAnswer
-impl core::error::Error for decdn_client::UnverifiedAnswer
-impl core::fmt::Display for decdn_client::UnverifiedAnswer
-pub fn decdn_client::UnverifiedAnswer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::UpstreamRefused
 impl decdn_client::UpstreamRefused
 pub const fn decdn_client::UpstreamRefused::at_admission(decdn_protocol::client::StreamError) -> Self
@@ -1137,18 +1050,12 @@ pub const fn decdn_client::UpstreamRefused::before_delivery(&self) -> bool
 pub const fn decdn_client::UpstreamRefused::error(&self) -> &decdn_protocol::client::StreamError
 pub fn decdn_client::UpstreamRefused::evidence(&self) -> core::option::Option<&decdn_protocol::client::StreamResponse>
 pub const fn decdn_client::UpstreamRefused::mid_stream(decdn_protocol::client::StreamError) -> Self
-impl core::error::Error for decdn_client::UpstreamRefused
 impl core::fmt::Debug for decdn_client::UpstreamRefused
-pub fn decdn_client::UpstreamRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::fmt::Display for decdn_client::UpstreamRefused
 pub fn decdn_client::UpstreamRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub struct decdn_client::UpstreamVoucherRejected
 pub decdn_client::UpstreamVoucherRejected::bundle: core::option::Option<decdn_protocol::client::WatermarkBundle>
 pub decdn_client::UpstreamVoucherRejected::proof_generation: core::option::Option<u64>
 pub decdn_client::UpstreamVoucherRejected::reason: decdn_protocol::client::VoucherRejectReason
-impl core::error::Error for decdn_client::UpstreamVoucherRejected
-impl core::fmt::Display for decdn_client::UpstreamVoucherRejected
-pub fn decdn_client::UpstreamVoucherRejected::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::VoucherProgress
 impl decdn_client::VoucherProgress
 pub fn decdn_client::VoucherProgress::advanced(&self) -> core::option::Option<(alloy_primitives::aliases::U256, alloy_primitives::aliases::U256)>

@@ -65,7 +65,7 @@ fn registry_ctx(
     global_config: Option<&Path>,
 ) -> anyhow::Result<(ResolvedPublish, Address)> {
     let config_path = chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve_publish(chain, &file)?;
     let registry = resolved.publisher_registry_address.ok_or_else(|| {
         anyhow::anyhow!(
@@ -85,7 +85,7 @@ fn assignment_ctx(
     global_config: Option<&Path>,
 ) -> anyhow::Result<(ResolvedPublish, Address)> {
     let config_path = chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve_publish(chain, &file)?;
     let origin_assignment = resolved.origin_assignment_address.ok_or_else(|| {
         anyhow::anyhow!(
@@ -516,7 +516,7 @@ fn single_tx_receipt(decoded: Option<String>, tx: Option<B256>) -> String {
 /// guards below apply to unseating.
 const ADD_ORIGIN_HINT: &str = "the signer must be a vetted publisher (see `decdn publish vet`) \
      and own the namespace; the operator must \
-     be an active bonded node, not blacklisted, not already seated, and must fit under \
+     be a registered node, not blacklisted, not already seated, and must fit under \
      maxOriginsPerNamespace";
 
 /// What happened to one operator in the seating loop.

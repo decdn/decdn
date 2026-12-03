@@ -15,7 +15,7 @@ use tokio::task::{JoinError, JoinSet};
 use futures_util::FutureExt as _;
 use tracing::Instrument as _;
 
-use super::admission::{DeferredAdmission, VoucherSeen};
+use super::admission::{DeferredAdmission, ProofAccepted};
 use super::outcome::{ErrEnd, ResetCause, ServeEnd};
 use crate::load_shed::RequestClass;
 use crate::metrics::FirstByteClock;
@@ -109,12 +109,22 @@ impl ClientHandler {
     /// for [`APP_IDLE_TIMEOUT`] is closed (any activity re-arms the clock). This
     /// reclaims a peer that keeps the QUIC connection alive with keep-alive PINGs
     /// but sends no streams — which the transport idle timer never reaps. A
-    /// connection that has never carried a voucher closes after
+    /// connection on which no payment proof has credited the lane closes after
     /// [`UNPAID_IDLE_TIMEOUT`](super::UNPAID_IDLE_TIMEOUT) instead (ADR 005
-    /// § Unpaid streams).
-    #[allow(clippy::cognitive_complexity)] // linear accept/select loop; splitting obscures it.
+    /// § Unpaid streams); a rejected proof, or one that credits nothing, does
+    /// not count.
+    ///
+    /// The connection holds a dispatch work slot while it has a stream in
+    /// flight. A paid connection with none parks in the dispatch idle pool
+    /// ([`Permit::park`](crate::dispatch::Permit::park)), so a warm upstream or
+    /// client connection takes no work slot from a paying client (#2541), and
+    /// takes a work slot back when its next stream arrives. With the idle pool
+    /// full it keeps its work slot for the unpaid idle only, then closes with
+    /// `idle-full`; with the work pool full when a stream arrives, it closes
+    /// with `global-full`.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)] // linear accept/select loop; splitting obscures it.
     pub(super) async fn serve(self: Arc<Self>, conn: Connection) -> anyhow::Result<()> {
-        let _permit = match self.limiter.acquire(&conn) {
+        let mut permit = match self.limiter.acquire(&conn) {
             Ok(p) => p,
             Err(reason) => {
                 conn.close(
@@ -141,16 +151,29 @@ impl ClientHandler {
         // the fallback for its own unbound streams — no lane it cannot already
         // sign for.
         let bound_addr: Arc<ArcSwapOption<Address>> = Arc::new(ArcSwapOption::empty());
-        // Set once a stream on the connection carries a voucher; it picks the
-        // idle close below.
-        let voucher_seen = VoucherSeen::default();
+        // Set once the node accepts a payment proof on any stream of the
+        // connection; it picks the idle close below.
+        let proof_accepted = ProofAccepted::default();
         let peer = conn.remote_id();
 
         let paid_idle = self.idle_timeout.unwrap_or(APP_IDLE_TIMEOUT);
         let unpaid_idle = paid_idle.min(super::UNPAID_IDLE_TIMEOUT);
         let mut inflight: JoinSet<()> = JoinSet::new();
         loop {
-            let idle_timeout = if voucher_seen.get() {
+            // A paid connection with no stream in flight waits in the idle
+            // pool (a no-op when already parked). Paid means a proof credited
+            // the lane: a proof that is rejected or credits nothing buys
+            // nothing. An unpaid connection closes within the unpaid idle
+            // anyway, so it keeps its work slot rather than crowd paid warm
+            // connections out of the idle pool.
+            let idle_full = if inflight.is_empty() && proof_accepted.get() {
+                permit.park(&self.limiter).err()
+            } else {
+                None
+            };
+            // Only a parked connection waits the paid idle; a refused park
+            // keeps the work slot for the unpaid idle, then closes.
+            let idle_timeout = if permit.is_parked() {
                 paid_idle
             } else {
                 unpaid_idle
@@ -159,7 +182,23 @@ impl ClientHandler {
                 biased;
                 accepted = conn.accept_bi() => match accepted {
                     Ok((send, recv)) => {
-                        let permit = Arc::clone(&stream_sem).try_acquire_owned().ok();
+                        // A parked connection takes a work slot back for this
+                        // stream. With the work pool full it closes with the
+                        // `global-full` signal a fresh dial would get; the
+                        // close ends the stream with it.
+                        if let Err(reason) = permit.wake(&self.limiter) {
+                            tracing::debug!(
+                                %peer,
+                                reason = reason.as_str(),
+                                "client parked connection found no work slot; closing"
+                            );
+                            conn.close(
+                                VarInt::from_u32(APP_ERR_RATE_LIMITED),
+                                reason.as_str().as_bytes(),
+                            );
+                            break;
+                        }
+                        let stream_permit = Arc::clone(&stream_sem).try_acquire_owned().ok();
                         let bound = Arc::clone(&bound_addr);
                         let this = Arc::clone(&self);
                         // Boxed: the serve future is large (clippy::large_futures),
@@ -170,9 +209,9 @@ impl ClientHandler {
                             conn.clone(),
                             send,
                             recv,
-                            permit,
+                            stream_permit,
                             bound,
-                            voucher_seen.clone(),
+                            proof_accepted.clone(),
                             peer,
                         ));
                         inflight.spawn(
@@ -220,8 +259,8 @@ impl ClientHandler {
                 // ADR 005 §Connection lifetime: close the connection after
                 // `idle_timeout` elapses with no stream — measured from the last
                 // stream's close, or from accept if none ever opened. A
-                // connection that has never carried a voucher has the short
-                // unpaid idle (ADR 005 § Unpaid streams).
+                // connection with no accepted proof has the short unpaid idle
+                // (ADR 005 § Unpaid streams).
                 // Gated on `is_empty()` so an active stream keeps the connection
                 // open; the fresh `sleep` per iteration re-arms on any activity,
                 // so the clock counts from the last stream's close. `biased`
@@ -230,10 +269,23 @@ impl ClientHandler {
                 () = tokio::time::sleep(idle_timeout), if inflight.is_empty() => {
                     // A clean lifecycle close, not a fault — use the no-error
                     // code. Metered + logged so the reaper's firing rate (the
-                    // streamless-keep-alive abuse pattern) is visible to operators.
-                    self.metrics.client_idle_close();
-                    tracing::debug!(?idle_timeout, "client connection idle-closed");
-                    conn.close(VarInt::from_u32(APP_ERR_NO_ERROR), b"idle");
+                    // streamless-keep-alive abuse pattern) is visible to
+                    // operators. A paid connection the full idle pool refused
+                    // is not that pattern: `decdn_dispatch_park_refused_total`
+                    // already counts it, so it closes `idle-full` unmetered here.
+                    let reason = if let Some(refused) = idle_full {
+                        tracing::debug!(
+                            %peer,
+                            reason = refused.as_str(),
+                            "client idle pool full; closing the paid connection"
+                        );
+                        refused.as_str()
+                    } else {
+                        self.metrics.client_idle_close();
+                        tracing::debug!(?idle_timeout, "client connection idle-closed");
+                        "idle"
+                    };
+                    conn.close(VarInt::from_u32(APP_ERR_NO_ERROR), reason.as_bytes());
                     break;
                 }
                 Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
@@ -346,7 +398,7 @@ impl ClientHandler {
         mut recv: RecvStream,
         permit: Option<OwnedSemaphorePermit>,
         bound_addr: Arc<ArcSwapOption<Address>>,
-        voucher_seen: VoucherSeen,
+        proof_accepted: ProofAccepted,
         peer: PublicKey,
     ) -> anyhow::Result<ServeEnd> {
         // Stream-cap exhausted: reset the stream before reading anything and with
@@ -806,7 +858,7 @@ impl ClientHandler {
                         total,
                         request_class,
                         client_node_id,
-                        voucher_seen,
+                        proof_accepted,
                     );
                     // Boxed: the serve future is large
                     // (clippy::large_futures).
@@ -838,8 +890,8 @@ impl ClientHandler {
             // The network miss path (ADR 005 § Discovery opens) runs only for a
             // requester that is not an active staker: a node that pulls for
             // another node would chain proxies and close pull loops among
-            // partial holders. A staker, a latency probe, and any requester of a
-            // node with no pull-through wired get a refusal at once, with no
+            // partial holders. A staker, and any requester of a node with no
+            // pull-through wired, get a refusal at once, with no
             // pool, chain or upstream work: `NotFound`, or `InternalError` when
             // the own-origin probe above hit a fault (#1129). The refusal
             // advertises the blocks the store holds whole, so a partial holder
@@ -847,9 +899,6 @@ impl ClientHandler {
             // blocks.
             let no_miss_path = match self.pull_through_origin.as_ref() {
                 None => Err(MissPath::NoPullThrough),
-                Some(_) if req.hash == decdn_protocol::LATENCY_PROBE_HASH => {
-                    Err(MissPath::LatencyProbe)
-                }
                 Some(origin) if origin.is_active_staker(client_node_id.0) => {
                     Err(MissPath::StakerRequester)
                 }
@@ -891,7 +940,7 @@ impl ClientHandler {
                 0,
                 request_class,
                 client_node_id,
-                voucher_seen,
+                proof_accepted,
             );
             // Boxed: the serve future is large; keep it off the `serve_stream`
             // stack frame (clippy::large_futures).
@@ -973,7 +1022,7 @@ impl ClientHandler {
             total_bytes,
             request_class,
             client_node_id,
-            voucher_seen,
+            proof_accepted,
         );
 
         // Build and sign the success response. A complete blob serves every

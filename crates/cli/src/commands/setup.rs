@@ -1,19 +1,28 @@
 //! `decdn setup` — guided node onboarding wizard (ADR 019, #933).
 //!
-//! Thin orchestration over the existing primitives — `key-gen`, `node bond`,
-//! `node register` — with the pre-flight checks that catch the
-//! mis-ordered-step / under-funded-wallet failure class ADR 019 § Context
+//! Thin orchestration over the existing primitives (`key-gen`, `node declare`,
+//! `node deposit fund`, `node register`) with the pre-flight checks that catch
+//! the mis-ordered-step / under-funded-wallet failure class ADR 019 § Context
 //! calls out *before* any transaction is submitted, plus a final on-chain
 //! readiness summary. It introduces **no new on-chain logic**: every contract
-//! call here is one the primitives already make (`bond::execute`,
-//! `register::submit_registration`, and read-only `CapacityBond` views).
+//! call here is one the primitives already make (`declare::execute`,
+//! `deposit::execute_fund`, `register::submit_registration`, and read-only
+//! registry views).
 //!
-//! Flow: pre-flight → confirm → bond → register → readiness. The signer is
-//! built up front and shared across bond + register, so the keystore is
-//! decrypted once for the on-chain phase. (On a first run that *generates*
-//! keys, `key-gen` sets the password and the subsequent signer load decrypts
-//! with it — two prompts only when the password isn't supplied via
-//! `DECDN_KEYSTORE_PASSWORD` / `--keystore-password-file`.)
+//! Flow: pre-flight → confirm → declare → fund → register → readiness. The
+//! declaration lands first so the deposit is sized for the declared capacity,
+//! and the deposit lands before the registration so `registerNode` joins the
+//! node from the next epoch. Each step skips what is already in place (the
+//! capacity declared, the deposit at its target, the node registered), so a
+//! re-run converges. The deposit target is
+//! [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the effective capacity
+//! and the live rate, the rate the join is checked against.
+//!
+//! The signer is built up front and shared across the on-chain steps, so the
+//! keystore is decrypted once for the on-chain phase. (On a first run that
+//! *generates* keys, `key-gen` sets the password and the subsequent signer
+//! load decrypts with it: two prompts only when the password isn't supplied
+//! via `DECDN_KEYSTORE_PASSWORD` / `--keystore-password-file`.)
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -30,9 +39,8 @@ use decdn_incentive::capacity_bond::CapacityBond;
 use decdn_incentive::eth_identity;
 use decdn_incentive::payment_pool::PaymentPool;
 
-use crate::commands::civil_time::days_from_civil;
 use crate::commands::node::format_usdc;
-use crate::commands::{bond, chain_ctx, key_gen, node, register, terms};
+use crate::commands::{chain_ctx, declare, deposit, key_gen, node, register, terms};
 use crate::known_chains;
 
 /// Clock synchronization (ADR 019): the local clock should be within
@@ -41,7 +49,7 @@ use crate::known_chains;
 const CLOCK_SKEW_LIMIT_SECS: i64 = 10;
 
 /// Conservative upper bound on the total gas for the on-chain onboarding transactions
-/// (`approve` + `bond` + `declareMbps` + `registerNode`). Used only to size
+/// (`declareMbps` + `approve` + `fund` + `registerNode`). Used only to size
 /// the native-gas pre-flight check, so an over-estimate is the safe direction.
 const PREFLIGHT_GAS_UNITS: u64 = 600_000;
 
@@ -111,7 +119,7 @@ impl Preflight {
         }
     }
 
-    /// TOKEN balance covers the bond shortfall.
+    /// TOKEN balance covers the deposit top-up.
     fn token_ok(&self) -> bool {
         self.token_balance >= self.shortfall
     }
@@ -217,15 +225,15 @@ enum BuyerUsdcPlan {
 }
 
 /// Entry point for `decdn setup`.
-// `run` is a linear onboarding script (pre-flight → confirm → bond → register →
-// readiness); the branch count reads as complex to clippy but the control flow
+// `run` is a linear onboarding script (pre-flight → confirm → declare → fund →
+// register → readiness); the branch count reads as complex to clippy but the control flow
 // is top-to-bottom with no shared mutable state, so splitting it further would
 // scatter the sequence rather than clarify it.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
+    let loaded = chain_ctx::load_config(config_path)?;
+    let resolved = chain_ctx::resolve(&args.chain, &loaded.file)?;
     let cb_addr = resolved.capacity_bond_address;
     let json = args.chain.common.json;
     let dry_run = args.chain.common.dry_run;
@@ -238,7 +246,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     // due. Either way the chosen multiaddrs are checked against the on-chain
     // size ceiling before the terms prompt and any transaction.
     let clean_slate_external = (args.multiaddrs.is_empty() && !key_path.exists())
-        .then(|| file.external_addrs())
+        .then(|| chain_ctx::external_addrs(&loaded.file))
         .transpose()?;
     let default_keystore = eth_identity::keystore_path(&resolved.data_dir);
     let mut keys_generated = false;
@@ -257,7 +265,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                 );
                 return dry_run_without_keys(
                     &resolved,
-                    &file,
+                    &loaded,
                     cb_addr,
                     args.mbps,
                     &args.multiaddrs,
@@ -277,13 +285,13 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         }
     }
 
-    // ---- Load the signer once; share it across bond + register. Derive the
-    //      local node id for the register-divergence guard below. ----
+    // ---- Load the signer once; share it across the on-chain steps. Derive
+    //      the local node id for the register-divergence guard below. ----
     let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
     let operator = signer.address();
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond_contract = CapacityBond::new(cb_addr, &provider);
+    let registry = CapacityBond::new(cb_addr, &provider);
     let node_secret = identity::load_or_generate(&resolved.data_dir).with_context(|| {
         format!(
             "failed to load node key from {}",
@@ -302,13 +310,18 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         .get_chain_id()
         .await
         .context("rpc_url is not reachable (failed to read chainId)")?;
-    // `build_plan` validates the tier band and reads `bondRequired`/target/shortfall.
-    let plan = bond::build_plan(&bond_contract, operator, U256::from(args.mbps), cb_addr).await?;
-    let token_balance = Erc20::new(plan.token, &provider)
+    // The declaration, the deposit target and the top-up toward it.
+    let plan = build_onboard_plan(&registry, operator, args.mbps).await?;
+    let token_balance = Erc20::new(plan.fund.state.token, &provider)
         .balanceOf(operator)
         .call()
         .await
-        .with_context(|| format!("failed to read TOKEN balance from {}", plan.token))?;
+        .with_context(|| {
+            format!(
+                "failed to read TOKEN balance from {}",
+                plan.fund.state.token
+            )
+        })?;
     let native_balance = provider
         .get_balance(operator)
         .await
@@ -318,7 +331,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         .await
         .context("failed to read gas price")?;
     let clock_skew = measure_clock_skew(&resolved.rpc_url).await;
-    let buyer_usdc = match buyer_usdc_plan(&file) {
+    let buyer_usdc = match buyer_usdc_plan(&loaded.file) {
         BuyerUsdcPlan::Off => None,
         BuyerUsdcPlan::Settled(row) => Some(row),
         BuyerUsdcPlan::Read {
@@ -337,7 +350,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         }),
     };
 
-    // The bond-phase transactions. Over-estimate is the safe direction.
+    // The onboarding transactions. Over-estimate is the safe direction.
     let gas_needed = U256::from(PREFLIGHT_GAS_UNITS) * U256::from(gas_price);
 
     let pf = Preflight {
@@ -345,7 +358,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         signing_chain_id: resolved.chain_id,
         clock_skew,
         token_balance,
-        shortfall: plan.shortfall,
+        shortfall: plan.fund.amount,
         native_balance,
         gas_needed,
         buyer_usdc,
@@ -363,7 +376,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         json,
         "token_balance",
         status(pf.token_ok()),
-        &format!("need {} base units, hold {token_balance}", plan.shortfall),
+        &format!("need {} base units, hold {token_balance}", plan.fund.amount),
     );
     check_line(
         json,
@@ -382,23 +395,22 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
 
     // ---- Dry run: report and stop before submitting anything. ----
     if dry_run {
-        // Human mode prints the bond plan inline; JSON mode emits a single
-        // aggregated object below (no second JSON object from `write_plan`).
+        // Human mode prints the plan inline; JSON mode emits a single
+        // aggregated object below (no second JSON object from the writers).
         if !json {
-            println!("bond (dry-run):");
             let mut out = io::stdout().lock();
-            bond::write_plan(&mut out, &plan, false, &bond::Outcome::default(), true)
-                .context("failed to write dry-run bond plan")?;
+            write_onboard(&mut out, &plan, &OnboardOutcome::default(), true)
+                .context("failed to write the dry-run plan")?;
         }
-        let readiness = read_readiness(&bond_contract, operator).await?;
+        let readiness = read_readiness(&registry, operator).await?;
         // Only a registration that is due reads the multiaddrs, and checks them
         // against the on-chain size ceiling as the live run does.
         let multiaddr_count =
-            match registration_status(readiness.node_id, readiness.active, local_node_id) {
+            match registration_status(readiness.node_id, readiness.registered, local_node_id) {
                 RegistrationStatus::Due => {
                     let multiaddrs =
-                        register::registration_multiaddrs(&args.multiaddrs, &file, None)?;
-                    register::ensure_multiaddrs_fit(&bond_contract, cb_addr, &multiaddrs).await?;
+                        register::registration_multiaddrs(&args.multiaddrs, &loaded, None)?;
+                    register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
                     multiaddrs.len()
                 }
                 RegistrationStatus::AlreadyRegistered | RegistrationStatus::Divergent => 0,
@@ -411,7 +423,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
                     &pf,
                     keys_generated,
                     &plan,
-                    &bond::Outcome::default(),
+                    &OnboardOutcome::default(),
                     None,
                     true,
                     Some(&readiness),
@@ -438,17 +450,12 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     // ---- Register-divergence guard (before any tx). The operator must be
     //      unbound, or bound to *this* node key — never silently register a
     //      different key while reporting success. ----
-    let bound = bond_contract
-        .nodeIdOf(operator)
-        .call()
-        .await
-        .with_context(|| format!("failed to read nodeIdOf from CapacityBond at {cb_addr}"))?;
-    let already_registered = match registration_status(bound.nodeId, bound.active, local_node_id) {
+    let (bound_node_id, registered) = read_registration(&registry, operator).await?;
+    let already_registered = match registration_status(bound_node_id, registered, local_node_id) {
         RegistrationStatus::Divergent => anyhow::bail!(
-            "operator {operator:#x} is already bound on-chain to node {:#x}, but the local \
-                 node key is {local_node_id:#x}; setup will not register a different key. Restore \
-                 the bound key under {}, or run `decdn node deregister` first",
-            bound.nodeId,
+            "operator {operator:#x} is already bound on-chain to node {bound_node_id:#x}, but \
+             the local node key is {local_node_id:#x}; setup will not register a different key. \
+             Restore the bound key under {}, or run `decdn node deregister` first",
             resolved.data_dir.display(),
         ),
         RegistrationStatus::AlreadyRegistered => true,
@@ -463,69 +470,52 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
     //      any transaction. ADR 019
     //      § Terms Acceptance: the operator accepts the current terms *before*
     //      any transaction, so a refusal / stale-client abort happens before
-    //      the bond is spent. ----
+    //      any TOKEN moves. ----
     let registration = if already_registered {
         None
     } else {
         let multiaddrs =
-            register::registration_multiaddrs(&args.multiaddrs, &file, clean_slate_external)?;
-        register::ensure_multiaddrs_fit(&bond_contract, cb_addr, &multiaddrs).await?;
-        let terms_hash = accept_current_terms(&bond_contract, cb_addr, args.accept_terms).await?;
+            register::registration_multiaddrs(&args.multiaddrs, &loaded, clean_slate_external)?;
+        register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
+        let terms_hash = accept_current_terms(&registry, cb_addr, args.accept_terms).await?;
         Some((terms_hash, multiaddrs))
     };
 
     // ---- Confirm before submitting (unless --yes). ----
-    if !args.yes
-        && !confirm(plan.shortfall, plan.target, args.mbps)
-            .context("failed to read confirmation from stdin")?
-    {
+    if !args.yes && !confirm(&plan).context("failed to read confirmation from stdin")? {
         anyhow::bail!(
             "aborted by operator (no confirmation); re-run with --yes for non-interactive use"
         );
     }
 
-    // ---- Live phases (bond → register → read-back). ----
+    // ---- Live phases (declare → fund → register → read-back). ----
     //
     // Every outcome is owned HERE, outside the fallible section, so a sequence
     // that fails part-way is still reported (#1355). This matters most under
     // `--json`, where the aggregated summary below is the *only* carrier of the
-    // bond transaction hashes: propagating straight out of a phase printed
-    // nothing at all, leaving an operator whose TOKEN had been bonded with no
-    // record of it. One reporting site rather than a bail-out per phase, so it
-    // cannot go stale when a phase is added (#1355 review).
-    let mut bond_outcome = bond::Outcome::default();
+    // transaction hashes. One reporting site rather than a bail-out per phase,
+    // so it cannot go stale when a phase is added (#1355 review).
+    let mut onboard_outcome = OnboardOutcome::default();
     let mut register_outcome: Option<register::RegisterOutcome> = None;
     // Separate from `register_outcome` because `submit_registration` returns its
     // outcome by value: on an unreadable receipt the `Err` takes the outcome
     // with it, and this slot is the only thing that survives to name the
     // in-flight registration in the partial summary.
     let mut register_tx: Option<B256> = None;
-    let mut bond_reported = false;
-    // Whether the bond phase itself completed. Gates the re-run guidance below:
-    // after a successful bond, a later phase failing carries no bond hazard.
-    let mut bond_done = false;
+    let mut onboard_reported = false;
+    // Whether the declare and fund steps completed. Gates the re-run guidance
+    // below: once they landed, a later phase failing carries no funding hazard.
+    let mut onboard_done = false;
 
     let live: anyhow::Result<Readiness> = async {
-        // ---- Bond (idempotent stake-to-tier). ----
-        if !json {
-            println!("bond:");
-        }
-        bond::execute(
-            &bond_contract,
-            &provider,
-            &plan,
-            operator,
-            cb_addr,
-            U256::from(args.mbps),
-            &mut bond_outcome,
-        )
-        .await?;
-        bond_done = true;
+        // ---- Declare, then fund (each skipped when already in place). ----
+        execute_onboard(&registry, &provider, &plan, &mut onboard_outcome).await?;
+        onboard_done = true;
         if !json {
             let mut out = io::stdout().lock();
-            bond::write_plan(&mut out, &plan, false, &bond_outcome, false)
-                .context("failed to write bond result")?;
-            bond_reported = true;
+            write_onboard(&mut out, &plan, &onboard_outcome, false)
+                .context("failed to write the deposit result")?;
+            onboard_reported = true;
         }
 
         // ---- Register (skipped only when *this* key is already bound *and*
@@ -562,7 +552,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         }
 
         // ---- Readiness summary (read back on-chain state). ----
-        read_readiness(&bond_contract, operator).await
+        read_readiness(&registry, operator).await
     }
     .await;
 
@@ -578,7 +568,7 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
             &pf,
             keys_generated,
             &plan,
-            &bond_outcome,
+            &onboard_outcome,
             register_outcome.as_ref(),
             false,
             readiness,
@@ -593,34 +583,32 @@ pub async fn run(args: &cli::SetupArgs, global_config: Option<&Path>) -> anyhow:
         Ok(readiness) => readiness,
         Err(err) => {
             // The single partial-report site. In `--json` the summary carries
-            // every landed hash (swap, bond, register) with `partial: true`; in
-            // human mode each phase already printed its own result as it landed,
-            // so the only gap is a bond that failed before reaching its writer.
+            // every landed hash (declare, approve, fund, register) with
+            // `partial: true`; in human mode each phase already printed its own
+            // result as it landed, so the only gap is a declare or fund that
+            // failed before reaching its writer.
             //
             // The write is NOT `?`-ed: a broken stdout must never displace the
-            // chain error, which is the whole payload here (same discipline as
-            // `bond::run`, and `println!` is avoided because it *panics* on
-            // EPIPE — `decdn setup --json | head` would otherwise abort instead
-            // of reporting).
+            // chain error, which is the whole payload here, and `println!` is
+            // avoided because it *panics* on EPIPE (`decdn setup --json | head`
+            // would otherwise abort instead of reporting).
             let write_result = if json {
                 writeln!(io::stdout().lock(), "{}", summary(None))
-            } else if bond_reported {
+            } else if onboard_reported {
                 Ok(())
             } else {
-                bond::write_plan(&mut io::stdout().lock(), &plan, false, &bond_outcome, false)
+                write_onboard(&mut io::stdout().lock(), &plan, &onboard_outcome, false)
             };
             if let Err(write_err) = write_result {
                 eprintln!("warning: failed to write the partial setup report: {write_err}");
             }
-            // Same guidance `bond::run` attaches, and only when the BOND phase
-            // failed: `setup` reuses `bond::execute` so it carries the identical
-            // re-run hazard, and it is the documented onboarding entry point
-            // people blind-retry. A later phase failing after a confirmed bond
-            // has no such hazard, and the hint would misdescribe it.
-            if bond_done {
+            // The re-run guidance applies only when the declare or fund step
+            // failed: a re-run while a `fund` is pending funds again. A later
+            // phase failing after those landed carries no such hazard.
+            if onboard_done {
                 return Err(err);
             }
-            return Err(err).context(bond::resume_hint(&bond_outcome));
+            return Err(err).context(onboard_resume_hint(&onboard_outcome));
         }
     };
 
@@ -699,36 +687,40 @@ fn precheck_keys(
 }
 
 /// Whether the operator's on-chain binding calls for a fresh registration,
-/// derived from `CapacityBond.nodeIdOf` (the bound node id and its `active`
-/// flag) against the local node key.
+/// derived from the bound node id (`addressToNodeId`) and registry membership
+/// (`getNodeByAddress.active`) against the local node key.
 enum RegistrationStatus {
     /// The operator is bound to a *different*, non-zero node key than the local
     /// one. Setup refuses rather than silently overwrite that binding with a new
     /// key (which would strand the previously bound key).
     Divergent,
-    /// This node key is already bound and active; registration is skipped.
+    /// This node key is already bound and registered; registration is skipped.
     AlreadyRegistered,
     /// A (re-)registration is due: the operator is unbound, or bound to this key
-    /// but currently inactive. `deregisterNode` clears `active` yet leaves the
-    /// address↔nodeId binding in place, so a deregistered node keeps its binding
-    /// and still needs to re-register to become active again.
+    /// but not registered. `deregisterNode` clears the registration yet leaves
+    /// the address↔nodeId binding in place, so a deregistered node keeps its
+    /// binding and still needs to re-register.
     Due,
 }
 
 /// Classify the operator's binding for the register-divergence guard. Pure over
-/// the on-chain read so the same-node inactive (deregistered) case is covered by
-/// unit tests. A binding to a different, non-zero node id is `Divergent`
-/// regardless of `active`; the same node id is `AlreadyRegistered` only while it
-/// is `active`, and `Due` once it is not.
+/// the on-chain read so the same-node deregistered case is covered by unit
+/// tests. A binding to a different, non-zero node id is `Divergent` regardless
+/// of `registered`; the same node id is `AlreadyRegistered` only while it is
+/// `registered`, and `Due` once it is not.
+///
+/// `registered` is registry membership, never `isActive`: a node registered
+/// this epoch participates only from the next one, and a second
+/// `registerNode` reverts `NodeAlreadyRegistered`.
 fn registration_status(
     bound_node_id: B256,
-    bound_active: bool,
+    registered: bool,
     local_node_id: B256,
 ) -> RegistrationStatus {
     if bound_node_id != B256::ZERO && bound_node_id != local_node_id {
         return RegistrationStatus::Divergent;
     }
-    if bound_node_id == local_node_id && bound_active {
+    if bound_node_id == local_node_id && registered {
         RegistrationStatus::AlreadyRegistered
     } else {
         RegistrationStatus::Due
@@ -739,68 +731,203 @@ fn registration_status(
 /// hash and require the operator to accept it. Returns the hash to feed a due
 /// registration.
 async fn accept_current_terms<P: Provider + Clone>(
-    bond_contract: &CapacityBond::CapacityBondInstance<P>,
+    registry: &CapacityBond::CapacityBondInstance<P>,
     cb_addr: Address,
     accept_flag: bool,
 ) -> anyhow::Result<B256> {
-    let hash = bond_contract
-        .currentTermsHash()
-        .call()
-        .await
-        .with_context(|| {
-            format!("failed to read currentTermsHash from CapacityBond at {cb_addr}")
-        })?;
+    let hash = registry.currentTermsHash().call().await.with_context(|| {
+        format!("failed to read currentTermsHash from the registry at {cb_addr}")
+    })?;
     terms::ensure_accepted_async(hash, accept_flag).await?;
     Ok(hash)
 }
 
+/// The operator's bound node id and registry membership.
+async fn read_registration<P: Provider + Clone>(
+    registry: &CapacityBond::CapacityBondInstance<P>,
+    operator: Address,
+) -> anyhow::Result<(B256, bool)> {
+    let ctx = || {
+        format!(
+            "failed to read the registration from {}",
+            registry.address()
+        )
+    };
+    let node_id = registry
+        .addressToNodeId(operator)
+        .call()
+        .await
+        .with_context(ctx)?;
+    let registered = registry
+        .getNodeByAddress(operator)
+        .call()
+        .await
+        .with_context(ctx)?
+        .active;
+    Ok((node_id, registered))
+}
+
 /// On-chain registration state, read back for the readiness summary.
 struct Readiness {
-    active: bool,
-    active_bond: U256,
+    /// Registry membership.
+    registered: bool,
+    /// Participates in the current epoch (`isActive`). A node registered with
+    /// a deposit participates from the next epoch.
+    participating: bool,
+    /// The first epoch of the live run (`participatingSince`), or 0 with no
+    /// live run: tells a run that starts next epoch from one that never
+    /// joined.
+    participating_since: u64,
+    /// The projected deposit, in base units.
+    deposit: U256,
     declared_mbps: U256,
     node_id: B256,
 }
 
-/// Read the operator's current `CapacityBond` registration state.
+/// Read the operator's current registration state.
 async fn read_readiness<P: Provider + Clone>(
-    bond_contract: &CapacityBond::CapacityBondInstance<P>,
+    registry: &CapacityBond::CapacityBondInstance<P>,
     operator: Address,
 ) -> anyhow::Result<Readiness> {
-    let ctx = || "failed to read CapacityBond readiness state".to_string();
-    let active = bond_contract
-        .isActive(operator)
+    let ctx = || "failed to read the registry readiness state".to_string();
+    let (node_id, registered) = read_registration(registry, operator).await?;
+    let participating = registry.isActive(operator).call().await.with_context(ctx)?;
+    let participating_since = registry
+        .participatingSince(operator)
         .call()
         .await
         .with_context(ctx)?;
-    let active_bond = bond_contract
-        .activeBond(operator)
+    let deposit = registry
+        .projectedDeposit(operator)
         .call()
         .await
         .with_context(ctx)?;
-    let declared_mbps = bond_contract
+    let declared_mbps = registry
         .declaredMbps(operator)
         .call()
         .await
         .with_context(ctx)?;
-    let bound = bond_contract
-        .nodeIdOf(operator)
-        .call()
-        .await
-        .with_context(ctx)?;
     Ok(Readiness {
-        active,
-        active_bond,
+        registered,
+        participating,
+        participating_since,
+        deposit,
         declared_mbps,
-        node_id: bound.nodeId,
+        node_id,
     })
 }
 
+/// The capacity and deposit steps `setup` runs before registering.
+struct OnboardPlan {
+    /// The `declareMbps` step.
+    declare: declare::Plan,
+    /// The `fund` step. Its `amount` is the top-up toward `target` (0 when the
+    /// deposit already covers it) and its `effective_mbps` is the capacity
+    /// after the declaration.
+    fund: deposit::FundPlan,
+    /// The deposit setup aims for: `epochs × effective_mbps × rate`.
+    target: U256,
+}
+
+/// Transaction hashes from the declare and fund steps.
+#[derive(Default)]
+struct OnboardOutcome {
+    declare: Option<B256>,
+    fund: deposit::FundOutcome,
+}
+
+impl OnboardOutcome {
+    /// Whether any transaction may have taken effect.
+    const fn submitted(&self) -> bool {
+        self.declare.is_some() || self.fund.submitted()
+    }
+}
+
+/// The top-up toward `target` from a projected deposit of `deposit`: zero
+/// when the deposit already covers it, which is what makes a re-run converge.
+const fn top_up(target: U256, deposit: U256) -> U256 {
+    target.saturating_sub(deposit)
+}
+
+/// Read chain state and plan the declare and fund steps.
+async fn build_onboard_plan<P: Provider + Clone>(
+    registry: &CapacityBond::CapacityBondInstance<P>,
+    operator: Address,
+    mbps: u64,
+) -> anyhow::Result<OnboardPlan> {
+    let declare = declare::build_plan(registry, operator, mbps).await?;
+    let state = deposit::read_state(registry, operator).await?;
+    let effective_mbps = declare.effective_mbps();
+    let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
+    let target = deposit::epochs_burn(epochs, effective_mbps, state.rate)
+        .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
+    Ok(OnboardPlan {
+        declare,
+        fund: deposit::FundPlan {
+            operator,
+            payer: operator,
+            registry: *registry.address(),
+            amount: top_up(target, state.deposit),
+            epochs: Some(epochs),
+            state: deposit::DepositState {
+                effective_mbps,
+                ..state
+            },
+        },
+        target,
+    })
+}
+
+/// Declare (when the capacity differs), then fund the top-up (when there is
+/// one). `outcome` is caller-owned so a partial sequence survives the error.
+async fn execute_onboard<P: Provider + Clone>(
+    registry: &CapacityBond::CapacityBondInstance<P>,
+    provider: P,
+    plan: &OnboardPlan,
+    outcome: &mut OnboardOutcome,
+) -> anyhow::Result<()> {
+    declare::execute(registry, &plan.declare, &mut outcome.declare).await?;
+    if plan.fund.amount > U256::ZERO {
+        deposit::execute_fund(registry, provider, &plan.fund, &mut outcome.fund).await?;
+    }
+    Ok(())
+}
+
+/// Human-mode report of the declare and fund steps, reusing the primitives'
+/// writers.
+fn write_onboard(
+    w: &mut impl io::Write,
+    plan: &OnboardPlan,
+    outcome: &OnboardOutcome,
+    dry_run: bool,
+) -> io::Result<()> {
+    writeln!(w, "declare{}:", if dry_run { " (dry-run)" } else { "" })?;
+    declare::write_plan(w, &plan.declare, false, outcome.declare, dry_run)?;
+    writeln!(w, "deposit{}:", if dry_run { " (dry-run)" } else { "" })?;
+    writeln!(w, "target_deposit_base={}", plan.target)?;
+    deposit::write_fund_plan(w, &plan.fund, false, &outcome.fund, dry_run)
+}
+
+/// Guidance attached to a failed declare or fund step, naming the latest step
+/// that may have taken effect.
+fn onboard_resume_hint(outcome: &OnboardOutcome) -> String {
+    match outcome.declare {
+        Some(tx) if !outcome.fund.submitted() => format!(
+            "declareMbps tx {tx:#x} may have taken effect: it was submitted, and if the error \
+             below is a receipt-fetch timeout rather than a revert its outcome is still \
+             unknown. No fund is recorded as having taken effect, but if the cause below says \
+             a send's outcome is unknown, one may have been broadcast: check this signer's \
+             pending and mined transactions and `projectedDeposit`. Do NOT re-run until \
+             {tx:#x} has settled. A re-run then skips the declaration and tops up the deposit."
+        ),
+        _ => deposit::fund_resume_hint(&outcome.fund),
+    }
+}
+
 /// A keys-absent dry run can't decrypt a keystore (none exists yet), so it
-/// reads only the operator-independent curve through a read-only provider and
-/// reports what *would* run. It still validates the tier band so an out-of-band
-/// `--mbps` is flagged here exactly as `build_plan` would on the keyed path.
-/// A clean slate always registers, so it also checks the registration
+/// reads only the operator-independent figures (the floor a join takes and
+/// the live rate) through a read-only provider and reports what *would*
+/// run. A clean slate always registers, so it also checks the registration
 /// multiaddrs against the on-chain size ceiling, as the live run does, from
 /// `external`, the `network.external_addrs` list `run` already parsed (`None`
 /// when `--multiaddr` is given).
@@ -809,7 +936,7 @@ async fn read_readiness<P: Provider + Clone>(
 /// read.
 async fn dry_run_without_keys(
     resolved: &chain_ctx::Resolved,
-    file: &chain_ctx::FileConfig,
+    loaded: &chain_ctx::LoadedConfig,
     cb_addr: Address,
     mbps: u64,
     explicit_multiaddrs: &[String],
@@ -826,37 +953,33 @@ async fn dry_run_without_keys(
                 resolved.rpc_url.len()
             )
         })?);
-    let bond_contract = CapacityBond::new(cb_addr, &provider);
-    let m = U256::from(mbps);
-    let min_cap = bond_contract
-        .minCapacityMbps()
+    let registry = CapacityBond::new(cb_addr, &provider);
+    let min_declared = registry
+        .minDeclaredMbps()
         .call()
         .await
-        .context("failed to read minCapacityMbps (RPC reachable?)")?;
-    let max_cap = bond_contract
-        .maxCapacityMbps()
+        .context("failed to read minDeclaredMbps (RPC reachable?)")?;
+    let k = registry.k().call().await.context("failed to read k")?;
+    let token = registry
+        .token()
         .call()
         .await
-        .context("failed to read maxCapacityMbps")?;
-    anyhow::ensure!(
-        m >= min_cap && m <= max_cap,
-        "declared capacity {mbps} Mbps is outside the on-chain band [{min_cap}, {max_cap}]; \
-         declareMbps would revert",
-    );
-    let required = bond_contract
-        .bondRequired(m)
+        .context("failed to read token")?;
+    let total_supply = Erc20::new(token, &provider)
+        .totalSupply()
         .call()
         .await
-        .context("failed to read bondRequired")?;
-    let min_bond = bond_contract
-        .minBond()
-        .call()
-        .await
-        .context("failed to read minBond")?;
-    let target = min_bond.max(required);
-    let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, file, external)?;
-    register::ensure_multiaddrs_fit(&bond_contract, cb_addr, &multiaddrs).await?;
-    let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(file));
+        .with_context(|| format!("failed to read totalSupply from {token}"))?;
+    let rate = deposit::live_rate(k, total_supply)
+        .with_context(|| format!("k {k} × totalSupply {total_supply} overflows"))?;
+    // A fresh address holds no run, so it pays for `max(mbps, minDeclaredMbps)`.
+    let effective_mbps = U256::from(mbps).max(min_declared);
+    let epochs = cli::DEFAULT_DEPOSIT_EPOCHS;
+    let target = deposit::epochs_burn(epochs, effective_mbps, rate)
+        .with_context(|| format!("{epochs} epochs × {effective_mbps} Mbps × rate overflows"))?;
+    let multiaddrs = register::registration_multiaddrs(explicit_multiaddrs, loaded, external)?;
+    register::ensure_multiaddrs_fit(&registry, cb_addr, &multiaddrs).await?;
+    let buyer_usdc = keyless_buyer_usdc(buyer_usdc_plan(&loaded.file));
     if json {
         let value = serde_json::json!({
             "dry_run": true,
@@ -866,8 +989,10 @@ async fn dry_run_without_keys(
                 "buyer_usdc": buyer_usdc_json(buyer_usdc.as_ref()),
             },
             "mbps": mbps,
-            "bond_required_base": required.to_string(),
-            "target_bond_base": target.to_string(),
+            "effective_mbps": effective_mbps.to_string(),
+            "epochs": epochs,
+            "rate_base": rate.to_string(),
+            "target_deposit_base": target.to_string(),
         });
         println!("{value}");
     } else {
@@ -880,10 +1005,12 @@ async fn dry_run_without_keys(
                 &buyer_usdc_detail(buyer, None, usdc_faucet(resolved.chain_id)),
             );
         }
-        println!("bond (dry-run, no keys yet):");
+        println!("deposit (dry-run, no keys yet):");
         println!("  mbps={mbps}");
-        println!("  bond_required_base={required}");
-        println!("  target_bond_base={target}");
+        println!("  effective_mbps={effective_mbps}");
+        println!("  epochs={epochs}");
+        println!("  rate_base={rate}");
+        println!("  target_deposit_base={target}");
         println!("note: run setup without --dry-run to generate keys and submit");
     }
     Ok(())
@@ -938,11 +1065,11 @@ fn clock_detail(skew: Option<i64>) -> String {
 /// `PaymentPool` the node buys on, the first pool of the first
 /// `[[blockchain.payment_chains]]` entry. A value the daemon refuses to start
 /// with settles the row as a config error.
-fn buyer_usdc_plan(file: &chain_ctx::FileConfig) -> BuyerUsdcPlan {
-    if !file.pull_through() {
+fn buyer_usdc_plan(file: &decdn_common::config::FileConfig) -> BuyerUsdcPlan {
+    if !chain_ctx::pull_through(file) {
         return BuyerUsdcPlan::Off;
     }
-    let working_deposit = file.buyer_working_deposit_micro_usdc();
+    let working_deposit = chain_ctx::buyer_working_deposit_micro_usdc(file);
     let config_error = |reason: String| {
         BuyerUsdcPlan::Settled(BuyerUsdc {
             working_deposit,
@@ -952,8 +1079,7 @@ fn buyer_usdc_plan(file: &chain_ctx::FileConfig) -> BuyerUsdcPlan {
     if working_deposit == 0 {
         return config_error("blockchain.buyer_working_deposit_micro_usdc must be > 0".to_owned());
     }
-    let Some((chain, raw)) = file
-        .payment_chains()
+    let Some((chain, raw)) = chain_ctx::payment_chains(file)
         .iter()
         .find_map(|chain| chain.payment_pools.first().map(|raw| (chain, raw)))
     else {
@@ -1054,8 +1180,8 @@ fn buyer_usdc_detail(buyer: &BuyerUsdc, operator: Option<Address>, faucet: Optio
     let faucet = faucet.map_or_else(String::new, |faucet| format!(" (faucet: {faucet})"));
     format!(
         "{deposit}, hold {balance}, short {} — opening the pool the node's cache-miss pulls pay \
-         from escrows the full deposit (a pool already open draws only refills; `decdn node \
-         pools` lists it); send USDC to {to}{faucet}",
+         from escrows the full deposit (a pool already open draws only refills; `decdn pool \
+         list --config <node config>` lists it); send USDC to {to}{faucet}",
         format_usdc(shortfall),
     )
 }
@@ -1120,74 +1246,45 @@ async fn fetch_date_header(client: &reqwest::Client, url: &str, head: bool) -> O
         .map(str::to_string)
 }
 
-/// Parse an RFC 7231 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) to a Unix
-/// timestamp (seconds). Returns `None` if the day/month/year/time fields are
-/// missing or out of range. Deliberately lenient rather than a strict format
-/// check: the leading weekday token is ignored and the trailing zone token is
-/// trusted as GMT (neither is validated). The obsolete RFC 850 / asctime forms
-/// still fail because their field layout differs — good enough for a
-/// best-effort skew probe against a server that should emit IMF-fixdate.
+/// Parse an RFC 9110 HTTP date (IMF-fixdate, RFC 850 or asctime) to a Unix
+/// timestamp (seconds). Returns `None` for anything `httpdate` rejects: a
+/// zone other than `GMT`, a weekday that does not match the date, an invalid
+/// calendar day, a leap second, or a year outside 1970..=9999.
 fn parse_http_date(s: &str) -> Option<i64> {
-    let tokens: Vec<&str> = s.split_whitespace().collect();
-    let day: i64 = tokens.get(1)?.parse().ok()?;
-    let month = month_num(tokens.get(2)?)?;
-    let year: i64 = tokens.get(3)?.parse().ok()?;
-    let mut hms = tokens.get(4)?.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let min: i64 = hms.next()?.parse().ok()?;
-    let sec: i64 = hms.next()?.parse().ok()?;
-    if !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-        || !(1..=31).contains(&day)
-        // Bound the year so `days_from_civil(...) * 86_400` can't overflow i64
-        // from a malformed/adversarial Date header. IMF-fixdate years are
-        // 4-digit, so this rejects nothing valid.
-        || !(1970..=9999).contains(&year)
-    {
-        return None;
+    let at = httpdate::parse_http_date(s).ok()?;
+    let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    i64::try_from(secs).ok()
+}
+
+/// The confirmation question for the planned deposit. Pure so its wording is
+/// testable.
+fn confirm_prompt(plan: &OnboardPlan) -> String {
+    let target = plan.target;
+    let effective = plan.fund.state.effective_mbps;
+    let epochs = plan.fund.epochs.unwrap_or(cli::DEFAULT_DEPOSIT_EPOCHS);
+    if plan.fund.amount == U256::ZERO {
+        // The deposit already covers the target (e.g. `node deposit fund` was
+        // run by hand): `declareMbps` and/or `registerNode` may still submit.
+        format!(
+            "Deposit already covers the target of {target} base units ({epochs} epochs at \
+             {effective} Mbps); proceed with on-chain setup (declare and/or register, as \
+             needed)? [y/N] "
+        )
+    } else {
+        format!(
+            "Fund the deposit with {} base units (target {target}: {epochs} epochs at {effective} \
+             Mbps) and complete on-chain setup (declare + register, as needed)? [y/N] ",
+            plan.fund.amount,
+        )
     }
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
-/// Three-letter English month → 1..=12.
-fn month_num(m: &str) -> Option<i64> {
-    Some(match m {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
-}
-
-/// Prompt `[y/N]` for the bond submission. Returns `false` on EOF / a
+/// Prompt `[y/N]` for the deposit submission. Returns `false` on EOF / a
 /// non-affirmative answer, and reads stdin unconditionally so a piped answer
 /// (`echo y | decdn setup …`) is honored regardless of whether stdout is a TTY;
 /// `--yes` remains the documented fully non-interactive path.
-fn confirm(shortfall: U256, target: U256, mbps: u64) -> io::Result<bool> {
-    if shortfall == U256::ZERO {
-        // Already bonded to target (e.g. `node bond` was run manually) — no
-        // deposit, but `declareMbps` and/or `registerNode` may still submit.
-        print!(
-            "Bond already at target {target} (tier {mbps} Mbps); proceed with on-chain setup \
-             (declare tier and/or register, as needed)? [y/N] "
-        );
-    } else {
-        print!(
-            "Submit bond of {shortfall} base units (target {target}, tier {mbps} Mbps) and complete \
-             on-chain setup (declare + register, as needed)? [y/N] "
-        );
-    }
+fn confirm(plan: &OnboardPlan) -> io::Result<bool> {
+    print!("{}", confirm_prompt(plan));
     io::stdout().flush()?;
     let mut line = String::new();
     if io::stdin().read_line(&mut line)? == 0 {
@@ -1197,15 +1294,17 @@ fn confirm(shortfall: U256, target: U256, mbps: u64) -> io::Result<bool> {
 }
 
 /// Print the readiness summary (human mode). The on-chain subset
-/// reachable without a running daemon — registry-active, bond, declared tier,
-/// node id — plus the region/multiaddrs as submitted.
+/// reachable without a running daemon (registration, participation, deposit,
+/// declared capacity, node id) plus the region/multiaddrs as submitted.
 fn emit_readiness(json: bool, r: &Readiness, region: &str, multiaddrs: usize) {
     if json {
         return;
     }
     println!("readiness:");
-    println!("  registry_active={}", r.active);
-    println!("  active_bond_base={}", r.active_bond);
+    println!("  registered={}", r.registered);
+    println!("  participating={}", r.participating);
+    println!("  participating_since={}", r.participating_since);
+    println!("  deposit_base={}", r.deposit);
     println!("  declared_mbps={}", r.declared_mbps);
     println!("  node_id={:#x}", r.node_id);
     println!("  region={region}");
@@ -1219,8 +1318,8 @@ fn emit_readiness(json: bool, r: &Readiness, region: &str, multiaddrs: usize) {
 fn build_summary(
     pf: &Preflight,
     keys_generated: bool,
-    plan: &bond::Plan,
-    bond_outcome: &bond::Outcome,
+    plan: &OnboardPlan,
+    onboard_outcome: &OnboardOutcome,
     register_outcome: Option<&register::RegisterOutcome>,
     dry_run: bool,
     // `None` when a live phase failed before the readiness read-back; the
@@ -1254,14 +1353,25 @@ fn build_summary(
             "buyer_usdc": buyer_usdc_json(pf.buyer_usdc.as_ref()),
         },
         "keys_generated": keys_generated,
-        "bond": {
-            "mbps": plan.mbps,
-            "target_bond_base": plan.target.to_string(),
-            "bonded_base": plan.shortfall.to_string(),
-            "approve_tx": tx_hex(bond_outcome.approve),
-            "bond_tx": tx_hex(bond_outcome.bond),
-            "declare_tx": tx_hex(bond_outcome.declare),
+        "declare": {
+            "old_mbps": plan.declare.old_mbps.to_string(),
+            "new_mbps": plan.declare.new_mbps.to_string(),
+            "needs_declare": plan.declare.needs_declare(),
+            "declare_tx": tx_hex(onboard_outcome.declare),
         },
+        "deposit": {
+            "epochs": plan.fund.epochs,
+            "effective_mbps": plan.fund.state.effective_mbps.to_string(),
+            "rate_base": plan.fund.state.rate.to_string(),
+            "target_deposit_base": plan.target.to_string(),
+            "deposit_before_base": plan.fund.state.deposit.to_string(),
+            "amount_base": plan.fund.amount.to_string(),
+            "approve_tx": tx_hex(onboard_outcome.fund.approve),
+            "fund_tx": tx_hex(onboard_outcome.fund.fund),
+        },
+        "submitted": onboard_outcome.submitted()
+            || register_outcome.is_some_and(|o| o.tx.is_some())
+            || register_tx.is_some(),
         // `skipped` alone cannot distinguish three states: not due, not reached,
         // and attempted-and-failed. `due` disambiguates — `skipped: true, due: true` is a
         // registration that was owed and did not complete — and `tx` carries the
@@ -1285,8 +1395,10 @@ fn build_summary(
         // read-back. `partial` below is the flag a consumer should branch on.
         "readiness": match readiness {
             Some(r) => serde_json::json!({
-                "registry_active": r.active,
-                "active_bond_base": r.active_bond.to_string(),
+                "registered": r.registered,
+                "participating": r.participating,
+                "participating_since": r.participating_since,
+                "deposit_base": r.deposit.to_string(),
                 "declared_mbps": r.declared_mbps.to_string(),
                 "node_id": format!("{:#x}", r.node_id),
                 "region": region,

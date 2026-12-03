@@ -53,7 +53,7 @@ pub struct PublicArgs {
     /// Serve the public internet at this origin, `https://decdn.link`: any
     /// `--listen` address, no token. Every request pays with the capabilities
     /// registered on the bare host. A bundle is a site at
-    /// `[<ns>.]<hash32>.<host>`; register the host on the Public Suffix List
+    /// `[<ns>-]<hash32>.<host>`; register the host on the Public Suffix List
     /// so the sites' cookies stay apart.
     #[arg(long, value_name = "URL")]
     pub public_url: Option<Url>,

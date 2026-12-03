@@ -7,8 +7,8 @@ import { TimelockController } from "@openzeppelin/contracts/governance/TimelockC
 
 import { DeployProtocol } from "../script/DeployProtocol.s.sol";
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
-import { Token } from "../src/Token.sol";
-import { CapacityBond } from "../src/CapacityBond.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
@@ -17,6 +17,12 @@ import { CctpSweepReceiver } from "../src/CctpSweepReceiver.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
+
+/// @dev The one `FeeRouter` read the manifest writer makes: the wired fee
+///      recipient, recorded under `externalDeps.feeRecipient`.
+contract StubFeeRouter {
+    address public feeRecipient = address(0xFEE);
+}
 
 /// @title DeployProtocolScriptTest — covers the script-shaped behavior of
 ///        `DeployProtocol.s.sol` itself: env-var → `DeployConfig` plumbing and
@@ -28,10 +34,10 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     using stdJson for string;
 
     address internal constant TEST_USDC = address(0xa55D);
-    // Manifest sentinel for the script-deployed verifier. NOT an env var any
-    // more: `run()` deploys the production `Ed25519Verifier` itself (#669), so
-    // `_readConfig` leaves `cfg.ed25519Verifier` zero and the manifest writer is
-    // fed the deployed address directly.
+    // Manifest sentinel for the script-deployed verifier. `run()` deploys the
+    // production `Ed25519Verifier` itself (#669), so `_readConfig` leaves
+    // `cfg.ed25519Verifier` zero and the manifest writer is fed the deployed
+    // address directly.
     address internal constant TEST_ED25519 = address(0xeD25);
     address internal constant TEST_MULTISIG = address(0xC0DE);
     address internal constant TEST_INITIAL_HOLDER = address(0xbEEF);
@@ -50,8 +56,10 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     uint256 internal constant CHAIN_ID_RUN_GUARD = 31_337_697;
 
     // ADR 019 § Terms Acceptance — non-zero genesis terms hash the script
-    // requires (CapacityBond rejects the zero sentinel).
+    // requires (OperatorRegistry rejects the zero sentinel).
     bytes32 internal constant TEST_TERMS_HASH = keccak256("decdn operator terms v1");
+    // k = 1e-9: with the 1B genesis supply, 1 TOKEN per Mbps per epoch.
+    uint256 internal constant TEST_LAUNCH_K = 1e9;
 
     function setUp() public {
         vm.setEnv("USDC_ADDRESS", vm.toString(TEST_USDC));
@@ -61,6 +69,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         vm.setEnv("INITIAL_TOKEN_HOLDER", vm.toString(TEST_INITIAL_HOLDER));
         vm.setEnv("INITIAL_VETTER", vm.toString(TEST_VETTER));
         vm.setEnv("CURRENT_TERMS_HASH", vm.toString(TEST_TERMS_HASH));
+        vm.setEnv("LAUNCH_K", vm.toString(TEST_LAUNCH_K));
         vm.setEnv("FORCE_OVERWRITE_MANIFEST", "false");
     }
 
@@ -94,17 +103,20 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(cfg.initialTokenHolder, TEST_INITIAL_HOLDER, "holder");
         assertEq(cfg.initialVetter, TEST_VETTER, "initialVetter");
         assertEq(cfg.timelockDelay, DEFAULT_TIMELOCK_DELAY, "timelockDelay");
-        assertEq(cfg.minBond, DEFAULT_MIN_BOND, "minBond");
+        assertEq(cfg.launchK, TEST_LAUNCH_K, "launchK");
+        assertEq(cfg.feeRecipient, address(0), "feeRecipient unset = the Timelock on a testnet");
+        assertFalse(cfg.betaToken, "Token by default");
+        assertEq(cfg.bootstrapMultisig, address(0), "bootstrapMultisig unset");
         assertEq(cfg.multiaddrUpdateCooldown, DEFAULT_MULTIADDR_UPDATE_COOLDOWN, "multiaddrCooldown");
         assertEq(cfg.maxMultiaddrSize, DEFAULT_MAX_MULTIADDR_SIZE, "maxMultiaddrSize");
         assertEq(cfg.currentTermsHash, TEST_TERMS_HASH, "currentTermsHash");
-        // Epoch length is fixed (not env-tunable); the deploy suites assert it
-        // matches CapacityBond.EPOCH_LENGTH via the FeeRouter constructor check.
+        // Epoch length is fixed (not env-tunable); the FeeRouter constructor
+        // checks it matches OperatorRegistry.EPOCH_LENGTH.
         assertEq(uint256(cfg.feeRouterEpochLength), uint256(FEE_ROUTER_EPOCH_LENGTH), "epochLen");
+        assertEq(uint256(cfg.feeRouterEpochLength), uint256(7 days), "epochLen is the registry epoch");
         assertEq(uint256(cfg.feeRouterWindowEpochs), uint256(DEFAULT_FEE_ROUTER_WINDOW_EPOCHS), "windowEpochs");
 
-        // The launch split is hard-coded in the script, not env-driven.
-        assertEq(cfg.feeRouterRebateBps, LAUNCH_REBATE_BPS, "rebate");
+        // The delivery floor is hard-coded in the script, not env-driven.
         assertEq(cfg.feeRouterDeliveryFloor, LAUNCH_DELIVERY_FLOOR, "deliveryFloor");
         assertEq(address(cfg.cctpMessageTransmitter), TEST_TRANSMITTER, "transmitter");
         assertEq(cfg.cctpTokenMessenger, TEST_MESSENGER, "messenger");
@@ -148,13 +160,13 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         }
     }
 
-    function _stubDeployment() internal pure returns (Deployment memory d) {
-        // Fake addresses — the manifest writer doesn't inspect contract code,
-        // only the addresses themselves. Sentinel values per slot make
-        // mis-mapped reads obvious in the JSON output.
-        d.token = Token(address(0x01));
-        d.bond = CapacityBond(address(0x02));
-        d.router = FeeRouter(address(0x04));
+    function _stubDeployment() internal returns (Deployment memory d) {
+        // Fake addresses: the manifest writer records addresses and reads
+        // only the router's fee recipient, so the router is a stub and every
+        // other slot is a sentinel that makes mis-mapped reads obvious.
+        d.token = IERC20(address(0x01));
+        d.operatorRegistry = OperatorRegistry(address(0x02));
+        d.router = FeeRouter(address(new StubFeeRouter()));
         d.blacklist = ContentBlacklist(address(0x05));
         d.registry = PublisherRegistry(address(0x06));
         d.timelock = TimelockController(payable(address(0x07)));
@@ -177,8 +189,8 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
 
         string memory json = vm.readFile(_manifestPath(CHAIN_ID_WRITE));
         assertEq(json.readAddress(".contracts.Token"), address(0x01), "Token");
-        assertEq(json.readAddress(".contracts.CapacityBond"), address(0x02), "CapacityBond");
-        assertEq(json.readAddress(".contracts.FeeRouter"), address(0x04), "FeeRouter");
+        assertEq(json.readAddress(".contracts.OperatorRegistry"), address(0x02), "OperatorRegistry");
+        assertEq(json.readAddress(".contracts.FeeRouter"), address(d.router), "FeeRouter");
         assertEq(json.readAddress(".contracts.ContentBlacklist"), address(0x05), "ContentBlacklist");
         assertEq(json.readAddress(".contracts.PublisherRegistry"), address(0x06), "PublisherRegistry");
         assertEq(json.readAddress(".contracts.TimelockController"), address(0x07), "Timelock");
@@ -194,15 +206,20 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(json.readAddress(".externalDeps.emergencyMultisig"), TEST_MULTISIG, "multisig");
         assertEq(json.readAddress(".externalDeps.cctpMessageTransmitter"), TEST_TRANSMITTER, "transmitter");
         assertEq(json.readAddress(".externalDeps.cctpTokenMessenger"), TEST_MESSENGER, "messenger");
+        // The recipient as wired on the router, not as configured.
+        assertEq(json.readAddress(".externalDeps.feeRecipient"), address(0xFEE), "feeRecipient");
+        assertEq(json.readAddress(".externalDeps.bootstrapMultisig"), address(0), "bootstrapMultisig");
 
         assertEq(json.readUint(".chainId"), CHAIN_ID_WRITE, "chainId");
         assertEq(json.readAddress(".deployer"), cfg.deployer, "deployer");
         assertEq(json.readUint(".deployBlock"), block.number, "deployBlock");
         assertEq(json.readUint(".config.timelockDelay"), DEFAULT_TIMELOCK_DELAY, "timelockDelay");
-        assertEq(json.readUint(".config.minBond"), DEFAULT_MIN_BOND, "minBond");
-
-        assertEq(json.readUint(".config.feeRouterRebateBps"), LAUNCH_REBATE_BPS, "rebate");
+        assertEq(json.readUint(".config.launchK"), TEST_LAUNCH_K, "launchK");
+        assertFalse(json.readBool(".config.betaToken"), "betaToken");
         assertEq(json.readUint(".config.feeRouterDeliveryFloor"), LAUNCH_DELIVERY_FLOOR, "deliveryFloor");
+        assertEq(json.readUint(".config.feeRouterWindowEpochs"), DEFAULT_FEE_ROUTER_WINDOW_EPOCHS, "windowEpochs");
+        assertFalse(vm.keyExistsJson(json, ".config.minBond"), "no minBond");
+        assertFalse(vm.keyExistsJson(json, ".config.feeRouterRebateBps"), "no rebate");
 
         _cleanupManifest(CHAIN_ID_WRITE);
     }
@@ -241,7 +258,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
 
         vm.setEnv("FORCE_OVERWRITE_MANIFEST", "true");
         // Overwrite with a different deployment to prove the file was rewritten.
-        d.token = Token(address(0xAA));
+        d.token = IERC20(address(0xAA));
         _writeManifest(cfg, d);
 
         string memory json = vm.readFile(_manifestPath(CHAIN_ID_OVERWRITE));

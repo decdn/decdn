@@ -6,7 +6,7 @@
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Args, Subcommand};
+use clap::{Args, Subcommand};
 
 use super::common::CommonChainArgs;
 
@@ -78,19 +78,6 @@ pub enum NodeCommand {
     /// `CctpSweepReceiver.receiveSweep` once per message. A sweep already
     /// received, by this operator or another one in the batch, is skipped.
     ReceiveSweeps(ReceiveSweepsArgs),
-    /// Print the running node's buyer-side `PaymentPool` state via
-    /// `admin_v1_pools` (#2078): every pool the node's buy leg tracks, the
-    /// deposit it believes each holds, and the per-lane amount it has already
-    /// signed away to each provider. This is the node's *spending* side — the
-    /// mirror of `decdn node lanes`, which reports what it has earned.
-    ///
-    /// The only way to read this state on a running node: the daemon holds an
-    /// exclusive lock on its `buyer.redb` for its whole lifetime, so no
-    /// command can open that file from disk while the node is up. `decdn pool
-    /// list` manages a **separate**, client-owned store and says nothing about
-    /// this one. Same admin-URL resolution and timeout semantics as
-    /// `decdn node health`.
-    Pools(PoolsArgs),
     /// Forcibly remove a single blob from the local cache (issue #279).
     /// The removal is permanent: the node never serves or re-fetches the hash
     /// again. Useful for DMCA takedown and storage reclamation.
@@ -138,53 +125,42 @@ pub enum NodeCommand {
     /// is the only `node` subcommand that talks to the chain rather than a
     /// running node's admin RPC.
     ///
-    /// Phase 2.1/2.2 (`approve` + `bond` + `declareMbps`) are a
-    /// precondition: the contract reverts if the operator's bond does not
-    /// cover `minBond` / the declared-capacity curve. Pass `--dry-run` to
-    /// print the parameters and signatures without submitting.
+    /// Registration needs no deposit. A deposit that covers one epoch's burn
+    /// (`decdn node deposit fund`) makes the node participate from the next
+    /// epoch. Pass `--dry-run` to print the parameters and signatures without
+    /// submitting.
     Register(RegisterArgs),
-    /// Stake to a capacity tier on-chain via `CapacityBond.bond` +
-    /// `declareMbps` (ADR 019 § Step 2.1–2.2). Idempotent: tops the active
-    /// bond up to `max(minBond, bondRequired(mbps))`, approving and bonding
-    /// only the shortfall, so re-running after a partial failure converges
-    /// rather than over-bonding. Run this before `decdn node register`. Pass
-    /// `--dry-run` to print the plan without submitting.
-    Bond(BondArgs),
-    /// Lower the on-chain bond via `CapacityBond.unbond` (ADR 026
-    /// § Capacity-bond curve) — the reverse of `decdn node bond`. Declares the
-    /// tier down (if needed), then withdraws the released TOKEN to the
-    /// operator in the same run. The node goes INACTIVE only when the retained
-    /// bond drops below the operator's bond floor (the minBond in force when
-    /// its tenure began), and that unbond also ends the tenure, clearing
-    /// `firstBondedAt`. Pass `--dry-run` to print the plan without submitting.
-    Unbond(UnbondArgs),
-    /// Leave the active node set on-chain via `CapacityBond.deregisterNode`
-    /// (ADR 003 § Node Registry) — the reverse of `decdn node register`, and
-    /// the first leg of a full bond exit. Clears the declared capacity tier,
-    /// which is what releases the `bondRequired(declaredMbps)` floor that
-    /// `decdn node unbond` enforces.
-    ///
-    /// This does NOT return the bond: it stays deposited. Follow with
-    /// `decdn node unbond --all` to withdraw it. Pass `--dry-run` to print the
+    /// Fund or withdraw the operator's TOKEN deposit in the operator
+    /// registry (ADR 042). The deposit pays the per-epoch capacity burn; a
+    /// node participates while it covers the current epoch.
+    Deposit(DepositArgs),
+    /// Declare serving capacity on-chain via `declareMbps` (ADR 042). The
+    /// operator pays for `max(declared, floor)` Mbps each epoch, and the new
+    /// figure takes effect from the next epoch. Skips the transaction when
+    /// the capacity is already declared. Pass `--dry-run` to print the plan
+    /// without submitting.
+    Declare(DeclareArgs),
+    /// Leave the registry on-chain via `deregisterNode` (ADR 003 § Node
+    /// Registry), the reverse of `decdn node register`. The node stops
+    /// participating, and its deposit stays in the registry, withdrawable
+    /// with `decdn node deposit withdraw`. Pass `--dry-run` to print the
     /// plan without submitting.
     Deregister(DeregisterArgs),
     /// Rotate an operator key and keep the on-chain binding in step
     /// (`adr/appendix-operator-key-rotation.md`, #1034). `--key` chooses which
     /// key, because the two paths are not comparable in cost or effect.
     ///
-    /// `--key iroh` rebinds the wire node id through
-    /// `CapacityBond.bindNodeId`. One transaction, no downtime beyond a
-    /// restart, and the Ethereum address — with the bond, the declared tier,
-    /// `firstBondedAt`, and every lane funded against this operator — is untouched. The old
-    /// and new node ids swap in the same block, so there is no window in which
-    /// the operator has no bound node id.
+    /// `--key iroh` rebinds the wire node id through `bindNodeId`. One
+    /// transaction, no downtime beyond a restart, and the Ethereum address,
+    /// with its deposit, declared capacity, tenure, and every lane funded
+    /// against this operator, is untouched. The old and new node ids swap in
+    /// the same block, so there is no window in which the operator has no
+    /// bound node id.
     ///
-    /// `--key eth` moves the whole on-chain identity, because no rebinding API
-    /// exists for the address: deregister, unbond, then re-bond and
-    /// re-register from a new address. `firstBondedAt` — and with it the
-    /// governance age-ramp — resets. The phase is read from chain state rather
-    /// than passed as a flag, so re-running the command resumes an interrupted
-    /// migration.
+    /// `--key eth` moves the registration, node id, deposit and declared
+    /// capacity to a new address in one `migrate` transaction. The new
+    /// keystore signs its acceptance. The node id stays; tenure, and with it
+    /// the governance age-ramp, restarts at the current epoch.
     ///
     /// Neither path restarts the daemon: the iroh key is not hot-reloadable,
     /// so drain (`decdn node drain`), stop, rotate, restart stays the
@@ -231,10 +207,6 @@ pub enum NodeCommand {
     /// every other on-chain `node` subcommand above.
     ///
     /// With neither `--node-id` nor `--region`, lists every active node.
-    /// Pass `--probe` to additionally rank the (region-shortlisted)
-    /// candidates by the round-trip time of one voucher-less `cdn/client/v1`
-    /// open each, signed under a throwaway key, so no keystore loads; without
-    /// it, candidates are listed with no RTT.
     Lookup(LookupArgs),
     /// Diagnose config, on-disk state, disk budget, and reachability.
     // Boxed to keep `NodeCommand`'s variants close in size (`DoctorArgs` is by
@@ -495,38 +467,6 @@ pub struct OperatorKeyArgs {
     pub json: bool,
 }
 
-/// `decdn node pools` — read the node's buyer-side `PaymentPool` state via
-/// `admin_v1_pools` (#2078). Same admin-URL resolution and timeout semantics as
-/// `decdn node health`.
-#[derive(Args, Debug)]
-pub struct PoolsArgs {
-    /// Base URL of the node's admin HTTP surface.
-    ///
-    /// Also read from `DECDN_ADMIN_URL` when unset; clap folds the env
-    /// var into this field. If still unset, the admin port is derived
-    /// from `observability.admin_port` in the config file (see
-    /// `--config`). Example: `http://127.0.0.1:9191`.
-    #[arg(long, value_name = "URL", env = "DECDN_ADMIN_URL")]
-    pub admin_url: Option<String>,
-
-    /// Path to the TOML config file used to derive the admin URL when
-    /// `--admin-url` / `DECDN_ADMIN_URL` are unset. Takes precedence
-    /// over the top-level `decdn --config`; if neither is set,
-    /// resolution falls through to `~/.decdn/node.toml` and then the
-    /// built-in default port.
-    #[arg(long, value_name = "PATH")]
-    pub config: Option<PathBuf>,
-
-    /// Emit the admin response body as JSON instead of the human-readable
-    /// summary + pool table.
-    #[arg(long)]
-    pub json: bool,
-
-    /// Roundtrip timeout in milliseconds.
-    #[arg(long, value_name = "MS", default_value_t = 5_000)]
-    pub timeout_ms: u64,
-}
-
 /// `decdn node evict` — forcibly remove a blob from the local cache via
 /// `admin_v1_evict` (issue #279).
 ///
@@ -675,7 +615,7 @@ pub struct DrainArgs {
 }
 
 /// Shared blockchain coordinates + keys for the on-chain `node` subcommands
-/// (`register`, `bond`). Flattened into each command's args so they expose
+/// (`register`, `deposit`, `declare`, ...). Flattened into each command's args so they expose
 /// an identical flag group. The common coordinates live in
 /// [`CommonChainArgs`]; this struct adds the `CapacityBond` address. Each field
 /// is taken from a flag when present, otherwise the `[blockchain]` /
@@ -716,8 +656,8 @@ pub struct RegisterArgs {
     /// the relay; set the forwarded address in `network.external_addrs` or
     /// pass it here if UDP `network.bind_port` is forwarded, or add it later
     /// with `decdn node update-multiaddrs`. Without this flag, a bad
-    /// `network.external_addrs` entry, or one that holds `${VAR}`, stops the
-    /// command; the error names every such entry.
+    /// `network.external_addrs` entry stops the command; the error names every
+    /// such entry.
     #[arg(long = "multiaddr", value_name = "MA")]
     pub multiaddrs: Vec<String>,
 
@@ -746,14 +686,13 @@ pub struct RegisterArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum RotateKeyTarget {
     /// The iroh Ed25519 node key — the wire `NodeId`. One `bindNodeId`
-    /// transaction; the Ethereum address, bond, declared tier,
-    /// `firstBondedAt`, and every lane funded against this operator survive untouched.
+    /// transaction; the Ethereum address, deposit, declared capacity,
+    /// tenure, and every lane funded against this operator survive untouched.
     #[value(name = "iroh")]
     Iroh,
-    /// The secp256k1 Ethereum signing key. No rebinding API exists for the
-    /// on-chain address, so this moves the whole identity: deregister →
-    /// unbond → re-bond and re-register from a new address. Resets
-    /// `firstBondedAt`.
+    /// The secp256k1 Ethereum signing key. One `migrate` transaction moves
+    /// the registration, node id, deposit and declared capacity to a new
+    /// address. Tenure restarts at the current epoch.
     #[value(name = "eth")]
     Eth,
 }
@@ -764,10 +703,9 @@ pub enum RotateKeyTarget {
 /// Rotation is the one operator procedure where a half-completed run is worse
 /// than no run: a node whose local key is not the on-chain-bound one serves
 /// under a node id no client can tie to an operator, so no client accepts its
-/// responses. So both paths
-/// order their steps to make that state unreachable — the iroh path
-/// commits `node.secret` only after `bindNodeId` confirms, and the eth path
-/// reads chain state to pick its next phase rather than trusting a flag.
+/// responses. The iroh path commits `node.secret` only after `bindNodeId`
+/// confirms. The eth path keeps the node id, so the key on disk stays the
+/// bound one throughout.
 ///
 /// Neither path restarts the daemon. The node key is not hot-reloadable
 /// (`admin_v1_reload` and SIGHUP cover mutable config fields — see the
@@ -793,11 +731,8 @@ pub struct RotateKeyArgs {
     pub bind_existing: bool,
 
     /// (`--key eth`) Keystore holding the NEW Ethereum key to migrate onto.
-    /// Required to reach the re-onboarding phase; the earlier phases
-    /// (deregister, unbond) run against the current keystore and do not need
-    /// it. Passing it earlier is still useful: the address is validated
-    /// against the one being migrated away from on every invocation, so a
-    /// same-address mistake is caught before the old address exits.
+    /// Required for `--key eth`. It signs the acceptance `migrate` checks;
+    /// the current keystore sends the transaction.
     ///
     /// Both keystores are unlocked from the same password source
     /// (`DECDN_KEYSTORE_PASSWORD`, then `--keystore-password-file`, then a
@@ -805,27 +740,10 @@ pub struct RotateKeyArgs {
     #[arg(long = "new-keystore", value_name = "PATH")]
     pub new_keystore: Option<PathBuf>,
 
-    /// (`--key eth`) Capacity tier to re-declare on the new address. Required
-    /// at the re-onboarding phase: `deregisterNode` clears the declared tier and
-    /// it cannot be read back afterwards, so record the value the deregister
-    /// phase prints and pass it here.
-    #[arg(long = "mbps", value_name = "MBPS")]
-    pub mbps: Option<u64>,
-
-    /// (`--key eth`) `regionHint` for the re-registration. Defaults to the old
-    /// address's registered region.
-    #[arg(long, value_name = "CODE")]
-    pub region: Option<String>,
-
-    /// (`--key eth`) QUIC multiaddr for the re-registration. Repeatable.
-    /// Defaults to the multiaddrs the old address registered.
-    #[arg(long = "multiaddr", value_name = "MA")]
-    pub multiaddrs: Vec<String>,
-
     /// (`--key eth`) Accept the network's current operator terms
-    /// non-interactively. Re-registration from a new address is a fresh
-    /// registration, so it re-accepts terms (ADR 019 § Terms Acceptance);
-    /// `--key iroh` never does, because rebinding names no terms.
+    /// non-interactively. The new address's acceptance signature commits to
+    /// the current terms hash (ADR 019 § Terms Acceptance); `--key iroh`
+    /// never does, because rebinding names no terms.
     #[arg(long = "accept-terms")]
     pub accept_terms: bool,
 
@@ -842,18 +760,90 @@ pub struct RotateKeyArgs {
     pub chain: ChainArgs,
 }
 
-/// `decdn node bond` — stake to a capacity tier via `CapacityBond.bond` +
-/// `declareMbps` (ADR 019 § Step 2.1–2.2). Idempotent: it tops the active
-/// bond up to `max(minBond, bondRequired(mbps))`, approving and bonding only
-/// the shortfall, so a re-run after a partial failure converges instead of
-/// over-bonding. A precondition for `decdn node register`.
+/// The registry's `MAX_DECLARED_MBPS`: the largest figure `declareMbps`
+/// accepts.
+pub const MAX_DECLARED_MBPS: u64 = 1_000_000;
+
+/// How many epochs of burn `decdn node deposit fund` and `decdn setup` fund
+/// when no amount is given: 26 weekly epochs, about half a year.
+pub const DEFAULT_DEPOSIT_EPOCHS: u64 = 26;
+
+/// `decdn node deposit` — manage the operator's TOKEN deposit in the operator
+/// registry (ADR 042).
 #[derive(Args, Debug)]
-pub struct BondArgs {
-    /// Declared serving capacity in Mbps. The TOKEN bond is computed on-chain
-    /// as `max(minBond, bondRequired(mbps))` — you do not pass a token amount.
-    /// Must fall within the governable `[minCapacityMbps, maxCapacityMbps]`
-    /// band or the on-chain `declareMbps` reverts.
-    #[arg(long, value_name = "MBPS")]
+pub struct DepositArgs {
+    /// The deposit operation to run.
+    #[command(subcommand)]
+    pub command: DepositCommand,
+}
+
+/// The `decdn node deposit` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum DepositCommand {
+    /// Add TOKEN to an operator's deposit via `fund(operator, amount)`.
+    /// Approves the registry for the amount first when the allowance is
+    /// short. The amount defaults to 26 epochs of burn at the operator's
+    /// effective capacity and the live rate. Pass `--dry-run` to print the
+    /// plan without submitting.
+    Fund(DepositFundArgs),
+    /// Withdraw TOKEN from the operator's own deposit via `withdraw(amount,
+    /// to)`. Withdraws everything by default. A deposit left short of the
+    /// next epoch's burn lapses at that epoch. Pass `--dry-run`
+    /// to print the plan without submitting.
+    Withdraw(DepositWithdrawArgs),
+}
+
+/// `decdn node deposit fund [--epochs N | --amount X] [--for ADDR]`.
+#[derive(Args, Debug)]
+pub struct DepositFundArgs {
+    /// Fund this many epochs of burn: `N × effectiveMbps × rate`, where the
+    /// rate is the live `k × totalSupply / 1e18`, all read on chain.
+    /// Defaults to 26.
+    #[arg(long, value_name = "N", conflicts_with = "amount")]
+    pub epochs: Option<NonZeroU64>,
+
+    /// Fund exactly this much TOKEN, in whole TOKEN with up to 18 decimals,
+    /// e.g. `150.5`.
+    #[arg(long, value_name = "TOKEN")]
+    pub amount: Option<String>,
+
+    /// Fund this operator's deposit instead of the signer's own. The signer
+    /// pays; anyone may fund any operator.
+    #[arg(long = "for", value_name = "ADDR")]
+    pub for_operator: Option<String>,
+
+    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
+    #[command(flatten)]
+    pub chain: ChainArgs,
+}
+
+/// `decdn node deposit withdraw [--amount X] [--to ADDR]`.
+#[derive(Args, Debug)]
+pub struct DepositWithdrawArgs {
+    /// Withdraw exactly this much TOKEN, in whole TOKEN with up to 18
+    /// decimals, e.g. `150.5`. Omitted, the whole deposit is withdrawn.
+    #[arg(long, value_name = "TOKEN")]
+    pub amount: Option<String>,
+
+    /// Send the TOKEN to this address. Defaults to the operator.
+    #[arg(long, value_name = "ADDR")]
+    pub to: Option<String>,
+
+    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
+    #[command(flatten)]
+    pub chain: ChainArgs,
+}
+
+/// `decdn node declare --mbps N` — declare serving capacity via
+/// `declareMbps` (ADR 042). The figure takes effect from the next epoch.
+#[derive(Args, Debug)]
+pub struct DeclareArgs {
+    /// Declared serving capacity in Mbps, at most 1,000,000 (the registry's
+    /// `MAX_DECLARED_MBPS`). The operator pays for `max(MBPS, floor)` each
+    /// epoch, where the floor is the `minDeclaredMbps` in force when its
+    /// current run began. A declaration during a run lowers that floor to a
+    /// lower live `minDeclaredMbps`.
+    #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
 
     /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
@@ -861,84 +851,22 @@ pub struct BondArgs {
     pub chain: ChainArgs,
 }
 
-/// `decdn node unbond` — lower the bond via `CapacityBond.unbond` (ADR 026
-/// § Capacity-bond curve). The released TOKEN returns to the operator in the
-/// same run. A run that lost its `unbond` after `declareMbps` landed resumes
-/// on re-run, the way [`BondArgs`] converges.
+/// `decdn node deregister` — leave the registry via `deregisterNode` (ADR 003
+/// § Node Registry, #1359).
 ///
-/// The three amount flags are mutually exclusive; exactly one is required.
-#[derive(Args, Debug)]
-#[command(group(ArgGroup::new("unbond_amount").args(["to_mbps", "all", "amount"]).required(true).multiple(false)))]
-pub struct UnbondArgs {
-    /// Reduce the declared capacity tier to MBPS and release the surplus
-    /// bond. The released amount is derived from the on-chain
-    /// `bondRequired` curve — you do not pass a token amount. The retained
-    /// bond is `max(minBond, bondRequired(MBPS))`, so the node stays
-    /// eligible at the new tier. Must not exceed the current declared tier
-    /// (raise with `decdn node bond --mbps`); passing the tier the node is
-    /// already at is accepted and skips the redundant `declareMbps`, which is
-    /// how a partially-failed run resumes. A tier that will actually be
-    /// declared must be inside the governable
-    /// `[minCapacityMbps, maxCapacityMbps]` band.
-    #[arg(long = "to-mbps", value_name = "MBPS")]
-    pub to_mbps: Option<u64>,
-
-    /// Release everything the bond curve permits, retaining only
-    /// `bondRequired(declaredMbps)`. Unlike `--to-mbps` this ignores the
-    /// `minBond` floor, so at low declared tiers the retained bond can land
-    /// below the operator's bond floor and the node stays inactive until it
-    /// re-bonds. Such an unbond also ends the tenure: it clears
-    /// `firstBondedAt`, which restarts the governance age ramp at the next
-    /// entry. Whether it does is tier-dependent; the command reports it
-    /// (`below_floor`) before submitting.
-    ///
-    /// For an operator that is NOT in the registered set — displaced by
-    /// `reclaimNodeId`, or bonded and declared but never registered — this additionally clears the
-    /// declared tier (`declareMbps(0)`), making it a full exit: nothing is
-    /// retained. That is the only route to the bond those operators have, since
-    /// `decdn node deregister` requires an active registration. A registered
-    /// node exits by running `decdn node deregister` first.
-    #[arg(long)]
-    pub all: bool,
-
-    /// Release exactly this many TOKEN base units (1 TOKEN = 1e18).
-    /// Escape hatch for an exact figure; the curve is still pre-checked, so
-    /// an amount the contract would reject fails with the `decdn node bond
-    /// --mbps` invocation needed to make it legal.
-    #[arg(long, value_name = "BASE_UNITS")]
-    pub amount: Option<u128>,
-
-    /// Skip the interactive confirmation. Required from a non-interactive
-    /// shell. The consequences are printed either way — this
-    /// suppresses the prompt, not the warning.
-    #[arg(long = "yes", short = 'y')]
-    pub yes: bool,
-
-    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
-    #[command(flatten)]
-    pub chain: ChainArgs,
-}
-
-/// `decdn node deregister` — leave the active set via
-/// `CapacityBond.deregisterNode` (ADR 003 § Node Registry, #1359).
+/// Flagless beyond the confirmation gate: `deregisterNode()` takes no
+/// arguments and needs no signature, unlike [`RegisterArgs`], which builds
+/// the ed25519 ownership signature, so the operator signer is the whole
+/// input. Deregistration is a single transaction that either applies or
+/// reverts `NodeNotActive`.
 ///
-/// Deliberately flagless beyond the confirmation gate: `deregisterNode()` takes
-/// no arguments and needs no EIP-712 or ed25519 signature — unlike
-/// [`RegisterArgs`], which builds both — so the operator signer is the whole
-/// input. There is no state-driven phase selection either, the way
-/// [`UnbondArgs`] has: deregistration is a single transaction that either
-/// applies or reverts `NodeNotActive`.
-///
-/// It is nonetheless at least as consequential as an unbond below the floor,
-/// which is why it carries the same `--yes` gate: it drops the node from the
-/// active set, bumps `registrationNonce[nodeId]` (invalidating any
-/// previously-signed registration signature), and clears the declared tier, so
-/// re-entry costs a fresh `declareMbps` + `registerNode`.
+/// It carries a `--yes` gate because it ends the operator's run and bumps
+/// `registrationNonce[nodeId]`, which invalidates any registration signature
+/// already produced. The deposit stays in the registry, withdrawable.
 #[derive(Args, Debug)]
 pub struct DeregisterArgs {
     /// Skip the interactive confirmation. Required from a non-interactive
-    /// shell, since deregistration takes the node out of the active set
-    /// immediately. The consequences are printed either way — this suppresses
+    /// shell, since deregistration ends the node's run immediately. The consequences are printed either way — this suppresses
     /// the prompt, not the warning.
     #[arg(long = "yes", short = 'y')]
     pub yes: bool,
@@ -1004,27 +932,6 @@ pub struct LookupArgs {
     /// same way as `decdn node register --region`).
     #[arg(long, value_name = "CODE")]
     pub region: Option<String>,
-
-    /// Open one `cdn/client/v1` stream to each of a sample of the matching
-    /// candidates (as many as one discovery round asks) and sort ascending by
-    /// the measured round-trip time.
-    /// Each open asks about a blob no node holds, so the node answers a
-    /// signed `NotFound` at once; the stream is cancelled before any voucher,
-    /// and nothing is paid. The opens sign under a throwaway key made for
-    /// this run, so no keystore, buyer store or payment pool is needed. Each
-    /// answer must verify against the node's registered operator address
-    /// under the `CapacityBond` domain (`--capacity-bond-address` or
-    /// `blockchain.capacity_bond_address`). Candidates that don't answer, or
-    /// whose answer does not verify, are kept at the end (rather than
-    /// dropped) with no RTT. Without this flag, no node is opened and
-    /// candidates carry no RTT.
-    #[arg(long)]
-    pub probe: bool,
-
-    /// Bound in milliseconds on each `--probe` open's dial, and again on its
-    /// exchange. Ignored without `--probe`.
-    #[arg(long, value_name = "MS", default_value_t = 5_000)]
-    pub timeout_ms: u64,
 
     // `--json` is supplied by the flattened `ChainArgs` (`CommonChainArgs.json`);
     // declaring it here too would collide (clap requires unique arg names).

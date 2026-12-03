@@ -7,16 +7,17 @@
 //! signature locally, and submits `CapacityBond.registerNode` from the
 //! operator's Ethereum key.
 //!
-//! Bonding (`approve` + `bond` + `declareMbps`) is a precondition:
-//! the contract reverts `BondBelowMinimum` / `BondBelowCurve` if the bond
-//! is not already posted (run `decdn node bond` first). `--dry-run` builds
+//! Registration needs no deposit. When the operator's deposit already covers
+//! one epoch's burn (`decdn node deposit fund`), the registration also joins
+//! the node from the next epoch. `--dry-run` builds
 //! and prints everything but does not submit. It still reads the chain: the
 //! `maxMultiaddrSize` ceiling, so an oversized multiaddr set fails a dry run as
 //! it would a live one, and the nonce the signature depends on.
 //!
 //! The signing + submit path is factored into `submit_registration` so
 //! `decdn setup` (#933) can drive registration with the same already-loaded
-//! signer + provider it used for bonding, decrypting the keystore once.
+//! signer + provider it used to declare and fund, decrypting the keystore
+//! once.
 
 use std::io;
 use std::path::Path;
@@ -34,18 +35,15 @@ use crate::commands::{chain_ctx, terms, update_multiaddrs};
 
 /// Entry point for `decdn node register`.
 pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
-    let resolved = chain_ctx::resolve(&args.chain, &file)?;
-    let cb_addr = resolved.capacity_bond_address;
     // Chosen before the signer loads, so a bad `network.external_addrs` entry
     // fails before any password prompt.
-    let multiaddrs = registration_multiaddrs(&args.multiaddrs, &file, None)?;
-
-    let signer = chain_ctx::load_operator_signer(&args.chain.common, &resolved.keystore).await?;
-    let provider =
-        decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
-    let bond = CapacityBond::new(cb_addr, &provider);
+    let (session, multiaddrs) = chain_ctx::operator_session(&args.chain, global_config, |file| {
+        registration_multiaddrs(&args.multiaddrs, file, None)
+    })
+    .await?;
+    let resolved = &session.resolved;
+    let cb_addr = resolved.capacity_bond_address;
+    let bond = session.capacity_bond();
 
     // An oversized set fails here, before the terms prompt, and on `--dry-run`
     // too: the signatures a dry run prints would only revert on submission.
@@ -64,8 +62,8 @@ pub async fn run(args: &cli::RegisterArgs, global_config: Option<&Path>) -> anyh
     // report to print, so the slot is only consulted through the error message.
     let mut tx_slot = None;
     let outcome = submit_registration(
-        &provider,
-        &signer,
+        &session.provider,
+        &session.signer,
         &resolved.data_dir,
         cb_addr,
         resolved.chain_id,
@@ -123,9 +121,9 @@ pub(crate) async fn ensure_multiaddrs_fit<P: Provider>(
 ///    source is not dialable; its operator sets `network.external_addrs` or
 ///    passes the forwarded address with `--multiaddr` instead.
 ///
-/// `external` is the list [`chain_ctx::FileConfig::external_addrs`] already
-/// returned for this `file`, when the caller parsed it earlier; `None` parses
-/// it here. It is ignored when `explicit` is non-empty.
+/// `external` is the list [`chain_ctx::external_addrs`] already returned for
+/// `loaded`, when the caller parsed it earlier; `None` parses it here. It is
+/// ignored when `explicit` is non-empty.
 ///
 /// The chosen default is reported on stderr, so `--json` stdout stays
 /// machine-readable. Each note names the config file it read; a fallback note
@@ -138,7 +136,7 @@ pub(crate) async fn ensure_multiaddrs_fit<P: Provider>(
 /// when no `explicit` multiaddr is given.
 pub(crate) fn registration_multiaddrs(
     explicit: &[String],
-    file: &chain_ctx::FileConfig,
+    loaded: &chain_ctx::LoadedConfig,
     external: Option<Vec<std::net::SocketAddr>>,
 ) -> anyhow::Result<Vec<String>> {
     if !explicit.is_empty() {
@@ -146,7 +144,7 @@ pub(crate) fn registration_multiaddrs(
     }
     let external = match external {
         Some(external) => external,
-        None => file.external_addrs()?,
+        None => chain_ctx::external_addrs(&loaded.file)?,
     };
     if !external.is_empty() {
         let chosen: Vec<String> = external
@@ -155,12 +153,12 @@ pub(crate) fn registration_multiaddrs(
             .collect();
         eprintln!(
             "note: no --multiaddr given; registering network.external_addrs{}: {}",
-            read_from(file.source()),
+            read_from(&loaded.source),
             chosen.join(", ")
         );
         return Ok(chosen);
     }
-    let bind_port = file.bind_port();
+    let bind_port = chain_ctx::bind_port(&loaded.file);
     let chosen = default_multiaddrs(&decdn_common::net::route_public_ips(), bind_port);
     if chosen.is_empty() {
         eprintln!(
@@ -168,12 +166,12 @@ pub(crate) fn registration_multiaddrs(
              (behind NAT); registering none. Peers reach the node through the relay and its pkarr \
              record. If UDP {bind_port} is forwarded to this host, set the forwarded address \
              in network.external_addrs or pass it with --multiaddr.",
-            no_external_addrs(file.source()),
+            no_external_addrs(&loaded.source),
         );
     } else {
         eprintln!(
             "note: no --multiaddr given ({}); registering this host's public address: {}",
-            no_external_addrs(file.source()),
+            no_external_addrs(&loaded.source),
             chosen.join(", ")
         );
     }
@@ -229,12 +227,13 @@ pub(crate) struct RegisterOutcome {
 /// Build the ownership signature and submit `registerNode` (ADR 019) against
 /// an already-built `provider` and `signer`. `dry_run` reads the chain for the
 /// nonce the signature depends on but does not submit. Shared by `run` and
-/// `decdn setup` so the keystore is decrypted once across bond + register.
+/// `decdn setup` so the keystore is decrypted once across declare, fund and
+/// register.
 /// Callers check `multiaddrs` with [`ensure_multiaddrs_fit`] before any
 /// prompt; this function does not re-check the ceiling.
 ///
-/// `tx_slot` is caller-owned for the same reason `bond::execute`'s `Outcome` is
-/// (#1355): on an unreadable receipt the transaction is broadcast and may take
+/// `tx_slot` is caller-owned for the same reason `deposit::execute_fund`'s
+/// `FundOutcome` is (#1355): on an unreadable receipt the transaction is broadcast and may take
 /// effect, and the returned [`RegisterOutcome`] is gone with the `Err`. See
 /// [`decdn_incentive::tx::send`] for the slot's contract.
 #[allow(clippy::too_many_arguments)]
@@ -324,8 +323,8 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
         ),
         "registerNode",
         Some(
-            "most likely the bond does not cover minBond / the declared-capacity curve, the \
-             nodeId/address is already bound, or the ownership signature was rejected",
+            "most likely the node is already registered, the nodeId/address is already \
+             bound, the terms hash is stale, or the ownership signature was rejected",
         ),
         tx_slot,
     )

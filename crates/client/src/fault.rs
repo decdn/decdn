@@ -68,16 +68,9 @@ pub enum FatalScope {
 
 /// An error raised while building a source's lane (pool open or reuse, client
 /// binding signature). It is chain-side, so it never blames the source.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("building the payment lane failed: {0:#}")]
 pub struct LaneBuildFault(pub anyhow::Error);
-
-impl std::fmt::Display for LaneBuildFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "building the payment lane failed: {:#}", self.0)
-    }
-}
-
-impl std::error::Error for LaneBuildFault {}
 
 /// A voucher rejection whose watermark healed the lane ledger after the lane
 /// spent its resume budget ([`crate::MAX_RESUME_ATTEMPTS`]). The ledger and
@@ -88,16 +81,9 @@ impl std::error::Error for LaneBuildFault {}
 /// `.context(HealExhausted)` keeps the [`UpstreamVoucherRejected`] in the
 /// chain. A bare rejection, which no heal took, acts as `Unfunded` or
 /// `Declined` from its source ([`classify`]).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the lane ledger healed, but this source spent its resume budget")]
 pub struct HealExhausted;
-
-impl std::fmt::Display for HealExhausted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the lane ledger healed, but this source spent its resume budget")
-    }
-}
-
-impl std::error::Error for HealExhausted {}
 
 /// The refusal of an `openPool` under [`PoolOpen::Refused`]: the buy has no
 /// open pool to reuse or adopt, and may not open one. Nothing is sent: no
@@ -106,7 +92,11 @@ impl std::error::Error for HealExhausted {}
 /// same way.
 ///
 /// [`PoolOpen::Refused`]: crate::session::PoolOpen::Refused
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "refusing an openPool: this command may not open a pool, which would escrow {deposit} \
+     micro-USDC"
+)]
 #[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct PoolOpenRefused {
     /// The working deposit the refused `openPool` would have escrowed, in
@@ -125,19 +115,6 @@ impl PoolOpenRefused {
         })
     }
 }
-
-impl std::fmt::Display for PoolOpenRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "refusing an openPool: this command may not open a pool, which would escrow {} \
-             micro-USDC",
-            self.deposit
-        )
-    }
-}
-
-impl std::error::Error for PoolOpenRefused {}
 
 /// Whether `err` reports a `topUp` or `openPool` that may have escrowed USDC
 /// no local record credits ([`EscrowUntracked`], [`TopUpUnconfirmed`],

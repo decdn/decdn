@@ -14,7 +14,7 @@ pub const EWMA_ALPHA: f64 = 0.3;
 pub const LATENCY_TTL_SECS: u64 = 600;
 /// Age past which registry-fed identity is refreshed on the next discovery.
 pub const IDENTITY_REFRESH_SECS: u64 = 86_400;
-/// Age past which identity unseen in the registry is pruned (node likely left the bond set).
+/// Age past which identity unseen in the registry is pruned (node likely left the active set).
 pub const IDENTITY_PRUNE_SECS: u64 = 604_800;
 /// Duration a just-failed peer is suppressed from selection.
 pub const FAILURE_SUPPRESS_SECS: u64 = 300;
@@ -97,7 +97,7 @@ pub struct PeerRecord {
     pub last_failure_at_secs: Option<u64>,
     /// Bytes this payer has verified from the node operator at
     /// [`Self::eth_address`]. It sizes the payer's credit window toward that
-    /// operator ([`crate::payer_window`]). The count follows the bonded operator
+    /// operator ([`crate::payer_window`]). The count follows the registered operator
     /// address, not the iroh endpoint id, and never ages out: a record that
     /// holds it is exempt from identity pruning. Required: a record without it
     /// fails to decode rather than silently resetting the operator's history.
@@ -392,7 +392,7 @@ impl PeerStore {
     }
 
     /// Seed `windows` with every operator's persisted track record. Records that
-    /// share one operator address add up: the track record follows the bonded
+    /// share one operator address add up: the track record follows the registered
     /// address, not the endpoint id.
     pub fn seed_windows(&self, windows: &crate::payer_window::PayerWindows) {
         let mut by_operator: std::collections::HashMap<Address, (u64, u64)> =

@@ -88,12 +88,15 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 
 - The node reads chain state with `eth_call` refresh loops only; it reads no
   event logs. A dead governance-chain endpoint stops every refresh on that
-  chain at once: `decdn_blacklist_watcher_last_tick_timestamp_seconds` and
-  `decdn_capacity_bond_registry_last_resync_timestamp_seconds` stop advancing,
-  and `decdn_blacklist_ledger_poll_failures_total` and
-  `decdn_capacity_bond_registry_resync_failures_total` rise together.
-  Both rising together points at the RPC endpoint rather than at any one
-  loop. A stale watcher timestamp matters most: the node may serve a hash
+  chain at once: `decdn_blacklist_watcher_last_tick_timestamp_seconds`,
+  `decdn_capacity_bond_registry_last_resync_timestamp_seconds` and (when
+  `blockchain.origin_assignment_address` is set)
+  `decdn_origin_seat_last_reseed_timestamp_seconds` stop advancing, and
+  `decdn_blacklist_ledger_poll_failures_total`,
+  `decdn_capacity_bond_registry_resync_failures_total` and
+  `decdn_origin_seat_reseed_failures_total` rise together.
+  All of them rising together points at the RPC endpoint rather than at any
+  one loop. A stale watcher timestamp matters most: the node may serve a hash
   whose tag a followed list added since its last poll; see
   [ContentBlacklist compliance](#contentblacklist-compliance). Each failed
   refresh keeps the projection the node already has and retries on its next
@@ -105,9 +108,27 @@ boot chain reads retry. The RPC preflight's own retries show only in its
   `dashboard-chain.json` plots the rate, the error ratio and the p95
   latency by method, plus the failures by outcome. `rate_limited` means the
   provider plan is too small for the node's poll cadence; `transport_error`
-  and `timeout` mean the provider is unreachable or overloaded; `rpc_error`
-  on `eth_call` can mean the provider does not support the `safe` block tag,
-  which the notice-list sync needs.
+  and `timeout` mean the provider is unreachable or overloaded. `rpc_error`
+  on `eth_getBlockByNumber` can mean the provider does not support the `safe`
+  block tag; `rpc_error` on `eth_call` can mean it keeps no state back to the
+  `safe` block. The notice-list sync needs the `safe` tag and the state at
+  that block. A provider that lacks either fails the notice-list read: a boot
+  retries it until the 10-minute deadline, then exits.
+- The `WARN` "the code read at the lagged snapshot block failed and the read
+  at head succeeded; pinning the snapshot at head" usually means the provider
+  keeps no state 256 blocks back. Each such line also counts
+  `decdn_chain_snapshot_head_fallbacks_total`. A single line can also come
+  from a passing provider error; a line on every registry and origin-seat
+  re-read points at the provider's state window. The registry and
+  origin-seat reads then pin at the head, where a load-balanced provider's
+  upstream lag can fail them. At boot a failed read retries with backoff; on
+  a refresh the node keeps its current view until the next interval and
+  counts `decdn_capacity_bond_registry_resync_failures_total` or
+  `decdn_origin_seat_reseed_failures_total`. Such a provider usually cannot
+  serve the `safe` block either, so the boot then fails at the notice-list
+  read (see above).
+- A stale `decdn_origin_seat_last_reseed_timestamp_seconds`: see
+  [Origin-seat set repair not running](#origin-seat-set-repair-not-running).
 - Direct probe:
 
   ```bash
@@ -127,8 +148,8 @@ boot chain reads retry. The RPC preflight's own retries show only in its
 - A stale `decdn_capacity_bond_registry_last_resync_timestamp_seconds` (with
   `decdn_capacity_bond_registry_resync_failures_total` advancing) means the
   5-minute `getRegisteredNodes` refresh fails. One snapshot feeds both the
-  active-staker set and the `NodeId → operator` bindings, so while it fails:
-  - The cached active-staker set drifts from chain state and mis-admits
+  participating set and the `NodeId → operator` bindings, so while it fails:
+  - The cached participating set drifts from chain state and mis-admits
     DHT `Store`s.
   - New node registrations are missed, so those providers stay unpayable and
     are skipped — the pull path's reachable-provider set may be capped by
@@ -352,7 +373,7 @@ through to origin.
    read of an empty wallet. The balance is read once per reclaim sweep, so
    allow up to an hour after funding.
 2. Send USDC to the operator address. Circle's Sepolia faucet is the testnet
-   source (see [Testnet faucet](#testnet-faucet)); `decdn whoami` prints the
+   source (see [Testnet funds](#testnet-funds)); `decdn whoami` prints the
    address, given the keystore password.
 3. No restart is needed — the next miss opens the pool.
 
@@ -364,22 +385,21 @@ under `identity.data_dir`. If that directory is reset — a moved volume, a
 re-provisioned host — the node loses the only local record that it owns a pool.
 It reconciles against `PaymentPool.getPools` at startup and adopts the pool it
 already owns, so this heals on its own; what follows is for confirming it, and
-for recovering deposits an older build stranded before it did.
+for recovering deposits stranded before it did.
 
-**Read the node's pools with `decdn node pools`, not `decdn pool list`.** Two
+**Read the node's pools with `decdn pool list --config /etc/decdn/node.toml`.** Two
 unrelated buyer stores can sit under `identity.data_dir`: the daemon's
 `buyer.redb`, and a client-owned `buyer-pools.redb` that `decdn get` and
 `decdn pool` use. On a clean node host only the first exists. A running daemon holds an exclusive lock on its file, so
-nothing can read it from disk; `decdn node pools` asks the daemon over the admin
-RPC. `decdn pool list --config /etc/decdn/node.toml` routes to the same place and
-names the file it read, so `pools=0` is always attributable to one store or the
-other. With the daemon **stopped** the lock is gone, and that same `pool list`
+nothing can read it from disk; `pool list` on the node's data dir asks the daemon
+over the admin RPC and names the file it read, so `pools=0` is always
+attributable to one store or the other. With the daemon **stopped** the lock is gone, and that same `pool list`
 reads `buyer.redb` off disk and marks the listing `(read from disk; no daemon
 running)` — the post-mortem route after a crash. A crashed daemon may leave the
 file needing redb's repair pass, which only a writer runs; start `decdn-node`
 once and read it again.
 
-**`decdn pool list --all` answers the question the stores cannot.** It
+**`decdn pool list --config /etc/decdn/node.toml --all` answers the question the stores cannot.** It
 enumerates `PaymentPool.getPools` by the keystore address and shows every pool
 in every lifecycle state, with its on-chain `deposit`, `totalRedeemed`, reclaim
 window, and whether the local record tracks it. That is the view that survives a
@@ -388,7 +408,7 @@ It is read-only, so it is not refused on a node's data dir the way `close --all`
 is. When the two views disagree, believe the chain: the disagreement is the
 diagnostic.
 
-1. Run `decdn node pools`, and `decdn pool list --all` beside it. The first
+1. Run `decdn pool list --config /etc/decdn/node.toml`, and `decdn pool list --config /etc/decdn/node.toml --all` beside it. The first
    reports every pool the daemon tracks, its deposit, and the per-lane amounts
    already signed away; the second reports every pool the wallet owns on chain.
    A pool in the second and not the first is a stranded deposit. Compare both
@@ -423,11 +443,11 @@ diagnostic.
    node keeps pinning its pulls to the closed pool. Its vouchers still redeem
    while the dispute window is open, and stop the moment it elapses — so the
    wedge is delayed, not absent, and the residual is refunded to the owner at
-   `reclaim` either way. Confirm with `decdn node pools`.
+   `reclaim` either way. Confirm with `decdn pool list --config /etc/decdn/node.toml`.
 4. `close --all` and `reclaim --all` are refused on a node's data dir. They
    enumerate from chain by keystore address, so on a node host they would close
    the pool the daemon is paying from right now. Name the stranded pools
-   individually — `pool list --all` is how you find their ids, and it is allowed
+   individually — `pool list --config /etc/decdn/node.toml --all` is how you find their ids, and it is allowed
    there because it sends no transaction and writes no pool record.
 5. Lanes on an adopted pool resume from their on-chain watermark, so a provider
    still holding an unredeemed voucher is briefly ahead of the node and rejects
@@ -475,8 +495,8 @@ re-send at that nonce fails because the wallet cannot fund the `topUp` amount or
 the gas. Read `last` in the repeating warning, then fix the RPC, let that
 transaction mine, or fund the wallet with USDC and gas. Do not restart to clear
 it: a restart forgets the settle, and a `topUp` that mines after it raises the
-pool's on-chain deposit without crediting the local row. `decdn pool list --all`
-then shows a larger `deposit` for the tracked pool than `decdn node pools`
+pool's on-chain deposit without crediting the local row. `decdn pool list --config /etc/decdn/node.toml --all`
+then shows a larger `deposit` for the tracked pool than `decdn pool list --config /etc/decdn/node.toml`
 reports. A later settle that resolves through a spent nonce credits that surplus
 with its own `topUp`.
 
@@ -548,10 +568,10 @@ counts; see
    service is bounded by what a deposit funds, which is exactly what this refusal
    is enforcing.
 
-## Active-staker set repair not running
+## Participating set repair not running
 
 **Symptoms:** none directly visible. The node keeps serving, discovering and
-settling normally while the cached active-staker set drifts from chain state,
+settling normally while the cached participating set drifts from chain state,
 gating DHT `Store` admission on stale membership.
 
 **Detect:** `DecdnCapacityBondRegistryResyncFailing` on
@@ -560,7 +580,7 @@ gating DHT `Store` admission on stale membership.
 `decdn_capacity_bond_registry_last_resync_timestamp_seconds` going stale, with
 `capacity-bond registry resync failed; keeping current projections` at `WARN`.
 
-**What it means:** the node reads the active-staker set as one
+**What it means:** the node reads the participating set as one
 `getRegisteredNodes` snapshot every 5 minutes, and again (at most once a
 minute) when a peer presents a `NodeId` the projection does not know. A failed
 read keeps the projection the node already has and bumps the counter. A stale
@@ -569,6 +589,83 @@ gauge with a flat counter means the refresh loop itself stopped.
 **Remediate:** check the RPC provider's `eth_call` path. The refresh runs on
 its own when the provider recovers. A restart reads the snapshot at bootstrap
 and is the fallback if the provider is healthy and the gauge stays stale.
+
+## Origin-seat set repair not running
+
+**Symptoms:** none directly visible. The node keeps serving while its
+seated-origin set drifts from chain state. DHT records of an origin that lost
+its seat stay valid here. Records of a newly seated origin stay invalid: this
+node rejects their `Store`s (`decdn_dht_store_rejected_unattested_total`) and
+drops them from its lookups (`decdn_dht_lookup_provider_unattested_total`), so
+that origin's content is not discoverable through it.
+
+**Detect:** `(decdn_origin_seat_last_reseed_timestamp_seconds > 0) and
+(time() - decdn_origin_seat_last_reseed_timestamp_seconds > 30m)`, or
+`increase(decdn_origin_seat_reseed_failures_total[1h]) > 0`, with
+`origin seats: re-read failed; keeping the current set` at `WARN`. The gauge
+reads `0` until the boot read completes, and stays `0` when
+`blockchain.origin_assignment_address` is not set.
+
+**What it means:** the node reads every origin seat as one snapshot every 10
+minutes, and again (at most once a minute) when an attestation names an
+operator the set does not hold. A failed read keeps the set the node already
+has and bumps the counter. Read the gauge with the counter over the same
+window, for example `increase(decdn_origin_seat_reseed_failures_total[30m])`:
+the counter moves at most once per interval, so a short window shows a failing
+loop as flat. A stale gauge with a rising counter means the reads fail. A stale
+gauge with a flat counter means the refresh loop stopped (usually a panic: the
+daemon's stderr carries a `panicked at` line) or one read pages for longer than
+the window.
+
+**Remediate:** with a rising counter, check the RPC provider's `eth_call`
+path. The refresh recovers on its own when the provider recovers. Do not
+restart while the provider fails: the boot read cannot finish either, and the
+daemon exits once its 10-minute boot budget is spent. With a flat counter and a
+healthy provider, save the `panicked at` line from the daemon's log, report it,
+and restart the daemon. The boot read refills the set.
+
+## Deposit low or operator lapsed
+
+**Symptoms:** the node serves paid streams but peers stop storing records with
+it and its vote credit stops. `decdn node health` shows
+`registry_active: false`.
+
+**Detect:** `registry_active: false`, or
+`decdn node deposit fund --dry-run`, which prints the projected deposit
+(`deposit_before_base`), the effective capacity, the live rate (`rate_base`)
+and `participating_since` (`0`: no live run). One epoch burns
+`effective_mbps × rate_base`.
+
+**What it means:** each 7-day epoch, `OperatorRegistry` burns
+`max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
+deposit.
+An operator participates in an epoch only when its deposit paid it. At the
+first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
+earns no vote credit. A lapse is sticky. The operator stays out until it acts,
+also when the rate later falls. Lapsed epochs are not charged, and the rest of
+the deposit stays withdrawable. Payment is not gated: clients that reach the
+node still pay it.
+
+**Remediate:**
+
+1. Top up: `decdn node deposit fund` (26 epochs at the live rate by
+   default; `--epochs N` or `--amount X` to size it, `--for <addr>` to fund
+   another operator from this wallet). A `fund` for a registered operator with
+   no run also starts a new run from the next epoch.
+2. If the deposit already covers an epoch, start the run without new TOKEN
+   with a `rejoin()` call on `OperatorRegistry`.
+3. The node participates again from the next epoch. Tenure, and with it the
+   vote-weight ramp, restarts.
+4. To lower the burn instead, `decdn node declare --mbps <n>`. The new
+   capacity applies from the next epoch. A declaration also takes a cut of
+   `minDeclaredMbps` that governance made after the run began: re-running
+   `declare` with the same figure sends it when the figure is under the run's
+   floor (`floor_cut=true`).
+
+To leave for good, `decdn node deregister`, then
+`decdn node deposit withdraw` (everything by default; `--to <addr>` sends it
+elsewhere). A pause never blocks `fund`, `withdraw`, `rejoin` or
+`deregisterNode`.
 
 ## Origin rescan probes faulting
 
@@ -817,7 +914,8 @@ ignores a row from another deployment.
 Each `redeemMany` pays the operator share on the payment chain at once. The
 pool keeps the protocol share as `pending(operator)` until a sweep sends it
 over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
-`FeeRouter`. The sweep carries the operator's rebate and its vote weight. The
+`FeeRouter`, which pays it to the fee recipient in the same call. The sweep
+carries the operator's vote weight. The
 daemon does not sweep: run it by hand, about once per epoch.
 
 One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
@@ -903,12 +1001,11 @@ cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUN
 ```
 
 - Size `$BYTES` to about one normal epoch of the operator's traffic.
-- Only an operator `CapacityBond` reports as active earns the credit and the
-  rebate.
-- The credit is at most `net × 1 MiB / deliveryFloor`, and the capacity clamp
-  applies. `net` is the part of the deposit that is not rebated; the rebate
-  returns to the operator in the same transaction.
-- At least two active operators must deposit. The share cap sizes each
+- Only an operator that participates in the arrival epoch
+  (`OperatorRegistry.isParticipating`) earns the credit.
+- The credit is at most `amount × 1 MiB / deliveryFloor`, and the capacity
+  clamp applies. The whole amount goes to the fee recipient.
+- At least two participating operators must deposit. The share cap sizes each
   operator's weight from the other operators' bytes, so one depositor alone
   gets no weight.
 - The credit counts after its arrival epoch fully elapses.
@@ -938,41 +1035,17 @@ cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUN
 3. A share still unswept in the old pool stays there. Frequent batched sweeps
    keep that amount small.
 
-## Testnet faucet
+## Testnet funds
 
-**⚠️ Testnet only.** `contracts/testnet/TestnetFaucet.sol` is **not** part of
-the audited production surface
-([#452](https://github.com/decdn/decdn/issues/452)) and **must not be
-deployed to mainnet**. The CI gate in
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (`solidity
-build+test` job) fails any PR that references `TestnetFaucet` outside
-`contracts/testnet/` or `contracts/script/TestnetFaucet.s.sol`.
+**TOKEN.** Each testnet or beta operator receives one TOKEN budget, once:
+a 100 Mbps seat for the length of the run at the launch `k`, plus a buffer.
+The TOKEN holder sends it with
+[`DistributeToken.s.sol`](../contracts/script/DistributeToken.s.sol) to the
+list of operators. There are no top-ups on request. An operator funds its
+deposit from the budget with `decdn node deposit fund`.
 
-**What it is.** A per-address TOKEN dispenser. Each address may call
-`claim()` to receive `claimAmount` TOKEN once per `cooldown` seconds.
-Defaults at deploy: `1_000 TOKEN` per `24h`.
-
-**Pre-funding.** The constructor pulls `initialFunding` TOKEN from a
-`treasury` address via `safeTransferFrom`. The treasury must `approve` the
-predicted faucet address before deployment; the
-[deploy script](../contracts/script/TestnetFaucet.s.sol) does this in a
-single broadcast under the treasury sender. Source the funding from the
-initial-holder multisig — there is no other TOKEN source pre-TGE.
-
-**USDC is not in scope.** Circle operates the canonical Sepolia USDC
-faucet: <https://faucet.circle.com>.
-The deCDN faucet only dispenses TOKEN.
-
-**Tuning at runtime.** `GOVERNANCE_ROLE` can adjust `claimAmount` and
-`cooldown` without redeploying. `PAUSER_ROLE` can halt claims via `pause()`
-(`withdraw` is intentionally pause-independent so governance can drain a
-paused faucet without unpausing it).
-
-**Abuse / drain escape hatch.** `withdraw(address to, uint256 amount)` is
-gated by `GOVERNANCE_ROLE` and sweeps any portion of the faucet's balance
-to a chosen destination. Use this to reclaim funds if the faucet is being
-abused (paired with `pause()`) or to retire it at the end of a testnet
-campaign.
+**USDC.** Circle operates the canonical Sepolia USDC faucet:
+<https://faucet.circle.com>.
 
 ## Where to ask for help
 
