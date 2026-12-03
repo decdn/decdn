@@ -278,7 +278,7 @@ fn each_refusal_class_has_its_cause() {
 /// an upstream admits a hit at its first proof and its load shed and
 /// per-signer cap refuse. A `NotFound` after delivered bytes is not: the
 /// per-signer cap refuses only at admission, and a source that serves some
-/// bytes and then refuses must not reset the wait budget on every round.
+/// bytes and then refuses must not reset the wait budget on every retry.
 /// `Unfunded` and `Declined` are never backpressure. The open-stage `NotFound`
 /// case needs a signed refusal, which only the client crate can build; the
 /// `a_sole_coverer_backpressure_refusal_is_retried_not_dropped` integration

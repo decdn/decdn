@@ -85,7 +85,7 @@ pub(crate) struct PullLegTarget {
     /// The served client's namespace, threaded onto every lane (ADR 005), big-endian.
     namespace_id: [u8; 32],
     /// The node the serve answers. It is never a candidate, in the first walk
-    /// or in the assembly's rediscovery round.
+    /// or in the miss pull's rediscovery round.
     requester: [u8; 32],
     /// The ranked candidates (best-first), each with its open-confirmed
     /// `coverage`. The pull plans the missing range across these and opens
@@ -575,7 +575,7 @@ fn is_internal_fault(err: &anyhow::Error) -> bool {
 /// The candidate-cache candidates for `target`, when their coverage spans the
 /// blob.
 ///
-/// A cached list that cannot span the blob is no hit for the ranged assembly: a
+/// A cached list that cannot span the blob is no hit for the miss pull: a
 /// partial holder can win the handshake, and the blocks no cached holder covers
 /// would then stay unfilled (#2195). The caller's cold path re-runs discovery, and
 /// its open round adds the directory's origins when the discovered holders do not
@@ -721,7 +721,7 @@ impl NodeOrigin {
     /// Run the live pull leg for the whole blob `hash` into this node's cache,
     /// as a serve miss runs it, with the downstream frontier already paid to
     /// the blob's end. Test-only: it drives the open, the ranked candidate walk,
-    /// the paid assembly and its funding recovery with no downstream client.
+    /// the paid miss pull and its funding recovery with no downstream client.
     /// Dropping the returned future cancels the pull, as a finished serve does.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn pull_for_test(&self, hash: Hash) -> TestPull {
@@ -1043,7 +1043,7 @@ impl NodeOrigin {
             }
         }
         // The handshake pays nothing, so it runs no funding recovery step; the
-        // assembly that follows runs its own ([`assemble`]).
+        // miss pull that follows runs its own (`miss_pull::run_pull_leg`).
         PullOutcome {
             payload: Err(miss),
             attempts,

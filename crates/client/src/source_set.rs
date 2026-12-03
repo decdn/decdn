@@ -57,7 +57,8 @@ pub struct Holder {
     /// The holder's place in the start order: lower starts first. The caller
     /// ranks: the CLI passes the measured round-trip time in milliseconds,
     /// raised where needed so the holders start in failover order, and the
-    /// node passes the position its price, RTT and reputation score gives.
+    /// node passes its admission order: the handshake's holder first, then
+    /// selection-score order, then each holder a rediscovery found.
     pub rank: f64,
     /// Whether a discovery answer reported that this provider holds the blob. A discovered
     /// holder is never marked absent: on the wire a `NotFound` also means load
@@ -184,20 +185,30 @@ pub trait SourceProvider: Send + Sync {
     /// verified bytes and ended without a fault, and each lane fault the set
     /// records, with its [`crate::Verdict`]. A caller that scores its sources
     /// reads who is at fault from the verdict's cause
-    /// ([`crate::Cause::blames_source`]). For a fault of the
-    /// [`crate::Fault::Source`] class, [`OutcomeAction::Drop`] takes the source
-    /// out of this fetch instead of cooling it for another try.
+    /// ([`crate::Cause::blames_source`]). The set reads the returned action
+    /// only for a fault of the [`crate::Fault::Source`] class that is not a
+    /// decline: [`OutcomeAction::Hold`] holds the source off for a time the
+    /// provider sets, and [`OutcomeAction::Drop`] takes it out of this fetch.
     fn on_outcome(&self, _holder: &Holder, _outcome: LaneOutcome<'_>) -> OutcomeAction {
         OutcomeAction::Keep
     }
 }
 
-/// What a [`SourceProvider::on_outcome`] asks of the set after a lane fault.
+/// What a [`SourceProvider::on_outcome`] asks of the set after a source
+/// fault that is not a decline. A decline (a clock refusal, a quote above the
+/// rate ceiling, a rejection of this side's voucher) always takes the set's
+/// own handling, so a fetch that every source declines ends naming why
+/// ([`NoNodeWillServe`]).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeAction {
     /// The set's own handling: a faulted source cools, and is asked again.
     Keep,
+    /// The source stays in this fetch, and no start reaches it for this
+    /// long. The set counts no fault against it: its cooldown streak stays,
+    /// and its `NotFound` answers count toward no absence and no coverage
+    /// drop.
+    Hold(Duration),
     /// A source fault takes the source out of this fetch. The set looks for
     /// other sources, and ends with [`NoSourceHasBlob`] once a discovery
     /// finds none.
@@ -816,14 +827,6 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             );
         }
         let left_the_hash = match fault {
-            // The provider dropped the source for this fetch: it leaves the
-            // hash, and a fresh discovery looks for other sources.
-            Fault::Source if action == OutcomeAction::Drop => {
-                if self.dropped.insert(provider) {
-                    self.mark_epoch = self.mark_epoch.saturating_add(1);
-                }
-                true
-            }
             // This client's voucher, not the node's delivery: the node declines
             // this fetch, and its peer-store record keeps no failure stamp.
             // A clock refusal is no fault of the node's delivery either: the
@@ -831,32 +834,48 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             // alike. The node leaves this hash, and its peer-store record keeps
             // no failure stamp. A node sends the code only at admission, before
             // it sends anything, so a refusal after verified bytes landed is a
-            // peer forging the code to dodge attribution: it stays an ordinary
-            // source fault.
-            Fault::Source
-                if crate::fault::refuses_timestamp(err)
-                    && range.as_ref().is_none_or(|r| r.verified == 0) =>
-            {
+            // peer forging the code to dodge attribution: `verdict.cause` is
+            // then an ordinary source fault. A decline takes this handling
+            // whatever the provider asked, so a fetch that every node declines
+            // ends naming why.
+            Fault::Source if verdict.cause == crate::Cause::TimestampRejected => {
                 self.record_declined(provider, DeclineReason::ClockSkew, None)
             }
             // A stream quoted above the node's rate ceiling was refused unpaid.
             // The node leaves this hash for the fetch, and the other sources
             // take its ranges. Its quote is its policy, not a delivery fault,
             // so its peer-store record keeps no failure stamp.
-            Fault::Source if err.downcast_ref::<crate::RateAboveCeiling>().is_some() => {
+            Fault::Source if verdict.cause == crate::Cause::RateCeiling => {
                 self.record_declined(provider, DeclineReason::RateAboveCeiling, None)
             }
-            Fault::Source => match crate::fault::declining_rejection(err) {
-                Some(reason) => {
+            Fault::Source => match (crate::fault::declining_rejection(err), action) {
+                (Some(reason), _) => {
                     self.record_declined(provider, DeclineReason::Voucher(reason), None)
                 }
-                None => self.record_source_fault(provider, err, range.as_ref(), now),
+                // The provider dropped the source for this fetch: it leaves the
+                // hash, and a fresh discovery looks for other sources.
+                (None, OutcomeAction::Drop) => {
+                    if self.dropped.insert(provider) {
+                        self.mark_epoch = self.mark_epoch.saturating_add(1);
+                    }
+                    true
+                }
+                // The provider holds the source off for its own wait, in place
+                // of the cooldown a fault earns.
+                (None, OutcomeAction::Hold(wait)) => {
+                    self.health.hold(provider, now + wait);
+                    true
+                }
+                (None, OutcomeAction::Keep) => {
+                    self.record_source_fault(provider, err, range.as_ref(), now)
+                }
             },
             Fault::Fatal(_) | Fault::Unaffordable | Fault::Transient => false,
         };
         // A decline scopes to this hash (ADR 005 §Open-time refusal classes).
         // The health is shared across a bundle's entries, so a node that left
-        // this hash does not cool for the others.
+        // this hash does not cool for the others. A held source keeps the
+        // hold its provider set.
         if !left_the_hash {
             self.health.record(provider, fault, now, deposit);
         }
@@ -1271,7 +1290,8 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
     /// holder that said `NotFound` to [`ABSENT_AFTER_NOT_FOUND`] ranges
     /// outside its coverage, with no such range served since and its bar not
     /// yet ended ([`Self::expire_pull_through_bars`]), or that refused such a
-    /// range `Declined`. It still serves the blocks it covers and takes no
+    /// range `Declined`. In a covered-only set ([`Self::covered_only`]) every
+    /// provider is barred. It still serves the blocks it covers and takes no
     /// range outside them. A discovery that reports wider coverage for it
     /// clears a `NotFound` bar; a `Declined` bar stays for the fetch.
     #[must_use]
@@ -1464,11 +1484,21 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
             })
     }
 
+    /// Whether `provider` left this fetch whatever work is left: it says the
+    /// blob is absent, its provider dropped it ([`OutcomeAction::Drop`]), or
+    /// it declined this fetch.
+    pub(crate) fn left_fetch(&self, provider: Address) -> bool {
+        self.absent.contains(&provider)
+            || self.dropped.contains(&provider)
+            || self.declined.contains(&provider)
+    }
+
     /// Whether `provider` can serve none of the work left: it says the blob is
-    /// absent, it declined this fetch, or `only_uncovered_left` says
-    /// no work left lies inside the coverage of a barred holder and the holder
-    /// is barred for good: by a `Declined` refusal, or by `NotFound` again
-    /// after the trial that followed its first bar.
+    /// absent, its provider dropped it ([`OutcomeAction::Drop`]), it declined
+    /// this fetch, or `only_uncovered_left` says no work left lies inside the
+    /// coverage of a barred holder and the holder is barred for good: by a
+    /// covered-only set, by a `Declined` refusal, or by `NotFound` again after
+    /// the trial that followed its first bar.
     fn cannot_serve(&self, provider: Address, only_uncovered_left: bool) -> bool {
         // A covered-only set never pulls through, so its holders are barred
         // from the uncovered work for the whole fetch.
@@ -1479,10 +1509,7 @@ impl<'p, P: SourceProvider> SourceSet<'p, P> {
                     .pull_through_bars
                     .get(&provider)
                     .is_some_and(|bars| *bars >= 2));
-        self.absent.contains(&provider)
-            || self.dropped.contains(&provider)
-            || self.declined.contains(&provider)
-            || (only_uncovered_left && barred_for_good)
+        self.left_fetch(provider) || (only_uncovered_left && barred_for_good)
     }
 
     /// Whether `provider`'s health says it is priced out at `deposit`.

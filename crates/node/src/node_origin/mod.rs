@@ -1200,7 +1200,7 @@ struct Gathered {
 /// `attested` origins and the origin directory's candidates for
 /// `namespace_id` that the first round did not resolve (ADR 022
 /// §`FIND_VALUE` Flow, #2195). A DHT answer can hold only partial holders,
-/// and the ranged assembly needs a candidate set that covers every block. An
+/// and the miss pull needs a candidate set that covers every block. An
 /// origin past the first round's `open_fanout` cut is opened here even when
 /// `providers` named it; an origin the first round skipped as suppressed or
 /// wedged is not asked again. An origin answers as a holder of every block,
@@ -1374,8 +1374,8 @@ async fn open_round(
     // the stop condition simply drains to the ceiling; a healthy round selects at the speed
     // of its fastest good answers.
     //
-    // The round stops once the admitted holders' coverage union spans the blob (ranged
-    // assembly, #1506): a set of partial holders whose fastest answers all cover the same
+    // The round stops once the admitted holders' coverage union spans the blob (the
+    // miss pull, #1506): a set of partial holders whose fastest answers all cover the same
     // block must not stop short of the holders that cover the rest.
     while let Some(result) = opens.next().await {
         let (candidate, stream) = match result {
@@ -1758,7 +1758,7 @@ async fn open_candidate(
 /// and all three count as `candidate_cache_miss` — a hit that saves no network
 /// work is not a hit in any sense a dashboard cares about. The ranged pull leg
 /// treats a returned list whose coverage does not span the blob the same way
-/// (#2195): it cannot complete the ranged assembly, so it costs the same fresh
+/// (#2195): it cannot complete the miss pull, so it costs the same fresh
 /// lookup.
 ///
 /// The cache stores the ADR triple plus the answer's unsigned `Coverage` and
@@ -2414,6 +2414,30 @@ fn record_backpressure_refusal(
     Some(cause)
 }
 
+/// Record that a pull's source kept refusing for backpressure through the
+/// whole wait budget (#2178): meter it, suppress the `(peer, hash)` pair for
+/// [`REFUSAL_SUPPRESSION_TTL`], and name the peer. The pull drops the source.
+fn record_backpressure_exhausted(
+    deps: &NodeOriginDeps,
+    pk: PublicKey,
+    hash_bytes: [u8; 32],
+    waits: u32,
+) {
+    deps.metrics.node_pull_backpressure_exhausted();
+    deps.negative_cache.record_failure_with_ttl(
+        DhtNodeId::from_bytes(*pk.as_bytes()),
+        DhtHash::from_bytes(hash_bytes),
+        REFUSAL_SUPPRESSION_TTL,
+    );
+    warn!(
+        peer = %pk,
+        hash = %Hash::from(hash_bytes),
+        waits,
+        "node-origin: a pull holder kept refusing for backpressure through every wait; \
+         dropping it from the pull"
+    );
+}
+
 /// The pure half of [`record_backpressure_refusal`]: `cause`, the cause `err`
 /// carries, when it is backpressure, or `None`.
 fn backpressure_cause(err: &anyhow::Error, cause: Cause) -> Option<Cause> {
@@ -2430,7 +2454,7 @@ fn backpressure_cause(err: &anyhow::Error, cause: Cause) -> Option<Cause> {
 }
 
 /// Classify a failed pull and fold the appropriate (or no) reputation outcome,
-/// for the pull leg's handshakes and runs (#856). Buyer-side faults are
+/// for the pull leg's handshakes and lanes (#856). Buyer-side faults are
 /// exonerated (don't tar the provider); a refusal is exonerated too (#1144 — a
 /// peer that answers is reachable, whatever it answers); a transport-level
 /// rate-limit shed is exonerated the same way (#1986); a hash mismatch is

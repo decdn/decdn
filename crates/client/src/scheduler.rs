@@ -2731,7 +2731,9 @@ fn holder_coverage(holder: &Holder, work: &Work, total_bytes: u64) -> Coverage {
 /// Whether no work left lies inside the coverage of a holder barred from
 /// pull-through ([`SourceSet::no_pull_through`]): each such holder can serve
 /// none of it, so the item ends once the other sources can serve none of it
-/// either ([`SourceSet::exhausted`]).
+/// either ([`SourceSet::exhausted`]). A holder that left the fetch
+/// ([`SourceSet::left_fetch`]) covers nothing: the work in its coverage is
+/// work no source left in the fetch covers.
 fn only_uncovered_left<P: SourceProvider>(
     sources: &SourceSet<'_, P>,
     work: &Work,
@@ -2740,7 +2742,7 @@ fn only_uncovered_left<P: SourceProvider>(
     sources
         .holders()
         .iter()
-        .filter(|h| sources.no_pull_through(h.provider))
+        .filter(|h| sources.no_pull_through(h.provider) && !sources.left_fetch(h.provider))
         .all(|h| !work.has_work_for(&holder_coverage(h, work, total_bytes), total_bytes, false))
 }
 

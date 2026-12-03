@@ -470,9 +470,10 @@ where
 /// contract): `drive` never issues overlapping `ingest_stream`/`finalize` calls.
 ///
 /// `pool` is `None` for a single-source fetch — the one lane is the whole pool.
-/// A caller that drives several per-provider lanes over one shared deposit (the
-/// node's ranged assembly) passes a [`SharedPool`] so every lane's solvency gate
-/// subtracts the aggregate spend (#1506).
+/// A caller that drives several per-provider lanes over one shared deposit
+/// passes a [`SharedPool`] so every lane's solvency gate subtracts the
+/// aggregate spend (#1506). The multi-source acquire loop calls `fill_gap`
+/// directly with the same view instead.
 ///
 /// # What it does
 ///

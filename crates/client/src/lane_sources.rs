@@ -1106,7 +1106,7 @@ where
 
     /// A fault whose cause blames the source stamps a failure in its
     /// peer-store record. This side's own faults, policy refusals and a
-    /// source's load refusals stamp nothing.
+    /// source's refusals stamp nothing.
     fn on_outcome(
         &self,
         holder: &Holder,

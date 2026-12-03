@@ -75,7 +75,7 @@ pub(crate) struct NodeFunder {
     metrics: Arc<crate::metrics::Metrics>,
     seen: Mutex<U256>,
     /// The pool's spend across every lane of this node, sibling pulls
-    /// included, or `None` before this fill pinned a lane.
+    /// included. The closure answers `None` before this fill pinned a lane.
     spent: Option<PoolSpent>,
 }
 

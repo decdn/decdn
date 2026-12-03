@@ -236,23 +236,48 @@ impl IngestStore for CacheStore {
                     if let Some(fault) = reader.take_fault() {
                         return Err(fault);
                     }
-                    if matches!(
-                        cache_err,
-                        CacheError::VerifyFailed { .. } | CacheError::HashMismatch { .. }
-                    ) {
-                        reader.note_failed_delivery();
-                        return Err(anyhow::Error::new(HashMismatch));
-                    }
-                    let store_failed =
-                        matches!(cache_err, CacheError::Store(_) | CacheError::Internal(_));
+                    let local = match ingest_fault(&cache_err) {
+                        IngestFault::Corrupt => {
+                            reader.note_failed_delivery();
+                            return Err(anyhow::Error::new(HashMismatch));
+                        }
+                        IngestFault::Local => true,
+                        IngestFault::Other => false,
+                    };
                     let err = anyhow::Error::from(cache_err);
-                    if store_failed {
+                    if local {
                         return Err(err.context(StoreFault));
                     }
                     Err(err)
                 }
             }
         })
+    }
+}
+
+/// Who caused an ingest's [`CacheError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngestFault {
+    /// The sender's bytes did not verify.
+    Corrupt,
+    /// This side's store, which every source would meet ([`StoreFault`]).
+    Local,
+    /// Neither: the error keeps its own type for the caller to judge.
+    Other,
+}
+
+/// Judge `err` from an ingest. Every variant takes a side, so a new one
+/// cannot fall through to blaming the source.
+const fn ingest_fault(err: &CacheError) -> IngestFault {
+    match err {
+        CacheError::VerifyFailed { .. } | CacheError::HashMismatch { .. } => IngestFault::Corrupt,
+        CacheError::Store(_)
+        | CacheError::Internal(_)
+        | CacheError::EvictionLimitExceeded { .. } => IngestFault::Local,
+        CacheError::NotFound { .. }
+        | CacheError::BlobTooLarge { .. }
+        | CacheError::OriginError { .. }
+        | CacheError::Feed(_) => IngestFault::Other,
     }
 }
 

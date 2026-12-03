@@ -9,7 +9,7 @@ use decdn_bao_range::{
 };
 use iroh_io::AsyncStreamReader;
 
-use super::CacheStore;
+use super::{CacheStore, IngestFault, ingest_fault};
 use crate::{CacheEngine, FillSession, Hash};
 
 /// A leg's wire in memory, and the fault it parks, if any.
@@ -304,4 +304,19 @@ async fn a_live_store_holds_its_entry_against_eviction() {
     assert!(!engine.is_in_use(hash));
     assert!(engine.eviction_candidates().contains_key(&hash));
     assert!(engine.release_for_eviction(hash).await.unwrap() > 0);
+}
+
+/// A store failure and a cache code bug are this side's own, so the ingest
+/// marks them [`decdn_bao_range::StoreFault`]: a pull ends on them rather
+/// than blame the source. A fed stream cut short keeps its own type.
+#[test]
+fn an_ingest_judges_who_caused_each_cache_error() {
+    use crate::CacheError;
+    let any = || anyhow::anyhow!("boom");
+    assert_eq!(ingest_fault(&CacheError::Store(any())), IngestFault::Local);
+    assert_eq!(
+        ingest_fault(&CacheError::Internal(any())),
+        IngestFault::Local
+    );
+    assert_eq!(ingest_fault(&CacheError::Feed(any())), IngestFault::Other);
 }

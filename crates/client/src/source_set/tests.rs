@@ -96,8 +96,11 @@ fn a_dropped_source_leaves_the_fetch() -> anyhow::Result<()> {
         set.record_fault(A, &dead, None, now, U256::ZERO),
         Fault::Source
     );
+    assert!(set.dropped.contains(&A));
+    // Long past any cooldown, so only the drop keeps A out.
+    let later = now + Duration::from_secs(3600);
     assert!(
-        set.next_to_start(now, U256::ZERO, &HashSet::new())
+        set.next_to_start(later, U256::ZERO, &HashSet::new())
             .is_some_and(|h| h.provider == B),
         "a dropped source never starts again"
     );
@@ -126,6 +129,75 @@ fn a_dropped_source_leaves_the_fetch() -> anyhow::Result<()> {
         "{err:#}"
     );
     Ok(())
+}
+
+/// A decline takes the set's own handling whatever the provider asks: a
+/// provider that drops every faulted source still sees a fetch that every
+/// node refused on this machine's clock end naming the clock, not
+/// `NoSourceHasBlob`.
+#[test]
+fn a_decline_wins_over_a_providers_drop() -> anyhow::Result<()> {
+    let p = FakeProvider {
+        action: super::OutcomeAction::Drop,
+        ..provider(vec![])
+    };
+    let mut set = SourceSet::new(
+        &p,
+        [0; 32],
+        Arc::default(),
+        vec![holder(A, 10.0), holder(B, 20.0)],
+    );
+    let skewed = || anyhow::Error::new(crate::UpstreamTimestampRejected { label: None });
+    let now = Instant::now();
+    set.record_fault(A, &skewed(), None, now, U256::ZERO);
+    set.record_fault(B, &skewed(), None, now, U256::ZERO);
+    assert!(set.dropped.is_empty(), "a decline drops nothing");
+    let err = set
+        .exhausted(U256::ZERO, false)
+        .ok_or_else(|| anyhow::anyhow!("every source declined"))?;
+    assert_eq!(
+        err.downcast_ref::<super::NoNodeWillServe>()
+            .map(|stop| stop.reasons.clone()),
+        Some(vec![super::DeclineReason::ClockSkew]),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// A provider that holds a faulted source keeps it in the fetch, off for
+/// exactly the wait it set, with no fault counted: its cooldown streak stays
+/// at zero, so the next fault it raises cools it from the base again.
+#[test]
+fn a_held_source_waits_its_providers_hold_with_no_fault_counted() {
+    let wait = Duration::from_millis(250);
+    let p = FakeProvider {
+        action: super::OutcomeAction::Hold(wait),
+        ..provider(vec![])
+    };
+    let health = Arc::new(PeerHealth::default());
+    let mut set = SourceSet::new(&p, [0; 32], Arc::clone(&health), vec![holder(A, 10.0)]);
+    let now = Instant::now();
+    let refused = anyhow::Error::new(crate::UpstreamRefused::at_admission(
+        decdn_protocol::client::StreamError::NotFound,
+    ));
+    assert_eq!(
+        set.record_fault(A, &refused, None, now, U256::ZERO),
+        Fault::Source
+    );
+    assert!(!set.dropped.contains(&A));
+    assert_eq!(health.cooling_until(A, now), Some(now + wait));
+    assert_eq!(
+        health.health(A),
+        crate::health::Health::Cooling {
+            until: now + wait,
+            streak: 0
+        }
+    );
+    assert!(
+        set.next_to_start(now + wait, U256::ZERO, &HashSet::new())
+            .is_some_and(|h| h.provider == A),
+        "the held source starts again once its hold ends"
+    );
 }
 
 /// In a covered-only set no holder pulls through, so a partial holder can

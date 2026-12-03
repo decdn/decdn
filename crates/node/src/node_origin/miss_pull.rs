@@ -19,7 +19,10 @@
 //!   shared connections, which dial on the main runtime (#1675). The
 //!   handshake's primed pull is its holder's first leg (#2063).
 //! - **Outcomes.** Each lane outcome folds into the local reputation, the
-//!   negative cache and the wedged-provider list (ADR 008).
+//!   negative cache and the wedged-provider list (ADR 008). A holder whose
+//!   source fault is not backpressure leaves the pull. A backpressure refusal
+//!   holds its holder off for a short wait instead, up to
+//!   [`MAX_BACKPRESSURE_RETRIES`] waits without a verified byte (#2178).
 //! - **Funding.** [`NodeFunder`] tops this node's buyer pool up when every
 //!   holder refuses its funding, and the pull continues at the paid frontier
 //!   (#1682).
@@ -31,8 +34,10 @@
 //! ([`super::pull_leg::DownstreamWait`], #2219), and it runs only while the
 //! serve that started it waits (#1610).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use decdn_cache::{CacheEngine, FillError, FillSession, Hash};
@@ -53,8 +58,8 @@ use super::timed_source::TimedSource;
 use super::{
     CacheStore, EconGate, NodeOriginDeps, OpenSpec, OpenTally, PullMiss, SettleOnDrop,
     bind_upstream_ctx, classify_pull_failure, discover, discovery_ctx, economic_ceiling, heat_of,
-    lane_ledger, mb_of, open_and_rank, record_backpressure_refusal, record_outcome,
-    record_pool_open_failure,
+    lane_ledger, mb_of, open_and_rank, record_backpressure_exhausted, record_backpressure_refusal,
+    record_outcome, record_pool_open_failure,
 };
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::NodeId as DhtNodeId;
@@ -71,6 +76,36 @@ const CHUNK_BYTES: u64 = 1024;
 /// How many passes one pull runs: a funding recovery step that replaces this
 /// node's buyer pool ends a pass, and the next pass runs against the new pool.
 const MAX_POOL_PASSES: usize = 2;
+
+/// Upper bound on backpressure waits without a verified byte (#2178).
+///
+/// A holder that refuses for backpressure is held off for
+/// [`backpressure_backoff`] and asked again. The count is kept across the pull
+/// and resets on each verified byte, so a long pull survives separate cap
+/// events. A holder that refuses again after this many waits leaves the pull,
+/// suppressed for the hash: the refusal has outlasted the time this node's
+/// other pulls need to pay and release the cap, so it is probably not one that
+/// clears by waiting.
+const MAX_BACKPRESSURE_RETRIES: u32 = 6;
+
+/// The first backpressure wait (#2178). Each later wait doubles, up to
+/// [`BACKPRESSURE_BACKOFF_MAX`].
+const BACKPRESSURE_BACKOFF_BASE: Duration = Duration::from_millis(250);
+
+/// The longest single backpressure wait (#2178). With the base and
+/// [`MAX_BACKPRESSURE_RETRIES`], a holder that refuses every retry holds the
+/// pull for 11.75 s before the pull drops it: long enough for this node's
+/// other pulls on that holder to pay their first window and release its
+/// per-signer cap.
+const BACKPRESSURE_BACKOFF_MAX: Duration = Duration::from_secs(4);
+
+/// The wait before the `attempt`-th (1-based) backpressure retry.
+fn backpressure_backoff(attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(8);
+    BACKPRESSURE_BACKOFF_BASE
+        .saturating_mul(1 << doublings)
+        .min(BACKPRESSURE_BACKOFF_MAX)
+}
 
 /// A lane's source: a peer's paid pull, timed and attestation-checked, with
 /// room for the handshake's primed pull.
@@ -118,6 +153,9 @@ struct Terms {
     pk: PublicKey,
     /// The candidate discovery ranked.
     candidate: Candidate,
+    /// Its admission order: the handshake's holder first, then the
+    /// handshake's rank order, then each holder a rediscovery found.
+    rank: usize,
     /// The lane's rate ceiling: the holder's discovery quote, under the buy
     /// cap (ADR 041).
     rate_ceiling: decdn_client::RateCeiling,
@@ -128,6 +166,20 @@ struct Terms {
     /// joined with the holder's `serve_stream` span by `hash`, `pool_id` and
     /// the swapped peer keys.
     span: tracing::Span,
+}
+
+impl Terms {
+    /// The acquire loop's [`Holder`] for `provider`, admitted on these terms.
+    fn holder(&self, provider: Address) -> Holder {
+        #[allow(clippy::cast_precision_loss)] // a rank position, far below 2^52
+        let rank = self.rank as f64;
+        Holder {
+            provider,
+            coverage: Some(self.candidate.coverage.clone()),
+            rank,
+            discovered_holder: true,
+        }
+    }
 }
 
 /// The node's [`SourceProvider`] for one miss pull (see the module docs).
@@ -145,6 +197,12 @@ struct NodeSources<'a> {
     cancel: &'a CancellationToken,
     /// Each admitted holder's terms, by operator address.
     holders: Mutex<HashMap<Address, Terms>>,
+    /// Every candidate [`Self::admit`] was offered, admitted or not, so a
+    /// rediscovery opens none of them again.
+    seen: Mutex<HashSet<[u8; 32]>>,
+    /// Backpressure waits since the pull last verified a byte, bounded by
+    /// [`MAX_BACKPRESSURE_RETRIES`].
+    backpressure_waits: AtomicU32,
     /// The handshake's lane, for its holder's first start.
     primed: Mutex<Option<(Address, StreamCandidate<NodeSource<'a>>)>>,
     /// The buyer pool the latest lane pinned.
@@ -163,15 +221,17 @@ impl<'a> NodeSources<'a> {
         *self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Admit `candidates` as holders, ranked after the `known` ones already
+    /// Admit `candidates` as holders, ranked after the holders already
     /// admitted, and return the [`Holder`] of each one admitted. A candidate
     /// with no operator address, the requester, a provider already admitted,
     /// and one quoting above this node's buy ceiling (ADR 041) are left out.
     fn admit(&self, candidates: impl IntoIterator<Item = Candidate>) -> Vec<Holder> {
         let heat = heat_of(self.deps, self.hash_bytes);
         let mut holders = self.lock_holders();
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let mut admitted = Vec::new();
         for candidate in candidates {
+            seen.insert(candidate.node_id);
             if candidate.node_id == self.requester {
                 continue;
             }
@@ -214,26 +274,30 @@ impl<'a> NodeSources<'a> {
                 pool_id = tracing::field::Empty,
                 outcome = tracing::field::Empty,
             );
-            #[allow(clippy::cast_precision_loss)] // a rank position, far below 2^52
-            let rank = holders.len() as f64;
-            admitted.push(Holder {
-                provider,
-                coverage: Some(candidate.coverage.clone()),
-                rank,
-                discovered_holder: true,
-            });
-            holders.insert(
-                provider,
-                Terms {
-                    pk,
-                    candidate,
-                    rate_ceiling,
-                    speculative,
-                    span,
-                },
-            );
+            let terms = Terms {
+                pk,
+                candidate,
+                rank: holders.len(),
+                rate_ceiling,
+                speculative,
+                span,
+            };
+            admitted.push(terms.holder(provider));
+            holders.insert(provider, terms);
         }
         admitted
+    }
+
+    /// Every holder admitted so far, in admission order: the holders a pass
+    /// of the pull starts from, the ones a rediscovery found included.
+    fn admitted(&self) -> Vec<Holder> {
+        let holders = self.lock_holders();
+        let mut ranked: Vec<(&Address, &Terms)> = holders.iter().collect();
+        ranked.sort_by_key(|(_, terms)| terms.rank);
+        ranked
+            .into_iter()
+            .map(|(provider, terms)| terms.holder(*provider))
+            .collect()
     }
 
     /// Build the paid lane to `provider`: pin its lane on this node's buyer
@@ -367,11 +431,11 @@ impl<'a> NodeSources<'a> {
     /// stream the round opens is cancelled: each lane opens its own. Returns
     /// the holders it admitted.
     async fn rediscover(&self) -> Vec<Holder> {
-        let known: std::collections::HashSet<[u8; 32]> = self
-            .lock_holders()
-            .values()
-            .map(|terms| terms.candidate.node_id)
-            .collect();
+        let known = self
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let fresh = |id: &DhtNodeId| !known.contains(id.as_bytes());
         let namespace_id = U256::from_be_bytes(self.namespace_id);
         let discovered = discover(
@@ -433,9 +497,12 @@ impl<'a> SourceProvider for NodeSources<'a> {
         None
     }
 
-    /// Score and suppress as the outcome says, and drop a holder whose fault
-    /// is not backpressure from the pull: a backpressure refusal usually
-    /// clears with time, so that holder cools and is asked again (#2178).
+    /// Score and suppress as the outcome says. A holder whose source fault is
+    /// not backpressure leaves the pull (the set reads the action only for a
+    /// source fault that is not a decline). A backpressure refusal usually
+    /// clears with time, so that holder is held off for
+    /// [`backpressure_backoff`] and asked again, until the pull has waited
+    /// [`MAX_BACKPRESSURE_RETRIES`] times without a verified byte (#2178).
     fn on_outcome(&self, holder: &Holder, outcome: LaneOutcome<'_>) -> OutcomeAction {
         let (pk, rate_per_mb, speculative, span) = {
             let holders = self.lock_holders();
@@ -471,6 +538,12 @@ impl<'a> SourceProvider for NodeSources<'a> {
         };
         match outcome {
             LaneOutcome::Delivered { bytes, elapsed } => {
+                // Progress restores the whole backpressure budget: the budget
+                // bounds a holder that refuses every retry, not a long pull
+                // that meets several separate cap events.
+                if bytes > 0 {
+                    self.backpressure_waits.store(0, Ordering::Relaxed);
+                }
                 span.record("outcome", "filled");
                 debit(bytes);
                 record_outcome(self.deps, pk, &Outcome::Delivered { bytes, elapsed });
@@ -492,9 +565,17 @@ impl<'a> SourceProvider for NodeSources<'a> {
                     self.deps.metrics.node_pull_through_upstream_verify_failed();
                 }
                 if record_backpressure_refusal(self.deps, holder.provider, err, cause).is_some() {
+                    let waits = self.backpressure_waits.load(Ordering::Relaxed);
+                    if waits >= MAX_BACKPRESSURE_RETRIES {
+                        span.record("outcome", "backpressure_exhausted");
+                        record_backpressure_exhausted(self.deps, pk, self.hash_bytes, waits);
+                        return OutcomeAction::Drop;
+                    }
+                    let attempt = waits.saturating_add(1);
+                    self.backpressure_waits.store(attempt, Ordering::Relaxed);
                     span.record("outcome", "backpressure");
                     self.deps.metrics.node_pull_backpressure_backoffs();
-                    return OutcomeAction::Keep;
+                    return OutcomeAction::Hold(backpressure_backoff(attempt));
                 }
                 span.record(
                     "outcome",
@@ -506,7 +587,7 @@ impl<'a> SourceProvider for NodeSources<'a> {
                     },
                 );
                 // The pull ends at this node's cap on bytes held, and
-                // `fill_error` meters it once.
+                // `run_pull_leg` meters it once.
                 if cause != Cause::Oversize {
                     let _ = classify_pull_failure(
                         self.deps,
@@ -630,6 +711,8 @@ pub(crate) async fn run_pull_leg(
         deadlines,
         cancel: &cancel,
         holders: Mutex::new(HashMap::new()),
+        seen: Mutex::new(HashSet::new()),
+        backpressure_waits: AtomicU32::new(0),
         primed: Mutex::new(None),
         pool: Arc::new(Mutex::new(None)),
         settles: Mutex::new(Vec::new()),
@@ -704,8 +787,10 @@ pub(crate) async fn run_pull_leg(
 
     let mut ended = None;
     for _ in 0..MAX_POOL_PASSES {
+        // Each pass starts from every holder admitted so far, so a holder a
+        // rediscovery found in an earlier pass stays in the pull.
         let mut set =
-            SourceSet::new(&sources, hash_bytes, Arc::default(), holders.clone()).covered_only();
+            SourceSet::new(&sources, hash_bytes, Arc::default(), sources.admitted()).covered_only();
         let pass = acquire(
             AcquireTarget {
                 store: &admit_store,
