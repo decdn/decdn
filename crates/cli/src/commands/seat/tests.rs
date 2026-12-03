@@ -179,7 +179,7 @@ fn the_chain_target_comes_from_the_config() {
          operator_registry_address = \"0x0101010101010101010101010101010101010101\"\n",
     )
     .unwrap();
-    let target = ChainTarget::from_config(&file).unwrap();
+    let target = ChainTarget::from_sources(&file, no_env).unwrap();
     assert_eq!(target.rpc_url, "http://127.0.0.1:8545");
     assert_eq!(target.registry, Address::repeat_byte(0x01));
 
@@ -187,16 +187,69 @@ fn the_chain_target_comes_from_the_config() {
         "[blockchain]\noperator_registry_address = \"0x0101010101010101010101010101010101010101\"\n",
     )
     .unwrap();
-    let err = ChainTarget::from_config(&no_rpc).unwrap_err();
+    let err = ChainTarget::from_sources(&no_rpc, no_env).unwrap_err();
     assert!(format!("{err}").contains("blockchain.rpc_url"), "{err}");
+    assert!(format!("{err}").contains("DECDN_RPC_URL"), "{err}");
 
     let no_registry: FileConfig =
         toml::from_str("[blockchain]\nrpc_url = \"http://127.0.0.1:8545\"\n").unwrap();
-    let err = ChainTarget::from_config(&no_registry).unwrap_err();
+    let err = ChainTarget::from_sources(&no_registry, no_env).unwrap_err();
     assert!(
         format!("{err}").contains("blockchain.operator_registry_address"),
         "{err}"
     );
+    assert!(
+        format!("{err}").contains("DECDN_OPERATOR_REGISTRY_ADDRESS"),
+        "{err}"
+    );
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+/// `DECDN_RPC_URL` and `DECDN_OPERATOR_REGISTRY_ADDRESS` as a node reads them.
+fn node_env(key: &str) -> Option<String> {
+    match key {
+        "DECDN_RPC_URL" => Some("http://10.0.0.1:8545".to_owned()),
+        "DECDN_OPERATOR_REGISTRY_ADDRESS" => {
+            Some("0x0202020202020202020202020202020202020202".to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn the_chain_target_falls_back_to_the_node_environment() {
+    let target = ChainTarget::from_sources(&FileConfig::default(), node_env).unwrap();
+    assert_eq!(target.rpc_url, "http://10.0.0.1:8545");
+    assert_eq!(target.registry, Address::repeat_byte(0x02));
+}
+
+#[test]
+fn the_config_file_wins_over_the_environment() {
+    let file: FileConfig = toml::from_str(
+        "[blockchain]\nrpc_url = \"http://127.0.0.1:8545\"\n\
+         operator_registry_address = \"0x0101010101010101010101010101010101010101\"\n",
+    )
+    .unwrap();
+    let target = ChainTarget::from_sources(&file, node_env).unwrap();
+    assert_eq!(target.rpc_url, "http://127.0.0.1:8545");
+    assert_eq!(target.registry, Address::repeat_byte(0x01));
+
+    // Each value falls back on its own.
+    let rpc_only: FileConfig =
+        toml::from_str("[blockchain]\nrpc_url = \"http://127.0.0.1:8545\"\n").unwrap();
+    let target = ChainTarget::from_sources(&rpc_only, node_env).unwrap();
+    assert_eq!(target.rpc_url, "http://127.0.0.1:8545");
+    assert_eq!(target.registry, Address::repeat_byte(0x02));
+}
+
+#[test]
+fn an_empty_environment_variable_counts_as_unset() {
+    let err =
+        ChainTarget::from_sources(&FileConfig::default(), |_| Some("  ".to_owned())).unwrap_err();
+    assert!(format!("{err}").contains("DECDN_RPC_URL"), "{err}");
 }
 
 #[tokio::test]

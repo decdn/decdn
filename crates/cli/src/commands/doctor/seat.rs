@@ -44,7 +44,9 @@ pub(crate) fn classify_seat(seat: &Seat) -> Finding {
             Severity::Fail,
             "operator is registered but not participating (lapsed)".to_owned(),
             Some(if seat.covers_one_epoch() {
-                "the deposit covers an epoch: run `decdn node deposit rejoin`".to_owned()
+                "the deposit looks to cover an epoch at the current rate: run `decdn node \
+                 deposit rejoin`"
+                    .to_owned()
             } else {
                 "run `decdn node deposit fund`, which rejoins once the deposit covers an epoch \
                  (or `decdn node deposit rejoin` after a top-up)"
