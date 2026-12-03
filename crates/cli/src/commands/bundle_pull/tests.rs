@@ -234,8 +234,8 @@ fn the_summary_counts_entries_the_pull_did_not_run() {
 fn human_bytes_scales_units() {
     assert_eq!(human_bytes(0), "0 B");
     assert_eq!(human_bytes(512), "512 B");
-    assert_eq!(human_bytes(1_500), "1.5 KB");
-    assert_eq!(human_bytes(27_600_000_000), "27.6 GB");
+    assert_eq!(human_bytes(1_500), "1.50 kB");
+    assert_eq!(human_bytes(27_600_000_000), "27.60 GB");
 }
 
 #[test]
@@ -243,12 +243,12 @@ fn transfer_line_shows_arrow_only_when_they_differ() {
     // Equal → a single figure, no "→ reconstructed" clause.
     assert_eq!(
         transfer_line(27_600_000_000, 27_700_000_000, 27_600_000_000),
-        "downloaded 27.6 GB (paid 27.7 GB)"
+        "downloaded 27.60 GB (paid 27.70 GB)"
     );
     // Differ (dedup saved bytes) → both figures with the arrow.
     assert_eq!(
         transfer_line(13_800_000_000, 13_900_000_000, 27_600_000_000),
-        "downloaded 13.8 GB (paid 13.9 GB) → reconstructed 27.6 GB"
+        "downloaded 13.80 GB (paid 13.90 GB) → reconstructed 27.60 GB"
     );
 }
 
@@ -259,16 +259,16 @@ fn transfer_line_shows_arrow_only_when_they_differ() {
 fn transfer_line_shows_paid_unless_nothing_moved() {
     assert_eq!(
         transfer_line(45_700_000_000, 52_100_000_000, 76_900_000_000),
-        "downloaded 45.7 GB (paid 52.1 GB) → reconstructed 76.9 GB"
+        "downloaded 45.70 GB (paid 52.10 GB) → reconstructed 76.90 GB"
     );
     // Every file reused from an on-disk donor: nothing paid.
     assert_eq!(
         transfer_line(0, 0, 4_000),
-        "downloaded 0 B → reconstructed 4.0 KB"
+        "downloaded 0 B → reconstructed 4.00 kB"
     );
     assert_eq!(transfer_line(0, 0, 0), "downloaded 0 B");
     // A run whose every fetch failed after paying still shows what it paid.
-    assert_eq!(transfer_line(0, 2_000, 0), "downloaded 0 B (paid 2.0 KB)");
+    assert_eq!(transfer_line(0, 2_000, 0), "downloaded 0 B (paid 2.00 kB)");
 }
 
 /// #2444: the wire bytes received beyond those paid for get their own line,
@@ -280,7 +280,7 @@ fn unpaid_wire_line_shows_only_wire_bytes_above_paid() {
     assert_eq!(unpaid_wire_line(0, 0), None);
     assert_eq!(
         unpaid_wire_line(3_500, 2_000).as_deref(),
-        Some("received 3.5 KB on the wire, 1.5 KB more than paid for")
+        Some("received 3.50 kB on the wire, 1.50 kB more than paid for")
     );
 }
 
@@ -511,6 +511,38 @@ async fn dry_run_still_rejects_a_dangling_provider_address() {
     );
 }
 
+/// A malformed `--node-id` fails a bundle dry run with no cached manifest,
+/// as it fails one with a cached manifest at its quote: the pins are parsed
+/// before the dry run looks for the manifest.
+#[tokio::test]
+async fn an_uncached_dry_run_rejects_a_malformed_node_id() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let out = tmp.path().to_str().expect("utf-8 tmp path");
+    let provider = "0x0000000000000000000000000000000000000001";
+    let (args, uri) = get_args(
+        &format!("decdn:{}/", "ab".repeat(32)),
+        &[
+            "-o",
+            out,
+            "--dry-run",
+            "--node-id",
+            "garbage",
+            "--provider-address",
+            provider,
+        ],
+    );
+    let err = super::bundle_pull(
+        &args,
+        &Destination::of(&args, &uri),
+        &uri,
+        Some(&offline_config()),
+        (&Arc::new(ReceiptEvidence::new()), None),
+    )
+    .await
+    .expect_err("a malformed --node-id fails the dry run");
+    assert!(format!("{err:#}").contains("invalid --node-id"), "{err:#}");
+}
+
 /// `--dry-run` reads the bundle's cached manifest, even under `--overwrite`,
 /// so the entry selection runs against its entries (#2327): an entry URI
 /// naming a cached entry plans it, and one naming no entry fails.
@@ -564,24 +596,37 @@ async fn dry_run_reads_a_cached_manifest() {
 }
 
 /// A dry run with no cached manifest has no entries to list, and still
-/// finishes with no endpoint, chain, or keystore.
+/// finishes with no endpoint, chain, or keystore. Under `--fetch-manifest` it
+/// fetches the manifest, a paid pull that needs the chain: with none
+/// configured it fails at chain resolution, before any keystore, payment or
+/// cache write.
 #[tokio::test]
-async fn dry_run_has_no_manifest_for_an_uncached_hash() {
+async fn dry_run_of_an_uncached_hash_fetches_only_under_the_flag() {
     let tmp = tempfile::tempdir().expect("tmp");
     let out = tmp.path().to_str().expect("utf-8 tmp path");
-    let (args, uri) = get_args(
-        &format!("decdn:{}/", "ab".repeat(32)),
-        &["-o", out, "--dry-run"],
-    );
-    super::bundle_pull(
-        &args,
-        &Destination::of(&args, &uri),
-        &uri,
-        Some(&offline_config()),
-        (&Arc::new(ReceiptEvidence::new()), None),
-    )
-    .await
-    .unwrap();
+    let hash = [0xab; 32];
+    for fetch in [false, true] {
+        let mut extra = vec!["-o", out, "--dry-run"];
+        if fetch {
+            extra.push("--fetch-manifest");
+        }
+        let (args, uri) = get_args(&format!("decdn:{}/", "ab".repeat(32)), &extra);
+        let run = super::bundle_pull(
+            &args,
+            &Destination::of(&args, &uri),
+            &uri,
+            Some(&offline_config()),
+            (&Arc::new(ReceiptEvidence::new()), None),
+        )
+        .await;
+        if fetch {
+            let err = run.expect_err("an uncached manifest needs a chain to pay for its fetch");
+            assert!(format!("{err:#}").contains("rpc_url not set"), "{err:#}");
+        } else {
+            run.expect("a plain dry run fetches nothing");
+        }
+        assert!(!BundleManifest::cache_path(tmp.path(), hash).exists());
+    }
 }
 
 /// The full dry run reads the cached manifest: a cached blob that hashes to

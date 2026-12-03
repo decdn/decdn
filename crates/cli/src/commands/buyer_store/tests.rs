@@ -113,7 +113,7 @@ fn escrow_is_refused_on_a_node_data_dir() {
     let err = owner.refuse_escrow("open a pool").unwrap_err().to_string();
     assert!(err.contains("/var/lib/decdn/buyer.redb"), "{err}");
     assert!(err.contains("/var/lib/decdn/buyer-pools.redb"), "{err}");
-    assert!(err.contains("decdn node pools"), "{err}");
+    assert!(err.contains("decdn pool list"), "{err}");
     // A client data dir is unaffected.
     BuyerStoreOwner::Client {
         data_dir: PathBuf::from("/tmp/client"),

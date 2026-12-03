@@ -18,12 +18,12 @@ use decdn_common::admin::{
     EARNINGS_UNAVAILABLE_CODE, EarningsRequest,
 };
 use jsonrpsee::core::client::Error as JsonRpcClientError;
-use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee::http_client::HttpClient;
 use reqwest::StatusCode;
 use url::Url;
 
 use super::super::activity;
-use super::super::node::{classify_client_error, is_connection_refused};
+use super::super::node::{build_admin_client, classify_client_error, is_connection_refused};
 use super::super::node_top::{Snapshot, SnapshotDelta, fetch_metrics, hit_rate, parse_openmetrics};
 use super::status::{
     GatewaySection, GatewayState, NodeMetrics, NodeSection, NodeState, Part, PullView,
@@ -269,9 +269,7 @@ pub(super) fn http_client() -> anyhow::Result<reqwest::Client> {
 }
 
 fn admin_client(url: &str, timeout: Duration) -> anyhow::Result<HttpClient> {
-    HttpClientBuilder::default()
-        .request_timeout(timeout)
-        .build(url)
+    build_admin_client(url, timeout)
         .map_err(|e| anyhow::anyhow!("build an admin client for {url}: {e}"))
 }
 

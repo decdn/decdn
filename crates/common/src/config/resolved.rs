@@ -644,7 +644,7 @@ impl Default for ResolvedServe {
 /// Resolved connection-concurrency field.
 #[derive(Debug, Clone)]
 pub struct ResolvedSecurity {
-    /// Global cap on concurrent in-flight QUIC handler tasks.
+    /// Size of each dispatch pool: the work pool and the idle pool.
     pub max_concurrent_handlers: u32,
 }
 

@@ -2,6 +2,8 @@ use super::*;
 use std::assert_matches;
 use std::io::Write;
 
+use crate::test_util::{assert_unread_backlog_survives, loopback_endpoint};
+
 fn write_config(body: &str) -> tempfile::NamedTempFile {
     let mut f = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
     f.write_all(body.as_bytes()).unwrap();
@@ -68,4 +70,26 @@ fn empty_relays_disable_relay_mode() {
     assert_matches!(relay_mode(&[]), RelayMode::Disabled);
     let one = vec![RelayUrl::from_str("https://relay.example.com").unwrap()];
     assert_matches!(relay_mode(&one), RelayMode::Custom(_));
+}
+
+/// The client's stream receive window holds a whole window of unread backlog:
+/// see [`crate::test_util::assert_unread_backlog_survives`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_backlog_within_the_stream_window_keeps_the_connection() {
+    const ALPN: &[u8] = b"decdn/test/unread-backlog";
+    let (upstream, upstream_addr) = loopback_endpoint(vec![ALPN.to_vec()], None)
+        .await
+        .expect("bind the upstream");
+    let (client, _) = loopback_endpoint(Vec::new(), Some(client_transport_config()))
+        .await
+        .expect("bind the client");
+    let dial = async {
+        client
+            .connect(upstream_addr, ALPN)
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    assert_unread_backlog_survives(upstream, dial, CLIENT_STREAM_RECEIVE_WINDOW as usize)
+        .await
+        .expect("an unread window of backlog keeps the connection");
 }

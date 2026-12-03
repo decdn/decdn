@@ -96,7 +96,7 @@ pub struct AdminState {
     /// `in_flight_streams` field (issue #604). The `Arc<Metrics>` is
     /// the same handle the dispatch limiter increments/decrements via
     /// its permit RAII pair, so the value is always consistent with
-    /// the live in-flight handler count.
+    /// the live count of connections holding a work slot.
     metrics: Arc<Metrics>,
     /// DHT introspection handles backing `admin_v1_status` (issue #741).
     /// `None` when the DHT subsystem isn't wired (the unit tests that

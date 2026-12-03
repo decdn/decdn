@@ -597,7 +597,7 @@ async fn health_reports_in_flight_streams_from_dispatch_gauge() {
         },
         Arc::clone(&metrics),
     );
-    let permit = limiter
+    let mut permit = limiter
         .acquire_for_test(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
         .expect("acquire permit");
 
@@ -606,6 +606,15 @@ async fn health_reports_in_flight_streams_from_dispatch_gauge() {
         h.in_flight_streams, 1,
         "expected gauge=1 while one permit is held"
     );
+
+    // A connection parked between streams carries no stream: the drain
+    // does not wait on it.
+    permit.park(&limiter).expect("idle pool has room");
+    let h = rpc.health().await.expect("health ok");
+    assert_eq!(h.in_flight_streams, 0, "a parked permit is not in flight");
+    permit.wake(&limiter).expect("work pool has room");
+    let h = rpc.health().await.expect("health ok");
+    assert_eq!(h.in_flight_streams, 1, "a woken permit is in flight again");
 
     // Dropping the permit decrements the gauge.
     drop(permit);

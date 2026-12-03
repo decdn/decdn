@@ -65,7 +65,7 @@ fn registry_ctx(
     global_config: Option<&Path>,
 ) -> anyhow::Result<(ResolvedPublish, Address)> {
     let config_path = chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve_publish(chain, &file)?;
     let registry = resolved.publisher_registry_address.ok_or_else(|| {
         anyhow::anyhow!(
@@ -85,7 +85,7 @@ fn assignment_ctx(
     global_config: Option<&Path>,
 ) -> anyhow::Result<(ResolvedPublish, Address)> {
     let config_path = chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve_publish(chain, &file)?;
     let origin_assignment = resolved.origin_assignment_address.ok_or_else(|| {
         anyhow::anyhow!(

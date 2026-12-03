@@ -60,51 +60,34 @@ pub enum UriTarget {
 }
 
 /// Why a string is not a `decdn:` URI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum UriError {
     /// The string does not start with `decdn:`.
+    #[error("not a decdn URI: expected `decdn:<hash>`")]
     MissingScheme,
     /// The URI has a `//` authority part, which the grammar does not allow.
+    #[error("a decdn URI has no `//`: write `decdn:<hash>`, not `decdn://<hash>`")]
     Authority,
     /// The hash is not 64 bare hex characters.
+    #[error(
+        "invalid hash in decdn URI ({0}): expected 64 hex characters with no `b3:` or `0x` \
+         prefix"
+    )]
     Hash(String),
     /// The bundle entry path is malformed or unsafe.
+    #[error("invalid bundle entry path in decdn URI: {0}")]
     Path(String),
     /// The `ns` value is not a decimal id of at least 1.
+    #[error(
+        "invalid namespace in decdn URI ({0}): expected `ns=<id>` with a decimal id of at \
+         least 1; omit `ns` for no namespace"
+    )]
     Namespace(String),
     /// The query carries something other than one `ns=<id>`.
+    #[error("invalid query in decdn URI ({0}): the only key is `ns`")]
     Query(String),
 }
-
-impl fmt::Display for UriError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingScheme => write!(f, "not a decdn URI: expected `decdn:<hash>`"),
-            Self::Authority => write!(
-                f,
-                "a decdn URI has no `//`: write `decdn:<hash>`, not `decdn://<hash>`"
-            ),
-            Self::Hash(why) => write!(
-                f,
-                "invalid hash in decdn URI ({why}): expected 64 hex characters with no \
-                 `b3:` or `0x` prefix"
-            ),
-            Self::Path(why) => write!(f, "invalid bundle entry path in decdn URI: {why}"),
-            Self::Namespace(why) => write!(
-                f,
-                "invalid namespace in decdn URI ({why}): expected `ns=<id>` with a decimal \
-                 id of at least 1; omit `ns` for no namespace"
-            ),
-            Self::Query(why) => write!(
-                f,
-                "invalid query in decdn URI ({why}): the only key is `ns`"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for UriError {}
 
 impl DecdnUri {
     /// A URI naming `target` under `hash`, with an optional namespace hint.

@@ -37,7 +37,8 @@ use anyhow::Context;
 use decdn_client::session::PaymentPoolChain;
 use decdn_common::admin::{EarningsResponse, PoolEarnings, ProtocolShare};
 use decdn_common::cli;
-use decdn_common::config::{DEFAULT_CHAIN_ID, DEFAULT_GET_LOGS_MAX_BLOCK_SPAN};
+use decdn_common::config::types::PaymentChainConfig;
+use decdn_common::config::{DEFAULT_GET_LOGS_MAX_BLOCK_SPAN, FileConfig};
 use decdn_incentive::SettlementRecord;
 use decdn_incentive::earnings::{last_settlement, sum_period};
 use decdn_incentive::erc20::Erc20;
@@ -46,7 +47,7 @@ use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::settlement_receipt::{LedgerSource, settlement_from_receipt};
 
 use crate::commands::chain_ctx;
-use crate::commands::pool_select::{self, ConfiguredChain};
+use crate::commands::pool_select;
 use crate::known_chains;
 
 const DAY_SECS: u64 = 86_400;
@@ -95,29 +96,27 @@ pub(crate) struct ScanTarget {
 pub(crate) fn scan_targets(
     select: &cli::PoolSelectArgs,
     from_block: Option<u64>,
-    file: &chain_ctx::FileConfig,
+    file: &FileConfig,
 ) -> anyhow::Result<Vec<ScanTarget>> {
-    let governance_chain_id = file.chain_id().unwrap_or(DEFAULT_CHAIN_ID);
+    let governance_chain_id = chain_ctx::resolve_chain_id(None, file);
     let known_payment = known_chains::by_chain_id(governance_chain_id)
         .map(known_chains::KnownChain::payment_chains)
         .transpose()?
         .unwrap_or_default();
-    let pools = if file.payment_chains().is_empty() {
-        pool_select::resolve_pools(
-            select,
-            known_payment.iter().map(|known| ConfiguredChain {
-                rpc_url: Some(known.public_rpc),
+    let configured = chain_ctx::payment_chains(file);
+    let pools = if configured.is_empty() {
+        let known: Vec<PaymentChainConfig> = known_payment
+            .iter()
+            .map(|known| PaymentChainConfig {
+                rpc_url: Some(known.public_rpc.to_owned()),
                 chain_id: Some(known.chain_id),
-                payment_pools: &known.payment_pools,
-            }),
-            governance_chain_id,
-        )?
+                payment_pools: known.payment_pools.clone(),
+                ..PaymentChainConfig::default()
+            })
+            .collect();
+        pool_select::resolve_pools(select, &known, governance_chain_id)?
     } else {
-        pool_select::resolve_pools(
-            select,
-            file.payment_chains().iter().map(Into::into),
-            governance_chain_id,
-        )?
+        pool_select::resolve_pools(select, configured, governance_chain_id)?
     };
     pools
         .into_iter()
@@ -147,9 +146,11 @@ pub(crate) fn scan_targets(
 /// # Errors
 ///
 /// The configured span is `0`.
-pub(crate) fn scan_span(file: &chain_ctx::FileConfig) -> anyhow::Result<NonZeroU64> {
+pub(crate) fn scan_span(file: &FileConfig) -> anyhow::Result<NonZeroU64> {
     NonZeroU64::new(
-        file.get_logs_max_block_span()
+        file.blockchain
+            .as_ref()
+            .and_then(|b| b.get_logs_max_block_span)
             .unwrap_or(DEFAULT_GET_LOGS_MAX_BLOCK_SPAN),
     )
     .ok_or_else(|| {
@@ -174,7 +175,7 @@ pub(super) async fn run(
     global_config: Option<&Path>,
 ) -> anyhow::Result<EarningsResponse> {
     let config_path = args.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let targets = scan_targets(&args.payment, args.from_block, &file)?;
     let span = scan_span(&file)?;
     let now_unix = super::unix_now();

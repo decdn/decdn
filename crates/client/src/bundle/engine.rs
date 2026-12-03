@@ -86,8 +86,8 @@ use crate::session::{ChainConfig, DepositPolicy, DiscoveryOptions, PaymentPoolCh
 use crate::stop::Halted;
 use crate::stream_cap::LaneStreamCap;
 use crate::targets::{
-    OpenOpts, OpenSpec, ResolvedTargets, holders_or_none, identity_fresh_candidates, now_secs,
-    open_and_order, open_pinned, pinned_targets,
+    OpenOpts, OpenSpec, Registry, ResolvedTargets, holders_or_none, identity_fresh_candidates,
+    now_secs, open_and_order, open_pinned, pinned_targets, read_registry,
 };
 use crate::{
     Connections, CredentialSlot, DownloadTarget, Downloader, FundingNeeded, LaneLedgers,
@@ -739,51 +739,14 @@ impl Transfer {
     }
 }
 
-/// The run's candidate list, every active registered node, and where it came
-/// from. Each entry draws its own sample from the whole list
-/// ([`Registry::entry_candidates`]), so no registered node is hidden from
-/// every entry by one draw.
-#[derive(Debug, Clone)]
-pub(super) struct Registry {
-    /// Every active registered node.
-    pub(super) nodes: Vec<NodeCandidate>,
-    /// The list is the registry-outage fallback
-    /// ([`discovery::Bootstrap::Cached`]), which the region allowlist leaves
-    /// alone: the run is already down to what the store kept. A live registry
-    /// read, or the peer store's identity-fresh records that stand in for
-    /// one, is narrowed.
-    pub(super) outage_fallback: bool,
-}
-
 impl Registry {
-    /// One entry's discovery candidates: a fresh sample of the list,
-    /// same-region nodes first, kept to `site.region_allowlist` with the
-    /// widening rule a single fetch applies
-    /// ([`crate::targets::select_with_widening`]). A cached-outage list ignores
-    /// the allowlist. A sample per entry costs no extra open, because each
-    /// entry opens its own candidates, and a node that one draw leaves out can
-    /// still reach other entries.
+    /// One entry's discovery candidates: a fresh sample of the run's list,
+    /// with the region rule a single fetch applies ([`Registry::allowed`]).
+    /// Each entry draws its own sample from the whole list, so no registered
+    /// node is hidden from every entry by one draw. A sample per entry costs
+    /// no extra open, because each entry opens its own candidates.
     pub(super) fn entry_candidates(&self, site: &PullSite) -> Vec<NodeCandidate> {
         self.allowed(site, discovery::SELECT_K)
-    }
-
-    /// At most `k` of the list, same-region nodes first, kept to
-    /// `site.region_allowlist` with the widening rule
-    /// ([`crate::targets::select_up_to`]); a cached-outage list ignores the
-    /// allowlist.
-    pub(super) fn allowed(&self, site: &PullSite, k: usize) -> Vec<NodeCandidate> {
-        let allow: &[decdn_protocol::Region] = if self.outage_fallback {
-            &[]
-        } else {
-            site.region_allowlist.as_slice()
-        };
-        crate::targets::select_up_to(
-            self.nodes.clone(),
-            site.region.as_deref(),
-            allow,
-            &crate::StoreConfig::default(),
-            k,
-        )
     }
 }
 
@@ -828,36 +791,15 @@ pub(super) async fn discover_candidates(
     site: &PullSite,
     discovery: &DiscoveryOptions,
 ) -> anyhow::Result<Registry> {
-    let capacity_bond = chain.governance.capacity_bond;
     if !discovery.rediscover
         && let Some(cached) = cached_registry(&site.data_dir, now_secs())
     {
-        return Ok(Registry {
-            nodes: cached,
-            outage_fallback: false,
-        });
+        return Ok(Registry::new(
+            cached,
+            crate::targets::Provenance::IdentityFresh,
+        ));
     }
-    let bootstrap = crate::discovery::bootstrap_nodes(
-        &chain.governance.rpc_url,
-        capacity_bond,
-        &site.data_dir,
-        discovery.registry_timeout,
-    )
-    .await?;
-    // See `crate::targets`' discovery: the degraded bootstrap paths reach the
-    // operator through the return value; surface it here at `warn`.
-    if let Some(warning) = bootstrap.warning() {
-        tracing::warn!("{warning}");
-    }
-    let outage_fallback = matches!(bootstrap, discovery::Bootstrap::Cached { .. });
-    let all = bootstrap.into_peers();
-    if all.is_empty() {
-        bail!("no active nodes in the CapacityBond registry at {capacity_bond}");
-    }
-    Ok(Registry {
-        nodes: all,
-        outage_fallback,
-    })
+    read_registry(chain, site, discovery.registry_timeout).await
 }
 
 /// The peer store's identity-fresh records under `data_dir`, or `None` when

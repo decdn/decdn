@@ -1220,9 +1220,6 @@ impl IngestStore for WrappedStore {
     {
         IngestStore::ingest_stream(&self.0, range, reader, on_progress, claimed_total, stop_at)
     }
-    fn flush_present_record(&self) -> SourceFuture<'_, ()> {
-        IngestStore::flush_present_record(&self.0)
-    }
     fn proven(&self) -> Option<u64> {
         IngestStore::proven(&self.0)
     }

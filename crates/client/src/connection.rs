@@ -117,7 +117,7 @@ impl WarmConnection {
     /// Dial `target` on the CDN client ALPN and keep the connection warm.
     ///
     /// Bounded as a whole by `open`, the same dial budget
-    /// [`crate::open_progressive_pull`] applies to its one-shot dial.
+    /// [`crate::open_dialled_pull`] applies to its one-shot dial.
     /// `dial_runtime` is the runtime the dial and the connection's driver run on;
     /// `None` runs them on the caller's (see [`dial`]).
     ///
