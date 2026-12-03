@@ -43,6 +43,27 @@ fn distinct_address_migration_is_allowed() {
         .expect("a genuinely different address is the whole point of this path");
 }
 
+/// A re-run after a landed migration reports `complete` only for the address
+/// the registration moved to.
+#[test]
+fn the_complete_phase_checks_where_the_registration_went() {
+    let (old, new, other) = (
+        Address::repeat_byte(0x0E),
+        Address::repeat_byte(0x0F),
+        Address::repeat_byte(0x10),
+    );
+    ensure_migrated_here(old, new, new, true).expect("migrated here and registered");
+    let never = ensure_migrated_here(old, Address::ZERO, new, true).unwrap_err();
+    assert!(format!("{never}").contains("not registered"), "{never}");
+    let elsewhere = ensure_migrated_here(old, other, new, true).unwrap_err();
+    assert!(
+        format!("{elsewhere}").contains(&format!("{other:#x}")),
+        "names where it went: {elsewhere}"
+    );
+    let gone = ensure_migrated_here(old, new, new, false).unwrap_err();
+    assert!(format!("{gone}").contains("deregistered"), "{gone}");
+}
+
 #[test]
 fn a_fresh_target_has_no_problem() {
     assert_eq!(TargetState::default().problem(), None);

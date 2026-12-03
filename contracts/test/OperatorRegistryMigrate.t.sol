@@ -71,7 +71,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         // Registration and NodeId.
         assertFalse(registry.isRegistered(from));
         assertTrue(registry.isRegistered(to));
-        assertTrue(registry.migratedAway(from));
+        assertEq(registry.migratedTo(from), to);
         assertEq(registry.nodeIdToAddress(nodeId), to);
         assertEq(registry.addressToNodeId(to), nodeId);
         assertEq(registry.addressToNodeId(from), bytes32(0));
@@ -183,6 +183,10 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.prank(from);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, 1, 0));
         registry.withdraw(1, from);
+
+        vm.prank(from);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
+        registry.declareMbps(400);
     }
 
     function test_migrate_targetConstraints() public {

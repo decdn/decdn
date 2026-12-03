@@ -103,7 +103,7 @@ alloy::sol! {
         // Governor tenure ramp; an iroh-key rotation keeps it and an
         // Ethereum-key migration restarts it at the migration epoch (G-NODE-07).
         function participatingSince(address operator) external view returns (uint64);
-        function migratedAway(address operator) external view returns (bool);
+        function migratedTo(address operator) external view returns (address);
         // Onboarding negatives (#1030, G-NODE-01). Declared so a reverted
         // `registerNode` decodes to a *named* error rather than an opaque
         // selector, and so `crate::assert::expect_revert_anyhow` can match on

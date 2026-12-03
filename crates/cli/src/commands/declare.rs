@@ -152,7 +152,10 @@ pub(crate) async fn execute<P: Provider + Clone>(
         chain_ctx::send(
             registry.declareMbps(plan.new_mbps),
             "declareMbps",
-            Some("the registry may be paused, or the figure may be above its maximum"),
+            Some(
+                "the registry may be paused, the figure may be above its maximum, or the \
+                 address may have migrated its registration away",
+            ),
             tx,
         )
         .await?;

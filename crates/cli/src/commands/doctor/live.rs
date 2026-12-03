@@ -144,7 +144,11 @@ pub(crate) async fn probe_live(
             severity: Severity::Warn,
             title: "node is not active in the on-chain registry".into(),
             detail: None,
-            remediation: Some("run `decdn node register` / check bond & capacity".into()),
+            remediation: Some(
+                "run `decdn node register`, and check the deposit covers an epoch with \
+                 `decdn node deposit fund --dry-run`"
+                    .into(),
+            ),
         });
     }
 

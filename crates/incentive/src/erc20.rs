@@ -47,6 +47,10 @@ mod sol_types {
             /// Token balance of `account`.
             function balanceOf(address account) external view returns (uint256);
 
+            /// Total supply. The operator registry's live burn rate is
+            /// `k × totalSupply / 1e18`.
+            function totalSupply() external view returns (uint256);
+
             /// `value` tokens moved from `from` to `to`. In a landed
             /// `redeemMany` receipt, the one from the `PaymentPool` to the
             /// operator is the operator's exact same-transaction payout.

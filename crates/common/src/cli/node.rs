@@ -760,6 +760,10 @@ pub struct RotateKeyArgs {
     pub chain: ChainArgs,
 }
 
+/// The registry's `MAX_DECLARED_MBPS`: the largest figure `declareMbps`
+/// accepts.
+pub const MAX_DECLARED_MBPS: u64 = 1_000_000;
+
 /// How many epochs of burn `decdn node deposit fund` and `decdn setup` fund
 /// when no amount is given: 26 weekly epochs, about half a year.
 pub const DEFAULT_DEPOSIT_EPOCHS: u64 = 26;
@@ -779,12 +783,12 @@ pub enum DepositCommand {
     /// Add TOKEN to an operator's deposit via `fund(operator, amount)`.
     /// Approves the registry for the amount first when the allowance is
     /// short. The amount defaults to 26 epochs of burn at the operator's
-    /// effective capacity and the current rate. Pass `--dry-run` to print
-    /// the plan without submitting.
+    /// effective capacity and the live rate. Pass `--dry-run` to print the
+    /// plan without submitting.
     Fund(DepositFundArgs),
     /// Withdraw TOKEN from the operator's own deposit via `withdraw(amount,
     /// to)`. Withdraws everything by default. A deposit left short of the
-    /// next epoch's burn stops participating at that epoch. Pass `--dry-run`
+    /// next epoch's burn lapses at that epoch. Pass `--dry-run`
     /// to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
 }
@@ -792,10 +796,11 @@ pub enum DepositCommand {
 /// `decdn node deposit fund [--epochs N | --amount X] [--for ADDR]`.
 #[derive(Args, Debug)]
 pub struct DepositFundArgs {
-    /// Fund this many epochs of burn: `N × effectiveMbps × currentRate`, all
-    /// read on chain. Defaults to 26.
+    /// Fund this many epochs of burn: `N × effectiveMbps × rate`, where the
+    /// rate is the live `k × totalSupply / 1e18`, all read on chain.
+    /// Defaults to 26.
     #[arg(long, value_name = "N", conflicts_with = "amount")]
-    pub epochs: Option<u64>,
+    pub epochs: Option<NonZeroU64>,
 
     /// Fund exactly this much TOKEN, in whole TOKEN with up to 18 decimals,
     /// e.g. `150.5`.
@@ -833,10 +838,12 @@ pub struct DepositWithdrawArgs {
 /// `declareMbps` (ADR 042). The figure takes effect from the next epoch.
 #[derive(Args, Debug)]
 pub struct DeclareArgs {
-    /// Declared serving capacity in Mbps. The operator pays for
-    /// `max(MBPS, floor)` each epoch, where the floor is the
-    /// `minDeclaredMbps` in force when its current run began.
-    #[arg(long, value_name = "MBPS")]
+    /// Declared serving capacity in Mbps, at most 1,000,000 (the registry's
+    /// `MAX_DECLARED_MBPS`). The operator pays for `max(MBPS, floor)` each
+    /// epoch, where the floor is the `minDeclaredMbps` in force when its
+    /// current run began. A declaration during a run lowers that floor to a
+    /// lower live `minDeclaredMbps`.
+    #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
 
     /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
@@ -848,8 +855,8 @@ pub struct DeclareArgs {
 /// § Node Registry, #1359).
 ///
 /// Flagless beyond the confirmation gate: `deregisterNode()` takes no
-/// arguments and needs no EIP-712 or ed25519 signature, unlike
-/// [`RegisterArgs`], which builds both, so the operator signer is the whole
+/// arguments and needs no signature, unlike [`RegisterArgs`], which builds
+/// the ed25519 ownership signature, so the operator signer is the whole
 /// input. Deregistration is a single transaction that either applies or
 /// reverts `NodeNotActive`.
 ///

@@ -8,7 +8,10 @@
 //! - `fund` adds TOKEN to any operator's deposit. The signer pays, so a
 //!   cold wallet can top up a hot operator with `--for`. The default amount is
 //!   [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the operator's
-//!   effective capacity and the current rate, both read on chain.
+//!   effective capacity and the live rate (`k × totalSupply / 1e18`), the rate
+//!   the next epoch and a join are priced at. After the send it reads the
+//!   operator's run back, so a registered operator whose deposit still does
+//!   not cover one epoch hears that it does not participate.
 //! - `withdraw` sends TOKEN from the signer's own deposit to `--to` (default:
 //!   the operator). With no `--amount` it withdraws everything: the call
 //!   carries `type(uint256).max`, which the contract reads as "all of it".
@@ -18,6 +21,7 @@
 //! have landed always reach the operator.
 
 use std::io;
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use alloy::primitives::{Address, B256, U256};
@@ -79,8 +83,8 @@ pub(crate) fn parse_token_amount(raw: &str) -> anyhow::Result<U256> {
     Ok(total)
 }
 
-/// `epochs × effective_mbps × rate`: the burn of `epochs` epochs at the
-/// current rate, in base units. `None` on overflow.
+/// `epochs × effective_mbps × rate`: the burn of `epochs` epochs at `rate`,
+/// in base units. `None` on overflow.
 pub(crate) fn epochs_burn(epochs: u64, effective_mbps: U256, rate: U256) -> Option<U256> {
     U256::from(epochs)
         .checked_mul(effective_mbps)?
@@ -90,7 +94,7 @@ pub(crate) fn epochs_burn(epochs: u64, effective_mbps: U256, rate: U256) -> Opti
 /// What `fund` was asked to add.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FundAmount {
-    /// This many epochs of burn at the effective capacity and current rate.
+    /// This many epochs of burn at the effective capacity and live rate.
     Epochs(u64),
     /// Exactly this many base units.
     Exact(U256),
@@ -100,20 +104,26 @@ impl FundAmount {
     /// The request from the flags: `--amount` when given, else `--epochs`,
     /// else the default epoch count.
     fn from_args(args: &cli::DepositFundArgs) -> anyhow::Result<Self> {
-        match (&args.amount, args.epochs) {
+        Self::from_flags(args.amount.as_deref(), args.epochs)
+    }
+
+    /// [`Self::from_args`] over the two flag values.
+    pub(crate) fn from_flags(
+        amount: Option<&str>,
+        epochs: Option<NonZeroU64>,
+    ) -> anyhow::Result<Self> {
+        match (amount, epochs) {
             (Some(raw), None) => Ok(Self::Exact(parse_token_amount(raw)?)),
-            (None, epochs) => {
-                let epochs = epochs.unwrap_or(cli::DEFAULT_DEPOSIT_EPOCHS);
-                anyhow::ensure!(epochs > 0, "--epochs must be greater than zero");
-                Ok(Self::Epochs(epochs))
-            }
+            (None, epochs) => Ok(Self::Epochs(
+                epochs.map_or(cli::DEFAULT_DEPOSIT_EPOCHS, NonZeroU64::get),
+            )),
             // Clap's `conflicts_with` rejects this before `run`.
             (Some(_), Some(_)) => anyhow::bail!("pass either --epochs or --amount, not both"),
         }
     }
 
     /// The base units to fund, given the operator's effective capacity and
-    /// the current rate.
+    /// the live rate.
     pub(crate) fn resolve(self, effective_mbps: U256, rate: U256) -> anyhow::Result<U256> {
         let amount = match self {
             Self::Exact(amount) => amount,
@@ -145,12 +155,35 @@ impl FundAmount {
 pub(crate) struct DepositState {
     /// The deposit TOKEN.
     pub(crate) token: Address,
-    /// The burn per Mbps for the current epoch, in base units.
+    /// The live burn per Mbps, `k × totalSupply / 1e18`, in base units: the
+    /// rate the next epoch is appended at and a join is checked against,
+    /// unless `k` or the supply moves first. The current epoch is already
+    /// charged at its own stored rate.
     pub(crate) rate: U256,
-    /// The capacity the operator pays for each epoch, in Mbps.
+    /// The capacity the operator pays for each epoch, in Mbps: its live
+    /// run's, or the one a join would take when it has no live run.
     pub(crate) effective_mbps: U256,
     /// The deposit after the charges due through the current epoch.
     pub(crate) deposit: U256,
+    /// The first epoch of the operator's live run (`participatingSince`), or
+    /// 0 with no live run (never joined, or lapsed).
+    pub(crate) since: u64,
+    /// The operator holds a registration, so a deposit that covers one epoch
+    /// joins it.
+    pub(crate) registered: bool,
+}
+
+impl DepositState {
+    /// The burn of one epoch at the effective capacity and the live rate.
+    pub(crate) const fn epoch_burn(&self) -> U256 {
+        self.effective_mbps.saturating_mul(self.rate)
+    }
+}
+
+/// `k × total_supply / 1e18`, the registry's `_rate()`. `None` on overflow.
+pub(crate) fn live_rate(k: U256, total_supply: U256) -> Option<U256> {
+    k.checked_mul(total_supply)?
+        .checked_div(U256::from(10u64).pow(U256::from(TOKEN_DECIMALS)))
 }
 
 /// Read [`DepositState`] for `operator`.
@@ -164,16 +197,50 @@ pub(crate) async fn read_state<P: Provider + Clone>(
             registry.address()
         )
     };
-    Ok(DepositState {
-        token: registry.token().call().await.with_context(ctx)?,
-        rate: registry.currentRate().call().await.with_context(ctx)?,
-        effective_mbps: registry
+    let token = registry.token().call().await.with_context(ctx)?;
+    let k = registry.k().call().await.with_context(ctx)?;
+    let total_supply = Erc20::new(token, registry.provider())
+        .totalSupply()
+        .call()
+        .await
+        .with_context(|| format!("failed to read totalSupply from {token}"))?;
+    let rate = live_rate(k, total_supply)
+        .with_context(|| format!("k {k} × totalSupply {total_supply} overflows"))?;
+    let since = registry
+        .participatingSince(operator)
+        .call()
+        .await
+        .with_context(ctx)?;
+    // `effectiveMbps` reads a lapsed run's floor until the operator settles,
+    // and the settle inside `fund` or `declareMbps` ends that run: with no
+    // live run, the capacity is the one a join takes.
+    let effective_mbps = if since == 0 {
+        let declared = registry
+            .declaredMbps(operator)
+            .call()
+            .await
+            .with_context(ctx)?;
+        let min_declared = registry.minDeclaredMbps().call().await.with_context(ctx)?;
+        declared.max(min_declared)
+    } else {
+        registry
             .effectiveMbps(operator)
             .call()
             .await
-            .with_context(ctx)?,
+            .with_context(ctx)?
+    };
+    Ok(DepositState {
+        token,
+        rate,
+        effective_mbps,
         deposit: registry
             .projectedDeposit(operator)
+            .call()
+            .await
+            .with_context(ctx)?,
+        since,
+        registered: registry
+            .isRegistered(operator)
             .call()
             .await
             .with_context(ctx)?,
@@ -208,8 +275,13 @@ impl FundPlan {
 /// skipped (allowance already sufficient) or is not recorded as applied.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FundOutcome {
+    /// The `approve` transaction, when one was sent.
     pub(crate) approve: Option<B256>,
+    /// The `fund` transaction, when one was sent.
     pub(crate) fund: Option<B256>,
+    /// `participatingSince` read back after a landed `fund` (0: no live
+    /// run); `None` when nothing landed or the read failed.
+    pub(crate) since_after: Option<u64>,
 }
 
 impl FundOutcome {
@@ -236,10 +308,11 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
     let registry = session.capacity_bond();
 
     let migrated = registry
-        .migratedAway(operator)
+        .migratedTo(operator)
         .call()
         .await
-        .with_context(|| format!("failed to read migratedAway from {registry_addr}"))?;
+        .with_context(|| format!("failed to read migratedTo from {registry_addr}"))?
+        != Address::ZERO;
     anyhow::ensure!(
         !migrated,
         "{operator:#x} migrated its registration to another address and takes no deposit"
@@ -253,17 +326,37 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
         epochs: request.epochs(),
         state,
     };
+    if let Some(note) = unregistered_target_note(&plan) {
+        eprintln!("{note}");
+    }
 
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
+        // The same balance check the live run makes, so a dry run that
+        // passes is one the live run does not refuse for funds.
+        let balance = check_balance(&session.provider, &plan).await;
         let mut out = io::stdout().lock();
         write_fund_plan(&mut out, &plan, json, &FundOutcome::default(), true)
             .context("failed to write dry-run output")?;
-        return Ok(());
+        drop(out);
+        return balance;
     }
 
     let mut outcome = FundOutcome::default();
     let result = execute_fund(&registry, &session.provider, &plan, &mut outcome).await;
+    if result.is_ok() {
+        // A read failure keeps the outcome unknown: the transaction landed,
+        // and its receipt still prints.
+        match registry.participatingSince(operator).call().await {
+            Ok(since) => outcome.since_after = Some(since),
+            Err(err) => eprintln!(
+                "warning: fund landed, but participatingSince could not be read back: {err}"
+            ),
+        }
+        if let Some(note) = no_join_note(&plan, &outcome) {
+            eprintln!("{note}");
+        }
+    }
 
     let mut out = io::stdout().lock();
     let write_result = write_fund_plan(&mut out, &plan, json, &outcome, false);
@@ -278,6 +371,50 @@ async fn run_fund(args: &cli::DepositFundArgs, global_config: Option<&Path>) -> 
     Ok(())
 }
 
+/// A note for `--for` naming an address with no registration: only that
+/// address can ever withdraw the deposit, so a mistyped address strands the
+/// payer's TOKEN.
+pub(crate) fn unregistered_target_note(plan: &FundPlan) -> Option<String> {
+    (plan.operator != plan.payer && !plan.state.registered).then(|| {
+        format!(
+            "note: {:#x} holds no registration, and only it can withdraw this deposit. Check \
+             the --for address; `--dry-run` sends nothing.",
+            plan.operator
+        )
+    })
+}
+
+/// A note for a registered operator that a landed `fund` left with no live
+/// run: the deposit does not cover one epoch at the rate the join was checked
+/// against, so it does not participate.
+pub(crate) fn no_join_note(plan: &FundPlan, outcome: &FundOutcome) -> Option<String> {
+    (plan.state.registered && outcome.since_after == Some(0)).then(|| {
+        format!(
+            "note: {:#x} has no live run: its deposit does not cover one epoch's burn at the \
+             live rate (about {} base units), so it does not participate. Fund more with \
+             `decdn node deposit fund`.",
+            plan.operator,
+            plan.state.epoch_burn(),
+        )
+    })
+}
+
+/// Refuse a payer whose TOKEN balance is short of the amount.
+async fn check_balance<P: Provider>(provider: P, plan: &FundPlan) -> anyhow::Result<()> {
+    let balance = Erc20::new(plan.state.token, provider)
+        .balanceOf(plan.payer)
+        .call()
+        .await
+        .with_context(|| format!("failed to read TOKEN balance from {}", plan.state.token))?;
+    anyhow::ensure!(
+        balance >= plan.amount,
+        "insufficient TOKEN: funding needs {} base units, {:#x} holds {balance}",
+        plan.amount,
+        plan.payer,
+    );
+    Ok(())
+}
+
 /// Submit `approve` (when the payer's allowance is short of the amount) and
 /// then `fund(operator, amount)`.
 ///
@@ -289,19 +426,9 @@ pub(crate) async fn execute_fund<P: Provider + Clone>(
     plan: &FundPlan,
     outcome: &mut FundOutcome,
 ) -> anyhow::Result<()> {
-    let token = Erc20::new(plan.state.token, provider);
     // Balance check before any send so a doomed run fails clean.
-    let balance = token
-        .balanceOf(plan.payer)
-        .call()
-        .await
-        .with_context(|| format!("failed to read TOKEN balance from {}", plan.state.token))?;
-    anyhow::ensure!(
-        balance >= plan.amount,
-        "insufficient TOKEN: funding needs {} base units, {:#x} holds {balance}",
-        plan.amount,
-        plan.payer,
-    );
+    check_balance(provider.clone(), plan).await?;
+    let token = Erc20::new(plan.state.token, provider);
     let allowance = token
         .allowance(plan.payer, plan.registry)
         .call()
@@ -379,6 +506,7 @@ pub(crate) fn write_fund_plan(
             "effective_mbps": p.state.effective_mbps.to_string(),
             "deposit_before_base": p.state.deposit.to_string(),
             "deposit_after_base": p.deposit_after().to_string(),
+            "participating_since": o.since_after.unwrap_or(p.state.since),
             "approve_tx": tx_hex(o.approve),
             "fund_tx": tx_hex(o.fund),
             "submitted": submitted,
@@ -398,9 +526,24 @@ pub(crate) fn write_fund_plan(
     writeln!(w, "effective_mbps={}", p.state.effective_mbps)?;
     writeln!(w, "deposit_before_base={}", p.state.deposit)?;
     writeln!(w, "deposit_after_base={}", p.deposit_after())?;
+    writeln!(
+        w,
+        "participating_since={}",
+        o.since_after.unwrap_or(p.state.since)
+    )?;
     write_tx_line(w, "approve_tx", o.approve)?;
     write_tx_line(w, "fund_tx", o.fund)?;
     writeln!(w, "submitted={submitted} dry_run={dry_run}")
+}
+
+/// What `withdraw` was asked to take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WithdrawAmount {
+    /// Everything: `type(uint256).max` on the wire, which the contract reads
+    /// as the deposit left after its own settle.
+    All,
+    /// Exactly this many base units.
+    Exact(U256),
 }
 
 /// What `withdraw` intends to do, computed from chain state.
@@ -414,10 +557,8 @@ pub(crate) struct WithdrawPlan {
     pub(crate) to: Address,
     /// The projected deposit before the withdrawal.
     pub(crate) deposit_before: U256,
-    /// Base units withdrawn: the whole projected deposit when `all`.
-    pub(crate) amount: U256,
-    /// Withdraw everything (`type(uint256).max` on the wire).
-    pub(crate) all: bool,
+    /// What the withdrawal takes.
+    pub(crate) request: WithdrawAmount,
 }
 
 impl WithdrawPlan {
@@ -434,29 +575,53 @@ impl WithdrawPlan {
             deposit_before > U256::ZERO,
             "{operator:#x} holds no deposit to withdraw"
         );
-        let amount = requested.unwrap_or(deposit_before);
-        anyhow::ensure!(
-            amount <= deposit_before,
-            "--amount {amount} base units exceeds the deposit ({deposit_before} base units)"
-        );
+        let request = match requested {
+            None => WithdrawAmount::All,
+            Some(amount) => {
+                anyhow::ensure!(
+                    amount <= deposit_before,
+                    "--amount {amount} base units exceeds the deposit ({deposit_before} base \
+                     units)"
+                );
+                WithdrawAmount::Exact(amount)
+            }
+        };
         Ok(Self {
             operator,
             registry,
             to,
             deposit_before,
-            amount,
-            all: requested.is_none(),
+            request,
         })
+    }
+
+    /// Whether the withdrawal takes everything.
+    pub(crate) const fn all(&self) -> bool {
+        matches!(self.request, WithdrawAmount::All)
+    }
+
+    /// Base units withdrawn: the whole projected deposit for
+    /// [`WithdrawAmount::All`]. An epoch boundary between this read and the
+    /// send makes the contract take the deposit left after that epoch's
+    /// charge instead.
+    pub(crate) const fn amount(&self) -> U256 {
+        match self.request {
+            WithdrawAmount::All => self.deposit_before,
+            WithdrawAmount::Exact(amount) => amount,
+        }
     }
 
     /// The value the `withdraw` call carries.
     pub(crate) const fn call_amount(&self) -> U256 {
-        if self.all { U256::MAX } else { self.amount }
+        match self.request {
+            WithdrawAmount::All => U256::MAX,
+            WithdrawAmount::Exact(amount) => amount,
+        }
     }
 
     /// The projected deposit left after the withdrawal.
     pub(crate) const fn deposit_after(&self) -> U256 {
-        self.deposit_before.saturating_sub(self.amount)
+        self.deposit_before.saturating_sub(self.amount())
     }
 }
 
@@ -481,12 +646,7 @@ async fn run_withdraw(
 
     let state = read_state(&registry, operator).await?;
     let plan = WithdrawPlan::new(operator, registry_addr, to, state.deposit, requested)?;
-    let participating = registry
-        .isActive(operator)
-        .call()
-        .await
-        .with_context(|| format!("failed to read isActive from {registry_addr}"))?;
-    if let Some(note) = lapse_note(&plan, participating, state.effective_mbps, state.rate) {
+    if let Some(note) = lapse_note(&plan, state.since != 0, state.epoch_burn()) {
         eprintln!("{note}");
     }
 
@@ -518,19 +678,14 @@ async fn run_withdraw(
     Ok(())
 }
 
-/// A note for an operator that participates now and whose withdrawal leaves
-/// less than one epoch of burn: it stops participating at the next epoch.
-pub(crate) fn lapse_note(
-    plan: &WithdrawPlan,
-    participating: bool,
-    effective_mbps: U256,
-    rate: U256,
-) -> Option<String> {
-    let epoch_burn = effective_mbps.saturating_mul(rate);
-    (participating && plan.deposit_after() < epoch_burn).then(|| {
+/// A note for an operator with a live run (participating now, or joining
+/// from the next epoch) whose withdrawal leaves less than `epoch_burn`, one
+/// epoch's burn at the live rate: the run lapses at the next epoch.
+pub(crate) fn lapse_note(plan: &WithdrawPlan, in_run: bool, epoch_burn: U256) -> Option<String> {
+    (in_run && plan.deposit_after() < epoch_burn).then(|| {
         format!(
             "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} \
-             base units), so this node stops participating at the next epoch. \
+             base units), so the run lapses at the next epoch. \
              `decdn node deposit fund` restores it.",
             plan.deposit_after()
         )
@@ -544,7 +699,7 @@ fn withdraw_resume_hint(plan: &WithdrawPlan, tx: Option<B256>) -> String {
             "withdraw tx {tx:#x} may have taken effect: it was submitted, and if the error \
              below is a receipt-fetch timeout rather than a revert its outcome is still \
              unknown. Check `projectedDeposit` and {tx:#x} before re-running.{}",
-            if plan.all {
+            if plan.all() {
                 ""
             } else {
                 " A re-run of the same --amount withdraws that amount again."
@@ -572,8 +727,8 @@ pub(crate) fn write_withdraw_plan(
             "operator": format!("{:#x}", p.operator),
             "registry": format!("{:#x}", p.registry),
             "to": format!("{:#x}", p.to),
-            "amount_base": p.amount.to_string(),
-            "all": p.all,
+            "amount_base": p.amount().to_string(),
+            "all": p.all(),
             "deposit_before_base": p.deposit_before.to_string(),
             "deposit_after_base": p.deposit_after().to_string(),
             "withdraw_tx": tx_hex(tx),
@@ -585,8 +740,8 @@ pub(crate) fn write_withdraw_plan(
     writeln!(w, "operator={:#x}", p.operator)?;
     writeln!(w, "registry={:#x}", p.registry)?;
     writeln!(w, "to={:#x}", p.to)?;
-    writeln!(w, "amount_base={}", p.amount)?;
-    writeln!(w, "all={}", p.all)?;
+    writeln!(w, "amount_base={}", p.amount())?;
+    writeln!(w, "all={}", p.all())?;
     writeln!(w, "deposit_before_base={}", p.deposit_before)?;
     writeln!(w, "deposit_after_base={}", p.deposit_after())?;
     write_tx_line(w, "withdraw_tx", tx)?;

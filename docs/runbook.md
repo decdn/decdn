@@ -630,12 +630,15 @@ and restart the daemon. The boot read refills the set.
 it and its vote credit stops. `decdn node health` shows
 `registry_active: false`.
 
-**Detect:** the node's `warn!` that the deposit covers fewer than 4 epochs at
-the current rate, `registry_active: false`, or `decdn node status`, which
-shows the projected deposit and the epochs it covers.
+**Detect:** `registry_active: false`, or
+`decdn node deposit fund --dry-run`, which prints the projected deposit
+(`deposit_before_base`), the effective capacity, the live rate (`rate_base`)
+and `participating_since` (`0`: no live run). One epoch burns
+`effective_mbps × rate_base`.
 
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
-`max(declaredMbps, floor) × k × totalSupply` from the operator's deposit.
+`max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
+deposit.
 An operator participates in an epoch only when its deposit paid it. At the
 first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
 earns no vote credit. A lapse is sticky. The operator stays out until it acts,
@@ -645,7 +648,7 @@ node still pay it.
 
 **Remediate:**
 
-1. Top up: `decdn node deposit fund` (26 epochs at the current rate by
+1. Top up: `decdn node deposit fund` (26 epochs at the live rate by
    default; `--epochs N` or `--amount X` to size it, `--for <addr>` to fund
    another operator from this wallet). A `fund` for a registered operator with
    no run also starts a new run from the next epoch.
@@ -655,7 +658,9 @@ node still pay it.
    vote-weight ramp, restarts.
 4. To lower the burn instead, `decdn node declare --mbps <n>`. The new
    capacity applies from the next epoch. A declaration also takes a cut of
-   `minDeclaredMbps` that governance made after the run began.
+   `minDeclaredMbps` that governance made after the run began: re-running
+   `declare` with the same figure sends it when the figure is under the run's
+   floor (`floor_cut=true`).
 
 To leave for good, `decdn node deregister`, then
 `decdn node deposit withdraw` (everything by default; `--to <addr>` sends it

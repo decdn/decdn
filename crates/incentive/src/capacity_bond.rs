@@ -115,8 +115,8 @@ mod sol_types {
             /// call without a separate config field.
             function token() external view returns (address);
 
-            /// True for an address that migrated its registration away.
-            function migratedAway(address operator) external view returns (bool);
+            /// The address an operator migrated its registration to, or zero.
+            function migratedTo(address operator) external view returns (address);
 
             /// The message a new address signs to accept a migration.
             function migrationDigest(address from, address newAddress) external view returns (bytes32);

@@ -631,7 +631,7 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
     );
     assert_eq!(chain.projected_deposit(old_operator).await?, U256::ZERO);
     assert_eq!(chain.node_id_of(old_operator).await?, B256::ZERO);
-    assert!(chain.migrated_away(old_operator).await?);
+    assert_eq!(chain.migrated_to(old_operator).await?, new_operator);
     let err = chain
         .register_node_raw(
             node.operator(),

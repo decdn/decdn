@@ -120,8 +120,9 @@ pub struct HealthResponse {
     /// `false` is the answer to "my node is up and healthy, why is it earning
     /// nothing". Nothing on the wire says so; the traffic simply does not
     /// arrive. The cause is one of never registered, registered under a key
-    /// this process no longer holds (see [`Self::binding`]), deregistered, or
-    /// active bond below the operator's floor.
+    /// this process no longer holds (see [`Self::binding`]), deregistered, a
+    /// deposit that no longer covers the current epoch (lapsed), or a run that
+    /// starts next epoch.
     pub registry_active: bool,
 }
 

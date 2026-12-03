@@ -85,8 +85,8 @@ mod sol_types {
             /// Vetted namespace owner seats one more authorized origin. Instant:
             /// there is no pending state and no governance step. Reverts if the
             /// caller does not own the namespace, is not vetted, or the operator
-            /// is not an active bonded node, is already seated, or would exceed
-            /// `maxOriginsPerNamespace`.
+            /// is not registered (`isRegistered`), is already seated, or would
+            /// exceed `maxOriginsPerNamespace`.
             function addOrigin(uint256 namespaceId, address operator) external;
 
             /// Namespace owner (own namespace) or governance (any) unseats one
@@ -114,9 +114,8 @@ mod sol_types {
                 address indexed by
             );
 
-            /// An `operator` that left the active set (unbonded or
-            /// deregistered) was permissionlessly pruned from `namespaceId`'s
-            /// authorized set. Same cache effect as a removal (remove one).
+            /// An `operator` that left the registry was permissionlessly
+            /// pruned from `namespaceId`'s authorized set. Same cache effect as a removal (remove one).
             event InactiveOriginPruned(
                 uint256 indexed namespaceId,
                 address indexed operator,

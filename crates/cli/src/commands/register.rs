@@ -16,7 +16,8 @@
 //!
 //! The signing + submit path is factored into `submit_registration` so
 //! `decdn setup` (#933) can drive registration with the same already-loaded
-//! signer + provider it used for bonding, decrypting the keystore once.
+//! signer + provider it used to declare and fund, decrypting the keystore
+//! once.
 
 use std::io;
 use std::path::Path;
@@ -226,12 +227,13 @@ pub(crate) struct RegisterOutcome {
 /// Build the ownership signature and submit `registerNode` (ADR 019) against
 /// an already-built `provider` and `signer`. `dry_run` reads the chain for the
 /// nonce the signature depends on but does not submit. Shared by `run` and
-/// `decdn setup` so the keystore is decrypted once across bond + register.
+/// `decdn setup` so the keystore is decrypted once across declare, fund and
+/// register.
 /// Callers check `multiaddrs` with [`ensure_multiaddrs_fit`] before any
 /// prompt; this function does not re-check the ceiling.
 ///
-/// `tx_slot` is caller-owned for the same reason `bond::execute`'s `Outcome` is
-/// (#1355): on an unreadable receipt the transaction is broadcast and may take
+/// `tx_slot` is caller-owned for the same reason `deposit::execute_fund`'s
+/// `FundOutcome` is (#1355): on an unreadable receipt the transaction is broadcast and may take
 /// effect, and the returned [`RegisterOutcome`] is gone with the `Err`. See
 /// [`decdn_incentive::tx::send`] for the slot's contract.
 #[allow(clippy::too_many_arguments)]
