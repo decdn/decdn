@@ -75,12 +75,12 @@ fn info_notice_is_visible_without_moving_exit_status() {
         &[ConfigNotice {
             level: ConfigNoticeLevel::Info,
             field: "security.max_concurrent_handlers".into(),
-            message: "0: global concurrency cap disabled".into(),
+            message: "0: dispatch concurrency caps disabled".into(),
         }],
     );
     let finding = report.findings.last().unwrap();
     assert_eq!(finding.severity, Severity::Pass);
-    assert!(finding.title.contains("global concurrency cap disabled"));
+    assert!(finding.title.contains("dispatch concurrency caps disabled"));
     // Nothing to remediate — the operator configured this on purpose.
     assert!(finding.remediation.is_none());
     assert!(!report.has_warn());

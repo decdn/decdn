@@ -67,7 +67,7 @@ pub(crate) async fn run(
     reject_eth_only_flags(args)?;
 
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
     let registry_addr = resolved.operator_registry_address;
 

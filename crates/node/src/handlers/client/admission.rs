@@ -64,9 +64,9 @@ pub(super) struct DeferredAdmission {
     class: RequestClass,
     /// The requesting peer's node id, the load-shed gate's per-client key.
     client_node_id: B256,
-    /// The connection's voucher mark, set when the payer's first proof
-    /// arrives.
-    voucher_seen: VoucherSeen,
+    /// The connection's paid mark, which the stream's send guards set when a
+    /// proof commits.
+    proof_accepted: ProofAccepted,
 }
 
 impl DeferredAdmission {
@@ -84,7 +84,7 @@ impl DeferredAdmission {
         total_bytes: u64,
         class: RequestClass,
         client_node_id: B256,
-        voucher_seen: VoucherSeen,
+        proof_accepted: ProofAccepted,
     ) -> Self {
         Self {
             req: Box::new(req),
@@ -97,7 +97,7 @@ impl DeferredAdmission {
             total_bytes,
             class,
             client_node_id,
-            voucher_seen,
+            proof_accepted,
         }
     }
 
@@ -125,20 +125,23 @@ pub(super) struct Admitted {
     pub(super) pin: Option<decdn_cache::InUse>,
 }
 
-/// Whether a connection has carried a voucher: set when a stream on it
-/// receives the payer's first proof, or passes admission at open. The accept
-/// loop reads it to pick the connection's idle close (ADR 005 § Unpaid
-/// streams). Every stream on the connection shares one mark.
+/// Whether the node has accepted a payment proof on a connection: set when a
+/// voucher or a preimage reveal on any of its streams credits the lane. A
+/// proof the node rejects, or accepts but that credits nothing (a replayed
+/// reveal, a voucher with nothing left to claim), does not set it. The accept loop reads
+/// it to decide whether the connection may wait in the dispatch idle pool
+/// with the paid idle close (ADR 005 § Unpaid streams, § Connection lifetime).
+/// Every stream on the connection shares one mark.
 #[derive(Debug, Clone, Default)]
-pub(super) struct VoucherSeen(Arc<AtomicBool>);
+pub(super) struct ProofAccepted(Arc<AtomicBool>);
 
-impl VoucherSeen {
-    /// Mark the connection as one that has carried a voucher.
+impl ProofAccepted {
+    /// Mark the connection as one that has paid.
     pub(super) fn mark(&self) {
         self.0.store(true, Ordering::Release);
     }
 
-    /// Whether the connection has carried a voucher.
+    /// Whether a proof has credited the lane on the connection.
     pub(super) fn get(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -282,10 +285,9 @@ impl ClientHandler {
         &self,
         adm: DeferredAdmission,
     ) -> Result<Admitted, ServeRejectReason> {
-        // The payer's first proof starts admission and the pin. The
-        // connection has now carried a voucher, whatever admission decides. A
-        // paid stream keeps its blob pinned for its life.
-        adm.voucher_seen.mark();
+        // The payer's first proof starts admission and the pin. A paid stream
+        // keeps its blob pinned for its life. The connection counts as paid
+        // only once a proof commits (`acquire_credit`).
         let Some(deployment) = adm.deployment else {
             return Err(ServeRejectReason::UnacceptedPool);
         };
@@ -351,7 +353,9 @@ impl ClientHandler {
             );
             return Err(ServeRejectReason::InsufficientDeposit);
         }
-        let guards = self.send_guards(&lane, adm.req.namespace_id).await;
+        let guards = self
+            .send_guards(&lane, adm.req.namespace_id, adm.proof_accepted)
+            .await;
         Ok(Admitted {
             lane_key,
             lane,

@@ -166,16 +166,6 @@ pub const EMPTY_ROOT: [u8; 32] = [
     0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca, 0xe4, 0x1f, 0x32, 0x62,
 ];
 
-/// The reserved hash of a latency probe: an open that measures a node's path
-/// RTT and asks for no content (ADR 037 § Client RTT map). A node answers it
-/// at once with `NotFound` and runs no miss path for it. No blob has this
-/// hash in practice: it is the BLAKE3 hash of the label
-/// `decdn-node-lookup-sentinel/v1`.
-pub const LATENCY_PROBE_HASH: [u8; 32] = [
-    0xdb, 0x07, 0x16, 0x5f, 0xe4, 0x80, 0x8e, 0x5a, 0xfe, 0xab, 0x9d, 0xf3, 0x1f, 0x9a, 0xae, 0xfc,
-    0x7e, 0x1b, 0x3c, 0xf3, 0x02, 0x08, 0x08, 0x53, 0x46, 0x6a, 0x9d, 0xbe, 0x34, 0x9f, 0xf5, 0xca,
-];
-
 // Field-level deserialize hook so the protocol boundary rejects oversize
 // `rate_per_mb` (issue #378). Using `#[serde(deserialize_with)]` rather
 // than a hand-written `impl Deserialize for StreamResponseBody` keeps the

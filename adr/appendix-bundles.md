@@ -407,7 +407,7 @@ The rules below apply to every pull:
   entry's path. The pull does not make the entry's parent directories.
   A blob pull without `-o` writes a file at the same `./<hash>`. When
   `./<hash>` exists and is not a directory, a whole-bundle pull without
-  `-o` stops before any network call. `decdn quote` does the same.
+  `-o` stops before any network call. `--dry-run` does the same.
   A pull without `-o` refuses a hidden landed path. A hidden landed path
   has a component that starts with `.`. This includes the entry's `<name>`.
   This check splits components at `\` and at `/`. Thus the refusal is the
@@ -429,19 +429,20 @@ The rules below apply to every pull:
   `-o`, `--json` and `--dry-run`, the command writes the absolute
   destination to stderr before the pull starts. A blob URI without `-o`
   writes the blob to `./<hash>`, in lowercase hex.
-- **`--dry-run`** reports the plan and its price, and pays nothing. It
-  sends no transaction. It unlocks the keystore and names the pool, as a
-  pull does, because each discovery open carries the pool and the client
-  binding. It reads the node registry when the peer store cannot supply it,
-  and it sends one round of discovery opens, which `decdn quote` also runs. The plan lists
-  entries only when an earlier pull or `decdn quote` into the same output
-  directory cached the bundle manifest under `.decdn-bundles/`. Without
-  that cache, the dry run prints only the bundle hash and the output
-  directory, and names the `decdn quote` command that gets the price. That
-  command fetches the manifest with a small paid pull from the buyer's open
-  pool. When the buyer has no open pool to reuse or adopt, `decdn quote`
-  sends no `openPool` unless the user adds `--open-pool`. With a cached
-  manifest, a dry run without `-o` refuses a hidden landed path. It also
+- **`--dry-run`** reports the plan and its price. It unlocks the keystore
+  and names the pool, as a pull does, because each discovery open carries
+  the pool and the client binding. It reads the node registry when the peer
+  store cannot supply it. It sends one round of discovery opens. It cancels
+  each open before any voucher. The plan lists the entries of the bundle
+  manifest that an earlier pull or dry run cached in the output directory
+  under `.decdn-bundles/`. Without that cache, the dry run lists no entries
+  and pays nothing. With `--fetch-manifest`, the dry run fetches the
+  manifest with a small paid pull from the buyer's open pool and caches it.
+  That fetch is the only payment a dry run makes. When the buyer has no
+  open pool to reuse or adopt, the dry run sends no `openPool` unless the
+  user adds `--open-pool`. The buyer's own open pool still gets a `topUp`
+  when it runs low. A quote that fails under `--fetch-manifest` fails the
+  dry run. A dry run without `-o` refuses a hidden landed path. It also
   refuses an entry path that holds a file with no record that vouches for
   it. A real pull refuses the same paths. On a blob URI, the dry run prints
   the destination and the price. A cache file that the dry run cannot read,

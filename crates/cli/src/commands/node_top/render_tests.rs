@@ -23,15 +23,6 @@ fn snap(
 }
 
 #[test]
-fn format_bytes_picks_unit() {
-    assert_eq!(format_bytes(0), "0 B");
-    assert_eq!(format_bytes(512), "512 B");
-    assert_eq!(format_bytes(2048), "2.0 KiB");
-    assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MiB");
-    assert_eq!(format_bytes(3 * 1024_u64.pow(3)), "3.0 GiB");
-}
-
-#[test]
 fn format_dollars_prefixes_the_usdc_figure() {
     assert_eq!(format_dollars(12_345_678), "$12.345678");
 }
@@ -39,8 +30,8 @@ fn format_dollars_prefixes_the_usdc_figure() {
 #[test]
 fn format_rate_uses_per_second_suffix() {
     assert_eq!(format_rate_bytes(0.0), "0 B/s");
-    assert_eq!(format_rate_bytes(1024.0), "1.0 KiB/s");
-    assert_eq!(format_rate_bytes(2_500_000.0), "2.4 MiB/s");
+    assert_eq!(format_rate_bytes(1024.0), "1.00 KiB/s");
+    assert_eq!(format_rate_bytes(2_500_000.0), "2.38 MiB/s");
 }
 
 #[test]
@@ -117,10 +108,10 @@ fn write_top_table_renders_per_second_when_prev_present() {
     // shape so column-width tweaks don't break the test.
     assert!(out.contains("6.0"), "hits/s missing: {out}");
     // bytes/s = (14_420_000 - 14_000_000) / 2 = 210_000 B/s, which
-    // format_rate_bytes renders as "205.1 KiB/s" (210000/1024).
+    // format_rate_bytes renders as "205.08 KiB/s" (210000/1024).
     assert!(
-        out.contains("205.1 KiB/s"),
-        "bytes/s missing (expected 205.1 KiB/s for 210000 B/s): {out}"
+        out.contains("205.08 KiB/s"),
+        "bytes/s missing (expected 205.08 KiB/s for 210000 B/s): {out}"
     );
 }
 

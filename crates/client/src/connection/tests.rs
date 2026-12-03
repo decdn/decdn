@@ -1,7 +1,6 @@
 use std::time::Duration;
 
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh::{Endpoint, EndpointAddr};
 use tokio::runtime::Handle;
 
 use decdn_protocol::ALPN_CLIENT;
@@ -9,24 +8,9 @@ use decdn_protocol::ALPN_CLIENT;
 /// Bind a loopback endpoint with relays off, returning it and a dialable
 /// address.
 async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> (Endpoint, EndpointAddr) {
-    let ep = Endpoint::builder(presets::Minimal)
-        .alpns(alpns)
-        .relay_mode(RelayMode::Disabled)
-        .bind_addr(std::net::SocketAddrV4::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            0,
-        ))
-        .expect("loopback bind address")
-        .bind()
+    crate::test_util::loopback_endpoint(alpns, None)
         .await
-        .expect("bind loopback endpoint");
-    let socket = ep
-        .bound_sockets()
-        .into_iter()
-        .find(std::net::SocketAddr::is_ipv4)
-        .expect("an IPv4 bound socket");
-    let addr = EndpointAddr::new(ep.id()).with_ip_addr(socket);
-    (ep, addr)
+        .expect("bind loopback endpoint")
 }
 
 /// How the throwaway runtime dials.

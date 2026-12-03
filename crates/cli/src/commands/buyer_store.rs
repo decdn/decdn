@@ -164,9 +164,9 @@ impl BuyerStoreOwner {
              `decdn pool` writes a separate client store ({}) the daemon never reads. The \
              escrowed USDC would be invisible to the node, which would then open a second pool \
              of its own. The daemon manages its own pool — it opens one at first miss and tops \
-             it up from blockchain.buyer_working_deposit_micro_usdc. Run `decdn node pools` to \
-             see what it holds ({} is its copy), or pass --data-dir <client dir> to act as a \
-             separate buyer.",
+             it up from blockchain.buyer_working_deposit_micro_usdc. Run `decdn pool list` on \
+             this data dir to see what it holds ({} is its copy), or pass --data-dir <client \
+             dir> to act as a separate buyer.",
             data_dir.display(),
             client_buyer_db(data_dir).display(),
             node_buyer_db(data_dir).display(),
@@ -192,8 +192,9 @@ impl BuyerStoreOwner {
         anyhow::bail!(
             "refusing to {verb} --all: this data dir belongs to a decdn-node daemon ({}), and \
              --all enumerates every pool this keystore owns ON CHAIN — including the one the \
-             daemon is paying from right now. Run `decdn node pools` to see which pool that is, \
-             then {verb} the stranded ones individually with --pool-id <poolId>.",
+             daemon is paying from right now. Run `decdn pool list` on this data dir (the same \
+             `--config` or `--data-dir`) to see which pool that is, then {verb} the stranded \
+             ones individually with --pool-id <poolId>.",
             node_buyer_db(data_dir).display(),
         )
     }

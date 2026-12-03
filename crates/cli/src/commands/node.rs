@@ -8,23 +8,22 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use alloy::primitives::Address;
+use alloy::primitives::U256;
+use alloy::primitives::ruint::UintTryFrom;
 use anyhow::Context;
-use iroh::{EndpointAddr, PublicKey};
+use iroh::PublicKey;
 use jsonrpsee::core::client::Error as JsonRpcClientError;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use serde::Serialize;
 
-use decdn_client::discovery::{self, NodeCandidate, SELECT_K, select_candidates};
-use decdn_client::endpoint as client_endpoint;
+use decdn_client::discovery::{self, NodeCandidate};
 use decdn_common::admin::{
-    AdminRpcClient, BindingStatus, BuyerPoolsResponse, DrainRequest, DrainResponse, EarningsPeriod,
-    EarningsRequest, EarningsResponse, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot,
-    LanesResponse, PendingRedeem, ReloadResponse, StatusResponse,
+    AdminRpcClient, BindingStatus, DrainRequest, DrainResponse, EarningsPeriod, EarningsRequest,
+    EarningsResponse, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot, LanesResponse,
+    PendingRedeem, ReloadResponse, StatusResponse,
 };
 use decdn_common::cli;
-use decdn_common::cli::ConfigPathSource;
-use decdn_common::cli::common::expand_tilde;
+use decdn_common::config::types::ObservabilityConfig;
 use decdn_common::config::{DEFAULT_ADMIN_PORT, DEFAULT_METRICS_PORT};
 use decdn_protocol::Region;
 
@@ -46,6 +45,8 @@ pub(crate) struct LoopbackPort {
     env: &'static str,
     /// The key under `[observability]` that holds the port.
     config_key: &'static str,
+    /// Reads that key from a parsed `[observability]` table.
+    from_config: fn(&ObservabilityConfig) -> Option<u16>,
     /// The server's name, as error messages spell it.
     server: &'static str,
     /// The port when nothing else names one.
@@ -57,6 +58,7 @@ pub(crate) const ADMIN_PORT: LoopbackPort = LoopbackPort {
     flag: "--admin-url",
     env: "DECDN_ADMIN_PORT",
     config_key: "admin_port",
+    from_config: |o| o.admin_port,
     server: "admin",
     default: DEFAULT_ADMIN_PORT,
 };
@@ -66,6 +68,7 @@ pub(crate) const METRICS_PORT: LoopbackPort = LoopbackPort {
     flag: "--metrics-url",
     env: "DECDN_METRICS_PORT",
     config_key: "metrics_port",
+    from_config: |o| o.metrics_port,
     server: "metrics",
     default: DEFAULT_METRICS_PORT,
 };
@@ -78,11 +81,15 @@ impl LoopbackPort {
     ///    file) would otherwise be unreachable: the CLI would dial the default
     ///    and report "is the node running?" (#864). A malformed or `0` value
     ///    errors rather than silently falling through.
-    /// 3. `observability.<config_key>` from the TOML config file — either the
-    ///    caller's explicit path or the default `~/.decdn/node.toml`. An
-    ///    explicit path that doesn't exist is an error; a missing default path
-    ///    falls through. A `0` port in the file is an operator opt-out and
-    ///    errors here rather than silently probing the default.
+    /// 3. `observability.<config_key>` from the TOML config file, loaded by
+    ///    [`chain_ctx::load_config`] — either the caller's explicit path or
+    ///    the default `~/.decdn/node.toml`. An explicit path that doesn't
+    ///    exist is an error; a missing default path falls through. The whole
+    ///    file is read strictly, so an unknown key, a wrong type or an unset
+    ///    `${VAR}` anywhere in it is an error too; the error names the flag
+    ///    and the env var that skip the file. A `0` port in the file is an
+    ///    operator opt-out and errors here rather than silently probing the
+    ///    default.
     /// 4. The default port on `127.0.0.1`.
     ///
     /// The host is always `127.0.0.1`: the daemon can bind `0.0.0.0` / `::`,
@@ -99,16 +106,14 @@ impl LoopbackPort {
         if let Some(url) = self.url_from_env(std::env::var(self.env).ok())? {
             return Ok(url);
         }
-        let (resolved_path, source) = match config_path {
-            Some(p) => (Some(expand_tilde(p)), ConfigPathSource::Explicit),
-            None => (
-                cli::common::default_config_path(),
-                ConfigPathSource::Default,
-            ),
-        };
-        let port = self
-            .port_from_config_file(resolved_path.as_deref(), source)?
-            .unwrap_or(self.default);
+        let loaded = chain_ctx::load_config(config_path).with_context(|| {
+            format!(
+                "read observability.{} from the config; pass {} or set {} to skip the \
+                 config file",
+                self.config_key, self.flag, self.env
+            )
+        })?;
+        let port = self.port_from_config(&loaded)?.unwrap_or(self.default);
         Ok(format!("http://127.0.0.1:{port}"))
     }
 
@@ -135,54 +140,20 @@ impl LoopbackPort {
         Ok(Some(format!("http://127.0.0.1:{port}")))
     }
 
-    /// Read `observability.<config_key>` from a TOML config file. Returns:
-    /// - `Ok(None)` when `path` is `None`, or when `path` is the *default*
-    ///   path and the file doesn't exist (operator hasn't set up a config
-    ///   file yet — fall through to the built-in default).
+    /// Read `observability.<config_key>` from a loaded config. Returns:
+    /// - `Ok(None)` when no file was read or the file sets no port: the
+    ///   caller falls through to the built-in default.
     /// - `Ok(Some(port))` for a positive port value.
-    /// - `Err` if the file exists but can't be parsed, if the port is not a
-    ///   `u16`, if the operator explicitly set it to `0` (which disables the
-    ///   server), or if `source` is `Explicit` and the file is
-    ///   missing/unreadable.
-    ///
-    /// The file is read as a bare TOML table rather than the full
-    /// `FileConfig`, so an operator's typo in an unrelated section can't make
-    /// these commands unusable.
-    fn port_from_config_file(
-        &self,
-        path: Option<&Path>,
-        source: ConfigPathSource,
-    ) -> anyhow::Result<Option<u16>> {
-        let Some(path) = path else { return Ok(None) };
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(err) => {
-                return match (err.kind(), source) {
-                    // Default path not yet created: fall through to the built-in.
-                    (io::ErrorKind::NotFound, ConfigPathSource::Default) => Ok(None),
-                    // Permission problems usually point at file mode / ownership,
-                    // not a wrong path — give the operator that nudge rather than
-                    // a generic "failed to read".
-                    (io::ErrorKind::PermissionDenied, _) => Err(anyhow::anyhow!(
-                        "cannot read config file {}: permission denied; check file mode and \
-                         ownership",
-                        path.display()
-                    )),
-                    _ => Err(anyhow::anyhow!(
-                        "failed to read config file {}: {err}",
-                        path.display()
-                    )),
-                };
-            }
+    /// - `Err` if the operator set it to `0`, which disables the server.
+    fn port_from_config(&self, loaded: &chain_ctx::LoadedConfig) -> anyhow::Result<Option<u16>> {
+        let chain_ctx::ConfigSource::Read(path) = &loaded.source else {
+            return Ok(None);
         };
-        let parse_err = || format!("failed to parse config file {}", path.display());
-        let table: toml::Table = toml::from_str(&contents).with_context(parse_err)?;
-        let port = table
-            .get("observability")
-            .and_then(|o| o.get(self.config_key))
-            .map(|v| v.clone().try_into::<u16>())
-            .transpose()
-            .with_context(parse_err)?;
+        let port = loaded
+            .file
+            .observability
+            .as_ref()
+            .and_then(|o| (self.from_config)(o));
         match port {
             Some(0) => anyhow::bail!(
                 "config {} disables the {} server (observability.{} = 0); pass {} or enable \
@@ -201,7 +172,7 @@ impl LoopbackPort {
 /// Check `--timeout-ms` and build the JSON-RPC client for the running node's
 /// admin listener. Returns the client and the URL it dials, which error
 /// messages name.
-fn admin_client(
+pub(crate) fn admin_client(
     admin_url: Option<&str>,
     config_path: Option<&Path>,
     timeout_ms: u64,
@@ -212,11 +183,21 @@ fn admin_client(
          'never' rather than 'sub-millisecond deadline')"
     );
     let url = resolve_admin_url(admin_url, config_path)?;
-    let client = HttpClientBuilder::default()
-        .request_timeout(Duration::from_millis(timeout_ms))
-        .build(&url)
+    let client = build_admin_client(&url, Duration::from_millis(timeout_ms))
         .with_context(|| format!("failed to build admin JSON-RPC client for {url}"))?;
     Ok((client, url))
+}
+
+/// Build the JSON-RPC client for the admin listener at `url`, with `timeout`
+/// as its per-request deadline. Every admin-RPC client the CLI dials comes
+/// from here; callers word their own build error.
+pub(crate) fn build_admin_client(
+    url: &str,
+    timeout: Duration,
+) -> Result<HttpClient, JsonRpcClientError> {
+    HttpClientBuilder::default()
+        .request_timeout(timeout)
+        .build(url)
 }
 
 /// Dispatch a `decdn node <sub>` invocation.
@@ -238,7 +219,6 @@ pub async fn node_dispatch(
         cli::NodeCommand::ReceiveSweeps(r) => {
             crate::commands::sweep::receive_sweeps(r, global_config).await
         }
-        cli::NodeCommand::Pools(p) => pools(p, global_config).await,
         cli::NodeCommand::Evict(e) => evict(e, global_config).await,
         cli::NodeCommand::Reload(r) => reload(r, global_config).await,
         cli::NodeCommand::Drain(d) => drain(d, global_config).await,
@@ -799,9 +779,7 @@ pub(crate) async fn earned_so_far(
     timeout: Duration,
 ) -> Result<Option<EarningsResponse>, String> {
     let url = resolve_admin_url(None, config_path).map_err(|err| first_line(&err.to_string()))?;
-    let client = HttpClientBuilder::default()
-        .request_timeout(timeout)
-        .build(&url)
+    let client = build_admin_client(&url, timeout)
         .map_err(|err| format!("failed to build admin JSON-RPC client for {url}: {err}"))?;
     match client.earnings(EarningsRequest::default()).await {
         Ok(resp) => Ok(Some(resp)),
@@ -1131,46 +1109,16 @@ fn pull_through_line(pull_through: Option<&decdn_common::admin::PullThroughStatu
 /// decimals (ADR 003), so 1 USDC == `1_000_000` micro-USDC. Trailing
 /// fractional zeros are kept fixed-width (six places) so columns align and
 /// a script parsing the value sees a stable shape.
-pub(crate) fn format_usdc(micro: u64) -> String {
-    let whole = micro / 1_000_000;
-    let frac = micro % 1_000_000;
+pub(crate) fn format_usdc<T>(micro: T) -> String
+where
+    U256: UintTryFrom<T>,
+{
+    let micro = U256::from(micro);
+    let scale = U256::from::<u64>(1_000_000);
+    let whole = micro / scale;
+    // `micro % scale < 1_000_000`, so the `u64` narrowing is always exact.
+    let frac = (micro % scale).to::<u64>();
     format!("{whole}.{frac:06}")
-}
-
-/// `decdn node pools`: call `admin_v1_pools` on the running node and print its
-/// buyer-side `PaymentPool` state — the pools it pays upstream providers from.
-///
-/// This is the only read path to the daemon's `buyer.redb`: redb holds a
-/// process-exclusive lock on that file for the node's lifetime, so nothing can
-/// open it from disk while the node is up (#2078).
-pub async fn pools(args: &cli::PoolsArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
-    let (client, url) = admin_client(
-        args.admin_url.as_deref(),
-        args.config.as_deref().or(global_config),
-        args.timeout_ms,
-    )?;
-
-    let parsed: BuyerPoolsResponse = client
-        .pools()
-        .await
-        .map_err(|err| classify_client_error(&url, args.timeout_ms, err))?;
-
-    if args.json {
-        let pretty =
-            serde_json::to_string_pretty(&parsed).context("failed to encode pools as JSON")?;
-        println!("{pretty}");
-    } else {
-        crate::commands::pool::write_skipped_buyer_pools(&mut io::stderr().lock(), &parsed.skipped)
-            .context("failed to write skipped pools")?;
-        let mut stdout = io::stdout().lock();
-        // Name the daemon that answered, for the same reason `pool list` names
-        // the file it read: an unattributed `pools=0` is the defect (#2078).
-        writeln!(stdout, "store={url} (admin RPC)").context("failed to write pools header")?;
-        crate::commands::pool::write_buyer_pools(&mut stdout, &parsed)
-            .context("failed to write pools table")?;
-    }
-
-    Ok(())
 }
 
 /// Map a `jsonrpsee` client error into the three operator-actionable
@@ -1492,13 +1440,10 @@ fn format_interval(secs: u64) -> String {
 /// so `chain_ctx::resolve`'s `keystore`/`data_dir` outputs are unused here.
 ///
 /// Filters (`--node-id`, `--region`) are applied by the pure, network-free
-/// `filter_candidates`. With `--probe`, the result, sampled down to `SELECT_K`,
-/// is ranked by the path RTT of one voucher-less `cdn/client/v1` open to each
-/// node via `open_and_rank`, under a throwaway key that loads no keystore;
-/// without it, candidates are printed as listed, with no RTT.
+/// `filter_candidates`, and the candidates are printed as listed.
 pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
-    let file = chain_ctx::load_optional_config(config_path)?;
+    let file = chain_ctx::load_config(config_path)?.file;
     let resolved = chain_ctx::resolve(&args.chain, &file)?;
 
     let node_id = args
@@ -1526,21 +1471,7 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
                 resolved.operator_registry_address
             )
         })?;
-    let filtered = filter_candidates(candidates, node_id, region);
-
-    let rows = if args.probe {
-        // Cap the open fan-out the same way the paid discovery path does
-        // (`select_candidates`, `SELECT_K`) — probing every active node on
-        // the network does not scale. The shortlist is a random sample of
-        // `SELECT_K`, not the registry's leading entries. The region sort is
-        // always a no-op here: with `--region` every survivor of
-        // `filter_candidates` already matches, and without it no client
-        // region is passed. Only the shuffle and the cap apply.
-        let shortlisted = select_candidates(filtered, args.region.as_deref(), SELECT_K);
-        open_and_rank(shortlisted, args, &resolved, config_path).await?
-    } else {
-        filtered.into_iter().map(LookupRow::from).collect()
-    };
+    let rows = filter_candidates(candidates, node_id, region);
 
     let mut out = io::stdout().lock();
     if args.chain.common.json {
@@ -1571,172 +1502,6 @@ fn filter_candidates(
         .collect()
 }
 
-/// One row of `decdn node lookup` output: a candidate plus its measured RTT,
-/// with `--probe`. `rtt_ms` is `None` both for the listing path and for a
-/// candidate that did not answer its open.
-struct LookupRow {
-    node_id: PublicKey,
-    eth_address: Address,
-    region_hint: Option<Region>,
-    rtt_ms: Option<f64>,
-}
-
-impl From<NodeCandidate> for LookupRow {
-    fn from(c: NodeCandidate) -> Self {
-        Self {
-            node_id: c.node_id,
-            eth_address: c.eth_address,
-            region_hint: c.region_hint,
-            rtt_ms: None,
-        }
-    }
-}
-
-/// Open each of `candidates` over `cdn/client/v1` for a fixed sentinel hash
-/// and sort ascending by the connection's path RTT ([`rank_by_open`]). The
-/// endpoint is discovery-enabled, as `decdn get`'s is. The answers verify
-/// under the resolved `OperatorRegistry` domain.
-async fn open_and_rank(
-    candidates: Vec<NodeCandidate>,
-    args: &cli::LookupArgs,
-    resolved: &chain_ctx::Resolved,
-    config_path: Option<&Path>,
-) -> anyhow::Result<Vec<LookupRow>> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let governance = decdn_client::session::GovernanceChain {
-        rpc_url: resolved.rpc_url.clone(),
-        chain_id: resolved.chain_id,
-        operator_registry: resolved.operator_registry_address,
-    };
-    let relays = client_endpoint::resolve_relays(None, config_path)?;
-    let discovery_cfg = client_endpoint::client_discovery(config_path)?;
-    let endpoint = client_endpoint::client_endpoint(&relays, &discovery_cfg).await?;
-    let conns = decdn_client::Connections::new(endpoint.clone());
-    let rows = rank_by_open(
-        candidates,
-        &conns,
-        relays.first(),
-        &governance,
-        Duration::from_millis(args.timeout_ms),
-    )
-    .await;
-    endpoint.close().await;
-    rows
-}
-
-/// Open each of `candidates` on `conns` for [`decdn_protocol::LATENCY_PROBE_HASH`]
-/// and sort ascending by the connection's path RTT. A node answers that hash
-/// with a signed `NotFound` at once, with no lookup and no upstream work.
-/// Each open is voucher-less and is cancelled once it has answered, so the
-/// node fetches nothing and nothing is paid.
-///
-/// The opens name a throwaway payer: a key made for this run, an in-memory
-/// buyer store, and a placeholder pool on a zero `PaymentPool` contract. A
-/// node reads no chain before its answer, whatever pool the request names.
-/// The answer is signed, so the lookup needs no keystore, no buyer store
-/// and no `PaymentPool`. The key still signs the identity binding under
-/// `governance`'s `OperatorRegistry`, as every open carries one. Each answer must
-/// verify against the candidate's registry address under the same
-/// `OperatorRegistry` domain. A candidate that cannot be reached
-/// (offline, no route, timeout), or whose answer does not verify, is kept at
-/// the end with `rtt_ms: None` and a warning on stderr rather than dropped
-/// or failing the whole lookup — the point of `--probe` is to rank the
-/// reachable subset, not to require every candidate to answer.
-async fn rank_by_open(
-    candidates: Vec<NodeCandidate>,
-    conns: &decdn_client::Connections,
-    relay: Option<&iroh::RelayUrl>,
-    governance: &decdn_client::session::GovernanceChain,
-    timeout: Duration,
-) -> anyhow::Result<Vec<LookupRow>> {
-    let signer = std::sync::Arc::new(alloy::signers::local::PrivateKeySigner::random());
-    let payer = decdn_client::buyer_pool::OwnedPayer::sole(std::sync::Arc::clone(&signer));
-    let store = decdn_incentive::buyer_pool::MemoryBuyerPoolStore::new();
-    // No voucher is sent, so the placeholder contract is never called.
-    let placeholder_pool = decdn_incentive::Deployment {
-        chain_id: governance.chain_id,
-        payment_pool: Address::ZERO,
-    };
-    let contract = decdn_incentive::payment_pool::PaymentPool::new(
-        placeholder_pool.payment_pool,
-        decdn_client::provider::build_provider(&governance.rpc_url, governance.chain_id, &signer)?,
-    );
-    let voucher_dom = placeholder_pool.voucher_domain();
-    // A known pool: the context reads no chain to name one. No node reads it,
-    // so an id drawn from the throwaway key serves.
-    let placeholder = alloy::primitives::keccak256(signer.address());
-    let ctx = decdn_client::funding::discovery_ctx(
-        &store,
-        &contract,
-        decdn_client::lanes::LanePayer::Owned(&payer),
-        (governance, placeholder_pool),
-        conns.endpoint(),
-        &voucher_dom,
-        Some(placeholder),
-    )
-    .await?;
-    let stream_dom = decdn_incentive::operator_registry_domain(
-        governance.chain_id,
-        governance.operator_registry,
-    );
-    // No node holds the latency probe hash, and every node answers it with a
-    // signed `NotFound` at once.
-    let hash = decdn_protocol::LATENCY_PROBE_HASH;
-    let mut rows = Vec::with_capacity(candidates.len());
-    for c in candidates {
-        let mut target = EndpointAddr::new(c.node_id);
-        if let Some(url) = relay {
-            target = target.with_relay_url(url.clone());
-        }
-        let target = discovery::with_dial_addrs(target, &c);
-        let opened = decdn_client::discovery_open(
-            conns,
-            &target,
-            c.eth_address,
-            &ctx,
-            &stream_dom,
-            hash,
-            decdn_protocol::client::NO_NAMESPACE,
-            (0, 0),
-            timeout,
-        )
-        .await;
-        let rtt_ms = match opened {
-            Ok(opened) => {
-                let rtt = opened.rtt().map(|(ms, _)| ms);
-                opened.cancel();
-                rtt
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: open of node {} failed: {}",
-                    short_node_id(&node_id_hex(&c.node_id)),
-                    decdn_common::redact::sanitize_err_chain(&e)
-                );
-                None
-            }
-        };
-        rows.push(LookupRow {
-            node_id: c.node_id,
-            eth_address: c.eth_address,
-            region_hint: c.region_hint,
-            rtt_ms,
-        });
-    }
-
-    // Ascending by RTT; unreachable candidates (`None`) sort last, ties among
-    // them preserving open order.
-    rows.sort_by(|a, b| match (a.rtt_ms, b.rtt_ms) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    Ok(rows)
-}
-
 /// `0x`-prefixed hex encoding of an iroh node id, matching the `0x…` shape
 /// [`LookupJson::node_id`] emits.
 fn node_id_hex(node_id: &PublicKey) -> String {
@@ -1745,41 +1510,19 @@ fn node_id_hex(node_id: &PublicKey) -> String {
 
 /// Write the `decdn node lookup` result as a human table. Pure (`&mut impl
 /// Write`) so the layout is unit-testable without a chain or network,
-/// mirroring [`write_lanes_table`]. The RTT column
-/// is only rendered when at least one row was probed, so the unprobed listing
-/// path doesn't show a column of nothing.
-fn write_lookup_table(w: &mut impl io::Write, rows: &[LookupRow]) -> io::Result<()> {
+/// mirroring [`write_lanes_table`].
+fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeCandidate]) -> io::Result<()> {
     writeln!(w, "nodes={}", rows.len())?;
     if rows.is_empty() {
         return writeln!(w, "(no matching active nodes)");
     }
-    let probed = rows.iter().any(|r| r.rtt_ms.is_some());
-    if probed {
-        writeln!(
-            w,
-            "{:<14} {:<44} {:<8} {:>12}",
-            "NODE_ID", "ETH_ADDRESS", "REGION", "RTT_MS"
-        )?;
-    } else {
-        writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
-    }
+    writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
     for r in rows {
         let node_preview = short_node_id(&node_id_hex(&r.node_id));
         let region = r
             .region_hint
             .map_or_else(|| "?".to_string(), |x| x.to_string());
-        if probed {
-            let rtt = r
-                .rtt_ms
-                .map_or_else(|| "unreachable".to_string(), |ms| format!("{ms:.1}"));
-            writeln!(
-                w,
-                "{node_preview:<14} {:<44} {region:<8} {rtt:>12}",
-                r.eth_address
-            )?;
-        } else {
-            writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.eth_address)?;
-        }
+        writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.eth_address)?;
     }
     Ok(())
 }
@@ -1787,28 +1530,20 @@ fn write_lookup_table(w: &mut impl io::Write, rows: &[LookupRow]) -> io::Result<
 /// `--json` array element for `decdn node lookup` — mirrors the
 /// `lane list --json` convention (stable string encoding, one Serialize
 /// view per row). `node_id`/`eth_address` are `0x…` hex strings;
-/// `region_hint` is `null` for a node with no (or unparseable) region hint;
-/// `rtt_ms` is omitted entirely from the object whenever it is unknown — both
-/// the unprobed listing path and a probed-but-unreachable candidate leave it
-/// unset, so a consumer cannot distinguish "not probed" from "probed and
-/// didn't answer" from the JSON alone (both print a stderr warning in the
-/// latter case on the human path; there is currently no JSON-side signal).
+/// `region_hint` is `null` for a node with no (or unparseable) region hint.
 #[derive(Serialize)]
 struct LookupJson {
     node_id: String,
     eth_address: String,
     region_hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rtt_ms: Option<f64>,
 }
 
-impl From<&LookupRow> for LookupJson {
-    fn from(r: &LookupRow) -> Self {
+impl From<&NodeCandidate> for LookupJson {
+    fn from(r: &NodeCandidate) -> Self {
         Self {
             node_id: node_id_hex(&r.node_id),
             eth_address: r.eth_address.to_string(),
             region_hint: r.region_hint.map(|region| region.to_string()),
-            rtt_ms: r.rtt_ms,
         }
     }
 }

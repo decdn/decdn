@@ -14,10 +14,11 @@ use std::time::Duration;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use anyhow::Context;
+use decdn_common::config::FileConfig;
 use decdn_incentive::operator_registry::OperatorRegistry;
 use serde::Serialize;
 
-use crate::commands::chain_ctx::{self, FileConfig};
+use crate::commands::chain_ctx;
 use crate::commands::deposit::TOKEN_DECIMALS;
 
 /// A deposit that lasts fewer epochs than this is low.
@@ -239,12 +240,12 @@ impl ChainTarget {
     /// The file sets no RPC endpoint or no registry, or the registry is not
     /// an address.
     pub(crate) fn from_config(file: &FileConfig) -> anyhow::Result<Self> {
-        let rpc_url = file
-            .rpc_url()
-            .context("the config sets no blockchain.rpc_url")?
-            .to_owned();
-        let raw = file
-            .operator_registry_address()
+        let blockchain = file.blockchain.as_ref();
+        let rpc_url = blockchain
+            .and_then(|b| b.rpc_url.clone())
+            .context("the config sets no blockchain.rpc_url")?;
+        let raw = blockchain
+            .and_then(|b| b.operator_registry_address.as_deref())
             .context("the config sets no blockchain.operator_registry_address")?;
         let registry = chain_ctx::parse_nonzero_address(raw, "operator_registry_address")?;
         Ok(Self { rpc_url, registry })
@@ -283,8 +284,8 @@ pub(crate) async fn read_reported(
     let operator = operator.ok_or_else(|| "the node reports no operator address".to_owned())?;
     let read = async {
         let operator = chain_ctx::parse_nonzero_address(operator, "operator_address")?;
-        let file = chain_ctx::load_optional_config(config_path)?;
-        ChainTarget::from_config(&file)?
+        let loaded = chain_ctx::load_config(config_path)?;
+        ChainTarget::from_config(&loaded.file)?
             .read(operator, timeout)
             .await
     };

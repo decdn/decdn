@@ -757,7 +757,7 @@ async fn cli_drain_wait_treats_econnrefused_as_complete() -> anyhow::Result<()> 
 /// `decdn node drain --wait` exits non-zero with a `drain_timeout=true`
 /// diagnostic on stderr when the in-flight count stays above zero past
 /// the wait budget. Simulates the stuck-stream case by holding a
-/// dispatch permit for the duration of the test.
+/// dispatch work slot for the duration of the test.
 #[tokio::test]
 async fn cli_drain_wait_times_out_on_stuck_stream() -> anyhow::Result<()> {
     use decdn_common::config::ResolvedSecurity;

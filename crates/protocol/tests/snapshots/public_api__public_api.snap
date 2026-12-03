@@ -343,7 +343,6 @@ pub decdn_protocol::message::MessageValidationError::RateTooLarge::rate: u64
 pub decdn_protocol::message::MessageValidationError::StreamErrorWithOk
 pub decdn_protocol::message::MessageValidationError::VoucherRejectedInResponse
 pub const decdn_protocol::message::EMPTY_ROOT: [u8; 32]
-pub const decdn_protocol::message::LATENCY_PROBE_HASH: [u8; 32]
 pub const decdn_protocol::message::MAX_RATE_PER_MB: u64
 pub const decdn_protocol::message::OPERATOR_SIG_LEN: usize
 pub mod decdn_protocol::pool_account
@@ -733,7 +732,6 @@ pub const decdn_protocol::DENY_TAG_CONTEXT: &str
 pub const decdn_protocol::DISCOVERY_BLOCK_BYTES: u64
 pub const decdn_protocol::EMPTY_ROOT: [u8; 32]
 pub const decdn_protocol::ID_LEN: usize
-pub const decdn_protocol::LATENCY_PROBE_HASH: [u8; 32]
 pub const decdn_protocol::MAX_ATTESTATION_FUTURE_SKEW_US: u64
 pub const decdn_protocol::MAX_ATTESTATION_TTL_SEC: u32
 pub const decdn_protocol::MAX_BATCH_STORE_HASHES: usize

@@ -69,8 +69,8 @@ pub async fn dashboard(args: &DashboardArgs, config_path: Option<&Path>) -> anyh
         .unwrap_or_else(|| cli::common::expand_tilde(Path::new("~/.decdn/dashboard")));
     private_dir(&root)?;
     let token = load_or_create_token(&root.join("token"))?;
-    let chain = super::chain_ctx::load_optional_config(config_path)
-        .and_then(|file| super::seat::ChainTarget::from_config(&file))
+    let chain = super::chain_ctx::load_config(config_path)
+        .and_then(|loaded| super::seat::ChainTarget::from_config(&loaded.file))
         .map_err(|e| format!("no seat to show: {}", super::seat::one_line(&e)));
     let targets = Targets {
         pulls_dir: super::activity::pulls_dir(),

@@ -133,7 +133,11 @@ pub fn chain_id_matches(
 
 /// An `rpc_url` serves another chain than the configuration names. A caller
 /// tells it from a failed read with [`anyhow::Error::is`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{what}: the configured chain_id is {expected} but its rpc_url serves chain {served}; fix \
+     the chain_id or the rpc_url"
+)]
 pub struct ChainMismatch {
     /// The configured chain the `rpc_url` belongs to.
     pub what: String,
@@ -142,19 +146,6 @@ pub struct ChainMismatch {
     /// The chain id the `rpc_url` serves.
     pub served: u64,
 }
-
-impl std::fmt::Display for ChainMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: the configured chain_id is {} but its rpc_url serves chain {}; fix the \
-             chain_id or the rpc_url",
-            self.what, self.expected, self.served
-        )
-    }
-}
-
-impl std::error::Error for ChainMismatch {}
 
 /// Build a wallet-free HTTP provider for read-only calls. It lets a command
 /// read chain state before it unlocks a keystore, so a check that fails asks
