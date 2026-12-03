@@ -1204,7 +1204,8 @@ pub struct DecdnMetrics {
     pub node_pull_refused: Counter,
     /// `decdn_node_pull_refused_unattributable_total` (#1520): the subset of
     /// [`Self::node_pull_refused`] whose wire code this node cannot pin on the
-    /// upstream — `NotFound` and `Unfunded`, i.e. `RefusalVerdict::Transient`.
+    /// upstream — `NotFound` and `Unfunded`, i.e.
+    /// `decdn_client::Cause::Refused(RefusalCause::Transient)`.
     /// Those briefly suppress the `(peer, hash)` pair without touching reputation,
     /// except an open-stage `NotFound` on a node-origin leg, which is backpressure
     /// and suppresses nothing unless it outlasts the wait budget (#2178).
@@ -1248,24 +1249,23 @@ pub struct DecdnMetrics {
     /// wrong. A value that one upstream alone causes means that upstream's
     /// clock is wrong. The matching `warn!` line is throttled.
     pub node_upstream_timestamp_rejected: Counter,
-    /// `decdn_node_pull_backpressure_backoffs_total` (#2178): a ranged run's
+    /// `decdn_node_pull_backpressure_backoffs_total` (#2178): a pull lane's
     /// upstream refused the stream open for backpressure (`NotFound` or a
-    /// transport rate-limit), no other candidate covered the
-    /// still-missing gap, and the assembly waited to ask the same upstream again
-    /// instead of dropping it. The common cause is a load shed at the upstream:
-    /// the refusal clears as its load drains.
+    /// transport rate-limit), and the pull held the upstream off for one
+    /// backoff wait to ask it again instead of dropping it. The common cause is
+    /// a load shed at the upstream: the refusal clears as its load drains.
     ///
-    /// Each tick is one completed wait, and each wait follows one refusal already
-    /// counted in `node_pull_refused_unattributable` or
-    /// `node_upstream_rate_limited`. A sustained rate most often means an
-    /// upstream too loaded for the concurrency this node's clients drive
-    /// through it.
+    /// Each tick is one wait, and each follows one refusal already counted
+    /// in `node_pull_refused_unattributable` or `node_upstream_rate_limited`. A
+    /// sustained rate most often means an upstream too loaded for the
+    /// concurrency this node's clients drive through it.
     pub node_pull_backpressure_backoffs: Counter,
-    /// `decdn_node_pull_backpressure_exhausted_total` (#2178): the only holder of
-    /// a still-missing range kept refusing for backpressure through the whole
-    /// wait budget, so the assembly ended short and every serve stream attached
-    /// to it was truncated. The holder is then suppressed for the hash for the
-    /// short refusal TTL, and a `warn!` names it.
+    /// `decdn_node_pull_backpressure_exhausted_total` (#2178): a pull's holder
+    /// kept refusing for backpressure through the whole wait budget, so the
+    /// pull dropped it. When no other holder covers its range, the pull ends
+    /// short and every serve stream attached to it is truncated. The holder is
+    /// suppressed for the hash for the short refusal TTL, and a `warn!` names
+    /// it.
     ///
     /// Zero is the expected value. A non-zero rate means a refusal that waiting
     /// does not clear: a holder whose overload never drains, or one of the
@@ -3163,13 +3163,12 @@ recorders! {
     /// `APP_ERR_TIMESTAMP_SKEW`. Never scored — see the counter's docs.
     node_upstream_timestamp_rejected => node_upstream_timestamp_rejected.inc();
 
-    /// A ranged run completed one wait on an upstream's backpressure refusal
-    /// instead of dropping the sole covering source (#2178) — see the counter's
-    /// docs.
+    /// A pull held an upstream off for one wait on its backpressure refusal
+    /// instead of dropping it (#2178) — see the counter's docs.
     node_pull_backpressure_backoffs => node_pull_backpressure_backoffs.inc();
 
-    /// The sole covering source outlasted the backpressure wait budget and the
-    /// assembly ended short (#2178) — see the counter's docs.
+    /// A pull's holder outlasted the backpressure wait budget and the pull
+    /// dropped it (#2178) — see the counter's docs.
     node_pull_backpressure_exhausted => node_pull_backpressure_exhausted.inc();
 
     /// A clean upstream leg moved neither frontier and the run dropped its source

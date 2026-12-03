@@ -12181,8 +12181,9 @@ fn spawn_lying_server(
 /// exactly the promised wire, so the extra frame surfaces at `finish` as
 /// `ChunkData` after the promised total; a frame that lands mid-stream trips the
 /// `cumulative > expected_wire` overrun guard instead. Either way the fetch
-/// bails before the extra bytes can drive an OOM or an overpay, and the node's
-/// `is_bao_corruption` classifies both messages as the same over-delivery.
+/// bails before the extra bytes can drive an OOM or an overpay. Both surface
+/// as the typed `OverDelivered`, which `decdn_client::verdict` judges
+/// `Cause::Corruption`.
 #[tokio::test(flavor = "multi_thread")]
 async fn client_rejects_a_server_that_oversends_past_the_promised_length() -> anyhow::Result<()> {
     // Under one interval, so the honest wire is a single closing-voucher span and

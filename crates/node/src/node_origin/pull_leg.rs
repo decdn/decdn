@@ -1,88 +1,63 @@
-//! The gap-driven, range-minimized **pull leg** of the node serve-miss (ADR 037).
+//! The **pull leg** of the node serve-miss (ADR 037): its discovery and
+//! handshake, and the own-origin twin of its pull.
 //!
-//! This module drives the shared
-//! [`decdn_client::drive`] loop over a node sink, so a serve-miss pulls and
-//! pays UPSTREAM for only the ranges the cache is missing — held ranges are read
-//! locally, never re-pulled or re-paid. It is the buyer half of the two concurrent
-//! legs the orchestration (`serve_via_window_pull_through`) runs on the one serve
-//! task; the seller half is [`super::super::handlers::client`]'s `serve_leg`.
-//!
-//! # Two entry points
+//! The pull leg is the buyer half of the two concurrent legs the orchestration
+//! (`serve_via_window_pull_through`) runs on the one serve task; the seller half
+//! is [`super::super::handlers::client`]'s `serve_leg`.
 //!
 //! - [`NodeOrigin::open_pull_leg`] — discovery by voucher-less opens + rank + a
 //!   header handshake. Returns the ranked [`PullLegTarget`] (the upstream
 //!   `total_bytes` plus the ranked candidates, each with the range-keyed coverage
 //!   its open answered), so the orchestration can sign its `StreamResponse` before
-//!   either leg streams a byte. Discovery happens ONCE here; the pull leg does not
-//!   re-discover. Any holder — partial or whole — proves the same `total_bytes`,
-//!   so the handshake walks candidates until one answers. Each discovery open asks
-//!   for the pull leg's own first leg, so the first run's holder's open is that
-//!   leg, and the target carries it for the first run to adopt (#2063).
-//! - [`run_pull_leg`] — assembles the blob across the partial holders via the
-//!   ranged-drive loop (#1506): it plans the missing range into runs by coverage
-//!   ([`decdn_client::plan_covered_runs`]) and drives them in offset order,
-//!   opening ONE payment lane ([`CacheStore`] sink, [`PeerSource`],
-//!   [`CreditPacer`], [`super::funder::NodeFunder`]) per run and re-planning a non-terminal run
-//!   fault onto the survivors. It scores each provider as its run ends and records
-//!   the assembly's terminal outcome via the shared
-//!   [`decdn_cache::FillSession::mark_ended`]. A per-lane [`SettleOnDrop`] guard
-//!   persists that lane's buyer watermark (#852) on EVERY exit — including a
-//!   mid-drive cancellation when the serve leg finishes first and drops this future
-//!   (client disconnect / shutdown).
-//!
-//! # Reputation, watermark
-//!
-//! The pull leg handles two concerns explicitly around the `drive`: the
-//! [`SettleOnDrop`] guard for #852, and a post-drive `record_outcome` scoring
-//! the discovered provider on the clean path.
+//!   either leg streams a byte. Any holder — partial or whole — proves the same
+//!   `total_bytes`, so the handshake walks candidates until one answers. Each
+//!   discovery open asks for the pull leg's own first leg, so the first holder's
+//!   open is that leg, and the target carries it for the pull to adopt (#2063).
+//!   The pull itself ([`super::miss_pull::run_pull_leg`]) runs on the client's
+//!   acquire loop.
+//! - [`run_local_pull_leg`] — the pull from this node's own origin, a single
+//!   [`decdn_client::drive`] over an unpaid [`BackendSource`].
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use bao_tree::ChunkRanges;
-use decdn_bao_range::RangedStore;
 use decdn_bao_range::{AlignedRange, CHUNK_GROUP_BYTES, align_range};
 use decdn_cache::{CacheEngine, CacheError, DownstreamWatch, FillError, FillSession, Hash};
 use decdn_client::sink::PullReader;
 use decdn_client::source::BlobSource as _;
 use decdn_client::{
-    CoveredRun, CreditPacer, DownstreamFrontier, Fault, HashMismatch as ClientPullHashMismatch,
-    LegNoProgress, PacingWait, PeerSource, PoolLedger, PrimedSource, RecoveryGate, SharedPool,
-    UpstreamPullHeader, WaitReason, classify, drive, first_leg,
+    Cause, CreditPacer, DownstreamFrontier, LegNoProgress, PacingWait, PeerSource, PoolLedger,
+    PrimedSource, UpstreamPullHeader, WaitReason, drive,
 };
 
-use decdn_reputation::Outcome;
 use iroh::{EndpointAddr, PublicKey};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, debug, warn};
+#[cfg(any(test, feature = "test-support"))]
+use tracing::Instrument as _;
+use tracing::{debug, warn};
 
 use super::CacheStore;
 use super::backend_source::BackendSource;
-use super::funder::{SETTLE_POLL_STEP, settle_window};
-use super::ranged_pull::{AssembleOutcome, RecoveryEnd, RunOutcome, RunSink, assemble};
-use super::timed_source::{TimedReader, TimedSource, timed_open};
+#[cfg(any(test, feature = "test-support"))]
+use super::miss_pull::run_pull_leg;
+use super::timed_source::{TimedReader, timed_open};
 use super::{
     Discovery, EconGate, HeldOpen, NodeOrigin, NodeOriginDeps, OpenSpec, OpenStreams, OpenTally,
-    PullMiss, PullOutcome, PullVerdict, SettleOnDrop, bind_upstream_ctx, cached_candidates,
-    classify_pool_open_arm, classify_pull_failure, count_u16, coverage_spans, discover,
-    discovery_ctx, economic_ceiling, heat_of, lane_ledger, mb_of, open_and_rank,
-    record_backpressure_exhausted, record_backpressure_refusal, record_outcome,
-    record_pool_open_failure,
+    PullMiss, PullOutcome, bind_upstream_ctx, cached_candidates, classify_pool_open_arm,
+    classify_pull_failure, count_u16, coverage_spans, discover, discovery_ctx, economic_ceiling,
+    heat_of, lane_ledger, open_and_rank, record_backpressure_refusal, record_pool_open_failure,
 };
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::NodeId as DhtNodeId;
 use crate::handlers::client::PROOF_WAIT_CEILING;
 use crate::runtime::QUIC_MAX_IDLE_TIMEOUT;
 use crate::selection::{Candidate, MAX_PROVIDER_ATTEMPTS, POOL_OPEN_CALLER_BUDGET};
-use decdn_client::{PoolContext, PullDeadlines};
-
-/// Bytes per [`bao_tree::ChunkNum`] — a 1 KiB bao chunk. A chunk-range's byte span
-/// is its boundaries scaled by this (twin of the driver's private constant).
-const CHUNK_BYTES: u64 = 1024;
+use decdn_client::PoolContext;
 
 /// What a header handshake learns: the proven size, its proof, and the pull it
 /// opened for the first leg, if it kept one.
@@ -94,10 +69,10 @@ type Handshake = (
 
 /// A discovered, ranked pull plan for one serve-miss: the `total_bytes` the caller
 /// needs to sign its `StreamResponse`, plus the RANKED candidate list (each
-/// carrying the range-keyed `coverage` its open answered, #1506) the ranged-drive
-/// loop assembles the blob from. Discovery + rank happen ONCE, here, and the
-/// result is handed to [`run_pull_leg`], which opens a lane per planned run — a
-/// blob spread across partial holders is pulled from each in turn.
+/// carrying the range-keyed `coverage` its open answered, #1506) the pull
+/// assembles the blob from. Discovery + rank happen here, and the result is
+/// handed to [`super::miss_pull::run_pull_leg`], which pulls each holder's covered blocks on a
+/// lane of its own.
 pub(crate) struct PullLegTarget {
     /// The content length, from the header handshake against the first openable
     /// candidate and proven by [`Self::size_proof`]. Only the true size proves,
@@ -110,12 +85,11 @@ pub(crate) struct PullLegTarget {
     /// The served client's namespace, threaded onto every lane (ADR 005), big-endian.
     namespace_id: [u8; 32],
     /// The node the serve answers. It is never a candidate, in the first walk
-    /// or in the assembly's rediscovery round.
+    /// or in the miss pull's rediscovery round.
     requester: [u8; 32],
     /// The ranked candidates (best-first), each with its open-confirmed
-    /// `coverage`. The loop plans the missing range across these
-    /// ([`decdn_client::plan_covered_runs`]) and opens one payment lane per
-    /// run.
+    /// `coverage`. The pull plans the missing range across these and opens
+    /// one payment lane per holder.
     candidates: Vec<Candidate>,
     /// The handshake's pull, opened at the first leg the pull leg is expected to
     /// open, for that leg to adopt (#2063). `None` when the handshake kept no
@@ -129,12 +103,34 @@ impl PullLegTarget {
         self.candidates.len()
     }
 
-    /// The part of `gap` no candidate covers ([`super::ranged_pull::uncovered`]),
+    /// The part of `gap` no candidate covers ([`super::miss_pull::uncovered`]),
     /// judged against the handshake's proven `total_bytes`.
     pub(crate) fn uncovered(&self, gap: &ChunkRanges) -> ChunkRanges {
         let coverages: Vec<decdn_protocol::Coverage> =
             self.candidates.iter().map(|c| c.coverage.clone()).collect();
-        super::ranged_pull::uncovered(gap, self.total_bytes, &coverages)
+        super::miss_pull::uncovered(gap, self.total_bytes, &coverages)
+    }
+
+    /// The target's parts for the pull, and the handshake's primed pull.
+    pub(super) fn into_parts(self) -> (PullLegParts, Option<PrimedHandshake>) {
+        let Self {
+            total_bytes,
+            size_proof,
+            namespace_id,
+            requester,
+            candidates,
+            primed,
+        } = self;
+        (
+            PullLegParts {
+                total_bytes,
+                size_proof,
+                namespace_id,
+                requester,
+                candidates,
+            },
+            primed,
+        )
     }
 
     /// Keep the handshake's primed pull only when this serve drives the pull it
@@ -149,6 +145,20 @@ impl PullLegTarget {
             debug!("node-origin: the serve does not own the primed pull's range; closing it");
         }
     }
+}
+
+/// A [`PullLegTarget`] without its primed pull: what the pull needs from it.
+pub(super) struct PullLegParts {
+    /// The proven content length.
+    pub(super) total_bytes: u64,
+    /// Its proof.
+    pub(super) size_proof: Option<decdn_protocol::SizeProof>,
+    /// The served client's namespace, big-endian.
+    pub(super) namespace_id: [u8; 32],
+    /// The node the serve answers, never a holder.
+    pub(super) requester: [u8; 32],
+    /// The ranked candidates, best first.
+    pub(super) candidates: Vec<Candidate>,
 }
 
 /// What the pull leg is expected to open first, known before the upstream
@@ -270,48 +280,24 @@ impl PrimeLeg {
         (start, len)
     }
 
-    /// The index into `coverages` of the source the pull leg's first run uses,
-    /// planned as [`super::ranged_pull::assemble`] plans its first round over
-    /// the ranked candidates' `coverages` of a `total_bytes` blob, or `None`
-    /// when no candidate covers the pull's first block. It assumes the node
-    /// holds none of the range, as [`Self::predicted_leg`] does.
-    fn first_run_source(
-        &self,
-        total_bytes: u64,
-        coverages: &[decdn_protocol::Coverage],
-    ) -> Option<usize> {
-        let end = if self.len == 0 {
-            total_bytes
-        } else {
-            self.offset.saturating_add(self.len).min(total_bytes)
-        };
-        if self.offset >= end {
-            return None;
-        }
-        let gap = whole_range_chunks(self.offset, end - self.offset);
-        let rank: Vec<usize> = (0..coverages.len()).collect();
-        let (runs, _) = super::ranged_pull::plan_over(&gap, total_bytes, coverages, &rank);
-        let run = runs.first()?;
-        let block_bytes = decdn_protocol::discovery_block_bytes();
-        (run.offset / block_bytes == self.offset / block_bytes).then_some(run.source_ix)
+    /// The index into `coverages` of the best-ranked candidate that covers the
+    /// pull's first block, or `None` when none does. The pull starts that
+    /// holder first, so its first leg is the pull's own first leg.
+    fn first_run_source(&self, coverages: &[decdn_protocol::Coverage]) -> Option<usize> {
+        let block = u32::try_from(self.offset / decdn_protocol::discovery_block_bytes()).ok()?;
+        coverages.iter().position(|coverage| coverage.covers(block))
     }
 }
 
 /// The order the header handshake visits the ranked candidates, as indices
-/// into them: with a `prime` and a blob size, the candidate the pull leg's
-/// first run uses ([`PrimeLeg::first_run_source`]) comes first, so the
-/// handshake's primed pull is the one that run adopts; the rest follow in rank
-/// order. Without a prime, a size, or a candidate covering the prime's first
-/// block, the order is the rank order.
-fn handshake_order(
-    coverages: &[decdn_protocol::Coverage],
-    total_bytes: Option<u64>,
-    prime: Option<PrimeLeg>,
-) -> Vec<usize> {
+/// into them: with a `prime`, the candidate the pull starts first
+/// ([`PrimeLeg::first_run_source`]) comes first, so the handshake's primed pull
+/// is the one its first leg adopts; the rest follow in rank order. Without a
+/// prime, or a candidate covering the prime's first block, the order is the
+/// rank order.
+fn handshake_order(coverages: &[decdn_protocol::Coverage], prime: Option<PrimeLeg>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..coverages.len()).collect();
-    let first = prime
-        .zip(total_bytes)
-        .and_then(|(prime, total)| prime.first_run_source(total, coverages));
+    let first = prime.and_then(|prime| prime.first_run_source(coverages));
     if let Some(first) = first {
         order.retain(|&ix| ix != first);
         order.insert(0, first);
@@ -338,8 +324,8 @@ fn covered_handshake_range(
     }
 }
 
-/// Which run may adopt a primed pull, apart from the pull itself: the facts a
-/// run checks before it hands the pull to its drive.
+/// The lane a primed pull is paid through, apart from the pull itself: the
+/// facts the pull checks before it parks the pull on that holder's lane.
 #[derive(Debug, Clone)]
 struct PrimeKey {
     /// The index, in the ranked candidates, of the source the pull is open to.
@@ -348,43 +334,31 @@ struct PrimeKey {
     pool_id: B256,
     /// The lane ledger the pull pays through.
     ledger: Arc<PoolLedger>,
-    /// The range the pull covers.
+    /// The predicted first leg the pull serves ([`PrimeLeg::predicted_leg`]).
     range: AlignedRange,
     /// When the pull opened. [`PrimedSource`] measures the pull's age from it.
     opened_at: tokio::time::Instant,
 }
 
 impl PrimeKey {
-    /// Whether a run may adopt the pull: it runs on the same source, pays the
-    /// same pool through the same lane ledger, and opens exactly `range` first
-    /// (`first_leg`). A pull on another lane would be paid against a watermark
-    /// the run's drive does not read, so it would pay twice. The pull's age is
-    /// [`PrimedSource`]'s to check, from `opened_at`.
-    fn answers(
-        &self,
-        source_ix: usize,
-        pool_id: B256,
-        ledger: &Arc<PoolLedger>,
-        first_leg: Option<&AlignedRange>,
-    ) -> bool {
-        self.candidate_ix == source_ix
-            && self.pool_id == pool_id
-            && Arc::ptr_eq(&self.ledger, ledger)
-            && first_leg == Some(&self.range)
+    /// Whether the pull pays from `pool_id` through `ledger`. A pull parked on
+    /// another lane would be paid against a watermark that lane does not read,
+    /// so it would pay twice.
+    fn paid_through(&self, pool_id: B256, ledger: &Arc<PoolLedger>) -> bool {
+        self.pool_id == pool_id && Arc::ptr_eq(&self.ledger, ledger)
     }
 }
 
-/// The handshake's live pull of the pull leg's predicted first leg, parked for
-/// the first run to adopt: the candidate's discovery stream, adopted on its
-/// lane, or the handshake's own open.
+/// The handshake's live pull of the pull leg's predicted first leg, parked on
+/// its holder's lane for the first leg to adopt: the candidate's discovery
+/// stream, adopted on its lane, or the handshake's own open.
 pub(crate) struct PrimedHandshake {
-    /// What a run checks before it adopts the pull.
+    /// The lane the pull is paid through.
     key: PrimeKey,
     /// The pull leg the pull was cut for.
     prime: PrimeLeg,
-    /// The range the live pull serves: the first leg (`key.range`), or a
-    /// longer range from the same start, which the adopting open narrows to the
-    /// leg.
+    /// The range the live pull serves: the predicted first leg, or a longer
+    /// range from the same start, which the adopting open narrows to the leg.
     pull_range: AlignedRange,
     /// The pull's signed response header.
     header: UpstreamPullHeader,
@@ -392,12 +366,73 @@ pub(crate) struct PrimedHandshake {
     reader: TimedReader<PullReader>,
 }
 
+impl PrimedHandshake {
+    /// The index, in the ranked candidates, of the holder the pull is open to.
+    pub(super) const fn candidate_ix(&self) -> usize {
+        self.key.candidate_ix
+    }
+
+    /// Whether the pull pays from `pool_id` through `ledger`
+    /// ([`PrimeKey::paid_through`]).
+    pub(super) fn paid_through(&self, pool_id: B256, ledger: &Arc<PoolLedger>) -> bool {
+        self.key.paid_through(pool_id, ledger)
+    }
+
+    /// Whether the pull's first leg over `ranges` of `store` is the leg the
+    /// handshake predicted, for a blob of `total_bytes` under the cap on held
+    /// bytes `max_blob_size_bytes`. The prediction assumes the store holds none
+    /// of the range; a store that holds part of it cuts another first leg, and
+    /// the pull is then closed rather than adopted.
+    pub(super) async fn opens_first(
+        &self,
+        store: &CacheStore,
+        ranges: &[(u64, u64)],
+        total_bytes: u64,
+        max_blob_size_bytes: u64,
+    ) -> bool {
+        let start = self.prime.offset - self.prime.offset % CHUNK_GROUP_BYTES;
+        match decdn_client::first_leg(
+            store,
+            ranges,
+            PrimeLeg::first_draw(start, total_bytes),
+            max_blob_size_bytes,
+        )
+        .await
+        {
+            Ok(leg) => leg.as_ref() == Some(&self.key.range),
+            Err(err) => {
+                warn!(
+                    error = %format!("{err:#}"),
+                    "node-origin: the store read to match the primed handshake leg failed; \
+                     closing it"
+                );
+                false
+            }
+        }
+    }
+
+    /// Park the pull on `source` for the first open of its range of `hash`
+    /// ([`PrimedSource::prime`]); an open of any other range closes it.
+    pub(super) fn park_on<S>(self, source: &PrimedSource<S>, hash: [u8; 32])
+    where
+        S: decdn_client::BlobSource<Reader = TimedReader<PullReader>>,
+    {
+        source.prime(
+            hash,
+            self.pull_range,
+            self.header,
+            self.reader,
+            self.key.opened_at,
+        );
+    }
+}
+
 /// The injected wait for [`CreditPacer`]'s `Wait` and `WaitForMinDraw`: resolve once the serve leg's paid
 /// frontier moves past, or the nearest serve demand differs from, what the decision read
 /// ([`DownstreamWatch::past`], which owns the #1673 arm-then-recheck). Also the
 /// reader `drive` paces against, so the decision and the wait always read the same
 /// frontiers.
-struct DownstreamWait {
+pub(super) struct DownstreamWait {
     /// The blob the pull fills, for the long-pause warning.
     hash: Hash,
     /// The session's downstream frontiers.
@@ -408,6 +443,9 @@ struct DownstreamWait {
     /// each pause for the minimum draw. Records each pause's length in
     /// `node_pull_through_wait_seconds`, a cancelled pause included.
     metrics: Arc<crate::metrics::Metrics>,
+    /// The pull's no-progress clock, held for each pause: a pull that waits on
+    /// its downstream payer waits on no source.
+    clock: Option<Arc<decdn_client::ProgressClock>>,
 }
 
 /// How long one window-paced pause runs before [`DownstreamWait`] logs a warning.
@@ -437,7 +475,7 @@ const _: () = assert!(
 
 impl DownstreamWait {
     /// A wait over `session`'s downstream frontiers, for a pull of `hash`.
-    fn for_session(
+    pub(super) fn for_session(
         session: &FillSession,
         hash: Hash,
         metrics: Arc<crate::metrics::Metrics>,
@@ -446,11 +484,19 @@ impl DownstreamWait {
             hash,
             watch: session.downstream_watch(),
             metrics,
+            clock: None,
         }
     }
 
+    /// The same wait, holding `clock` for each pause.
+    #[must_use]
+    pub(super) fn holding(mut self, clock: Arc<decdn_client::ProgressClock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// The live downstream frontiers, as the pacer reads them.
-    fn frontier(&self) -> DownstreamFrontier {
+    pub(super) fn frontier(&self) -> DownstreamFrontier {
         DownstreamFrontier {
             served_paid: self.watch.served_paid(),
             serve_demand: self.watch.serve_demand(),
@@ -476,6 +522,7 @@ impl PacingWait for DownstreamWait {
                 started: tokio::time::Instant::now(),
                 metrics: &self.metrics,
             };
+            let _hold = self.clock.as_deref().map(decdn_client::ProgressClock::hold);
             let mut past =
                 std::pin::pin!(self.watch.past(observed.served_paid, observed.serve_demand));
             if tokio::time::timeout(PULL_WAIT_WARN_AFTER, &mut past)
@@ -525,71 +572,10 @@ fn is_internal_fault(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Total content bytes a chunk-unit [`ChunkRanges`] covers, clamped to `total`.
-///
-/// A boundary with no matching close is an OPEN-ENDED run `[a, ∞)`: a fully-present
-/// blob observes as `ChunkRanges{0..}` (a single unpaired boundary). Pairing `(a, b)`
-/// alone would drop that final run and undercount a complete blob to 0, skewing
-/// provider scoring. Clamp the open end to `total`.
-fn content_len(ranges: &ChunkRanges, total: u64) -> u64 {
-    let boundaries = ranges.boundaries();
-    let mut it = boundaries.iter();
-    let mut sum = 0u64;
-    while let Some(a) = it.next() {
-        let start = a.0.saturating_mul(CHUNK_BYTES).min(total);
-        let end = match it.next() {
-            Some(b) => b.0.saturating_mul(CHUNK_BYTES).min(total),
-            None => total,
-        };
-        sum = sum.saturating_add(end.saturating_sub(start));
-    }
-    sum
-}
-
-/// Whether `err` (or anything in its chain) is a paid-but-corrupt UPSTREAM
-/// delivery — one that must be scored `Corruption` against the provider and
-/// metered `upstream_verify_failed`, as distinct from a transport/refusal fault or
-/// a buyer-side (local) fault. Honest providers never trip any arm here.
-///
-/// Three shapes reach the decoupled serve-miss pull leg, all provider corruption:
-///
-/// - [`CacheError::VerifyFailed`] / [`CacheError::HashMismatch`] — the node's cache
-///   decoder ([`CacheStore`] → `admit_bao_stream`) rejected a chunk group or
-///   the whole-blob root. This is how a wire-complete lie surfaces.
-/// - [`decdn_client::HashMismatch`] — the `decdn-client` decoder's typed
-///   content-addressing sentinel, matched defensively for the paths that surface it
-///   directly (it is also what [`super::pull_verdict`] downcasts to).
-/// - The `decdn-client` streaming OVER-DELIVERY guards — the upstream sent more wire
-///   than the signed `total_bytes` promised ("… more than the … promised", "… after
-///   the promised total"). An honest upstream sends exactly the promised wire then
-///   `StreamEnd`, so over-delivery is unambiguous provider misbehaviour; a corrupt
-///   upstream desyncs the wire/plaintext accounting and trips it. These are bare
-///   `anyhow` strings (no typed sentinel to downcast), so they are matched by their
-///   stable text.
-///
-/// A SHORT/truncated stream ("… of … promised wire bytes before `StreamEnd`") is the
-/// deliberate NON-match: a stream that ends early is a transport fault, not
-/// corruption, and stays out of this predicate.
-fn is_bao_corruption(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        if cause.downcast_ref::<CacheError>().is_some_and(|e| {
-            matches!(
-                e,
-                CacheError::VerifyFailed { .. } | CacheError::HashMismatch { .. }
-            )
-        }) || cause.downcast_ref::<ClientPullHashMismatch>().is_some()
-        {
-            return true;
-        }
-        let msg = cause.to_string();
-        msg.contains("more than the") || msg.contains("after the promised total")
-    })
-}
-
 /// The candidate-cache candidates for `target`, when their coverage spans the
 /// blob.
 ///
-/// A cached list that cannot span the blob is no hit for the ranged assembly: a
+/// A cached list that cannot span the blob is no hit for the miss pull: a
 /// partial holder can win the handshake, and the blocks no cached holder covers
 /// would then stay unfilled (#2195). The caller's cold path re-runs discovery, and
 /// its open round adds the directory's origins when the discovered holders do not
@@ -735,7 +721,7 @@ impl NodeOrigin {
     /// Run the live pull leg for the whole blob `hash` into this node's cache,
     /// as a serve miss runs it, with the downstream frontier already paid to
     /// the blob's end. Test-only: it drives the open, the ranked candidate walk,
-    /// the paid assembly and its funding recovery with no downstream client.
+    /// the paid miss pull and its funding recovery with no downstream client.
     /// Dropping the returned future cancels the pull, as a finished serve does.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn pull_for_test(&self, hash: Hash) -> TestPull {
@@ -792,7 +778,7 @@ impl NodeOrigin {
 impl NodeOrigin {
     /// Discover, rank, and open a lane to the best available provider for
     /// `hash`, returning the bound [`PullLegTarget`] (with the upstream `total_bytes`)
-    /// the orchestration hands to [`run_pull_leg`].
+    /// the orchestration hands to [`super::miss_pull::run_pull_leg`].
     ///
     /// Discovery opens a voucher-less `cdn/client/v1` stream on each candidate
     /// that asks for the pull leg's own first span ([`PrimeLeg::open_span`]) and
@@ -934,7 +920,7 @@ impl NodeOrigin {
                 });
             }
         };
-        // The ranged-drive assembly (#1506) plans over the coverage UNION of these
+        // The pull (#1506) plans over the coverage UNION of these
         // candidates, so the open round must gather holders until their union spans
         // the blob — not stop at a fixed count that could miss the holders of the
         // still-uncovered blocks — and adds the origin-directory candidates when the
@@ -1025,11 +1011,7 @@ impl NodeOrigin {
         let mut last_fault = None;
         let coverages: Vec<decdn_protocol::Coverage> =
             ranked.iter().map(|c| c.coverage.clone()).collect();
-        // The size the order plans over is the first proven size; each
-        // candidate's own proven size cuts its primed leg in
-        // `handshake_total_bytes`.
-        let total_hint = ranked.iter().find_map(|c| c.total_bytes_hint);
-        let visits = handshake_order(&coverages, total_hint, prime)
+        let visits = handshake_order(&coverages, prime)
             .into_iter()
             .filter_map(|ix| ranked.get(ix).map(|candidate| (ix, candidate)));
         for (candidate_ix, candidate) in visits.take(budget) {
@@ -1061,7 +1043,7 @@ impl NodeOrigin {
             }
         }
         // The handshake pays nothing, so it runs no funding recovery step; the
-        // assembly that follows runs its own ([`assemble`]).
+        // miss pull that follows runs its own (`miss_pull::run_pull_leg`).
         PullOutcome {
             payload: Err(miss),
             attempts,
@@ -1151,7 +1133,7 @@ impl NodeOrigin {
         // is one of them — it is a signing operation, so a remote or hardware
         // signer can refuse it.
         let local_miss = |err: &anyhow::Error| {
-            HandshakeFault::for_verdict(classify_pull_failure(
+            HandshakeFault::for_cause(handshake_cause(
                 deps,
                 pk,
                 provider_addr,
@@ -1261,12 +1243,12 @@ impl NodeOrigin {
                 }
                 // The lane refused the stream before paying (a quote above its
                 // ceiling, a stream past the cap): the handshake's own outcome.
-                Err(err) => Err(HandshakeFault::for_verdict(handshake_verdict(
+                Err(err) => Err(HandshakeFault::for_cause(handshake_cause(
                     deps,
                     pk,
                     provider_addr,
                     hash_bytes,
-                    ctx.pool_id,
+                    Some(ctx.pool_id),
                     &err,
                 ))),
             };
@@ -1316,9 +1298,15 @@ impl NodeOrigin {
                 // whole-blob open's would be.
                 Err(err) => {
                     drop(stream_guard);
-                    let verdict =
-                        handshake_verdict(deps, pk, provider_addr, hash_bytes, ctx.pool_id, &err);
-                    return Err(HandshakeFault::for_verdict(verdict));
+                    let cause = handshake_cause(
+                        deps,
+                        pk,
+                        provider_addr,
+                        hash_bytes,
+                        Some(ctx.pool_id),
+                        &err,
+                    );
+                    return Err(HandshakeFault::for_cause(cause));
                 }
             }
         }
@@ -1339,9 +1327,9 @@ impl NodeOrigin {
             Ok(pair) => pair,
             Err(err) => {
                 drop(stream_guard);
-                let verdict =
-                    handshake_verdict(deps, pk, provider_addr, hash_bytes, ctx.pool_id, &err);
-                return Err(HandshakeFault::for_verdict(verdict));
+                let cause =
+                    handshake_cause(deps, pk, provider_addr, hash_bytes, Some(ctx.pool_id), &err);
+                return Err(HandshakeFault::for_cause(cause));
             }
         };
         let total_bytes = header.total_bytes;
@@ -1395,858 +1383,33 @@ impl HandshakeFault {
         }
     }
 
-    /// The fault a classified verdict is.
-    const fn for_verdict(verdict: PullVerdict) -> Self {
+    /// The fault a classified cause is.
+    const fn for_cause(cause: Cause) -> Self {
         Self {
-            miss: PullMiss::for_verdict(verdict),
-            why: verdict.as_str(),
+            miss: PullMiss::for_cause(cause),
+            why: cause.as_str(),
         }
     }
 }
 
-/// The verdict for a failed first-leg or header handshake. A backpressure
+/// The cause of a failed first-leg or header handshake. A backpressure
 /// refusal is metered without the `(peer, hash)` suppression (#2178): the
 /// handshake is a real admission at the seller, so this node's other pulls on
 /// the hash can fill the seller's per-signer cap and refuse it, and suppressing
 /// the peer would take it out of those pulls' candidate walks while the cap
 /// clears. Every other failure is classified as usual.
-fn handshake_verdict(
+fn handshake_cause(
     deps: &NodeOriginDeps,
     pk: PublicKey,
     provider_addr: Address,
     hash_bytes: [u8; 32],
-    pool_id: B256,
+    pool_id: Option<B256>,
     err: &anyhow::Error,
-) -> PullVerdict {
-    record_backpressure_refusal(deps, provider_addr, err).unwrap_or_else(|| {
-        classify_pull_failure(deps, pk, provider_addr, hash_bytes, Some(pool_id), err)
+) -> Cause {
+    let cause = decdn_client::verdict(err).cause;
+    record_backpressure_refusal(deps, provider_addr, err, cause).unwrap_or_else(|| {
+        classify_pull_failure(deps, pk, provider_addr, hash_bytes, pool_id, err, cause)
     })
-}
-
-/// Assemble `[offset, offset + len)` of `hash` into `engine`'s cache across the
-/// ranked partial holders in `target` via the ranged-drive loop (#1506, ADR 039),
-/// paying only for the missing ranges and pacing each lane with a
-/// [`CreditPacer`]: the pull draws only what the downstream stream has paid for
-/// (ADR 003 § Credit Window, ADR 037), so it never runs further ahead of the
-/// serve leg's credit frontier than [`decdn_client::PULL_AHEAD_BYTES`], and it
-/// draws nothing while the stream holds no credit.
-///
-/// # Ranged assembly across partial holders
-///
-/// A blob can live spread across nodes — one holds discovery block 0, another
-/// block 1. The loop derives the still-missing gap from the shared
-/// [`CacheStore`], plans it into contiguous runs by each candidate's
-/// open-fresh coverage ([`decdn_client::plan_covered_runs`], concentrate +
-/// sticky), and drives the runs in offset order. Each run opens ONE buyer lane to
-/// its source — one `(signer, provider)` payment lane — and runs are SEQUENTIAL,
-/// so two lanes never pay at once. The [`CacheStore`], [`CreditPacer`], the
-/// downstream frontier reader and wait ([`DownstreamWait`]) are SHARED across
-/// every run, so the demand window is continuous: it is keyed on the downstream
-/// paid frontier, not on the run, and a later run's lane still `Wait`s on the same
-/// frontier the earlier one did.
-///
-/// A run whose `drive` returns a fault that does not end the assembly
-/// ([`ends_the_assembly`]) drops that source and re-plans the still-missing
-/// remainder against the survivors — the loop-level reassign-only tail. The
-/// store keeps the verified bytes, so the replacement lane resumes at the gap
-/// and re-pays nothing (#1682). A fatal fault (an over-cap blob, a fault of
-/// this node's own store) ends the whole assembly. A funding refusal drops
-/// only its source, and the assembly's funding recovery step decides once no
-/// other holder serves. The assembly also ends `Unavailable`
-/// when every covering candidate faulted, when a round made no progress, when the
-/// reassign budget ran out, or when no surviving candidate covers a still-missing
-/// range ([`super::ranged_pull::UnavailableCause`]). The serve leg refuses before
-/// `ok: true` when the candidates cannot cover the missing range at all, so these
-/// are faults that arise after the commit. This function
-/// runs on the pull thread the serve leg spawns AFTER it has already signed and sent
-/// `ok: true`, so none of these failure outcomes reaches the client as a signed
-/// `NotFound` — they surface as a truncated stream (`session.mark_ended(Err(..))`
-/// stops the fill and the serve encoder ends short).
-///
-/// Records each provider's terminal outcome to reputation as its run ends, and the
-/// whole assembly's terminal outcome via the shared [`FillSession::mark_ended`]. A
-/// per-lane [`SettleOnDrop`] guard persists that lane's buyer watermark (#852) on
-/// EVERY exit — clean run, terminal drive error, or a cooperative `cancel` (the
-/// serve leg finished, so the client no longer waits: stop the upstream spend,
-/// #1610).
-///
-/// # Off the accept task, on its own runtime
-///
-/// This is a FREE function, not a `NodeOrigin` method: `drive`'s future is
-/// non-`Send` (its [`decdn_client::IngestStore`] fill is deliberately
-/// non-`Send`), which the iroh `ProtocolHandler::accept` bound forbids on
-/// the serve task. So the orchestration spawns a dedicated OS thread with its OWN
-/// current-thread tokio runtime and `block_on`s this. All inputs are therefore
-/// OWNED + `'static` (no borrow crosses the thread): `deps_lock` is a clone of
-/// [`NodeOrigin::deps_arc`], read via `get()` HERE so `&deps.endpoint` /
-/// `&deps.stream_domain` are borrowed only within this runtime's scope. The shared
-/// coordination state (the shared [`FillSession`]'s [`DownstreamWatch`]) crosses
-/// runtimes safely — atomics and `Notify` wakers are runtime-agnostic — and the
-/// [`CacheEngine`] store actor is reached through its own channel. Upstream
-/// connections are the exception: a connection's QUIC driver runs on the runtime
-/// that dials it, and this runtime drops when the leg returns, so every leg opens
-/// its stream on the shared [`NodeOriginDeps::connections`] map, which dials on
-/// the main runtime.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_pull_leg(
-    deps_lock: Arc<OnceLock<NodeOriginDeps>>,
-    target: PullLegTarget,
-    engine: CacheEngine,
-    hash: Hash,
-    offset: u64,
-    len: u64,
-    session: Arc<FillSession>,
-    cancel: CancellationToken,
-) {
-    let hash_bytes = *hash.as_bytes();
-    let PullLegTarget {
-        total_bytes,
-        size_proof: _,
-        namespace_id,
-        requester,
-        candidates,
-        primed,
-    } = target;
-
-    let Some(deps) = deps_lock.get() else {
-        // Unprovisioned under us (cannot happen — we discovered via deps): still
-        // record a terminal outcome so the serve leg does not hang.
-        session.mark_ended(Err(FillError::new(
-            "node-origin pull leg lost its dependencies mid-serve",
-        )));
-        return;
-    };
-    // A zero/unusable deadline config is OUR fault (metered as such where it is
-    // raised); fail the serve rather than open a lane that cannot legally run.
-    let deadlines = match deps.config.deadlines() {
-        Ok(deadlines) => deadlines,
-        Err(err) => {
-            session.mark_ended(Err(FillError::new(format!(
-                "node-origin ranged pull has unusable deadlines: {err:#}"
-            ))));
-            return;
-        }
-    };
-
-    let admit_store = CacheStore::new(engine, hash, total_bytes)
-        .with_session(Some(Arc::clone(&session)))
-        .on_admitted(super::counting_received(&deps.metrics));
-    // The credit pacer (ADR 003 § Credit Window / ADR 037), SHARED across every
-    // run so the pull never runs further ahead of the downstream credit frontier
-    // than its slack allows, in lockstep with the serve leg.
-    let pacer = CreditPacer {
-        paid_base: session.served_start(),
-    };
-    // The downstream pacing wait and frontier reader, SHARED across every run's lane
-    // so the window is continuous — keyed on the session's downstream frontiers, not
-    // on the run.
-    let pacing_wait = DownstreamWait::for_session(&session, hash, Arc::clone(&deps.metrics));
-    // Index-aligned with `candidates`: `SourceCoverage.source_ix` is a position here.
-    let coverages: Vec<decdn_protocol::Coverage> =
-        candidates.iter().map(|c| c.coverage.clone()).collect();
-
-    let sink = PeerRunSink {
-        deps,
-        deps_lock: &deps_lock,
-        candidates: std::sync::Mutex::new(candidates),
-        requester,
-        hash_bytes,
-        namespace_id,
-        total_bytes,
-        deadlines,
-        admit_store: &admit_store,
-        pacer: &pacer,
-        pacing_wait: &pacing_wait,
-        recovery: RecoveryGate::with_settle(settle_window(deps.config.upstream_pool_refresh)),
-        gap_seen: std::sync::Mutex::new(None),
-        seen_deposit: std::sync::Mutex::new(deps.buyer.pool_deposit().unwrap_or(U256::ZERO)),
-        cancel: &cancel,
-        primed: std::sync::Mutex::new(primed),
-    };
-
-    // The plan never reaches past the request's end, past the bytes the node
-    // holds for one blob, or past the blob's own end. A plan of `0` is to the
-    // end, which the empty blob's plan always is.
-    let len = super::ranged_pull::planned_len(len, deps.config.max_blob_size_bytes)
-        .min(total_bytes.saturating_sub(offset));
-    let outcome = assemble(&sink, &coverages, offset, len, total_bytes).await;
-    let candidate_count = sink.candidate_count();
-    // One outbound outcome per assembled range. A cancelled assembly (the serve
-    // leg finished first) is neither.
-    match &outcome {
-        AssembleOutcome::Complete => deps.metrics.outbound_stream_ended(true),
-        AssembleOutcome::Unavailable(_)
-        | AssembleOutcome::Backpressured
-        | AssembleOutcome::FundingNeeded
-        | AssembleOutcome::RecoveryFailed
-        | AssembleOutcome::Terminal(_) => {
-            deps.metrics.outbound_stream_ended(false);
-        }
-        AssembleOutcome::Cancelled => {}
-    }
-    session.mark_ended(assembly_result(outcome, hash, offset, len, candidate_count));
-    // Each run's per-lane `SettleOnDrop` already persisted its buyer watermark (#852)
-    // as that run ended.
-}
-
-/// The fill session's end for an assembly `outcome` over `[offset, offset+len)`
-/// of `hash`, from `candidates` candidates. A cancelled assembly (the serve leg
-/// finished first, so nobody reads the end) is not a fault, matching a
-/// single-source pull's own `Cancelled` outcome; a range no holder covers is the
-/// existing miss.
-fn assembly_result(
-    outcome: AssembleOutcome,
-    hash: Hash,
-    offset: u64,
-    len: u64,
-    candidates: usize,
-) -> Result<(), FillError> {
-    match outcome {
-        AssembleOutcome::Complete | AssembleOutcome::Cancelled => Ok(()),
-        AssembleOutcome::Unavailable(cause) => {
-            // Signed `ok: true` is already out, so this is a truncated stream. Name
-            // the cause for the operator: the downstream fault line carries only the
-            // fill error.
-            warn!(
-                %hash,
-                offset,
-                len,
-                candidates,
-                cause = cause.as_str(),
-                "node-origin ranged pull ended before the range was filled"
-            );
-            Err(FillError::new(format!(
-                "node-origin ranged pull: {}",
-                cause.as_str()
-            )))
-        }
-        AssembleOutcome::Backpressured => Err(FillError::new(
-            "node-origin ranged pull: the only holder of a still-missing range kept refusing \
-         for backpressure",
-        )),
-        AssembleOutcome::FundingNeeded => {
-            warn!(
-                %hash,
-                offset,
-                len,
-                "node-origin ranged pull ended funding needed: the holders of a still-missing \
-                 range refuse this node's funding and no recovery step can raise it"
-            );
-            Err(FillError::new(
-                "node-origin ranged pull: funding needed (this node's buyer pool)",
-            ))
-        }
-        // `node_step` logged the step's cause.
-        AssembleOutcome::RecoveryFailed => Err(FillError::new(
-            "node-origin ranged pull: the funding recovery step failed (this node's buyer pool)",
-        )),
-        AssembleOutcome::Terminal(err) => Err(err),
-    }
-}
-
-/// The real [`RunSink`]: opens one buyer lane per planned run, drives it with
-/// [`drive`], scores the provider, and persists the lane watermark. All the
-/// per-run buyer state (pool context, voucher ledger, funder, source) is built
-/// INSIDE `drive_run` — one lane per run — while the store, pacer, and demand
-/// window it borrows from the fields are SHARED across every run.
-struct PeerRunSink<'a> {
-    deps: &'a NodeOriginDeps,
-    /// For the per-lane [`SettleOnDrop`], which holds the deps `Arc` so it can
-    /// persist the watermark after the run ends.
-    deps_lock: &'a Arc<OnceLock<NodeOriginDeps>>,
-    /// Ranked candidates, index-aligned with the coverage `assemble` plans over;
-    /// `CoveredRun.source_ix` indexes here. [`RunSink::rediscover`] appends.
-    candidates: std::sync::Mutex<Vec<Candidate>>,
-    /// The node the serve answers, never a candidate.
-    requester: [u8; 32],
-    hash_bytes: [u8; 32],
-    namespace_id: [u8; 32],
-    total_bytes: u64,
-    deadlines: PullDeadlines,
-    admit_store: &'a CacheStore,
-    pacer: &'a CreditPacer,
-    /// The shared downstream wait, which is also the frontier reader every run's
-    /// `drive` paces against, so the demand window is continuous across runs.
-    pacing_wait: &'a DownstreamWait,
-    /// The assembly's funding recovery state (ADR 003 § Funding recovery). One
-    /// assembly is one fill, so its runs share one progress rule.
-    recovery: RecoveryGate,
-    /// The still-missing chunk count at the last recovery check, so the
-    /// gap's shrink since then counts as verified progress ([`RunSink::recover`]).
-    gap_seen: std::sync::Mutex<Option<u64>>,
-    /// The buyer pool deposit the assembly last saw: at its start, then after
-    /// each recovery step. A pool row above it is a sibling fill's step.
-    seen_deposit: std::sync::Mutex<U256>,
-    cancel: &'a CancellationToken,
-    /// The handshake's primed pull, taken by the first run (#2063). That run
-    /// adopts it when it opens exactly its leg on its lane; otherwise it closes.
-    primed: std::sync::Mutex<Option<PrimedHandshake>>,
-}
-
-impl PeerRunSink<'_> {
-    /// The candidate at source index `ix`.
-    fn candidate(&self, ix: usize) -> Option<Candidate> {
-        self.candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(ix)
-            .cloned()
-    }
-
-    /// How many candidates the assembly plans over.
-    fn candidate_count(&self) -> usize {
-        self.candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
-    /// Hand the handshake's primed pull to `source` when `run` opens exactly its
-    /// leg, on its source, through its lane (`pool_id`, `ledger`) — see
-    /// [`PrimeKey::answers`]. Only the first run gets the chance: the pull is taken
-    /// either way, and closes when it does not answer.
-    async fn adopt_primed(
-        &self,
-        source: &PrimedSource<TimedSource<PeerSource<'_>>>,
-        run: &CoveredRun,
-        pool_id: B256,
-        ledger: &Arc<PoolLedger>,
-    ) {
-        let taken = self
-            .primed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(primed) = taken else {
-            return;
-        };
-        let leg = match first_leg(
-            self.admit_store,
-            &[(run.offset, run.len)],
-            PrimeLeg::first_draw(
-                primed.prime.offset - primed.prime.offset % CHUNK_GROUP_BYTES,
-                self.total_bytes,
-            ),
-            self.deps.config.max_blob_size_bytes,
-        )
-        .await
-        {
-            Ok(leg) => leg,
-            Err(err) => {
-                // The drive reads the same store and meets the same fault; this
-                // only closes the pull it can no longer match.
-                warn!(
-                    error = %format!("{err:#}"),
-                    "node-origin: the store read to match the primed handshake leg failed; \
-                     closing it"
-                );
-                return;
-            }
-        };
-        if primed
-            .key
-            .answers(run.source_ix, pool_id, ledger, leg.as_ref())
-        {
-            source.prime(
-                self.hash_bytes,
-                primed.pull_range,
-                primed.header,
-                primed.reader,
-                primed.key.opened_at,
-            );
-        } else {
-            debug!(
-                hash = %Hash::from(self.hash_bytes),
-                source_ix = run.source_ix,
-                primed_ix = primed.key.candidate_ix,
-                "node-origin: the first run does not open the primed handshake leg on its \
-                 lane; closing it"
-            );
-        }
-    }
-}
-
-/// The first backpressure wait (#2178). Each later wait doubles, up to
-/// [`BACKPRESSURE_BACKOFF_MAX`].
-const BACKPRESSURE_BACKOFF_BASE: Duration = Duration::from_millis(250);
-
-/// The longest single backpressure wait (#2178). With the base and
-/// `MAX_BACKPRESSURE_RETRIES`, a source that refuses every retry holds the
-/// assembly for 11.75 s before the assembly gives up on it — long enough for
-/// this node's other pulls on that source to pay their first window and release
-/// its per-signer cap.
-const BACKPRESSURE_BACKOFF_MAX: Duration = Duration::from_secs(4);
-
-/// The wait before the `attempt`-th (1-based) backpressure re-drive.
-fn backpressure_backoff(attempt: u32) -> Duration {
-    let doublings = attempt.saturating_sub(1).min(8);
-    BACKPRESSURE_BACKOFF_BASE
-        .saturating_mul(1 << doublings)
-        .min(BACKPRESSURE_BACKOFF_MAX)
-}
-
-impl RunSink for PeerRunSink<'_> {
-    async fn backoff(&self, attempt: u32) -> bool {
-        tokio::select! {
-            () = self.cancel.cancelled() => false,
-            () = tokio::time::sleep(backpressure_backoff(attempt)) => {
-                self.deps.metrics.node_pull_backpressure_backoffs();
-                true
-            }
-        }
-    }
-
-    fn backpressure_exhausted(&self, source_ix: usize, waits: u32) {
-        let Some(pk) = self
-            .candidate(source_ix)
-            .and_then(|c| PublicKey::from_bytes(&c.node_id).ok())
-        else {
-            return;
-        };
-        record_backpressure_exhausted(self.deps, pk, self.hash_bytes, waits);
-    }
-
-    /// The assembly's funding recovery step, under its gate. The gap's shrink
-    /// since the last check is the verified progress the gate counts: the store
-    /// admits only bao-verified bytes. Inside the settle window after a top-up,
-    /// a source that still refuses holds a pool read older than the new
-    /// deposit, so the assembly waits a [`SETTLE_POLL_STEP`] and asks again
-    /// without a step.
-    async fn recover(&self, gap_chunks: u64) -> Result<(), RecoveryEnd> {
-        {
-            let mut seen = self
-                .gap_seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev) = *seen
-                && gap_chunks < prev
-            {
-                self.recovery
-                    .record_verified((prev - gap_chunks).saturating_mul(CHUNK_BYTES));
-            }
-            *seen = Some(gap_chunks);
-        }
-        if self.recovery.settling(tokio::time::Instant::now()) {
-            return tokio::select! {
-                () = self.cancel.cancelled() => Err(RecoveryEnd::FundingNeeded),
-                () = tokio::time::sleep(SETTLE_POLL_STEP) => Ok(()),
-            };
-        }
-        let seen = *self
-            .seen_deposit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match super::node_step(&self.recovery, self.deps, seen, self.candidate_count()).await {
-            Ok(deposit) => {
-                *self
-                    .seen_deposit
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = deposit;
-                Ok(())
-            }
-            Err(super::PullMiss::LocalFault) => Err(RecoveryEnd::Failed),
-            Err(_) => Err(RecoveryEnd::FundingNeeded),
-        }
-    }
-
-    /// A fresh discovery and open round over the providers this assembly does
-    /// not plan over yet. The first round stopped at the first holders whose
-    /// coverage spans the blob, so the providers it did not open, and any the
-    /// lookup names now, may hold the range a refusing source left. Every
-    /// stream the round opens is cancelled: each run opens its own lane.
-    async fn rediscover(&self) -> Vec<decdn_protocol::Coverage> {
-        let known: std::collections::HashSet<[u8; 32]> = self
-            .candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|c| c.node_id)
-            .collect();
-        let fresh = |id: &DhtNodeId| !known.contains(id.as_bytes());
-        let namespace_id = U256::from_be_bytes(self.namespace_id);
-        let discovered = discover(
-            self.deps,
-            self.hash_bytes,
-            namespace_id,
-            Some(DhtNodeId::from_bytes(self.requester)),
-        )
-        .await;
-        let providers: Vec<DhtNodeId> = discovered.providers.into_iter().filter(fresh).collect();
-        let attested: Vec<DhtNodeId> = discovered.attested.into_iter().filter(fresh).collect();
-        if providers.is_empty() && attested.is_empty() {
-            return Vec::new();
-        }
-        let Ok(ctx) = discovery_ctx(self.deps).await else {
-            return Vec::new();
-        };
-        let spec = OpenSpec::new(ctx, self.namespace_id, (0, 0));
-        let Discovery {
-            mut ranked,
-            streams,
-        } = open_and_rank(
-            self.deps,
-            providers,
-            &attested,
-            self.hash_bytes,
-            namespace_id,
-            &spec,
-            &mut OpenTally::default(),
-        )
-        .await;
-        drop(streams);
-        ranked.retain(|c| c.node_id != self.requester && !known.contains(&c.node_id));
-        debug!(
-            hash = %DhtHash::from_bytes(self.hash_bytes),
-            found = ranked.len(),
-            "node-origin: no surviving source covers the range; rediscovered holders"
-        );
-        let coverage = ranked.iter().map(|c| c.coverage.clone()).collect();
-        self.candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(ranked);
-        coverage
-    }
-
-    async fn missing(&self, offset: u64, len: u64) -> ChunkRanges {
-        // A store read fault is OUR fault; surface it by reporting the whole range
-        // as still-missing so a run is attempted and `drive`'s own read raises and
-        // classifies it, rather than falsely reporting the range complete.
-        self.admit_store
-            .missing_ranges(offset, len)
-            .await
-            .unwrap_or_else(|_| whole_range_chunks(offset, len))
-    }
-
-    /// One attempt to pull `run` from one candidate, in an `upstream_stream`
-    /// span. Its `hash`, `pool_id`, `peer` and `local_node_id` fields match the
-    /// upstream's `serve_stream` span field for field (with `peer` and
-    /// `local_node_id` swapped), so one trace query joins the two sides of the
-    /// transfer across nodes. The span records the run's `outcome` once, when
-    /// the run ends. A run that ends
-    /// before its lane binds has no `pool_id`, and a first run that adopts the
-    /// primed handshake pull has no `open_progressive_pull` child for that leg.
-    async fn drive_run(&self, run: CoveredRun) -> RunOutcome {
-        let span = tracing::info_span!(
-            "upstream_stream",
-            otel.kind = "client",
-            direction = "outbound",
-            peer = tracing::field::Empty,
-            local_node_id = %self.deps.endpoint.id(),
-            hash = %DhtHash::from_bytes(self.hash_bytes),
-            pool_id = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-        );
-        if let Some(candidate) = self.candidate(run.source_ix) {
-            span.record(
-                "peer",
-                tracing::field::display(DhtNodeId::from_bytes(candidate.node_id)),
-            );
-        }
-        let outcome = self.drive_run_in_span(run).instrument(span.clone()).await;
-        span.record("outcome", outcome.as_str());
-        outcome
-    }
-}
-
-impl PeerRunSink<'_> {
-    // Sequential resolve → econ-gate → open → bind → drive → classify pipeline; the
-    // tracing macros and the success/failure classification inflate the
-    // cognitive-complexity + line metrics past threshold. Splitting it would scatter
-    // one linear flow.
-    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
-    async fn drive_run_in_span(&self, run: CoveredRun) -> RunOutcome {
-        // Cancellation before the lane open (#1506). Each run opens its OWN lane
-        // — `open_or_reuse_pool` can escrow a fresh `openPool` or fire a proactive
-        // `topUp`, and `bind_upstream_ctx` / `missing_ranges` run before the `drive`
-        // `select!` that watches `cancel`. A serve leg that already finished (client
-        // gone, shutdown) must not land an on-chain tx for nobody, so stop the loop
-        // cleanly here rather than after opening.
-        if self.cancel.is_cancelled() {
-            return RunOutcome::Cancelled;
-        }
-        let Some(candidate) = self.candidate(run.source_ix) else {
-            // Cannot happen — `source_ix` is a live index into `candidates` — but
-            // drop the source rather than panic (anti-panic policy).
-            return RunOutcome::Reassign;
-        };
-        let candidate = &candidate;
-        let Ok(pk) = PublicKey::from_bytes(&candidate.node_id) else {
-            return RunOutcome::Reassign;
-        };
-        let Some(provider_addr) = self
-            .deps
-            .addr_resolver
-            .address_of(&DhtNodeId::from_bytes(candidate.node_id))
-        else {
-            debug!("node-origin: ranged-pull run candidate has no resolvable operator address");
-            return RunOutcome::Reassign;
-        };
-        // ADR 041 buy-side gate: refuse a source quoting above this node's buy
-        // ceiling BEFORE opening a lane; drop it and re-plan onto another holder.
-        let heat = heat_of(self.deps, self.hash_bytes);
-        let (rate_ceiling, speculative) = match economic_ceiling(
-            self.deps,
-            candidate.node_id.into(),
-            heat,
-            candidate.rate_per_mb,
-        ) {
-            // The lane's ceiling: the source's discovery quote, under the buy cap.
-            EconGate::Allow {
-                rate_ceiling,
-                speculative,
-            } => (
-                decdn_client::RateCeiling::quoted(rate_ceiling, candidate.rate_per_mb),
-                speculative,
-            ),
-            EconGate::Skip => return RunOutcome::Reassign,
-        };
-        let ctx = match self
-            .deps
-            .buyer
-            .open_or_reuse_pool(provider_addr, POOL_OPEN_CALLER_BUDGET)
-            .await
-        {
-            Ok(ctx) => ctx,
-            // A pool-open failure is OUR payment-side problem, not the source's
-            // fault. If it is a node-wide LOCAL fault (a broken buyer key, an
-            // unreadable store), no other lane can fix it — terminal. Otherwise it
-            // is per-provider (a contract revert): drop this source and re-plan.
-            Err(err) => {
-                return match record_pool_open_failure(self.deps, Some(provider_addr), &err) {
-                    PullMiss::LocalFault | PullMiss::FundingNeeded => {
-                        RunOutcome::Terminal(FillError::new(format!(
-                            "node-origin ranged pull: local buyer fault opening a lane: {err:#}"
-                        )))
-                    }
-                    _ => RunOutcome::Reassign,
-                };
-            }
-        };
-        // #1117: bind the request so the upstream can chain a reactive pull. A bind
-        // fault is our signer's — node-wide, so terminal.
-        let ctx = match bind_upstream_ctx(self.deps, ctx) {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                let verdict = classify_pull_failure(
-                    self.deps,
-                    pk,
-                    provider_addr,
-                    self.hash_bytes,
-                    None,
-                    &err,
-                );
-                return match PullMiss::for_verdict(verdict) {
-                    PullMiss::LocalFault => RunOutcome::Terminal(FillError::new(format!(
-                        "node-origin ranged pull: local bind fault: {err:#}"
-                    ))),
-                    _ => RunOutcome::Reassign,
-                };
-            }
-        };
-        let pool_id = ctx.pool_id;
-        tracing::Span::current().record("pool_id", tracing::field::display(pool_id));
-        let prior_amount = ctx.prior_amount;
-        let ledger = lane_ledger(self.deps, provider_addr, &ctx);
-        let ctx = Arc::new(std::sync::Mutex::new(ctx));
-
-        // Content bytes this source will actually serve on THIS run (its gap,
-        // interior holds excluded), for scoring and the speculative warming debit.
-        let run_bytes = match self.admit_store.missing_ranges(run.offset, run.len).await {
-            Ok(ranges) => content_len(&ranges, self.total_bytes),
-            Err(_) => run.len,
-        };
-
-        // Per-lane #852 settle: persist THIS lane's watermark on every exit —
-        // clean run, terminal drive error, or a cooperative cancel — after `drive`
-        // below stops advancing the shared ledger.
-        let _settle = SettleOnDrop {
-            deps: Arc::clone(self.deps_lock),
-            provider_addr,
-            pool_id,
-            prior_amount,
-            ledger: Arc::clone(&ledger),
-        };
-        let peer_source = PeerSource::new(
-            &self.deps.endpoint,
-            EndpointAddr::new(pk),
-            Arc::clone(&ctx),
-            Arc::clone(&ledger),
-            &self.deps.stream_domain,
-            provider_addr,
-            self.namespace_id,
-            self.deps.config.max_blob_size_bytes,
-            rate_ceiling,
-            self.deadlines,
-            // A stream on the node's shared connection to the upstream, whose
-            // driver runs on the main runtime.
-            Some(self.deps.connections.clone()),
-        );
-        let peer_source = PrimedSource::new(TimedSource::new(
-            peer_source,
-            Arc::clone(&self.deps.metrics),
-            Some(Arc::clone(&self.deps.attestations)),
-        ));
-        self.adopt_primed(&peer_source, &run, pool_id, &ledger)
-            .await;
-        // The SAME shared downstream frontiers every run reads, so the demand
-        // window is continuous across the sequential lanes.
-        let pacing_wait = self.pacing_wait;
-        let downstream_reader = move || pacing_wait.frontier();
-
-        // The shared-pool spend this run's `drive` gates on (#1506): the
-        // whole-pool committed spend: the sum over every live lane ledger for
-        // `pool_id`, INCLUDING this run's own (seeded above via `lane_ledger`).
-        // Without it, a later run whose lane has spent nothing sees
-        // `committed == 0` and believes the whole deposit is unspent, then signs
-        // a voucher the pool cannot back. The deposit itself rises only through
-        // the assembly's funding recovery step, which a later run's lane reads
-        // from the pool row `open_or_reuse_pool` refreshes.
-        let ledgers = &self.deps.ledgers;
-        let spent = move || ledgers.pool_committed(pool_id);
-        let pool = SharedPool {
-            spent: &spent,
-            quotes: None,
-        };
-
-        let started = Instant::now();
-        // Cooperative cancellation: the serve leg finishing cancels the token,
-        // dropping the `drive` future; the `_settle` guard still persists the
-        // watermark. No score on cancel — an abandoned pull is neither a clean
-        // delivery nor a provider fault.
-        let cancelled;
-        let result = tokio::select! {
-            biased;
-            r = drive(
-                self.admit_store,
-                &peer_source,
-                self.pacer,
-                &ctx,
-                &ledger,
-                self.hash_bytes,
-                run.offset,
-                run.len,
-                None,
-                Some(self.pacing_wait),
-                Some(&downstream_reader),
-                Some(&pool),
-            ) => {
-                cancelled = false;
-                r
-            }
-            () = self.cancel.cancelled() => {
-                cancelled = true;
-                Ok(())
-            }
-        };
-        let elapsed = started.elapsed();
-        // A primed pull the drive never opened closes now, not when the run ends.
-        peer_source.clear();
-        if cancelled {
-            return RunOutcome::Cancelled;
-        }
-
-        match result {
-            Ok(()) => {
-                // ADR 041: a clean speculative run debits the source's warming
-                // allowance by the full buy cost of the bytes it pulled (its gap),
-                // in whole MB at the candidate's buy rate.
-                if speculative {
-                    self.deps.config.warming.debit_speculative(
-                        (*pk.as_bytes()).into(),
-                        Hash::from_bytes(self.hash_bytes),
-                        candidate.rate_per_mb.saturating_mul(mb_of(run_bytes)),
-                    );
-                }
-                record_outcome(
-                    self.deps,
-                    pk,
-                    &Outcome::Delivered {
-                        bytes: run_bytes,
-                        elapsed,
-                    },
-                );
-                RunOutcome::Filled
-            }
-            Err(err) => {
-                // A clean leg that moved neither frontier (#2194) was served and
-                // paid for, so a speculative run spends its warming allowance on it
-                // as a clean run does. `classify_pull_failure` below meters and logs
-                // it and suppresses the pair without scoring the source.
-                if speculative && let Some(stuck) = err.downcast_ref::<LegNoProgress>() {
-                    self.deps.config.warming.debit_speculative(
-                        (*pk.as_bytes()).into(),
-                        Hash::from_bytes(self.hash_bytes),
-                        candidate.rate_per_mb.saturating_mul(mb_of(stuck.len)),
-                    );
-                }
-                if is_bao_corruption(&err) {
-                    tracing::warn!(
-                        provider = %pk, %provider_addr,
-                        "node ranged pull: upstream served bao-corrupt bytes; scoring Corruption"
-                    );
-                    record_outcome(self.deps, pk, &Outcome::Corruption);
-                    self.deps.metrics.node_pull_through_upstream_verify_failed();
-                } else if record_backpressure_refusal(self.deps, provider_addr, &err).is_some() {
-                    // A refusal that usually clears with time (#2178): `assemble`
-                    // decides whether to wait on this source or reassign.
-                    return RunOutcome::Backpressure;
-                } else {
-                    let _ = classify_pull_failure(
-                        self.deps,
-                        pk,
-                        provider_addr,
-                        self.hash_bytes,
-                        Some(pool_id),
-                        &err,
-                    );
-                }
-                if err.downcast_ref::<decdn_client::BlobTooLarge>().is_some() {
-                    // This node's cap on bytes held: the serve leg delivers what
-                    // landed and refuses the rest.
-                    RunOutcome::Terminal(FillError::held_bytes_cap(format!("{err:#}")))
-                } else if ends_the_assembly(&err) {
-                    RunOutcome::Terminal(FillError::new(format!("{err:#}")))
-                } else if classify(&err) == Fault::Unaffordable {
-                    RunOutcome::Unfunded
-                } else {
-                    RunOutcome::Reassign
-                }
-            }
-        }
-    }
-}
-
-/// Whether a run's fault ends the whole assembly rather than moving its range
-/// to another holder.
-///
-/// A fatal fault ([`classify`]: an over-cap blob, a local fault) cannot be
-/// fixed by another lane, and neither can a fault of this node's own store
-/// ([`super::is_local_store_fault`]): every holder's bytes land in it. A
-/// funding refusal never ends the assembly: an open-time `Unfunded`, a funding
-/// rejection and the pacer's [`decdn_client::PoolExhausted`] scope to the
-/// source that met them ([`RunOutcome::Unfunded`]), and the assembly's funding
-/// recovery step decides once no other holder serves. A rejection that healed
-/// the lane ledger after the lane spent its resume budget
-/// ([`decdn_client::HealExhausted`]) moves on too. Anything else is a property
-/// of this source's delivery.
-fn ends_the_assembly(err: &anyhow::Error) -> bool {
-    if super::is_local_store_fault(err) {
-        return true;
-    }
-    match classify(err) {
-        Fault::Fatal(_) => true,
-        Fault::Unaffordable | Fault::Source | Fault::Transient => false,
-    }
-}
-
-/// The chunk-range span of the byte range `[offset, offset + len)`, chunk-aligned
-/// outward — the whole-range gap a store-read fault reports so the range is
-/// re-attempted rather than falsely reported complete.
-fn whole_range_chunks(offset: u64, len: u64) -> ChunkRanges {
-    let start = offset / CHUNK_BYTES;
-    let end = offset.saturating_add(len).div_ceil(CHUNK_BYTES);
-    ChunkRanges::from(bao_tree::ChunkNum(start)..bao_tree::ChunkNum(end))
 }
 
 // ===========================================================================
@@ -2281,9 +1444,9 @@ fn local_bookkeeping_ctx() -> PoolContext {
 /// into `engine`'s cache via [`drive`] over an UNPAID [`BackendSource`], pacing the
 /// pull with the same [`CreditPacer`] the paid leg uses (ADR 003 § Credit Window /
 /// ADR 037). Records the terminal outcome via the shared [`FillSession::mark_ended`]. The
-/// local twin of [`run_pull_leg`].
+/// local twin of [`super::miss_pull::run_pull_leg`].
 ///
-/// # What drops out relative to the paid [`run_pull_leg`]
+/// # What drops out relative to the paid [`super::miss_pull::run_pull_leg`]
 ///
 /// This leg pulls from THIS node's own configured origin, reached through
 /// [`CacheEngine::origin_range_wire`] behind the [`BackendSource`]. There is no
@@ -2297,7 +1460,7 @@ fn local_bookkeeping_ctx() -> PoolContext {
 ///   origin, never a peer to score. On a [`drive`] error we meter it as a LOCAL
 ///   fault ([`crate::metrics::Metrics::node_pull_local_fault`]) and NEVER touch
 ///   reputation.
-/// - **No [`SettleOnDrop`].** That guard persists a BUYER voucher watermark (#852);
+/// - **No [`super::SettleOnDrop`].** That guard persists a BUYER voucher watermark (#852);
 ///   this leg issues no vouchers, so there is nothing to settle.
 ///
 /// # Why the driver still needs a "ledger" — THE CRUX
@@ -2320,7 +1483,7 @@ fn local_bookkeeping_ctx() -> PoolContext {
 ///
 /// # Off the accept task, on its own runtime
 ///
-/// Like [`run_pull_leg`], `drive`'s future is non-`Send`, so the orchestration
+/// Like [`super::miss_pull::run_pull_leg`], `drive`'s future is non-`Send`, so the orchestration
 /// `block_on`s this on a dedicated current-thread runtime. All inputs are
 /// therefore owned + `'static`; the shared coordination state
 /// (the shared [`FillSession`]'s [`DownstreamWatch`]) crosses runtimes safely.
@@ -2437,7 +1600,7 @@ pub(crate) async fn run_local_pull_leg(
 mod local_pull_leg_tests;
 
 /// Regression coverage for the window-pause lost-wakeup that wedged
-/// [`run_pull_leg`] / [`run_local_pull_leg`] under CI scheduling gaps (#1673).
+/// [`super::miss_pull::run_pull_leg`] / [`run_local_pull_leg`] under CI scheduling gaps (#1673).
 /// [`DownstreamWait`] parks on an edge-triggered wakeup that stores no permit, so a
 /// serve-leg advance that races the pacer's `Wait` decision must be caught by
 /// re-reading the frontiers AFTER arming the waiter — not waited on forever.
@@ -2448,9 +1611,3 @@ mod downstream_wait_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests
 mod prime_tests;
-
-#[cfg(test)]
-mod backpressure_backoff_tests;
-
-#[cfg(test)]
-mod assembly_fault_tests;

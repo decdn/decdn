@@ -50,7 +50,7 @@ pub mod ranged_store;
 pub mod size_proof;
 pub use ingest::{
     BaoRangeReader, HashMismatch, IngestEnd, IngestFuture, IngestStore, SourceFuture, StashedFault,
-    StreamStore,
+    StoreFault, StreamStore,
 };
 pub use origin_meta::{
     Fingerprint, MAX_ETAG_BYTES, MAX_META_HEADER_BYTES, MAX_SOURCE_PATH_BYTES, MAX_SOURCES,

@@ -652,7 +652,7 @@ fn failed_first_open_suppresses_the_peer() -> anyhow::Result<()> {
         store.upsert_identity(&harvest_candidate(b), now)?;
         store.record_sample(&harvest_key(b), rtt, 1, now, &cfg)?;
     }
-    // A lane's delivery fault stamps its peer (`LaneSources::on_source_fault`).
+    // A lane's delivery fault stamps its peer (`LaneSources::on_outcome`).
     store.record_failure(&harvest_key(1), now)?;
 
     let failed = store

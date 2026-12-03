@@ -263,7 +263,7 @@ fn with_coverage(mut c: Candidate, coverage: Coverage) -> Candidate {
 
 /// #1506: `rank_candidates` must carry each candidate's fresh
 /// open-confirmed coverage through unchanged — ranking reorders on
-/// score alone, but the caller downstream (the ranged-drive loop)
+/// score alone, but the caller downstream (the miss pull)
 /// needs to read which blocks each ranked candidate holds.
 /// Two providers with disjoint single-block coverage ({block0} vs
 /// {block1}) pin that the field rides alongside the candidate rather
