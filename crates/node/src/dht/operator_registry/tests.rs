@@ -730,9 +730,10 @@ async fn an_origin_with_no_run_reads_an_unbounded_deposit() {
         gauge(&metrics, "decdn_operator_participating").as_deref(),
         Some("0")
     );
+    let unbounded = i64::MAX.to_string();
     assert_eq!(
         gauge(&metrics, "decdn_operator_deposit_epochs_remaining").as_deref(),
-        Some(i64::MAX.to_string().as_str())
+        Some(unbounded.as_str())
     );
 
     assert!(sync.install(8, None, snapshot_of(&[1])));
