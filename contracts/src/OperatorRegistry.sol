@@ -545,8 +545,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         no NodeId and did not migrate before. A deposit `newAddress`
     ///         already holds joins the moved one, so funding the target cannot
     ///         block the move. The caller settles first. A run in progress
-    ///         carries over, but tenure restarts at the current epoch. The
-    ///         caller can never register again.
+    ///         carries over, but tenure restarts at the current epoch, and
+    ///         `newAddress` holds no capacity until the next one. The move
+    ///         uses up the NodeId's registration nonce. The caller can never
+    ///         register again.
     /// @param acceptance `newAddress`'s signature (EOA or ERC-1271) over
     ///        `migrationDigest(msg.sender, newAddress)`. It accepts the move
     ///        and the current operator terms.
@@ -568,10 +570,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (a.since != 0) {
             // The current epoch is paid; tenure restarts with it.
             if (a.since <= epoch) {
-                // The current epoch keeps the capacity it was charged at; a
-                // declaration made earlier in it applies from the next epoch.
+                // The capacity paid for the current epoch stays with `from`,
+                // whose `FeeRouter` counter holds what it credited. The new
+                // address holds none for it, so one epoch's burn buys one
+                // epoch's cap however often the operator moves.
                 a.since = uint32(epoch);
-                _recordEffective(newAddress, epoch, DeclaredMbpsHistoryLib.atEpoch(_effectiveMbpsHistory, from, epoch));
+                _recordEffective(newAddress, epoch, 0);
                 _recordEffective(newAddress, epoch + 1, _effectiveMbps(a.mbps, a.floor));
             } else {
                 _recordEffective(newAddress, a.since, _effectiveMbps(a.mbps, a.floor));
@@ -598,6 +602,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         nodeIdToAddress[nodeId] = newAddress;
         addressToNodeId[newAddress] = nodeId;
         delete addressToNodeId[from];
+        // Every ownership signature made for `from` dies with the move.
+        registrationNonce[nodeId] += 1;
         uint64 boundEpoch = nodeIdBoundEpoch[from];
         nodeIdBoundEpoch[newAddress] = boundEpoch;
         delete nodeIdBoundEpoch[from];

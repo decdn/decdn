@@ -25,14 +25,10 @@ import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 ///                                       censorship window, ADR 003)
 ///           - `OPERATOR_BPS`          (default 9000: the operator keeps 90%
 ///                                       and the sweep carries the 10% fee)
-///           - `MIN_SWEEP`             (default 1_000_000 = 1 USDC; size it so one
-///                                       sweep's batch total covers the
-///                                       governance-chain receive gas)
 ///           - `MIN_DEPOSIT`           (default 0, the dormant Sybil floor)
 contract DeployPaymentPool is Script {
     uint256 internal constant DEFAULT_DISPUTE_WINDOW = 48 hours;
     uint256 internal constant DEFAULT_OPERATOR_BPS = 9000;
-    uint256 internal constant DEFAULT_MIN_SWEEP = 1_000_000;
     uint256 internal constant DEFAULT_MIN_DEPOSIT = 0;
 
     /// @dev forge's default `tx.origin` when `--sender` is omitted.
@@ -46,7 +42,6 @@ contract DeployPaymentPool is Script {
         uint32 sweepDomain;
         uint32 disputeWindow;
         uint256 operatorBps;
-        uint64 minSweep;
         uint64 minDeposit;
         address pauser;
     }
@@ -83,7 +78,6 @@ contract DeployPaymentPool is Script {
             sweepDomain_: cfg.sweepDomain,
             disputeWindow_: cfg.disputeWindow,
             operatorBps_: cfg.operatorBps,
-            minSweep_: cfg.minSweep,
             minDeposit_: cfg.minDeposit,
             pauser_: cfg.pauser
         });
@@ -101,7 +95,6 @@ contract DeployPaymentPool is Script {
         if (window > type(uint32).max) revert ParamOverflows("DISPUTE_WINDOW", window);
         cfg.disputeWindow = uint32(window);
         cfg.operatorBps = vm.envOr("OPERATOR_BPS", DEFAULT_OPERATOR_BPS);
-        cfg.minSweep = _u64("MIN_SWEEP", vm.envOr("MIN_SWEEP", DEFAULT_MIN_SWEEP));
         cfg.minDeposit = _u64("MIN_DEPOSIT", vm.envOr("MIN_DEPOSIT", DEFAULT_MIN_DEPOSIT));
     }
 
@@ -134,7 +127,6 @@ contract DeployPaymentPool is Script {
         string memory params = "config";
         vm.serializeUint(params, "disputeWindow", cfg.disputeWindow);
         vm.serializeUint(params, "minDeposit", cfg.minDeposit);
-        vm.serializeUint(params, "minSweep", cfg.minSweep);
         vm.serializeUint(params, "operatorBps", cfg.operatorBps);
         string memory paramsJson = vm.serializeUint(params, "sweepDomain", cfg.sweepDomain);
 

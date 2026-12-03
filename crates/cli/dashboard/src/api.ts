@@ -341,7 +341,6 @@ export interface EarningsResponse {
 export interface ProtocolShare {
   pending_micro_usdc: number;
   pending_bytes: number;
-  min_sweep_micro_usdc: number;
 }
 
 /** Earnings through one PaymentPool contract. */

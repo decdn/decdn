@@ -108,7 +108,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             sweepDomain_: 0,
             disputeWindow_: 48 hours,
             operatorBps_: OPERATOR_BPS,
-            minSweep_: 1,
             minDeposit_: 0,
             pauser_: emergencyMultisig
         });
