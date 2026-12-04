@@ -23,7 +23,10 @@
 //!     clock, so a takedown must never wait on a daemon restart.
 //!   - all of `[load_shed]` — the live `LoadShedController` swaps its
 //!     policy in place.
+//!   - `payment.free_peers` — the peers the node quotes zero. A request
+//!     reads the set when it arrives, so a stream in flight keeps its quote.
 //!
+
 //! This list is the authority; `NodeCommand::Reload`'s help text in
 //! `decdn-common` repeats it for operators, so extend both together.
 //!
@@ -962,6 +965,58 @@ impl ReloadableSection for LoadShedSection {
     }
 }
 
+// ----- payment.free_peers ---------------------------------------------------
+
+/// Reloadable `payment.free_peers`: the peers this node quotes zero (ADR 005
+/// § Quote rules). An operator adds a node to its trusted set with a reload
+/// on each node, not a restart. A stream reads the set once, when its
+/// request arrives, so a stream in flight keeps the quote it got. The rest of
+/// `[payment]` is restart-required.
+struct FreePeersSection {
+    /// The live set the client handler reads.
+    live: crate::handlers::client::FreePeers,
+    buf: std::sync::Mutex<Option<std::collections::HashSet<iroh::PublicKey>>>,
+}
+
+impl ReloadableSection for FreePeersSection {
+    fn name(&self) -> &'static str {
+        "payment.free_peers"
+    }
+    fn clear_buffer(&self) {
+        if let Ok(mut g) = self.buf.lock() {
+            *g = None;
+        }
+    }
+    fn resolve(&self, file: &FileConfig, bag: &mut ConfigDiagnostics) {
+        let resolved = decdn_common::config::resolve_free_peers_into(file.payment.as_ref(), bag);
+        if let Ok(mut g) = self.buf.lock() {
+            *g = Some(resolved);
+        }
+    }
+    fn infallible_swap(&self) {
+        let Some(resolved) = drain_or_log(&self.buf, self.name()) else {
+            return;
+        };
+        let previous = self.live.swap(Arc::new(resolved));
+        let current = self.live.load();
+        let added: Vec<String> = current
+            .difference(&previous)
+            .map(ToString::to_string)
+            .collect();
+        let removed: Vec<String> = previous
+            .difference(&current)
+            .map(ToString::to_string)
+            .collect();
+        tracing::info!(
+            section = self.name(),
+            free_peers = current.len(),
+            free_peers_added = ?added,
+            free_peers_removed = ?removed,
+            "config reload section applied"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RuntimeReloadState
 // ---------------------------------------------------------------------------
@@ -984,9 +1039,10 @@ pub struct RuntimeReloadState {
     security: Arc<SecuritySection>,
     content: Arc<ContentSection>,
     load_shed: Arc<LoadShedSection>,
+    free_peers: Arc<FreePeersSection>,
     /// Iteration order for the three-phase reload: `log_level`,
-    /// `pinned_hashes`, `cache.origins`, `security`, `content`, then
-    /// `load_shed`. The order matters for reproducibility (operator-visible
+    /// `pinned_hashes`, `cache.origins`, `security`, `content`,
+    /// `load_shed`, then `payment.free_peers`. The order matters for reproducibility (operator-visible
     /// tracing event order) and for the rollback-boundary contract documented
     /// on the trait: moving `log_level` earlier or later would change which
     /// pre-`log_level` commits survive a setter failure.
@@ -1073,8 +1129,15 @@ impl RuntimeReloadState {
             controller: std::sync::Mutex::new(None),
             buf: std::sync::Mutex::new(None),
         });
+        let free_peers = Arc::new(FreePeersSection {
+            live: Arc::new(arc_swap::ArcSwap::from_pointee(
+                initial.payment.free_peers.clone(),
+            )),
+            buf: std::sync::Mutex::new(None),
+        });
         // Registration order sets the commit order: log_level,
-        // pinned_hashes, cache.origins, security, content, load_shed. The
+        // pinned_hashes, cache.origins, security, content, load_shed,
+        // payment.free_peers. The
         // order matters for reproducibility (operator-visible tracing event
         // order) and for the rollback-boundary contract documented on the
         // trait: moving log_level later or earlier would change which
@@ -1086,6 +1149,7 @@ impl RuntimeReloadState {
             Arc::clone(&security) as _,
             Arc::clone(&content) as _,
             Arc::clone(&load_shed) as _,
+            Arc::clone(&free_peers) as _,
         ];
         Self {
             log_level,
@@ -1094,12 +1158,19 @@ impl RuntimeReloadState {
             security,
             content,
             load_shed,
+            free_peers,
             sections,
             reload_lock: tokio::sync::Mutex::new(()),
             metrics: std::sync::OnceLock::new(),
             network_cli,
             startup_network: initial.network.clone(),
         }
+    }
+
+    /// The live `payment.free_peers` set, seeded from the startup config. The
+    /// client handler reads it, and each reload swaps it.
+    pub fn free_peers(&self) -> crate::handlers::client::FreePeers {
+        Arc::clone(&self.free_peers.live)
     }
 
     /// Attach the node metrics so failed reloads are counted. Call once, before
@@ -1292,6 +1363,7 @@ impl RuntimeReloadState {
             // Placeholder rate — `payment.*` is restart-required.
             payment: ResolvedPayment {
                 rate_per_mb: 1,
+                free_peers: std::collections::HashSet::new(),
                 frame_target_bytes: decdn_common::config::DEFAULT_FRAME_TARGET_BYTES,
                 voucher_commit_interval_ms:
                     decdn_common::config::DEFAULT_VOUCHER_COMMIT_INTERVAL_MS,
@@ -1621,11 +1693,15 @@ fn warn_restart_required_sections(file: &decdn_common::config::FileConfig) {
     {
         warn_ignored("cache.* (cache_dir, sizes, origin retry, breaker and probe knobs)");
     }
-    if file.payment.is_some() {
-        // The whole `[payment]` section is restart-required. `rate_per_mb` is
-        // the served price — an economic commitment on the wire — so it takes
-        // effect only at startup; reprice by draining and restarting. The other
-        // serve knobs are read once at handler construction.
+    if file.payment.as_ref().is_some_and(|p| {
+        p.rate_per_mb.is_some()
+            || p.frame_target_bytes.is_some()
+            || p.voucher_commit_interval_ms.is_some()
+    }) {
+        // `[payment]` is restart-required except `free_peers`. `rate_per_mb`
+        // is the served price — an economic commitment on the wire — so it
+        // takes effect only at startup; reprice by draining and restarting.
+        // The other serve knobs are read once at handler construction.
         warn_ignored("payment.* (rate_per_mb, frame_target_bytes, voucher_commit_interval_ms)");
     }
     if file.dht.is_some() {

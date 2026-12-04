@@ -220,6 +220,7 @@ pub struct RankedCandidate {
 /// such peers would tie whatever they quote, and a dear one would outrank every
 /// cheaper peer at 1 ms or more. With the floor, sub-millisecond peers rank on
 /// rate and reputation, and only `rate_per_mb = 0` gives a score of 0.
+/// [`rank_candidates`] orders those zero quotes by RTT.
 ///
 /// ADR 001 § Node Selection Algorithm states the denominator as
 /// `max(reputation, 0.1)`; the upper bound here is a defensive extension
@@ -279,9 +280,25 @@ fn rank_candidates_with_rng(
             candidate: c,
         })
         .collect();
-    ranked.sort_by(|a, b| a.score.total_cmp(&b.score));
+    // Every zero quote scores 0 whatever its RTT, so zero quotes order by RTT
+    // (ADR 005 § Quote rules): a free peer nearby beats a free peer far away.
+    ranked.sort_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| zero_rtt(a).cmp(&zero_rtt(b)))
+    });
     apply_tiebreaker(&mut ranked, rng);
     ranked
+}
+
+/// The RTT a zero quote ranks by, or `0` for a priced candidate, whose
+/// score already carries its RTT.
+const fn zero_rtt(r: &RankedCandidate) -> u32 {
+    if r.candidate.rate_per_mb == 0 {
+        r.candidate.rtt_ms
+    } else {
+        0
+    }
 }
 
 /// Walk the score-sorted slice and emit each within-1% tie group using the
@@ -430,21 +447,26 @@ fn pick_best_in_group(
 /// so the caller's drain-the-front loop in [`apply_tiebreaker`] always makes
 /// progress on a non-empty `ranked`.
 fn tie_group_end(ranked: &[RankedCandidate], start: usize) -> usize {
-    let pivot = match ranked.get(start) {
-        Some(r) => r.score,
+    let (pivot, pivot_rtt) = match ranked.get(start) {
+        Some(r) => (r.score, zero_rtt(r)),
         None => return start,
     };
     let mut end = start + 1;
     while end < ranked.len() {
-        let next = match ranked.get(end) {
-            Some(r) => r.score,
+        let (next, next_rtt) = match ranked.get(end) {
+            Some(r) => (r.score, zero_rtt(r)),
             None => break,
         };
         // Sort is ascending, so next >= pivot. Equal scores stay in the
         // group; otherwise the relative diff against the (positive) pivot
         // decides. A pivot of 0.0 with a strictly larger next ends the
-        // group — zero is strictly better than any positive score.
+        // group — zero is strictly better than any positive score. Zero
+        // quotes tie only at the same RTT, so the tiebreaker keeps their
+        // RTT order.
         if next > pivot && (pivot == 0.0 || (next - pivot) / pivot > TIE_THRESHOLD) {
+            break;
+        }
+        if pivot == 0.0 && next_rtt != pivot_rtt {
             break;
         }
         end += 1;

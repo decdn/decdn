@@ -1401,6 +1401,7 @@ async fn build_chain_and_handlers(
             cfg.blockchain.pool_min_remaining_deposit_micro_usdc,
         ),
         rate_per_mb: cfg.payment.rate_per_mb,
+        free_peers: reload_state.free_peers(),
         max_concurrent_streams: MAX_CLIENT_STREAMS,
         chain_freshness: Some(chain_freshness.clone()),
         attestations: Some(Arc::clone(&attestations)),

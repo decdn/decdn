@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::admission::ProofAccepted;
+use super::admission::{Payer, ProofAccepted};
 use super::outcome::ServeStop;
 use super::proof_wait::ChunkProofs;
 use super::serve_waits::{ServeWaits, Wait};
@@ -36,6 +36,21 @@ pub(super) struct SendGuards {
     interval: Duration,
     /// The connection's paid mark, set when a proof on this stream commits.
     proof_accepted: ProofAccepted,
+}
+
+impl SendGuards {
+    /// The checks state for a free stream: the takedown and attestation
+    /// checks alone run before each send, since the stream reads no pool and
+    /// holds no cap.
+    pub(super) fn free(namespace: [u8; 32], proof_accepted: ProofAccepted) -> Self {
+        Self {
+            namespace,
+            held_signer_cap: None,
+            last_pool_check: Instant::now(),
+            interval: Duration::MAX,
+            proof_accepted,
+        }
+    }
 }
 
 /// How a wait for credit ended.
@@ -86,13 +101,16 @@ impl ClientHandler {
     ///   stop is in-band, with a clean `PoolExhausted` or `SignerCapExhausted`, so
     ///   the owner learns to fund a pool or raise a cap.
     ///
+    /// A free stream (`lane_key` `None`) runs the takedown and attestation
+    /// checks alone.
+    ///
     /// Returns the stop, or `None` when the stream may send.
     pub(super) async fn pre_send_checks(
         &self,
         send: &mut SendStream,
         recv: &mut RecvStream,
         hash: Hash,
-        lane_key: &LaneId,
+        lane_key: Option<&LaneId>,
         rate_per_mb: u64,
         guards: &mut SendGuards,
     ) -> anyhow::Result<Option<ServeStop>> {
@@ -104,6 +122,9 @@ impl ClientHandler {
             Self::terminate_unattested(send, recv, hash);
             return Ok(Some(ServeStop::Unattested));
         }
+        let Some(lane_key) = lane_key else {
+            return Ok(None);
+        };
         if guards.last_pool_check.elapsed() < guards.interval {
             return Ok(None);
         }
@@ -146,6 +167,9 @@ impl ClientHandler {
     /// per-frame proof-wait ceiling and the no-progress timeout of
     /// [`super::proof_wait`] end a payer that sends nothing.
     ///
+    /// A free stream (`payer` `None`) owes nothing, so it waits for no credit:
+    /// it runs the checks before each send and is ready.
+    ///
     /// # Errors
     ///
     /// A proof read that faults (a transport drop, a stalled or over-ceiling wait),
@@ -162,18 +186,29 @@ impl ClientHandler {
         waits: &mut ServeWaits,
         guards: &mut SendGuards,
         hash: Hash,
-        lane_key: LaneId,
-        lane: &Arc<Mutex<LaneDeliveryState>>,
+        payer: Option<&Payer>,
         rate_per_mb: u64,
         len: u64,
         delivered: u64,
         paid: &mut u64,
     ) -> anyhow::Result<Acquired> {
+        let Some(Payer { lane_key, lane }) = payer else {
+            return Ok(
+                match self
+                    .pre_send_checks(send, recv, hash, None, rate_per_mb, guards)
+                    .await?
+                {
+                    Some(stop) => Acquired::Stopped(stop),
+                    None => Acquired::Ready,
+                },
+            );
+        };
+        let lane_key = *lane_key;
         // One proof budget and one proof-wait ceiling for the whole wait.
         let mut proofs = ChunkProofs::start();
         loop {
             if let Some(stop) = self
-                .pre_send_checks(send, recv, hash, &lane_key, rate_per_mb, guards)
+                .pre_send_checks(send, recv, hash, Some(&lane_key), rate_per_mb, guards)
                 .await?
             {
                 return Ok(Acquired::Stopped(stop));

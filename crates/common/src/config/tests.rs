@@ -1884,6 +1884,7 @@ fn resolve_payment_rejects_zero_from_file() -> anyhow::Result<()> {
     let cli = crate::cli::run::PaymentArgs { rate_per_mb: None };
     let file = types::PaymentConfig {
         rate_per_mb: Some(0),
+        free_peers: None,
         frame_target_bytes: None,
         voucher_commit_interval_ms: None,
     };
@@ -1930,6 +1931,7 @@ fn resolve_payment_cli_overrides_file_and_passes_nonzero() -> anyhow::Result<()>
     };
     let file = types::PaymentConfig {
         rate_per_mb: Some(0),
+        free_peers: None,
         frame_target_bytes: None,
         voucher_commit_interval_ms: None,
     };
@@ -1956,12 +1958,53 @@ fn resolve_payment_defaults_when_unset() -> anyhow::Result<()> {
 }
 
 #[test]
+fn resolve_payment_parses_free_peers() -> anyhow::Result<()> {
+    let peer = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+    let file = types::PaymentConfig {
+        rate_per_mb: Some(10),
+        free_peers: Some(vec![peer.to_string()]),
+        frame_target_bytes: None,
+        voucher_commit_interval_ms: None,
+    };
+    let resolved = resolve_payment(&empty_payment_args(), Some(&file))?;
+    anyhow::ensure!(resolved.rate_per_mb == 10, "the public rate stays");
+    anyhow::ensure!(
+        resolved.free_peers == std::collections::HashSet::from([peer]),
+        "free_peers: {:?}",
+        resolved.free_peers
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_payment_rejects_an_invalid_free_peer() -> anyhow::Result<()> {
+    let file = types::PaymentConfig {
+        rate_per_mb: Some(10),
+        free_peers: Some(vec!["not-a-node-id".to_string()]),
+        frame_target_bytes: None,
+        voucher_commit_interval_ms: None,
+    };
+    let err = resolve_payment(&empty_payment_args(), Some(&file))
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("expected rejection for a bad free peer"))?
+        .to_string();
+    anyhow::ensure!(
+        err.contains("payment.free_peers[0]")
+            && err.contains("\"not-a-node-id\"")
+            && err.contains("NodeId"),
+        "error lacked context: {err}"
+    );
+    Ok(())
+}
+
+#[test]
 fn resolve_payment_threads_explicit_commit_interval() -> anyhow::Result<()> {
     // A non-zero explicit value threads through rather than falling back to
     // the default.
     for set in [Some(20u64), Some(1_000)] {
         let file = types::PaymentConfig {
             rate_per_mb: Some(10),
+            free_peers: None,
             frame_target_bytes: None,
             voucher_commit_interval_ms: set,
         };
@@ -5979,6 +6022,7 @@ fn resolve_payment_cli_rate_overrides_file_rate() -> anyhow::Result<()> {
     };
     let file = types::PaymentConfig {
         rate_per_mb: Some(1),
+        free_peers: None,
         frame_target_bytes: None,
         voucher_commit_interval_ms: None,
     };
@@ -5992,6 +6036,7 @@ fn resolve_payment_uses_file_when_cli_absent() -> anyhow::Result<()> {
     let cli = empty_payment_args();
     let file = types::PaymentConfig {
         rate_per_mb: Some(50),
+        free_peers: None,
         frame_target_bytes: None,
         voucher_commit_interval_ms: None,
     };

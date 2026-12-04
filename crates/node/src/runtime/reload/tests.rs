@@ -112,6 +112,7 @@ fn seed_resolved(rate: u64, level: LogLevel) -> ResolvedConfig {
         },
         payment: ResolvedPayment {
             rate_per_mb: rate,
+            free_peers: std::collections::HashSet::new(),
             frame_target_bytes: decdn_common::config::DEFAULT_FRAME_TARGET_BYTES,
             voucher_commit_interval_ms: decdn_common::config::DEFAULT_VOUCHER_COMMIT_INTERVAL_MS,
         },
@@ -373,6 +374,64 @@ async fn reload_waits_for_the_reload_in_progress() {
 /// `payment.*` is restart-required, so the reload path leaves it unparsed:
 /// even a `rate_per_mb = 0` (which the startup resolver rejects) reloads
 /// cleanly. Startup validation catches the invalid value.
+fn free_peers_state() -> RuntimeReloadState {
+    let (setter, _captured) = recording_setter();
+    RuntimeReloadState::new(
+        ObservabilityArgs {
+            log_level: None,
+            log_format: None,
+            metrics_port: None,
+            metrics_bind: None,
+            admin_port: None,
+            otlp_endpoint: None,
+        },
+        NetworkArgs::default(),
+        &seed_resolved(10, LogLevel::Info),
+        setter,
+    )
+}
+
+/// `payment.free_peers` reloads in place: the set the handler reads takes
+/// the new list, so a node joins the trusted set with no restart. Dropping
+/// the key empties the set.
+#[tokio::test]
+async fn reload_swaps_free_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+    let state = free_peers_state();
+    let live = state.free_peers();
+    assert!(live.load().is_empty());
+
+    let path = write_config(
+        dir.path(),
+        &format!("[payment]\nfree_peers = [\"{peer}\"]\n"),
+    );
+    state.reload(&path).await.unwrap();
+    assert_eq!(**live.load(), std::collections::HashSet::from([peer]));
+
+    let path = write_config(dir.path(), "[payment]\n");
+    state.reload(&path).await.unwrap();
+    assert!(live.load().is_empty());
+}
+
+/// An invalid `free_peers` entry fails the reload and keeps the running set.
+#[tokio::test]
+async fn reload_rejects_an_invalid_free_peer_and_keeps_the_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+    let state = free_peers_state();
+    let live = state.free_peers();
+    let path = write_config(
+        dir.path(),
+        &format!("[payment]\nfree_peers = [\"{peer}\"]\n"),
+    );
+    state.reload(&path).await.unwrap();
+
+    let path = write_config(dir.path(), "[payment]\nfree_peers = [\"nope\"]\n");
+    assert!(state.reload(&path).await.is_err());
+    assert_eq!(**live.load(), std::collections::HashSet::from([peer]));
+}
+
 #[tokio::test]
 async fn reload_ignores_invalid_rate_since_payment_is_restart_required() {
     let dir = tempfile::tempdir().unwrap();

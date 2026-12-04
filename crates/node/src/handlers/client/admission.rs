@@ -16,7 +16,8 @@
 //! before admission: it takes the node-wide and per-client slots and pins its
 //! blob (`InUse`) there, so unpaid opens cannot shed paid serves or hold blobs
 //! against capacity eviction. The empty blob sells no byte and skips
-//! admission.
+//! admission. A free stream, one this node quoted zero, admits at once with
+//! the pin and the load-shed slot and no funding gate.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -106,15 +107,30 @@ impl DeferredAdmission {
     pub(super) const fn set_total_bytes(&mut self, total_bytes: u64) {
         self.total_bytes = total_bytes;
     }
+
+    /// Whether the stream is free: this node quoted it zero, which it does
+    /// only to a peer in `payment.free_peers` (ADR 005 § Quote rules). A free
+    /// stream sends no proof, so it skips the first-proof wait, the funding
+    /// gates and the credit window.
+    pub(super) const fn is_free(&self) -> bool {
+        self.rate_per_mb == 0
+    }
+}
+
+/// The lane a paying stream pays on.
+pub(super) struct Payer {
+    /// The lane's key.
+    pub(super) lane_key: LaneId,
+    /// The lane.
+    pub(super) lane: Arc<Mutex<LaneDeliveryState>>,
 }
 
 /// A stream that passed admission: the lane it pays on and the checks that run
 /// before each send.
 pub(super) struct Admitted {
-    /// The lane's key.
-    pub(super) lane_key: LaneId,
-    /// The lane.
-    pub(super) lane: Arc<Mutex<LaneDeliveryState>>,
+    /// The lane the stream pays on, or `None` for a free stream
+    /// ([`DeferredAdmission::is_free`]).
+    pub(super) payer: Option<Payer>,
     /// The takedown, pool and signer checks that run before each send.
     pub(super) guards: SendGuards,
     /// The load-shed slot admission took, held for the rest of the stream, or
@@ -281,10 +297,23 @@ impl ClientHandler {
     /// names no lane and refuses `OwnerMismatch`; a bound request with no lane
     /// refuses `UnknownLane`. Both sign `NotFound`, so a requester cannot map
     /// lane existence.
+    ///
+    /// A free stream ([`DeferredAdmission::is_free`]) admits with no proof:
+    /// it takes the pin and the load-shed slot, and no funding gate runs.
     pub(super) async fn admit_on_first_proof(
         &self,
         adm: DeferredAdmission,
     ) -> Result<Admitted, ServeRejectReason> {
+        if adm.is_free() {
+            let pin = self.cache.hold_in_use(Hash::from_bytes(adm.req.hash));
+            let shed = self.admit_shed(&adm)?;
+            return Ok(Admitted {
+                payer: None,
+                guards: SendGuards::free(adm.req.namespace_id, adm.proof_accepted),
+                shed: Some(shed),
+                pin: Some(pin),
+            });
+        }
         // The payer's first proof starts admission and the pin. A paid stream
         // keeps its blob pinned for its life. The connection counts as paid
         // only once a proof commits (`acquire_credit`).
@@ -292,22 +321,7 @@ impl ClientHandler {
             return Err(ServeRejectReason::UnacceptedPool);
         };
         let pin = self.cache.hold_in_use(Hash::from_bytes(adm.req.hash));
-        let shed = match self.shed.try_admit(adm.class, adm.client_node_id) {
-            Ok(slot) => slot,
-            Err(reason) => {
-                self.metrics.load_shed_refused(reason);
-                tracing::debug!(
-                    ?reason,
-                    hash = %Hash::from_bytes(adm.req.hash),
-                    class = ?adm.class,
-                    "load-shed refusing a stream at admission"
-                );
-                return Err(match adm.class {
-                    RequestClass::CacheHit => ServeRejectReason::LoadShedHit,
-                    RequestClass::CacheMiss => ServeRejectReason::LoadShedMiss,
-                });
-            }
-        };
+        let shed = self.admit_shed(&adm)?;
         let funding = self
             .funding_gates(
                 &adm.req,
@@ -357,12 +371,32 @@ impl ClientHandler {
             .send_guards(&lane, adm.req.namespace_id, adm.proof_accepted)
             .await;
         Ok(Admitted {
-            lane_key,
-            lane,
+            payer: Some(Payer { lane_key, lane }),
             guards,
             shed: Some(shed),
             pin: Some(pin),
         })
+    }
+
+    /// The load-shed gate: a node-wide and per-client slot for the stream's
+    /// tier, held for the rest of the stream. It refuses `LoadShedHit` or
+    /// `LoadShedMiss` by the open's tier.
+    fn admit_shed(&self, adm: &DeferredAdmission) -> Result<ShedSlot, ServeRejectReason> {
+        self.shed
+            .try_admit(adm.class, adm.client_node_id)
+            .map_err(|reason| {
+                self.metrics.load_shed_refused(reason);
+                tracing::debug!(
+                    ?reason,
+                    hash = %Hash::from_bytes(adm.req.hash),
+                    class = ?adm.class,
+                    "load-shed refusing a stream at admission"
+                );
+                match adm.class {
+                    RequestClass::CacheHit => ServeRejectReason::LoadShedHit,
+                    RequestClass::CacheMiss => ServeRejectReason::LoadShedMiss,
+                }
+            })
     }
 
     /// Wait until the payer's first proof is buffered on `reader`, under the

@@ -92,7 +92,8 @@ pub enum NodeCommand {
     /// already speaks JSON-RPC doesn't need to also know which PID to
     /// signal. `observability.log_level`, `cache.pinned_hashes`,
     /// `cache.origins` (and `[cache.origin]`), `security.*`, the
-    /// `[content]` denylist, and `[load_shed]` are reloadable; other
+    /// `[content]` denylist, `[load_shed]` and `payment.free_peers` are
+    /// reloadable; other
     /// fields are logged as ignored. The authoritative
     /// list is the module doc of the node's `runtime/reload.rs` — when a
     /// section is added there, update this help text too. Both paths

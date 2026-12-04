@@ -317,13 +317,14 @@ impl ClientHandler {
         // nothing; the upstream open the handshake kept ends unpaid with it.
         adm.set_total_bytes(total_bytes);
         let mut reader = BufferedProofReader::default();
-        if let Err(e) = self.await_first_proof(conn, &mut recv, &mut reader).await {
-            return Err(super::wire::tag_frame_seen(e, &reader));
+        if !adm.is_free() {
+            if let Err(e) = self.await_first_proof(conn, &mut recv, &mut reader).await {
+                return Err(super::wire::tag_frame_seen(e, &reader));
+            }
+            first_byte.mark_first_proof();
         }
-        first_byte.mark_first_proof();
         let Admitted {
-            lane_key,
-            lane,
+            payer,
             guards,
             shed: _shed,
             pin: _pin,
@@ -331,7 +332,6 @@ impl ClientHandler {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse_admission(&mut send, reason).await,
         };
-        let lane = &lane;
 
         // (6) The two decoupled legs (ADR 037). The SERVE
         // leg runs HERE on the accept task — it MUST be `Send` (the iroh
@@ -524,9 +524,8 @@ impl ClientHandler {
                 serve_store,
                 Arc::clone(&serve_session),
                 &also_pace,
-                lane,
+                payer.as_ref(),
                 hash,
-                lane_key,
                 rate_per_mb,
                 req.byte_offset,
                 req.byte_len,
@@ -666,15 +665,16 @@ impl ClientHandler {
         // upstream USDC, but delivery is billed per chunk. A refusal rides in a
         // `StreamError` before any `ChunkData`.
         let mut reader = BufferedProofReader::default();
-        if let Err(e) = self.await_first_proof(conn, &mut recv, &mut reader).await {
-            return Err(super::wire::tag_frame_seen(e, &reader));
+        if !adm.is_free() {
+            if let Err(e) = self.await_first_proof(conn, &mut recv, &mut reader).await {
+                return Err(super::wire::tag_frame_seen(e, &reader));
+            }
+            // The wait for the proof is the payer's: the first-byte clock leaves
+            // it out.
+            first_byte.mark_first_proof();
         }
-        // The wait for the proof is the payer's: the first-byte clock leaves it
-        // out.
-        first_byte.mark_first_proof();
         let Admitted {
-            lane_key,
-            lane,
+            payer,
             guards,
             shed: _shed,
             pin: _pin,
@@ -682,7 +682,6 @@ impl ClientHandler {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse_admission(&mut send, reason).await,
         };
-        let lane = &lane;
 
         // (5) The two decoupled legs (ADR 037). Identical coordination
         // shape to the peer twin: the SERVE leg runs HERE on the accept task (it must
@@ -831,9 +830,8 @@ impl ClientHandler {
                 serve_store,
                 Arc::clone(&serve_session),
                 &also_pace,
-                lane,
+                payer.as_ref(),
                 hash,
-                lane_key,
                 rate_per_mb,
                 req.byte_offset,
                 req.byte_len,

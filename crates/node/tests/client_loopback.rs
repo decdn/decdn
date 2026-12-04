@@ -421,6 +421,77 @@ async fn client_delivery_roundtrip_advances_lane_state() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A peer in `payment.free_peers` gets a zero quote and the blob with no
+/// payment (ADR 005 § Quote rules): no binding, no lane, no proof. The node
+/// reads the live set per request, so a peer added to it mid-run gets the
+/// zero quote on its next request: before, the same unpaid request is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn free_peer_gets_a_zero_quote_and_pays_nothing() -> anyhow::Result<()> {
+    let payload = vec![0x5Au8; 1_572_864]; // 1.5 MiB: crosses a payment chunk
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+
+    let store = Arc::new(MemoryPoolStateStore::new());
+    let server_sk = fresh_key();
+    let server_id = server_sk.public();
+    let server_eth = operator_signer();
+    let metrics = Arc::new(Metrics::new());
+    let limiter = permissive_limiter(&metrics);
+    let store_dyn: Arc<dyn PoolStateStore> = store.clone();
+    let free_peers = decdn_node::handlers::client::FreePeers::default();
+    let handler = build_handler_configured(
+        server_id,
+        &server_eth,
+        &metrics,
+        limiter,
+        cache,
+        store_dyn,
+        RATE_PER_MB,
+        |deps| deps.free_peers = Arc::clone(&free_peers),
+    )?;
+
+    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+    let server_task = spawn_server(server_ep.clone(), handler);
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+    // A signer with no lane at this node: a paying stream would refuse at
+    // admission.
+    let ctx = unbound_context(Arc::new(PrivateKeySigner::random()), U256::ZERO);
+    let domain = stream_domain();
+    let fetch = || {
+        stream_fetch(
+            &client_ep,
+            target.clone(),
+            &ctx,
+            &domain,
+            server_eth.address(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            Duration::from_secs(20),
+        )
+    };
+
+    anyhow::ensure!(
+        fetch().await.is_err(),
+        "an unlisted peer with no lane must be refused"
+    );
+
+    free_peers.store(Arc::new(std::collections::HashSet::from([client_ep.id()])));
+    let got = fetch().await?;
+    anyhow::ensure!(
+        got.as_ref() == payload.as_slice(),
+        "delivered bytes mismatch"
+    );
+    anyhow::ensure!(
+        store.load_all()?.is_empty(),
+        "a free stream pays on no lane"
+    );
+
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
 /// Two different hashes fetched back-to-back over ONE [`WarmConnection`] reuse the
 /// single dialed connection: the server accepts exactly one connection and serves
 /// both hashes as separate bi-streams. A pull that closed the connection on
@@ -4439,76 +4510,6 @@ async fn client_byte_offset_returns_suffix() -> anyhow::Result<()> {
         only.last_bytes_delivered() == U256::from(wire),
         "bytes_delivered should be the aligned bao wire size {wire}, got {}",
         only.last_bytes_delivered()
-    );
-
-    shutdown([server_task], [&client_ep, &server_ep]).await?;
-    Ok(())
-}
-
-/// #252: the requester rejects a `rate_per_mb == 0` response on receive. A
-/// handler configured with rate 0 (and floor 0) signs a zero-rate response;
-/// `stream_fetch` must refuse it before paying anything.
-#[tokio::test(flavor = "multi_thread")]
-async fn client_rejects_zero_rate_response() -> anyhow::Result<()> {
-    let payload = b"zero-rate must be refused on receive".to_vec();
-    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
-
-    let client_signer = Arc::new(PrivateKeySigner::random());
-    let deposit = U256::from(10_000_000u64);
-    let store = Arc::new(MemoryPoolStateStore::new());
-    store.record(&LaneState::hydrate(
-        pool_id(),
-        client_signer.address(),
-        operator_addr(),
-        deposit,
-        u64::MAX,
-        U256::ZERO,
-        U256::ZERO,
-        None,
-        decdn_incentive::LaneChain::NONE,
-    ))?;
-
-    let server_sk = fresh_key();
-    let server_id = server_sk.public();
-    let server_eth = operator_signer();
-    let metrics = Arc::new(Metrics::new());
-    let limiter = permissive_limiter(&metrics);
-    let store_dyn: Arc<dyn PoolStateStore> = store.clone();
-    // rate 0 → the response advertises rate_per_mb = 0.
-    let handler = build_handler(
-        server_id,
-        &server_eth,
-        &metrics,
-        limiter,
-        cache,
-        store_dyn,
-        0,
-    )?;
-
-    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
-    let server_task = spawn_server(server_ep.clone(), handler);
-
-    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
-    let ctx = pool_context(&client_ep, client_signer, deposit);
-
-    let err = stream_fetch(
-        &client_ep,
-        target,
-        &ctx,
-        &stream_domain(),
-        server_eth.address(),
-        *hash.as_bytes(),
-        0,
-        now_us(),
-        Duration::from_secs(10),
-    )
-    .await
-    .err()
-    .ok_or_else(|| anyhow::anyhow!("zero-rate response must be rejected"))?;
-    anyhow::ensure!(
-        err.to_string().contains("rate") || err.to_string().contains("zero"),
-        "error should mention the zero rate: {err}"
     );
 
     shutdown([server_task], [&client_ep, &server_ep]).await?;

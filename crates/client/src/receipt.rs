@@ -668,7 +668,7 @@ pub struct ReceiptSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReceiptFault {
-    /// A response breaks a wire rule (zero rate, bad signature length) or its
+    /// A response breaks a wire rule (rate bound, signature length) or its
     /// signature does not parse.
     ResponseMalformed {
         /// The node.

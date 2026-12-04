@@ -308,6 +308,13 @@ pub fn write_validate_summary<W: std::io::Write>(
         "  rate_per_mb:              {}",
         resolved.payment.rate_per_mb
     )?;
+    if !resolved.payment.free_peers.is_empty() {
+        writeln!(
+            w,
+            "  free_peers:               {} (quoted zero)",
+            resolved.payment.free_peers.len()
+        )?;
+    }
     writeln!(
         w,
         "  log_level:                {}",
@@ -1104,6 +1111,7 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 
 [payment]
 # rate_per_mb = 10
+# free_peers = []                          # NodeIds of your own nodes and gateways; each gets a zero quote and pays nothing (ADR 005 § Quote rules); hot-reloadable
 # frame_target_bytes = 1048576              # serve-path wire-frame target in bytes (ADR 005 §cdn/client/v1); node-local, never negotiated; clamped down to the stream's credit; must be in 1..=1048576 (one payment chunk); default 1 MiB
 # voucher_commit_interval_ms = 5000        # background flush period (ms) for durable voucher persistence (ADR 003); must be > 0; default 5000 (5s)
 

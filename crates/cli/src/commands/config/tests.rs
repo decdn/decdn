@@ -280,11 +280,13 @@ fn default_config_template_covers_every_wired_field() {
 
     let config::types::PaymentConfig {
         rate_per_mb,
+        free_peers,
         frame_target_bytes,
         voucher_commit_interval_ms,
     } = &config::types::PaymentConfig::default();
     let payment = [
         ("rate_per_mb =", rate_per_mb.is_none()),
+        ("free_peers =", free_peers.is_none()),
         ("frame_target_bytes =", frame_target_bytes.is_none()),
         (
             "voucher_commit_interval_ms =",

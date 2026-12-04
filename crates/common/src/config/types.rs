@@ -918,6 +918,11 @@ pub enum S3Credentials {
 pub struct PaymentConfig {
     /// Rate per MB in USDC base units.
     pub rate_per_mb: Option<u64>,
+    /// Peers this node serves free: each `NodeId` (the canonical 64-char
+    /// lowercase-hex form) gets a zero quote and pays nothing (ADR 005 § Quote
+    /// rules). The operator lists its own nodes and gateways. Absent or empty
+    /// quotes `rate_per_mb` to every peer.
+    pub free_peers: Option<Vec<String>>,
     /// Target wire-frame size for the serve path, in bytes (ADR 005
     /// §`cdn/client/v1`). Absent => [`crate::config::DEFAULT_FRAME_TARGET_BYTES`]
     /// (1 MiB). Must be > 0.

@@ -540,7 +540,9 @@ fn voucher_wire_format_is_stable() -> Result<(), postcard::Error> {
 // --- Validation ----------------------------------------------------------
 
 #[test]
-fn stream_response_validate_rejects_zero_rate() {
+fn stream_response_validate_accepts_zero_rate() {
+    // A seller quotes zero to the peers it serves free (ADR 005 § Quote
+    // rules); paying nothing never harms a payer.
     let resp = StreamResponse {
         body: StreamResponseBody {
             rate_per_mb: 0,
@@ -548,7 +550,7 @@ fn stream_response_validate_rejects_zero_rate() {
         },
         ..sample_response()
     };
-    assert_eq!(resp.validate(), Err(MessageValidationError::RateIsZero));
+    assert_eq!(resp.validate(), Ok(()));
 }
 
 #[test]

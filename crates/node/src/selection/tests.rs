@@ -429,6 +429,20 @@ fn zero_score_candidates_group_together_for_tie_break() {
 }
 
 #[test]
+fn zero_quotes_order_by_rtt() {
+    // Free peers all score 0, so RTT decides between them: the nearer one
+    // wins every time, whatever the stake and random tiers say.
+    for _ in 0..64 {
+        let far = with_stake(make_candidate(1, 0, 80, 1.0), 10_000);
+        let near = with_stake(make_candidate(2, 0, 5, 1.0), 1_000);
+        let mid = make_candidate(3, 0, 20, 1.0);
+        let out = rank_candidates(vec![far, mid, near]);
+        let order: Vec<u8> = out.iter().map(|r| r.candidate.node_id[0]).collect();
+        assert_eq!(order, vec![2, 3, 1]);
+    }
+}
+
+#[test]
 fn zero_score_beats_positive_score() {
     // A zero-score candidate is strictly better than any positive-score
     // candidate and must not be tie-grouped with one.

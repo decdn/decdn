@@ -172,7 +172,7 @@ impl ClientMessage {
     /// Validate the payload's requester-side invariants, dispatching to the
     /// per-variant `validate()`. This is the single decode-then-validate seam a
     /// receive-path handler should call after [`crate::decode_message`] so the
-    /// zero-rate / signature-length / `ok`-`error` checks can't be silently
+    /// rate-bound / signature-length checks can't be silently
     /// skipped (they are not enforced at decode time — see
     /// [`StreamResponse::validate`]).
     ///
@@ -742,11 +742,12 @@ pub struct StreamResponseBody {
 }
 
 impl StreamResponse {
-    /// Validate requester-side invariants (ADR 005, #252):
+    /// Validate requester-side invariants (ADR 005):
     ///
-    /// - `rate_per_mb` within `(0, MAX_RATE_PER_MB]` (the decode path already
-    ///   enforces the upper bound via `deserialize_rate_per_mb`; this adds the
-    ///   zero-rate rule),
+    /// - `rate_per_mb` at most [`MAX_RATE_PER_MB`] (the decode path enforces
+    ///   the same bound via `deserialize_rate_per_mb`). A zero rate is valid:
+    ///   a seller quotes zero to the peers it serves free, and paying nothing
+    ///   never harms a payer,
     /// - `operator_sig` exactly [`OPERATOR_SIG_LEN`] bytes.
     ///
     /// The `ok`/`error` consistency rule is NOT here: `error` lives in
@@ -760,12 +761,6 @@ impl StreamResponse {
             return Err(MessageValidationError::RateTooLarge {
                 rate: self.body.rate_per_mb,
             });
-        }
-        // #252: requesters MUST reject a zero rate on receive. The decode hook
-        // only bounds the upper end; zero is a legitimate `u64` the wire
-        // accepts but a requester must not.
-        if self.body.rate_per_mb == 0 {
-            return Err(MessageValidationError::RateIsZero);
         }
         if self.operator_sig.len() != OPERATOR_SIG_LEN {
             return Err(MessageValidationError::InvalidOperatorSigLen {

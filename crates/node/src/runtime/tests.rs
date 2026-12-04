@@ -387,6 +387,7 @@ fn cfg_with_origins(origins: Vec<ResolvedOrigin>) -> (tempfile::TempDir, Resolve
         },
         payment: ResolvedPayment {
             rate_per_mb: 10,
+            free_peers: std::collections::HashSet::new(),
             frame_target_bytes: decdn_common::config::DEFAULT_FRAME_TARGET_BYTES,
             voucher_commit_interval_ms: decdn_common::config::DEFAULT_VOUCHER_COMMIT_INTERVAL_MS,
         },
