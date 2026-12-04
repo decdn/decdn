@@ -337,7 +337,8 @@ where
     /// `stop` decides when a target that makes no verified progress gives up.
     /// A target that gives up or fails keeps its landed bytes in its store for
     /// a resume, and is not exported. A store beside `dest` that holds a lost
-    /// export of the blob is removed instead, so the next run fetches it.
+    /// export of the blob is removed, and the same run fetches the blob again
+    /// from an empty store.
     ///
     /// # Errors
     ///
@@ -401,7 +402,10 @@ where
     /// An exported file that does not hash to the blob holds bytes that
     /// changed on disk after they verified. A store beside `dest` went with
     /// the export, so one more pass fetches the blob again from an empty
-    /// store; a second mismatch is a local fault and ends the target. Both
+    /// store; a second mismatch is a local fault and ends the target. A store
+    /// beside `dest` that holds a lost export of the blob is removed the same
+    /// way and the next pass fetches from an empty store; a second lost export
+    /// is a local fault and ends the target with [`StaleStoreEntry`]. Both
     /// passes share one [`SourceSet`], so the second continues each lane's
     /// voucher sequence. A caller's store keeps a lost export of the blob, so
     /// the target ends with [`StaleStoreEntry`] instead.
@@ -455,6 +459,12 @@ where
                     "the exported file does not match its hash; fetching it once more"
                 ),
                 Pass::Drifted => {}
+                Pass::Lost if pass == 0 => tracing::warn!(
+                    hash = %blake3::Hash::from_bytes(target.hash).to_hex(),
+                    dest = %target.dest.display(),
+                    "the download store held a lost export of the file; fetching it again"
+                ),
+                Pass::Lost => return Err(anyhow::Error::new(StaleStoreEntry)),
             }
         }
         Err(anyhow::Error::new(crate::HashMismatch))
@@ -465,8 +475,10 @@ where
     /// caller's store when `own_dir` is `None`. A failed pass stops the store
     /// in `own_dir` and keeps it for a resume. A pass that meets a lost export
     /// ([`StaleStoreEntry`]) removes the store instead, because only a new
-    /// store fetches that blob again. A store that cannot be removed then
-    /// ends the pass with the removal error, which names the store.
+    /// store fetches that blob again, and ends with [`Pass::Lost`]. A store
+    /// that cannot be removed then ends the pass with the removal error, which
+    /// names the store. A caller's store fails the pass with
+    /// [`StaleStoreEntry`].
     async fn fetch_pass(
         &self,
         own_dir: Option<&Path>,
@@ -492,7 +504,9 @@ where
                         store_dir.display()
                     )
                 })?;
-            } else if let Err(shutdown) = dir.shutdown().await {
+                return Ok(Pass::Lost);
+            }
+            if let Err(shutdown) = dir.shutdown().await {
                 tracing::warn!(
                     error = %decdn_common::redact::sanitize_err_chain(&shutdown),
                     "store shutdown after a failed fetch"
@@ -587,6 +601,9 @@ enum Pass {
     Exported,
     /// The exported file failed its hash and was removed, with the store.
     Drifted,
+    /// The download's own store held a lost export of the blob and was
+    /// removed, so a new pass fetches from an empty store.
+    Lost,
 }
 
 /// How a pass that exported `target` ends: its `dest` hashes to the blob, or
