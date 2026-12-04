@@ -2048,8 +2048,9 @@ fn stream_error(read_err: anyhow::Error, fetch_err: Option<anyhow::Error>) -> an
 /// striping across `holders` with at most `max_sources` lanes at once (a
 /// holder discovery adds later can take a free lane), and print the summary
 /// line. The store beside `output` (`<output>.decdn`) stays in place on a
-/// failure for a later resume. The caller persists each lane's voucher watermark after the
-/// fetch. Returns the size of the finished file, which the verified bytes
+/// failure for a later resume. A store that holds a lost export of the blob
+/// is removed instead. The caller persists each lane's voucher watermark
+/// after the fetch. Returns the size of the finished file, which the verified bytes
 /// prove.
 async fn download_to_file<P>(
     deps: &LaneDeps<'_, P>,

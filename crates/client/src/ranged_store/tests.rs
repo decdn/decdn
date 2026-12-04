@@ -451,14 +451,14 @@ fn assert_local_fault(err: &anyhow::Error) {
 
 /// A directory made read-only until the guard drops, which restores it.
 #[cfg(unix)]
-struct ReadOnlyDir(std::path::PathBuf);
+pub(crate) struct ReadOnlyDir(std::path::PathBuf);
 
 #[cfg(unix)]
 impl ReadOnlyDir {
     /// Make `dir` read-only. `None` when this process still writes into it,
     /// as root does: a test of a refused write has nothing to test then. Any
     /// other process must see the write refused.
-    fn new(dir: &std::path::Path) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn new(dir: &std::path::Path) -> anyhow::Result<Option<Self>> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
         let guard = Self(dir.to_path_buf());
@@ -963,10 +963,10 @@ async fn exported_entry(
     Ok(root)
 }
 
-/// An export whose file is still there but cannot be read is a read error,
-/// not a lost export: the error keeps its I/O cause, so fault classification
-/// judges it. A directory in place of the file fails the read for any user,
-/// root included.
+/// An export path that something still holds, but that cannot be read, is a
+/// store fault, not a lost export. The error names the path and keeps its I/O
+/// cause, so fault classification judges it. A directory in place of the
+/// file fails the read for any user, root included.
 #[tokio::test]
 async fn an_unreadable_export_that_is_there_is_an_error() -> anyhow::Result<()> {
     let total = 4 * GROUP;
@@ -989,7 +989,97 @@ async fn an_unreadable_export_that_is_there_is_an_error() -> anyhow::Result<()> 
             .any(|io| io.kind() == io::ErrorKind::IsADirectory),
         "the read's I/O cause stays in the chain: {err:#}"
     );
+    assert!(
+        err.downcast_ref::<decdn_bao_range::StoreFault>().is_some(),
+        "{err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("is there but cannot be read"),
+        "the error names what to move: {err:#}"
+    );
     dir.shutdown().await
+}
+
+/// A complete entry that was never exported reads the store's own data file,
+/// and no file is at its export path. A read that fails for a reason other
+/// than a missing file is a store fault, not a lost export: a transient read
+/// error must not cost the store. A directory in place of the data file fails
+/// the read for any user, root included.
+#[tokio::test]
+async fn an_unexported_entry_that_cannot_be_read_is_not_a_lost_export() -> anyhow::Result<()> {
+    let total = 4 * GROUP;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("out.bin");
+    let store_dir = tmp.path().join("store");
+    let dir = BlobDir::open(&store_dir).await?;
+    let store = dir.blob(root, total, Some(dest.clone())).await?;
+    let whole = decdn_bao_range::align_range(0, total, total)?;
+    store
+        .admit(whole.clone(), bao_for(root, &plaintext, outboard, &whole))
+        .await?;
+    drop(store);
+    dir.shutdown().await?;
+    let data_dir = store_dir.join("data");
+    let data_file = std::fs::read_dir(&data_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "data"))
+        .ok_or_else(|| anyhow::anyhow!("no data file in {}", data_dir.display()))?;
+    std::fs::remove_file(&data_file)?;
+    std::fs::create_dir(&data_file)?;
+
+    let dir = BlobDir::open(&store_dir).await?;
+    let reopened = dir.blob(root, total, Some(dest.clone())).await?;
+    assert!(!dest.exists(), "nothing is at the export path");
+    let err = reopened
+        .is_lost_export()
+        .await
+        .expect_err("a read error that is not a missing file is not a lost export");
+    assert!(
+        err.downcast_ref::<decdn_bao_range::StoreFault>().is_some(),
+        "{err:#}"
+    );
+    assert!(format!("{err:#}").contains("store read of"), "{err:#}");
+    dir.shutdown().await
+}
+
+/// An export path that cannot be checked, under a directory this process
+/// cannot search, is a store fault with the read's `PermissionDenied` cause,
+/// not a lost export.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_export_path_that_cannot_be_checked_is_an_error() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let total = 4 * GROUP;
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().join("out");
+    std::fs::create_dir(&parent)?;
+    let dest = parent.join("out.bin");
+    let store_dir = tmp.path().join("store");
+    let root = exported_entry(&store_dir, &dest, total).await?;
+
+    let dir = BlobDir::open(&store_dir).await?;
+    let reopened = dir.blob(root, total, Some(dest.clone())).await?;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000))?;
+    // Root searches the directory anyway: there is nothing to test then.
+    let checked = if std::fs::metadata(&dest).is_err() {
+        Some(reopened.is_lost_export().await)
+    } else {
+        None
+    };
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
+    dir.shutdown().await?;
+    let Some(checked) = checked else {
+        return Ok(());
+    };
+    let err = checked.expect_err("an export path that cannot be checked is not a lost export");
+    assert!(denies_permission(&err), "{err:#}");
+    assert!(
+        err.downcast_ref::<decdn_bao_range::StoreFault>().is_some(),
+        "{err:#}"
+    );
+    Ok(())
 }
 
 /// A store that cannot answer for the entry is an error, not "no lost
@@ -1006,6 +1096,14 @@ async fn a_stopped_stores_status_error_is_an_error() -> anyhow::Result<()> {
     let dir = BlobDir::open(&store_dir).await?;
     let reopened = dir.blob(root, total, Some(dest)).await?;
     dir.shutdown().await?;
-    assert!(reopened.is_lost_export().await.is_err());
+    let err = reopened
+        .is_lost_export()
+        .await
+        .expect_err("a stopped store cannot say");
+    assert!(format!("{err:#}").contains("store status of"), "{err:#}");
+    assert!(
+        err.downcast_ref::<decdn_bao_range::StoreFault>().is_some(),
+        "{err:#}"
+    );
     Ok(())
 }

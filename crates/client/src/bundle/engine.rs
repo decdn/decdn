@@ -79,7 +79,7 @@ use crate::lane_sources::{FirstLeg, LaneSources, discovery_span};
 use crate::lanes::{LaneDeps, LanePayer, STALL_WINDOW, SettleOnDrop};
 use crate::ordered_writes::OrderedWrites;
 use crate::pool_route::PoolPasses;
-use crate::ranged_store::{BlobDir, StaleStoreEntry};
+use crate::ranged_store::BlobDir;
 use crate::receipt::ReceiptEvidence;
 use crate::scheduler::{BUILD_DRAIN, fold_late_escrow};
 use crate::session::{ChainConfig, DepositPolicy, DiscoveryOptions, PaymentPoolChain, PullSite};
@@ -1728,10 +1728,13 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// Fill blob `hash` into `store` through the acquire loop, across
     /// `targets`' holders. The blob is exported to `staging` once every byte is
     /// present. An entry passes the run's store ([`Self::entry_store`]): a
-    /// lost export of the blob in it ([`StaleStoreEntry`]) fails the entry and
+    /// lost export of the blob in it
+    /// ([`StaleStoreEntry`](crate::ranged_store::StaleStoreEntry)) fails the
+    /// entry and
     /// marks the store for removal at the run's end. The manifest passes `None`
     /// and keeps a store of its own beside `staging`, which goes with the
-    /// export, so a later manifest fetch never meets a lost export of it.
+    /// export. A lost export in that store fails the fetch and removes the
+    /// store, as for a download.
     ///
     /// The entry's size is a proven one: a discovery answer's, or else a
     /// whole-blob first open's header. A manifest size that differs from the
@@ -1775,6 +1778,7 @@ impl<P: Provider + Clone> PullCtx<P> {
             Some(&self.lane_cap),
             &self.pass.recovery,
         );
+        let in_run_store = store.is_some();
         let holders = sources.holders_from(targets);
         if holders.is_empty() && self.routed_elsewhere(targets) {
             return Err(anyhow!(
@@ -1825,11 +1829,10 @@ impl<P: Provider + Clone> PullCtx<P> {
         .await;
         on_drop.disarm();
         sources.persist_watermarks().await;
-        if result
-            .as_ref()
-            .is_err_and(|err| err.downcast_ref::<StaleStoreEntry>().is_some())
-        {
-            self.run_store.note_lost_export();
+        // A manifest's own store is removed as it fails, so only an entry's
+        // lost export marks the run's store.
+        if in_run_store {
+            self.run_store.note_entry_result(&result);
         }
         result.map_err(|err| match &self.hints {
             Some(hints) => hints.annotate(err, &sources.fault_context()),

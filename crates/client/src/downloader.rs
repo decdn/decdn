@@ -23,6 +23,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context as _;
+
 use crate::RangedStore;
 use crate::credential::{CredentialSlot, RunDemand};
 use crate::health::PeerHealth;
@@ -339,8 +341,10 @@ where
     ///
     /// # Errors
     ///
-    /// A `dest` with no file name, a store open, export or removal error, a
-    /// second exported file that fails its hash ([`crate::HashMismatch`]), or
+    /// A `dest` with no file name, a store open, read, export or removal
+    /// error, a store that holds a lost export of the blob (a stale-store
+    /// error), a second exported file that fails its hash
+    /// ([`crate::HashMismatch`]), or
     /// the error the fetch ends a target with: a fatal fault, a unanimous
     /// verdict of the sources, or [`crate::GaveUp`]. The first failing target
     /// aborts the batch; targets already written stay on disk.
@@ -459,9 +463,10 @@ where
     /// One pass of [`Self::fetch_one`]: through the store in `own_dir`, which
     /// the pass opens and removes once the blob is exported, or through the
     /// caller's store when `own_dir` is `None`. A failed pass stops the store
-    /// in `own_dir` and keeps it for a resume, except after a lost export
-    /// ([`StaleStoreEntry`]): only a new store fetches that blob again, so
-    /// the pass removes it.
+    /// in `own_dir` and keeps it for a resume. A pass that meets a lost export
+    /// ([`StaleStoreEntry`]) removes the store instead, because only a new
+    /// store fetches that blob again. A store that cannot be removed then
+    /// ends the pass with the removal error, which names the store.
     async fn fetch_pass(
         &self,
         own_dir: Option<&Path>,
@@ -479,15 +484,18 @@ where
         };
         let dir = BlobDir::open(store_dir).await?;
         if let Err(e) = self.fetch_target(&dir, target, sources, run).await {
-            let closed = if e.downcast_ref::<StaleStoreEntry>().is_some() {
-                dir.remove().await
-            } else {
-                dir.shutdown().await
-            };
-            if let Err(closed) = closed {
+            if e.downcast_ref::<StaleStoreEntry>().is_some() {
+                dir.remove().await.with_context(|| {
+                    format!(
+                        "the download store {} holds a lost export of this file and cannot be \
+                         removed; remove it and run again",
+                        store_dir.display()
+                    )
+                })?;
+            } else if let Err(shutdown) = dir.shutdown().await {
                 tracing::warn!(
-                    error = %decdn_common::redact::sanitize_err_chain(&closed),
-                    "closing the store after a failed fetch"
+                    error = %decdn_common::redact::sanitize_err_chain(&shutdown),
+                    "store shutdown after a failed fetch"
                 );
             }
             return Err(e);

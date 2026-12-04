@@ -15,8 +15,10 @@
 //! lost export once no file is at that path: the entry reads complete, its
 //! bytes cannot be read, and a fresh import into it is ignored. A fetch that
 //! meets one ends with `StaleStoreEntry`, and only a new store fetches that
-//! blob again. Any other failed read of the entry is a store error, which
-//! the fetch returns as it is.
+//! blob again. The store cannot say why a file did not open, so a lost export
+//! is told by the files alone: the store's own data file for the entry is
+//! gone, which a move out removes, and no file is at the export path. A
+//! complete entry that fails its read in any other state is a store fault.
 //!
 //! The store is keyed by offset. It holds the size `bound` the planner works
 //! to and the `proven` size: a size proof sets both
@@ -75,11 +77,12 @@ pub(crate) fn store_dir_for(dest: &Path) -> anyhow::Result<PathBuf> {
 /// The store holds a lost export of the blob a fetch needs: the entry reads
 /// complete, but no file is at the path the blob was exported to, so its
 /// bytes cannot be read and a fresh import into the entry is ignored. Only a
-/// new store fetches the blob again, so the store goes when the run ends.
+/// new store fetches the blob again. A download's own store is removed when
+/// its fetch fails. A bundle run's store is removed when the run closes it.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "the download store holds a lost export of this file; the store is removed when the run \
-     ends, and the next run fetches the file again"
+    "the download store holds a lost export of this file; the store is removed by the time the \
+     run ends, and a new fetch gets the file again"
 )]
 pub(crate) struct StaleStoreEntry;
 
@@ -91,6 +94,9 @@ pub(crate) struct StaleStoreEntry;
 pub(crate) struct BlobDir {
     fs: FsStore,
     path: PathBuf,
+    /// The options the store opened with: where it keeps each entry's data
+    /// file, and which entries it keeps in its database instead.
+    opts: Options,
 }
 
 impl BlobDir {
@@ -104,18 +110,21 @@ impl BlobDir {
         tokio::fs::create_dir_all(path)
             .await
             .with_context(|| format!("create store dir {}", path.display()))?;
-        let fs = FsStore::load_with_opts(path.join("blobs.db"), Options::new(path))
+        let opts = Options::new(path);
+        let fs = FsStore::load_with_opts(path.join("blobs.db"), opts.clone())
             .await
             .with_context(|| format!("open store {}", path.display()))?;
         Ok(Self {
             fs,
             path: path.to_path_buf(),
+            opts,
         })
     }
 
     /// A [`ClientRangedStore`] for `root` in this directory, sized to
     /// `bound_hint` until a size is proven. `export_to` is where `finalize`
-    /// puts the complete blob, if anywhere.
+    /// puts the complete blob, if anywhere, and where
+    /// [`ClientRangedStore::is_lost_export`] looks for an earlier export.
     ///
     /// # Errors
     ///
@@ -126,7 +135,14 @@ impl BlobDir {
         bound_hint: u64,
         export_to: Option<PathBuf>,
     ) -> anyhow::Result<ClientRangedStore> {
-        ClientRangedStore::open_in(Store::from(self.fs.clone()), root, bound_hint, export_to).await
+        let mut store =
+            ClientRangedStore::open_in(Store::from(self.fs.clone()), root, bound_hint, export_to)
+                .await?;
+        store.own_data = Some(OwnData {
+            path: self.opts.path.data_path(&Hash::from_bytes(root)),
+            inlined_up_to: self.opts.inline.max_data_inlined,
+        });
+        Ok(store)
     }
 
     /// Commit everything the store holds and stop it. A store that is dropped
@@ -191,6 +207,17 @@ impl StoreState {
     }
 }
 
+/// Where a file store keeps one entry's own data.
+#[derive(Debug, Clone)]
+struct OwnData {
+    /// The entry's own data file. An export that moves the data out removes
+    /// it, and the entry then refers to the exported file.
+    path: PathBuf,
+    /// The size up to which the store keeps the data in its database
+    /// instead, so no export moves it.
+    inlined_up_to: u64,
+}
+
 /// Every chunk of a `size`-byte blob.
 fn whole(size: u64) -> ChunkRanges {
     ChunkRanges::from(ChunkNum(0)..ChunkNum::chunks(size))
@@ -228,6 +255,9 @@ pub struct ClientRangedStore {
     /// Set once `finalize` exported the blob: the store's entry then refers to
     /// the exported file, which a second export must not copy onto itself.
     exported: AtomicBool,
+    /// Where a file store keeps this entry's own data. `None` for a store
+    /// that keeps no files.
+    own_data: Option<OwnData>,
     /// A test's hold on this store's ingest writes, once set.
     #[cfg(test)]
     write_gate: std::sync::OnceLock<Arc<WriteGate>>,
@@ -347,21 +377,31 @@ impl ClientRangedStore {
             present_grew: Arc::default(),
             export_to,
             exported: AtomicBool::new(false),
+            own_data: None,
             #[cfg(test)]
             write_gate: std::sync::OnceLock::new(),
         })
     }
 
     /// Whether the store holds a lost export of the blob ([`StaleStoreEntry`]):
-    /// its entry reads complete, its first byte cannot be read, and no file
-    /// is at the export path, the file the entry refers to.
+    /// its entry reads complete, its first byte cannot be read, the store's
+    /// own data file for it is gone, and no file is at the export path.
+    ///
+    /// The store reports any file that does not open (missing, refused, or
+    /// one open file too many) with one error, so the files decide. An export
+    /// that moves the data out removes the store's own data file. A complete
+    /// entry with no own data file therefore reads the exported file. The
+    /// export path is the path an earlier export used: a download's store sits
+    /// beside its `dest`, and a bundle's staging path follows from the hash.
     ///
     /// # Errors
     ///
-    /// The store cannot answer for the entry, or a complete entry cannot be
-    /// read for any other reason: the file at the export path is there, or
-    /// the store has no export path. The error keeps the read's cause, so
-    /// fault classification sees the I/O error under it.
+    /// The store cannot answer for the entry. Or a complete entry cannot be
+    /// read, and it is not a lost export: the store keeps its data in its
+    /// database or keeps no files, its own data file is there, something is
+    /// at the export path, the store has no export path, or a path cannot be
+    /// checked. Each error carries [`decdn_bao_range::StoreFault`] and keeps
+    /// its cause, so fault classification judges it as this side's fault.
     pub(crate) async fn is_lost_export(&self) -> anyhow::Result<bool> {
         if self.root == decdn_protocol::EMPTY_ROOT {
             return Ok(false);
@@ -371,10 +411,11 @@ impl ClientRangedStore {
             .blobs()
             .status(self.hash)
             .await
-            .with_context(|| format!("store status of {}", self.hash))?;
-        if !matches!(status, BlobStatus::Complete { .. }) {
+            .with_context(|| format!("store status of {}", self.hash))
+            .context(decdn_bao_range::StoreFault)?;
+        let BlobStatus::Complete { size } = status else {
             return Ok(false);
-        }
+        };
         let Err(read) = self
             .store
             .blobs()
@@ -385,16 +426,27 @@ impl ClientRangedStore {
             return Ok(false);
         };
         let read = anyhow::Error::from(read).context(format!("store read of {}", self.hash));
-        let Some(path) = &self.export_to else {
-            return Err(read);
+        let fault = |err: anyhow::Error| err.context(decdn_bao_range::StoreFault);
+        let (Some(own), Some(export)) = (&self.own_data, &self.export_to) else {
+            return Err(fault(read));
         };
-        match tokio::fs::try_exists(path).await {
-            Ok(false) => Ok(true),
-            Ok(true) => Err(read),
-            Err(probe) => {
-                Err(read.context(format!("check export path {}: {probe}", path.display())))
-            }
+        if size <= own.inlined_up_to {
+            return Err(fault(read));
         }
+        if file_at(&own.path, &read).await.map_err(fault)? {
+            return Err(fault(read.context(format!(
+                "the store's data file {} is there but cannot be read",
+                own.path.display()
+            ))));
+        }
+        if file_at(export, &read).await.map_err(fault)? {
+            return Err(fault(read.context(format!(
+                "the store's export {} is there but cannot be read; move or delete it to fetch \
+                 the file again",
+                export.display()
+            ))));
+        }
+        Ok(true)
     }
 
     /// A fresh in-memory store for `root`, sized to `bound_hint` until a size
@@ -415,6 +467,7 @@ impl ClientRangedStore {
             present_grew: Arc::default(),
             export_to: None,
             exported: AtomicBool::new(false),
+            own_data: None,
             #[cfg(test)]
             write_gate: std::sync::OnceLock::new(),
         }
@@ -989,6 +1042,17 @@ impl From<WriteFailed> for anyhow::Error {
     }
 }
 
+/// Whether something is at `path`, checked after `read` failed. A path that
+/// cannot be checked is an error whose cause is the check's I/O error, which
+/// says more than the read's: the store reports any file that does not open
+/// with one error.
+async fn file_at(path: &Path, read: &anyhow::Error) -> anyhow::Result<bool> {
+    tokio::fs::try_exists(path).await.map_err(|probe| {
+        anyhow::Error::from(probe)
+            .context(format!("check {} after a failed {read:#}", path.display()))
+    })
+}
+
 /// Where a verified item's content ends, if it is a leaf.
 fn leaf_end(item: &BaoContentItem) -> Option<u64> {
     match item {
@@ -1257,4 +1321,4 @@ impl crate::source::IngestStore for ClientRangedStore {
     clippy::panic,
     clippy::indexing_slicing
 )] // tests
-mod tests;
+pub(crate) mod tests;
