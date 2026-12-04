@@ -567,7 +567,7 @@ impl ClientHandler {
                 .await;
         }
 
-        // Country deny-list gate (`security.deny_countries`). The refusal
+        // Region deny-list gate (`security.deny_regions`). The refusal
         // depends on who asks, not on the blob, so it comes before every
         // gate that reads the blob, the lane or the chain. A relayed
         // connection carries no client address and passes.

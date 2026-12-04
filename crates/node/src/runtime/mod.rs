@@ -732,7 +732,7 @@ async fn build_infra(
     ));
     limiter.set_geo_filter(
         crate::geo_filter::GeoFilter::from_security(&cfg.security)
-            .context("failed to load the country deny list")?,
+            .context("failed to load the region deny list")?,
     );
     // Attach the limiter to the reload state so SIGHUP / admin reloads
     // can forward `[security]` changes via `ConnectionLimiter::reload`

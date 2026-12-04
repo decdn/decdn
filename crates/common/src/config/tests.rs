@@ -6662,31 +6662,39 @@ fn resolve_security_max_concurrent_handlers_file_override() {
 }
 
 #[test]
-fn resolve_security_normalizes_and_dedups_deny_countries() {
+fn resolve_security_normalizes_and_dedups_deny_regions() {
     let s = sec_with(|s| {
-        s.deny_countries = Some(vec![" kp".into(), "IR".into(), "KP".into()]);
-        s.geoip_database = Some("/var/lib/geo/country.mmdb".into());
+        s.deny_regions = Some(vec![
+            " kp".into(),
+            "IR".into(),
+            "KP".into(),
+            "ua-43".into(),
+            "UA-14".into(),
+        ]);
+        s.geoip_database = Some("/var/lib/geo/city.mmdb".into());
     });
     let resolved = resolve_security(Some(&s)).expect("valid deny list");
-    assert_eq!(resolved.deny_countries, ["KP", "IR"]);
+    assert_eq!(resolved.deny_regions, ["KP", "IR", "UA-43", "UA-14"]);
 }
 
 #[test]
-fn resolve_security_rejects_a_malformed_country_code() {
-    let s = sec_with(|s| {
-        s.deny_countries = Some(vec!["KOR".into()]);
-        s.geoip_database = Some("/var/lib/geo/country.mmdb".into());
-    });
-    let err = resolve_security(Some(&s)).expect_err("three letters");
-    assert!(
-        format!("{err:#}").contains("security.deny_countries"),
-        "{err:#}"
-    );
+fn resolve_security_rejects_a_malformed_region_code() {
+    for bad in ["KOR", "K", "UA-", "UA-1234", "UA-4_", "-43", "UA-43-1"] {
+        let s = sec_with(|s| {
+            s.deny_regions = Some(vec![bad.into()]);
+            s.geoip_database = Some("/var/lib/geo/city.mmdb".into());
+        });
+        let err = resolve_security(Some(&s)).expect_err(bad);
+        assert!(
+            format!("{err:#}").contains("security.deny_regions"),
+            "{bad}: {err:#}"
+        );
+    }
 }
 
 #[test]
-fn resolve_security_rejects_deny_countries_without_a_database() {
-    let s = sec_with(|s| s.deny_countries = Some(vec!["KP".into()]));
+fn resolve_security_rejects_deny_regions_without_a_database() {
+    let s = sec_with(|s| s.deny_regions = Some(vec!["KP".into()]));
     let err = resolve_security(Some(&s)).expect_err("no database");
     assert!(
         format!("{err:#}").contains("security.geoip_database"),

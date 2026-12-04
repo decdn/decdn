@@ -338,39 +338,50 @@ mechanism.
    Semantics:
    [ADR 011 § Removing a wrongful entry](../adr/011-content-takedown.md#removing-a-wrongful-entry).
 
-## Refusing clients by country
+## Refusing clients by region
 
 A node sees the IP of every client that connects directly. An operator who
-must not serve some countries (for example under US sanctions law) lists them.
+must not serve some regions (for example under US sanctions law) lists them.
 Compliance is the operator's duty, and this list is the operator's tool for it.
 No firewall or proxy is needed.
 
-1. Download a MaxMind-format country database. GeoLite2-Country (MaxMind
-   account and licence key) and DB-IP Country Lite (free, CC-BY) both work. The
-   node does not ship one.
+1. Download a MaxMind-format database. The node does not ship one.
+   - For country entries (`"KP"`), DB-IP Country Lite (free, CC-BY, about
+     8 MB) or GeoLite2-Country (MaxMind account and licence key) both work.
+   - For subdivision entries (`"UA-43"`, an ISO 3166-2 code), the database
+     must carry subdivision codes. GeoLite2-City does. DB-IP City Lite lists
+     subdivisions by name only, so the node refuses it with a subdivision
+     entry at startup and at reload.
 2. Set both keys in `[security]`:
 
    ```toml
    [security]
-   deny_countries = ["KP", "IR"]
-   geoip_database = "/var/lib/decdn/country.mmdb"
+   deny_regions = ["KP", "IR", "UA-43"]
+   geoip_database = "/var/lib/decdn/city.mmdb"
    ```
 
-3. Start the node, or send `SIGHUP`. A reload that cannot read the file fails
-   as a whole and keeps the previous list.
+   A country entry denies the whole country. A subdivision entry denies only
+   that subdivision.
+3. Start the node, or send `SIGHUP`. A reload that cannot read the file, or
+   that pairs a subdivision entry with a database without subdivision codes,
+   fails as a whole and keeps the previous list.
 
-A client whose IP maps to a listed country gets `Declined` on its request and
+A client whose IP maps to a listed region gets `Declined` on its request and
 looks for another node. The count is `decdn_serve_stream_rejected_region_denied_total`.
 
 To update the data, replace the file and send `SIGHUP`. The node re-reads the
 file on every reload.
 
 The node serves a client in these cases, because it has no knowledge of the
-client's country:
+client's region:
 
 - The client arrives through a relay. A relayed connection carries no client
   address. A client that later gets a direct path is judged on that address.
 - The database does not list the address.
+
+The filter is only as accurate as the database. Before you rely on a
+subdivision entry, look up a few addresses that you know are in that
+subdivision and check that your database tags them with its code.
 
 A node keeps no log of client IPs for this check.
 

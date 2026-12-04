@@ -859,7 +859,7 @@ struct SecuritySection {
     /// rules as `PinnedHashesSection::engine` — populated via
     /// [`RuntimeReloadState::attach_limiter`] before the select loop.
     limiter: std::sync::Mutex<Option<Arc<ConnectionLimiter>>>,
-    /// The resolved section and the country filter built from it. The
+    /// The resolved section and the region filter built from it. The
     /// database file is read in `resolve`, so an unreadable file fails the
     /// reload before any section swaps and the live filter stays.
     buf: std::sync::Mutex<Option<(ResolvedSecurity, Option<Arc<GeoFilter>>)>>,
@@ -909,7 +909,7 @@ impl ReloadableSection for SecuritySection {
             section = self.name(),
             security_attached,
             max_concurrent_handlers = resolved.max_concurrent_handlers,
-            denied_countries = resolved.deny_countries.len(),
+            denied_regions = resolved.deny_regions.len(),
             "config reload section applied"
         );
     }

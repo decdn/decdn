@@ -550,8 +550,8 @@ enum ServeRejectReason {
     BlobTooLarge,
     /// The blob is on this operator's local denylist (ADR 011 §Local Denylist).
     HashDenied,
-    /// The client's direct IP maps to a country on this operator's
-    /// `security.deny_countries` list. Ships [`StreamError::Declined`] (see
+    /// The client's direct IP maps to a country or subdivision on this
+    /// operator's `security.deny_regions` list. Ships [`StreamError::Declined`] (see
     /// [`Self::wire_error`]): this node will not serve the client, and the
     /// client asks other nodes.
     RegionDenied,

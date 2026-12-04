@@ -3044,35 +3044,52 @@ pub fn resolve_security_into(
         );
     }
 
-    let mut deny_countries = Vec::new();
+    let mut deny_regions = Vec::new();
     for (i, raw) in file
-        .and_then(|s| s.deny_countries.as_deref())
+        .and_then(|s| s.deny_regions.as_deref())
         .unwrap_or_default()
         .iter()
         .enumerate()
     {
         let code = raw.trim().to_ascii_uppercase();
         bag.check_with(
-            code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()),
-            "security.deny_countries",
-            || format!("security.deny_countries[{i}]={raw:?} is not an ISO 3166-1 alpha-2 code (two letters, e.g. \"KP\")"),
+            is_region_code(&code),
+            "security.deny_regions",
+            || format!("security.deny_regions[{i}]={raw:?} is not an ISO 3166-1 alpha-2 country code (\"KP\") or an ISO 3166-2 subdivision code (\"UA-43\")"),
         );
-        if !deny_countries.contains(&code) {
-            deny_countries.push(code);
+        if !deny_regions.contains(&code) {
+            deny_regions.push(code);
         }
     }
     let geoip_database = file.and_then(|s| s.geoip_database.clone());
     bag.check_with(
-        deny_countries.is_empty() || geoip_database.is_some(),
+        deny_regions.is_empty() || geoip_database.is_some(),
         "security.geoip_database",
-        || "security.deny_countries needs security.geoip_database: the node maps client IPs to countries with an operator-supplied .mmdb file".to_owned(),
+        || "security.deny_regions needs security.geoip_database: the node maps client IPs to regions with an operator-supplied .mmdb file".to_owned(),
     );
 
     ResolvedSecurity {
         max_concurrent_handlers,
-        deny_countries,
+        deny_regions,
         geoip_database,
     }
+}
+
+/// Whether `code` is two upper-case letters (an ISO 3166-1 alpha-2 country),
+/// optionally followed by `-` and one to three upper-case letters or digits (an
+/// ISO 3166-2 subdivision).
+fn is_region_code(code: &str) -> bool {
+    let (country, subdivision) = match code.split_once('-') {
+        Some((country, subdivision)) => (country, Some(subdivision)),
+        None => (code, None),
+    };
+    country.len() == 2
+        && country.bytes().all(|b| b.is_ascii_uppercase())
+        && subdivision.is_none_or(|s| {
+            (1..=3).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
 }
 
 /// Resolve node-local load-shedding thresholds.

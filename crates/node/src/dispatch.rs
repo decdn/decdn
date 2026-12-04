@@ -240,7 +240,7 @@ pub struct ConnectionLimiter {
     /// 0`), `Some(arc)` otherwise. Reload swaps the whole `Arc` in;
     /// every take loads it lock-free.
     pools: ArcSwapOption<Pools>,
-    /// The operator's country deny list, `None` when no country is denied.
+    /// The operator's region deny list, `None` when no region is denied.
     /// Reload swaps it, and every stream reads it lock-free.
     geo: ArcSwapOption<GeoFilter>,
     metrics: Arc<Metrics>,
@@ -248,7 +248,7 @@ pub struct ConnectionLimiter {
 
 impl ConnectionLimiter {
     /// Construct a limiter from the resolved security configuration. It
-    /// denies no country until [`Self::set_geo_filter`] installs a filter.
+    /// denies no region until [`Self::set_geo_filter`] installs a filter.
     pub fn new(cfg: &ResolvedSecurity, metrics: Arc<Metrics>) -> Self {
         Self {
             pools: ArcSwapOption::from(build_pools(cfg.max_concurrent_handlers)),
@@ -257,14 +257,15 @@ impl ConnectionLimiter {
         }
     }
 
-    /// Install the country deny list, or remove it with `None`. Startup calls
+    /// Install the region deny list, or remove it with `None`. Startup calls
     /// it once and every config reload calls it again, which is how a replaced
     /// database file takes effect.
     pub fn set_geo_filter(&self, filter: Option<Arc<GeoFilter>>) {
         self.geo.store(filter);
     }
 
-    /// Whether `conn` comes from a country on the operator's deny list.
+    /// Whether `conn` comes from a country or subdivision on the operator's
+    /// deny list.
     ///
     /// A relay-routed connection shows no client address, so it is not
     /// denied. The lookup reads the live path on every call, so a connection

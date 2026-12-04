@@ -965,19 +965,22 @@ pub struct SecurityConfig {
     /// pools. Default: 256.
     /// `0` disables both caps (no concurrency limit).
     pub max_concurrent_handlers: Option<u32>,
-    /// ISO 3166-1 alpha-2 country codes this node refuses to serve, for
-    /// example `["KP", "IR"]`. A request from a client whose direct IP maps to
-    /// one of them gets the `Declined` refusal. Compliance with sanctions law
-    /// is the operator's duty; this list is the operator's tool for it.
-    /// A client that arrives through a relay shows no address, and the node
-    /// serves it. Needs `geoip_database`. Default: empty (no filtering).
-    pub deny_countries: Option<Vec<String>>,
-    /// Path of a MaxMind-format country database (GeoLite2-Country,
-    /// DB-IP Country Lite, or any `.mmdb` with `country.iso_code`) that maps
-    /// client IPs to countries. The operator supplies the file. The node reads
-    /// it at startup and again on every config reload, so replacing the file
-    /// and reloading updates the data. An address the database does not
-    /// list is served. Default: unset.
+    /// Regions this node refuses to serve. An entry is an ISO 3166-1 alpha-2
+    /// country code (`"KP"`) or an ISO 3166-2 subdivision code (`"UA-43"`).
+    /// A request from a client whose direct IP maps to a listed country, or
+    /// to a listed subdivision, gets the `Declined` refusal. Compliance with
+    /// sanctions law is the operator's duty; this list is the operator's tool
+    /// for it. A client that arrives through a relay shows no address, and
+    /// the node serves it. Needs `geoip_database`, and a subdivision entry
+    /// needs a database that carries subdivisions (a City database).
+    /// Default: empty (no filtering).
+    pub deny_regions: Option<Vec<String>>,
+    /// Path of a `MaxMind`-format database (`GeoLite2`, DB-IP Lite, or any `.mmdb`
+    /// with `country.iso_code` and, for subdivision entries,
+    /// `subdivisions[].iso_code`) that maps client IPs to regions. The
+    /// operator supplies the file. The node reads it at startup and again on
+    /// every config reload, so replacing the file and reloading updates the
+    /// data. An address the database does not list is served. Default: unset.
     pub geoip_database: Option<PathBuf>,
 }
 

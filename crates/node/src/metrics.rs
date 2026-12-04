@@ -1784,8 +1784,9 @@ pub struct DecdnMetrics {
     /// discharged. Visible name:
     /// `decdn_serve_stream_rejected_hash_denied_total`.
     pub serve_stream_rejected_hash_denied: Counter,
-    /// Delivery refused because the client's direct IP maps to a country on
-    /// this operator's `security.deny_countries` list. Signed as `Declined`.
+    /// Delivery refused because the client's direct IP maps to a country or
+    /// subdivision on this operator's `security.deny_regions` list. Signed as
+    /// `Declined`.
     /// A relayed client shows no address and is not counted here. Visible
     /// name: `decdn_serve_stream_rejected_region_denied_total`.
     pub serve_stream_rejected_region_denied: Counter,
@@ -3008,8 +3009,8 @@ recorders! {
     /// operator's local denylist (ADR 011 §Local Denylist).
     serve_stream_rejected_hash_denied => serve_stream_rejected_hash_denied.inc();
 
-    /// Record a `serve_stream` delivery refused because the client's country is
-    /// on the operator's `security.deny_countries` list.
+    /// Record a `serve_stream` delivery refused because the client's region is
+    /// on the operator's `security.deny_regions` list.
     serve_stream_rejected_region_denied => serve_stream_rejected_region_denied.inc();
 
     /// Record a `serve_stream` delivery refused because the blob is on the
