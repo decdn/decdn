@@ -278,11 +278,11 @@ fn locked_deposit(ctx: &Mutex<PoolContext>) -> anyhow::Result<U256> {
 const CHUNK_BYTES: u64 = 1024;
 
 /// How often the acquire loop wakes on its own, for every fetch: it
-/// re-checks its lanes and stores, which is how a lone source that cooled
-/// after a stall comes back, and a delegated fetch reports what it still
-/// needs to its credential slot ([`crate::CredentialSlot::report`]). Gating
-/// the wake on the slot leaves a cooled lone source idle until its stall
-/// ends.
+/// re-checks its lanes and stores, and a delegated fetch reports what it
+/// still needs to its credential slot ([`crate::CredentialSlot::report`]).
+/// A cooled source wakes the loop at its own deadline
+/// ([`crate::source_set::SourceSet::next_wake`]); this wake is the backstop
+/// for a wait that no other timer covers.
 pub(crate) const ACQUIRE_WAKE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A multi-source unit's live progress across its gaps, which [`fill_gap`]
