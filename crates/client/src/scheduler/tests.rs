@@ -3253,6 +3253,65 @@ async fn one_source_one_reset_then_recovery_completes() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A lone source that stalls mid-blob trips the lane watchdog, cools, and is
+/// opened again from the gap until the blob is whole. Each reader wedges after
+/// 6 MiB of wire bytes, so the 12 MiB blob takes two stalls and three opens.
+/// The store is in memory and does its work on the test's runtime, so the
+/// paused clock does not run ahead of it, and each reopen comes at a fixed
+/// virtual time: the first-byte grace and one lane watchdog window after the
+/// last open, plus the first cooldown. A loop that waits past the cooldown
+/// for another timer reopens later than that.
+#[tokio::test(start_paused = true)]
+async fn a_lone_stalled_source_recovers_after_it_cools() -> anyhow::Result<()> {
+    /// Over three times the expected 84 s, and well short of the source's
+    /// 1 h stall, after which a wedged reader delivers on its own.
+    const RECOVERY_BOUND: Duration = Duration::from_mins(5);
+    let data = blob(12 * 1024 * 1024);
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let src = ScriptedSource::new(data.clone())?
+        .stall_after(6 * 1024 * 1024, Duration::from_hours(1))
+        .paying(Arc::clone(&ledger));
+    let (root, total) = (src.root(), src.total_bytes());
+    let (store, dir) = fresh_store(root, total);
+    let provider = StaticSources::new(vec![candidate(src.clone(), ledger, 0xA1, None)])?;
+    let (pacer, funder) = (BudgetPacer::new(), no_funding());
+    let fetch = run_acquire(&store, &provider, root, total, &pacer, &funder, 4, None);
+    tokio::time::timeout(RECOVERY_BOUND, fetch)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the lone stalled source did not finish the blob within {RECOVERY_BOUND:?} of \
+                 virtual time; opens: {:?}",
+                src.opened_ranges()
+            )
+        })??;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    // Each reopen starts at the store's first missing byte, past the last
+    // open's: a reopen at or before it would pull the landed prefix again.
+    let legs = src.timeline();
+    assert!(
+        legs.len() >= 2
+            && legs
+                .iter()
+                .zip(legs.iter().skip(1))
+                .all(|(last, next)| next.0 > last.0),
+        "the source stalled and was reopened from the gap: {legs:?}"
+    );
+    // A stalled reader trips the watchdog after the first-byte grace and one
+    // more window, and the source is usable again one cooldown later.
+    let reopen_by = super::FIRST_BYTE_GRACE + LANE_WATCHDOG + crate::health::COOL_BASE;
+    for (last, next) in legs.iter().zip(legs.iter().skip(1)) {
+        let waited = next.1 - last.1;
+        assert!(
+            waited <= reopen_by,
+            "the source was reopened {waited:?} after its last open, past the \
+             {reopen_by:?} its stall and cooldown take: the loop waited past the cooldown"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_reserve_source_joins_when_a_lane_cools() -> anyhow::Result<()> {
     let data = blob(8 * 1024 * 1024);

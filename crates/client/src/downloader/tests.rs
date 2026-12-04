@@ -773,37 +773,6 @@ async fn a_drifted_export_in_a_callers_store_is_stale() -> anyhow::Result<()> {
     store.shutdown().await
 }
 
-/// A lone source that stalls mid-blob trips the lane watchdog, cools, and
-/// comes back to finish the blob from the gap: one holder recovers.
-#[tokio::test(start_paused = true)]
-async fn a_lone_stalled_source_recovers_after_it_cools() -> anyhow::Result<()> {
-    let blob = payload(12 * 1024 * 1024);
-    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
-    let source = ScriptedSource::new(blob.clone())?
-        .stall_after(6 * 1024 * 1024, Duration::from_hours(1))
-        .paying(Arc::clone(&ledger));
-    let root = source.root();
-    let total = u64::try_from(blob.len())?;
-
-    let downloader = downloader(vec![candidate(source, ledger, 0xA1)])?;
-    let dir = tempfile::tempdir()?;
-    let dest = dir.path().join("model.bin");
-    let stop = StopPolicy::new(false, None, Arc::new(ProgressClock::new()));
-    downloader
-        .fetch_to_paths_until(
-            &[DownloadTarget {
-                hash: root,
-                total_bytes: ProvenSize::assume_for_tests(total),
-                dest: &dest,
-            }],
-            None,
-            &stop,
-        )
-        .await?;
-    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file must be identical");
-    Ok(())
-}
-
 /// A download whose lone source never delivers gives up once the stop
 /// policy's limit passes without a verified byte, and the target is not
 /// promoted.
