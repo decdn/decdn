@@ -422,11 +422,8 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
         });
         return Verdict::new(Source, cause);
     }
-    if err.downcast_ref::<LocalPullFault>().is_some()
-        || is_local_disk_fault(err)
-        || is_store_fault(err)
-    {
-        return Verdict::new(Fatal(FatalScope::Command), Cause::OurFault);
+    if let Some(scope) = local_fault_scope(err) {
+        return Verdict::new(Fatal(scope), Cause::OurFault);
     }
     if err.downcast_ref::<BlobTooLarge>().is_some() {
         return Verdict::new(Fatal(FatalScope::Item), Cause::Oversize);
@@ -528,17 +525,56 @@ pub fn says_absent(err: &anyhow::Error) -> bool {
         .is_some_and(|refused| matches!(refused.error(), StreamError::NotFound))
 }
 
+/// The kinds of the I/O errors in `err`'s chain.
+fn io_kinds(err: &anyhow::Error) -> impl Iterator<Item = std::io::ErrorKind> + '_ {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)
+}
+
 /// Whether `err`'s chain holds an I/O error only this machine can fix.
 fn is_local_disk_fault(err: &anyhow::Error) -> bool {
     use std::io::ErrorKind;
+    io_kinds(err).any(|kind| {
+        matches!(
+            kind,
+            ErrorKind::PermissionDenied
+                | ErrorKind::StorageFull
+                | ErrorKind::ReadOnlyFilesystem
+                | ErrorKind::NotADirectory
+                | ErrorKind::IsADirectory
+                | ErrorKind::FileTooLarge
+        )
+    })
+}
+
+/// What a fault of this machine stops, or `None` when `err` is not one. A
+/// failure to write one entry's export destination ends that entry
+/// ([`is_export_file_fault`]); every other local fault meets every entry.
+fn local_fault_scope(err: &anyhow::Error) -> Option<FatalScope> {
+    if is_export_file_fault(err) {
+        return Some(FatalScope::Item);
+    }
+    (err.downcast_ref::<LocalPullFault>().is_some()
+        || is_local_disk_fault(err)
+        || is_store_fault(err))
+    .then_some(FatalScope::Command)
+}
+
+/// Whether `err` is a failure to write one entry's export destination that
+/// belongs to that file alone: a permission, a path of the wrong kind, or a
+/// file larger than the destination file system allows. A full or read-only
+/// disk meets every entry and is not one.
+fn is_export_file_fault(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
     err.chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| {
+        .any(<dyn std::error::Error>::is::<crate::ranged_store::ExportFault>)
+        && !io_kinds(err)
+            .any(|kind| matches!(kind, ErrorKind::StorageFull | ErrorKind::ReadOnlyFilesystem))
+        && io_kinds(err).any(|kind| {
             matches!(
-                io.kind(),
+                kind,
                 ErrorKind::PermissionDenied
-                    | ErrorKind::StorageFull
-                    | ErrorKind::ReadOnlyFilesystem
                     | ErrorKind::NotADirectory
                     | ErrorKind::IsADirectory
                     | ErrorKind::FileTooLarge

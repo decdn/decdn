@@ -55,6 +55,30 @@ use iroh_blobs::store::fs::options::Options;
 use crate::sink::{StashedFault, decode_failure};
 use crate::source::IngestEnd;
 
+/// A failure to write one blob's export destination. It keeps the failure as
+/// its source, so fault classification finds the I/O error under it and can
+/// tell a fault of this one file from a fault of the whole store.
+#[derive(Debug)]
+pub(crate) struct ExportFault(pub(crate) Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for ExportFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the export destination could not be written")
+    }
+}
+
+impl std::error::Error for ExportFault {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+/// An export destination failure as a [`RangedStoreError::Backend`] marked
+/// [`ExportFault`].
+fn export_backend(e: impl std::error::Error + Send + Sync + 'static) -> RangedStoreError {
+    backend(ExportFault(Box::new(e)))
+}
+
 /// Verified items in flight between the decode loop and the store's import
 /// task.
 const IMPORT_CAP: usize = 32;
@@ -1255,7 +1279,7 @@ impl RangedStore for ClientRangedStore {
             }
             if proven == 0 {
                 if let Some(path) = &self.export_to {
-                    tokio::fs::write(path, b"").await.map_err(backend)?;
+                    tokio::fs::write(path, b"").await.map_err(export_backend)?;
                 }
                 self.exported.store(true, Ordering::SeqCst);
                 return Ok(());
@@ -1274,7 +1298,7 @@ impl RangedStore for ClientRangedStore {
             if let Some(path) = &self.export_to {
                 // The store exports only to an absolute path; a download's
                 // destination can be relative to the working directory.
-                let target = std::path::absolute(path).map_err(backend)?;
+                let target = std::path::absolute(path).map_err(export_backend)?;
                 self.store
                     .blobs()
                     .export_with_opts(ExportOptions {
@@ -1284,7 +1308,7 @@ impl RangedStore for ClientRangedStore {
                     })
                     .finish()
                     .await
-                    .map_err(backend)?;
+                    .map_err(export_backend)?;
             }
             self.exported.store(true, Ordering::SeqCst);
             Ok(())
