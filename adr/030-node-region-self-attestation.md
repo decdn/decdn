@@ -34,7 +34,9 @@ Regional notice lists are a compliance affordance for honest operators. They do 
 
 A false region, declared at registration or set later, takes the node out of the real region's list ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). The protocol does not prevent this. Two backstops apply, and both are off-protocol: (a) the operator's legal exposure in its real jurisdiction, and (b) the latency-vs.-claim reputation penalty ([§ Soft mitigation: latency-vs.-claim reputation penalty (canonical)](#soft-mitigation-latency-vs-claim-reputation-penalty-canonical)), which taxes the false claim continuously. Region misreporting is not a protocol offense. The protocol has no ground truth to measure it against, and a ground truth would need the oracle that this ADR rejects.
 
-### Privacy disposition unchanged
+### A false region is provable by third parties
+
+Discovery publishes the node's direct addresses ([ADR 001 § Node Discovery (Registry)](001-network.md#node-discovery-registry)). Anyone can look up the location of those addresses. A third party can therefore show that a declared region is false. A false region does not protect an operator from the law of its real jurisdiction. Documentation, the website and marketing call a region declared or self-attested. They never call it verified.
 
 [ADR 017](017-privacy.md#adr-017-privacy-analysis) classifies self-reported region (P-03, P-12, P-13) as accepted T2 exposure. The region is public by intent, for client selection. It is inherent to the discoverability of a CDN that serves regional clients.
 
