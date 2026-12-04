@@ -3060,6 +3060,25 @@ where
     ))
 }
 
+/// Clear an extra-worker count that no running worker accounts for.
+///
+/// Every extra worker is a future in `workers`, so the count is zero whenever
+/// `workers` is empty. A count left over then means an end path skipped its
+/// decrement, which would hold [`acquire`]'s completion check shut: the fetch
+/// could never complete, and would end only in an error such as
+/// [`crate::GaveUp`], or never. A debug build asserts on the mismatch first; a
+/// release build logs it here and clears the count.
+fn settle_lost_extras(extras_running: &mut usize, workers_empty: bool, hash: [u8; 32]) {
+    if workers_empty && *extras_running != 0 {
+        tracing::error!(
+            hash = %blake3::Hash::from_bytes(hash).to_hex(),
+            extras_running = *extras_running,
+            "extra workers counted with no worker running; clearing the count"
+        );
+        *extras_running = 0;
+    }
+}
+
 /// Fill `target.ranges` of one blob from `sources` (ADR 039 § Dynamic
 /// segmentation and tail-stealing).
 ///
@@ -3379,13 +3398,13 @@ where
     let mut batch_late: Option<anyhow::Error> = None;
     let result: anyhow::Result<()> = async {
         loop {
-            // Every extra worker is a future in `workers`, so `extras_running`
-            // is zero whenever `workers` is empty. A missed decrement would
-            // hold the completion check below shut.
+            // A lost extra-worker count: asserted in debug, settled in
+            // release ([`settle_lost_extras`]).
             debug_assert!(
                 !workers.is_empty() || extras_running == 0,
                 "{extras_running} extra workers counted with no worker running"
             );
+            settle_lost_extras(&mut extras_running, workers.is_empty(), hash);
             if running.is_empty()
                 && ready.is_empty()
                 && extras_running == 0
