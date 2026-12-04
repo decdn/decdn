@@ -449,32 +449,70 @@ fn assert_local_fault(err: &anyhow::Error) {
     );
 }
 
+/// A directory made read-only until the guard drops, which restores it.
+#[cfg(unix)]
+struct ReadOnlyDir(std::path::PathBuf);
+
+#[cfg(unix)]
+impl ReadOnlyDir {
+    /// Make `dir` read-only. `None` when this process still writes into it,
+    /// as root does: a test of a refused write has nothing to test then. Any
+    /// other process must see the write refused.
+    fn new(dir: &std::path::Path) -> anyhow::Result<Option<Self>> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))?;
+        let guard = Self(dir.to_path_buf());
+        let probe = dir.join(".write-probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::remove_file(&probe)?;
+            return Ok(None);
+        }
+        Ok(Some(guard))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let restored = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        debug_assert!(restored.is_ok(), "{restored:?}");
+    }
+}
+
+/// Whether `err`'s chain holds a `PermissionDenied` I/O error.
+#[cfg(unix)]
+fn denies_permission(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
 /// A store whose data directory refuses writes fails the ingest with the
 /// `PermissionDenied` I/O error still in its chain, and the fault judges as
 /// this side's.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let total = 1024 * KIB;
     let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
     let tmp = tempfile::tempdir()?;
     let store = ClientRangedStore::on_disk(tmp.path(), root, total).await?;
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data)?;
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))?;
+    let Some(read_only) = ReadOnlyDir::new(&data)? else {
+        return store.close().await;
+    };
     let range = decdn_bao_range::align_range(0, 0, total)?;
     let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
     let ingested = store.ingest_stream(&range, body, None, total).await;
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))?;
+    drop(read_only);
     store.close().await?;
-    let Err(err) = ingested else {
-        return Ok(()); // as root, mode bits do not refuse the write
-    };
+    let err = ingested
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the ingest must fail on a read-only store dir"))?;
     assert!(
-        err.chain()
-            .filter_map(|cause| cause.downcast_ref::<io::Error>())
-            .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+        denies_permission(&err),
         "the chain keeps the store's I/O error: {err:#}"
     );
     assert_local_fault(&err);
@@ -488,7 +526,6 @@ async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyho
 #[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir()?;
     let out = tmp.path().join("out");
     std::fs::create_dir(&out)?;
@@ -499,19 +536,19 @@ async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow
     let whole = fresh_store(root, total).exporting_to(out.join("whole"));
     whole.admit_prefix(&plaintext, total).await?;
 
-    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555))?;
+    let Some(read_only) = ReadOnlyDir::new(&out)? else {
+        return Ok(());
+    };
     let finalized = [empty.finalize().await, whole.finalize().await];
-    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))?;
+    drop(read_only);
     for finalized in finalized {
-        let Err(err) = finalized else {
-            return Ok(()); // as root, mode bits do not refuse the write
-        };
+        let err = finalized
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("finalize must fail on a read-only export dir"))?;
         assert_matches!(err, RangedStoreError::Backend(_));
         let err = anyhow::Error::from(err);
         assert!(
-            err.chain()
-                .filter_map(|cause| cause.downcast_ref::<io::Error>())
-                .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+            denies_permission(&err),
             "the backend error keeps its I/O source: {err:#}"
         );
         assert_local_fault(&err);
@@ -524,26 +561,22 @@ async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow
 #[cfg(unix)]
 #[tokio::test]
 async fn a_store_dir_under_a_read_only_parent_fails_the_open() -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir()?;
     let parent = tmp.path().join("parent");
     std::fs::create_dir(&parent)?;
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
+    let Some(read_only) = ReadOnlyDir::new(&parent)? else {
+        return Ok(());
+    };
     let opened = BlobDir::open(&parent.join("store")).await;
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
+    drop(read_only);
     let err = match opened {
         Ok(dir) => {
             dir.shutdown().await?;
-            return Ok(()); // as root, mode bits do not refuse the write
+            anyhow::bail!("the open must fail under a read-only parent");
         }
         Err(err) => err,
     };
-    assert!(
-        err.chain()
-            .filter_map(|cause| cause.downcast_ref::<io::Error>())
-            .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
-        "{err:#}"
-    );
+    assert!(denies_permission(&err), "{err:#}");
     assert_local_fault(&err);
     Ok(())
 }
@@ -556,7 +589,6 @@ async fn a_store_dir_under_a_read_only_parent_fails_the_open() -> anyhow::Result
 #[tokio::test]
 async fn an_import_past_the_channel_fails_with_the_stores_error() -> anyhow::Result<()> {
     use bao_tree::io::fsm::{ResponseDecoder, ResponseDecoderNext};
-    use std::os::unix::fs::PermissionsExt;
     let total = 1024 * KIB;
     let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
     let range = decdn_bao_range::align_range(0, 0, total)?;
@@ -578,22 +610,22 @@ async fn an_import_past_the_channel_fails_with_the_stores_error() -> anyhow::Res
     let store = ClientRangedStore::on_disk(tmp.path(), root, total).await?;
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data)?;
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))?;
+    let Some(read_only) = ReadOnlyDir::new(&data)? else {
+        return store.close().await;
+    };
     let imported = store
         .import(
             std::num::NonZeroU64::new(total).ok_or_else(|| anyhow::anyhow!("zero"))?,
             items,
         )
         .await;
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))?;
+    drop(read_only);
     store.close().await?;
-    let Err(err) = imported else {
-        return Ok(()); // as root, mode bits do not refuse the write
-    };
+    let err = imported
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("the import must fail on a read-only store dir"))?;
     assert!(
-        err.chain()
-            .filter_map(|cause| cause.downcast_ref::<io::Error>())
-            .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+        denies_permission(&err),
         "the store's own error, not the closed channel: {err:#}"
     );
     Ok(())
