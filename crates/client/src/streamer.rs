@@ -452,6 +452,7 @@ where
             if let Err(err) = copied {
                 tracing::debug!(
                     hash = %blake3::Hash::from_bytes(hash).to_hex(),
+                    len = proven,
                     error = %decdn_common::redact::sanitize_err_chain(&err),
                     "the stream's cache copy failed; a revisit fetches again"
                 );

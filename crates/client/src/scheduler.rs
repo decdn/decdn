@@ -3065,8 +3065,9 @@ where
 /// Every extra worker is a future in `workers`, so the count is zero whenever
 /// `workers` is empty. A count left over then means an end path skipped its
 /// decrement, which would hold [`acquire`]'s completion check shut: the fetch
-/// would end only by [`crate::GaveUp`], or never. A debug build asserts on the
-/// mismatch first; a release build logs it here and clears the count.
+/// could never complete, and would end only in an error such as
+/// [`crate::GaveUp`], or never. A debug build asserts on the mismatch first; a
+/// release build logs it here and clears the count.
 fn settle_lost_extras(extras_running: &mut usize, workers_empty: bool, hash: [u8; 32]) {
     if workers_empty && *extras_running != 0 {
         tracing::error!(
@@ -3397,9 +3398,8 @@ where
     let mut batch_late: Option<anyhow::Error> = None;
     let result: anyhow::Result<()> = async {
         loop {
-            // Every extra worker is a future in `workers`, so `extras_running`
-            // is zero whenever `workers` is empty. A missed decrement would
-            // hold the completion check below shut.
+            // A lost extra-worker count: asserted in debug, settled in
+            // release ([`settle_lost_extras`]).
             debug_assert!(
                 !workers.is_empty() || extras_running == 0,
                 "{extras_running} extra workers counted with no worker running"
