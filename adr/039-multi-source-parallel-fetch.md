@@ -82,8 +82,14 @@ Local faults end the fetch, because only the user can fix them:
 
 - an escrow that no local record credits,
 - a local store or disk fault,
-- a keystore failure,
-- the client's size cap, for this item only.
+- a keystore failure.
+
+Two local faults end only their item:
+
+- the client's size cap,
+- a refusal of one entry's export destination: a permission error, a path of the wrong kind, or a file larger than the destination file system allows. The failed entry is reported, and the other entries of the bundle continue.
+
+The client scopes an export fault by where the write happened, not by the kind of the I/O error. A full or read-only disk ends every entry. A fault of the shared store ends every entry, whatever its I/O kind.
 
 A voucher rejection for the watermark of one lane can carry a bundle that heals the lane ledger. The client heals the ledger and retries the source, within a retry budget. A lane-watermark rejection that the client heals but cannot resume within the retry budget cools that source, and its range moves to another source. Each other lane keeps its own watermark. A rejection that no bundle can heal acts as `Declined` or `Unfunded` from that source ([ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics)).
 

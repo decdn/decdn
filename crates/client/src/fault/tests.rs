@@ -3,6 +3,13 @@ use crate::driver::PoolExhausted;
 use crate::{BlobTooLarge, LocalPullFault, UpstreamRefused, UpstreamVoucherRejected};
 use decdn_protocol::client::{StreamError, VoucherRejectReason};
 
+/// An export destination write that failed with an I/O error of `kind`.
+fn export_fault(kind: std::io::ErrorKind) -> anyhow::Error {
+    anyhow::Error::from(decdn_bao_range::RangedStoreError::Backend(Box::new(
+        crate::ranged_store::ExportFault(Box::new(std::io::Error::from(kind))),
+    )))
+}
+
 fn refusal(error: StreamError) -> anyhow::Error {
     anyhow::Error::new(UpstreamRefused::mid_stream(error))
 }
@@ -469,4 +476,37 @@ fn a_local_fault_outranks_every_arm_that_blames_the_source() {
     let judged = super::verdict(&err);
     assert_eq!(judged.fault, Fault::Fatal(FatalScope::Command));
     assert!(!judged.cause.blames_source());
+}
+
+/// A failure to write one entry's export destination ends that entry when the
+/// file alone is at fault. A full or read-only disk, and a store fault of the
+/// same I/O kind, end the command.
+#[test]
+fn an_export_destination_fault_ends_only_its_entry() {
+    use std::io::ErrorKind;
+    let store_write =
+        |kind| anyhow::Error::from(std::io::Error::from(kind)).context("store import of a blob");
+    let cases = [
+        (export_fault(ErrorKind::PermissionDenied), FatalScope::Item),
+        (export_fault(ErrorKind::IsADirectory), FatalScope::Item),
+        (export_fault(ErrorKind::FileTooLarge), FatalScope::Item),
+        (export_fault(ErrorKind::StorageFull), FatalScope::Command),
+        (
+            export_fault(ErrorKind::ReadOnlyFilesystem),
+            FatalScope::Command,
+        ),
+        (
+            store_write(ErrorKind::PermissionDenied),
+            FatalScope::Command,
+        ),
+        (store_write(ErrorKind::FileTooLarge), FatalScope::Command),
+    ];
+    for (err, scope) in cases {
+        let judged = super::verdict(&err);
+        assert_eq!(
+            (judged.fault, judged.cause),
+            (Fault::Fatal(scope), super::Cause::OurFault),
+            "{err:#}"
+        );
+    }
 }
