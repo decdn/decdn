@@ -387,6 +387,27 @@ subdivision and check that your database tags them with its code.
 
 A node keeps no log of client IPs for this check.
 
+## Client IPs and logs
+
+A client's NodeId is a persistent key, and the node sees the client's IP on a
+direct connection. A log that pairs the two links every later session under
+that NodeId to that IP. A client that connected once without its VPN stays
+linked to its real address. A log that holds client addresses is personal data
+under GDPR and Swiss data-protection law, so keeping less also reduces your
+liability.
+
+Keep NodeId-to-IP records only as long as you need them to run the node, and
+delete them after that. Check these places:
+
+- **The node's own logs.** At `info` level and above, the node does not log
+  client addresses. At `debug` level it logs the client address when the
+  dispatch cap refuses a connection. Run `debug` only while you investigate.
+- **Your firewall, load balancer and cloud flow logs.** These record client
+  addresses whatever the node does. Set their retention to the shortest value
+  that you need.
+- **Your log shipper and metrics.** Check that nothing joins a NodeId to an
+  address in a long-lived store.
+
 ## Node-to-node pulls never succeed (buyer wallet or pool)
 
 **Symptoms:** `decdn_node_pull_attempts_total` climbs while
