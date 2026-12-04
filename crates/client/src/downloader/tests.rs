@@ -614,6 +614,99 @@ async fn a_callers_store_stays_and_a_lost_export_is_stale() -> anyhow::Result<()
     store.shutdown().await
 }
 
+/// A caller's store, a bundle run's, whose export is still on disk but
+/// cannot be read fails the target with the read error, not
+/// `StaleStoreEntry`: a bundle removes its store only for a lost export, so
+/// the other entries' partial bytes stay. The error keeps its I/O cause, and
+/// a fault only this machine can fix stops the command.
+#[tokio::test]
+async fn a_read_error_in_a_callers_store_is_not_a_lost_export() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let other = payload(3 * 1024 * 1024);
+    let other_total = u64::try_from(other.len())?;
+    let other_root = *blake3::hash(&other).as_bytes();
+    let prefix = 1024 * 1024;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    let store_dir = dir.path().join("store");
+    let store = BlobDir::open(&store_dir).await?;
+    fetch_into(&store, &blob, &dest).await?;
+    store
+        .blob(other_root, other_total, None)
+        .await?
+        .admit_prefix(&other, prefix)
+        .await?;
+    store.shutdown().await?;
+    std::fs::remove_file(&dest)?;
+    std::fs::create_dir(&dest)?;
+
+    let store = BlobDir::open(&store_dir).await?;
+    let err = fetch_into(&store, &blob, &dest)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("an unreadable export must not fetch"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<StaleStoreEntry>().is_none(),
+        "a read error is not a lost export: {err:#}"
+    );
+    anyhow::ensure!(
+        matches!(
+            crate::classify(&err),
+            crate::Fault::Fatal(crate::FatalScope::Command)
+        ),
+        "the read's I/O cause decides the fault: {err:#}"
+    );
+    let present = store
+        .blob(other_root, other_total, None)
+        .await?
+        .present_byte_ranges();
+    anyhow::ensure!(
+        present == vec![(0, prefix)],
+        "the other entry keeps its bytes: {present:?}"
+    );
+    store.shutdown().await
+}
+
+/// A download whose own store holds a lost export (the run stopped between
+/// the export and the store's removal, then the file went) ends with
+/// `StaleStoreEntry` and removes the store, so the next run fetches the blob.
+#[tokio::test]
+async fn a_lost_export_in_a_downloads_store_is_fetched_by_the_next_run() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let root = *blake3::hash(&blob).as_bytes();
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    let store_dir = crate::ranged_store::store_dir_for(&dest)?;
+    let store = BlobDir::open(&store_dir).await?;
+    let entry = store.blob(root, total, Some(dest.clone())).await?;
+    entry.admit_prefix(&blob, total).await?;
+    decdn_bao_range::RangedStore::finalize(&entry).await?;
+    drop(entry);
+    store.shutdown().await?;
+    std::fs::remove_file(&dest)?;
+
+    let err = fetch_whole(&blob, &dest, total)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a lost export must not fetch"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<StaleStoreEntry>().is_some(),
+        "a lost export is stale: {err:#}"
+    );
+    anyhow::ensure!(!store_dir.exists(), "the store is removed");
+
+    let (probe, paths) = fetch_whole(&blob, &dest, total).await?;
+    anyhow::ensure!(paths == vec![dest.clone()], "the next run exports");
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
+    anyhow::ensure!(
+        probe.opened_bytes() >= total,
+        "the next run fetched the blob: {}",
+        probe.opened_bytes()
+    );
+    Ok(())
+}
+
 /// An export through a caller's store that fails its hash cannot fetch
 /// again into that store: the target ends with `StaleStoreEntry`.
 #[tokio::test]

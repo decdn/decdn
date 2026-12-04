@@ -12,10 +12,11 @@
 //!
 //! An export moves the blob's data file to its destination, and the store's
 //! entry then refers to that file. A store that outlives the export holds a
-//! lost export once the file moves on: the entry reads complete, its bytes
-//! cannot be read, and a fresh import into it is ignored. A fetch that meets
-//! one ends with `StaleStoreEntry`, and only a new store fetches that blob
-//! again.
+//! lost export once no file is at that path: the entry reads complete, its
+//! bytes cannot be read, and a fresh import into it is ignored. A fetch that
+//! meets one ends with `StaleStoreEntry`, and only a new store fetches that
+//! blob again. Any other failed read of the entry is a store error, which
+//! the fetch returns as it is.
 //!
 //! The store is keyed by offset. It holds the size `bound` the planner works
 //! to and the `proven` size: a size proof sets both
@@ -72,9 +73,9 @@ pub(crate) fn store_dir_for(dest: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// The store holds a lost export of the blob a fetch needs: the entry reads
-/// complete, but the file the blob was exported to is gone, so its bytes
-/// cannot be read and a fresh import into the entry is ignored. Only a new
-/// store fetches the blob again.
+/// complete, but no file is at the path the blob was exported to, so its
+/// bytes cannot be read and a fresh import into the entry is ignored. Only a
+/// new store fetches the blob again, so the store goes when the run ends.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "the download store holds a lost export of this file; the store is removed when the run \
@@ -352,23 +353,48 @@ impl ClientRangedStore {
     }
 
     /// Whether the store holds a lost export of the blob ([`StaleStoreEntry`]):
-    /// its entry reads complete, but its first byte cannot be read.
-    pub(crate) async fn is_lost_export(&self) -> bool {
+    /// its entry reads complete, its first byte cannot be read, and no file
+    /// is at the export path, the file the entry refers to.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot answer for the entry, or a complete entry cannot be
+    /// read for any other reason: the file at the export path is there, or
+    /// the store has no export path. The error keeps the read's cause, so
+    /// fault classification sees the I/O error under it.
+    pub(crate) async fn is_lost_export(&self) -> anyhow::Result<bool> {
         if self.root == decdn_protocol::EMPTY_ROOT {
-            return false;
+            return Ok(false);
         }
-        let complete = matches!(
-            self.store.blobs().status(self.hash).await,
-            Ok(BlobStatus::Complete { .. })
-        );
-        complete
-            && self
-                .store
-                .blobs()
-                .export_ranges(self.hash, 0..1)
-                .concatenate()
-                .await
-                .is_err()
+        let status = self
+            .store
+            .blobs()
+            .status(self.hash)
+            .await
+            .with_context(|| format!("store status of {}", self.hash))?;
+        if !matches!(status, BlobStatus::Complete { .. }) {
+            return Ok(false);
+        }
+        let Err(read) = self
+            .store
+            .blobs()
+            .export_ranges(self.hash, 0..1)
+            .concatenate()
+            .await
+        else {
+            return Ok(false);
+        };
+        let read = anyhow::Error::from(read).context(format!("store read of {}", self.hash));
+        let Some(path) = &self.export_to else {
+            return Err(read);
+        };
+        match tokio::fs::try_exists(path).await {
+            Ok(false) => Ok(true),
+            Ok(true) => Err(read),
+            Err(probe) => {
+                Err(read.context(format!("check export path {}: {probe}", path.display())))
+            }
+        }
     }
 
     /// A fresh in-memory store for `root`, sized to `bound_hint` until a size

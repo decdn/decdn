@@ -923,17 +923,89 @@ async fn an_export_whose_file_moves_is_a_lost_export() -> anyhow::Result<()> {
         .admit(whole.clone(), bao_for(root, &plaintext, outboard, &whole))
         .await?;
     store.finalize().await?;
-    assert!(!dir.blob(root, total, None).await?.is_lost_export().await);
+    assert!(
+        !dir.blob(root, total, Some(dest.clone()))
+            .await?
+            .is_lost_export()
+            .await?
+    );
     drop(store);
     dir.shutdown().await?;
 
     std::fs::rename(&dest, tmp.path().join("moved.bin"))?;
     let dir = BlobDir::open(&store_dir).await?;
-    let reopened = dir.blob(root, total, None).await?;
+    let reopened = dir.blob(root, total, Some(dest)).await?;
     assert!(
         reopened.is_complete().await?,
         "the entry still reads complete"
     );
-    assert!(reopened.is_lost_export().await);
+    assert!(reopened.is_lost_export().await?);
     dir.shutdown().await
+}
+
+/// A complete entry exported to `dest`, in a store at `store_dir` that is
+/// shut once the export lands.
+async fn exported_entry(
+    store_dir: &std::path::Path,
+    dest: &std::path::Path,
+    total: u64,
+) -> anyhow::Result<[u8; 32]> {
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let dir = BlobDir::open(store_dir).await?;
+    let store = dir.blob(root, total, Some(dest.to_path_buf())).await?;
+    let whole = decdn_bao_range::align_range(0, total, total)?;
+    store
+        .admit(whole.clone(), bao_for(root, &plaintext, outboard, &whole))
+        .await?;
+    store.finalize().await?;
+    drop(store);
+    dir.shutdown().await?;
+    Ok(root)
+}
+
+/// An export whose file is still there but cannot be read is a read error,
+/// not a lost export: the error keeps its I/O cause, so fault classification
+/// judges it. A directory in place of the file fails the read for any user,
+/// root included.
+#[tokio::test]
+async fn an_unreadable_export_that_is_there_is_an_error() -> anyhow::Result<()> {
+    let total = 4 * GROUP;
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("out.bin");
+    let store_dir = tmp.path().join("store");
+    let root = exported_entry(&store_dir, &dest, total).await?;
+    std::fs::remove_file(&dest)?;
+    std::fs::create_dir(&dest)?;
+
+    let dir = BlobDir::open(&store_dir).await?;
+    let reopened = dir.blob(root, total, Some(dest)).await?;
+    let err = reopened
+        .is_lost_export()
+        .await
+        .expect_err("a file that is there is not a lost export");
+    assert!(
+        err.chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|io| io.kind() == io::ErrorKind::IsADirectory),
+        "the read's I/O cause stays in the chain: {err:#}"
+    );
+    dir.shutdown().await
+}
+
+/// A store that cannot answer for the entry is an error, not "no lost
+/// export".
+#[tokio::test]
+async fn a_stopped_stores_status_error_is_an_error() -> anyhow::Result<()> {
+    let total = 4 * GROUP;
+    let tmp = tempfile::tempdir()?;
+    let dest = tmp.path().join("out.bin");
+    let store_dir = tmp.path().join("store");
+    let root = exported_entry(&store_dir, &dest, total).await?;
+    std::fs::remove_file(&dest)?;
+
+    let dir = BlobDir::open(&store_dir).await?;
+    let reopened = dir.blob(root, total, Some(dest)).await?;
+    dir.shutdown().await?;
+    assert!(reopened.is_lost_export().await.is_err());
+    Ok(())
 }
