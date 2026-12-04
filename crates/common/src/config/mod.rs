@@ -2876,12 +2876,14 @@ pub fn resolve_free_peers_into(
     file.and_then(|p| p.free_peers.as_deref())
         .unwrap_or_default()
         .iter()
-        .filter_map(|node_id| {
+        .enumerate()
+        .filter_map(|(i, node_id)| {
             bag.try_with(
-                format!("payment.free_peers[{node_id}]"),
+                format!("payment.free_peers[{i}]"),
                 node_id.parse::<iroh::PublicKey>().map_err(|e| {
                     anyhow::anyhow!(
-                        "invalid NodeId (expected a 64-char lowercase-hex iroh NodeId): {e}"
+                        "invalid NodeId {node_id:?} (expected a 64-char lowercase-hex iroh \
+                         NodeId): {e}"
                     )
                 }),
             )

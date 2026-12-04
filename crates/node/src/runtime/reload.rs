@@ -999,11 +999,19 @@ impl ReloadableSection for FreePeersSection {
         };
         let previous = self.live.swap(Arc::new(resolved));
         let current = self.live.load();
+        let added: Vec<String> = current
+            .difference(&previous)
+            .map(ToString::to_string)
+            .collect();
+        let removed: Vec<String> = previous
+            .difference(&current)
+            .map(ToString::to_string)
+            .collect();
         tracing::info!(
             section = self.name(),
             free_peers = current.len(),
-            free_peers_added = current.difference(&previous).count(),
-            free_peers_removed = previous.difference(&current).count(),
+            free_peers_added = ?added,
+            free_peers_removed = ?removed,
             "config reload section applied"
         );
     }

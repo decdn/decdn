@@ -1989,7 +1989,9 @@ fn resolve_payment_rejects_an_invalid_free_peer() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("expected rejection for a bad free peer"))?
         .to_string();
     anyhow::ensure!(
-        err.contains("payment.free_peers[not-a-node-id]") && err.contains("NodeId"),
+        err.contains("payment.free_peers[0]")
+            && err.contains("\"not-a-node-id\"")
+            && err.contains("NodeId"),
         "error lacked context: {err}"
     );
     Ok(())
