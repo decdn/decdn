@@ -3379,9 +3379,9 @@ where
     let mut batch_late: Option<anyhow::Error> = None;
     let result: anyhow::Result<()> = async {
         loop {
-            // Every extra worker is a future in `workers`, so with none left
-            // the count is zero. A missed decrement would hold the completion
-            // check below shut.
+            // Every extra worker is a future in `workers`, so `extras_running`
+            // is zero whenever `workers` is empty. A missed decrement would
+            // hold the completion check below shut.
             debug_assert!(
                 !workers.is_empty() || extras_running == 0,
                 "{extras_running} extra workers counted with no worker running"

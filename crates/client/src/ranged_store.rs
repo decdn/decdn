@@ -609,7 +609,8 @@ impl ClientRangedStore {
     ///   `sink::classify_decode_error`: [`crate::HashMismatch`] for a
     ///   verification failure (a wrong claim included), a truncation error for
     ///   a short stream.
-    /// - The store refusing an import. When the stream itself failed, the
+    /// - The store refusing an import, marked [`decdn_bao_range::StoreFault`].
+    ///   When the stream itself failed, the
     ///   stashed fault or decode failure outranks it, and it is logged
     ///   instead: it says what the peer did, which decides retry and blame. A
     ///   write that fails while the decoder reads waits for the decoder's next
@@ -869,31 +870,41 @@ impl ClientRangedStore {
 
     /// Write `items`, verified items under a `size`-byte claim, to the store
     /// as one import. It marks nothing present.
+    ///
+    /// `size` is the claim the decoder verified `items` under, so the store
+    /// accepts every item, and an import fails only on this side's store
+    /// ([`WriteFailed`]). Keep the two the same: an import under another size
+    /// could fail on what a peer sent.
+    ///
+    /// A store whose write fails stops reading the import and answers with
+    /// its error. A send that finds the import closed therefore returns that
+    /// answer, which carries the I/O cause, rather than the closed channel.
     async fn import(&self, size: NonZeroU64, items: Vec<BaoContentItem>) -> anyhow::Result<()> {
         #[cfg(test)]
         if let Some(gate) = self.write_gate.get() {
             gate.pass().await?;
         }
+        let context = || format!("store import of {}", self.hash);
         let handle = self
             .store
             .blobs()
             .import_bao(self.hash, size, IMPORT_CAP)
             .await
-            .with_context(|| format!("store import of {}", self.hash))?;
+            .with_context(context)?;
+        let mut closed = None;
         for item in items {
-            handle
-                .tx
-                .send(item)
-                .await
-                .with_context(|| format!("store import of {}", self.hash))?;
+            if let Err(err) = handle.tx.send(item).await {
+                closed = Some(err);
+                break;
+            }
         }
         drop(handle.tx);
-        handle
-            .rx
-            .await
-            .with_context(|| format!("store import of {}", self.hash))?
-            .with_context(|| format!("store import of {}", self.hash))?;
-        Ok(())
+        match (handle.rx.await, closed) {
+            (Ok(Ok(())), None) => Ok(()),
+            (Ok(Err(stored)), _) => Err(anyhow::Error::from(stored).context(context())),
+            (Ok(Ok(())) | Err(_), Some(sent)) => Err(anyhow::Error::from(sent).context(context())),
+            (Err(recv), None) => Err(anyhow::Error::from(recv).context(context())),
+        }
     }
 
     /// Mark `[start, end)`, written under a `size`-byte claim, present and
@@ -935,9 +946,10 @@ struct BatchWrite<'a> {
 /// A store write of an ingest that failed: its error, and the start of the
 /// span the ingest leaves unwritten, which runs to the last verified byte.
 ///
-/// It becomes the ingest's error marked [`decdn_bao_range::StoreFault`]: the
-/// items it wrote had verified, so the failure is this side's store, which
-/// every source would meet.
+/// When it is the ingest's error, it carries [`decdn_bao_range::StoreFault`]:
+/// the items it was writing had verified, so the failure lies in this side's
+/// store, which every source would meet. A stream fault outranks it, and it
+/// is only logged then ([`warn_commit_failed_on_fault`]).
 struct WriteFailed {
     /// The store's error.
     err: anyhow::Error,
@@ -967,7 +979,7 @@ fn leaf_end(item: &BaoContentItem) -> Option<u64> {
 /// take, which a resume re-pays.
 fn warn_commit_failed_on_fault(failed: &WriteFailed, range: &AlignedRange, received_end: u64) {
     tracing::warn!(
-        error = %failed.err,
+        error = %decdn_common::redact::sanitize_err_chain(&failed.err),
         fetch_start = range.fetch_start(),
         unwritten_from = failed.unwritten_from,
         received_end,

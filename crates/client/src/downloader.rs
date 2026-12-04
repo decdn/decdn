@@ -476,7 +476,10 @@ where
         let dir = BlobDir::open(store_dir).await?;
         if let Err(e) = self.fetch_target(&dir, target, sources, run).await {
             if let Err(shutdown) = dir.shutdown().await {
-                tracing::warn!(error = %shutdown, "store shutdown after a failed fetch");
+                tracing::warn!(
+                    error = %decdn_common::redact::sanitize_err_chain(&shutdown),
+                    "store shutdown after a failed fetch"
+                );
             }
             return Err(e);
         }

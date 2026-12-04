@@ -410,8 +410,8 @@ async fn the_decode_reads_on_while_a_batch_is_written() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A store write that fails on a sound stream is the ingest's error, and
-/// its batch stays missing.
+/// A store write that fails on a sound stream is the ingest's error, judged
+/// as this side's fault, and its batch stays missing.
 #[tokio::test]
 async fn a_failed_write_ends_the_ingest() -> anyhow::Result<()> {
     let total = 1024 * KIB;
@@ -450,8 +450,8 @@ fn assert_local_fault(err: &anyhow::Error) {
 }
 
 /// A store whose data directory refuses writes fails the ingest with the
-/// I/O error under it, and the fault is this side's: the store keeps the
-/// error's kind through the import.
+/// `PermissionDenied` I/O error still in its chain, and the fault judges as
+/// this side's.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyhow::Result<()> {
@@ -469,7 +469,7 @@ async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyho
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))?;
     store.close().await?;
     let Err(err) = ingested else {
-        return Ok(()); // root writes anywhere
+        return Ok(()); // as root, mode bits do not refuse the write
     };
     assert!(
         err.chain()
@@ -478,6 +478,124 @@ async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyho
         "the chain keeps the store's I/O error: {err:#}"
     );
     assert_local_fault(&err);
+    Ok(())
+}
+
+/// An export into a directory that refuses writes fails `finalize` with the
+/// `PermissionDenied` I/O error under its backend error, judged as this
+/// side's fault: the empty blob, which the call writes itself, and a blob
+/// the store exports.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("out");
+    std::fs::create_dir(&out)?;
+
+    let empty = fresh_store(decdn_protocol::EMPTY_ROOT, 0).exporting_to(out.join("empty"));
+    let total = 1024 * KIB;
+    let (root, plaintext, _) = synth_blob(usize::try_from(total)?);
+    let whole = fresh_store(root, total).exporting_to(out.join("whole"));
+    whole.admit_prefix(&plaintext, total).await?;
+
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555))?;
+    let finalized = [empty.finalize().await, whole.finalize().await];
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755))?;
+    for finalized in finalized {
+        let Err(err) = finalized else {
+            return Ok(()); // as root, mode bits do not refuse the write
+        };
+        assert_matches!(err, RangedStoreError::Backend(_));
+        let err = anyhow::Error::from(err);
+        assert!(
+            err.chain()
+                .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+            "the backend error keeps its I/O source: {err:#}"
+        );
+        assert_local_fault(&err);
+    }
+    Ok(())
+}
+
+/// A store directory whose parent refuses writes fails the open with the
+/// `PermissionDenied` I/O error in its chain, judged as this side's fault.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_store_dir_under_a_read_only_parent_fails_the_open() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().join("parent");
+    std::fs::create_dir(&parent)?;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
+    let opened = BlobDir::open(&parent.join("store")).await;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
+    let err = match opened {
+        Ok(dir) => {
+            dir.shutdown().await?;
+            return Ok(()); // as root, mode bits do not refuse the write
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+        "{err:#}"
+    );
+    assert_local_fault(&err);
+    Ok(())
+}
+
+/// An import of more items than the store's channel holds, into a data
+/// directory that refuses writes, fails with the store's own I/O error: the
+/// store stops reading once its first write fails, and its answer, not the
+/// closed channel, is the error.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_past_the_channel_fails_with_the_stores_error() -> anyhow::Result<()> {
+    use bao_tree::io::fsm::{ResponseDecoder, ResponseDecoderNext};
+    use std::os::unix::fs::PermissionsExt;
+    let total = 1024 * KIB;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+    let mut items = Vec::new();
+    let mut decoder = ResponseDecoder::new(
+        root.into(),
+        range.chunk_ranges().clone(),
+        bao_tree::BaoTree::new(total, IROH_BLOCK_SIZE),
+        body,
+    );
+    while let ResponseDecoderNext::More((rest, item)) = decoder.next().await {
+        items.push(item?);
+        decoder = rest;
+    }
+    assert!(items.len() > 2 * super::IMPORT_CAP, "{} items", items.len());
+
+    let tmp = tempfile::tempdir()?;
+    let store = ClientRangedStore::on_disk(tmp.path(), root, total).await?;
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))?;
+    let imported = store
+        .import(
+            std::num::NonZeroU64::new(total).ok_or_else(|| anyhow::anyhow!("zero"))?,
+            items,
+        )
+        .await;
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))?;
+    store.close().await?;
+    let Err(err) = imported else {
+        return Ok(()); // as root, mode bits do not refuse the write
+    };
+    assert!(
+        err.chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+        "the store's own error, not the closed channel: {err:#}"
+    );
     Ok(())
 }
 
@@ -555,6 +673,15 @@ async fn a_fault_outranks_a_write_that_fails_with_it() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("the fault must surface"))?;
         assert!(
             format!("{err:#}").contains("scripted reset beside a failed write"),
+            "round {round}: {err:#}"
+        );
+        assert!(
+            err.downcast_ref::<decdn_bao_range::StoreFault>().is_none(),
+            "round {round}: the peer's fault carries no store-fault mark: {err:#}"
+        );
+        assert_ne!(
+            crate::fault::verdict(&err).cause,
+            crate::fault::Cause::OurFault,
             "round {round}: {err:#}"
         );
         assert!(store.present_byte_ranges().is_empty(), "round {round}");

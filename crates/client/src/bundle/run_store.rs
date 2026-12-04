@@ -77,7 +77,10 @@ impl RunStore {
                 dir.shutdown().await
             };
             if let Err(e) = closed {
-                tracing::warn!(error = %e, "closing the download store");
+                tracing::warn!(
+                    error = %decdn_common::redact::sanitize_err_chain(&e),
+                    "closing the download store"
+                );
             }
         }
         if !done {
