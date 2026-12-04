@@ -702,6 +702,48 @@ async fn the_own_operator_check_publishes_its_gauges() {
     );
 }
 
+/// A seated origin with no run pays no burn: its deposit gauge reads
+/// unbounded, so a fleet alert on a low value does not fire for it. The same
+/// operator with a run reads its real runway.
+#[tokio::test]
+async fn an_origin_with_no_run_reads_an_unbounded_deposit() {
+    let metrics = Arc::new(Metrics::new());
+    let reads = StubReads::new(Err("unused"));
+    reads.set_deposit(0, 10, 30);
+    let seats = Arc::new(crate::dht::SeatedOriginSet::from_seats([(
+        U256::from(7u64),
+        addr(1),
+    )]));
+    let mut no_run = snapshot_of(&[1]);
+    no_run.active.clear();
+    no_run.participation.clear();
+    let (_handles, sync, _trigger) = assemble(
+        reads,
+        false,
+        Some(own(addr(1), seats)),
+        Arc::clone(&metrics),
+        7,
+        no_run,
+    );
+    sync.check_own_operator(7).await;
+    assert_eq!(
+        gauge(&metrics, "decdn_operator_participating").as_deref(),
+        Some("0")
+    );
+    let unbounded = i64::MAX.to_string();
+    assert_eq!(
+        gauge(&metrics, "decdn_operator_deposit_epochs_remaining").as_deref(),
+        Some(unbounded.as_str())
+    );
+
+    assert!(sync.install(8, None, snapshot_of(&[1])));
+    sync.check_own_operator(8).await;
+    assert_eq!(
+        gauge(&metrics, "decdn_operator_deposit_epochs_remaining").as_deref(),
+        Some("0")
+    );
+}
+
 /// An unregistered own operator reads as not participating and makes no
 /// deposit read.
 #[tokio::test]

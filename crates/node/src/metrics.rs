@@ -2005,8 +2005,9 @@ pub struct DecdnMetrics {
     /// `decdn_operator_deposit_epochs_remaining`: whole epochs the node's own
     /// operator deposit pays at the current rate and capacity
     /// (`projectedDeposit / (effectiveMbps × currentRate)`), set on each
-    /// registry read. `i64::MAX` when an epoch burns nothing. Reads `0` until
-    /// the first read of a registered operator.
+    /// registry read. `i64::MAX` when an epoch burns nothing, and for a
+    /// seated origin with no run, which pays no burn. Reads `0` until the
+    /// first read of a registered operator.
     pub operator_deposit_epochs_remaining: Gauge,
     /// `decdn_operator_participating`: `1` while the node's own operator
     /// participates in the current epoch, else `0`. Set on each registry read.

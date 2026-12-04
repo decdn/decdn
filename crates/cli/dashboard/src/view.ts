@@ -445,14 +445,31 @@ export interface SeatLine {
   fix: string | null;
 }
 
+/**
+ * The namespaces an origin serves: the seated ones, else the backed ones.
+ * `doctor` reports any namespace the two lists disagree on.
+ */
+function originNamespaces(s: SeatView): string {
+  const ns =
+    s.seated_namespaces.length > 0 ? s.seated_namespaces : s.backed_namespaces;
+  return `${ns.length === 1 ? "namespace" : "namespaces"} ${ns.join(", ")}`;
+}
+
 /** What the seat panel says first: where the operator stands, and the fix. */
 export function seatLine(s: SeatView): SeatLine {
+  const asOrigin = s.origin ? ` Origin for ${originNamespaces(s)}.` : "";
   switch (s.participation) {
     case "unregistered":
       return {
         text: "Not registered: the node takes no part in the network.",
         alert: true,
         fix: "decdn node register",
+      };
+    case "origin":
+      return {
+        text: `Origin for ${originNamespaces(s)}, not participating: participation is optional for an origin.`,
+        alert: false,
+        fix: null,
       };
     case "lapsed":
       return {
@@ -462,13 +479,13 @@ export function seatLine(s: SeatView): SeatLine {
       };
     case "joining":
       return {
-        text: `Joins at epoch ${s.participating_since ?? "?"}.`,
+        text: `Joins at epoch ${s.participating_since ?? "?"}.${asOrigin}`,
         alert: s.low_deposit,
         fix: s.low_deposit ? "decdn node deposit fund" : null,
       };
     case "participating":
       return {
-        text: `Participating since epoch ${s.participating_since ?? "?"}.`,
+        text: `Participating since epoch ${s.participating_since ?? "?"}.${asOrigin}`,
         alert: s.low_deposit,
         fix: s.low_deposit ? "decdn node deposit fund" : null,
       };

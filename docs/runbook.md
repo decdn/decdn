@@ -644,6 +644,15 @@ the projected deposit (`deposit_before_base`), the effective capacity, the live
 rate (`rate_base`) and `participating_since` (`0`: no live run). One epoch
 burns `effective_mbps × rate_base`.
 
+Participation is optional for an origin. A registered origin with no run
+reads `seat=origin` in `decdn node status`, "Origin" in the dashboard seat
+panel, and passes `operator.seat` in `decdn doctor`. Its node reads
+`decdn_operator_deposit_epochs_remaining` as `i64::MAX` and logs no
+`does not participate` warning. `decdn doctor` reports a namespace that the
+config backs but that does not seat the operator (`operator.origin_unseated`),
+and a namespace that seats the operator with no backend
+(`operator.origin_unbacked`).
+
 **What it means:** each 7-day epoch, `OperatorRegistry` burns
 `max(declaredMbps, floor) × k × totalSupply / 1e18` from the operator's
 deposit

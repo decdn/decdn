@@ -1,6 +1,7 @@
 use alloy::primitives::U256;
 
 use super::*;
+use crate::commands::seat::OriginNamespaces;
 
 const TOKEN: u128 = 1_000_000_000_000_000_000;
 
@@ -17,6 +18,21 @@ fn seat() -> Seat {
         effective_mbps: U256::from(100u64),
         declared_mbps: U256::from(100u64),
         floor_mbps: U256::from(50u64),
+        origin: OriginNamespaces::default(),
+    }
+}
+
+/// `seat()` with no run, backed in `backed` and seated in `seated`.
+fn origin(backed: &[u64], seated: &[u64]) -> Seat {
+    Seat {
+        participating: false,
+        participating_since: 0,
+        deposit: U256::ZERO,
+        origin: OriginNamespaces {
+            backed: backed.to_vec(),
+            seated: seated.to_vec(),
+        },
+        ..seat()
     }
 }
 
@@ -87,4 +103,76 @@ fn an_unregistered_operator_fails() {
     let f = classify_seat(&unregistered);
     assert_eq!(f.severity, Severity::Fail);
     assert!(f.remediation.unwrap().contains("decdn node register"));
+}
+
+#[test]
+fn a_seated_origin_with_no_deposit_passes() {
+    let s = origin(&[7], &[7]);
+    let f = classify_seat(&s);
+    assert_eq!(f.severity, Severity::Pass, "{}", f.title);
+    assert!(f.title.contains("origin"), "{}", f.title);
+    assert!(f.remediation.is_none());
+    let detail = f.detail.unwrap();
+    assert!(detail.contains("participation=origin"), "{detail}");
+    assert!(
+        detail.contains("backed_namespaces=7 seated_namespaces=7"),
+        "{detail}"
+    );
+    assert!(classify_origin_mismatch(&s, true).is_empty());
+}
+
+#[test]
+fn a_participating_origin_keeps_the_deposit_checks() {
+    let low = Seat {
+        deposit: U256::from(399 * TOKEN),
+        origin: OriginNamespaces {
+            backed: vec![7],
+            seated: vec![7],
+        },
+        ..seat()
+    };
+    let f = classify_seat(&low);
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.remediation.unwrap().contains("decdn node deposit fund"));
+}
+
+#[test]
+fn a_backed_namespace_that_does_not_seat_the_operator_warns() {
+    let s = origin(&[3, 7], &[7]);
+    assert_eq!(classify_seat(&s).severity, Severity::Pass);
+    let [f] = classify_origin_mismatch(&s, true).try_into().unwrap();
+    assert_eq!(f.id, "operator.origin_unseated");
+    assert_eq!(f.severity, Severity::Warn);
+    assert!(f.title.contains("namespaces 3,"), "{}", f.title);
+    let fix = f.remediation.as_deref().unwrap();
+    assert!(fix.contains("decdn publish assign"), "{fix}");
+
+    let [unconfigured] = classify_origin_mismatch(&origin(&[3], &[]), false)
+        .try_into()
+        .unwrap();
+    let fix = unconfigured.remediation.as_deref().unwrap();
+    assert!(
+        fix.contains("blockchain.origin_assignment_address"),
+        "{fix}"
+    );
+}
+
+#[test]
+fn a_seat_with_no_backend_fails() {
+    let s = origin(&[], &[9]);
+    assert_eq!(classify_seat(&s).severity, Severity::Pass);
+    let [f] = classify_origin_mismatch(&s, true).try_into().unwrap();
+    assert_eq!(f.id, "operator.origin_unbacked");
+    assert_eq!(f.severity, Severity::Fail);
+    let fix = f.remediation.as_deref().unwrap();
+    assert!(fix.contains("cache.origins"), "{fix}");
+    assert!(fix.contains("decdn publish revoke"), "{fix}");
+}
+
+#[test]
+fn a_registered_operator_that_is_no_origin_still_lapses() {
+    let f = classify_seat(&origin(&[], &[]));
+    assert_eq!(f.severity, Severity::Fail);
+    assert!(f.title.contains("lapsed"), "{}", f.title);
+    assert!(classify_origin_mismatch(&origin(&[], &[]), true).is_empty());
 }

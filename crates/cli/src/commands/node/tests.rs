@@ -1461,6 +1461,7 @@ mod earnings {
             effective_mbps: alloy::primitives::U256::from(2u64),
             declared_mbps: alloy::primitives::U256::from(2u64),
             floor_mbps: alloy::primitives::U256::from(1u64),
+            origin: crate::commands::seat::OriginNamespaces::default(),
         };
         let mut buf = Vec::<u8>::new();
         write_status(

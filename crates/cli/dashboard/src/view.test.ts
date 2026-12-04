@@ -649,6 +649,9 @@ describe("seatLine", () => {
     participation: "participating",
     participating: true,
     lapsed: false,
+    origin: false,
+    backed_namespaces: [],
+    seated_namespaces: [],
     participating_since: 2960,
     deposit_base: "1300250000000000000000",
     rate_base: "500000000000000000",
@@ -708,6 +711,37 @@ describe("seatLine", () => {
     });
     expect(joining.text).toBe("Joins at epoch 2961.");
     expect(joining.alert).toBe(false);
+  });
+
+  it("names an origin with no run without an alert or a fix", () => {
+    const origin = seatLine({
+      ...seat,
+      participation: "origin",
+      participating: false,
+      origin: true,
+      backed_namespaces: [7],
+      seated_namespaces: [7],
+      participating_since: null,
+      deposit_base: "0",
+      epochs_left: 0,
+    });
+    expect(origin.alert).toBe(false);
+    expect(origin.fix).toBeNull();
+    expect(origin.text).toContain("Origin for namespace 7");
+    expect(origin.text).toContain("optional");
+  });
+
+  it("names the namespaces of an origin that also participates", () => {
+    const both = seatLine({
+      ...seat,
+      origin: true,
+      backed_namespaces: [3],
+      seated_namespaces: [3, 4],
+    });
+    expect(both.text).toBe(
+      "Participating since epoch 2960. Origin for namespaces 3, 4.",
+    );
+    expect(both.alert).toBe(false);
   });
 });
 
