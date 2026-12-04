@@ -43,6 +43,7 @@ use iroh::TransportAddr;
 use iroh::endpoint::Connection;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
+use crate::geo_filter::GeoFilter;
 use crate::metrics::Metrics;
 use decdn_common::config::ResolvedSecurity;
 
@@ -239,16 +240,42 @@ pub struct ConnectionLimiter {
     /// 0`), `Some(arc)` otherwise. Reload swaps the whole `Arc` in;
     /// every take loads it lock-free.
     pools: ArcSwapOption<Pools>,
+    /// The operator's country deny list, `None` when no country is denied.
+    /// Reload swaps it, and every stream reads it lock-free.
+    geo: ArcSwapOption<GeoFilter>,
     metrics: Arc<Metrics>,
 }
 
 impl ConnectionLimiter {
-    /// Construct a limiter from the resolved security configuration.
+    /// Construct a limiter from the resolved security configuration. It
+    /// denies no country until [`Self::set_geo_filter`] installs a filter.
     pub fn new(cfg: &ResolvedSecurity, metrics: Arc<Metrics>) -> Self {
         Self {
             pools: ArcSwapOption::from(build_pools(cfg.max_concurrent_handlers)),
+            geo: ArcSwapOption::empty(),
             metrics,
         }
+    }
+
+    /// Install the country deny list, or remove it with `None`. Startup calls
+    /// it once and every config reload calls it again, which is how a replaced
+    /// database file takes effect.
+    pub fn set_geo_filter(&self, filter: Option<Arc<GeoFilter>>) {
+        self.geo.store(filter);
+    }
+
+    /// Whether `conn` comes from a country on the operator's deny list.
+    ///
+    /// A relay-routed connection shows no client address, so it is not
+    /// denied. The lookup reads the live path on every call, so a connection
+    /// that moves from the relay to a direct path is judged on its new address.
+    #[must_use]
+    pub fn region_denied(&self, conn: &Connection) -> bool {
+        let guard = self.geo.load();
+        let Some(filter) = guard.as_ref() else {
+            return false;
+        };
+        peer_ip(conn).is_some_and(|ip| filter.denies(ip))
     }
 
     /// Apply a new `ResolvedSecurity` to the live limiter. When

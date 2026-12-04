@@ -121,6 +121,7 @@ reqwest = { workspace = true }
 url = { workspace = true }
 governor = { workspace = true }
 arc-swap = { workspace = true }
+maxminddb = { workspace = true }
 redb = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }

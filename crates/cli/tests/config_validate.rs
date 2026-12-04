@@ -435,6 +435,7 @@ fn sample_resolved(overrides: impl FnOnce(&mut ResolvedConfig)) -> ResolvedConfi
         },
         security: ResolvedSecurity {
             max_concurrent_handlers: 256,
+            ..Default::default()
         },
         load_shed: decdn_common::config::ResolvedLoadShed::default(),
         dht: decdn_common::config::ResolvedDht::default(),

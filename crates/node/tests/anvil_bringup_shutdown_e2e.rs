@@ -445,6 +445,7 @@ fn build_config(
         },
         security: ResolvedSecurity {
             max_concurrent_handlers: 256,
+            ..Default::default()
         },
         load_shed: decdn_common::config::ResolvedLoadShed::default(),
         content: decdn_common::config::ResolvedContent::default(),

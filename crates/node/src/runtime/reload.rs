@@ -78,6 +78,7 @@ use std::sync::{Arc, PoisonError};
 
 use super::BuiltOrigin;
 use crate::dispatch::ConnectionLimiter;
+use crate::geo_filter::GeoFilter;
 use anyhow::Context;
 use decdn_common::cli::common::{LogFormat, LogLevel};
 use decdn_common::cli::run::{NetworkArgs, ObservabilityArgs};
@@ -858,7 +859,10 @@ struct SecuritySection {
     /// rules as `PinnedHashesSection::engine` — populated via
     /// [`RuntimeReloadState::attach_limiter`] before the select loop.
     limiter: std::sync::Mutex<Option<Arc<ConnectionLimiter>>>,
-    buf: std::sync::Mutex<Option<ResolvedSecurity>>,
+    /// The resolved section and the country filter built from it. The
+    /// database file is read in `resolve`, so an unreadable file fails the
+    /// reload before any section swaps and the live filter stays.
+    buf: std::sync::Mutex<Option<(ResolvedSecurity, Option<Arc<GeoFilter>>)>>,
 }
 
 impl ReloadableSection for SecuritySection {
@@ -872,17 +876,24 @@ impl ReloadableSection for SecuritySection {
     }
     fn resolve(&self, file: &FileConfig, bag: &mut ConfigDiagnostics) {
         let resolved = resolve_security_into(file.security.as_ref(), bag);
+        let geo = bag
+            .try_with(
+                "security.geoip_database",
+                GeoFilter::from_security(&resolved),
+            )
+            .flatten();
         if let Ok(mut g) = self.buf.lock() {
-            *g = Some(resolved);
+            *g = Some((resolved, geo));
         }
     }
     fn infallible_swap(&self) {
-        let Some(resolved) = drain_or_log(&self.buf, self.name()) else {
+        let Some((resolved, geo)) = drain_or_log(&self.buf, self.name()) else {
             return;
         };
         let security_attached = if let Ok(g) = self.limiter.lock() {
             if let Some(lim) = g.as_ref() {
                 lim.reload(&resolved);
+                lim.set_geo_filter(geo);
                 true
             } else {
                 false
@@ -898,6 +909,7 @@ impl ReloadableSection for SecuritySection {
             section = self.name(),
             security_attached,
             max_concurrent_handlers = resolved.max_concurrent_handlers,
+            denied_countries = resolved.deny_countries.len(),
             "config reload section applied"
         );
     }
@@ -1306,6 +1318,7 @@ impl RuntimeReloadState {
             },
             security: ResolvedSecurity {
                 max_concurrent_handlers: 256,
+                ..Default::default()
             },
             load_shed: decdn_common::config::ResolvedLoadShed::default(),
             dht: decdn_common::config::ResolvedDht::default(),

@@ -6661,6 +6661,39 @@ fn resolve_security_max_concurrent_handlers_file_override() {
     assert_eq!(resolved.max_concurrent_handlers, 1024);
 }
 
+#[test]
+fn resolve_security_normalizes_and_dedups_deny_countries() {
+    let s = sec_with(|s| {
+        s.deny_countries = Some(vec![" kp".into(), "IR".into(), "KP".into()]);
+        s.geoip_database = Some("/var/lib/geo/country.mmdb".into());
+    });
+    let resolved = resolve_security(Some(&s)).expect("valid deny list");
+    assert_eq!(resolved.deny_countries, ["KP", "IR"]);
+}
+
+#[test]
+fn resolve_security_rejects_a_malformed_country_code() {
+    let s = sec_with(|s| {
+        s.deny_countries = Some(vec!["KOR".into()]);
+        s.geoip_database = Some("/var/lib/geo/country.mmdb".into());
+    });
+    let err = resolve_security(Some(&s)).expect_err("three letters");
+    assert!(
+        format!("{err:#}").contains("security.deny_countries"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn resolve_security_rejects_deny_countries_without_a_database() {
+    let s = sec_with(|s| s.deny_countries = Some(vec!["KP".into()]));
+    let err = resolve_security(Some(&s)).expect_err("no database");
+    assert!(
+        format!("{err:#}").contains("security.geoip_database"),
+        "{err:#}"
+    );
+}
+
 // --- resolve_load_shed ----------------------------------------------------
 
 #[test]

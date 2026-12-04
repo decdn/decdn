@@ -286,6 +286,7 @@ async fn handler_for_tests_with(
         Arc::new(ConnectionLimiter::new(
             &decdn_common::config::ResolvedSecurity {
                 max_concurrent_handlers: u32::MAX,
+                ..Default::default()
             },
             Arc::clone(metrics),
         )),
@@ -847,6 +848,7 @@ async fn handler_with_capability_intake(
         Arc::new(ConnectionLimiter::new(
             &decdn_common::config::ResolvedSecurity {
                 max_concurrent_handlers: u32::MAX,
+                ..Default::default()
             },
             Arc::clone(metrics),
         )),
@@ -927,6 +929,7 @@ async fn handler_with_deps(
         Arc::new(ConnectionLimiter::new(
             &decdn_common::config::ResolvedSecurity {
                 max_concurrent_handlers: u32::MAX,
+                ..Default::default()
             },
             Arc::clone(metrics),
         )),

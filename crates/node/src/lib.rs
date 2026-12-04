@@ -39,6 +39,7 @@ pub mod commands;
 pub mod dht;
 pub mod dispatch;
 pub mod fee_shares;
+pub mod geo_filter;
 pub mod handlers;
 pub mod load_shed;
 pub mod metrics;

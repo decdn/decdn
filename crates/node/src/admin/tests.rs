@@ -594,6 +594,7 @@ async fn health_reports_in_flight_streams_from_dispatch_gauge() {
     let limiter = crate::dispatch::ConnectionLimiter::new(
         &ResolvedSecurity {
             max_concurrent_handlers: u32::MAX,
+            ..Default::default()
         },
         Arc::clone(&metrics),
     );

@@ -730,6 +730,10 @@ async fn build_infra(
         &cfg.security,
         Arc::clone(&node_metrics),
     ));
+    limiter.set_geo_filter(
+        crate::geo_filter::GeoFilter::from_security(&cfg.security)
+            .context("failed to load the country deny list")?,
+    );
     // Attach the limiter to the reload state so SIGHUP / admin reloads
     // can forward `[security]` changes via `ConnectionLimiter::reload`
     // (#235). Done immediately after construction so a SIGHUP delivered

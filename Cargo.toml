@@ -343,6 +343,10 @@ governor = "0.10"
 # Atomic Arc swap (used by `node` to swap the dispatch semaphore on reload)
 arc-swap = "1.7"
 
+# Country lookup in an operator-supplied MaxMind-format database (`node`'s
+# `security.deny_countries`)
+maxminddb = "0.33"
+
 # Metrics server
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

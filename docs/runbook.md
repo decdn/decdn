@@ -338,6 +338,42 @@ mechanism.
    Semantics:
    [ADR 011 § Removing a wrongful entry](../adr/011-content-takedown.md#removing-a-wrongful-entry).
 
+## Refusing clients by country
+
+A node sees the IP of every client that connects directly. An operator who
+must not serve some countries (for example under US sanctions law) lists them.
+Compliance is the operator's duty, and this list is the operator's tool for it.
+No firewall or proxy is needed.
+
+1. Download a MaxMind-format country database. GeoLite2-Country (MaxMind
+   account and licence key) and DB-IP Country Lite (free, CC-BY) both work. The
+   node does not ship one.
+2. Set both keys in `[security]`:
+
+   ```toml
+   [security]
+   deny_countries = ["KP", "IR"]
+   geoip_database = "/var/lib/decdn/country.mmdb"
+   ```
+
+3. Start the node, or send `SIGHUP`. A reload that cannot read the file fails
+   as a whole and keeps the previous list.
+
+A client whose IP maps to a listed country gets `Declined` on its request and
+looks for another node. The count is `decdn_serve_stream_rejected_region_denied_total`.
+
+To update the data, replace the file and send `SIGHUP`. The node re-reads the
+file on every reload.
+
+The node serves a client in these cases, because it has no knowledge of the
+client's country:
+
+- The client arrives through a relay. A relayed connection carries no client
+  address. A client that later gets a direct path is judged on that address.
+- The database does not list the address.
+
+A node keeps no log of client IPs for this check.
+
 ## Node-to-node pulls never succeed (buyer wallet or pool)
 
 **Symptoms:** `decdn_node_pull_attempts_total` climbs while

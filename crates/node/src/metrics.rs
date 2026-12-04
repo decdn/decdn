@@ -93,6 +93,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_pool_closing_total",
     "decdn_serve_stream_rejected_pool_unconfirmed_total",
     "decdn_serve_stream_rejected_range_not_satisfiable_total",
+    "decdn_serve_stream_rejected_region_denied_total",
     "decdn_serve_stream_rejected_signer_cap_exhausted_total",
     "decdn_serve_stream_rejected_stream_cap_full_total",
     "decdn_serve_stream_rejected_timestamp_skew_total",
@@ -1783,6 +1784,11 @@ pub struct DecdnMetrics {
     /// discharged. Visible name:
     /// `decdn_serve_stream_rejected_hash_denied_total`.
     pub serve_stream_rejected_hash_denied: Counter,
+    /// Delivery refused because the client's direct IP maps to a country on
+    /// this operator's `security.deny_countries` list. Signed as `Declined`.
+    /// A relayed client shows no address and is not counted here. Visible
+    /// name: `decdn_serve_stream_rejected_region_denied_total`.
+    pub serve_stream_rejected_region_denied: Counter,
     /// Delivery refused because the blob is on the *governance* blacklist (ADR
     /// 011 §On Blacklist Event). Also signed as `Declined` — identically
     /// to the local list, which is the ADR's requirement — so this counter is
@@ -3001,6 +3007,10 @@ recorders! {
     /// Record a `serve_stream` delivery refused because the blob is on the
     /// operator's local denylist (ADR 011 §Local Denylist).
     serve_stream_rejected_hash_denied => serve_stream_rejected_hash_denied.inc();
+
+    /// Record a `serve_stream` delivery refused because the client's country is
+    /// on the operator's `security.deny_countries` list.
+    serve_stream_rejected_region_denied => serve_stream_rejected_region_denied.inc();
 
     /// Record a `serve_stream` delivery refused because the blob is on the
     /// governance blacklist (ADR 011 §On Blacklist Event).

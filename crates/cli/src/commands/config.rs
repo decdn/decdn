@@ -1117,6 +1117,8 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 
 [security]
 # max_concurrent_handlers = 256             # cap on working connections, and on idle warm ones; 0 disables both
+# deny_countries = ["KP", "IR"]             # ISO 3166-1 alpha-2 codes to refuse with `Declined`; needs geoip_database; default empty
+# geoip_database = "/var/lib/decdn/country.mmdb"  # MaxMind-format country database you supply; re-read on SIGHUP
 
 [load_shed]
 # policy = "resource-pressure"              # "resource-pressure" (default) or "always-admit"

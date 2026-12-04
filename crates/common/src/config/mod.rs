@@ -3044,8 +3044,34 @@ pub fn resolve_security_into(
         );
     }
 
+    let mut deny_countries = Vec::new();
+    for (i, raw) in file
+        .and_then(|s| s.deny_countries.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let code = raw.trim().to_ascii_uppercase();
+        bag.check_with(
+            code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()),
+            "security.deny_countries",
+            || format!("security.deny_countries[{i}]={raw:?} is not an ISO 3166-1 alpha-2 code (two letters, e.g. \"KP\")"),
+        );
+        if !deny_countries.contains(&code) {
+            deny_countries.push(code);
+        }
+    }
+    let geoip_database = file.and_then(|s| s.geoip_database.clone());
+    bag.check_with(
+        deny_countries.is_empty() || geoip_database.is_some(),
+        "security.geoip_database",
+        || "security.deny_countries needs security.geoip_database: the node maps client IPs to countries with an operator-supplied .mmdb file".to_owned(),
+    );
+
     ResolvedSecurity {
         max_concurrent_handlers,
+        deny_countries,
+        geoip_database,
     }
 }
 
