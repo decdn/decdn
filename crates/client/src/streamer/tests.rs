@@ -237,6 +237,88 @@ async fn a_non_caching_sink_is_not_teed_the_whole_blob() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A cache write that fails after a delivered stream does not fail the
+/// stream, and it leaves a debug line with the blob and the cause (#3101).
+#[tokio::test]
+async fn a_failed_cache_copy_logs_and_keeps_the_stream() -> anyhow::Result<()> {
+    /// A cache whose every write fails.
+    struct FailingPut;
+    impl BlobCache for FailingPut {
+        fn get(
+            &self,
+            _hash: [u8; 32],
+            _offset: u64,
+            _len: u64,
+        ) -> crate::sink::SinkFuture<'_, Option<Bytes>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn put(
+            &self,
+            _hash: [u8; 32],
+            _offset: u64,
+            _bytes: Bytes,
+        ) -> crate::sink::SinkFuture<'_, ()> {
+            Box::pin(async { Err(anyhow::anyhow!("disk full")) })
+        }
+    }
+
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let blob = payload(1_500_000);
+    let (source, ledger) = paying_source(blob.clone())?;
+    let hex = blake3::hash(&blob).to_hex();
+    // `set_default` is per-thread: the test runtime drives the stream on this one.
+    let guard = tracing::subscriber::set_default(subscriber);
+    let got = drain(source, ledger, Arc::new(FailingPut), &PullConfig::default()).await;
+    drop(guard);
+
+    anyhow::ensure!(got? == blob, "the stream still drains correctly");
+    let text = log.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("the stream's cache copy failed"))
+        .with_context(|| format!("no cache-copy failure line in: {text}"))?;
+    anyhow::ensure!(line.contains("DEBUG"), "logged at debug: {line}");
+    anyhow::ensure!(line.contains("disk full"), "with the cause: {line}");
+    anyhow::ensure!(line.contains(hex.as_str()), "with the blob: {line}");
+    Ok(())
+}
+
+/// A `tracing_subscriber::fmt` writer that keeps every line it is handed.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    /// Everything written so far.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A pre-populated whole-blob cache serves the stream WITHOUT touching the
 /// network: the source is never opened, and the output is still identical.
 #[tokio::test]

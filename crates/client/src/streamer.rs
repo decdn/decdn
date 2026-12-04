@@ -425,9 +425,11 @@ where
     .await;
     if result.is_ok() {
         // Tee the whole verified blob, `[0, proven)`, to the cache for a
-        // revisit. Best-effort: a cache write failure never fails the delivered
-        // stream. The store is left at `.partial` (a stream is not kept as a
-        // file), and reading its fully-present content needs no finalize.
+        // revisit. Best-effort: a failed read or cache write never fails the
+        // delivered stream. Each failure logs at debug, since its only symptom
+        // is a revisit that fetches and pays again. The store is left at
+        // `.partial` (a stream is not kept as a file), and reading its
+        // fully-present content needs no finalize.
         //
         // Only when the cache actually stores it: a `NoCache` (the
         // `decdn get decdn:<hash> -o -` path) reports `caches() == false`, so a
@@ -437,9 +439,23 @@ where
             && state.start == 0
             && state.end.is_none()
             && let Some(proven) = state.store.proven()
-            && let Ok(whole) = state.store.read(0, proven).await
         {
-            let _ = cache.put(hash, 0, whole).await;
+            let copied =
+                match state.store.read(0, proven).await {
+                    Ok(whole) => cache
+                        .put(hash, 0, whole)
+                        .await
+                        .context("write the whole blob to the cache"),
+                    Err(err) => Err(anyhow::Error::new(err)
+                        .context("read the whole blob from the stream store")),
+                };
+            if let Err(err) = copied {
+                tracing::debug!(
+                    hash = %blake3::Hash::from_bytes(hash).to_hex(),
+                    error = %decdn_common::redact::sanitize_err_chain(&err),
+                    "the stream's cache copy failed; a revisit fetches again"
+                );
+            }
         }
     }
     result

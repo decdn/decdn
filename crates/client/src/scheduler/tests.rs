@@ -7794,3 +7794,49 @@ fn a_partial_holders_coverage_steers_its_lanes_pick() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// A count of extra workers left over with no worker running is logged at
+/// error with the blob and the count, and cleared so the completion check
+/// can pass. A count that running workers account for, or a zero count,
+/// stays as it is and logs nothing (#3099).
+#[test]
+fn settle_lost_extras_clears_only_an_unaccounted_count() {
+    let hash = [0x5a; 32];
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let (busy, idle) = tracing::subscriber::with_default(subscriber, || {
+        let mut busy = 3;
+        super::settle_lost_extras(&mut busy, false, hash);
+        let mut idle = 0;
+        super::settle_lost_extras(&mut idle, true, hash);
+        (busy, idle)
+    });
+    assert_eq!(busy, 3, "running workers account for the count");
+    assert_eq!(idle, 0);
+    assert!(log.text().is_empty(), "nothing to settle: {}", log.text());
+
+    let log = CapturedLog::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let lost = tracing::subscriber::with_default(subscriber, || {
+        let mut lost = 3;
+        super::settle_lost_extras(&mut lost, true, hash);
+        lost
+    });
+    assert_eq!(lost, 0, "the lost count is cleared");
+    let text = log.text();
+    let hex = blake3::Hash::from_bytes(hash).to_hex();
+    assert_eq!(text.lines().count(), 1, "one line: {text}");
+    assert!(text.contains("ERROR"), "logged at error: {text}");
+    assert!(text.contains("extras_running=3"), "with the count: {text}");
+    assert!(text.contains(hex.as_str()), "with the blob: {text}");
+}
