@@ -10,6 +10,8 @@
 #[must_use]
 pub fn single_prefix_database(first_octet: u8, iso: &str) -> Vec<u8> {
     const NODE_COUNT: u32 = 8;
+    // A short string carries its length in the control byte's low five bits.
+    assert!(iso.len() < 32, "iso code {iso:?} is longer than 31 bytes");
     let data_ptr = NODE_COUNT + 16;
     let record = |value: u32| value.to_be_bytes()[1..].to_vec();
 
