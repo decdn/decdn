@@ -1953,7 +1953,7 @@ contract OperatorRegistryRealVerifierTest is Test {
     // ===================================================================
     // AUTO-GENERATED — do not edit by hand.
     // Source: contracts/test/ed25519-vectors  (cargo run -- --write)
-    // Reference: ed25519-dalek 3.0.0 / curve25519-dalek 5.0.0
+    // Reference: ed25519-dalek 3.0.0 / curve25519-dalek 5.1.0
     // ===================================================================
 
     // -- registerNode ownership vector (OperatorRegistry.t.sol) --
