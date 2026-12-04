@@ -1482,3 +1482,44 @@ async fn a_failed_cache_copy_read_logs_and_keeps_the_stream() -> anyhow::Result<
     );
     Ok(())
 }
+
+/// A drive that ends with an error while the outcome lock is poisoned still
+/// records it, and the reader gets that error rather than a lock failure.
+#[tokio::test]
+async fn a_poisoned_outcome_lock_still_carries_the_drives_error() -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicU64;
+    use tokio::sync::Notify;
+
+    let total = 1024;
+    let state = Arc::new(super::StreamState {
+        store: crate::ClientRangedStore::in_memory([0; 32], total),
+        cursor: AtomicU64::new(0),
+        start: 0,
+        end: None,
+        size: ProvenSize::assume_for_tests(total),
+        consumed: Notify::new(),
+        progressed: Notify::new(),
+        outcome: Mutex::new(None),
+    });
+    let holder = Arc::clone(&state);
+    let poisoner = std::thread::spawn(move || {
+        let _slot = holder.outcome.lock();
+        #[allow(clippy::panic)] // the panic under test poisons the lock on purpose
+        {
+            panic!("poison the outcome lock");
+        }
+    });
+    anyhow::ensure!(poisoner.join().is_err(), "the thread panics");
+    anyhow::ensure!(state.outcome.is_poisoned(), "the lock is poisoned");
+
+    state.finish(Err(anyhow::anyhow!("the drive's real error")));
+    state.finish(Ok(()));
+
+    let outcome = state.outcome().context("the outcome is recorded")?;
+    let err = outcome.err().context("the first result, an error, wins")?;
+    anyhow::ensure!(
+        err.to_string().contains("the drive's real error"),
+        "the reader sees the drive's error: {err}"
+    );
+    Ok(())
+}

@@ -78,11 +78,13 @@ pub(crate) fn store_dir_for(dest: &Path) -> anyhow::Result<PathBuf> {
 /// complete, but no file is at the path the blob was exported to, so its
 /// bytes cannot be read and a fresh import into the entry is ignored. Only a
 /// new store fetches the blob again. A download's own store is removed when
-/// its fetch fails. A bundle run's store is removed when the run closes it.
+/// it meets the lost export, and the download fetches from an empty store; a
+/// second lost export in the same download ends it with this error. A bundle
+/// run's store is removed when the run closes it.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "the download store holds a lost export of this file; the store is removed by the time the \
-     run ends, and a new fetch gets the file again"
+     run ends, and a new run fetches the file again"
 )]
 pub(crate) struct StaleStoreEntry;
 

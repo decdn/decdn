@@ -172,24 +172,28 @@ struct StreamState<S> {
 
 impl<S> StreamState<S> {
     /// Record the drive's outcome once (the first record wins) and wake the reader.
+    /// The slot is a plain `Option`, so a poisoned lock still holds consistent data
+    /// and the result is recorded through it.
     fn finish(&self, result: anyhow::Result<()>) {
-        if let Ok(mut slot) = self.outcome.lock()
-            && slot.is_none()
         {
-            *slot = Some(result.map_err(Arc::new));
+            let mut slot = self
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(result.map_err(Arc::new));
+            }
         }
         self.progressed.notify_waiters();
     }
 
-    /// The drive's outcome, or `None` while it still runs. A poisoned lock reads
-    /// as a failed drive rather than a running one, so the reader cannot hang.
+    /// The drive's outcome, or `None` while it still runs. A poisoned lock still
+    /// yields the recorded outcome, so the reader sees the drive's own error.
     fn outcome(&self) -> Option<Result<(), Arc<anyhow::Error>>> {
-        match self.outcome.lock() {
-            Ok(slot) => slot.clone(),
-            Err(_) => Some(Err(Arc::new(anyhow::anyhow!(
-                "stream outcome lock poisoned"
-            )))),
-        }
+        self.outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

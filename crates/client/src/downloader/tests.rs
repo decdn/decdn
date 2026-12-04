@@ -668,10 +668,10 @@ async fn leave_exported_store(blob: &[u8], dest: &Path) -> anyhow::Result<()> {
 }
 
 /// A download whose own store holds a lost export (the run stopped between
-/// the export and the store's removal, then the file went) ends with
-/// `StaleStoreEntry` and removes the store, so the next run fetches the blob.
+/// the export and the store's removal, then the file went) removes the store
+/// and fetches the blob from an empty one in the same run.
 #[tokio::test]
-async fn a_lost_export_in_a_downloads_store_is_fetched_by_the_next_run() -> anyhow::Result<()> {
+async fn a_lost_export_in_a_downloads_store_is_fetched_by_the_same_run() -> anyhow::Result<()> {
     let blob = payload(2 * 1024 * 1024);
     let total = u64::try_from(blob.len())?;
     let dir = tempfile::tempdir()?;
@@ -680,24 +680,15 @@ async fn a_lost_export_in_a_downloads_store_is_fetched_by_the_next_run() -> anyh
     leave_exported_store(&blob, &dest).await?;
     std::fs::remove_file(&dest)?;
 
-    let err = fetch_whole(&blob, &dest, total)
-        .await
-        .err()
-        .ok_or_else(|| anyhow::anyhow!("a lost export must not fetch"))?;
-    anyhow::ensure!(
-        err.downcast_ref::<StaleStoreEntry>().is_some(),
-        "a lost export is stale: {err:#}"
-    );
-    anyhow::ensure!(!store_dir.exists(), "the store is removed");
-
     let (probe, paths) = fetch_whole(&blob, &dest, total).await?;
-    anyhow::ensure!(paths == vec![dest.clone()], "the next run exports");
+    anyhow::ensure!(paths == vec![dest.clone()], "the run exports");
     anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
     anyhow::ensure!(
         probe.opened_bytes() >= total,
-        "the next run fetched the blob: {}",
+        "the run fetched the blob: {}",
         probe.opened_bytes()
     );
+    anyhow::ensure!(!store_dir.exists(), "the store is gone at the end");
     Ok(())
 }
 
