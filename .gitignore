@@ -43,3 +43,7 @@ __pycache__/
 # The gateway dashboard's dependencies (crates/cli/dashboard/). Its Vite build
 # is ignored by crates/cli/dashboard/dist/.gitignore.
 /crates/cli/dashboard/node_modules/
+
+# solidity-auditor skill: run reports, the findings ledger and its scratch bundles.
+/.solidity-auditor/
+/.audit-*/
