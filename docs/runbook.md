@@ -356,12 +356,14 @@ No firewall or proxy is needed.
 
    ```toml
    [security]
-   deny_regions = ["KP", "IR", "UA-43"]
-   geoip_database = "/var/lib/decdn/city.mmdb"
+   deny_regions = ["KP", "IR", "UA-43", "UA-40", "UA-14", "UA-09"]
+   geoip_database = "/var/lib/decdn/GeoLite2-City.mmdb"
    ```
 
    A country entry denies the whole country. A subdivision entry denies only
-   that subdivision.
+   that subdivision. In GeoLite2-City, Crimea is `UA-43` and Sevastopol is
+   `UA-40`, so a rule for the Crimea region lists both. Donetsk is `UA-14` and
+   Luhansk is `UA-09`.
 3. Start the node, or send `SIGHUP`. A reload that cannot read the file, or
    that pairs a subdivision entry with a database without subdivision codes,
    fails as a whole and keeps the previous list.
