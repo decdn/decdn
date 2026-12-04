@@ -758,7 +758,7 @@ async fn malformed_signatures_say_so() {
     ));
 
     let mut r = good.clone();
-    response0(&mut r).rate_per_mb = 0;
+    response0(&mut r).rate_per_mb = decdn_protocol::MAX_RATE_PER_MB + 1;
     assert!(matches!(
         r.verify().as_slice(),
         [ReceiptFault::ResponseMalformed { .. }]

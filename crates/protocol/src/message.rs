@@ -58,15 +58,6 @@ pub enum MessageValidationError {
         /// The rate that was offered.
         rate: u64,
     },
-    /// `rate_per_mb` is zero. A zero rate trivially wins client selection
-    /// (score `rate × rtt × scale / reputation²` → 0, sorting to the top)
-    /// while earning the node nothing — an obvious misconfiguration. Nodes
-    /// reject it at config resolution; requesters MUST also reject it on
-    /// receive (#252, ADR 005 §Rate bounds validation). Enforced via
-    /// [`crate::StreamResponse::validate`], not at decode time, so a handler
-    /// can still build a response before signing it.
-    #[error("rate_per_mb is zero (requesters must reject; #252)")]
-    RateIsZero,
     /// `operator_sig` is missing or not [`OPERATOR_SIG_LEN`] bytes. ADR 005
     /// § Signer binding mandates a non-empty signature on every signed response; the
     /// EOA-only off-chain signing path (ADR 024 §Off-Chain Signature

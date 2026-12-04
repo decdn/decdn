@@ -129,7 +129,20 @@ The node has no count of unpaid streams. The per-connection stream cap ([§ Conc
 
 #### Rate bounds
 
-A node advertises its configured `rate_per_mb` verbatim in every `StreamResponse`. The node never rewrites its own quote to a floor: the delivery floor is not a quote gate. A rate below the floor still sells and settles; `PaymentPool.redeem` clamps only the vote-weight byte credit for sub-floor bytes (see [ADR 003 § Rate-floor enforcement](003-payments.md#rate-floor-enforcement)). The floor is redemption-time contract state, so a node reads it for no wire decision. `MAX_RATE_PER_MB` = 1000 base units per MB (~$1/GB, ~100× the expected market rate) bounds `rate_per_mb` from above at the wire layer — the largest `rate_per_mb` the wire decodes — and the contract caps `deliveryFloor` at the same constant, so the floor can never exceed the wire price. The cap sits near real prices on purpose: a floor set close to a far-above-market ceiling would clamp credited bytes toward zero and suppress ADR-036 vote-weight accrual, so a realistic ceiling bounds that suppression while still catching below-market bytes.
+A node advertises its configured `rate_per_mb` verbatim in every `StreamResponse` to a peer outside its `payment.free_peers` list ([§ Quote rules](#quote-rules)). The node never rewrites its own quote to a floor: the delivery floor is not a quote gate. A rate below the floor still sells and settles; `PaymentPool.redeem` clamps only the vote-weight byte credit for sub-floor bytes (see [ADR 003 § Rate-floor enforcement](003-payments.md#rate-floor-enforcement)). The floor is redemption-time contract state, so a node reads it for no wire decision. `MAX_RATE_PER_MB` = 1000 base units per MB (~$1/GB, ~100× the expected market rate) bounds `rate_per_mb` from above at the wire layer — the largest `rate_per_mb` the wire decodes — and the contract caps `deliveryFloor` at the same constant, so the floor can never exceed the wire price. The cap sits near real prices on purpose: a floor set close to a far-above-market ceiling would clamp credited bytes toward zero and suppress ADR-036 vote-weight accrual, so a realistic ceiling bounds that suppression while still catching below-market bytes.
+
+#### Quote rules
+
+A node quotes one rate to each request. The rate is the configured `rate_per_mb`, which is always above zero. The exception is a peer in the node's `payment.free_peers` list. That list holds the NodeIds of the operator's own nodes and gateways. A listed peer gets a quote of zero.
+
+- The QUIC handshake proves the requester's NodeId. An unlisted peer cannot get the zero quote.
+- The node decides the quote before any pool gate. A discovery open of a listed peer also quotes zero, so selection sees the free peer.
+- A free stream needs no client binding, no lane and no pool. The node answers it, takes the blob pin and the load-shed slot, and sends without a first proof. The takedown and attestation checks still run before each frame.
+- At a zero quote the payer sends no proof and no voucher, and it keeps no credit window. The window converts the pay-ahead cap to bytes at the quoted rate, so a zero rate has no payer exposure.
+- A requester accepts a zero quote from any node. Paying nothing never harms a payer.
+- Zero-quoted bytes earn no vote weight, because no redemption credits them.
+- Every zero quote has a selection score of zero. A node orders zero quotes by RTT.
+- The operator changes the list with a config reload. A stream keeps the quote it got when its request arrived.
 
 #### Rate self-enforcement
 

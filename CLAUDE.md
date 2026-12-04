@@ -95,7 +95,7 @@ The two node binaries share `common` for config schema, identity, and admin wire
 - Content is BLAKE3-addressed; clients verify hashes on received bytes
 - A blob size is a fact: every size a node states carries a size proof, and nothing plans, allocates or pays from a size before its proof verifies (ADR 005 § Bounded byte ranges)
 - No external origin URLs are ever exposed — origin backends (S3/R2/B2) are opaque per-node config
-- All byte transfers are paid, including node-to-node cache-miss pulls
+- All byte transfers are paid, including node-to-node cache-miss pulls. The one exception: a node quotes zero to the NodeIds in its `payment.free_peers` list, the operator's own nodes and gateways (ADR 005 § Quote rules)
 - TOKEN for participation (a per-epoch burn from each operator's deposit, ADR 042), USDC for payments (dual-currency model)
 - Payment is content-agnostic by design — no on-chain content gates. Compliance is enforced by the content blacklist that nodes follow, not by gating delivery on content.
 - "Unnecessary at tens of nodes but earns its keep at scale" is not a valid reason to drop a feature. Drop-cases must hold at all scales.

@@ -80,7 +80,7 @@ pub trait BlobSource: Send + Sync {
     /// # Errors
     ///
     /// The handshake/response faults of the underlying pull (connect/transport, a
-    /// refused or zero-rate response, an over-ceiling rate or size, a resume
+    /// refused or invalid response, an over-ceiling rate or size, a resume
     /// offset past the blob end) — the same set `open_progressive_pull` raises.
     fn open(
         &self,

@@ -538,12 +538,17 @@ impl ClientHandler {
         let hash = Hash::from_bytes(req.hash);
         record_request(&tracing::Span::current(), &req);
 
-        // The request's price: the node's configured `rate_per_mb`, quoted
-        // verbatim and threaded to every refusal and to the window tier. The
-        // delivery floor never rewrites it — a sub-floor rate still sells, and
-        // the floor prices only the vote-weight credit the governance chain's
-        // `FeeRouter` grants on a sweep (ADR 003 § Rate-floor enforcement).
-        let rate_per_mb = self.rate_per_mb;
+        // The request's price, threaded to every refusal and to the window
+        // tier: zero for a peer in `payment.free_peers`, decided here, before
+        // any pool gate (ADR 005 § Quote rules); the configured `rate_per_mb`,
+        // quoted verbatim, for every other peer. The QUIC handshake proves the
+        // peer's NodeId, so no other peer can claim the zero quote. The
+        // delivery floor never rewrites the rate — a sub-floor rate still
+        // sells, and the floor prices only the vote-weight credit the
+        // governance chain's `FeeRouter` grants on a sweep (ADR 003 §
+        // Rate-floor enforcement).
+        let rate_per_mb = self.quote_for(&peer);
+        let free = rate_per_mb == 0;
 
         // Chain-staleness gate (ADR 011 §Serving while chain-stale). Every gate
         // below this point — the local/governance deny-set, the funder
@@ -631,8 +636,9 @@ impl ClientHandler {
         // voucher, before any fill work. The per-request limiter and the admit-read cap bound
         // what bound requests can spend. With no pool-view wired (dev/test) the
         // admission refuses it. The check reads the binding alone, so a request
-        // that names a pool this node does not accept takes the same path.
-        if self.wires_pool_views() && verified_client.is_none() {
+        // that names a pool this node does not accept takes the same path. A
+        // free peer pays on no lane, so it needs no binding.
+        if !free && self.wires_pool_views() && verified_client.is_none() {
             self.warn_unbound_request(&peer);
             return self
                 .respond_error(

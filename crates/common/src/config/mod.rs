@@ -2761,12 +2761,14 @@ fn resolve_content_into(
 
 /// Resolve payment fields.
 ///
-/// Rejects `rate_per_mb == 0`: the value participates in the node selection
-/// score (`rate_per_mb × rtt_ms × …`, ADR 001 § Node Selection Algorithm). A
-/// zero rate would
-/// make this node trivially win every client selection while earning no
-/// payable revenue — an obvious misconfiguration that should fail startup, not
-/// silently degrade the network.
+/// Rejects `rate_per_mb == 0`: the value is the public quote, and it
+/// participates in the node selection score (`rate_per_mb × rtt_ms × …`, ADR
+/// 001 § Node Selection Algorithm). A zero public rate would make this node
+/// win every selection while earning nothing, so it fails startup. A node
+/// serves chosen peers free through `free_peers` instead.
+///
+/// Rejects a `free_peers` entry that is not a valid iroh `NodeId`, with the
+/// parser the node uses for the handshake-authenticated peer id.
 ///
 /// Rejects `rate_per_mb > MAX_RATE_PER_MB` (issue #378): the wire boundary
 /// enforces the same ceiling on inbound `StreamResponse`s, so an operator
@@ -2854,11 +2856,37 @@ pub fn resolve_payment_into(
                 .to_string()
         },
     );
+    let free_peers = resolve_free_peers_into(file, bag);
     ResolvedPayment {
         rate_per_mb,
+        free_peers,
         frame_target_bytes,
         voucher_commit_interval_ms,
     }
+}
+
+/// Resolve `payment.free_peers`, the peers a node quotes zero (ADR 005 §
+/// Quote rules), recording each entry that is not a valid iroh `NodeId` into
+/// `bag`. Startup resolution and the hot reload share it, so both accept the
+/// same lists.
+pub fn resolve_free_peers_into(
+    file: Option<&types::PaymentConfig>,
+    bag: &mut ConfigDiagnostics,
+) -> std::collections::HashSet<iroh::PublicKey> {
+    file.and_then(|p| p.free_peers.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|node_id| {
+            bag.try_with(
+                format!("payment.free_peers[{node_id}]"),
+                node_id.parse::<iroh::PublicKey>().map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid NodeId (expected a 64-char lowercase-hex iroh NodeId): {e}"
+                    )
+                }),
+            )
+        })
+        .collect()
 }
 
 /// Resolve observability fields.

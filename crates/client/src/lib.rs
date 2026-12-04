@@ -1611,7 +1611,7 @@ impl PullDeadlines {
 ///
 /// # Errors
 ///
-/// Fails on connect/transport errors, an invalid or zero-rate response, a
+/// Fails on connect/transport errors, an invalid response, a
 /// `operator_sig` that does not recover to `expected_signer`, a mismatched echoed
 /// field, a mid-stream `VoucherRejected`, a hash mismatch, or a timeout.
 #[cfg(any(test, feature = "test-util"))]
@@ -3052,7 +3052,7 @@ impl std::fmt::Debug for UpstreamPull {
 ///
 /// # Errors
 ///
-/// Connect / transport faults, a refused or zero-rate response, a bad `operator_sig`,
+/// Connect / transport faults, a refused or invalid response, a bad `operator_sig`,
 /// a mismatched echoed field, a [`RateAboveCeiling`] quote, or a
 /// [`ResumeOffsetPastEnd`] offset. The cap surfaces later, as a [`BlobTooLarge`]
 /// abort once the stream's received bytes cross the cap's worth from its offset.
@@ -3404,7 +3404,13 @@ impl UpstreamPull {
     ///
     /// A capability near its expiry drains: the payer stops paying ahead, so
     /// nothing is signed past the node's expiry margin.
+    ///
+    /// A zero quote owes nothing (ADR 005 § Quote rules): the payer sends no
+    /// proof and holds no credit, and the node sends without waiting.
     fn pay_ahead_due(&self) -> (u64, u64) {
+        if self.rate_per_mb == 0 {
+            return (0, 0);
+        }
         if let Some(signed) = &self.ctx.capability
             && decdn_common::config::inside_capability_expiry_margin(
                 signed.capability.expiry,
@@ -4445,7 +4451,7 @@ fn voucher_rejection(
     }
 }
 
-/// Validate + verify a `StreamResponse` on receive (ADR 005, #252).
+/// Validate + verify a `StreamResponse` on receive (ADR 005).
 /// `hash` and `timestamp_us` are the request's, which the signed body echoes;
 /// `byte_offset` and `byte_len` are its span, which the coverage must agree
 /// with. Returns the proven blob size of a served response, `None` for a
@@ -4461,7 +4467,7 @@ fn verify_response(
     byte_offset: u64,
     byte_len: u64,
 ) -> anyhow::Result<Option<ProvenSize>> {
-    // #252 + operator_sig length/upper-bound checks on the frozen base...
+    // Rate upper bound + operator_sig length checks on the frozen base...
     resp.validate()
         .map_err(|e| anyhow::anyhow!("invalid stream response: {e}"))?;
     // ...and the ok/error agreement, which spans the signed base and the unsigned

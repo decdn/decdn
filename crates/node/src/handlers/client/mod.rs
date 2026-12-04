@@ -30,8 +30,13 @@
 //! [`ClientHandlerDeps`]) so the settlement service can redeem the accrued claim
 //! once it crosses its threshold.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// The live set of peers a node quotes zero (`payment.free_peers`, ADR 005 §
+/// Quote rules). The handler reads it per request; the config reload swaps
+/// it whole.
+pub type FreePeers = Arc<arc_swap::ArcSwap<HashSet<PublicKey>>>;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -779,6 +784,10 @@ pub struct ClientHandlerDeps {
     /// The served per-MB price, fixed at startup. Reprice by restarting the
     /// daemon (see `runtime::reload::warn_restart_required_sections`).
     pub rate_per_mb: u64,
+    /// Peers this node quotes zero (`payment.free_peers`, ADR 005 § Quote
+    /// rules). A hot reload swaps the set in place, and each request reads
+    /// it once. Empty quotes `rate_per_mb` to every peer.
+    pub free_peers: FreePeers,
     /// Cap on concurrently served streams within one connection — the
     /// semaphore is built per accepted connection, not per node.
     pub max_concurrent_streams: usize,
@@ -891,6 +900,7 @@ impl ClientHandlerDeps {
             request_limiter: None,
             pool_min_remaining_deposit,
             rate_per_mb,
+            free_peers: FreePeers::default(),
             max_concurrent_streams,
             chain_freshness: None,
             attestations: None,
@@ -1101,6 +1111,8 @@ pub struct ClientHandler {
     /// Served per-MB price, fixed at startup (see
     /// [`ClientHandlerDeps::rate_per_mb`]).
     rate_per_mb: u64,
+    /// Peers quoted zero ([`ClientHandlerDeps::free_peers`]).
+    free_peers: FreePeers,
     max_concurrent_streams: usize,
     /// Throttle for the insufficient-deposit refusal `warn!` (#1520). Unkeyed:
     /// the aggregate answers the triage question — "one client ran dry" versus
@@ -1251,6 +1263,7 @@ impl ClientHandler {
             pull_through_origin: deps.pull_through_origin,
             frame_target_bytes: deps.frame_target_bytes,
             rate_per_mb: deps.rate_per_mb,
+            free_peers: deps.free_peers,
             max_concurrent_streams: deps.max_concurrent_streams,
             deposit_refusal_warn: WarnThrottle::new(Self::DEPOSIT_REFUSAL_WARN_INTERVAL),
             binding_warn: WarnThrottle::new(Self::PEER_FAULT_WARN_INTERVAL),
@@ -1288,6 +1301,18 @@ impl ClientHandler {
     /// `try_send`, and never waits on the bucket lock the buy loop takes, which
     /// is what the sink contract requires of anything on this path. The
     /// operator share is that of the pool the serve was paid on.
+    /// The rate this node quotes `peer`: zero for a peer in
+    /// `payment.free_peers`, `rate_per_mb` for every other peer (ADR 005 §
+    /// Quote rules). The public rate is never zero, so a zero quote marks a
+    /// free stream.
+    pub(super) fn quote_for(&self, peer: &PublicKey) -> u64 {
+        if self.free_peers.load().contains(peer) {
+            0
+        } else {
+            self.rate_per_mb
+        }
+    }
+
     fn credit_warming_serve(&self, deployment: Deployment, hash: Hash, served_bytes: u64) {
         let operator_bps = self
             .pool_route(deployment)

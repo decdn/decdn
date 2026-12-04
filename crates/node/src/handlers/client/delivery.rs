@@ -196,7 +196,9 @@ impl ClientHandler {
     /// [`FrameSeen`](super::wire::FrameSeen).
     ///
     /// The node's exposure to unpaid delivery is zero: every byte it sends was
-    /// covered by payment a proof on this stream had already claimed.
+    /// covered by payment a proof on this stream had already claimed. A free
+    /// stream, one the node quoted zero ([`DeferredAdmission::is_free`]), owes
+    /// nothing, so it sends without a proof.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn deliver(
         &self,
@@ -315,13 +317,19 @@ impl ClientHandler {
                 .await;
         }
         // The wait for the proof is the payer's: the first-byte clock leaves it
-        // out. The export's setup that outlasts it stays in.
-        let proof = async {
-            self.await_first_proof(conn, recv, reader).await?;
-            anyhow::Ok(std::time::Instant::now())
+        // out. The export's setup that outlasts it stays in. A free stream
+        // sends no proof, so it waits on the export alone.
+        let data = if admission.is_free() {
+            export.await?
+        } else {
+            let proof = async {
+                self.await_first_proof(conn, recv, reader).await?;
+                anyhow::Ok(std::time::Instant::now())
+            };
+            let (data, proof_at) = tokio::try_join!(export, proof)?;
+            first_byte.mark_first_proof_at(proof_at);
+            data
         };
-        let (data, proof_at) = tokio::try_join!(export, proof)?;
-        first_byte.mark_first_proof_at(proof_at);
         let admitted = match self.admit_on_first_proof(admission).await {
             Ok(admitted) => admitted,
             Err(reason) => return self.refuse_admission(send, reason).await,
@@ -333,13 +341,11 @@ impl ClientHandler {
         // Recency only: the frequency sighting waits for `StreamEnd`.
         self.cache.touch_recency(hash);
         let Admitted {
-            lane_key,
-            lane,
+            payer,
             mut guards,
             shed: _shed,
             pin: _pin,
         } = admitted;
-        let lane = &lane;
 
         let chunk_bytes = CHUNK_BYTES;
         let mut first_byte = Some(first_byte);
@@ -365,7 +371,12 @@ impl ClientHandler {
             // opening frame is small, so the first byte leaves after a few chunk
             // groups of store read rather than a whole chunk. The cut precedes
             // the credit wait, so the store read overlaps the payer's round trip.
-            let credit = paid.saturating_sub(delivered);
+            // A free stream owes nothing, so its credit is unbounded.
+            let credit = if payer.is_some() {
+                paid.saturating_sub(delivered)
+            } else {
+                u64::MAX
+            };
             let target = if delivered == 0 {
                 self.first_frame_target(chunk_bytes, credit)
             } else {
@@ -391,8 +402,7 @@ impl ClientHandler {
                     &mut waits,
                     &mut guards,
                     hash,
-                    lane_key,
-                    lane,
+                    payer.as_ref(),
                     rate_per_mb,
                     len,
                     delivered,
@@ -426,7 +436,7 @@ impl ClientHandler {
             &mut waits,
             hash,
             delivered,
-            Some(lane_key.deployment),
+            payer.as_ref().map(|payer| payer.lane_key.deployment),
         )
         .await
     }
@@ -465,7 +475,7 @@ impl ClientHandler {
         // speculatively warmed this blob (a no-op for an untagged / non-speculative
         // hash), on the same clean-completion edge as the ADR 040 hit sighting,
         // at the operator share of the pool that paid for it. The empty blob
-        // sells no byte and names no pool.
+        // sells no byte and a free stream pays nothing, so neither names a pool.
         if let Some(deployment) = deployment {
             self.credit_warming_serve(deployment, hash, delivered);
         }

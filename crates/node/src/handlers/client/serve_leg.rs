@@ -55,6 +55,7 @@ use iroh::endpoint::{ConnectionError, StoppedError};
 
 use crate::metrics::FirstByteClock;
 
+use super::admission::Payer;
 use super::credit::{Acquired, SendGuards};
 use super::outcome::{ServeEnd, ServeStop};
 use super::proof_wait::ProofWaitFault;
@@ -63,7 +64,7 @@ use super::voucher::StreamAnchor;
 use super::wire::chunk_frame_bufs;
 use super::{
     Arc, BufferedProofReader, CHUNK_BYTES, CHUNK_GROUP_BYTES, ClientHandler, ClientMessage,
-    Connection, Hash, LaneDeliveryState, LaneId, Mutex, RecvStream, SendStream, ServeRejectReason,
+    Connection, Hash, RecvStream, SendStream, ServeRejectReason,
 };
 
 /// How often a frame wait parked on the pull re-checks for a takedown.
@@ -154,9 +155,8 @@ impl ClientHandler {
         store: NodeRangedStore,
         session: Arc<FillSession>,
         also_pace: &[Arc<FillSession>],
-        lane: &Arc<Mutex<LaneDeliveryState>>,
+        payer: Option<&Payer>,
         hash: Hash,
-        lane_key: LaneId,
         rate_per_mb: u64,
         offset: u64,
         len: u64,
@@ -181,9 +181,8 @@ impl ClientHandler {
             store,
             session,
             also_pace,
-            lane,
+            payer,
             hash,
-            lane_key,
             rate_per_mb,
             offset,
             len,
@@ -336,8 +335,7 @@ impl ClientHandler {
         waits: &mut ServeWaits,
         guards: &mut SendGuards,
         hash: Hash,
-        lane_key: LaneId,
-        lane: &Arc<Mutex<LaneDeliveryState>>,
+        payer: Option<&Payer>,
         rate_per_mb: u64,
         len: u64,
         delivered: u64,
@@ -353,8 +351,7 @@ impl ClientHandler {
                 waits,
                 guards,
                 hash,
-                lane_key,
-                lane,
+                payer,
                 rate_per_mb,
                 len,
                 delivered,
@@ -395,9 +392,8 @@ impl ClientHandler {
         store: NodeRangedStore,
         session: Arc<FillSession>,
         also_pace: &[Arc<FillSession>],
-        lane: &Arc<Mutex<LaneDeliveryState>>,
+        payer: Option<&Payer>,
         hash: Hash,
-        lane_key: LaneId,
         rate_per_mb: u64,
         offset: u64,
         len: u64,
@@ -477,7 +473,9 @@ impl ClientHandler {
             // The stream must hold credit before the pull leg draws anything. A
             // payer that never pays costs the node no upstream payment, because
             // this wait ends only when a proof on this stream claims a payment.
-            if paid.saturating_sub(delivered) == 0
+            // A free stream owes nothing: its credit is the wire left to send.
+            if payer.is_some()
+                && paid.saturating_sub(delivered) == 0
                 && delivered < wire_total
                 && let Acquired::Stopped(stop) = self
                     .acquire_credit_for_leg(
@@ -489,8 +487,7 @@ impl ClientHandler {
                         &mut waits,
                         &mut guards,
                         hash,
-                        lane_key,
-                        lane,
+                        payer,
                         rate_per_mb,
                         1,
                         delivered,
@@ -503,7 +500,11 @@ impl ClientHandler {
                     bytes: delivered,
                 });
             }
-            let credit = paid.saturating_sub(delivered);
+            let credit = if payer.is_some() {
+                paid.saturating_sub(delivered)
+            } else {
+                wire_total.saturating_sub(delivered)
+            };
             // The credit frontier the pull leg paces against: what this stream has
             // sent plus what it has paid for and not yet received.
             frontier.publish(&session, also_pace, delivered.saturating_add(credit));
@@ -573,8 +574,7 @@ impl ClientHandler {
                     &mut waits,
                     &mut guards,
                     hash,
-                    lane_key,
-                    lane,
+                    payer,
                     rate_per_mb,
                     clen,
                     delivered,
@@ -639,7 +639,10 @@ impl ClientHandler {
         // ADR 041: credit the realized operator margin back to the source that
         // speculatively warmed this blob (a no-op for an untagged / non-speculative
         // hash), on the same clean-completion edge as the ADR 040 hit sighting.
-        self.credit_warming_serve(lane_key.deployment, hash, delivered);
+        // A free stream pays nothing, so it credits no margin.
+        if let Some(payer) = payer {
+            self.credit_warming_serve(payer.lane_key.deployment, hash, delivered);
+        }
         Ok(ServeEnd::Completed { bytes: delivered })
     }
 }

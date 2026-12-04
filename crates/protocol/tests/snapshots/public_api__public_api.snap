@@ -337,7 +337,6 @@ pub decdn_protocol::message::MessageValidationError::InvalidOperatorSigLen::len:
 pub decdn_protocol::message::MessageValidationError::InvalidVoucherSigLen
 pub decdn_protocol::message::MessageValidationError::InvalidVoucherSigLen::len: usize
 pub decdn_protocol::message::MessageValidationError::MissingStreamError
-pub decdn_protocol::message::MessageValidationError::RateIsZero
 pub decdn_protocol::message::MessageValidationError::RateTooLarge
 pub decdn_protocol::message::MessageValidationError::RateTooLarge::rate: u64
 pub decdn_protocol::message::MessageValidationError::StreamErrorWithOk
@@ -456,7 +455,6 @@ pub decdn_protocol::MessageValidationError::InvalidOperatorSigLen::len: usize
 pub decdn_protocol::MessageValidationError::InvalidVoucherSigLen
 pub decdn_protocol::MessageValidationError::InvalidVoucherSigLen::len: usize
 pub decdn_protocol::MessageValidationError::MissingStreamError
-pub decdn_protocol::MessageValidationError::RateIsZero
 pub decdn_protocol::MessageValidationError::RateTooLarge
 pub decdn_protocol::MessageValidationError::RateTooLarge::rate: u64
 pub decdn_protocol::MessageValidationError::StreamErrorWithOk
