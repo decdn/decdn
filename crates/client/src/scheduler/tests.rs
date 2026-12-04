@@ -3253,6 +3253,46 @@ async fn one_source_one_reset_then_recovery_completes() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A lone source that stalls mid-blob trips the lane watchdog, cools, and
+/// comes back to finish the blob from the gap: the acquire loop wakes on its
+/// own clock when the cooldown ends, with no credential slot. The store is
+/// in memory, so the paused clock sees all of its work and the recovery takes
+/// a fixed span of virtual time: the watchdog's first window, the first
+/// cooldown, and the reopen.
+#[tokio::test(start_paused = true)]
+async fn a_lone_stalled_source_recovers_after_it_cools() -> anyhow::Result<()> {
+    /// Far past the expected recovery, far short of the source's stall.
+    const RECOVERY_BOUND: Duration = Duration::from_mins(5);
+    let data = blob(12 * 1024 * 1024);
+    let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
+    let src = ScriptedSource::new(data.clone())?
+        .stall_after(6 * 1024 * 1024, Duration::from_hours(1))
+        .paying(Arc::clone(&ledger));
+    let (root, total) = (src.root(), src.total_bytes());
+    let (store, dir) = fresh_store(root, total);
+    let provider = StaticSources::new(vec![candidate(src.clone(), ledger, 0xA1, None)])?;
+    let (pacer, funder) = (BudgetPacer::new(), no_funding());
+    let fetch = run_acquire(&store, &provider, root, total, &pacer, &funder, 4, None);
+    tokio::time::timeout(RECOVERY_BOUND, fetch)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the cooled lone source was not dialled again within {RECOVERY_BOUND:?}: the \
+                 acquire loop slept through its cooldown"
+            )
+        })??;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    // Every reader wedges 6 MiB in, so the source is opened again from each
+    // gap: a reopen at offset 0 would mean the stalled prefix never landed.
+    let opened = src.opened_ranges();
+    assert!(
+        opened.len() >= 2 && opened.iter().skip(1).all(|&(offset, _)| offset > 0),
+        "the source stalled and was reopened from the gap: {opened:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_reserve_source_joins_when_a_lane_cools() -> anyhow::Result<()> {
     let data = blob(8 * 1024 * 1024);
