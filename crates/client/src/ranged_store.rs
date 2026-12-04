@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use anyhow::Context as _;
 use bao_tree::io::BaoContentItem;
 use bao_tree::io::fsm::{ResponseDecoder, ResponseDecoderNext};
 use bao_tree::{BaoTree, ChunkNum, ChunkRanges};
@@ -101,10 +102,10 @@ impl BlobDir {
     pub(crate) async fn open(path: &Path) -> anyhow::Result<Self> {
         tokio::fs::create_dir_all(path)
             .await
-            .map_err(|e| anyhow::anyhow!("create store dir {}: {e}", path.display()))?;
+            .with_context(|| format!("create store dir {}", path.display()))?;
         let fs = FsStore::load_with_opts(path.join("blobs.db"), Options::new(path))
             .await
-            .map_err(|e| anyhow::anyhow!("open store {}: {e}", path.display()))?;
+            .with_context(|| format!("open store {}", path.display()))?;
         Ok(Self {
             fs,
             path: path.to_path_buf(),
@@ -139,7 +140,7 @@ impl BlobDir {
         self.fs
             .shutdown()
             .await
-            .map_err(|e| anyhow::anyhow!("shut down store {}: {e}", self.path.display()))
+            .with_context(|| format!("shut down store {}", self.path.display()))
     }
 
     /// Stop the store and remove its directory.
@@ -152,10 +153,10 @@ impl BlobDir {
         match tokio::fs::remove_dir_all(&self.path).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(anyhow::anyhow!(
-                "remove store dir {}: {e}",
-                self.path.display()
-            )),
+            Err(e) => {
+                Err(anyhow::Error::from(e)
+                    .context(format!("remove store dir {}", self.path.display())))
+            }
         }
     }
 }
@@ -314,7 +315,7 @@ impl ClientRangedStore {
                 .blobs()
                 .status(hash)
                 .await
-                .map_err(|e| anyhow::anyhow!("store status of {hash}: {e}"))?;
+                .with_context(|| format!("store status of {hash}"))?;
             match status {
                 BlobStatus::NotFound => {}
                 BlobStatus::Complete { size } => {
@@ -326,7 +327,7 @@ impl ClientRangedStore {
                         .blobs()
                         .observe(hash)
                         .await
-                        .map_err(|e| anyhow::anyhow!("store bitfield of {hash}: {e}"))?;
+                        .with_context(|| format!("store bitfield of {hash}"))?;
                     let claim = bitfield.size();
                     let validated = bitfield.validated_size();
                     state.present = bitfield.ranges & whole(claim);
@@ -413,10 +414,7 @@ impl ClientRangedStore {
     /// The store's actor is gone.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn close(self) -> anyhow::Result<()> {
-        self.store
-            .shutdown()
-            .await
-            .map_err(|e| anyhow::anyhow!("shut down store: {e}"))
+        self.store.shutdown().await.context("shut down store")
     }
 
     /// This store, exporting the complete blob to `path` at `finalize`.
@@ -611,7 +609,8 @@ impl ClientRangedStore {
     ///   `sink::classify_decode_error`: [`crate::HashMismatch`] for a
     ///   verification failure (a wrong claim included), a truncation error for
     ///   a short stream.
-    /// - The store refusing an import. When the stream itself failed, the
+    /// - The store refusing an import, marked [`decdn_bao_range::StoreFault`].
+    ///   When the stream itself failed, the
     ///   stashed fault or decode failure outranks it, and it is logged
     ///   instead: it says what the peer did, which decides retry and blame. A
     ///   write that fails while the decoder reads waits for the decoder's next
@@ -656,10 +655,10 @@ impl ClientRangedStore {
             range.fetch_len(),
             claimed_total,
         )
-        .map_err(|e| {
-            anyhow::anyhow!(
+        .with_context(|| {
+            format!(
                 "the leg claims a {claimed_total}-byte blob, which does not cover its range \
-                 start {}: {e}",
+                 start {}",
                 range.fetch_start()
             )
         })?;
@@ -871,31 +870,41 @@ impl ClientRangedStore {
 
     /// Write `items`, verified items under a `size`-byte claim, to the store
     /// as one import. It marks nothing present.
+    ///
+    /// `size` is the claim the decoder verified `items` under, so the store
+    /// accepts every item, and an import fails only on this side's store
+    /// ([`WriteFailed`]). Keep the two the same: an import under another size
+    /// could fail on what a peer sent.
+    ///
+    /// A store whose write fails stops reading the import and answers with
+    /// its error. A send that finds the import closed therefore returns that
+    /// answer, which carries the I/O cause, rather than the closed channel.
     async fn import(&self, size: NonZeroU64, items: Vec<BaoContentItem>) -> anyhow::Result<()> {
         #[cfg(test)]
         if let Some(gate) = self.write_gate.get() {
             gate.pass().await?;
         }
+        let context = || format!("store import of {}", self.hash);
         let handle = self
             .store
             .blobs()
             .import_bao(self.hash, size, IMPORT_CAP)
             .await
-            .map_err(|e| anyhow::anyhow!("store import of {}: {e}", self.hash))?;
+            .with_context(context)?;
+        let mut closed = None;
         for item in items {
-            handle
-                .tx
-                .send(item)
-                .await
-                .map_err(|e| anyhow::anyhow!("store import of {}: {e}", self.hash))?;
+            if let Err(err) = handle.tx.send(item).await {
+                closed = Some(err);
+                break;
+            }
         }
         drop(handle.tx);
-        handle
-            .rx
-            .await
-            .map_err(|e| anyhow::anyhow!("store import of {}: {e}", self.hash))?
-            .map_err(|e| anyhow::anyhow!("store import of {}: {e}", self.hash))?;
-        Ok(())
+        match (handle.rx.await, closed) {
+            (Ok(Ok(())), None) => Ok(()),
+            (Ok(Err(stored)), _) => Err(anyhow::Error::from(stored).context(context())),
+            (Ok(Ok(())) | Err(_), Some(sent)) => Err(anyhow::Error::from(sent).context(context())),
+            (Err(recv), None) => Err(anyhow::Error::from(recv).context(context())),
+        }
     }
 
     /// Mark `[start, end)`, written under a `size`-byte claim, present and
@@ -936,6 +945,11 @@ struct BatchWrite<'a> {
 
 /// A store write of an ingest that failed: its error, and the start of the
 /// span the ingest leaves unwritten, which runs to the last verified byte.
+///
+/// When it is the ingest's error, it carries [`decdn_bao_range::StoreFault`]:
+/// the items it was writing had verified, so the failure lies in this side's
+/// store, which every source would meet. A stream fault outranks it, and it
+/// is only logged then ([`warn_commit_failed_on_fault`]).
 struct WriteFailed {
     /// The store's error.
     err: anyhow::Error,
@@ -945,7 +959,7 @@ struct WriteFailed {
 
 impl From<WriteFailed> for anyhow::Error {
     fn from(failed: WriteFailed) -> Self {
-        failed.err
+        failed.err.context(decdn_bao_range::StoreFault)
     }
 }
 
@@ -965,7 +979,7 @@ fn leaf_end(item: &BaoContentItem) -> Option<u64> {
 /// take, which a resume re-pays.
 fn warn_commit_failed_on_fault(failed: &WriteFailed, range: &AlignedRange, received_end: u64) {
     tracing::warn!(
-        error = %failed.err,
+        error = %decdn_common::redact::sanitize_err_chain(&failed.err),
         fetch_start = range.fetch_start(),
         unwritten_from = failed.unwritten_from,
         received_end,
@@ -1032,8 +1046,10 @@ impl StashedFault for AdmitBody {
     }
 }
 
-fn backend(e: impl std::fmt::Display) -> RangedStoreError {
-    RangedStoreError::Backend(e.to_string().into())
+/// A store failure as a [`RangedStoreError::Backend`] that keeps `e` as its
+/// source, so a caller can find the I/O error under it.
+fn backend(e: impl std::error::Error + Send + Sync + 'static) -> RangedStoreError {
+    RangedStoreError::Backend(Box::new(e))
 }
 
 impl RangedStore for ClientRangedStore {
