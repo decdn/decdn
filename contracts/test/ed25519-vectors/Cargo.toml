@@ -12,7 +12,7 @@ path = "src/main.rs"
 # against the already-fetched registry cache.
 [dependencies]
 ed25519-dalek = "=3.0.0"
-curve25519-dalek = "=5.0.0"
+curve25519-dalek = "=5.1.0"
 hex = "=0.4.3"
 # keccak256 for the OperatorRegistry.registerNode digest (section 4). Pinned to the
 # version already in the deCDN workspace Cargo.lock so the offline build resolves
