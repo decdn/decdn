@@ -432,7 +432,52 @@ async fn a_failed_write_ends_the_ingest() -> anyhow::Result<()> {
         format!("{err:#}").contains("fails the store write"),
         "{err:#}"
     );
+    assert_local_fault(&err);
     assert!(store.present_byte_ranges().is_empty());
+    Ok(())
+}
+
+/// Assert `err` judges as this side's fault, which ends the command and
+/// blames no source.
+fn assert_local_fault(err: &anyhow::Error) {
+    use crate::fault::{Cause, FatalScope, Fault};
+    let judged = crate::fault::verdict(err);
+    assert_eq!(
+        (judged.fault, judged.cause),
+        (Fault::Fatal(FatalScope::Command), Cause::OurFault),
+        "{err:#}"
+    );
+}
+
+/// A store whose data directory refuses writes fails the ingest with the
+/// I/O error under it, and the fault is this side's: the store keeps the
+/// error's kind through the import.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let total = 1024 * KIB;
+    let (root, plaintext, outboard) = synth_blob(usize::try_from(total)?);
+    let tmp = tempfile::tempdir()?;
+    let store = ClientRangedStore::on_disk(tmp.path(), root, total).await?;
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555))?;
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let body = bao_for(root, &plaintext, outboard, &range).slice(8..);
+    let ingested = store.ingest_stream(&range, body, None, total).await;
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755))?;
+    store.close().await?;
+    let Err(err) = ingested else {
+        return Ok(()); // root writes anywhere
+    };
+    assert!(
+        err.chain()
+            .filter_map(|cause| cause.downcast_ref::<io::Error>())
+            .any(|e| e.kind() == io::ErrorKind::PermissionDenied),
+        "the chain keeps the store's I/O error: {err:#}"
+    );
+    assert_local_fault(&err);
     Ok(())
 }
 

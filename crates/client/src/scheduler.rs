@@ -3379,6 +3379,13 @@ where
     let mut batch_late: Option<anyhow::Error> = None;
     let result: anyhow::Result<()> = async {
         loop {
+            // Every extra worker is a future in `workers`, so with none left
+            // the count is zero. A missed decrement would hold the completion
+            // check below shut.
+            debug_assert!(
+                !workers.is_empty() || extras_running == 0,
+                "{extras_running} extra workers counted with no worker running"
+            );
             if running.is_empty()
                 && ready.is_empty()
                 && extras_running == 0
@@ -3762,6 +3769,7 @@ where
                     let lane_slot = slots.get(&provider).copied();
                     debug_assert!(lane_slot.is_some(), "a worker ended for an unstarted lane");
                     if extra {
+                        debug_assert!(extras_running > 0, "an extra worker ended with none counted");
                         extras_running = extras_running.saturating_sub(1);
                         if delivered > 0 && let Some(lane) = lane_slot {
                             growth.extra_served(lane);

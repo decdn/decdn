@@ -440,6 +440,12 @@ fn only_a_delivery_failure_blames_the_source() {
             Fault::Fatal(FatalScope::Command),
             Cause::OurFault,
         ),
+        (
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+                .context("store import of a blob"),
+            Fault::Fatal(FatalScope::Command),
+            Cause::OurFault,
+        ),
     ];
     for (err, fault, cause) in cases {
         let judged = verdict(&err);
