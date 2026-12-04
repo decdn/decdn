@@ -614,6 +614,126 @@ async fn a_callers_store_stays_and_a_lost_export_is_stale() -> anyhow::Result<()
     store.shutdown().await
 }
 
+/// A caller's store whose export path holds something that cannot be read
+/// fails the target with the store's read error, not `StaleStoreEntry`, so a
+/// bundle run does not mark its store for removal. The error keeps its I/O
+/// cause, and a fault only this machine can fix stops the command.
+#[tokio::test]
+async fn a_read_error_in_a_callers_store_is_not_a_lost_export() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    let store_dir = dir.path().join("store");
+    let store = BlobDir::open(&store_dir).await?;
+    fetch_into(&store, &blob, &dest).await?;
+    store.shutdown().await?;
+    std::fs::remove_file(&dest)?;
+    std::fs::create_dir(&dest)?;
+
+    let store = BlobDir::open(&store_dir).await?;
+    let err = fetch_into(&store, &blob, &dest)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("an unreadable export must not fetch"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<StaleStoreEntry>().is_none(),
+        "a read error is not a lost export: {err:#}"
+    );
+    anyhow::ensure!(
+        format!("{err:#}").contains("store read of"),
+        "the store's read check fails the target: {err:#}"
+    );
+    anyhow::ensure!(
+        matches!(
+            crate::classify(&err),
+            crate::Fault::Fatal(crate::FatalScope::Command)
+        ),
+        "the read's fault is this side's: {err:#}"
+    );
+    store.shutdown().await
+}
+
+/// Write a complete, exported entry of `blob` into the store a download to
+/// `dest` keeps, then stop the store without removing it, as a run that
+/// stopped between the export and the store's removal leaves it.
+async fn leave_exported_store(blob: &[u8], dest: &Path) -> anyhow::Result<()> {
+    let total = u64::try_from(blob.len())?;
+    let root = *blake3::hash(blob).as_bytes();
+    let store = BlobDir::open(&crate::ranged_store::store_dir_for(dest)?).await?;
+    let entry = store.blob(root, total, Some(dest.to_path_buf())).await?;
+    entry.admit_prefix(blob, total).await?;
+    decdn_bao_range::RangedStore::finalize(&entry).await?;
+    drop(entry);
+    store.shutdown().await
+}
+
+/// A download whose own store holds a lost export (the run stopped between
+/// the export and the store's removal, then the file went) ends with
+/// `StaleStoreEntry` and removes the store, so the next run fetches the blob.
+#[tokio::test]
+async fn a_lost_export_in_a_downloads_store_is_fetched_by_the_next_run() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("model.bin");
+    let store_dir = crate::ranged_store::store_dir_for(&dest)?;
+    leave_exported_store(&blob, &dest).await?;
+    std::fs::remove_file(&dest)?;
+
+    let err = fetch_whole(&blob, &dest, total)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a lost export must not fetch"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<StaleStoreEntry>().is_some(),
+        "a lost export is stale: {err:#}"
+    );
+    anyhow::ensure!(!store_dir.exists(), "the store is removed");
+
+    let (probe, paths) = fetch_whole(&blob, &dest, total).await?;
+    anyhow::ensure!(paths == vec![dest.clone()], "the next run exports");
+    anyhow::ensure!(std::fs::read(&dest)? == blob, "the file is the blob");
+    anyhow::ensure!(
+        probe.opened_bytes() >= total,
+        "the next run fetched the blob: {}",
+        probe.opened_bytes()
+    );
+    Ok(())
+}
+
+/// A download whose own store holds a lost export, and whose store cannot be
+/// removed, ends with the removal error. The error names the store, so the
+/// user can remove it, rather than a promise that it is gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_export_store_that_cannot_be_removed_is_named() -> anyhow::Result<()> {
+    let blob = payload(2 * 1024 * 1024);
+    let total = u64::try_from(blob.len())?;
+    let dir = tempfile::tempdir()?;
+    let parent = dir.path().join("out");
+    std::fs::create_dir(&parent)?;
+    let dest = parent.join("model.bin");
+    let store_dir = crate::ranged_store::store_dir_for(&dest)?;
+    leave_exported_store(&blob, &dest).await?;
+    std::fs::remove_file(&dest)?;
+
+    let Some(read_only) = crate::ranged_store::tests::ReadOnlyDir::new(&parent)? else {
+        return Ok(());
+    };
+    let fetched = fetch_whole(&blob, &dest, total).await;
+    drop(read_only);
+    let err = fetched
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a lost export must not fetch"))?;
+    let text = format!("{err:#}");
+    anyhow::ensure!(
+        text.contains("cannot be removed") && text.contains(&store_dir.display().to_string()),
+        "the error names the store to remove: {text}"
+    );
+    anyhow::ensure!(store_dir.exists(), "the store is still there");
+    Ok(())
+}
+
 /// An export through a caller's store that fails its hash cannot fetch
 /// again into that store: the target ends with `StaleStoreEntry`.
 #[tokio::test]
@@ -721,6 +841,10 @@ async fn a_download_with_no_progress_gives_up() -> anyhow::Result<()> {
         "{err:#}"
     );
     anyhow::ensure!(!dest.exists(), "a stopped target is not promoted");
+    anyhow::ensure!(
+        crate::ranged_store::store_dir_for(&dest)?.exists(),
+        "a target that gives up keeps its store for a resume"
+    );
     Ok(())
 }
 

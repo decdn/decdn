@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{RunStore, STAGING_DIR};
+use crate::ranged_store::StaleStoreEntry;
 
 /// Where a puller into `out_root` keeps its store.
 fn store_path(out_root: &Path) -> PathBuf {
@@ -71,9 +72,41 @@ async fn a_lost_export_removes_the_store_and_keeps_the_exports() -> anyhow::Resu
     run.pull_started(out.path());
     run.open(out.path()).await?;
     let export = write_export(out.path())?;
-    run.note_lost_export();
+    run.note_entry_result(&Err(anyhow::Error::new(StaleStoreEntry)));
     run.close().await;
     assert!(!store_path(out.path()).exists());
     assert!(export.exists());
+    Ok(())
+}
+
+/// Whether an unsettled pull's store survives `close` once an entry's fetch
+/// ended with `result`.
+async fn store_survives(result: anyhow::Result<()>) -> anyhow::Result<bool> {
+    let out = tempfile::tempdir()?;
+    let run = RunStore::default();
+    run.pull_started(out.path());
+    run.open(out.path()).await?;
+    run.note_entry_result(&result);
+    run.close().await;
+    Ok(store_path(out.path()).exists())
+}
+
+/// Only a lost export, bare or under context, marks the store for removal.
+/// A store read error, or a fetch that ends well, leaves an unsettled pull's
+/// store for the next run.
+#[tokio::test]
+async fn only_a_lost_export_marks_the_store_for_removal() -> anyhow::Result<()> {
+    assert!(!store_survives(Err(anyhow::Error::new(StaleStoreEntry))).await?);
+    assert!(
+        !store_survives(Err(
+            anyhow::Error::new(StaleStoreEntry).context("fetch entry")
+        ))
+        .await?
+    );
+    let read = anyhow::Error::new(std::io::Error::other("too many open files"))
+        .context("store read of the entry")
+        .context(decdn_bao_range::StoreFault);
+    assert!(store_survives(Err(read)).await?);
+    assert!(store_survives(Ok(())).await?);
     Ok(())
 }

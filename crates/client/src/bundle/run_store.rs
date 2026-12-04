@@ -6,7 +6,7 @@
 //! open for the puller. At the end ([`RunStore::close`]) it is removed when
 //! every pull the puller started settled every entry, and kept otherwise for
 //! the next run. It is also removed when an entry met a lost export of its
-//! blob ([`crate::ranged_store::StaleStoreEntry`]), which only a new store
+//! blob ([`StaleStoreEntry`]), which only a new store
 //! fetches again. When every pull settled, each pull's whole staging
 //! directory (`<out_root>/.decdn-partial/`) goes too: what it still holds
 //! belongs to entries no pull selected, which a later pull fetches again.
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::STAGING_DIR;
-use crate::ranged_store::BlobDir;
+use crate::ranged_store::{BlobDir, StaleStoreEntry};
 
 /// The store a bundle puller fetches every entry into. See the module docs.
 #[derive(Debug, Default)]
@@ -60,9 +60,16 @@ impl RunStore {
         self.settled.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Record that an entry met a lost export of its blob.
-    pub(super) fn note_lost_export(&self) {
-        self.lost.store(true, Ordering::SeqCst);
+    /// Record how an entry's fetch through this store ended: one that met a
+    /// lost export of its blob ([`StaleStoreEntry`]) marks the store for
+    /// removal at the end. Every other result leaves the store as it is.
+    pub(super) fn note_entry_result(&self, result: &anyhow::Result<()>) {
+        if result
+            .as_ref()
+            .is_err_and(|err| err.downcast_ref::<StaleStoreEntry>().is_some())
+        {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 
     /// End the puller's use of the store: remove it when nothing in it is

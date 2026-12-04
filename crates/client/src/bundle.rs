@@ -1004,9 +1004,11 @@ impl BundlePuller {
     /// Wait for every queued peer-record and watermark write to land, and close
     /// the run's download store: once every pull settled every entry, the
     /// store and each pull's staging directory (`.decdn-partial/`) are
-    /// removed, and otherwise they are kept for the next run. Call it before the process
-    /// exits, after a cancelled pull too, so the next run resumes each lane
-    /// from what it paid and each entry from what it fetched.
+    /// removed, and otherwise they are kept for the next run. The store is
+    /// also removed when an entry met a lost export of its blob. Call it
+    /// before the process exits, after a cancelled pull too, so the next run
+    /// resumes each lane from what it paid and each entry from what it
+    /// fetched.
     pub async fn finish(self) {
         self.ctx.writes.settle().await;
         self.ctx.run_store.close().await;
