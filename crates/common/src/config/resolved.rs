@@ -649,11 +649,19 @@ impl Default for ResolvedServe {
     }
 }
 
-/// Resolved connection-concurrency field.
-#[derive(Debug, Clone)]
+/// Resolved `[security]` section: the connection-concurrency cap and the
+/// operator's region deny list.
+#[derive(Debug, Clone, Default)]
 pub struct ResolvedSecurity {
     /// Size of each dispatch pool: the work pool and the idle pool.
     pub max_concurrent_handlers: u32,
+    /// Upper-case ISO 3166-1 alpha-2 country codes (`KP`) and ISO 3166-2
+    /// subdivision codes (`UA-43`) the node refuses to serve. Empty means no
+    /// filtering. The resolver rejects a non-empty list without
+    /// [`Self::geoip_database`].
+    pub deny_regions: Vec<String>,
+    /// Database that maps client IPs to [`Self::deny_regions`].
+    pub geoip_database: Option<std::path::PathBuf>,
 }
 
 /// Which load-shed policy the node runs.

@@ -6706,6 +6706,47 @@ fn resolve_security_max_concurrent_handlers_file_override() {
     assert_eq!(resolved.max_concurrent_handlers, 1024);
 }
 
+#[test]
+fn resolve_security_normalizes_and_dedups_deny_regions() {
+    let s = sec_with(|s| {
+        s.deny_regions = Some(vec![
+            " kp".into(),
+            "IR".into(),
+            "KP".into(),
+            "ua-43".into(),
+            "UA-14".into(),
+        ]);
+        s.geoip_database = Some("/var/lib/geo/city.mmdb".into());
+    });
+    let resolved = resolve_security(Some(&s)).expect("valid deny list");
+    assert_eq!(resolved.deny_regions, ["KP", "IR", "UA-43", "UA-14"]);
+}
+
+#[test]
+fn resolve_security_rejects_a_malformed_region_code() {
+    for bad in ["KOR", "K", "UA-", "UA-1234", "UA-4_", "-43", "UA-43-1"] {
+        let s = sec_with(|s| {
+            s.deny_regions = Some(vec![bad.into()]);
+            s.geoip_database = Some("/var/lib/geo/city.mmdb".into());
+        });
+        let err = resolve_security(Some(&s)).expect_err(bad);
+        assert!(
+            format!("{err:#}").contains("security.deny_regions"),
+            "{bad}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn resolve_security_rejects_deny_regions_without_a_database() {
+    let s = sec_with(|s| s.deny_regions = Some(vec!["KP".into()]));
+    let err = resolve_security(Some(&s)).expect_err("no database");
+    assert!(
+        format!("{err:#}").contains("security.geoip_database"),
+        "{err:#}"
+    );
+}
+
 // --- resolve_load_shed ----------------------------------------------------
 
 #[test]

@@ -126,6 +126,7 @@ fn seed_resolved(rate: u64, level: LogLevel) -> ResolvedConfig {
         },
         security: ResolvedSecurity {
             max_concurrent_handlers: 256,
+            ..Default::default()
         },
         load_shed: decdn_common::config::ResolvedLoadShed::default(),
         dht: decdn_common::config::ResolvedDht::default(),
@@ -878,6 +879,7 @@ fn build_test_limiter() -> Arc<crate::dispatch::ConnectionLimiter> {
     Arc::new(ConnectionLimiter::new(
         &ResolvedSecurity {
             max_concurrent_handlers: 256,
+            ..Default::default()
         },
         metrics,
     ))

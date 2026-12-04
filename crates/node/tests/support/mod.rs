@@ -285,6 +285,7 @@ pub(crate) fn permissive_limiter(metrics: &Arc<Metrics>) -> Arc<ConnectionLimite
 pub(crate) fn capped_limiter(metrics: &Arc<Metrics>, cap: u32) -> Arc<ConnectionLimiter> {
     let cfg = ResolvedSecurity {
         max_concurrent_handlers: cap,
+        ..Default::default()
     };
     Arc::new(ConnectionLimiter::new(&cfg, Arc::clone(metrics)))
 }

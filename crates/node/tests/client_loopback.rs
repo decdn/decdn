@@ -7978,6 +7978,197 @@ async fn denylisted_hash_is_refused_even_when_held() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A server whose limiter holds a region filter over a database that maps all
+/// of `127.0.0.0/8`, the loopback address every test client dials from, to the
+/// country `iso` and, when given, the subdivision `subdivision`.
+/// Returns the limiter so a test can swap the filter the way a reload does.
+async fn spawn_geo_server(
+    cache: CacheEngine,
+    store: Arc<dyn PoolStateStore>,
+    iso: &str,
+    subdivision: Option<&str>,
+    denied: &[&str],
+) -> anyhow::Result<(
+    EndpointAddr,
+    Arc<PrivateKeySigner>,
+    Endpoint,
+    tokio::task::JoinHandle<()>,
+    Arc<Metrics>,
+    Arc<ConnectionLimiter>,
+)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("country.mmdb");
+    std::fs::write(
+        &path,
+        decdn_node::geo_filter::fixture::single_prefix_database(127, iso, subdivision),
+    )?;
+    let denied: Vec<String> = denied.iter().map(|c| (*c).to_owned()).collect();
+    let filter = decdn_node::geo_filter::GeoFilter::open(&path, &denied)?;
+
+    let server_sk = fresh_key();
+    let server_id = server_sk.public();
+    let server_eth = operator_signer();
+    let metrics = Arc::new(Metrics::new());
+    let limiter = permissive_limiter(&metrics);
+    limiter.set_geo_filter(Some(Arc::new(filter)));
+    let handler = build_handler_limited(
+        server_id,
+        &server_eth,
+        &metrics,
+        Arc::clone(&limiter),
+        cache,
+        store,
+        RATE_PER_MB,
+        16,
+    )?;
+    let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+    let server_task = spawn_server(server_ep.clone(), handler);
+    let target = EndpointAddr::new(server_id).with_ip_addr(server_addr);
+    Ok((target, server_eth, server_ep, server_task, metrics, limiter))
+}
+
+/// `security.deny_regions`: a client whose direct IP maps to a listed country
+/// is refused `Declined` with its own counter, and a reload that removes the
+/// filter lets the same client through.
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_country_is_refused_until_the_filter_is_removed() -> anyhow::Result<()> {
+    let payload = b"content for a client in a denied country".to_vec();
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let (target, server_eth, server_ep, server_task, metrics, limiter) =
+        spawn_geo_server(cache, store, "KP", None, &["KP"]).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let ctx = pool_context(&client_ep, signer, deposit);
+    let domain = stream_domain();
+    let fetch = || {
+        stream_fetch(
+            &client_ep,
+            target.clone(),
+            &ctx,
+            &domain,
+            server_eth.address(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            Duration::from_secs(10),
+        )
+    };
+
+    let err = fetch()
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("a client in a denied country must be refused"))?;
+    anyhow::ensure!(
+        err.to_string().contains("Declined"),
+        "error should surface Declined: {err}"
+    );
+    support::assert_inbound_failures_attributed(&metrics, 1).await?;
+    anyhow::ensure!(
+        metric_line_present(
+            &metrics.encode()?,
+            "decdn_serve_stream_rejected_region_denied_total 1"
+        ),
+        "the country refusal must bump its own reason counter"
+    );
+
+    limiter.set_geo_filter(None);
+    let got = fetch().await?;
+    anyhow::ensure!(
+        got.as_ref() == payload.as_slice(),
+        "with the filter removed the client is served"
+    );
+
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// A client whose country is off the deny list is served.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_outside_the_denied_countries_is_served() -> anyhow::Result<()> {
+    let payload = b"content for a client in an allowed country".to_vec();
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let (target, server_eth, server_ep, server_task, metrics, _limiter) =
+        spawn_geo_server(cache, store, "DE", None, &["KP", "IR"]).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let ctx = pool_context(&client_ep, signer, deposit);
+    let got = stream_fetch(
+        &client_ep,
+        target,
+        &ctx,
+        &stream_domain(),
+        server_eth.address(),
+        *hash.as_bytes(),
+        0,
+        now_us(),
+        Duration::from_secs(10),
+    )
+    .await?;
+    anyhow::ensure!(got.as_ref() == payload.as_slice(), "payload round-trips");
+    anyhow::ensure!(
+        metric_line_present(
+            &metrics.encode()?,
+            "decdn_serve_stream_rejected_region_denied_total 0"
+        ),
+        "no country refusal for an allowed country"
+    );
+
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
+/// A subdivision entry refuses a client in that subdivision and serves one in
+/// another subdivision of the same country.
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_subdivision_is_refused_and_the_rest_of_the_country_is_served() -> anyhow::Result<()>
+{
+    let payload = b"content for clients in and around a denied subdivision".to_vec();
+    for (subdivision, served) in [("43", false), ("30", true)] {
+        let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+        let (store, signer, deposit) = seeded_store()?;
+        let (target, server_eth, server_ep, server_task, metrics, _limiter) =
+            spawn_geo_server(cache, store, "UA", Some(subdivision), &["UA-43"]).await?;
+
+        let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+        let ctx = pool_context(&client_ep, signer, deposit);
+        let result = stream_fetch(
+            &client_ep,
+            target,
+            &ctx,
+            &stream_domain(),
+            server_eth.address(),
+            *hash.as_bytes(),
+            0,
+            now_us(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let refused = u8::from(!served);
+        anyhow::ensure!(
+            metric_line_present(
+                &metrics.encode()?,
+                &format!("decdn_serve_stream_rejected_region_denied_total {refused}")
+            ),
+            "subdivision {subdivision}: refusal count must be {refused}"
+        );
+        match result {
+            Ok(got) => anyhow::ensure!(
+                served && got.as_ref() == payload.as_slice(),
+                "subdivision {subdivision} must be refused"
+            ),
+            Err(err) => anyhow::ensure!(
+                !served && err.to_string().contains("Declined"),
+                "subdivision {subdivision}: unexpected error {err}"
+            ),
+        }
+
+        shutdown([server_task], [&client_ep, &server_ep]).await?;
+    }
+    Ok(())
+}
+
 /// ADR 011 §`StreamRequest` Response: a regional notice must answer the same
 /// wire code as the operator's own denylist entry above.
 ///

@@ -555,6 +555,11 @@ enum ServeRejectReason {
     BlobTooLarge,
     /// The blob is on this operator's local denylist (ADR 011 §Local Denylist).
     HashDenied,
+    /// The client's direct IP maps to a country or subdivision on this
+    /// operator's `security.deny_regions` list. Ships [`StreamError::Declined`] (see
+    /// [`Self::wire_error`]): this node will not serve the client, and the
+    /// client asks other nodes.
+    RegionDenied,
     /// The blob's deny tag is on a regional notice list this node follows
     /// (ADR 011 § Regional notice lists).
     /// Separate from [`Self::HashDenied`] for the operator's metrics ONLY — the
@@ -632,6 +637,7 @@ impl ServeRejectReason {
             | Self::RangeNotSatisfiable
             | Self::BlobTooLarge
             | Self::HashDenied
+            | Self::RegionDenied
             | Self::ChainHashDenied
             | Self::ForeignNamespaceDeclined
             | Self::Unattested => StreamError::Declined,
@@ -2614,6 +2620,7 @@ pub(super) async fn handler_over_store(
         Arc::new(ConnectionLimiter::new(
             &decdn_common::config::ResolvedSecurity {
                 max_concurrent_handlers: u32::MAX,
+                ..Default::default()
             },
             Arc::clone(metrics),
         )),

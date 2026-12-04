@@ -8,6 +8,7 @@ use decdn_common::config::ResolvedSecurity;
 fn security(max: u32) -> ResolvedSecurity {
     ResolvedSecurity {
         max_concurrent_handlers: max,
+        ..Default::default()
     }
 }
 

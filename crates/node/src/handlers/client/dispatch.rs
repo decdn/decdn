@@ -572,6 +572,21 @@ impl ClientHandler {
                 .await;
         }
 
+        // Region deny-list gate (`security.deny_regions`). The refusal
+        // depends on who asks, not on the blob, so it comes before every
+        // gate that reads the blob, the lane or the chain. A relayed
+        // connection carries no client address and passes.
+        if self.limiter.region_denied(&conn) {
+            return self
+                .respond_error(
+                    &mut send,
+                    &req,
+                    ServeRejectReason::RegionDenied,
+                    rate_per_mb,
+                )
+                .await;
+        }
+
         // Local-denylist gate (ADR 011 §Local Denylist, §On Blacklist Event
         // step 2: "reject any new StreamRequest for the hash immediately").
         //
