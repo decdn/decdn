@@ -50,7 +50,7 @@ The owner issues one capability for each key it authorizes. That key is the owne
 
 Delegation bounds the damage a compromised key does. The `spending_cap` bounds what that key authorizes. The `expiry` retires the key. The owner keeps sole control of `closePool` and `reclaim`, and the refund always goes to the owner.
 
-**Issuers.** The owner can name other keys that sign capabilities for a pool. Capabilities are signed for each user download, so they need a hot key. An issuer is that hot key, and the owner key can stay cold. The owner calls `setIssuer(poolId, issuer)` to make a key an issuer. An issuer signs capabilities and does nothing else. It cannot close the pool, reclaim it, or receive a refund. The pool deposit bounds what an issuer can spend. An owner that wants a tighter bound keeps the pool small and tops it up often.
+**Issuers.** The owner can name other keys that sign capabilities for a pool. Capabilities are signed for each user download, so they need a hot key. An issuer is that hot key, and the owner key can stay cold. The owner calls `setIssuer(poolId, issuer)` to make a key an issuer. An issuer signs capabilities and does nothing else. It cannot close the pool, reclaim it, or receive a refund. An issuer is a fully trusted party. It can authorize spend up to the pool balance, and the contract has no per-issuer limit. The pool deposit bounds what an issuer can spend. An owner that wants a tighter bound keeps the pool small and tops it up often.
 
 The owner calls `revokeIssuer(poolId, issuer)` to revoke an issuer. Revocation sets `issuerValidUntil[poolId][issuer]` to the current time plus `disputeWindow`. Until that time, a capability that the issuer signed stays registrable. This is the window that `closePool` gives nodes, for the same reason: a node that served against the capability before the revocation can still redeem it. To rotate a key, the owner sets the new issuer and then revokes the old one. Both keys sign until the old key's deadline, so the contract keeps issuers in a mapping, not in one slot.
 
@@ -423,7 +423,22 @@ The contract cannot tell a voucher for *already-rendered* service from one for *
 
 The node knows `expiry` in advance, so this gate is safe. The node stops accepting a signer's vouchers and preimages before `expiry`. The margin is one redeem interval plus a landing slack of 120 seconds. When the margin starts, the lane's claim is final. The node starts a redeem sweep one second later. That sweep has about one redeem interval to start the redemption, and the landing slack to land it before `expiry`. So a diligent node does not hold a voucher it cannot redeem, and it controls its own exposure. This is the only time bound the contract enforces at redemption.
 
-A short-TTL `expiry` retires a compromised key on its own. Only a capability from the owner or an issuer raises a registration, so the key cannot extend its expiry past the latest expiry signed for it ([Capability delegation](#capability-delegation)). Until then, the pool balance and the per-signer cap bound the loss. An owner that must stop all spending at once closes the pool ([Redemption and Close](#redemption-and-close)). An owner whose issuer key leaks revokes the issuer. The leaked key can sign new capabilities until its deadline, so an owner that must stop at once also closes the pool.
+A short-TTL `expiry` retires a compromised key on its own. Only a capability from the owner or an issuer raises a registration, so the key cannot extend its expiry past the latest expiry signed for it ([Capability delegation](#capability-delegation)). Until then, the pool balance and the per-signer cap bound the loss. No on-chain action stops spending at once. `closePool` moves no funds, and `redeemMany` accepts capabilities and vouchers on a `Closing` pool until `disputeDeadline`. A voucher from an attacker looks like a voucher from a node that served real bytes, so the contract cannot refuse one without refusing the other.
+
+**Key rotation.** The owner calls `setIssuer` for the new key and moves signing to it. The owner then calls `revokeIssuer` for the old key. Both keys sign until the old key's deadline. A capability that the old key signed before the revocation stays registrable until that deadline. Registered signers keep their `expiry`.
+
+**Compromised issuer key.** The attacker can register signers at any cap up to the pool balance, before and after the revocation. The deadline only stops new registrations. A signer that the key registered earlier keeps its `expiry`. The owner takes these steps in this order:
+
+1. Stop every process that calls `topUp` on the pool. A funded pool is what the attacker spends, and `topUp` is open to any caller. This step is off-chain and takes effect at once.
+2. Call `revokeIssuer`. The key then registers nothing after its deadline.
+3. Open a new pool, set a new issuer on it, and move signing to it.
+4. Call `closePool` on the old pool. It stops `topUp` and refunds the balance that the attacker leaves after the dispute window. It does not stop spending during that window.
+
+The loss is bounded by the pool balance and the caps of the registered signers. An owner limits the exposure in advance: a small pool balance, frequent top-ups, and capabilities with a small cap and a short `expiry`.
+
+**Detection.** The owner keeps a record of every capability that it or its issuer signs. The contract emits no event for a registration. `PoolRedeemed` lists the signer and the new paid cumulative of each lane that paid. `getAuthorization` returns the cap, the expiry and the spent amount of a signer. A monitor flags a paying signer that is not in the record. It also flags a registered cap or expiry that is above the record. A small steady spend through a forged signer is visible this way, because the attacker must register a signer that the record does not hold. Without the record and the monitor, the owner sees only the falling pool balance.
+
+**Compromised owner key.** The owner can close the pool and receive the refund. A compromised owner key loses the whole pool. A smart-account owner, for example a Safe, or a hardware wallet reduces this risk.
 
 There is no per-key stop-serving signal. Vouchers under a refused key stay redeemable, so a node that ignores such a signal still gets paid. The owner gains from the refusal and the node loses revenue by it. So nodes have no reason to honor it, and the owner cannot depend on it.
 
