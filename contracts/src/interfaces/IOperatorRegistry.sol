@@ -19,7 +19,9 @@ interface IOperatorRegistry {
     function isRegistered(address operator) external view returns (bool);
 
     /// @notice The address `operator` migrated its registration to, or zero.
-    ///         A migrated address never registers or migrates again.
+    ///         A migrated address never registers or migrates again, and an
+    ///         address that ever registered is never a migration target, so a
+    ///         chain of `migratedTo` reads ends.
     function migratedTo(address operator) external view returns (address);
 
     /// @notice True when `operator` participates in `epoch`: it is registered

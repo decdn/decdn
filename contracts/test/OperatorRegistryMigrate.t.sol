@@ -451,7 +451,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         oa.addOrigin(ns, from);
     }
 
-    /// Issue #3120: after `migrate`, a prune moves the origin seat to the new
+    /// After `migrate`, a prune moves the origin seat to the new
     /// address, and the namespace keeps its origin.
     function test_migrate_pruneMovesOriginSeat() public {
         OriginAssignment oa = _seatFrom(1);

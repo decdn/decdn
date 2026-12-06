@@ -40,8 +40,8 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         `OperatorRegistry.isRegistered` themselves. Origins register with
 ///         no deposit, so seating checks registration only.
 ///         `pruneInactiveOrigin` keeps the set from accumulating operators
-///         that have left the registry, and moves the seat of an operator
-///         that migrated to its registered successor.
+///         that have left the registry, and moves a migrated operator's seat
+///         to its registered successor.
 contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.AddressSet;
     using EnumerableSet for EnumerableSet.UintSet;
@@ -126,8 +126,8 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
-    /// @notice A prune moved `from`'s seat to `to`, the registered address
-    ///         that `from` migrated to.
+    /// @notice A prune moved `from`'s seat to `to`, the registered end of
+    ///         `from`'s `migratedTo` chain.
     event OriginMigrated(uint256 indexed namespaceId, address indexed from, address indexed to, address pruner);
     event MaxOriginsPerNamespaceUpdated(uint256 oldValue, uint256 newValue);
     event VettingPolicyUpdated(address indexed oldPolicy, address indexed newPolicy);
@@ -266,13 +266,15 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     ///         the on-chain set from accumulating dead entries against the
     ///         per-namespace cap.
     ///
-    ///         An operator that migrated keeps its seat: the seat moves to the
-    ///         end of its `migratedTo` chain when that address is registered
-    ///         and not seated yet. Only the operator's own `migrate`, which the
-    ///         new address signs, moves a seat, and the publisher can still
-    ///         `removeOrigin` the new address. The move swaps one seat for
-    ///         another, so it holds at the cap and keeps the namespace
-    ///         assigned.
+    ///         The seat of an operator that migrated follows it. The seat moves
+    ///         to the end of the `migratedTo` chain when that address is
+    ///         registered and not seated (`OriginMigrated`). Otherwise the call
+    ///         removes it (`InactiveOriginPruned`). Consumers route to the new
+    ///         address only after the move. Only a `migrate` that the operator
+    ///         sends and the new address signs sets the target, so a caller
+    ///         cannot choose it. The publisher can `removeOrigin` the new
+    ///         address. The move swaps one seat for another, so it succeeds
+    ///         when the set is at the cap and keeps the namespace assigned.
     // slither-disable-next-line reentrancy-no-eth
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // aderyn-ignore-next-line(reentrancy-state-change)
@@ -421,7 +423,8 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         address end = address(0);
         for (address next = operatorRegistry.migratedTo(operator); next != address(0);) {
             end = next;
-            // One read per `migrate` the operator sent; the chain ends.
+            // Only the operator lengthens the chain, one `migrate` per hop,
+            // and the pruner pays one read per hop.
             // slither-disable-next-line calls-loop
             next = operatorRegistry.migratedTo(next);
         }

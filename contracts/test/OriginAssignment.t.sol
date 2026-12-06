@@ -371,8 +371,8 @@ contract OriginAssignmentTest is Test {
         oa.pruneInactiveOrigin(NS, opC);
     }
 
-    /// Issue #3120: the operator migrated, so the prune moves its seat to the
-    /// registered successor instead of dropping it.
+    /// The operator migrated, so the prune moves its seat to the registered
+    /// successor.
     function test_prune_reseatsRegisteredSuccessor() public {
         _vet(publisher);
         _seat(opA);
@@ -430,6 +430,45 @@ contract OriginAssignmentTest is Test {
         assertFalse(oa.isAuthorizedOrigin(NS, opD));
         assertEq(oa.getOrigins(NS).length, 0);
         assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// A chain whose end has left the registry moves no seat: the prune
+    /// removes it, and the last seat withdraws the namespace.
+    function test_prune_dropsWhenChainEndUnregistered() public {
+        _vet(publisher);
+        _seat(opA);
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setMigratedTo(opD, opE);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.InactiveOriginPruned(NS, opA, stranger);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertEq(oa.getOrigins(NS).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// The operator's `migrate` moves the seat, not the publisher, so a
+    /// publisher that lost its vetting does not strand the seat.
+    function test_prune_reseatsAfterPublisherUnvetted() public {
+        _vet(publisher);
+        _seat(opA);
+        _unvet(publisher);
+        address opD = address(0xD);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setRegistered(opD, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginMigrated(NS, opA, opD, stranger);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
     }
 
     /// A successor the publisher already seated keeps its one seat; the old
@@ -552,6 +591,11 @@ contract OriginAssignmentTest is Test {
             OriginAssignment.InactiveOriginPruned.selector,
             keccak256("InactiveOriginPruned(uint256,address,address)"),
             "InactiveOriginPruned"
+        );
+        assertEq(
+            OriginAssignment.OriginMigrated.selector,
+            keccak256("OriginMigrated(uint256,address,address,address)"),
+            "OriginMigrated"
         );
         assertEq(
             OriginAssignment.VettingPolicyUpdated.selector,
@@ -701,7 +745,6 @@ contract OriginAssignmentTest is Test {
         assertTrue(oa.isAuthorizedOrigin(NS, opA));
     }
 
-    /// A suspension of one namespace leaves the others alone.
     /// A prune during a suspension still moves the seat to the successor, and
     /// the moved seat counts once the term ends.
     function test_suspend_pruneMovesSeatInStorage() public {
@@ -721,6 +764,7 @@ contract OriginAssignmentTest is Test {
         assertFalse(oa.isAuthorizedOrigin(NS, opA));
     }
 
+    /// A suspension of one namespace leaves the others alone.
     function test_suspend_scopesToOneNamespace() public {
         _vet(publisher);
         registry.setOwner(2, publisher);

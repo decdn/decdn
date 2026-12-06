@@ -31,17 +31,33 @@ fn rendered_with(
     String::from_utf8(buf).expect("output is ASCII")
 }
 
+const ASSIGNMENT: Address = Address::repeat_byte(0x0A);
+
+/// Three seats: one moved, one gone before its prune, one never tried.
 fn moved_seats() -> SeatMoves {
     SeatMoves {
-        assignment: Some(Address::repeat_byte(0x0A)),
-        namespaces: vec![1, 7],
-        txs: vec![B256::repeat_byte(0x01), B256::repeat_byte(0x07)],
+        assignment: Some(ASSIGNMENT),
+        seats: Some(vec![
+            (1, PruneOutcome::Confirmed(B256::repeat_byte(0x01))),
+            (7, PruneOutcome::Gone),
+            (9, PruneOutcome::NotAttempted),
+        ]),
     }
 }
 
 fn disclosure(p: &Plan) -> String {
+    disclosure_with(p, Some(ASSIGNMENT))
+}
+
+fn disclosure_with(p: &Plan, assignment: Option<Address>) -> String {
     let mut buf = Vec::new();
-    write_disclosure(&mut buf, p).expect("write to a Vec cannot fail");
+    write_disclosure(&mut buf, p, assignment).expect("write to a Vec cannot fail");
+    String::from_utf8(buf).expect("output is ASCII")
+}
+
+fn warning(seats: &SeatMoves) -> String {
+    let mut buf = Vec::new();
+    write_seat_warning(&mut buf, seats);
     String::from_utf8(buf).expect("output is ASCII")
 }
 
@@ -154,6 +170,10 @@ fn disclosure_names_what_moves_and_what_restarts() {
         s.contains("pruneInactiveOrigin"),
         "names the seat move: {s}"
     );
+    assert!(
+        s.contains(&format!("{ASSIGNMENT:#x}")),
+        "names the contract: {s}"
+    );
     assert!(s.contains("identity.eth_keystore"), "{s}");
     assert!(s.contains("voucherSigner"), "{s}");
 }
@@ -173,8 +193,7 @@ fn report_lists_every_key() {
         "declared_mbps=500".to_owned(),
         format!("migrate_tx={tx:#x}"),
         "origin_assignment=none".to_owned(),
-        "seat_namespaces=none".to_owned(),
-        "seat_txs=none".to_owned(),
+        "seat_namespaces=unread".to_owned(),
         "submitted=true dry_run=false".to_owned(),
     ] {
         assert!(s.lines().any(|l| l == line), "missing `{line}` in:\n{s}");
@@ -283,74 +302,288 @@ fn a_lost_receipt_after_a_landed_migration_is_an_error() {
     assert!(format!("{err:#}").contains("re-run"), "{err:#}");
 }
 
-/// The report names the namespaces whose seat moved and one prune per
-/// namespace.
+/// The report names each namespace that seated the old address and what
+/// happened to its prune.
 #[test]
-fn report_lists_the_moved_seats() {
+fn report_lists_each_seat_and_its_state() {
     let s = rendered_with(&plan(Phase::Complete), &moved_seats(), false, None, false);
     for line in [
-        format!("origin_assignment={:#x}", Address::repeat_byte(0x0A)),
-        "seat_namespaces=1,7".to_owned(),
+        format!("origin_assignment={ASSIGNMENT:#x}"),
+        "seat_namespaces=1,7,9".to_owned(),
         format!(
-            "seat_txs={:#x},{:#x}",
-            B256::repeat_byte(0x01),
-            B256::repeat_byte(0x07)
+            "  namespace=1 state=confirmed tx={:#x}",
+            B256::repeat_byte(0x01)
         ),
+        "  namespace=7 state=gone".to_owned(),
+        "  namespace=9 state=not_attempted".to_owned(),
     ] {
         assert!(s.lines().any(|l| l == line), "missing `{line}` in:\n{s}");
     }
 }
 
+/// Seats that were read and hold nothing read `none`; seats never read read
+/// `unread`, so "nothing to move" and "not checked" stay apart.
 #[test]
-fn json_carries_the_moved_seats() {
-    let s = rendered_with(&plan(Phase::Migrate), &moved_seats(), true, None, false);
-    let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
-    assert_eq!(
-        v["origin_assignment"],
-        format!("{:#x}", Address::repeat_byte(0x0A))
-    );
-    assert_eq!(v["seat_namespaces"], serde_json::json!([1, 7]));
-    assert_eq!(
-        v["seat_txs"],
-        serde_json::json!([
-            format!("{:#x}", B256::repeat_byte(0x01)),
-            format!("{:#x}", B256::repeat_byte(0x07)),
-        ])
-    );
+fn read_and_unread_seats_are_distinct() {
+    let read_empty = SeatMoves {
+        assignment: Some(ASSIGNMENT),
+        seats: Some(Vec::new()),
+    };
+    let s = rendered_with(&plan(Phase::Complete), &read_empty, false, None, false);
+    assert!(s.lines().any(|l| l == "seat_namespaces=none"), "{s}");
+    let s = rendered(&plan(Phase::Complete), false, None, false);
+    assert!(s.lines().any(|l| l == "seat_namespaces=unread"), "{s}");
 
-    let none = rendered(&plan(Phase::Migrate), true, None, false);
-    let v: serde_json::Value = serde_json::from_str(&none).expect("valid JSON");
-    assert!(v["origin_assignment"].is_null(), "present-and-null: {none}");
-    assert_eq!(v["seat_namespaces"], serde_json::json!([]));
-    assert_eq!(v["seat_txs"], serde_json::json!([]));
+    let v: serde_json::Value = serde_json::from_str(&rendered_with(
+        &plan(Phase::Complete),
+        &read_empty,
+        true,
+        None,
+        false,
+    ))
+    .expect("valid JSON");
+    assert_eq!(v["seats"], serde_json::json!([]));
+    let unread = rendered(&plan(Phase::Complete), true, None, false);
+    let v: serde_json::Value = serde_json::from_str(&unread).expect("valid JSON");
+    assert!(v["seats"].is_null(), "present-and-null: {unread}");
+    assert!(
+        v["origin_assignment"].is_null(),
+        "present-and-null: {unread}"
+    );
 }
 
-/// A seat moves through one `pruneInactiveOrigin(namespace, old)` call: the
-/// contract seats the address the old one migrated to.
+#[test]
+fn json_carries_each_seat() {
+    let s = rendered_with(&plan(Phase::Migrate), &moved_seats(), true, None, false);
+    let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+    assert_eq!(v["origin_assignment"], format!("{ASSIGNMENT:#x}"));
+    assert_eq!(
+        v["seats"],
+        serde_json::json!([
+            {"namespace": 1, "state": "confirmed", "tx": format!("{:#x}", B256::repeat_byte(0x01))},
+            {"namespace": 7, "state": "gone", "tx": null},
+            {"namespace": 9, "state": "not_attempted", "tx": null},
+        ])
+    );
+}
+
+/// A re-run that sends no `migrate` but lands a prune still submitted a
+/// transaction.
+#[test]
+fn a_seat_only_rerun_is_submitted() {
+    let s = rendered_with(&plan(Phase::Complete), &moved_seats(), true, None, false);
+    let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+    assert_eq!(v["submitted"], true, "{s}");
+
+    let gone_only = SeatMoves {
+        assignment: Some(ASSIGNMENT),
+        seats: Some(vec![(7, PruneOutcome::Gone)]),
+    };
+    let s = rendered_with(&plan(Phase::Complete), &gone_only, false, None, false);
+    assert!(s.contains("submitted=false dry_run=false"), "{s}");
+}
+
+/// Without a contract address the disclosure and stderr both say no seat
+/// moves; with one, neither warns.
+#[test]
+fn a_missing_assignment_address_is_named() {
+    let s = disclosure_with(&plan(Phase::Migrate), None);
+    assert!(s.contains("no origin seat moves"), "{s}");
+    assert!(s.contains("--origin-assignment-address"), "{s}");
+
+    let w = warning(&SeatMoves::default());
+    assert!(w.starts_with("warning:"), "{w}");
+    assert!(w.contains("blockchain.origin_assignment_address"), "{w}");
+    assert_eq!(warning(&moved_seats()), "");
+}
+
+/// The flag wins over the config, and an empty value counts as unset.
+#[test]
+fn the_assignment_address_resolves_flag_then_config() {
+    let config_addr = Address::repeat_byte(0x0C);
+    let flag_addr = Address::repeat_byte(0x0F);
+    let file = |raw: &str| FileConfig {
+        blockchain: Some(decdn_common::config::types::BlockchainConfig {
+            origin_assignment_address: Some(raw.to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let config = file(&format!("{config_addr:#x}"));
+    assert_eq!(
+        resolve_assignment(None, &config).unwrap(),
+        Some(config_addr)
+    );
+    assert_eq!(
+        resolve_assignment(Some(&format!("{flag_addr:#x}")), &config).unwrap(),
+        Some(flag_addr)
+    );
+    assert_eq!(resolve_assignment(None, &file("")).unwrap(), None);
+    assert_eq!(
+        resolve_assignment(None, &FileConfig::default()).unwrap(),
+        None
+    );
+    assert!(resolve_assignment(Some("0xnot"), &config).is_err());
+}
+
+/// The two uncertain send shapes stay apart from a clean failure, because a
+/// prune that may still land must not be sent again blindly.
+#[test]
+fn prune_outcomes_keep_the_uncertain_shapes() {
+    let err = || Err(anyhow::anyhow!("send failed"));
+    let h = B256::repeat_byte(0x33);
+    let cases = [
+        (SendOutcome::InFlight(h), PruneOutcome::InFlight(h), true),
+        (
+            SendOutcome::MaybeBroadcast,
+            PruneOutcome::MaybeBroadcast,
+            true,
+        ),
+        (SendOutcome::Reverted(h), PruneOutcome::Reverted(h), false),
+        (SendOutcome::Rejected, PruneOutcome::Failed, false),
+    ];
+    for (recorded, expected, landed) in cases {
+        let outcome = PruneOutcome::from_send(&err(), recorded);
+        assert_eq!(outcome, expected);
+        assert_eq!(outcome.may_have_landed(), landed, "{expected:?}");
+        assert_eq!(outcome.is_clean_failure(), !landed, "{expected:?}");
+    }
+}
+
+fn prune_call(namespace: u64, operator: Address) -> Vec<u8> {
+    use alloy::sol_types::SolCall;
+    OriginAssignment::pruneInactiveOriginCall {
+        namespaceId: U256::from(namespace),
+        operator,
+    }
+    .abi_encode()
+}
+
+/// The estimate revert a prune meets when the old address is not seated.
+fn not_seated() -> alloy_json_rpc::ErrorPayload {
+    alloy_json_rpc::ErrorPayload {
+        code: 3,
+        message: "execution reverted: NotAuthorizedOrigin".into(),
+        data: None,
+    }
+}
+
+fn pending(namespaces: &[u64]) -> Vec<(u64, PruneOutcome)> {
+    namespaces
+        .iter()
+        .map(|n| (*n, PruneOutcome::NotAttempted))
+        .collect()
+}
+
+/// One prune per seat, in order, each confirmed.
 #[tokio::test]
-async fn send_prune_sends_one_prune_call() {
+async fn prune_each_sends_one_prune_per_seat() {
+    use decdn_incentive::test_rpc::{SCRIPTED_TX, ScriptedRpc, mined_receipt};
+
+    let rpc = ScriptedRpc::mined_in_order([
+        mined_receipt(ASSIGNMENT, Vec::new()),
+        mined_receipt(ASSIGNMENT, Vec::new()),
+    ]);
+    let assignment = OriginAssignment::new(ASSIGNMENT, rpc.clone().provider());
+    let old = Address::repeat_byte(0x0E);
+    let mut seats = pending(&[1, 7]);
+    prune_each(&assignment, old, &mut seats).await.unwrap();
+
+    assert_eq!(
+        rpc.sent_inputs()
+            .iter()
+            .map(|b| b.to_vec())
+            .collect::<Vec<_>>(),
+        vec![prune_call(1, old), prune_call(7, old)]
+    );
+    assert_eq!(
+        seats,
+        vec![
+            (1, PruneOutcome::Confirmed(SCRIPTED_TX)),
+            (7, PruneOutcome::Confirmed(SCRIPTED_TX)),
+        ]
+    );
+}
+
+/// Another caller moved the seat after the read: the prune is refused, a
+/// fresh read finds the old address gone, and the loop goes on.
+#[tokio::test]
+async fn prune_each_skips_a_seat_another_caller_moved() {
+    use alloy::sol_types::SolCall;
+    use decdn_incentive::test_rpc::{SCRIPTED_TX, ScriptedRpc, mined_receipt};
+
+    let new = Address::repeat_byte(0x0F);
+    let rpc = ScriptedRpc::mined_in_order([
+        mined_receipt(ASSIGNMENT, Vec::new()),
+        mined_receipt(ASSIGNMENT, Vec::new()),
+    ])
+    .erroring_sends([None, Some(not_seated())])
+    .answering_calls([
+        OriginAssignment::isSuspendedCall::abi_encode_returns(&false).into(),
+        OriginAssignment::getOriginsCall::abi_encode_returns(&vec![new]).into(),
+    ]);
+    let assignment = OriginAssignment::new(ASSIGNMENT, rpc.clone().provider());
+    let old = Address::repeat_byte(0x0E);
+    let mut seats = pending(&[1, 7, 9]);
+    prune_each(&assignment, old, &mut seats).await.unwrap();
+
+    assert_eq!(
+        seats,
+        vec![
+            (1, PruneOutcome::Confirmed(SCRIPTED_TX)),
+            (7, PruneOutcome::Gone),
+            (9, PruneOutcome::Confirmed(SCRIPTED_TX)),
+        ]
+    );
+    assert!(rpc.calls_drained(), "the refused prune re-read the seat");
+}
+
+/// A refused prune whose seat is still there stops the loop: the error names
+/// the namespace and the re-run, and the later seats stay untried.
+#[tokio::test]
+async fn prune_each_stops_at_a_seat_that_did_not_move() {
+    use alloy::sol_types::SolCall;
+    use decdn_incentive::test_rpc::{SCRIPTED_TX, ScriptedRpc, mined_receipt};
+
+    let old = Address::repeat_byte(0x0E);
+    let rpc = ScriptedRpc::mined_in_order([mined_receipt(ASSIGNMENT, Vec::new())])
+        .erroring_sends([None, Some(not_seated())])
+        .answering_calls([
+            OriginAssignment::isSuspendedCall::abi_encode_returns(&false).into(),
+            OriginAssignment::getOriginsCall::abi_encode_returns(&vec![old]).into(),
+        ]);
+    let assignment = OriginAssignment::new(ASSIGNMENT, rpc.clone().provider());
+    let mut seats = pending(&[1, 7, 9]);
+    let err = prune_each(&assignment, old, &mut seats).await.unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("namespace 7"), "{msg}");
+    assert!(msg.contains("state=failed"), "{msg}");
+    assert!(msg.contains("re-run"), "{msg}");
+    assert_eq!(
+        seats,
+        vec![
+            (1, PruneOutcome::Confirmed(SCRIPTED_TX)),
+            (7, PruneOutcome::Failed),
+            (9, PruneOutcome::NotAttempted),
+        ]
+    );
+    assert_eq!(rpc.sent_inputs().len(), 1, "no prune after the failure");
+}
+
+/// A suspended namespace hides its seats, so a refused prune there cannot be
+/// read as gone: it stops the loop.
+#[tokio::test]
+async fn prune_each_does_not_read_a_suspended_seat_as_gone() {
     use alloy::sol_types::SolCall;
     use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
 
-    let assignment_addr = Address::repeat_byte(0x0A);
-    let rpc = ScriptedRpc::mined(mined_receipt(assignment_addr, Vec::new()));
-    let assignment = OriginAssignment::new(assignment_addr, rpc.clone().provider());
-    let old_operator = Address::repeat_byte(0x0E);
-    let mut tx = None;
-    send_prune(&assignment, 7, old_operator, &mut tx)
-        .await
-        .unwrap();
-
-    let sent = rpc.sent_inputs();
-    assert_eq!(
-        sent.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
-        vec![
-            OriginAssignment::pruneInactiveOriginCall {
-                namespaceId: U256::from(7u64),
-                operator: old_operator,
-            }
-            .abi_encode()
-        ]
-    );
-    assert!(tx.is_some(), "the landed prune is recorded");
+    let old = Address::repeat_byte(0x0E);
+    let rpc = ScriptedRpc::mined_in_order([mined_receipt(ASSIGNMENT, Vec::new())])
+        .erroring_sends([Some(not_seated())])
+        .answering_calls([OriginAssignment::isSuspendedCall::abi_encode_returns(&true).into()]);
+    let assignment = OriginAssignment::new(ASSIGNMENT, rpc.clone().provider());
+    let mut seats = pending(&[7]);
+    prune_each(&assignment, old, &mut seats).await.unwrap_err();
+    assert_eq!(seats, vec![(7, PruneOutcome::Failed)]);
 }

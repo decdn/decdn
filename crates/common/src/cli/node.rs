@@ -704,7 +704,9 @@ pub enum RotateKeyTarget {
     Iroh,
     /// The secp256k1 Ethereum signing key. One `migrate` transaction moves
     /// the registration, node id, deposit and declared capacity to a new
-    /// address. Tenure restarts at the current epoch.
+    /// address. Tenure restarts at the current epoch. Then one
+    /// `pruneInactiveOrigin` per namespace that seats the old address moves
+    /// each origin seat to the new address.
     #[value(name = "eth")]
     Eth,
 }
@@ -758,6 +760,13 @@ pub struct RotateKeyArgs {
     /// never does, because rebinding names no terms.
     #[arg(long = "accept-terms")]
     pub accept_terms: bool,
+
+    /// (`--key eth`) `OriginAssignment` contract address. Overrides
+    /// `blockchain.origin_assignment_address`. The command moves the old
+    /// address's origin seats through it. Without an address it moves no
+    /// seat, and says so.
+    #[arg(long, value_name = "ADDR", env = "DECDN_ORIGIN_ASSIGNMENT_ADDRESS")]
+    pub origin_assignment_address: Option<String>,
 
     /// Skip the interactive confirmation. Required from a non-interactive
     /// shell. The consequences are printed either way — this suppresses the

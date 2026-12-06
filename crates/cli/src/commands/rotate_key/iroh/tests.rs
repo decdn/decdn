@@ -294,6 +294,7 @@ fn args(key: cli::RotateKeyTarget) -> cli::RotateKeyArgs {
         bind_existing: false,
         new_keystore: None,
         accept_terms: false,
+        origin_assignment_address: None,
         yes: false,
         chain: cli::ChainArgs {
             common: cli::CommonChainArgs {
