@@ -139,7 +139,7 @@ All economic parameters across the protocol are governable within hardcoded safe
 
 | Parameter | Contract | Rule |
 | --- | --- | --- |
-| `feeRecipient` | `FeeRouter` | Never zero. `setFeeRecipient` is a sensitive proposal |
+| `feeRecipient` | `FeeRouter` | Never zero. Never the Timelock at deploy. `setFeeRecipient` is a sensitive proposal |
 | `operatorBps` | each `PaymentPool` | Immutable per pool; 9000 in the reference deployment |
 
 #### Burn and governance parameters (per [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters))

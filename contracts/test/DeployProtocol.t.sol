@@ -88,8 +88,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             emergencyMultisig: emergencyMultisig,
             initialTokenHolder: initialTokenHolder,
             betaToken: false,
-            // Testnet default: the Timelock receives every fee.
-            feeRecipient: address(0),
+            feeRecipient: address(0xFEE),
             initialVetter: initialVetter,
             timelockDelay: 48 hours,
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
@@ -303,18 +302,27 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(d.router.windowEpochs(), cfg.feeRouterWindowEpochs, "window at launch");
     }
 
-    /// @notice A testnet deploy that names no fee recipient pays the Timelock
-    ///         this script deploys, never an external EOA.
-    function test_feeRouter_testnetDefaultRecipientIsTimelock() public view {
-        assertEq(cfg.feeRecipient, address(0), "precondition: none named");
-        assertEq(d.router.feeRecipient(), address(d.timelock), "router.feeRecipient == timelock");
+    function test_feeRouter_paysNamedRecipient() public view {
+        assertEq(d.router.feeRecipient(), address(0xFEE), "named recipient wired");
     }
 
-    function test_feeRouter_explicitRecipientHonoured() public {
-        DeployConfig memory c = _testConfig();
-        c.feeRecipient = address(0xFEE);
-        Deployment memory x = _runFullDeploy(c);
-        assertEq(x.router.feeRecipient(), address(0xFEE), "named recipient wired");
+    /// @notice The deploy requires a fee recipient on every chain.
+    function test_revertsWithoutFeeRecipient() public {
+        DeployConfig memory bad = _testConfig();
+        bad.feeRecipient = address(0);
+        vm.expectRevert(BaseProtocolDeploy.FeeRecipientRequired.selector);
+        this.externalRunFullDeploy(bad);
+    }
+
+    /// @notice The deploy refuses the Timelock as the fee recipient: an
+    ///         ordinary proposal could move the fees it holds.
+    function test_revertsWhenFeeRecipientIsTimelock() public {
+        DeployConfig memory bad = _testConfig();
+        // The Timelock is the deploy's first CREATE.
+        address timelock = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        bad.feeRecipient = timelock;
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.FeeRecipientIsTimelock.selector, timelock));
+        this.externalRunFullDeploy(bad);
     }
 
     function test_token_initialHolderHoldsFullSupply() public view {
@@ -423,17 +431,17 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     function test_assertNoBackDoors_revertsWhenRouterPaysAnotherRecipient() public {
         vm.prank(address(d.timelock));
         d.router.setFeeRecipient(address(0xBAD));
-        _expectBindingNotWired(address(d.router), address(d.timelock), address(0xBAD));
+        _expectBindingNotWired(address(d.router), address(0xFEE), address(0xBAD));
     }
 
-    /// @notice The expected recipient is the named one when the config names
-    ///         one, so a deploy that wired the Timelock instead fails.
+    /// @notice The expected recipient is the one the config names, so a deploy
+    ///         that wired another fails.
     function test_assertNoBackDoors_revertsWhenNamedRecipientNotWired() public {
         DeployConfig memory named = cfg;
-        named.feeRecipient = address(0xFEE);
+        named.feeRecipient = address(0xF00);
         vm.expectRevert(
             abi.encodeWithSelector(
-                BaseProtocolDeploy.BindingNotWired.selector, address(d.router), address(0xFEE), address(d.timelock)
+                BaseProtocolDeploy.BindingNotWired.selector, address(d.router), address(0xF00), address(0xFEE)
             )
         );
         this.externalAssertNoBackDoors(named, d);
@@ -1027,7 +1035,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         c = _testConfig();
         c.emergencyMultisig = address(new MockMultisig());
         c.bootstrapMultisig = bootstrapMultisig;
-        c.feeRecipient = address(0xFEE);
     }
 
     /// @notice On Ethereum mainnet the deployer key cannot be the emergency
@@ -1062,16 +1069,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         this.externalRunFullDeploy(bad);
     }
 
-    /// @notice On Ethereum mainnet the deploy requires a named fee recipient;
-    ///         the Timelock stands in only on a testnet.
-    function test_mainnet_revertsWithoutFeeRecipient() public {
-        vm.chainId(1);
-        DeployConfig memory bad = _mainnetConfig();
-        bad.feeRecipient = address(0);
-        vm.expectRevert(BaseProtocolDeploy.FeeRecipientRequired.selector);
-        this.externalRunFullDeploy(bad);
-    }
-
     /// @notice On Ethereum mainnet a deploy with every required input lands in
     ///         the bootstrap phase, paying the named recipient.
     function test_mainnet_deploysWithBootstrapMultisig() public {
@@ -1082,14 +1079,12 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(m.router.feeRecipient(), address(0xFEE), "named recipient");
     }
 
-    /// @notice Off mainnet `BOOTSTRAP_MULTISIG` and `FEE_RECIPIENT` stay
-    ///         optional: the default deploy seats the Governor as proposer at
-    ///         genesis and pays the Timelock.
+    /// @notice Off mainnet `BOOTSTRAP_MULTISIG` stays optional: the default
+    ///         deploy seats the Governor as proposer at genesis.
     function test_testnet_deploysWithoutBootstrapMultisig() public {
         vm.chainId(421_614);
         Deployment memory t = this.externalRunFullDeploy(_testConfig());
         assertTrue(t.timelock.hasRole(t.timelock.PROPOSER_ROLE(), address(t.governor)));
-        assertEq(t.router.feeRecipient(), address(t.timelock), "testnet recipient is the Timelock");
     }
 
     function externalRunFullDeploy(DeployConfig calldata cfgIn) external returns (Deployment memory) {

@@ -45,18 +45,18 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///                                            `OperatorRegistry` rejects the zero sentinel
 ///           - `LAUNCH_K`                  — launch burn share per Mbps per epoch,
 ///                                            18 decimals (ADR 042 § k); no default
+///           - `FEE_RECIPIENT`             — the address `FeeRouter` pays every
+///                                            deposit; the deploy reverts
+///                                            `FeeRecipientRequired` without it and
+///                                            `FeeRecipientIsTimelock` when it names
+///                                            the TimelockController this script
+///                                            deploys
 ///
 ///         The FeeRouter epoch length is NOT an env var: it must equal
 ///         `OperatorRegistry.EPOCH_LENGTH` (a compile-time `7 days` constant the
 ///         FeeRouter constructor cross-checks).
 ///
 ///         Optional env vars (defaults from ADR 026 / ADR 009 / 036):
-///           - `FEE_RECIPIENT`              (required on Ethereum mainnet, where the
-///                                            deploy reverts `FeeRecipientRequired`
-///                                            without it; on testnets, default unset =
-///                                            the TimelockController this script
-///                                            deploys). The address `FeeRouter` pays
-///                                            every deposit.
 ///           - `BETA_TOKEN`                 (default `false`) — deploy `BetaToken`
 ///                                            for the closed beta instead of `Token`
 ///           - `BOOTSTRAP_MULTISIG`         (required on Ethereum mainnet, where the

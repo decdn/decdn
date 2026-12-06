@@ -7,7 +7,7 @@
 //! CCTP, and `CctpSweepReceiver` deposits it into `FeeRouter`. The journey
 //! asserts what `FeeRouter.deposit` promises:
 //!
-//! - The fee recipient (the Timelock on this deploy) receives the whole
+//! - The fee recipient the deploy names receives the whole
 //!   protocol share, and the router keeps no USDC.
 //! - While the operator participates, `bytesPerEpoch` grows by
 //!   `min(servedBytes, amount × 1 MiB / deliveryFloor)`, clamped to the
@@ -41,7 +41,7 @@ use std::time::Duration;
 use alloy::primitives::{Address, U256};
 use anyhow::Context;
 use decdn_e2e::bindings::{FeeRouter, PaymentPool};
-use decdn_e2e::chain::{ChainFixture, EPOCH_LENGTH_SECS};
+use decdn_e2e::chain::{ChainFixture, EPOCH_LENGTH_SECS, FEE_RECIPIENT};
 use decdn_e2e::client::ClientFixture;
 use decdn_e2e::node::NodeFixture;
 use decdn_e2e::poll;
@@ -94,9 +94,8 @@ async fn run() -> anyhow::Result<()> {
     let client = ClientFixture::new(&chain).await?;
     let recipient = chain.fee_recipient().await?;
     assert_eq!(
-        recipient,
-        chain.addrs().timelock,
-        "the deploy routes fees to the Timelock"
+        recipient, FEE_RECIPIENT,
+        "the deploy routes fees to the named recipient"
     );
     chain.set_delivery_floor(DELIVERY_FLOOR).await?;
     assert_eq!(chain.delivery_floor().await?, U256::from(DELIVERY_FLOOR));

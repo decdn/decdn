@@ -261,6 +261,11 @@ async fn run_deploy_script(
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
             // The burn share: 1 TOKEN per Mbps per epoch at the 1B supply.
             .env("LAUNCH_K", "1000000000")
+            // The address `FeeRouter` pays; the deploy requires one.
+            .env(
+                "FEE_RECIPIENT",
+                "0x000000000000000000000000000000000000fee0",
+            )
             // ADR 019 § Terms Acceptance — DeployProtocol requires a non-zero
             // genesis terms hash (OperatorRegistry rejects the zero sentinel).
             .env(

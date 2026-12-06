@@ -51,7 +51,7 @@ use alloy::sol_types::SolCall;
 use anyhow::Context;
 use decdn_e2e::assert::expect_revert_anyhow;
 use decdn_e2e::bindings::{DecdnGovernor, FeeRouter, Timelock};
-use decdn_e2e::chain::{ChainFixture, EPOCH_LENGTH_SECS};
+use decdn_e2e::chain::{ChainFixture, EPOCH_LENGTH_SECS, FEE_RECIPIENT};
 
 /// No daemon and no poll: anvil launch and the deploy dominate. Standard
 /// tier (see [`decdn_e2e::timeout`]).
@@ -359,7 +359,7 @@ async fn run() -> anyhow::Result<()> {
         "a sensitive proposal executed after 48 hours",
     )?;
     assert_eq!(governor.state(sensitive_id).call().await?, QUEUED);
-    assert_eq!(chain.fee_recipient().await?, addrs.timelock);
+    assert_eq!(chain.fee_recipient().await?, FEE_RECIPIENT);
 
     // ---- 7. At its 7-day eta the sensitive proposal executes.
     let eta = governor.proposalEta(sensitive_id).call().await?;

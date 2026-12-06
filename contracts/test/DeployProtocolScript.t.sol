@@ -44,6 +44,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     address internal constant TEST_VETTER = address(0xDECAF);
     address internal constant TEST_TRANSMITTER = address(0xE737);
     address internal constant TEST_MESSENGER = address(0x8FE6);
+    address internal constant TEST_FEE_RECIPIENT = address(0xFEE);
 
     // Test-only chain ids so manifest writes never collide with a real
     // `deployments/<realChain>.json`. Each test uses a distinct id to avoid
@@ -70,6 +71,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         vm.setEnv("INITIAL_VETTER", vm.toString(TEST_VETTER));
         vm.setEnv("CURRENT_TERMS_HASH", vm.toString(TEST_TERMS_HASH));
         vm.setEnv("LAUNCH_K", vm.toString(TEST_LAUNCH_K));
+        vm.setEnv("FEE_RECIPIENT", vm.toString(TEST_FEE_RECIPIENT));
         vm.setEnv("FORCE_OVERWRITE_MANIFEST", "false");
     }
 
@@ -104,7 +106,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(cfg.initialVetter, TEST_VETTER, "initialVetter");
         assertEq(cfg.timelockDelay, DEFAULT_TIMELOCK_DELAY, "timelockDelay");
         assertEq(cfg.launchK, TEST_LAUNCH_K, "launchK");
-        assertEq(cfg.feeRecipient, address(0), "feeRecipient unset = the Timelock on a testnet");
+        assertEq(cfg.feeRecipient, TEST_FEE_RECIPIENT, "feeRecipient");
         assertFalse(cfg.betaToken, "Token by default");
         assertEq(cfg.bootstrapMultisig, address(0), "bootstrapMultisig unset");
         assertEq(cfg.multiaddrUpdateCooldown, DEFAULT_MULTIADDR_UPDATE_COOLDOWN, "multiaddrCooldown");
