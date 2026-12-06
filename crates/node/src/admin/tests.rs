@@ -1517,7 +1517,6 @@ mod earnings {
         let share = ProtocolShare {
             pending_micro_usdc: 30,
             pending_bytes: 300,
-            min_sweep_micro_usdc: 1_000,
         };
         let resp = build_earnings_response(
             &all,

@@ -488,10 +488,7 @@ fn sweep_event_signatures_match_contracts() {
         PaymentPool::SweepSent::SIGNATURE,
         "SweepSent(uint256,uint256)"
     );
-    assert_eq!(
-        PaymentPool::BelowMinSweep::SIGNATURE,
-        "BelowMinSweep(uint256,uint256)"
-    );
+    assert_eq!(PaymentPool::NothingToSweep::SIGNATURE, "NothingToSweep()");
     assert_eq!(
         PaymentPool::BadSweepBatch::SIGNATURE,
         "BadSweepBatch(uint256)"

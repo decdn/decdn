@@ -19,10 +19,6 @@
 //! - After the operator withdraws its deposit and lapses, a second sweep
 //!   credits nothing, and the fee still reaches the recipient in full.
 //!
-//! The snapshot `PaymentPool` sweeps no less than 1 USDC, far above the
-//! protocol share of a test fetch, so the node and the client use a pool
-//! deployed beside it with a minimum sweep of one base unit.
-//!
 //! Gated behind the `anvil-e2e` feature. Requires `anvil` + `forge` on `PATH`
 //! and the `decdn-node` binary built:
 //!
@@ -90,14 +86,12 @@ async fn run() -> anyhow::Result<()> {
         .try_init();
 
     let chain = ChainFixture::launch().await?;
-    let pool = chain.redeploy_payment_pool_with_min_sweep(1).await?;
+    let pool = chain.addrs().payment_pool;
     let first = vec![0xB1u8; BLOB_LEN];
     let second = vec![0xB2u8; BLOB_LEN];
-    let (node, hashes) =
-        NodeFixture::launch_with_blobs_on_payment_pool(&chain, pool, "US", &[&first, &second], &[])
-            .await?;
+    let (node, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &[&first, &second]).await?;
     let operator = node.operator_addr();
-    let client = ClientFixture::new_on_payment_pool(&chain, pool).await?;
+    let client = ClientFixture::new(&chain).await?;
     let recipient = chain.fee_recipient().await?;
     assert_eq!(
         recipient,
@@ -118,7 +112,7 @@ async fn run() -> anyhow::Result<()> {
     let credited_before = chain.bytes_per_epoch(operator, epoch).await?;
     let recipient_before = chain.usdc_balance(recipient).await?;
 
-    let deposits = chain.sweep_pool(pool, &[operator]).await?;
+    let deposits = chain.sweep(&[operator]).await?;
     let deposit = only_deposit(&deposits, operator)?;
     assert_eq!(deposit.epoch, epoch, "the deposit lands in this epoch");
     // The running node may redeem a last voucher between the read and the
@@ -191,7 +185,7 @@ async fn run() -> anyhow::Result<()> {
     assert!(!chain.is_participating(operator, lapsed).await?);
     let recipient_before = chain.usdc_balance(recipient).await?;
 
-    let deposits = chain.sweep_pool(pool, &[operator]).await?;
+    let deposits = chain.sweep(&[operator]).await?;
     let deposit = only_deposit(&deposits, operator)?;
     assert_eq!(deposit.epoch, lapsed);
     assert_eq!(deposit.amount, share.usdcAmount);

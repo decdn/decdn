@@ -180,7 +180,9 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 - **Target.** `newAddress` has never registered, has no bound NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
 - **Acceptance.** `acceptance` is `newAddress`'s signature, EOA or ERC-1271, over `migrationDigest(from, newAddress)`. The digest is the EIP-191 personal-message hash of `keccak256(abi.encode(tag, chainId, registry, from, newAddress, currentTermsHash))`. The signature accepts the move and the current operator terms ([ADR 019 § Operator Safety Obligations](019-node-onboarding.md#operator-safety-obligations)).
 - **Settlement.** The call settles the caller first. A run carries over, but tenure restarts in the current epoch.
-- **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind a NodeId or migrate again.
+- **Capacity.** The capacity paid for the current epoch stays with the old address. `newAddress` holds no capacity in the current epoch. The moved declaration applies from the next epoch. So one epoch's burn buys one epoch's capacity clamp in `FeeRouter`, however often the operator moves.
+- **Nonce.** The call bumps `registrationNonce[nodeId]`. Every ownership signature made for the old address is then invalid.
+- **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind or reclaim a NodeId, or migrate again.
 - **Events.** `Migrated(from, to)`, `NodeIdBound(to, nodeId, boundEpoch)` and `TermsAccepted`.
 
 ### Pause

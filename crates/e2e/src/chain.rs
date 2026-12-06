@@ -452,35 +452,17 @@ impl ChainFixture {
     ///
     /// The new pool copies every constructor parameter of the snapshot pool:
     /// its USDC, its CCTP messenger and sweep recipient, its dispute window,
-    /// operator share, minimum sweep, minimum deposit and pauser. A node that
-    /// accepts it serves and redeems against it as against the snapshot pool.
+    /// operator share, minimum deposit and pauser. A node that accepts it
+    /// serves and redeems against it as against the snapshot pool.
     ///
     /// `ownerPoolNonce` starts at zero on the new pool, so every owner's Nth pool
     /// here has the same id as its Nth pool on [`ContractAddrs::payment_pool`].
     pub async fn redeploy_payment_pool(&self) -> anyhow::Result<Address> {
-        self.deploy_payment_pool(None).await
-    }
-
-    /// Like [`Self::redeploy_payment_pool`], but with `min_sweep` as the
-    /// pool's minimum sweep (USDC base units). The snapshot pool's 1 USDC
-    /// minimum needs about 10 GB of paid delivery at the highest rate, so a
-    /// journey that sweeps the protocol share of one small fetch deploys a
-    /// pool with a lower minimum.
-    pub async fn redeploy_payment_pool_with_min_sweep(
-        &self,
-        min_sweep: u64,
-    ) -> anyhow::Result<Address> {
-        self.deploy_payment_pool(Some(min_sweep)).await
-    }
-
-    /// Deploy a `PaymentPool` with the snapshot pool's constructor
-    /// parameters, the minimum sweep replaced by `min_sweep` when given.
-    async fn deploy_payment_pool(&self, min_sweep: Option<u64>) -> anyhow::Result<Address> {
         let contracts = contracts_dir()?;
         let snapshot = PaymentPoolParams::new(self.addrs.payment_pool, &self.admin);
         let read = |what: &str| format!("snapshot PaymentPool.{what}");
         // PaymentPool(usdc, tokenMessenger, sweepRecipient, sweepDomain,
-        //             disputeWindow, operatorBps, minSweep, minDeposit, pauser)
+        //             disputeWindow, operatorBps, minDeposit, pauser)
         let pool_args = (
             snapshot.usdc().call().await.context(read("usdc"))?,
             snapshot
@@ -508,10 +490,6 @@ impl ChainFixture {
                 .call()
                 .await
                 .context(read("operatorBps"))?,
-            match min_sweep {
-                Some(min_sweep) => min_sweep,
-                None => snapshot.minSweep().call().await.context(read("minSweep"))?,
-            },
             snapshot
                 .minDeposit()
                 .call()
@@ -1019,18 +997,7 @@ impl ChainFixture {
     /// which governance vote weight reads. Returns the `FeeRouter` deposits
     /// the delivery made, one per swept operator.
     pub async fn sweep(&self, operators: &[Address]) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
-        self.sweep_pool(self.addrs.payment_pool, operators).await
-    }
-
-    /// [`Self::sweep`] from the `PaymentPool` at `pool`: one the fixture
-    /// deployed beside the snapshot's (see
-    /// [`Self::redeploy_payment_pool_with_min_sweep`]).
-    pub async fn sweep_pool(
-        &self,
-        pool: Address,
-        operators: &[Address],
-    ) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
-        let receipt = crate::bindings::PaymentPool::new(pool, &self.admin)
+        let receipt = crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
             .sweep(operators.to_vec())
             .send()
             .await
@@ -2064,9 +2031,6 @@ async fn run_payment_pool_script(
         .env("CCTP_TOKEN_MESSENGER", deps.cctp.to_string())
         .env("SWEEP_RECIPIENT", receiver.to_string())
         .env("PAUSER", DEPLOYER_ADDR)
-        // A journey's operators earn a few µUSDC, so any pending share sweeps
-        // ([`ChainFixture::sweep`]).
-        .env("MIN_SWEEP", "1")
         .env("FORCE_OVERWRITE_MANIFEST", "true");
     match forge_output(
         cmd,

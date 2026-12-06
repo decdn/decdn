@@ -22,7 +22,6 @@ contract PaymentPoolSweepTest is Test {
     uint32 internal constant DST = 0;
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant OPERATOR_BPS = 6000;
-    uint64 internal constant MIN_SWEEP = 10e6;
     uint64 internal constant DEPOSIT = 1000e6;
 
     uint256 internal constant OWNER_PK = 0xC11E27;
@@ -100,7 +99,6 @@ contract PaymentPoolSweepTest is Test {
             sweepDomain_: DST,
             disputeWindow_: 48 hours,
             operatorBps_: bps,
-            minSweep_: MIN_SWEEP,
             minDeposit_: 0,
             pauser_: pauser_
         });
@@ -260,13 +258,16 @@ contract PaymentPoolSweepTest is Test {
     // Sweep
     // -----------------------------------------------------------------
 
-    function test_sweep_revertsBelowMinSweep() public {
+    /// The pool sets no floor on a sweep: the smallest pending share sends.
+    function test_sweep_sendsTheSmallestShare() public {
         bytes32 id = _open();
-        _redeem(id, operator, 20e6, 1);
-        vm.expectRevert(
-            abi.encodeWithSelector(PaymentPoolBase.BelowMinSweep.selector, uint256(8e6), uint256(MIN_SWEEP))
-        );
+        _redeem(id, operator, 5, 1);
+        (, uint256 u) = _pending(operator);
+        assertEq(u, 2, "a share of 2 base units");
         pool.sweep(_one(operator));
+        (, u) = _pending(operator);
+        assertEq(u, 0, "pending usdc reset");
+        assertEq(uint256(bytes32(_slice(srcMessenger.lastMessage(), 148 + 68, 32))), 2, "amount");
     }
 
     function test_sweep_burnsPendingToReceiverAndResets() public {
@@ -306,12 +307,10 @@ contract PaymentPoolSweepTest is Test {
         assertEq(uint256(bytes32(_slice(m, 148 + 132, 32))), (200e6 * 14) / 10_000, "maxFee = getMinFeeAmount");
     }
 
-    /// Each share is below `minSweep`; together they reach it.
-    function test_sweep_batchOfTinySharesReachesMinSweep() public {
+    /// A batch sends every share in one burn of the total.
+    function test_sweep_batchSendsOneBurnOfTheTotal() public {
         bytes32 id = _open();
         address[] memory ops = _operators(id, 5, 5e6, 7);
-        (, uint256 u) = _pending(ops[0]);
-        assertLt(u, MIN_SWEEP, "each share alone is below minSweep");
 
         pool.sweep(ops);
 
@@ -400,7 +399,7 @@ contract PaymentPoolSweepTest is Test {
         _open();
         address[] memory ops = new address[](1);
         ops[0] = stranger;
-        vm.expectRevert(abi.encodeWithSelector(PaymentPoolBase.BelowMinSweep.selector, uint256(0), uint256(MIN_SWEEP)));
+        vm.expectRevert(PaymentPoolBase.NothingToSweep.selector);
         pool.sweep(ops);
     }
 
@@ -431,7 +430,6 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_gasPerOperator() public {
         bytes32 id = _open();
         uint256 max = pool.MAX_SWEEP_BATCH();
-        // Two 6 USDC shares make the smallest batch that reaches `minSweep`.
         address[] memory ops = _operators(id, max, 15e6, 3);
         address[] memory pair = new address[](2);
         pair[0] = ops[0];
