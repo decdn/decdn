@@ -98,7 +98,7 @@ The current epoch is always paid at the values it began with. Every change to th
 - `scaleK` appends the current epoch at the old `k` first, so the new `k` applies from the next epoch ([§ k](#k)).
 - `setMinDeclaredMbps` reaches only operators that join after it ([§ The floor](#the-floor)).
 
-`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`, or 0 before the operator's first run. It says nothing about participation. `FeeRouter` and `DecdnGovernor` read it for the vote clamp, and check participation separately ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)).
+`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`. It returns 0 before the operator's first run, and 0 for a migration target in the epoch of the move ([§ Migrate](#migrate)). It says nothing about participation. `FeeRouter` and `DecdnGovernor` read it for the vote clamp, and check participation separately ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)).
 
 ### Lapse
 
@@ -179,9 +179,9 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 - **Caller.** The caller must hold a registered node.
 - **Target.** `newAddress` has never registered, has no bound NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
 - **Acceptance.** `acceptance` is `newAddress`'s signature, EOA or ERC-1271, over `migrationDigest(from, newAddress)`. The digest is the EIP-191 personal-message hash of `keccak256(abi.encode(tag, chainId, registry, from, newAddress, currentTermsHash))`. The signature accepts the move and the current operator terms ([ADR 019 § Operator Safety Obligations](019-node-onboarding.md#operator-safety-obligations)).
-- **Settlement.** The call settles the caller first. A run carries over, but tenure restarts in the current epoch.
-- **Capacity.** The capacity paid for the current epoch stays with the old address. `newAddress` holds no capacity in the current epoch. The moved declaration applies from the next epoch. So one epoch's burn buys one epoch's capacity clamp in `FeeRouter`, however often the operator moves.
-- **Nonce.** The call bumps `registrationNonce[nodeId]`. Every ownership signature made for the old address is then invalid.
+- **Settlement.** The call settles the caller first. A run in progress carries over, but tenure restarts in the current epoch. A run that starts next epoch keeps its start.
+- **Capacity.** `newAddress` holds no capacity in the current epoch. A run in progress gives `newAddress` the moved declaration from the next epoch. A run that has not started gives it from the run's first epoch. An operator with no run gets it when `newAddress` joins. The old address keeps the bytes it credited in the current epoch. It does not participate after the move, so it credits no more. A sweep that arrives after the move therefore credits no bytes for the rest of that epoch. One epoch's burn buys one epoch's capacity clamp in `FeeRouter`, however often the operator moves.
+- **Nonce.** The call increments `registrationNonce[nodeId]`. Every ownership signature made for the NodeId before the move is then invalid, whatever address it names.
 - **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind or reclaim a NodeId, or migrate again.
 - **Events.** `Migrated(from, to)`, `NodeIdBound(to, nodeId, boundEpoch)` and `TermsAccepted`.
 

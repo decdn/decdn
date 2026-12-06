@@ -8,10 +8,11 @@
 //! receive. The pool burns the batch total over CCTP V2 to the governance
 //! chain's `CctpSweepReceiver` when it is non-zero, with one `SweepShare`
 //! (operator, served bytes, amount) per swept operator as the hook data. The
-//! operator decides when a share is worth the receive gas. CCTP then needs an
-//! attestation from Circle's attestation service (Iris). `receive-sweeps` finds every batch that carried the
-//! operator's share, fetches its message and attestation once, waits while
-//! the attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
+//! pool sets no floor, and this command sends whenever the batch total is
+//! non-zero. CCTP then needs an attestation from Circle's attestation service
+//! (Iris). `receive-sweeps` finds every batch that carried the operator's
+//! share, fetches its message and attestation once, waits while the
+//! attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
 //! once per message, which mints the USDC and deposits each entry's share
 //! into `FeeRouter`. Both calls are permissionless; the operator runs them by
 //! hand, and no daemon task does.

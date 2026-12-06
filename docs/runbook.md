@@ -1008,9 +1008,10 @@ daemon does not sweep: run it by hand, about once per epoch.
 
 One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
 transfer on the payment chain and one receive on the governance chain, whose
-cost the batch shares. A sweep sends any non-zero pending share: the pool sets
-no minimum, and the operator decides when a share is worth the receive gas.
-Operators with small shares batch them to split that gas.
+cost the batch shares. The pool sets no minimum, and `decdn node sweep` sends
+any non-zero pending share. Run it when the share is worth the receive gas.
+Operators with small shares batch them to split that gas. If Circle sets a
+CCTP minimum fee, the messenger can refuse a total below it.
 
 1. Check what each pool holds: `decdn node earnings` prints one `pool …` line
    per `PaymentPool` with the pending protocol share.

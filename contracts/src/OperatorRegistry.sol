@@ -549,7 +549,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         block the move. The caller settles first. A run in progress
     ///         carries over, but tenure restarts at the current epoch, and
     ///         `newAddress` holds no capacity until the next one. The move
-    ///         uses up the NodeId's registration nonce. The caller can never
+    ///         increments the NodeId's registration nonce. The caller can never
     ///         register again.
     /// @param acceptance `newAddress`'s signature (EOA or ERC-1271) over
     ///        `migrationDigest(msg.sender, newAddress)`. It accepts the move
@@ -604,7 +604,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         nodeIdToAddress[nodeId] = newAddress;
         addressToNodeId[newAddress] = nodeId;
         delete addressToNodeId[from];
-        // Every ownership signature made for `from` dies with the move.
+        // Every ownership signature made for the NodeId before the move dies
+        // with it, whatever address it names.
         registrationNonce[nodeId] += 1;
         uint64 boundEpoch = nodeIdBoundEpoch[from];
         nodeIdBoundEpoch[newAddress] = boundEpoch;

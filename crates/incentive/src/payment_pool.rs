@@ -375,7 +375,7 @@ mod sol_types {
             /// governance chain's `CctpSweepReceiver` in one transfer. Skips
             /// an operator with nothing pending. Reverts `BadSweepBatch` on
             /// an empty or over-long list, and `NothingToSweep` when the batch
-            /// total is zero. Any non-zero batch total sweeps.
+            /// total is zero. The pool sets no floor on a non-zero total.
             function sweep(address[] calldata operators) external;
 
             // -----------------------------------------------------------------

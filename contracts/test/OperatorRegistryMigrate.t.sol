@@ -282,8 +282,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
     /// The old address replays the signature it registered with. The verifier
     /// accepts that one message only. The registry refuses the old address
-    /// before it checks the signature, and the bumped nonce would refuse the
-    /// signature too.
+    /// before it checks the signature.
     function test_migrate_oldAddressCannotReclaimWithItsRegistrationSignature() public {
         bytes32 nodeId = _nodeId(from);
         bytes memory registrationSig = hex"01";
@@ -303,6 +302,30 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
         assertTrue(registry.isRegistered(to));
         assertEq(registry.nodeIdToAddress(nodeId), to);
+    }
+
+    /// The move kills every ownership signature at the old nonce, including one
+    /// made for an address other than the old holder.
+    function test_migrate_killsOutstandingOwnershipSignatureForAnotherAddress() public {
+        bytes32 nodeId = _nodeId(from);
+        address holder = makeAddr("holder");
+        bytes memory staleSig = hex"02";
+        bytes32 staleMessage =
+            keccak256(abi.encodePacked(nodeId, holder, block.chainid, registry.registrationNonce(nodeId)));
+        _migrate();
+
+        verifier.setAccept(false);
+        vm.mockCall(
+            address(verifier),
+            abi.encodeCall(IEd25519Verifier.verify, (nodeId, staleMessage, staleSig)),
+            abi.encode(true)
+        );
+        vm.prank(holder);
+        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
+        registry.reclaimNodeId(nodeId, staleSig);
+
+        assertEq(registry.nodeIdToAddress(nodeId), to);
+        assertTrue(registry.isRegistered(to));
     }
 
     /// A deposit someone funded to the target joins the moved deposit, so
