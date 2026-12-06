@@ -72,7 +72,11 @@ pub enum NodeCommand {
     /// `pending` for the operator and every `--with` operator, and calls
     /// `sweep(operators)` with the operators that have a share. The pool sets
     /// no floor, so any non-zero batch total is sent. The sweep burns the USDC over CCTP;
-    /// `decdn node receive-sweeps` completes it on the governance chain.
+    /// `decdn node receive-sweeps` completes it on the governance chain. It
+    /// reads every pool before it sends anything, sends in turn, and stops at
+    /// the first sweep that fails. It prints every pool's line, with each
+    /// broadcast sweep's transaction, then exits non-zero when a pool failed.
+    /// `--dry-run` simulates each sweep and sends nothing.
     Sweep(SweepArgs),
     /// Complete the operator's sweeps on the governance chain. For each sweep
     /// transaction that carried the operator's share it fetches the CCTP

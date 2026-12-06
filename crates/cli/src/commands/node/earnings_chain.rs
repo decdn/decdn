@@ -56,7 +56,7 @@ const WEEK_SECS: u64 = 7 * DAY_SECS;
 /// How long one RPC read may take. The read-only provider sets no request
 /// timeout of its own, and an endpoint that accepts the connection but never
 /// answers would otherwise hang the command.
-const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Await `call` for at most [`RPC_CALL_TIMEOUT`]; an elapsed deadline is an
 /// error naming `what`.

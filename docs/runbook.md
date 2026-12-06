@@ -1026,11 +1026,28 @@ CCTP minimum fee, the messenger can refuse a total below it.
    decdn node sweep --with 0xAbc… --with 0xDef…
    ```
 
-   For each pool it prints the batch total, and after the sweep the
-   transaction, the `SweepSent` total and bridge fee, and one line per swept
-   operator with its share and served bytes (`--json` for the same as JSON).
-   `--pool eip155:<chainId>:<address>` sweeps one pool; `--dry-run` sends
-   nothing. The operator keystore pays the gas on each payment chain.
+   The command reads and plans every pool before it sends anything, so a
+   failed read sends no transaction. For each pool with a share it prints the
+   batch total, the number of operators in the batch and any listed operator
+   it skipped. After the sweep it prints the transaction, the `SweepSent`
+   total and bridge fee, and one line per swept operator with its share and
+   served bytes. `--json` gives the same data as JSON, with `pending` and
+   `batch` in place of the count and the skipped list.
+   `--pool eip155:<chainId>:<address>` sweeps one pool. The operator keystore
+   pays the gas on each payment chain.
+
+   `--dry-run` sends nothing. It simulates each pool's sweep. A sweep that the
+   pool or the CCTP messenger would refuse reads `would_revert` with the
+   reason, and the command exits non-zero.
+
+   The command sends the pools' sweeps in turn and stops at the first sweep
+   that fails. That pool's line reads `failed` with the error. Each later pool
+   with a share reads `not_sent`. The command prints every line, then exits
+   non-zero. A line keeps the `tx` of each sweep that was broadcast: pass a
+   confirmed one to `receive-sweeps --tx`. A sweep whose receipt was not read
+   can still confirm, so check its `tx` before a re-run. A re-run reads a
+   share already swept as nothing pending.
+
 3. Complete it on the governance chain: `decdn node receive-sweeps` scans each
    pool for the operator's `Swept` events (from the known deployment block, or
    `--from-block`). A batch another operator sent is found too, since
