@@ -661,17 +661,14 @@ async fn a_pool_revert_is_named() {
     );
 }
 
-/// A revert from outside the pool, such as the CCTP messenger's, makes the
-/// line `would_revert` with the node's reason, and does not claim a pool
-/// error.
+/// A revert from outside the pool, such as the CCTP messenger's
+/// `Error(string)`, makes the line `would_revert` with the reason decoded
+/// from the revert data, and does not claim a pool error.
 #[tokio::test]
-async fn a_bridge_revert_keeps_the_nodes_reason() {
+async fn a_bridge_revert_decodes_its_reason() {
     let reason = alloy::sol_types::Revert::from("Max fee must be less than amount");
     let asserter = Asserter::new();
-    asserter.push_failure(revert(
-        "execution reverted: Max fee must be less than amount",
-        &reason.abi_encode(),
-    ));
+    asserter.push_failure(revert("execution reverted", &reason.abi_encode()));
     let mut line = planned_line(POOL_ACCOUNT);
     simulate_on(&mocked_pool(&asserter), &mut line)
         .await
@@ -679,10 +676,29 @@ async fn a_bridge_revert_keeps_the_nodes_reason() {
     assert_eq!(line.outcome, SweepOutcome::WouldRevert);
     let error = line.error.unwrap();
     assert!(
-        error.contains("Max fee must be less than amount"),
+        error.starts_with("revert: Max fee must be less than amount: "),
         "{error}"
     );
     assert!(!error.contains("the pool reverts"), "{error}");
+}
+
+/// A revert answer with no revert data, as a bare `revert()` gives, still
+/// makes the line `would_revert` and keeps the node's message.
+#[tokio::test]
+async fn a_revert_without_data_would_revert() {
+    let asserter = Asserter::new();
+    asserter.push_failure(alloy_json_rpc::ErrorPayload {
+        code: 3,
+        message: "execution reverted: bridge refused".into(),
+        data: None,
+    });
+    let mut line = planned_line(POOL_ACCOUNT);
+    simulate_on(&mocked_pool(&asserter), &mut line)
+        .await
+        .unwrap();
+    assert_eq!(line.outcome, SweepOutcome::WouldRevert);
+    let error = line.error.unwrap();
+    assert!(error.contains("bridge refused"), "{error}");
 }
 
 /// A simulation that fails other than by a revert is an error, not a line.

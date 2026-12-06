@@ -489,8 +489,9 @@ async fn run_planned<P: Provider>(
 }
 
 /// Run the planned sweep of `line` as an `eth_call`. A pass makes the line
-/// `dry_run`. A revert makes it `would_revert`, and names the pool's error
-/// when it is one of the pool's own.
+/// `dry_run`. A revert makes it `would_revert`, with or without revert data.
+/// The line names the pool's error when it is one of the pool's own, and
+/// otherwise decodes an `Error(string)` or `Panic(uint256)` reason.
 ///
 /// # Errors
 ///
@@ -511,21 +512,38 @@ async fn simulate_on<P: Provider>(
             RPC_CALL_TIMEOUT.as_secs()
         ),
     };
-    let Some(data) = err.as_revert_data() else {
+    if !is_revert(&err) {
         return Err(anyhow::Error::new(err).context("PaymentPool.sweep"));
-    };
-    let named = <[u8; 4]>::try_from(data.get(..4).unwrap_or_default())
-        .ok()
-        .and_then(PaymentPool::PaymentPoolErrors::signature_by_selector);
+    }
+    let reason = err.as_revert_data().and_then(|data| revert_reason(&data));
     let err = anyhow::Error::new(err);
     line.fail(
         SweepOutcome::WouldRevert,
-        &match named {
-            Some(named) => err.context(format!("the pool reverts {named}")),
+        &match reason {
+            Some(reason) => err.context(reason),
             None => err,
         },
     );
     Ok(())
+}
+
+/// Whether `err` is the node's answer that the call reverts. A revert answer
+/// can carry no revert data, as a bare `revert()` does.
+fn is_revert(err: &alloy::contract::Error) -> bool {
+    let alloy::contract::Error::TransportError(err) = err else {
+        return false;
+    };
+    err.as_error_resp()
+        .is_some_and(|resp| resp.message.contains("revert"))
+}
+
+/// The reason in the revert data `data`: one of the pool's own errors by
+/// name, else a decoded `Error(string)` or `Panic(uint256)`.
+fn revert_reason(data: &[u8]) -> Option<String> {
+    let selector = <[u8; 4]>::try_from(data.get(..4)?).ok()?;
+    PaymentPool::PaymentPoolErrors::signature_by_selector(selector)
+        .map(|named| format!("the pool reverts {named}"))
+        .or_else(|| alloy::sol_types::decode_revert_reason(data))
 }
 
 /// Send the planned sweep of `line` and fill the line from its receipt.
