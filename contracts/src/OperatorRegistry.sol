@@ -37,8 +37,8 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 ///
 ///         Joining, rejoining and declarations take effect from the next
 ///         epoch, so the current epoch is always paid at the values it began
-///         with. A lapse is sticky: the operator stays out until `fund` or
-///         `rejoin`. A pause never blocks `fund`, `rejoin`, `withdraw` or
+///         with. A lapse is sticky: the operator stays out until its own
+///         `fund` or `rejoin`. A pause never blocks `fund`, `rejoin`, `withdraw` or
 ///         `deregisterNode`.
 ///
 ///         Origins register with no deposit and never participate.
@@ -332,9 +332,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     // -----------------------------------------------------------------
 
     /// @notice Add `amount` TOKEN from the caller to `operator`'s deposit.
-    ///         Permissionless, so an operator tops up from any wallet. A
-    ///         registered operator with no run joins from the next epoch when
-    ///         the deposit covers one epoch at the current rate. Never paused.
+    ///         Permissionless, so an operator tops up from any wallet. When
+    ///         the caller is the operator, a registered operator with no run
+    ///         joins from the next epoch if the new deposit covers one epoch
+    ///         at the current rate. A fund from any other caller only adds to
+    ///         the deposit and never starts a run: a run burns the deposit,
+    ///         so only the operator starts one. Never paused.
     function fund(address operator, uint256 amount) external nonReentrant burnsCharges {
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
@@ -344,7 +347,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.deposit = (uint256(a.deposit) + amount).toUint128();
         // `since == 0` is the "no run" sentinel, never a compared amount.
         // slither-disable-next-line incorrect-equality
-        if (a.since == 0 && _nodes[operator].active) _tryJoin(operator, a);
+        if (a.since == 0 && msg.sender == operator && _nodes[operator].active) _tryJoin(operator, a);
         _accounts[operator] = a;
         emit Funded(operator, msg.sender, amount, a.deposit);
     }

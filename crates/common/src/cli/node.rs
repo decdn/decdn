@@ -139,7 +139,7 @@ pub enum NodeCommand {
     /// submitting.
     Register(RegisterArgs),
     /// Fund or withdraw the operator's TOKEN deposit in the operator
-    /// registry, or rejoin after a lapse (ADR 042). The deposit pays the
+    /// registry, or start a new run for an operator with no run (ADR 042). The deposit pays the
     /// per-epoch capacity burn; a node participates while it covers the
     /// current epoch.
     Deposit(DepositArgs),
@@ -804,7 +804,8 @@ pub enum DepositCommand {
     /// to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
     /// Start a new run from the next epoch via `rejoin()`, for a registered
-    /// operator whose run lapsed. The deposit must cover one epoch of burn at
+    /// operator with no run (after a lapse, or after a top-up from another
+    /// wallet). The deposit must cover one epoch of burn at
     /// the current rate; `decdn node deposit fund` tops it up first. Tenure
     /// restarts with the new run. Pass `--dry-run` to print the plan without
     /// submitting.
@@ -834,7 +835,9 @@ pub struct DepositFundArgs {
     pub amount: Option<String>,
 
     /// Fund this operator's deposit instead of the signer's own. The signer
-    /// pays; anyone may fund any operator.
+    /// pays; anyone may fund any operator. A top-up for another address
+    /// never starts a run: a registered operator with no run starts one with
+    /// `decdn node deposit rejoin` from its own key.
     #[arg(long = "for", value_name = "ADDR")]
     pub for_operator: Option<String>,
 

@@ -232,7 +232,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     }
 
     // -----------------------------------------------------------------
-    // Joining: register, fund, rejoin all start the run next epoch
+    // Joining: register, the operator's own fund, rejoin all start the run next epoch
     // -----------------------------------------------------------------
 
     function test_register_withDeposit_joinsFromNextEpoch() public {
@@ -294,8 +294,79 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
         assertEq(_deposit(op), 500e18);
         assertEq(_deposit(patron), 0);
-        assertEq(registry.participatingSince(op), e0 + 1);
+        assertEq(registry.participatingSince(op), 0, "a patron's fund starts no run");
         assertEq(token.balanceOf(address(registry)), 500e18);
+
+        vm.prank(op);
+        registry.rejoin();
+        assertEq(registry.participatingSince(op), e0 + 1, "the operator starts its own run");
+    }
+
+    /// An operator with no run whose deposit comes to cover an epoch (here,
+    /// by a lower declaration) stays out when another caller funds it: only
+    /// the operator's own fund joins.
+    function test_fund_byOtherCallerNeverStartsRun() public {
+        address op = _newOp("op");
+        _declare(op, 1000);
+        _fund(op, 500e18);
+        _register(op);
+        assertEq(registry.participatingSince(op), 0, "500 TOKEN is short of a 1000 Mbps epoch");
+
+        _declare(op, 100);
+        assertEq(registry.participatingSince(op), 0, "a declaration starts no run");
+
+        address stranger = _newOp("stranger");
+        vm.prank(stranger);
+        registry.fund(op, 1);
+        assertEq(registry.participatingSince(op), 0, "a stranger's fund starts no run");
+
+        _warpEpochs(3);
+        _poke(op);
+        assertEq(_deposit(op), 500e18 + 1, "nothing burns without a run");
+
+        _fund(op, 1);
+        assertEq(registry.participatingSince(op), _ep() + 1, "the operator's own fund joins");
+    }
+
+    /// A lapse that a stranger's fund settles leaves the operator out, also
+    /// when the live floor is under the run's floor and the deposit left
+    /// covers an epoch at it.
+    function test_fund_byOtherCallerSettlesLapseWithoutRejoin() public {
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(500);
+        address op = _onboard("op", 0, 750e18); // 1.5 epochs at the 500 Mbps floor
+        assertEq(registry.floorMbps(op), 500);
+        vm.prank(admin);
+        registry.setMinDeclaredMbps(100);
+
+        _warpEpochs(2); // e0+1 is paid at 500 Mbps; e0+2 lapses with 250 TOKEN left
+        address stranger = _newOp("stranger");
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.Lapsed(op, e0 + 2);
+        vm.prank(stranger);
+        registry.fund(op, 1);
+        assertEq(registry.participatingSince(op), 0, "a stranger's fund starts no run");
+        uint256 left = _deposit(op);
+        assertGe(left, 100 * _liveRate(), "the deposit left covers an epoch at the live floor");
+
+        _warpEpochs(3);
+        _poke(op);
+        assertEq(_deposit(op), left, "nothing burns without a run");
+    }
+
+    /// An origin registers with no deposit and never participates, also when
+    /// another caller funds a deposit that covers many epochs.
+    function test_fund_byOtherCallerNeverJoinsOrigin() public {
+        address origin = _newOp("origin");
+        _register(origin);
+        address patron = _newOp("patron");
+        vm.prank(patron);
+        registry.fund(origin, 1000e18);
+        assertEq(registry.participatingSince(origin), 0);
+
+        _warpEpochs(5);
+        assertEq(registry.projectedDeposit(origin), 1000e18, "nothing burns without a run");
+        assertFalse(registry.isParticipating(origin, _ep()));
     }
 
     function test_fund_revertsOnZeroOperatorOrAmount() public {
@@ -1247,6 +1318,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.prank(admin);
         registry.fund(op, 1); // settle without a declaration
         assertEq(_deposit(op), 100_000e18 + 1 - 500e18, "the cut does not reach the run by itself");
+        assertEq(registry.participatingSince(op), e0 + 1, "a third-party top-up keeps the run");
         assertEq(registry.floorMbps(op), 500);
 
         _declare(op, 0);
@@ -1772,8 +1844,8 @@ contract OperatorRegistryGasTest is OperatorRegistryFixture {
     }
 }
 
-/// @notice Drives the registry through random sequences of deposits,
-///         withdrawals, declarations, (de)registrations, rejoins, `k` steps,
+/// @notice Drives the registry through random sequences of deposits (from
+///         the operator and from a third party), withdrawals, declarations, (de)registrations, rejoins, `k` steps,
 ///         floor changes, holder burns and time.
 contract OperatorRegistryHandler is Test {
     OperatorRegistry internal registry;
@@ -1785,6 +1857,8 @@ contract OperatorRegistryHandler is Test {
     uint256 public ghostFunded;
     uint256 public ghostWithdrawn;
     uint256 public ghostHolderBurn;
+    /// Set when a fund from a caller other than the operator starts a run.
+    bool public ghostThirdPartyJoined;
 
     constructor(OperatorRegistry registry_, Token token_, address admin_) {
         registry = registry_;
@@ -1804,11 +1878,30 @@ contract OperatorRegistryHandler is Test {
         return _actors[seed % _actors.length];
     }
 
+    /// A fund from the handler: never the operator, so it never starts a
+    /// run. It may settle a lapse, which ends one.
     function fund(uint256 seed, uint256 amount) external {
+        address op = _actor(seed);
         amount = bound(amount, 1, 3000e18);
-        try registry.fund(_actor(seed), amount) {
+        uint64 before = registry.participatingSince(op);
+        try registry.fund(op, amount) {
+            ghostFunded += amount;
+            uint64 after_ = registry.participatingSince(op);
+            if (after_ != 0 && after_ != before) ghostThirdPartyJoined = true;
+        } catch { }
+    }
+
+    /// A fund the operator sends to its own deposit, which may start a run.
+    function fundSelf(uint256 seed, uint256 amount) external {
+        address op = _actor(seed);
+        amount = bound(amount, 1, 3000e18);
+        token.transfer(op, amount);
+        vm.startPrank(op);
+        token.approve(address(registry), amount);
+        try registry.fund(op, amount) {
             ghostFunded += amount;
         } catch { }
+        vm.stopPrank();
     }
 
     function withdraw(uint256 seed, uint256 amount) external {
@@ -1927,6 +2020,10 @@ contract OperatorRegistryInvariantTest is Test {
                 assertGe(registry.floorMbps(a[i]), 100);
             }
         }
+    }
+
+    function invariant_thirdPartyFundNeverStartsRun() public view {
+        assertFalse(handler.ghostThirdPartyJoined(), "a fund from another caller started a run");
     }
 
     function invariant_kPositive() public view {

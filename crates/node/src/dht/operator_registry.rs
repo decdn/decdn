@@ -583,9 +583,9 @@ impl<R: RegistryChainReads> RegistrySync<R> {
             DepositAlert::NoRun => warn!(
                 operator = %own.address,
                 projected_deposit = %reading.projected,
-                "operator is registered but does not participate: the deposit pays no \
-                 epoch, so peers do not admit this node to the DHT; fund it with \
-                 `decdn node deposit fund`"
+                "operator is registered but has no run, so peers do not admit this node \
+                 to the DHT; run `decdn node deposit rejoin` when the deposit covers an \
+                 epoch, or fund it with `decdn node deposit fund`"
             ),
         }
     }

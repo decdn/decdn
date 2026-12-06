@@ -358,7 +358,8 @@ fn an_unregistered_for_target_is_named() {
 
 #[test]
 fn a_registered_operator_left_without_a_run_is_told() {
-    let p = fund_plan(None);
+    let mut p = fund_plan(None);
+    p.payer = p.operator;
     let no_run = FundOutcome {
         fund: Some(B256::repeat_byte(0xb2)),
         since_after: Some(0),
@@ -369,6 +370,10 @@ fn a_registered_operator_left_without_a_run_is_told() {
     assert!(
         note.contains("100 base units"),
         "names one epoch's burn: {note}"
+    );
+    assert!(
+        !note.contains("rejoin"),
+        "a self-fund needs more TOKEN: {note}"
     );
     let joined = FundOutcome {
         since_after: Some(7),
@@ -384,6 +389,32 @@ fn a_registered_operator_left_without_a_run_is_told() {
     let mut origin = fund_plan(None);
     origin.state.registered = false;
     assert!(no_join_note(&origin, &no_run).is_none());
+}
+
+/// A `--for` top-up never starts a run, so the note sends the operator to
+/// `rejoin` with its own key rather than to fund more.
+#[test]
+fn a_top_up_from_another_wallet_points_at_rejoin() {
+    let p = fund_plan(None);
+    assert_ne!(p.payer, p.operator);
+    let no_run = FundOutcome {
+        fund: Some(B256::repeat_byte(0xb2)),
+        since_after: Some(0),
+        ..FundOutcome::default()
+    };
+    let note = no_join_note(&p, &no_run).unwrap();
+    assert!(note.contains(&format!("{:#x}", p.operator)), "{note}");
+    assert!(note.contains("another wallet never starts one"), "{note}");
+    assert!(note.contains("decdn node deposit rejoin"), "{note}");
+    assert!(
+        note.contains("100 base units"),
+        "names one epoch's burn: {note}"
+    );
+    let joined = FundOutcome {
+        since_after: Some(7),
+        ..no_run
+    };
+    assert!(no_join_note(&p, &joined).is_none());
 }
 
 /// A registered operator with no run, 100 Mbps at 1 TOKEN per Mbps, on a

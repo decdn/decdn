@@ -148,7 +148,11 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
         vm.prank(admin);
         registry.fund(to, 500e18);
-        assertEq(registry.participatingSince(to), cur + 1, "funding rejoins the new address");
+        assertEq(registry.participatingSince(to), 0, "a third-party fund starts no run");
+
+        vm.prank(to);
+        registry.rejoin();
+        assertEq(registry.participatingSince(to), cur + 1, "the new address rejoins");
         assertEq(registry.floorMbps(to), 100);
     }
 

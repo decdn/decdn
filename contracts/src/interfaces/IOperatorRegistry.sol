@@ -25,9 +25,10 @@ interface IOperatorRegistry {
     function isParticipating(address operator, uint64 epoch) external view returns (bool);
 
     /// @notice First epoch of the operator's current run of participation,
-    ///         or 0 while it has none. A lapse ends the run, and a `fund` or
-    ///         `rejoin` that covers one epoch, or a `migrate`, starts a new
-    ///         one. `DecdnGovernor` ramps tenure from
+    ///         or 0 while it has none. A lapse ends the run. A `rejoin`, or
+    ///         a `fund` from the operator's own address, that covers one
+    ///         epoch starts a new one, and so does a `migrate`. A `fund` from
+    ///         another caller starts no run. `DecdnGovernor` ramps tenure from
     ///         the start of this epoch.
     function participatingSince(address operator) external view returns (uint64);
 
