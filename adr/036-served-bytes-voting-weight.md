@@ -56,7 +56,7 @@ Each epoch's counted bytes are capped at what the operator's paid capacity for t
 ### Behaviors that follow from the formula
 
 - **A participating operator with zero served bytes in the trailing window has zero vote.** Participation gates vote credit; it does not grant weight.
-- **Declared capacity caps vote weight per epoch; it never grants weight.** An operator's counted bytes for epoch `e` cannot exceed what `declaredMbpsAtEpoch(op, e)` could physically deliver over that epoch. An epoch with no paid capacity (before the operator's first run) contributes zero vote weight, however many bytes the operator served.
+- **Declared capacity caps vote weight per epoch; it never grants weight.** An operator's counted bytes for epoch `e` cannot exceed what `declaredMbpsAtEpoch(op, e)` could physically deliver over that epoch. An epoch with no paid capacity (before the operator's first run, or the epoch an address receives a migration) contributes zero vote weight, however many bytes the operator served.
 - **A fresh operator who serves heavily on day 1 still ramps in over `age_ramp_months`.** `age_ramp` is the tenure-buy-in defense; it stays defense-in-depth on top of bytes.
 - **Four `FeeRouter` checks gate every deposit.** Each check blocks one failure. The whole deposit goes to the fee recipient in every case, so the USDC is never lost.
   - *Participating at arrival.* The weight credit goes to the operator only if `OperatorRegistry.isParticipating(operator, epoch)` is true for the arrival epoch. Otherwise the credit is 0. An address that does not participate cannot raise the quorum total.

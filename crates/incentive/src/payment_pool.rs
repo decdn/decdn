@@ -15,7 +15,7 @@
 //! client on the upstream leg):
 //!
 //! - immutables: `usdc()`, `operatorBps()` (the redeemer's same-transaction
-//!   share), `minSweep()`, `minDeposit()`, `disputeWindow()`, `pauser()`, and
+//!   share), `minDeposit()`, `disputeWindow()`, `pauser()`, and
 //!   the CCTP sweep route `tokenMessenger()`, `sweepRecipient()` and
 //!   `sweepDomain()`;
 //! - reads: `getPool(poolId)` (owner, status, deposit, dispute deadline,
@@ -46,8 +46,8 @@
 //!   node's redeem sweep collapses a tick's redemptions into one tx), and
 //!   `sweep(operators)` (anyone may send the pending
 //!   protocol shares of up to `MAX_SWEEP_BATCH()` operators over CCTP to the
-//!   governance chain's `CctpSweepReceiver` in one transfer once the batch
-//!   total reaches `minSweep`);
+//!   governance chain's `CctpSweepReceiver` in one transfer when the batch
+//!   total is non-zero);
 //! - events: `PoolOpened` (the buyer decodes its pool id from the open
 //!   receipt), `PoolToppedUp`, `PoolRedeemed` (one per pool group of a
 //!   `redeemMany`; the seller decodes its paid watermarks from its own
@@ -198,10 +198,6 @@ mod sol_types {
             /// Immutable share of each redemption paid to the redeemer in the
             /// same transaction, in basis points of `10_000`.
             function operatorBps() external view returns (uint256);
-
-            /// Immutable smallest pending protocol share `sweep` sends, in
-            /// USDC base units.
-            function minSweep() external view returns (uint64);
 
             /// Immutable minimum credited `openPool` deposit, in USDC base
             /// units. `0` leaves the floor dormant.
@@ -378,8 +374,8 @@ mod sol_types {
             /// bytes of 1 to `MAX_SWEEP_BATCH` operators over CCTP to the
             /// governance chain's `CctpSweepReceiver` in one transfer. Skips
             /// an operator with nothing pending. Reverts `BadSweepBatch` on
-            /// an empty or over-long list, and `BelowMinSweep` when the batch
-            /// total is zero or under `minSweep`.
+            /// an empty or over-long list, and `NothingToSweep` when the batch
+            /// total is zero. The pool sets no floor on a non-zero total.
             function sweep(address[] calldata operators) external;
 
             // -----------------------------------------------------------------
@@ -466,8 +462,8 @@ mod sol_types {
             /// the bridge fee the sweep allowed. One per batch.
             event SweepSent(uint256 amount, uint256 maxFee);
 
-            /// A sweep batch total is zero or under `minSweep`.
-            error BelowMinSweep(uint256 total, uint256 minSweep);
+            /// A sweep batch total is zero.
+            error NothingToSweep();
 
             /// A sweep batch is empty or longer than `MAX_SWEEP_BATCH`.
             error BadSweepBatch(uint256 length);

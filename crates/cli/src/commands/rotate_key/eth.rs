@@ -4,10 +4,13 @@
 //!
 //! One transaction. The current address calls `migrate(newAddress,
 //! acceptance)`, and the registry moves the registration, the node id, the
-//! deposit and the declared capacity to `newAddress`. `acceptance` is the new
-//! key's EIP-191 signature over `migrationDigest(old, new)`, which commits to
-//! the chain, the registry, both addresses and the current operator terms
-//! hash. The new keystore therefore signs, and the current keystore sends.
+//! deposit and the declared capacity to `newAddress`. The capacity applies
+//! from the next epoch: `newAddress` holds none in the epoch of the move. The
+//! old address never participates again, so a share swept for it after the
+//! move credits no vote weight. `acceptance` is the new key's EIP-191
+//! signature over `migrationDigest(old, new)`, which commits to the chain, the
+//! registry, both addresses and the current operator terms hash. The new
+//! keystore therefore signs, and the current keystore sends.
 //!
 //! What moves and what does not:
 //!
@@ -418,6 +421,11 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
         "The registration, the deposit ({} base units) and the declared capacity ({} Mbps) \
          move to the new address. The node id stays, so the node key on disk keeps serving.",
         p.deposit, p.declared_mbps,
+    )?;
+    writeln!(
+        w,
+        "The capacity applies from the next epoch. Sweep and receive the old address's \
+         pending shares first: a share swept for it after the move credits no vote weight.",
     )?;
     if !p.target_deposit.is_zero() {
         writeln!(
