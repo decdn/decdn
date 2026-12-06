@@ -13,6 +13,7 @@ import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { TransitionToGovernor } from "../script/TransitionToGovernor.s.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
+import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
@@ -302,8 +303,17 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(d.router.windowEpochs(), cfg.feeRouterWindowEpochs, "window at launch");
     }
 
+    /// @notice The deploy wires the recipient the config names.
     function test_feeRouter_paysNamedRecipient() public view {
         assertEq(d.router.feeRecipient(), address(0xFEE), "named recipient wired");
+    }
+
+    /// @notice After the handoff the Timelock cannot name itself the fee
+    ///         recipient, even through a sensitive proposal.
+    function test_feeRouter_timelockCannotNameItself() public {
+        vm.prank(address(d.timelock));
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RecipientIsGovernance.selector, address(d.timelock)));
+        d.router.setFeeRecipient(address(d.timelock));
     }
 
     /// @notice The deploy requires a fee recipient on every chain.

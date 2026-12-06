@@ -7,8 +7,8 @@
 //! CCTP, and `CctpSweepReceiver` deposits it into `FeeRouter`. The journey
 //! asserts what `FeeRouter.deposit` promises:
 //!
-//! - The fee recipient the deploy names receives the whole
-//!   protocol share, and the router keeps no USDC.
+//! - The fee recipient the deploy names receives the whole protocol share,
+//!   and the router keeps no USDC.
 //! - While the operator participates, `bytesPerEpoch` grows by
 //!   `min(servedBytes, amount × 1 MiB / deliveryFloor)`, clamped to the
 //!   capacity the operator pays for in the epoch

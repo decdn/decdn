@@ -353,6 +353,14 @@ contract FeeRouterTest is Test {
         router.setFeeRecipient(address(0));
     }
 
+    /// The governance caller (the Timelock) cannot name itself: an ordinary
+    /// proposal could spend fees it held.
+    function test_setFeeRecipient_rejectsCaller() public {
+        vm.prank(admin);
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RecipientIsGovernance.selector, admin));
+        router.setFeeRecipient(admin);
+    }
+
     /// The registry pointer is immutable: the router exposes no setter for it.
     function test_operatorRegistry_hasNoSetter() public {
         vm.prank(admin);

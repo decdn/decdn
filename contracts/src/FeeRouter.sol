@@ -123,6 +123,10 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     error ZeroEpochLength();
     /// @notice The registry and the router disagree on the epoch length.
     error EpochLengthMismatch(uint64 registryEpoch, uint64 routerEpoch);
+    /// @notice `setFeeRecipient` names its caller, the Timelock. Every proposal
+    ///         executes through the Timelock, so an ordinary proposal could
+    ///         move the fees it holds (ADR 009 § Other protocol parameters).
+    error RecipientIsGovernance(address recipient);
 
     // -----------------------------------------------------------------
     // Constructor
@@ -248,9 +252,11 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // -----------------------------------------------------------------
 
     /// @notice Set the address every deposit pays. A sensitive proposal in
-    ///         `DecdnGovernor` (ADR 009 § Sensitive proposals).
+    ///         `DecdnGovernor` (ADR 009 § Sensitive proposals). The caller
+    ///         holds `GOVERNANCE_ROLE`, so it cannot name itself.
     function setFeeRecipient(address newAddr) external onlyRole(GOVERNANCE_ROLE) {
         if (newAddr == address(0)) revert ZeroAddress();
+        if (newAddr == msg.sender) revert RecipientIsGovernance(newAddr);
         address old = feeRecipient;
         feeRecipient = newAddr;
         emit FeeRecipientUpdated(old, newAddr);

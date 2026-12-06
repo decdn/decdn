@@ -372,9 +372,10 @@ CCTP=$(forge create testnet/LoopbackCctp.sol:LoopbackCctp \
 #    later send operator budgets. LAUNCH_K is the burn share per Mbps per epoch
 #    (18 decimals; 1e9 burns 1 TOKEN per Mbps per epoch at 1B supply). FEE_RECIPIENT
 #    is the address FeeRouter pays every deposit — required, and never the
-#    Timelock the script deploys; the deployer receives it locally.
-#    INITIAL_VETTER is the genesis VETTER_ROLE holder on ManualVettingPolicy — required, because a deploy with no vetter can vet no
-#    publisher and is a governance deadlock; the deployer plays it locally. The
+#    Timelock the script deploys; the deployer receives the fees locally.
+#    INITIAL_VETTER is the genesis VETTER_ROLE holder on ManualVettingPolicy —
+#    required, because a deploy with no vetter can vet no publisher and is a
+#    governance deadlock; the deployer plays it locally. The
 #    deployer must NOT be forge's default sender, so always pass `--sender`
 #    explicitly. CURRENT_TERMS_HASH is any non-zero bytes32 for local testing —
 #    OperatorRegistry rejects the zero sentinel, so an accidental terms-disabled

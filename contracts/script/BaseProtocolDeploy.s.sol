@@ -41,11 +41,11 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         TOKEN is co-deployed in phase 2 and
 ///                                         USDC is an external input — so the
 ///                                         Timelock is first among this script's
-///                                         deploys) so its address is known
-///                                         before the targets: it is the
-///                                         eventual DEFAULT_ADMIN_ROLE holder of
-///                                         every target, and the deploy refuses
-///                                         it as the fee recipient.
+///                                         deploys) so the deploy can refuse
+///                                         its address as the fee recipient
+///                                         before FeeRouter is built. Phase 5
+///                                         makes it the GOVERNANCE_ROLE holder
+///                                         of every target.
 ///           2. `_deployTargets`         — Token or BetaToken, OperatorRegistry,
 ///                                         FeeRouter (paying the fee recipient),
 ///                                         CctpSweepReceiver, ContentBlacklist,
@@ -280,11 +280,12 @@ abstract contract BaseProtocolDeploy is Script {
         _assertPeerRolesWired(cfg, d);
     }
 
-    // Phase 1 — TimelockController. Deployed before the targets so its address
-    // is known when they are wired (ADR 016 § Deployment Order step 3). Deployer is the initial admin; `proposers` is
-    // empty (PROPOSER_ROLE granted in phase 3, to the Governor or the bootstrap
-    // multisig — see `_initialProposer`) and `executors`
-    // is `[address(0)]` (anyone may execute after the delay).
+    // Phase 1 — TimelockController. Deployed before the targets so the deploy
+    // can refuse its address as the fee recipient (ADR 016 § Deployment Order
+    // step 3). Deployer is the initial admin; `proposers` is empty
+    // (PROPOSER_ROLE granted in phase 3, to the Governor or the bootstrap
+    // multisig — see `_initialProposer`) and `executors` is `[address(0)]`
+    // (anyone may execute after the delay).
     function _deployTimelock(DeployConfig memory cfg) internal returns (TimelockController) {
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
         address[] memory emptyProposers = new address[](0);
@@ -326,8 +327,8 @@ abstract contract BaseProtocolDeploy is Script {
             revert BetaDistributorNotDeployer(cfg.initialTokenHolder);
         }
         // No protocol contract holds the service fee (ADR 009 § Other protocol
-        // parameters). Fees the Timelock held would be spendable by an ordinary
-        // proposal, below the sensitive bar a fee-recipient change carries.
+        // parameters). An ordinary proposal could spend fees the Timelock
+        // held, below the sensitive bar a fee-recipient change carries.
         if (cfg.feeRecipient == address(0)) revert FeeRecipientRequired();
         if (cfg.feeRecipient == address(timelock)) revert FeeRecipientIsTimelock(address(timelock));
 
