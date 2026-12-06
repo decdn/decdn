@@ -32,6 +32,9 @@ contract FeeRouterTest is Test {
     address internal adapter = address(0xCAFE);
     address internal operator = address(0xB0B);
     address internal recipient = address(0xD7);
+    address internal pool = address(0x9001);
+
+    uint32 internal constant SRC = 3;
 
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant MIB = 1_048_576;
@@ -48,6 +51,7 @@ contract FeeRouterTest is Test {
         uint64 indexed epoch
     );
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
+    event KnownPoolSet(address indexed adapter, uint32 indexed sourceDomain, address indexed pool, bool known);
 
     function setUp() public {
         usdc = new TestUSDC();
@@ -56,8 +60,14 @@ contract FeeRouterTest is Test {
 
         router = _deployRouter(opReg, EPOCH, 1);
 
+        vm.prank(admin);
+        router.setKnownPool(adapter, SRC, pool, true);
+
         usdc.transfer(adapter, 1_000_000e6);
         vm.prank(adapter);
+        usdc.approve(address(router), type(uint256).max);
+        usdc.transfer(operator, 1000e6);
+        vm.prank(operator);
         usdc.approve(address(router), type(uint256).max);
         vm.warp(EPOCH + 1);
     }
@@ -74,9 +84,10 @@ contract FeeRouterTest is Test {
         });
     }
 
+    /// @dev A sweep share from the known pool, deposited by the adapter.
     function _deposit(uint256 servedBytes, uint256 amount) internal {
         vm.prank(adapter);
-        router.deposit(operator, servedBytes, amount);
+        router.depositSweep(SRC, pool, operator, servedBytes, amount);
     }
 
     function _epoch() internal view returns (uint64) {
@@ -130,9 +141,10 @@ contract FeeRouterTest is Test {
 
     function test_deposit_wholeAmountLandsAtRecipient() public {
         uint256 adapterBefore = usdc.balanceOf(adapter);
+        uint256 operatorBefore = usdc.balanceOf(operator);
         _deposit(0, 1000e6);
         assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
-        assertEq(usdc.balanceOf(operator), 0, "operator paid nothing");
+        assertEq(usdc.balanceOf(operator), operatorBefore, "operator paid nothing");
         assertEq(usdc.balanceOf(address(router)), 0, "router holds nothing");
         assertEq(adapterBefore - usdc.balanceOf(adapter), 1000e6, "adapter debited");
     }
@@ -154,7 +166,7 @@ contract FeeRouterTest is Test {
     function test_deposit_unknownOperatorPaysRecipientWithoutCredit() public {
         address stranger = address(0x5EED);
         vm.prank(adapter);
-        router.deposit(stranger, 5_000_000, 10e6);
+        router.depositSweep(SRC, pool, stranger, 5_000_000, 10e6);
         assertEq(usdc.balanceOf(recipient), 10e6);
         assertEq(router.bytesPerEpoch(stranger, _epoch()), 0);
     }
@@ -173,24 +185,86 @@ contract FeeRouterTest is Test {
         assertEq(usdc.balanceOf(recipient), 2e6, "both deposits paid");
     }
 
-    function test_deposit_isPermissionless() public {
-        address stranger = address(0x5157);
-        usdc.transfer(stranger, 10e6);
-        vm.startPrank(stranger);
-        usdc.approve(address(router), 10e6);
-        router.deposit(operator, 7, 10e6);
-        vm.stopPrank();
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 7);
+    /// A direct deposit credits its caller and no one else.
+    function test_deposit_creditsOnlyTheCaller() public {
+        vm.prank(operator);
+        router.deposit(7, 10e6);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 7, "caller credited");
         assertEq(usdc.balanceOf(recipient), 10e6);
+
+        vm.expectEmit(true, true, true, true, address(router));
+        emit Deposited(adapter, adapter, 10e6, 7, 0, _epoch());
+        vm.prank(adapter);
+        router.deposit(7, 10e6);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 7, "a third party cannot credit the operator");
+        assertEq(router.totalBytesPerEpoch(_epoch()), 7, "total moves only with the operator's own deposit");
+    }
+
+    /// Any caller can deposit a sweep share; it earns weight only from a pool
+    /// known for that caller and source domain.
+    function test_depositSweep_creditsOnlyFromAKnownPool() public {
+        address stranger = address(0x5157);
+        usdc.transfer(stranger, 40e6);
+        vm.startPrank(stranger);
+        usdc.approve(address(router), 40e6);
+        router.depositSweep(SRC, pool, operator, 7, 10e6);
+        vm.stopPrank();
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "pool not known for this adapter");
+
+        vm.startPrank(adapter);
+        router.depositSweep(SRC + 1, pool, operator, 7, 10e6);
+        router.depositSweep(SRC, address(0x9002), operator, 7, 10e6);
+        vm.stopPrank();
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "wrong domain or pool");
+        assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
+        assertEq(usdc.balanceOf(recipient), 30e6, "every deposit paid");
+
+        _deposit(7, 10e6);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 7, "known pool credits");
+    }
+
+    function test_depositSweep_removedPoolCreditsNothing() public {
+        vm.expectEmit(true, true, true, true, address(router));
+        emit KnownPoolSet(adapter, SRC, pool, false);
+        vm.prank(admin);
+        router.setKnownPool(adapter, SRC, pool, false);
+        assertFalse(router.isKnownPool(adapter, SRC, pool));
+
+        _deposit(7, 10e6);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 0);
+        assertEq(usdc.balanceOf(recipient), 10e6, "deposit still paid");
+    }
+
+    function test_setKnownPool_setsAndEmits() public {
+        address next = address(0x9003);
+        assertFalse(router.isKnownPool(adapter, 0, next));
+        vm.expectEmit(true, true, true, true, address(router));
+        emit KnownPoolSet(adapter, 0, next, true);
+        vm.prank(admin);
+        router.setKnownPool(adapter, 0, next, true);
+        assertTrue(router.isKnownPool(adapter, 0, next));
+        assertFalse(router.isKnownPool(address(0xBEEF), 0, next), "keyed by adapter");
+    }
+
+    function test_setKnownPool_rejectsZeroAddresses() public {
+        vm.startPrank(admin);
+        vm.expectRevert(FeeRouter.ZeroAddress.selector);
+        router.setKnownPool(address(0), SRC, pool, true);
+        vm.expectRevert(FeeRouter.ZeroAddress.selector);
+        router.setKnownPool(adapter, SRC, address(0), true);
+        vm.stopPrank();
     }
 
     function test_deposit_revertsOnZeroOperatorOrAmount() public {
         vm.prank(adapter);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        router.deposit(address(0), 1, 1);
+        router.depositSweep(SRC, pool, address(0), 1, 1);
         vm.prank(adapter);
         vm.expectRevert(FeeRouter.ZeroAmount.selector);
-        router.deposit(operator, 1, 0);
+        router.depositSweep(SRC, pool, operator, 1, 0);
+        vm.prank(operator);
+        vm.expectRevert(FeeRouter.ZeroAmount.selector);
+        router.deposit(1, 0);
     }
 
     function test_deposit_revertsWhenPaused() public {
@@ -202,7 +276,10 @@ contract FeeRouterTest is Test {
 
         vm.prank(adapter);
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        router.deposit(operator, 1, 1e6);
+        router.depositSweep(SRC, pool, operator, 1, 1e6);
+        vm.prank(operator);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        router.deposit(1, 1e6);
     }
 
     function test_deposit_emitsDeposited() public {
@@ -389,6 +466,8 @@ contract FeeRouterTest is Test {
         router.setDeliveryFloor(2);
         _expectMissingRole(operator, gov);
         router.setWindowEpochs(20);
+        _expectMissingRole(operator, gov);
+        router.setKnownPool(adapter, SRC, address(0x9003), true);
         vm.stopPrank();
     }
 

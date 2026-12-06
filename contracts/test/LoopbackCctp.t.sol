@@ -40,6 +40,7 @@ contract LoopbackCctpTest is Test {
 
         // Stand in for PaymentPool.sweep: burn from a pool-like caller.
         address pool = address(0x9001);
+        router.setKnownPool(address(receiver), 0, pool, true);
         usdc.mint(pool, 40e6);
         vm.startPrank(pool);
         usdc.approve(address(cctp), 40e6);

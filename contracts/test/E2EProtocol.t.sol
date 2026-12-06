@@ -111,6 +111,9 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             minDeposit_: 0,
             pauser_: emergencyMultisig
         });
+        // Governance lists the pool so its sweeps earn weight.
+        vm.prank(address(d.timelock));
+        d.router.setKnownPool(address(d.sweepReceiver), 0, address(pool), true);
 
         // Fund the pool owner with the USDC it will deposit.
         usdc.transfer(owner, 10_000e6);

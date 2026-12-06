@@ -406,7 +406,19 @@ forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
   --broadcast
 
-# 6. Read back the deployed addresses.
+# 6. List the pool as a known pool, so its sweeps earn vote weight. The
+#    Timelock holds GOVERNANCE_ROLE; on anvil, act as it. On a real chain this
+#    is an ordinary governance proposal.
+TIMELOCK=$(jq -r .contracts.TimelockController deployments/31337.json)
+cast rpc anvil_impersonateAccount "$TIMELOCK" --rpc-url http://127.0.0.1:8545
+cast rpc anvil_setBalance "$TIMELOCK" 0xDE0B6B3A7640000 --rpc-url http://127.0.0.1:8545
+cast send "$(jq -r .contracts.FeeRouter deployments/31337.json)" \
+  "setKnownPool(address,uint32,address,bool)" \
+  "$(jq -r .contracts.CctpSweepReceiver deployments/31337.json)" 0 \
+  "$(jq -r .contracts.PaymentPool deployments/31337-payment.json)" true \
+  --from "$TIMELOCK" --unlocked --rpc-url http://127.0.0.1:8545
+
+# 7. Read back the deployed addresses.
 jq . deployments/31337.json deployments/31337-payment.json
 ```
 

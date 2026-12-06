@@ -140,6 +140,22 @@ forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --rpc-url "$RPC_URL" --sender "$ACC0_ADDR" --private-key "$ACC0_KEY" --broadcast
 [[ -f "$POOL_MANIFEST" ]] || die "pool deploy did not write $POOL_MANIFEST"
 
+# --- List the pool as known ---------------------------------------------------
+# A sweep earns vote weight only from a pool that governance lists in
+# FeeRouter. The Timelock holds GOVERNANCE_ROLE; act as it on anvil.
+POOL=$(jq -r '.contracts.PaymentPool // empty' "$POOL_MANIFEST")
+FEE_ROUTER=$(jq -r '.contracts.FeeRouter // empty' "$MANIFEST")
+TIMELOCK=$(jq -r '.contracts.TimelockController // empty' "$MANIFEST")
+for v in POOL FEE_ROUTER TIMELOCK; do
+  [[ "${!v}" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "manifest missing/invalid address for $v"
+done
+log "listing PaymentPool $POOL as a known pool of $RECEIVER"
+cast rpc anvil_impersonateAccount "$TIMELOCK" --rpc-url "$RPC_URL" >/dev/null
+cast rpc anvil_setBalance "$TIMELOCK" 0xDE0B6B3A7640000 --rpc-url "$RPC_URL" >/dev/null
+cast send "$FEE_ROUTER" "setKnownPool(address,uint32,address,bool)" "$RECEIVER" 0 "$POOL" true \
+  --from "$TIMELOCK" --unlocked --rpc-url "$RPC_URL" >/dev/null
+cast rpc anvil_stopImpersonatingAccount "$TIMELOCK" --rpc-url "$RPC_URL" >/dev/null
+
 # --- Distribute operator budgets ---------------------------------------------
 log "distributing TOKEN budgets to accounts #2-#4 (${EPOCHS} epochs at k=${K_WAD})"
 TOKEN_ADDRESS="$TOKEN" \

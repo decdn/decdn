@@ -14,8 +14,9 @@
 //! share, fetches its message and attestation once, waits while the
 //! attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
 //! once per message, which mints the USDC and deposits each entry's share
-//! into `FeeRouter`. Both calls are permissionless; the operator runs them by
-//! hand, and no daemon task does.
+//! into `FeeRouter`. The deposits earn vote weight only if governance lists
+//! the pool as a known pool in `FeeRouter`. Both calls are permissionless;
+//! the operator runs them by hand, and no daemon task does.
 
 use std::path::{Path, PathBuf};
 

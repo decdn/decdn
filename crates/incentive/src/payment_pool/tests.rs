@@ -519,6 +519,10 @@ fn pool_immutable_selectors_match_contract() {
         super::CctpSweepReceiver::receiveSweepCall::SIGNATURE,
         "receiveSweep(bytes,bytes)"
     );
+    assert_eq!(
+        super::FeeRouter::isKnownPoolCall::SIGNATURE,
+        "isKnownPool(address,uint32,address)"
+    );
 }
 
 /// Pins the ERC-20 `Transfer` signature the settlement ledger reads the

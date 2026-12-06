@@ -141,6 +141,7 @@ All economic parameters across the protocol are governable within hardcoded safe
 | --- | --- | --- |
 | `feeRecipient` | `FeeRouter` | Never zero. Never the Timelock. `setFeeRecipient` is a sensitive proposal |
 | `operatorBps` | each `PaymentPool` | Immutable per pool; 9000 in the reference deployment |
+| Known pools | `FeeRouter` (`setKnownPool`) | An ordinary proposal. Only a sweep from a known pool earns vote weight ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)) |
 
 #### Burn and governance parameters (per [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters))
 

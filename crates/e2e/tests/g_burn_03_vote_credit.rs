@@ -5,7 +5,7 @@
 //! The whole payment path runs: a client pays a node for a fetch, the node
 //! redeems, the `PaymentPool` sweeps the protocol share through the loopback
 //! CCTP, and `CctpSweepReceiver` deposits it into `FeeRouter`. The journey
-//! asserts what `FeeRouter.deposit` promises:
+//! asserts what `FeeRouter.depositSweep` promises for a known pool:
 //!
 //! - The fee recipient the deploy names receives the whole protocol share,
 //!   and the router keeps no USDC.

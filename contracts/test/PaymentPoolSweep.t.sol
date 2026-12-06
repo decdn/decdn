@@ -82,6 +82,7 @@ contract PaymentPoolSweepTest is Test {
         });
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
         pool = _deploy(srcMessenger, address(receiver), OPERATOR_BPS, pauser);
+        router.setKnownPool(address(receiver), SRC, address(pool), true);
 
         srcUsdc.mint(owner, 100_000e6);
         vm.prank(owner);

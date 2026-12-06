@@ -319,7 +319,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     /// @dev Last fully-elapsed epoch as of `timepoint`. `hasElapsed = false`
     ///      when no epoch has completed yet. Counting only elapsed epochs makes
     ///      the served-byte read immutable at the proposal snapshot, since
-    ///      `FeeRouter.deposit` only ever writes the current epoch's bucket.
+    ///      a `FeeRouter` deposit only ever writes the current epoch's bucket.
     function _endEpoch(uint256 timepoint) private view returns (uint64 endEpoch, bool hasElapsed) {
         uint64 cur = uint64(timepoint / feeRouter.epochLength());
         if (cur == 0) return (0, false);

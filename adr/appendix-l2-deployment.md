@@ -22,7 +22,7 @@ A chain is a payment chain when it meets all four rules:
 3. It supports Circle CCTP V2 with hooks.
 4. Its censorship window is shorter than the pool's `disputeWindow` ([ADR 003 § L2 sequencer censorship](003-payments.md#l2-sequencer-censorship)). On a rollup, that window is the forced-inclusion delay. On a layer 1, it rests on the validator set.
 
-The ADRs hold the rule, not a list of chains. Pool constants are set per deployment and live in the deployment manifests.
+The ADRs hold the rule, not a list of chains. Pool constants are set per deployment and live in the deployment manifests. A pool's sweeps earn vote weight only after an ordinary proposal lists it as a known pool in `FeeRouter` ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)).
 
 ## Sweep cost
 
