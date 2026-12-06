@@ -704,7 +704,7 @@ Every call that settles an account first appends the rate index through the curr
 
 | Function | External Calls | Guards |
 | --- | --- | --- |
-| `fund(operator, amount)` | `IERC20.safeTransferFrom()` (TOKEN from the caller), `ERC20Burnable.burn()` (settlement) | `nonReentrant`; never paused; non-zero `operator` and `amount`; reverts `AddressMigrated` for a migrated address. Joins a registered operator with no run when the deposit covers one epoch |
+| `fund(operator, amount)` | `IERC20.safeTransferFrom()` (TOKEN from the caller), `ERC20Burnable.burn()` (settlement) | `nonReentrant`; never paused; non-zero `operator` and `amount`; reverts `AddressMigrated` for a migrated address. Joins a registered operator with no run when the caller is the operator and the deposit covers one epoch. A fund from another caller only adds to the deposit |
 | `withdraw(amount, to)` | `ERC20Burnable.burn()` (settlement), `IERC20.safeTransfer()` (TOKEN to `to`) | `nonReentrant`; never paused; settles before the balance check; `amount ≤` settled deposit (`InsufficientDeposit`); `type(uint256).max` withdraws all |
 | `rejoin()` | `ERC20Burnable.burn()` (settlement) | `nonReentrant`; never paused; caller registered, holds no run (`AlreadyParticipating`), deposit covers one epoch at the current rate |
 | `declareMbps(mbps)` | `ERC20Burnable.burn()` (settlement) | `nonReentrant`, `whenNotPaused`; `mbps ≤ MAX_DECLARED_MBPS` (`DeclaredMbpsTooHigh`); during a run, applies a floor cut and records the new `d` from the next epoch |

@@ -267,11 +267,13 @@ and prints a go/no-go summary ([ADR 019](adr/019-node-onboarding.md)).
   ([ADR 042 § The burn](adr/042-participation-and-capacity-burn.md#the-burn),
   [§ The floor](adr/042-participation-and-capacity-burn.md#the-floor)). The node joins the
   DHT from the epoch after its deposit covers one epoch. `decdn node deposit fund
-  [--epochs N | --amount X] [--for <addr>]` tops it up (26 epochs by default, from any wallet),
+  [--epochs N | --amount X] [--for <addr>]` tops it up (26 epochs by default, from any wallet;
+  a top-up from another wallet never starts a run),
   `decdn node deposit withdraw [--amount X] [--to <addr>]` takes back what is not yet burned,
   and `decdn node declare --mbps <n>` changes the declared capacity from the next epoch.
   `--dry-run` prints the live amounts (it unlocks the keystore first). A deposit that runs out
-  lapses the node until the next `fund`. Testnet operators receive one TOKEN budget: send your
+  lapses the node until the operator's own `fund` or `decdn node deposit rejoin`. Testnet
+  operators receive one TOKEN budget: send your
   EVM operator address (`decdn whoami` prints it) through any channel on the
   [contact page](https://decdn.org/#contact).
 - **USDC.** The node's own buyer pool pays for cache-miss pulls from peers (10 USDC working
