@@ -41,11 +41,11 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         TOKEN is co-deployed in phase 2 and
 ///                                         USDC is an external input — so the
 ///                                         Timelock is first among this script's
-///                                         deploys) so its address can stand in
-///                                         as the fee recipient on a testnet
-///                                         deploy that names none, and is the
-///                                         eventual DEFAULT_ADMIN_ROLE holder of
-///                                         every target.
+///                                         deploys) so the deploy can refuse
+///                                         its address as the fee recipient
+///                                         before FeeRouter is built. Phase 5
+///                                         makes it the GOVERNANCE_ROLE holder
+///                                         of every target.
 ///           2. `_deployTargets`         — Token or BetaToken, OperatorRegistry,
 ///                                         FeeRouter (paying the fee recipient),
 ///                                         CctpSweepReceiver, ContentBlacklist,
@@ -124,8 +124,8 @@ abstract contract BaseProtocolDeploy is Script {
         // Deploy a `BetaToken` (the closed beta) instead of `Token`.
         bool betaToken;
         // The address `FeeRouter` pays every deposit (ADR 016 § Contract:
-        // FeeRouter). Required on Ethereum mainnet. Zero on a testnet deploy
-        // names the TimelockController this script deploys.
+        // FeeRouter). Required, and never the TimelockController this
+        // script deploys.
         address feeRecipient;
         // ManualVettingPolicy VETTER_ROLE holder at genesis (ADR 011). May be
         // `address(0)`: then no genesis vetter is seated and governance grants
@@ -260,8 +260,12 @@ abstract contract BaseProtocolDeploy is Script {
     ///         constructor binding error that would silently leave a security
     ///         check unwired.
     error BindingNotWired(address target, address expected, address actual);
-    /// @notice On Ethereum mainnet, `DeployConfig.feeRecipient` is unset.
+    /// @notice `DeployConfig.feeRecipient` is unset.
     error FeeRecipientRequired();
+    /// @notice `DeployConfig.feeRecipient` names the Timelock. Every proposal
+    ///         executes through the Timelock, so an ordinary proposal could
+    ///         move the fees it holds (ADR 009 § Other protocol parameters).
+    error FeeRecipientIsTimelock(address timelock);
     /// @notice A `BetaToken` deploy names a distributor other than the
     ///         deployer, which could not name the registry on the token.
     error BetaDistributorNotDeployer(address distributor);
@@ -276,12 +280,12 @@ abstract contract BaseProtocolDeploy is Script {
         _assertPeerRolesWired(cfg, d);
     }
 
-    // Phase 1 — TimelockController. Deployed before the targets so its address
-    // can stand in as a testnet fee recipient (ADR 016 § Deployment Order
-    // step 3). Deployer is the initial admin; `proposers` is
-    // empty (PROPOSER_ROLE granted in phase 3, to the Governor or the bootstrap
-    // multisig — see `_initialProposer`) and `executors`
-    // is `[address(0)]` (anyone may execute after the delay).
+    // Phase 1 — TimelockController. Deployed before the targets so the deploy
+    // can refuse its address as the fee recipient (ADR 016 § Deployment Order
+    // step 3). Deployer is the initial admin; `proposers` is empty
+    // (PROPOSER_ROLE granted in phase 3, to the Governor or the bootstrap
+    // multisig — see `_initialProposer`) and `executors` is `[address(0)]`
+    // (anyone may execute after the delay).
     function _deployTimelock(DeployConfig memory cfg) internal returns (TimelockController) {
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
         address[] memory emptyProposers = new address[](0);
@@ -317,12 +321,16 @@ abstract contract BaseProtocolDeploy is Script {
             // empty served-bytes window. ADR 009 requires the bootstrap phase at
             // launch.
             if (cfg.bootstrapMultisig == address(0)) revert BootstrapMultisigRequired();
-            if (cfg.feeRecipient == address(0)) revert FeeRecipientRequired();
         }
         if (cfg.initialTokenHolder == address(0)) revert ZeroAddress("initialTokenHolder");
         if (cfg.betaToken && cfg.initialTokenHolder != cfg.deployer) {
             revert BetaDistributorNotDeployer(cfg.initialTokenHolder);
         }
+        // No protocol contract holds the service fee (ADR 009 § Other protocol
+        // parameters). An ordinary proposal could spend fees the Timelock
+        // held, below the sensitive bar a fee-recipient change carries.
+        if (cfg.feeRecipient == address(0)) revert FeeRecipientRequired();
+        if (cfg.feeRecipient == address(timelock)) revert FeeRecipientIsTimelock(address(timelock));
 
         d.token = cfg.betaToken
             ? IERC20(address(new BetaToken(cfg.initialTokenHolder)))
@@ -342,7 +350,7 @@ abstract contract BaseProtocolDeploy is Script {
         d.router = new FeeRouter({
             usdc_: cfg.usdc,
             operatorRegistry_: IOperatorRegistry(address(d.operatorRegistry)),
-            feeRecipient_: _feeRecipient(cfg, d),
+            feeRecipient_: cfg.feeRecipient,
             epochLength_: cfg.feeRouterEpochLength,
             windowEpochs_: cfg.feeRouterWindowEpochs,
             deliveryFloor_: cfg.feeRouterDeliveryFloor,
@@ -385,12 +393,6 @@ abstract contract BaseProtocolDeploy is Script {
             vettingPolicy_: IVettingPolicy(address(d.vettingPolicy)),
             admin: cfg.deployer
         });
-    }
-
-    /// @dev The fee recipient this deploy wires: `cfg.feeRecipient`, or the
-    ///      Timelock when a testnet deploy names none.
-    function _feeRecipient(DeployConfig memory cfg, Deployment memory d) internal pure returns (address) {
-        return cfg.feeRecipient == address(0) ? address(d.timelock) : cfg.feeRecipient;
     }
 
     // Phase 3 — Governor; Timelock proposer/canceller wiring.
@@ -568,7 +570,7 @@ abstract contract BaseProtocolDeploy is Script {
         // (`DeployPaymentPool` checks it).
         _requireBinding(address(d.sweepReceiver), address(d.router), address(d.sweepReceiver.feeRouter()));
         _requireBinding(address(d.router), address(d.operatorRegistry), address(d.router.operatorRegistry()));
-        _requireBinding(address(d.router), _feeRecipient(cfg, d), d.router.feeRecipient());
+        _requireBinding(address(d.router), cfg.feeRecipient, d.router.feeRecipient());
         _requireBinding(address(d.governor), address(d.operatorRegistry), address(d.governor.operatorRegistry()));
         _requireBinding(address(d.governor), address(d.router), address(d.governor.feeRouter()));
         _requireBinding(address(d.operatorRegistry), address(d.token), address(d.operatorRegistry.token()));

@@ -70,7 +70,7 @@ Each redemption splits in two steps. The split runs on two chains ([ADR 016 § D
 
 **The payment path is immutable.** `PaymentPool.sweepRecipient → CctpSweepReceiver.feeRouter → FeeRouter → OperatorRegistry`. Each pointer is an immutable, and the deploy checks the governance-chain part ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
-**The fee recipient.** `FeeRouter.feeRecipient` receives every deposit. It is never zero. The deploy takes it as `FEE_RECIPIENT`. Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
+**The fee recipient.** `FeeRouter.feeRecipient` receives every deposit. It is never zero and never the Timelock ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). The deploy takes it as `FEE_RECIPIENT`. Governance changes it with `setFeeRecipient`, which is a sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The fee recipient is paid as the network's service provider. It pays nothing to TOKEN holders.
 
 **Weight credit.** Each deposit also credits served bytes to the operator for the arrival epoch. The credit is `min(servedBytes, amount × 1 MiB / deliveryFloor)`. The operator's paid capacity for the epoch then clamps it to `declaredMbpsAtEpoch × epochLength × 125 000` bytes. An operator that does not participate in the arrival epoch gets no credit. The USDC still goes to the fee recipient.
 

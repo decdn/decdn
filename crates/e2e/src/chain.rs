@@ -24,7 +24,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use alloy::network::{EthereumWallet, TransactionBuilder};
-use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy::primitives::{Address, B256, Bytes, U256, address, keccak256};
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
 use alloy::rpc::types::TransactionRequest;
 use alloy::signers::local::PrivateKeySigner;
@@ -69,6 +69,11 @@ const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f46
 /// The launch burn share `k` the deploy sets (`LAUNCH_K`, 18 decimals):
 /// `1e-9`, so at the 1B TOKEN supply one Mbps burns 1 TOKEN per epoch.
 const LAUNCH_K: &str = "1000000000";
+
+/// The fee recipient the deploy names (`FEE_RECIPIENT`): an address with no
+/// key and no code, so its USDC balance moves only by `FeeRouter` deposits.
+/// The deploy refuses the Timelock here (ADR 009 § Other protocol parameters).
+pub const FEE_RECIPIENT: Address = address!("0x000000000000000000000000000000000000fee0");
 
 /// Epochs of burn [`ChainFixture::onboard_operator`] deposits: a year, far
 /// more than any journey's warps add up to, so an onboarded operator never
@@ -1932,9 +1937,9 @@ async fn run_deploy_script(
             // deployer plays it here; `vet_publisher` grants the role to the
             // Timelock and vets through it regardless.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
-            // The burn share. `FEE_RECIPIENT` stays unset, so the deploy
-            // routes fees to the Timelock.
+            // The burn share.
             .env("LAUNCH_K", LAUNCH_K)
+            .env("FEE_RECIPIENT", FEE_RECIPIENT.to_string())
             // ADR 019 § Terms Acceptance — DeployProtocol.s.sol requires a
             // non-zero genesis terms hash (OperatorRegistry rejects the zero
             // sentinel); registration reads it back from the contract.

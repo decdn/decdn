@@ -45,18 +45,18 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///                                            `OperatorRegistry` rejects the zero sentinel
 ///           - `LAUNCH_K`                  — launch burn share per Mbps per epoch,
 ///                                            18 decimals (ADR 042 § k); no default
+///           - `FEE_RECIPIENT`             — the address `FeeRouter` pays every
+///                                            deposit; no default. The deploy
+///                                            reverts `FeeRecipientRequired` when
+///                                            it is zero and `FeeRecipientIsTimelock`
+///                                            when it names the TimelockController
+///                                            this script deploys
 ///
 ///         The FeeRouter epoch length is NOT an env var: it must equal
 ///         `OperatorRegistry.EPOCH_LENGTH` (a compile-time `7 days` constant the
 ///         FeeRouter constructor cross-checks).
 ///
 ///         Optional env vars (defaults from ADR 026 / ADR 009 / 036):
-///           - `FEE_RECIPIENT`              (required on Ethereum mainnet, where the
-///                                            deploy reverts `FeeRecipientRequired`
-///                                            without it; on testnets, default unset =
-///                                            the TimelockController this script
-///                                            deploys). The address `FeeRouter` pays
-///                                            every deposit.
 ///           - `BETA_TOKEN`                 (default `false`) — deploy `BetaToken`
 ///                                            for the closed beta instead of `Token`
 ///           - `BOOTSTRAP_MULTISIG`         (required on Ethereum mainnet, where the
@@ -160,7 +160,7 @@ contract DeployProtocol is BaseProtocolDeploy {
         cfg.emergencyMultisig = vm.envAddress("EMERGENCY_MULTISIG");
         cfg.initialTokenHolder = vm.envAddress("INITIAL_TOKEN_HOLDER");
         cfg.betaToken = vm.envOr("BETA_TOKEN", false);
-        cfg.feeRecipient = vm.envOr("FEE_RECIPIENT", address(0));
+        cfg.feeRecipient = vm.envAddress("FEE_RECIPIENT");
         cfg.launchK = vm.envUint("LAUNCH_K");
         // Genesis ManualVettingPolicy VETTER_ROLE holder (ADR 011). REQUIRED: a
         // deploy with no vetter is a deadlock — no VETTER_ROLE holder means no

@@ -54,6 +54,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     /// @dev k = 1e-9: with the 1B genesis supply, 1 TOKEN per Mbps per epoch,
     ///      so the 100 Mbps floor seat burns 100 TOKEN an epoch.
     uint256 internal constant LAUNCH_K = 1e9;
+    address internal constant FEE_RECIPIENT = address(0xFEE);
     uint256 internal constant SEAT_PER_EPOCH = 100e18;
     uint256 internal constant OPERATOR_BPS = 9000;
     uint64 internal constant DEPOSIT = 1000e6;
@@ -83,8 +84,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             emergencyMultisig: emergencyMultisig,
             initialTokenHolder: tokenHolder,
             betaToken: false,
-            // Testnet default: the Timelock receives every fee.
-            feeRecipient: address(0),
+            feeRecipient: FEE_RECIPIENT,
             initialVetter: address(0),
             timelockDelay: 48 hours,
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
@@ -137,7 +137,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         _sweep();
 
         assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
-        assertEq(usdc.balanceOf(address(d.timelock)), PROTOCOL_SHARE, "whole fee to the recipient");
+        assertEq(usdc.balanceOf(FEE_RECIPIENT), PROTOCOL_SHARE, "whole fee to the recipient");
         assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
         assertEq(usdc.balanceOf(address(d.sweepReceiver)), 0, "receiver holds nothing");
 
@@ -190,7 +190,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
 
     function _assertFeePaidWithoutCredit() internal view {
         assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
-        assertEq(usdc.balanceOf(address(d.timelock)), PROTOCOL_SHARE, "whole fee to the recipient");
+        assertEq(usdc.balanceOf(FEE_RECIPIENT), PROTOCOL_SHARE, "whole fee to the recipient");
         assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
         uint64 epoch = _epoch();
         assertEq(d.router.bytesPerEpoch(operator, epoch), 0, "no served-bytes credit");

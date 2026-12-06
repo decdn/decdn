@@ -139,7 +139,7 @@ All economic parameters across the protocol are governable within hardcoded safe
 
 | Parameter | Contract | Rule |
 | --- | --- | --- |
-| `feeRecipient` | `FeeRouter` | Never zero. `setFeeRecipient` is a sensitive proposal |
+| `feeRecipient` | `FeeRouter` | Never zero. Never the Timelock. `setFeeRecipient` is a sensitive proposal |
 | `operatorBps` | each `PaymentPool` | Immutable per pool; 9000 in the reference deployment |
 
 #### Burn and governance parameters (per [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters))
@@ -170,7 +170,7 @@ The 7-day voting period balances responsiveness with participation. Combined wit
 
 The burn parameters are defined in [ADR 042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn); the fee recipient in [ADR 026 § Fee split](026-tokenomics.md#fee-split). Payment pool mechanics are defined in [ADR 003](003-payments.md#adr-003-payment-model). This ADR defines the governance mechanism that controls them.
 
-**No protocol treasury.** No protocol contract holds the service fee: `FeeRouter` pays it to the fee recipient in the call it arrives. Governance therefore has no treasury to spend. The emergency multisig has no fund-movement authority ([§ Emergency Multisig](#emergency-multisig)).
+**No protocol treasury.** No protocol contract holds the service fee: `FeeRouter` pays it to the fee recipient in the call it arrives. Governance therefore has no treasury to spend. The fee recipient is never the Timelock. Every proposal executes through the Timelock. A call that moves USDC out of the Timelock targets the USDC contract, so it is an ordinary proposal. The deploy refuses the Timelock as the fee recipient (`FeeRecipientIsTimelock`). `setFeeRecipient` refuses its caller, which is the Timelock (`RecipientIsGovernance`). The emergency multisig has no fund-movement authority ([§ Emergency Multisig](#emergency-multisig)).
 
 **Safety bound rationale:**
 
