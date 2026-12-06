@@ -20,6 +20,7 @@
 //! `receiveSweep` are both permissionless; the operator runs them by hand, and
 //! no daemon task does.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use alloy::primitives::{Address, B256, Bytes, U256};
@@ -146,6 +147,10 @@ pub(crate) fn message_sent(receipt: &TransactionReceipt) -> Option<Bytes> {
 const SOURCE_DOMAIN: std::ops::Range<usize> = 4..8;
 const NONCE: std::ops::Range<usize> = 12..44;
 const DESTINATION_CALLER: std::ops::Range<usize> = 108..140;
+/// The burn body's `messageSender` word: the `MessageV2` body offset (148)
+/// plus the `BurnMessageV2` `messageSender` offset (100). For a sweep it is the
+/// `PaymentPool` deployment that burned.
+const MESSAGE_SENDER: std::ops::Range<usize> = 148 + 100..148 + 132;
 /// Where the burn body's hook data starts: the `MessageV2` body offset (148)
 /// plus the `BurnMessageV2` hook-data offset (228).
 const HOOK_DATA: usize = 148 + 228;
@@ -174,6 +179,13 @@ pub(crate) fn message_nonce(message: &[u8]) -> Option<B256> {
 /// may receive it.
 pub(crate) fn destination_caller(message: &[u8]) -> Option<Address> {
     let word = message.get(DESTINATION_CALLER)?;
+    Some(Address::from_slice(word.get(12..)?))
+}
+
+/// The burn body's `messageSender` in a CCTP burn message: the contract that
+/// burned, which `CctpSweepReceiver` passes to `FeeRouter` as the pool.
+pub(crate) fn message_sender(message: &[u8]) -> Option<Address> {
+    let word = message.get(MESSAGE_SENDER)?;
     Some(Address::from_slice(word.get(12..)?))
 }
 
@@ -783,8 +795,16 @@ impl ReceiveLine {
             .share_micro_usdc
             .map(|micro| format!(" share_usdc={}", format_usdc(micro)))
             .unwrap_or_default();
+        let known = self
+            .known_pool
+            .map(|known| format!(" known_pool={known}"))
+            .unwrap_or_default();
+        let credit = self
+            .credit_bytes
+            .map(|bytes| format!(" credit_bytes={bytes}"))
+            .unwrap_or_default();
         format!(
-            "pool={} sweep_tx={} outcome={}{batch}{share}{tx}",
+            "pool={} sweep_tx={} outcome={}{batch}{share}{known}{credit}{tx}",
             self.pool, self.sweep_tx, self.outcome
         )
     }
@@ -950,9 +970,32 @@ fn operator_share(shares: Option<&[PaymentPool::SweepShare]>, operator: Address)
         .map(|share| u64::try_from(share.amount).unwrap_or(u64::MAX))
 }
 
-/// Read whether `FeeRouter` lists `pool` on CCTP domain `domain` as a known
-/// pool of the receiver, and warn when it does not: such a sweep pays the fee
-/// recipient and earns no vote weight.
+/// Whether the burn sender and source domain of `message` are a known pool of
+/// the receiver, read once per pair into `known`.
+///
+/// # Errors
+///
+/// A message with no burn sender, or a failed read.
+async fn known_pool_of<P: Provider + Clone>(
+    on: &Receiving<'_, P>,
+    contracts: &GovernanceContracts,
+    known: &mut HashMap<(u32, Address), bool>,
+    message: &[u8],
+) -> anyhow::Result<bool> {
+    let source = source_domain(message)
+        .zip(message_sender(message))
+        .context("the CCTP message has no burn sender")?;
+    if let Some(&is_known) = known.get(&source) {
+        return Ok(is_known);
+    }
+    let is_known = read_known_pool(on, contracts, source.0, source.1).await?;
+    known.insert(source, is_known);
+    Ok(is_known)
+}
+
+/// Read whether `FeeRouter` lists the burn sender `pool` on CCTP domain
+/// `domain` as a known pool of the receiver, and warn when it does not: such a
+/// sweep pays the fee recipient and earns no vote weight.
 ///
 /// # Errors
 ///
@@ -962,7 +1005,6 @@ async fn read_known_pool<P: Provider + Clone>(
     contracts: &GovernanceContracts,
     domain: u32,
     pool: Address,
-    account: &str,
 ) -> anyhow::Result<bool> {
     let fee_router = contracts.fee_router;
     let is_known = bounded(
@@ -974,7 +1016,7 @@ async fn read_known_pool<P: Provider + Clone>(
     .await?;
     if !is_known {
         eprintln!(
-            "warning: {account} on CCTP domain {domain} is not a known pool of receiver \
+            "warning: PaymentPool {pool:#x} on CCTP domain {domain} is not a known pool of receiver \
              {receiver:#x} in FeeRouter {fee_router:#x}: its sweeps pay the fee recipient and \
              earn no vote weight; governance lists it with setKnownPool({receiver:#x}, \
              {domain}, {pool:#x}, true)",
@@ -1022,7 +1064,6 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
     contracts: GovernanceContracts,
     on: &Receiving<'_, P>,
 ) -> anyhow::Result<Vec<ReceiveLine>> {
-    let pool = sweep.pool.deployment.payment_pool;
     let account = sweep.pool.deployment.pool_account().to_string();
     let domain = message_sent(receipt)
         .and_then(|message| source_domain(&message))
@@ -1063,9 +1104,10 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
         .await
         .map(|used| used != U256::ZERO)
     };
-    // Read once, before the first dry run or send: whether this sweep can
-    // earn vote weight at all.
-    let mut known: Option<bool> = None;
+    // Read before a dry run or send, once per burn sender and source domain:
+    // whether the message can earn vote weight at all. Each message names its
+    // own sender, so one transaction that sweeps two deployments is read twice.
+    let mut known: HashMap<(u32, Address), bool> = HashMap::new();
     let mut lines = Vec::with_capacity(messages.len());
     for attested in messages {
         if destination_caller(&attested.message) != Some(on.receiver) {
@@ -1077,10 +1119,7 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
             lines.push(line("already_received", None));
             continue;
         }
-        let is_known = match known {
-            Some(is_known) => is_known,
-            None => *known.insert(read_known_pool(on, &contracts, domain, pool, &account).await?),
-        };
+        let is_known = known_pool_of(on, &contracts, &mut known, &attested.message).await?;
         if on.dry_run {
             lines.push(ReceiveLine {
                 known_pool: Some(is_known),

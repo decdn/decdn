@@ -151,7 +151,7 @@ The attack is bounded but not eliminated. Future tightening options (deferred to
 
 ### Third-party credit
 
-Credit to an operator raises `totalBytesInWindow`, and with it the quorum, the sensitive quorum, the proposal threshold and every other operator's share cap. Credit to operators that do not vote adds no votes, so a party that could credit any operator could block every vote. Let `V` be the window bytes of the operators that vote for the proposal (and, on an ordinary proposal, abstain). Bytes above `24 × V` on other operators block an ordinary proposal (4% quorum), and bytes above `4 × V` block a sensitive one (20% quorum). The fee recipient gets each deposit back, so for it such credit would cost only gas.
+Credit to an operator raises `totalBytesInWindow`, and with it the quorum, the sensitive quorum, the proposal threshold and every other operator's share cap. Credit to operators that do not vote adds no votes, so a party that could credit any operator could block every vote. Let `W` be the vote weight that counts toward quorum: for and abstain on an ordinary proposal, for only on a sensitive one. Let `T` be the window total. An ordinary proposal needs `W ≥ 4% × T`, and a sensitive one needs `W ≥ 20% × T`. When each voter's weight equals its own window bytes, window bytes above `24 × W` on the other operators block an ordinary proposal, and bytes above `4 × W` block a sensitive one. Bytes that those operators already hold count toward these bounds. A share cap that cuts a voter's weight below its bytes lowers both bounds. The fee recipient gets each deposit back, so for it such credit would cost only gas.
 
 `FeeRouter` therefore credits an operator from two sources only:
 
