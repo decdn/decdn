@@ -1026,11 +1026,20 @@ CCTP minimum fee, the messenger can refuse a total below it.
    decdn node sweep --with 0xAbc… --with 0xDef…
    ```
 
-   For each pool it prints the batch total, and after the sweep the
+   For each pool it prints the batch total, the number of operators in the
+   batch and any listed operator it skipped, and after the sweep the
    transaction, the `SweepSent` total and bridge fee, and one line per swept
    operator with its share and served bytes (`--json` for the same as JSON).
-   `--pool eip155:<chainId>:<address>` sweeps one pool; `--dry-run` sends
-   nothing. The operator keystore pays the gas on each payment chain.
+   `--pool eip155:<chainId>:<address>` sweeps one pool. `--dry-run` sends
+   nothing: it simulates each pool's sweep, so a sweep that the pool or the
+   CCTP messenger would refuse shows as failed. The operator keystore pays the
+   gas on each payment chain.
+
+   A pool that fails does not stop the others. Its line reads `failed` with
+   the error, and the command exits non-zero after it prints every line. A
+   sweep that was sent keeps its `tx` in the output, even when a later pool
+   fails: pass it to `receive-sweeps --tx`. A re-run reads a swept pool as
+   nothing pending.
 3. Complete it on the governance chain: `decdn node receive-sweeps` scans each
    pool for the operator's `Swept` events (from the known deployment block, or
    `--from-block`). A batch another operator sent is found too, since

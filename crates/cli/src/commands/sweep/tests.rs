@@ -4,7 +4,7 @@ use alloy::primitives::{Bloom, Log as PrimitiveLog, LogData};
 use alloy::providers::ProviderBuilder;
 use alloy::providers::mock::Asserter;
 use alloy::rpc::types::Log;
-use alloy::sol_types::SolValue;
+use alloy::sol_types::{SolCall, SolError, SolValue};
 use decdn_incentive::Deployment;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -421,4 +421,161 @@ async fn a_receipt_without_a_cctp_message_is_an_error() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("MessageSent"), "{err}");
+}
+
+const POOL_ACCOUNT: &str = "eip155:84532:0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
+/// A swept line counts the operators the batch carries, not the listed ones,
+/// and names a listed operator with nothing pending as skipped.
+#[test]
+fn a_swept_line_counts_the_batch_and_names_skipped_operators() {
+    let mut line = SweepLine::new(POOL_ACCOUNT.to_owned());
+    line.pending = vec![share(OPERATOR, 900), share(OTHER, 0), share(OPERATOR, 900)];
+    line.batch = vec![OPERATOR];
+    line.total_micro_usdc = 900;
+    line.outcome = "swept";
+    line.tx = Some(format!("{SWEEP_TX:#x}"));
+    line.sent_micro_usdc = Some(900);
+    line.max_fee_micro_usdc = Some(0);
+    let text = line.text();
+    let first = text.lines().next().unwrap();
+    assert!(first.contains(" operators=1 "), "{text}");
+    assert!(first.contains(&format!(" skipped={OTHER} ")), "{text}");
+    assert!(first.contains(&format!(" tx={SWEEP_TX:#x} ")), "{text}");
+}
+
+/// A failed line keeps the transaction of a sweep that was sent, so the
+/// operator can still pass it to `receive-sweeps --tx`.
+#[test]
+fn a_failed_line_keeps_the_sent_transaction() {
+    let mut line = SweepLine::new(POOL_ACCOUNT.to_owned());
+    line.pending = vec![share(OPERATOR, 900)];
+    line.batch = vec![OPERATOR];
+    line.total_micro_usdc = 900;
+    line.tx = Some(format!("{SWEEP_TX:#x}"));
+    line.fail(&anyhow::anyhow!("no SweepSent event"));
+    let text = line.text();
+    assert!(text.contains(&format!(" tx={SWEEP_TX:#x} ")), "{text}");
+    assert!(text.ends_with("(failed: no SweepSent event)"), "{text}");
+}
+
+/// A pool that fails before any read prints only its account and the error.
+#[test]
+fn a_pool_that_fails_before_a_read_names_only_the_pool() {
+    let mut line = SweepLine::new(POOL_ACCOUNT.to_owned());
+    line.fail(&anyhow::anyhow!("wrong chain"));
+    assert_eq!(
+        line.text(),
+        format!("pool={POOL_ACCOUNT} (failed: wrong chain)")
+    );
+}
+
+/// The run fails when any pool failed, and names each failed pool; the
+/// other pools' lines are still printed before it.
+#[test]
+fn the_run_fails_when_any_pool_failed() {
+    let swept = SweepLine::new("eip155:1:0xaa".to_owned());
+    let mut failed = SweepLine::new("eip155:2:0xbb".to_owned());
+    failed.fail(&anyhow::anyhow!("boom"));
+    failed_pools(&[SweepLine::new("eip155:3:0xcc".to_owned())]).unwrap();
+    let err = failed_pools(&[swept, failed]).unwrap_err().to_string();
+    assert!(err.contains("1 of 2 pools (eip155:2:0xbb)"), "{err}");
+}
+
+/// A mocked pool that answers `pending` with `shares`, then
+/// `MAX_SWEEP_BATCH() = 32`.
+fn pool_with(shares: &[u64]) -> Asserter {
+    let asserter = Asserter::new();
+    for &micro in shares {
+        asserter.push_success(&Bytes::from(
+            (U256::from(10u8), U256::from(micro)).abi_encode(),
+        ));
+    }
+    asserter.push_success(&Bytes::from(U256::from(32u8).abi_encode()));
+    asserter
+}
+
+/// Run `sweep_on` against `asserter` for this operator and `OTHER`.
+async fn sweep_mocked(asserter: &Asserter, dry_run: bool) -> (anyhow::Result<()>, SweepLine) {
+    let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+    let contract = PaymentPool::new(POOL, &provider);
+    let mut line = SweepLine::new(POOL_ACCOUNT.to_owned());
+    let result = sweep_on(&contract, &[OPERATOR, OTHER], dry_run, &mut line).await;
+    (result, line)
+}
+
+/// Whether `asserter` saw an `eth_call` of `sweep`.
+fn simulated_sweep(asserter: &Asserter) -> bool {
+    let selector = alloy::primitives::hex::encode(PaymentPool::sweepCall::SELECTOR);
+    asserter.take_requests().iter().any(|request| {
+        request.method() == "eth_call"
+            && request
+                .params()
+                .is_some_and(|params| params.get().contains(&selector))
+    })
+}
+
+/// A dry run simulates the sweep and reports it only once the simulation
+/// passes.
+#[tokio::test]
+async fn a_dry_run_simulates_the_sweep() {
+    let asserter = pool_with(&[900, 0]);
+    asserter.push_success(&Bytes::new());
+    let (result, line) = sweep_mocked(&asserter, true).await;
+    result.unwrap();
+    assert_eq!(line.outcome, "dry_run");
+    assert_eq!(line.batch, vec![OPERATOR]);
+    assert_eq!(line.total_micro_usdc, 900);
+    assert!(simulated_sweep(&asserter));
+}
+
+/// A dry run whose simulated sweep reverts fails, and names the pool's error.
+#[tokio::test]
+async fn a_dry_run_whose_sweep_reverts_fails() {
+    let asserter = pool_with(&[900, 0]);
+    let data = format!(
+        "\"{}\"",
+        alloy::primitives::hex::encode_prefixed(PaymentPool::NothingToSweep::SELECTOR)
+    );
+    asserter.push_failure(alloy_json_rpc::ErrorPayload {
+        code: 3,
+        message: "execution reverted".into(),
+        data: Some(serde_json::value::RawValue::from_string(data).unwrap()),
+    });
+    let (result, line) = sweep_mocked(&asserter, true).await;
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(
+        err.contains("the pool would revert NothingToSweep()"),
+        "{err}"
+    );
+    assert_eq!(line.batch, vec![OPERATOR]);
+}
+
+/// A pool with nothing pending sends and simulates nothing.
+#[tokio::test]
+async fn nothing_pending_simulates_nothing() {
+    let asserter = pool_with(&[0, 0]);
+    let (result, line) = sweep_mocked(&asserter, true).await;
+    result.unwrap();
+    assert_eq!(line.outcome, "nothing_pending");
+    assert!(line.batch.is_empty());
+    assert!(!simulated_sweep(&asserter));
+}
+
+/// A failed `pending` read names the operator it was for, and the line keeps
+/// the shares read before it.
+#[tokio::test]
+async fn a_failed_read_names_its_operator() {
+    let asserter = Asserter::new();
+    asserter.push_success(&Bytes::from(
+        (U256::from(10u8), U256::from(900u16)).abi_encode(),
+    ));
+    asserter.push_failure_msg("upstream unavailable");
+    let (result, line) = sweep_mocked(&asserter, false).await;
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(
+        err.contains(&format!("PaymentPool.pending({OTHER})")),
+        "{err}"
+    );
+    assert_eq!(line.pending, vec![share(OPERATOR, 900)]);
 }
