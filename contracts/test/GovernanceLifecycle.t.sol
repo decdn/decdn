@@ -276,10 +276,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         desc = string(abi.encodePacked("lifecycle proposal #", vm.toString(_propCounter)));
     }
 
-    // =================================================================
-    // FeeRouter (4 setters)
-    // =================================================================
-
     /// @dev `op` deposits `amount` USDC from the harness for itself: a direct
     ///      deposit credits only its caller.
     function _selfDeposit(address op, uint256 servedBytes, uint256 amount) internal {
@@ -289,6 +285,10 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         router.deposit(servedBytes, amount);
         vm.stopPrank();
     }
+
+    // =================================================================
+    // FeeRouter (4 setters)
+    // =================================================================
 
     // -----------------------------------------------------------------
     // Vote weight against the real OperatorRegistry

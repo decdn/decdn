@@ -302,7 +302,8 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Pause control
     // -----------------------------------------------------------------
 
-    /// @notice Block `deposit`. Bridge messages stay valid until unpause.
+    /// @notice Block both deposit paths. Bridge messages stay valid until
+    ///         unpause.
     function pause() external onlyRole(PAUSER_ROLE) {
         _requirePauseWindowOpen();
         _pause();
@@ -319,7 +320,8 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
 
     /// @dev Pay `amount` from the caller to the fee recipient and, if
     ///      `eligible` and `operator` participates in the arrival epoch,
-    ///      credit it.
+    ///      credit it. `deposit` is always eligible, because it credits only
+    ///      its caller; `depositSweep` is eligible only from a known pool.
     function _deposit(address operator, uint256 servedBytes, uint256 amount, bool eligible) internal {
         if (amount == 0) revert ZeroAmount();
 

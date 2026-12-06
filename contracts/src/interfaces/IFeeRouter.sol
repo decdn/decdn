@@ -23,7 +23,8 @@ interface IFeeRouter {
     ///         the caller in the arrival epoch.
     function deposit(uint256 servedBytes, uint256 amount) external;
 
-    /// @notice Move `amount` USDC from the caller (a bridge adapter) to the
+    /// @notice Move `amount` USDC from the caller (normally a bridge adapter;
+    ///         any caller may call it) to the
     ///         fee recipient and, while `operator` participates, credit up to
     ///         `servedBytes` to it in the arrival epoch. The credit is 0 unless
     ///         `isKnownPool(msg.sender, sourceDomain, pool)`; the USDC is paid

@@ -1728,6 +1728,10 @@ struct CachePaths {
     manifest: PathBuf,
 }
 
+/// The CCTP domain the loopback CCTP stamps on every message. The payment pool
+/// sweeps to it, and `FeeRouter` lists the pool under it as its source domain.
+const LOOPBACK_DOMAIN: u32 = 0;
+
 /// Run the one-time deploy in a throwaway anvil and commit its state snapshot +
 /// manifests to the cache. The caller holds the bootstrap lock for the
 /// duration.
@@ -1755,7 +1759,7 @@ async fn deploy_and_snapshot(
         &anvil.admin,
         contracts,
         "LoopbackCctp",
-        &(0u32,).abi_encode_params(),
+        &(LOOPBACK_DOMAIN,).abi_encode_params(),
     )
     .await?;
     let token_holder = admin_address()?;
@@ -1823,7 +1827,12 @@ async fn list_known_pool(
     let url: reqwest::Url = rpc_url.parse().context("parse anvil rpc url")?;
     let raw = ProviderBuilder::new().connect_http(url).erased();
     let receipt = FeeRouter::new(addrs.fee_router, &raw)
-        .setKnownPool(addrs.cctp_sweep_receiver, 0, addrs.payment_pool, true)
+        .setKnownPool(
+            addrs.cctp_sweep_receiver,
+            LOOPBACK_DOMAIN,
+            addrs.payment_pool,
+            true,
+        )
         .from(addrs.timelock)
         .send()
         .await
@@ -1900,7 +1909,7 @@ fn cache_dir(contracts: &Path) -> PathBuf {
 /// environment. `SCHEMA` is bumped by hand when the snapshot encoding or this
 /// fixture's deploy wiring changes in a way the bytecode alone does not capture.
 fn artifact_cache_key(contracts: &Path) -> anyhow::Result<String> {
-    const SCHEMA: &str = "v3";
+    const SCHEMA: &str = "v4";
     let usdc_bc = artifact_bytecode(&contracts.join("out/MintableUSDC.sol/MintableUSDC.json"))?;
     let cctp_bc = artifact_bytecode(&contracts.join("out/LoopbackCctp.sol/LoopbackCctp.json"))?;
     let deploy_bc =

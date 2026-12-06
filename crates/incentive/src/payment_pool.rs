@@ -471,16 +471,17 @@ mod sol_types {
     }
 
     alloy::sol! {
+        /// The governance-chain fee router. Mirrors
+        /// `contracts/src/FeeRouter.sol`.
         #[sol(rpc)]
         contract FeeRouter {
             /// Direct deposit: pulls `amount` USDC from the caller to the fee
             /// recipient and credits up to `servedBytes` to the caller's own
             /// vote weight while it participates.
-            /// Mirrors `contracts/src/FeeRouter.sol`.
             function deposit(uint256 servedBytes, uint256 amount) external;
 
-            /// Governance-chain entry for one swept protocol share, called by
-            /// a bridge adapter: pulls `amount` USDC to the fee recipient and
+            /// Governance-chain entry for one swept protocol share, normally
+            /// called by a bridge adapter (any caller may call it): pulls `amount` USDC to the fee recipient and
             /// credits up to `servedBytes` to `operator` only if `pool` on
             /// `sourceDomain` is a known pool for the calling adapter.
             function depositSweep(

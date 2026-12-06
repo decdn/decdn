@@ -15,8 +15,10 @@
 //! attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
 //! once per message, which mints the USDC and deposits each entry's share
 //! into `FeeRouter`. The deposits earn vote weight only if governance lists
-//! the pool as a known pool in `FeeRouter`. Both calls are permissionless;
-//! the operator runs them by hand, and no daemon task does.
+//! the pool as a known pool in `FeeRouter`; `receive-sweeps` reads that list
+//! before it sends and reports each operator's credit. `sweep` and
+//! `receiveSweep` are both permissionless; the operator runs them by hand, and
+//! no daemon task does.
 
 use std::path::{Path, PathBuf};
 
@@ -29,7 +31,9 @@ use decdn_client::session::PaymentPoolChain;
 use decdn_common::cli;
 use decdn_common::config::FileConfig;
 use decdn_incentive::log_scan::scan_logs;
-use decdn_incentive::payment_pool::{CctpSweepReceiver, MessageTransmitterV2, PaymentPool};
+use decdn_incentive::payment_pool::{
+    CctpSweepReceiver, FeeRouter, MessageTransmitterV2, PaymentPool,
+};
 use decdn_incentive::tx::{SendOutcome, send_for_receipt};
 use serde::{Deserialize, Serialize};
 
@@ -647,6 +651,14 @@ pub(crate) struct ReceiveLine {
     pub(crate) share_micro_usdc: Option<u64>,
     /// The `receiveSweep` transaction, when one was sent.
     pub(crate) receive_tx: Option<String>,
+    /// Whether `FeeRouter` lists the sweep's `PaymentPool` deployment as a
+    /// known pool of the receiver for the sweep's source domain, read before
+    /// a dry run or a send. A sweep from any other deployment pays the fee
+    /// recipient and earns no vote weight.
+    pub(crate) known_pool: Option<bool>,
+    /// The vote-weight bytes `FeeRouter` credited to this operator in the
+    /// `receiveSweep` transaction, from its `Deposited` logs.
+    pub(crate) credit_bytes: Option<u64>,
 }
 
 /// `decdn node receive-sweeps`.
@@ -869,13 +881,22 @@ pub(crate) async fn receive_all<P: Provider + Clone>(
     sweeps: &[SweepTx],
     on: &Receiving<'_, P>,
 ) -> anyhow::Result<Vec<ReceiveLine>> {
-    let transmitter = bounded(
-        "CctpSweepReceiver.messageTransmitter()",
-        CctpSweepReceiver::new(on.receiver, on.governance)
-            .messageTransmitter()
-            .call(),
-    )
-    .await?;
+    let contracts = GovernanceContracts {
+        transmitter: bounded(
+            "CctpSweepReceiver.messageTransmitter()",
+            CctpSweepReceiver::new(on.receiver, on.governance)
+                .messageTransmitter()
+                .call(),
+        )
+        .await?,
+        fee_router: bounded(
+            "CctpSweepReceiver.feeRouter()",
+            CctpSweepReceiver::new(on.receiver, on.governance)
+                .feeRouter()
+                .call(),
+        )
+        .await?,
+    };
     let mut lines = Vec::new();
     for sweep in sweeps {
         let account = sweep.pool.deployment.pool_account().to_string();
@@ -886,14 +907,109 @@ pub(crate) async fn receive_all<P: Provider + Clone>(
         )
         .await?
         .with_context(|| format!("sweep {:#x} has no receipt on {account}", sweep.tx))?;
-        lines.extend(receive_one(sweep, &receipt, transmitter, on).await?);
+        lines.extend(receive_one(sweep, &receipt, contracts, on).await?);
     }
     Ok(lines)
 }
 
+/// The governance-chain contracts the receiver names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GovernanceContracts {
+    /// The receiver's `MessageTransmitterV2`.
+    pub(crate) transmitter: Address,
+    /// The `FeeRouter` the receiver deposits into.
+    pub(crate) fee_router: Address,
+}
+
+/// The vote-weight bytes the `Deposited` logs of `receipt` credit to
+/// `operator` in `fee_router`, saturating at `u64::MAX`.
+pub(crate) fn credited_bytes(
+    receipt: &TransactionReceipt,
+    fee_router: Address,
+    operator: Address,
+) -> u64 {
+    let total = receipt
+        .logs()
+        .iter()
+        .filter(|log| log.address() == fee_router)
+        .filter_map(|log| log.log_decode::<FeeRouter::Deposited>().ok())
+        .map(|log| log.inner.data)
+        .filter(|deposit| deposit.operator == operator)
+        .fold(U256::ZERO, |sum, deposit| {
+            sum.saturating_add(deposit.credit)
+        });
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+/// `operator`'s entry in a sweep's `shares`, micro-USDC, saturating at
+/// `u64::MAX`.
+fn operator_share(shares: Option<&[PaymentPool::SweepShare]>, operator: Address) -> Option<u64> {
+    shares?
+        .iter()
+        .find(|share| share.operator == operator)
+        .map(|share| u64::try_from(share.amount).unwrap_or(u64::MAX))
+}
+
+/// Read whether `FeeRouter` lists `pool` on CCTP domain `domain` as a known
+/// pool of the receiver, and warn when it does not: such a sweep pays the fee
+/// recipient and earns no vote weight.
+///
+/// # Errors
+///
+/// A failed or timed-out read.
+async fn read_known_pool<P: Provider + Clone>(
+    on: &Receiving<'_, P>,
+    contracts: &GovernanceContracts,
+    domain: u32,
+    pool: Address,
+    account: &str,
+) -> anyhow::Result<bool> {
+    let fee_router = contracts.fee_router;
+    let is_known = bounded(
+        "FeeRouter.isKnownPool",
+        FeeRouter::new(fee_router, on.governance)
+            .isKnownPool(on.receiver, domain, pool)
+            .call(),
+    )
+    .await?;
+    if !is_known {
+        eprintln!(
+            "warning: {account} on CCTP domain {domain} is not a known pool of receiver \
+             {receiver:#x} in FeeRouter {fee_router:#x}: its sweeps pay the fee recipient and \
+             earn no vote weight; governance lists it with setKnownPool({receiver:#x}, \
+             {domain}, {pool:#x}, true)",
+            receiver = on.receiver,
+        );
+    }
+    Ok(is_known)
+}
+
+/// The operator's credit in a `receiveSweep` receipt. When the sweep's
+/// `shares` carry the operator's entry from a known pool and the credit is 0,
+/// say why it can be.
+fn report_credit(
+    receipt: &TransactionReceipt,
+    contracts: &GovernanceContracts,
+    operator: Address,
+    shares: Option<&[PaymentPool::SweepShare]>,
+    is_known: bool,
+) -> u64 {
+    let credit = credited_bytes(receipt, contracts.fee_router, operator);
+    let ours = shares.is_some_and(|shares| shares.iter().any(|share| share.operator == operator));
+    if credit == 0 && ours && is_known {
+        eprintln!(
+            "sweep received in {:#x}: FeeRouter credited no vote weight to {operator:#x}: it \
+             does not participate in the arrival epoch, or its capacity room for the epoch is \
+             full",
+            receipt.transaction_hash
+        );
+    }
+    credit
+}
+
 /// Complete the sweep `sweep`, whose payment-chain receipt is `receipt`:
-/// one line per CCTP message of the transaction. `transmitter` is the
-/// receiver's `MessageTransmitterV2`.
+/// one line per CCTP message of the transaction. `contracts` are the
+/// receiver's transmitter and `FeeRouter`.
 ///
 /// # Errors
 ///
@@ -903,9 +1019,10 @@ pub(crate) async fn receive_all<P: Provider + Clone>(
 pub(crate) async fn receive_one<P: Provider + Clone>(
     sweep: &SweepTx,
     receipt: &TransactionReceipt,
-    transmitter: Address,
+    contracts: GovernanceContracts,
     on: &Receiving<'_, P>,
 ) -> anyhow::Result<Vec<ReceiveLine>> {
+    let pool = sweep.pool.deployment.payment_pool;
     let account = sweep.pool.deployment.pool_account().to_string();
     let domain = message_sent(receipt)
         .and_then(|message| source_domain(&message))
@@ -921,13 +1038,10 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
         sweep_tx: format!("{:#x}", sweep.tx),
         outcome: outcome.to_owned(),
         batch_operators: shares.as_ref().map(Vec::len),
-        share_micro_usdc: shares.as_ref().and_then(|shares| {
-            shares
-                .iter()
-                .find(|share| share.operator == on.operator)
-                .map(|share| u64::try_from(share.amount).unwrap_or(u64::MAX))
-        }),
+        share_micro_usdc: operator_share(shares.as_deref(), on.operator),
         receive_tx,
+        known_pool: None,
+        credit_bytes: None,
     };
     let messages = match fetch_messages(on.client, on.iris, domain, sweep.tx, on.wait).await? {
         MessageStatus::Complete(messages) => messages,
@@ -942,13 +1056,16 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
     let used = |nonce: B256| async move {
         bounded(
             "MessageTransmitterV2.usedNonces",
-            MessageTransmitterV2::new(transmitter, on.governance)
+            MessageTransmitterV2::new(contracts.transmitter, on.governance)
                 .usedNonces(nonce)
                 .call(),
         )
         .await
         .map(|used| used != U256::ZERO)
     };
+    // Read once, before the first dry run or send: whether this sweep can
+    // earn vote weight at all.
+    let mut known: Option<bool> = None;
     let mut lines = Vec::with_capacity(messages.len());
     for attested in messages {
         if destination_caller(&attested.message) != Some(on.receiver) {
@@ -960,8 +1077,15 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
             lines.push(line("already_received", None));
             continue;
         }
+        let is_known = match known {
+            Some(is_known) => is_known,
+            None => *known.insert(read_known_pool(on, &contracts, domain, pool, &account).await?),
+        };
         if on.dry_run {
-            lines.push(line("dry_run", None));
+            lines.push(ReceiveLine {
+                known_pool: Some(is_known),
+                ..line("dry_run", None)
+            });
             continue;
         }
         let mut outcome = SendOutcome::NotSent;
@@ -974,10 +1098,20 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
         )
         .await;
         match sent {
-            Ok(receipt) => lines.push(line(
-                "received",
-                Some(format!("{:#x}", receipt.transaction_hash)),
-            )),
+            Ok(receipt) => {
+                let credit = report_credit(
+                    &receipt,
+                    &contracts,
+                    on.operator,
+                    shares.as_deref(),
+                    is_known,
+                );
+                lines.push(ReceiveLine {
+                    known_pool: Some(is_known),
+                    credit_bytes: Some(credit),
+                    ..line("received", Some(format!("{:#x}", receipt.transaction_hash)))
+                });
+            }
             // Another caller may have received it between the `usedNonces`
             // read and the send: receiving is permissionless.
             Err(_) if used(nonce).await.unwrap_or(false) => {

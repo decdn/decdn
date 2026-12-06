@@ -155,6 +155,8 @@ cast rpc anvil_setBalance "$TIMELOCK" 0xDE0B6B3A7640000 --rpc-url "$RPC_URL" >/d
 cast send "$FEE_ROUTER" "setKnownPool(address,uint32,address,bool)" "$RECEIVER" 0 "$POOL" true \
   --from "$TIMELOCK" --unlocked --rpc-url "$RPC_URL" >/dev/null
 cast rpc anvil_stopImpersonatingAccount "$TIMELOCK" --rpc-url "$RPC_URL" >/dev/null
+[ "$(cast call "$FEE_ROUTER" "isKnownPool(address,uint32,address)(bool)" "$RECEIVER" 0 "$POOL" \
+  --rpc-url "$RPC_URL")" = "true" ] || die "FeeRouter does not list the pool ${POOL} as a known pool"
 
 # --- Distribute operator budgets ---------------------------------------------
 log "distributing TOKEN budgets to accounts #2-#4 (${EPOCHS} epochs at k=${K_WAD})"

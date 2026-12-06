@@ -85,7 +85,7 @@ contract FeeRouterTest is Test {
     }
 
     /// @dev A sweep share from the known pool, deposited by the adapter.
-    function _deposit(uint256 servedBytes, uint256 amount) internal {
+    function _sweepDeposit(uint256 servedBytes, uint256 amount) internal {
         vm.prank(adapter);
         router.depositSweep(SRC, pool, operator, servedBytes, amount);
     }
@@ -142,7 +142,7 @@ contract FeeRouterTest is Test {
     function test_deposit_wholeAmountLandsAtRecipient() public {
         uint256 adapterBefore = usdc.balanceOf(adapter);
         uint256 operatorBefore = usdc.balanceOf(operator);
-        _deposit(0, 1000e6);
+        _sweepDeposit(0, 1000e6);
         assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
         assertEq(usdc.balanceOf(operator), operatorBefore, "operator paid nothing");
         assertEq(usdc.balanceOf(address(router)), 0, "router holds nothing");
@@ -150,14 +150,14 @@ contract FeeRouterTest is Test {
     }
 
     function test_deposit_dustLandsAtRecipient() public {
-        _deposit(0, 1);
+        _sweepDeposit(0, 1);
         assertEq(usdc.balanceOf(recipient), 1);
         assertEq(usdc.balanceOf(address(router)), 0);
     }
 
     function test_deposit_nonParticipatingOperatorPaysRecipientWithoutCredit() public {
         opReg.set(operator, false, MBPS);
-        _deposit(5_000_000, 1000e6);
+        _sweepDeposit(5_000_000, 1000e6);
         assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
         assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "no credit");
         assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
@@ -176,11 +176,11 @@ contract FeeRouterTest is Test {
         opReg.setParticipatingAt(operator, e, false);
         opReg.setParticipatingAt(operator, e + 1, true);
 
-        _deposit(100, 1e6);
+        _sweepDeposit(100, 1e6);
         assertEq(router.bytesPerEpoch(operator, e), 0, "lapsed epoch credits nothing");
 
         vm.warp(block.timestamp + EPOCH);
-        _deposit(100, 1e6);
+        _sweepDeposit(100, 1e6);
         assertEq(router.bytesPerEpoch(operator, e + 1), 100, "participating epoch credits");
         assertEq(usdc.balanceOf(recipient), 2e6, "both deposits paid");
     }
@@ -219,7 +219,7 @@ contract FeeRouterTest is Test {
         assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
         assertEq(usdc.balanceOf(recipient), 30e6, "every deposit paid");
 
-        _deposit(7, 10e6);
+        _sweepDeposit(7, 10e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 7, "known pool credits");
     }
 
@@ -230,7 +230,7 @@ contract FeeRouterTest is Test {
         router.setKnownPool(adapter, SRC, pool, false);
         assertFalse(router.isKnownPool(adapter, SRC, pool));
 
-        _deposit(7, 10e6);
+        _sweepDeposit(7, 10e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 0);
         assertEq(usdc.balanceOf(recipient), 10e6, "deposit still paid");
     }
@@ -285,14 +285,14 @@ contract FeeRouterTest is Test {
     function test_deposit_emitsDeposited() public {
         vm.expectEmit(true, true, true, true, address(router));
         emit Deposited(adapter, operator, 1000e6, 42, 42, _epoch());
-        _deposit(42, 1000e6);
+        _sweepDeposit(42, 1000e6);
     }
 
     function test_deposit_emitsZeroCreditWhenNotParticipating() public {
         opReg.set(operator, false, MBPS);
         vm.expectEmit(true, true, true, true, address(router));
         emit Deposited(adapter, operator, 1000e6, 42, 0, _epoch());
-        _deposit(42, 1000e6);
+        _sweepDeposit(42, 1000e6);
     }
 
     // -----------------------------------------------------------------
@@ -301,14 +301,14 @@ contract FeeRouterTest is Test {
 
     /// At floor 1 one USDC base unit buys one MiB of credit, so `bytes` binds here.
     function test_deposit_creditIsBytesWhenDepositCoversThem() public {
-        _deposit(1_000_000, 1000e6);
+        _sweepDeposit(1_000_000, 1000e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 1_000_000);
         assertEq(router.totalBytesPerEpoch(_epoch()), 1_000_000);
     }
 
     /// A 25-base-unit deposit at floor 1 backs 25 MiB, below the claimed bytes.
     function test_deposit_creditIsCappedByDeposit() public {
-        _deposit(1000 * MIB, 25);
+        _sweepDeposit(1000 * MIB, 25);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 25 * MIB);
     }
 
@@ -316,27 +316,47 @@ contract FeeRouterTest is Test {
         vm.prank(admin);
         router.setDeliveryFloor(1000);
         // 1000e6 base units at 1000 per MiB back 1_000_000 MiB.
-        _deposit(type(uint64).max, 1000e6);
+        _sweepDeposit(type(uint64).max, 1000e6);
         uint256 backed = 1_000_000 * MIB;
         assertEq(router.bytesPerEpoch(operator, _epoch()), backed > CLAMP ? CLAMP : backed);
 
         vm.warp(block.timestamp + EPOCH);
-        _deposit(type(uint64).max, 1000);
+        _sweepDeposit(type(uint64).max, 1000);
         assertEq(router.bytesPerEpoch(operator, _epoch()), MIB, "1000 base units back 1 MiB");
     }
 
     function test_deposit_capacityClampBindsOperatorAndTotal() public {
-        _deposit(CLAMP - 10, 1_000_000e6 / 10);
-        _deposit(100, 1e6);
+        _sweepDeposit(CLAMP - 10, 1_000_000e6 / 10);
+        _sweepDeposit(100, 1e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), CLAMP, "operator clamped");
         assertEq(router.totalBytesPerEpoch(_epoch()), CLAMP, "total clamped alike");
-        _deposit(100, 1e6);
+        _sweepDeposit(100, 1e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), CLAMP, "no room left");
+    }
+
+    /// The direct path prices credit the same way: 25 base units back 25 MiB.
+    function test_deposit_directCreditIsCappedByDeposit() public {
+        vm.prank(operator);
+        router.deposit(1000 * MIB, 25);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 25 * MIB);
+    }
+
+    /// Both paths fill one clamp: once sweeps fill the operator's room, a
+    /// self-deposit credits nothing more, and still pays the recipient.
+    function test_deposit_clampIsSharedAcrossPaths() public {
+        _sweepDeposit(CLAMP, 1_000_000e6 / 10);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), CLAMP);
+        uint256 recipientBefore = usdc.balanceOf(recipient);
+        vm.prank(operator);
+        router.deposit(100, 1e6);
+        assertEq(router.bytesPerEpoch(operator, _epoch()), CLAMP, "no room left for a self-deposit");
+        assertEq(router.totalBytesPerEpoch(_epoch()), CLAMP);
+        assertEq(usdc.balanceOf(recipient) - recipientBefore, 1e6, "the self-deposit still pays");
     }
 
     function test_deposit_zeroDeclaredCapacityCreditsNothing() public {
         opReg.set(operator, true, 0);
-        _deposit(1000, 1000e6);
+        _sweepDeposit(1000, 1000e6);
         assertEq(router.bytesPerEpoch(operator, _epoch()), 0);
         assertEq(usdc.balanceOf(recipient), 1000e6, "deposit still paid");
     }
@@ -349,20 +369,20 @@ contract FeeRouterTest is Test {
         opReg.setDeclaredMbpsAtEpoch(operator, e + 1, MBPS);
         uint256 smallClamp = uint256(EPOCH) * 125_000;
 
-        _deposit(CLAMP, 1_000_000e6 / 10);
+        _sweepDeposit(CLAMP, 1_000_000e6 / 10);
         assertEq(router.bytesPerEpoch(operator, e), smallClamp, "clamped to the arrival-epoch capacity");
 
         vm.warp(block.timestamp + EPOCH);
-        _deposit(CLAMP, 1_000_000e6 / 10);
+        _sweepDeposit(CLAMP, 1_000_000e6 / 10);
         assertEq(router.bytesPerEpoch(operator, e + 1), CLAMP, "next epoch clamps to its own capacity");
         assertEq(router.bytesPerEpoch(operator, e), smallClamp, "earlier epoch untouched");
     }
 
     function test_deposit_stampsArrivalEpoch() public {
-        _deposit(10, 1e6);
+        _sweepDeposit(10, 1e6);
         uint64 first = _epoch();
         vm.warp(block.timestamp + EPOCH);
-        _deposit(20, 1e6);
+        _sweepDeposit(20, 1e6);
         assertEq(router.bytesPerEpoch(operator, first), 10);
         assertEq(router.bytesPerEpoch(operator, first + 1), 20);
     }
@@ -374,7 +394,7 @@ contract FeeRouterTest is Test {
     function test_bytesInWindow_sumsTrailingWindow() public {
         for (uint64 i = 1; i <= 4; i++) {
             vm.warp(uint256(i) * EPOCH + 1);
-            _deposit(i * 1000, 100e6);
+            _sweepDeposit(i * 1000, 100e6);
         }
         assertEq(router.bytesInWindow(operator, 4, 4), 10_000);
         assertEq(router.totalBytesInWindow(4, 4), 10_000);
@@ -383,7 +403,7 @@ contract FeeRouterTest is Test {
     function test_bytesInWindow_clampsOversizedWindow() public {
         for (uint64 i = 1; i <= 4; i++) {
             vm.warp(uint256(i) * EPOCH + 1);
-            _deposit(i * 1000, 100e6);
+            _sweepDeposit(i * 1000, 100e6);
         }
         uint256 clamped = router.bytesInWindow(operator, 4, type(uint64).max);
         assertEq(clamped, 10_000);
@@ -419,7 +439,7 @@ contract FeeRouterTest is Test {
         router.setFeeRecipient(next);
         assertEq(router.feeRecipient(), next);
 
-        _deposit(0, 5e6);
+        _sweepDeposit(0, 5e6);
         assertEq(usdc.balanceOf(next), 5e6, "new recipient paid");
         assertEq(usdc.balanceOf(recipient), 0, "old recipient unpaid");
     }

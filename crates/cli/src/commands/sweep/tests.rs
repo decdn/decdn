@@ -15,6 +15,11 @@ const OPERATOR: Address = Address::repeat_byte(0x0E);
 const POOL: Address = Address::repeat_byte(0xB0);
 const RECEIVER: Address = Address::repeat_byte(0xC5);
 const TRANSMITTER: Address = Address::repeat_byte(0xD7);
+const FEE_ROUTER: Address = Address::repeat_byte(0xFE);
+const CONTRACTS: GovernanceContracts = GovernanceContracts {
+    transmitter: TRANSMITTER,
+    fee_router: FEE_ROUTER,
+};
 const SWEEP_TX: B256 = B256::repeat_byte(0x55);
 
 const OTHER: Address = Address::repeat_byte(0x0F);
@@ -316,11 +321,12 @@ fn sweep_tx() -> SweepTx {
 }
 
 /// Receive one sweep against a mocked governance chain whose `usedNonces`
-/// answers `used`.
-async fn receive(used: bool, iris_message: Bytes, dry_run: bool) -> Vec<ReceiveLine> {
+/// answers `used` and whose `isKnownPool` answers `known`.
+async fn receive(used: bool, known: bool, iris_message: Bytes, dry_run: bool) -> Vec<ReceiveLine> {
     let server = iris(&iris_message).await;
     let asserter = Asserter::new();
     asserter.push_success(&Bytes::from(U256::from(u8::from(used)).abi_encode()));
+    asserter.push_success(&Bytes::from(known.abi_encode()));
     let governance = ProviderBuilder::new().connect_mocked_client(asserter);
     let client = iris::client().unwrap();
     let wait = IrisWait {
@@ -338,7 +344,7 @@ async fn receive(used: bool, iris_message: Bytes, dry_run: bool) -> Vec<ReceiveL
         wait: &wait,
         dry_run,
     };
-    receive_one(&sweep_tx(), &sweep_receipt(), TRANSMITTER, &on)
+    receive_one(&sweep_tx(), &sweep_receipt(), CONTRACTS, &on)
         .await
         .unwrap()
 }
@@ -349,7 +355,7 @@ async fn receive(used: bool, iris_message: Bytes, dry_run: bool) -> Vec<ReceiveL
 #[tokio::test]
 async fn an_already_received_sweep_is_skipped() {
     let message = cctp_message(3, B256::repeat_byte(0x01), RECEIVER);
-    let lines = receive(true, message, false).await;
+    let lines = receive(true, true, message, false).await;
     assert_eq!(
         lines,
         vec![ReceiveLine {
@@ -359,6 +365,8 @@ async fn an_already_received_sweep_is_skipped() {
             batch_operators: Some(2),
             share_micro_usdc: Some(1_500_000),
             receive_tx: None,
+            known_pool: None,
+            credit_bytes: None,
         }]
     );
 }
@@ -368,9 +376,49 @@ async fn an_already_received_sweep_is_skipped() {
 #[tokio::test]
 async fn a_pending_then_complete_sweep_is_ready_to_receive() {
     let message = cctp_message(3, B256::repeat_byte(0x02), RECEIVER);
-    let lines = receive(false, message, true).await;
+    let lines = receive(false, true, message, true).await;
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].outcome, "dry_run");
+    assert_eq!(lines[0].known_pool, Some(true));
+}
+
+/// A dry run reads whether `FeeRouter` lists the deployment, before any gas
+/// is spent: a sweep from an unlisted deployment earns no vote weight.
+#[tokio::test]
+async fn a_dry_run_reports_an_unlisted_pool() {
+    let message = cctp_message(3, B256::repeat_byte(0x04), RECEIVER);
+    let lines = receive(false, false, message, true).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].outcome, "dry_run");
+    assert_eq!(lines[0].known_pool, Some(false));
+    assert_eq!(lines[0].credit_bytes, None);
+}
+
+fn deposited(operator: Address, credit: u64) -> LogData {
+    FeeRouter::Deposited {
+        depositor: RECEIVER,
+        operator,
+        amount: U256::from(1_000u64),
+        servedBytes: U256::from(credit),
+        credit: U256::from(credit),
+        epoch: 9,
+    }
+    .encode_log_data()
+}
+
+/// The credit sums this operator's `Deposited` logs from the receiver's
+/// `FeeRouter`; another operator's entry and another emitter's look-alike
+/// log do not count.
+#[test]
+fn credited_bytes_sums_this_operators_deposits_in_the_router() {
+    let receipt = receipt(vec![
+        log(FEE_ROUTER, deposited(OPERATOR, 4_096)),
+        log(FEE_ROUTER, deposited(OTHER, 1_024)),
+        log(FEE_ROUTER, deposited(OPERATOR, 100)),
+        log(Address::repeat_byte(0x99), deposited(OPERATOR, 7)),
+    ]);
+    assert_eq!(credited_bytes(&receipt, FEE_ROUTER, OPERATOR), 4_196);
+    assert_eq!(credited_bytes(&receipt, FEE_ROUTER, THIRD), 0);
 }
 
 /// A message whose destination caller is another contract is not ours to
@@ -396,7 +444,7 @@ async fn a_message_for_another_receiver_is_left_alone() {
         wait: &wait,
         dry_run: false,
     };
-    let lines = receive_one(&sweep_tx(), &sweep_receipt(), TRANSMITTER, &on)
+    let lines = receive_one(&sweep_tx(), &sweep_receipt(), CONTRACTS, &on)
         .await
         .unwrap();
     assert_eq!(lines[0].outcome, "not_for_receiver");
@@ -417,7 +465,7 @@ async fn a_receipt_without_a_cctp_message_is_an_error() {
         wait: &wait,
         dry_run: true,
     };
-    let err = receive_one(&sweep_tx(), &receipt(vec![]), TRANSMITTER, &on)
+    let err = receive_one(&sweep_tx(), &receipt(vec![]), CONTRACTS, &on)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("MessageSent"), "{err}");

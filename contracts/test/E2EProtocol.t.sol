@@ -191,6 +191,21 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         _assertFeePaidWithoutCredit();
     }
 
+    /// @notice A participating operator whose pool governance delists is
+    ///         still paid in the pool, and its fee still reaches the
+    ///         recipient through the real receiver, but it earns no vote bytes.
+    function test_e2e_delistedPoolEarnsNoCredit() public {
+        _join(operator, 10 * SEAT_PER_EPOCH);
+        _warpToNextEpoch();
+        assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "operator participates");
+        vm.prank(address(d.timelock));
+        d.router.setKnownPool(address(d.sweepReceiver), 0, address(pool), false);
+
+        _redeemAndCheckPending();
+        _sweep();
+        _assertFeePaidWithoutCredit();
+    }
+
     function _assertFeePaidWithoutCredit() internal view {
         assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
         assertEq(usdc.balanceOf(FEE_RECIPIENT), PROTOCOL_SHARE, "whole fee to the recipient");
