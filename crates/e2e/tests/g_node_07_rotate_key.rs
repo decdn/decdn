@@ -36,7 +36,9 @@
 //! must be repairable. The third walks `--key eth`, the other half of the
 //! runbook: one `migrate` moves the registration, node id, deposit and declared
 //! capacity to a new address, bars the old address for good, and restarts
-//! tenure at the migration epoch.
+//! tenure at the migration epoch. A prune per namespace then moves each origin
+//! seat to the new address: a run with the seat move turned off leaves them
+//! on the old address, and a re-run moves them.
 
 #![cfg(feature = "anvil-e2e")]
 // Test scaffolding legitimately uses unwrap/expect/panic; the workspace
@@ -567,7 +569,14 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
     let deposit_before = chain.projected_deposit(old_operator).await?;
     assert!(deposit_before > U256::ZERO, "a real deposit to carry over");
 
-    // ---- 2. `--dry-run` previews without submitting.
+    // ---- 2. The fixture seats its operator in one fresh namespace. A
+    // second namespace makes the seat move a loop.
+    let publisher = alloy::signers::local::PrivateKeySigner::random();
+    chain.vet_publisher(publisher.address()).await?;
+    let second = chain.create_namespace(&publisher).await?;
+    chain.add_origin(&publisher, second, old_operator).await?;
+
+    // `--dry-run` previews without submitting.
     let preview = run_eth_cli(
         &node,
         &[
@@ -585,17 +594,86 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
         chain.is_registered(old_operator).await?,
         "a preview must not migrate"
     );
+    // The preview names both seats the migration moves, and sends no prune.
+    let preview_seats = seats(&receipt)?;
+    let namespaces: Vec<U256> = preview_seats.iter().map(|(n, _)| U256::from(*n)).collect();
+    assert_eq!(namespaces.len(), 2, "{receipt}");
+    assert!(namespaces.contains(&second), "{receipt}");
+    assert!(
+        preview_seats
+            .iter()
+            .all(|(_, state)| state == "not_attempted"),
+        "{receipt}"
+    );
+    for namespace in &namespaces {
+        assert_eq!(chain.origins(*namespace).await?, vec![old_operator]);
+    }
 
     // ---- 3. The migration: one transaction, sent by the old address and
-    // accepted by the new one.
+    // accepted by the new one. An empty `--origin-assignment-address` turns
+    // the seat move off, which stands in for a run that stops after
+    // `migrate`: the seats stay on the old address, and stderr says so.
+    let out = run_eth_cli(
+        &node,
+        &[
+            "--new-keystore",
+            &new_keystore_arg,
+            "--accept-terms",
+            "--origin-assignment-address",
+            "",
+        ],
+    )
+    .await?;
+    let receipt = last_json_line(&out)?;
+    assert_eq!(json_str(&receipt, "key"), Some("eth"), "{receipt}");
+    assert_eq!(json_bool(&receipt, "submitted"), Some(true), "{receipt}");
+    assert!(
+        receipt.get("seats").is_some_and(serde_json::Value::is_null),
+        "no seat is read without a contract: {receipt}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("warning: no OriginAssignment address"),
+        "the skipped seat move is named: {stderr}"
+    );
+    for namespace in &namespaces {
+        assert_eq!(chain.origins(*namespace).await?, vec![old_operator]);
+    }
+
+    // ---- 3b. A re-run sends no `migrate` but moves both seats (issue
+    // #3120): each namespace keeps an origin at the new address.
     let out = run_eth_cli(
         &node,
         &["--new-keystore", &new_keystore_arg, "--accept-terms"],
     )
     .await?;
     let receipt = last_json_line(&out)?;
-    assert_eq!(json_str(&receipt, "key"), Some("eth"), "{receipt}");
-    assert_eq!(json_bool(&receipt, "submitted"), Some(true), "{receipt}");
+    assert_eq!(json_str(&receipt, "phase"), Some("complete"), "{receipt}");
+    assert_eq!(
+        json_bool(&receipt, "submitted"),
+        Some(true),
+        "a prune is a submitted transaction: {receipt}"
+    );
+    let moved = seats(&receipt)?;
+    assert_eq!(
+        moved
+            .iter()
+            .map(|(n, _)| U256::from(*n))
+            .collect::<Vec<_>>(),
+        namespaces,
+        "{receipt}"
+    );
+    assert!(
+        moved.iter().all(|(_, state)| state == "confirmed"),
+        "{receipt}"
+    );
+    for namespace in &namespaces {
+        assert_eq!(
+            chain.origins(*namespace).await?,
+            vec![new_operator],
+            "the seat moves to the new address"
+        );
+    }
 
     // ---- 4. What moved: registration, node id, deposit, declared capacity
     // and participation, all onto the new address.
@@ -655,16 +733,18 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
     );
 
     // ---- 7. Re-running submits nothing: the old address holds no
-    // registration to move.
-    let again = run_eth_cli_raw(
+    // registration and no seat to move.
+    let again = run_eth_cli(
         &node,
         &["--new-keystore", &new_keystore_arg, "--accept-terms"],
     )
     .await?;
-    if again.status.success() {
-        let receipt = last_json_line(&again)?;
-        assert_eq!(json_bool(&receipt, "submitted"), Some(false), "{receipt}");
-    }
+    let receipt = last_json_line(&again)?;
+    assert_eq!(json_bool(&receipt, "submitted"), Some(false), "{receipt}");
+    assert!(
+        seats(&receipt)?.is_empty(),
+        "no seat is left to move: {receipt}"
+    );
     assert_eq!(
         chain.projected_deposit(new_operator).await?,
         deposit_before,
@@ -672,6 +752,27 @@ async fn run_eth_rotation() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// The `seats` of a `--key eth` receipt: each namespace and its prune state.
+fn seats(receipt: &serde_json::Value) -> anyhow::Result<Vec<(u64, String)>> {
+    receipt
+        .get("seats")
+        .and_then(serde_json::Value::as_array)
+        .context("the receipt carries the seats it read")?
+        .iter()
+        .map(|seat| {
+            let namespace = seat
+                .get("namespace")
+                .and_then(serde_json::Value::as_u64)
+                .context("a seat names its namespace")?;
+            let state = seat
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .context("a seat carries its state")?;
+            Ok((namespace, state.to_owned()))
+        })
+        .collect()
 }
 
 /// Run `decdn node rotate-key --key eth --yes --json` with `extra` flags.

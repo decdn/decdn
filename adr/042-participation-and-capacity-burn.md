@@ -184,6 +184,7 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 - **Capacity.** `newAddress` holds no capacity in the current epoch. A run in progress gives `newAddress` the moved declaration from the next epoch. A run that has not started gives it from the run's first epoch. An operator with no run gets it when `newAddress` joins. The old address keeps the bytes it credited in the current epoch. It does not participate after the move, so it credits no more. A sweep that arrives after the move therefore credits no bytes for the rest of that epoch. One epoch's burn buys one epoch's capacity clamp in `FeeRouter`, however often the operator moves.
 - **Nonce.** The call increments `registrationNonce[nodeId]`. Every ownership signature made for the NodeId before the move is then invalid, whatever address it names.
 - **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind or reclaim a NodeId, or migrate again.
+- **Origin seats.** `migrate` does not change `OriginAssignment`. A seat stays on the old address until any caller sends `OriginAssignment.pruneInactiveOrigin(namespaceId, from)`. The prune reads `migratedTo` and moves the seat to the registered end of the chain, when that address is not seated ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - **Events.** `Migrated(from, to)`, `NodeIdBound(to, nodeId, boundEpoch)` and `TermsAccepted`.
 
 ### Pause

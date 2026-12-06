@@ -2,9 +2,9 @@
 //! to a new Ethereum address (`appendix-operator-key-rotation.md` § EOA → EOA
 //! migration).
 //!
-//! One transaction. The current address calls `migrate(newAddress,
-//! acceptance)`, and the registry moves the registration, the node id, the
-//! deposit and the declared capacity to `newAddress`. The capacity applies
+//! One `migrate` transaction moves the identity. The current address calls
+//! `migrate(newAddress, acceptance)`, and the registry moves the registration,
+//! the node id, the deposit and the declared capacity to `newAddress`. The capacity applies
 //! from the next epoch: `newAddress` holds none in the epoch of the move. The
 //! old address never participates again, so a share swept for it after the
 //! move credits no vote weight. `acceptance` is the new key's EIP-191
@@ -19,6 +19,17 @@
 //! - A run in progress carries over, but tenure restarts at the current
 //!   epoch, so the governance age-ramp rebuilds from there.
 //! - The old address is marked migrated and can never register again.
+//! - Each origin seat moves at a prune. After the migration the command reads
+//!   every `OriginAssignment` namespace that still seats the old address and
+//!   sends one `pruneInactiveOrigin(namespace, old)` for each. The contract
+//!   moves each seat to the new address. The receipt gives one `state` per
+//!   namespace. The command needs an `OriginAssignment` address
+//!   (`--origin-assignment-address` or `blockchain.origin_assignment_address`).
+//!   Without one it moves no seat and warns on stderr.
+//! - The command finds seats through `getOrigins`, which is empty while a
+//!   namespace is suspended. So the command skips a suspended namespace, and
+//!   its seat stays on the old address until a prune. A re-run after the
+//!   suspension sends one, and any caller can send one at any time.
 //!
 //! The registry accepts only a fresh target: one that never registered, holds
 //! no node id, and did not migrate before. The command checks each of these
@@ -27,7 +38,9 @@
 //! already holds is no bar: it joins the moved deposit, so funding the target
 //! cannot block the move, and the confirmation names it. A re-run after a
 //! landed migration reads the old address as migrated and the new one as
-//! registered, and reports `phase=complete` without sending anything.
+//! registered, and reports `phase=complete`. It sends no `migrate`, but it
+//! moves any origin seat the old address still holds, so a re-run finishes an
+//! interrupted seat move.
 
 use std::io;
 use std::path::Path;
@@ -37,10 +50,14 @@ use alloy::providers::Provider;
 use alloy::signers::Signer;
 use anyhow::Context;
 use decdn_common::cli;
+use decdn_common::config::FileConfig;
 use decdn_incentive::operator_registry::OperatorRegistry;
+use decdn_incentive::origin_assignment::OriginAssignment;
+use decdn_incentive::tx::SendOutcome;
 
 use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
+use crate::commands::seat::{format_namespaces, read_seated};
 use crate::commands::{chain_ctx, terms};
 
 /// Entry point for `decdn node rotate-key --key eth`.
@@ -80,15 +97,31 @@ pub(crate) async fn run(
     let registry = OperatorRegistry::new(registry_addr, &provider);
     let plan = build_plan(&registry, old_operator, new_operator).await?;
     let json = args.chain.common.json;
+    let assignment = resolve_assignment(args.origin_assignment_address.as_deref(), &file)?
+        .map(|at| OriginAssignment::new(at, &provider));
+    let mut seats = SeatMoves {
+        assignment: assignment.as_ref().map(|a| *a.address()),
+        ..SeatMoves::default()
+    };
 
     if args.chain.common.dry_run {
+        if let Some(assignment) = &assignment {
+            seats.seats = Some(read_seats(assignment, old_operator).await?);
+        }
         let mut out = io::stdout().lock();
-        return write_plan(&mut out, &plan, json, None, true)
+        let written = write_plan(&mut out, &plan, &seats, json, None, true)
             .context("failed to write dry-run output");
+        drop(out);
+        write_seat_warning(&mut io::stderr().lock(), &seats);
+        return written;
     }
 
     if plan.phase == Phase::Migrate {
-        confirm_or_bail(|w| write_disclosure(w, &plan), "migration", args.yes)?;
+        confirm_or_bail(
+            |w| write_disclosure(w, &plan, seats.assignment),
+            "migration",
+            args.yes,
+        )?;
     }
 
     // Caller-owned slot (#1355): a hash whose receipt was lost must still be
@@ -98,11 +131,47 @@ pub(crate) async fn run(
         Phase::Migrate => migrate(&registry, &plan, &new_signer, args.accept_terms, &mut tx).await,
         Phase::Complete => Ok(()),
     };
+    let result = match (result, &assignment) {
+        (Ok(()), Some(assignment)) => move_seats(assignment, old_operator, &mut seats).await,
+        (result, _) => result,
+    };
 
     let mut out = io::stdout().lock();
-    let written = write_plan(&mut out, &plan, json, tx, false);
+    let written = write_plan(&mut out, &plan, &seats, json, tx, false);
     drop(out);
-    settle_receipt(result, written, &mut io::stderr().lock())
+    let mut stderr = io::stderr().lock();
+    write_seat_warning(&mut stderr, &seats);
+    settle_receipt(result, written, &mut stderr)
+}
+
+/// The `OriginAssignment` address: `--origin-assignment-address` (or its env
+/// var), else `blockchain.origin_assignment_address`. An empty value counts as
+/// unset, as it does for the node.
+fn resolve_assignment(flag: Option<&str>, file: &FileConfig) -> anyhow::Result<Option<Address>> {
+    flag.or_else(|| {
+        file.blockchain
+            .as_ref()
+            .and_then(|b| b.origin_assignment_address.as_deref())
+    })
+    .filter(|raw| !raw.is_empty())
+    .map(|raw| chain_ctx::parse_nonzero_address(raw, "origin_assignment_address"))
+    .transpose()
+}
+
+/// Tell the operator, on stderr, that the command moved no origin seat
+/// because no `OriginAssignment` address is set. A seat left on the old
+/// address does not count for routing, so an origin node loses its seats in
+/// silence otherwise. Best effort: stderr is the last place left to report to.
+pub(crate) fn write_seat_warning(w: &mut dyn io::Write, seats: &SeatMoves) {
+    if seats.assignment.is_none() {
+        let _ = writeln!(
+            w,
+            "warning: no OriginAssignment address is set, so this command did not read or move \
+             the old address's origin seats. If this node is an origin, its namespaces lose it \
+             until the seats move: re-run with --origin-assignment-address <ADDR> or set \
+             blockchain.origin_assignment_address."
+        );
+    }
 }
 
 /// Combine the operation result with the receipt write. A failed operation
@@ -173,6 +242,217 @@ pub(crate) struct Plan {
     /// The declared capacity that moves (Mbps).
     pub(crate) declared_mbps: u64,
 }
+
+/// What happened to one origin seat of the old address.
+///
+/// The seat move is one `pruneInactiveOrigin` per namespace, so a run that
+/// stops part-way leaves some seats moved and some not. The receipt says which,
+/// and keeps the two uncertain shapes apart from a clean failure, because a
+/// prune that may still land must not be sent again blindly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PruneOutcome {
+    /// The prune confirmed. The namespace seats the new address.
+    Confirmed(B256),
+    /// The prune was broadcast, but its receipt could not be read. It may
+    /// still confirm.
+    InFlight(B256),
+    /// The prune mined and reverted. The seat did not move.
+    Reverted(B256),
+    /// The send failed in a way that may have broadcast it, and no hash was
+    /// captured. The outcome is unknown.
+    MaybeBroadcast,
+    /// The node rejected the prune. Nothing was broadcast.
+    Failed,
+    /// The prune failed because the namespace no longer seats the old
+    /// address: another caller pruned it, or the publisher removed it, after
+    /// the seat read.
+    Gone,
+    /// The command did not send this prune: a dry run, or an earlier prune
+    /// stopped the loop.
+    NotAttempted,
+}
+
+impl PruneOutcome {
+    /// Derive the outcome from the `send_for_receipt` result and the
+    /// [`SendOutcome`] it recorded.
+    const fn from_send(
+        sent: &anyhow::Result<alloy::rpc::types::TransactionReceipt>,
+        recorded: SendOutcome,
+    ) -> Self {
+        match sent {
+            Ok(receipt) => Self::Confirmed(receipt.transaction_hash),
+            Err(_) => match recorded {
+                SendOutcome::InFlight(h) => Self::InFlight(h),
+                SendOutcome::Reverted(h) => Self::Reverted(h),
+                SendOutcome::MaybeBroadcast => Self::MaybeBroadcast,
+                SendOutcome::Rejected | SendOutcome::Confirmed(_) | SendOutcome::NotSent => {
+                    Self::Failed
+                }
+            },
+        }
+    }
+
+    /// The transaction hash, for any outcome that captured one.
+    pub(crate) const fn tx(self) -> Option<B256> {
+        match self {
+            Self::Confirmed(h) | Self::InFlight(h) | Self::Reverted(h) => Some(h),
+            Self::MaybeBroadcast | Self::Failed | Self::Gone | Self::NotAttempted => None,
+        }
+    }
+
+    /// Whether the prune may have taken effect on-chain.
+    const fn may_have_landed(self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed(_) | Self::InFlight(_) | Self::MaybeBroadcast
+        )
+    }
+
+    /// Whether the prune failed with no effect, so a fresh seat read can say
+    /// whether the seat is still there.
+    const fn is_clean_failure(self) -> bool {
+        matches!(self, Self::Failed | Self::Reverted(_))
+    }
+
+    /// The `state` token in the receipt.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Confirmed(_) => "confirmed",
+            Self::InFlight(_) => "in_flight",
+            Self::Reverted(_) => "reverted",
+            Self::MaybeBroadcast => "maybe_broadcast",
+            Self::Failed => "failed",
+            Self::Gone => "gone",
+            Self::NotAttempted => "not_attempted",
+        }
+    }
+}
+
+/// The origin seats that follow the migration: the namespaces whose
+/// `OriginAssignment` set seats the old address, and what happened to the
+/// prune that moves each seat to the new address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeatMoves {
+    /// The `OriginAssignment` contract, or `None` when neither
+    /// `--origin-assignment-address` nor `blockchain.origin_assignment_address`
+    /// names one. Then no seat is read or moved.
+    pub(crate) assignment: Option<Address>,
+    /// Each namespace that seats the old address, ascending, with the outcome
+    /// of its prune. `None` while the seats are unread: there is no contract,
+    /// the migration failed, or the seat read failed.
+    pub(crate) seats: Option<Vec<(u64, PruneOutcome)>>,
+}
+
+impl SeatMoves {
+    /// Whether any prune may have taken effect on-chain.
+    fn any_landed(&self) -> bool {
+        self.seats
+            .iter()
+            .flatten()
+            .any(|(_, outcome)| outcome.may_have_landed())
+    }
+}
+
+/// Read the namespaces that seat `old_operator`, each not yet attempted.
+async fn read_seats<P: Provider + Clone>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    old_operator: Address,
+) -> anyhow::Result<Vec<(u64, PruneOutcome)>> {
+    Ok(read_seated(assignment, old_operator)
+        .await?
+        .into_iter()
+        .map(|namespace| (namespace, PruneOutcome::NotAttempted))
+        .collect())
+}
+
+/// Move every origin seat of `old_operator` to the address it migrated to.
+/// The contract does the move: a prune of a migrated operator seats the
+/// registered end of its `migratedTo` chain.
+async fn move_seats<P: Provider + Clone>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    old_operator: Address,
+    seats: &mut SeatMoves,
+) -> anyhow::Result<()> {
+    let read = read_seats(assignment, old_operator).await.context(
+        "the registration moved, but the origin seats could not be read; re-run this command \
+         to move them",
+    )?;
+    prune_each(assignment, old_operator, seats.seats.insert(read)).await
+}
+
+/// Send one prune per seat, in order. A prune that fails with no effect
+/// re-reads the namespace: when the old address is no longer seated there,
+/// another caller moved or removed the seat, so the seat is `Gone` and the
+/// loop goes on. Any other failure stops the loop. The seats after it stay
+/// `NotAttempted`, and a re-run reads the seats again and moves the rest.
+pub(crate) async fn prune_each<P: Provider + Clone>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    old_operator: Address,
+    seats: &mut [(u64, PruneOutcome)],
+) -> anyhow::Result<()> {
+    for (namespace, outcome) in seats.iter_mut() {
+        let namespace = *namespace;
+        let mut recorded = SendOutcome::NotSent;
+        let sent = decdn_incentive::tx::send_for_receipt(
+            assignment.pruneInactiveOrigin(U256::from(namespace), old_operator),
+            "pruneInactiveOrigin",
+            Some(PRUNE_HINT),
+            &mut recorded,
+        )
+        .await;
+        *outcome = PruneOutcome::from_send(&sent, recorded);
+        let Err(err) = sent else { continue };
+        if outcome.is_clean_failure()
+            && matches!(
+                still_seated(assignment, namespace, old_operator).await,
+                Ok(false)
+            )
+        {
+            *outcome = PruneOutcome::Gone;
+            continue;
+        }
+        let state = outcome.label();
+        return Err(err).with_context(|| {
+            if outcome.may_have_landed() {
+                format!(
+                    "the registration moved, and the seat move in namespace {namespace} may \
+                     still land (state={state}); check its transaction before you re-run this \
+                     command"
+                )
+            } else {
+                format!(
+                    "the registration moved, but the origin seat in namespace {namespace} did \
+                     not (state={state}); re-run this command to re-read the seats and move the \
+                     rest"
+                )
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Whether `namespace` still seats `operator`. A suspended namespace hides its
+/// seats from `getOrigins`, so it counts as still seated: the read cannot say
+/// otherwise.
+async fn still_seated<P: Provider + Clone>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    namespace: u64,
+    operator: Address,
+) -> anyhow::Result<bool> {
+    let namespace = U256::from(namespace);
+    if assignment.isSuspended(namespace).call().await? {
+        return Ok(true);
+    }
+    Ok(assignment
+        .getOrigins(namespace)
+        .call()
+        .await?
+        .contains(&operator))
+}
+
+/// The diagnostic both failure arms of a prune carry.
+const PRUNE_HINT: &str = "the old address must be unregistered and seated in the namespace, \
+     and the registry must record where it migrated";
 
 /// What the registry holds for the migration target. `migrate` reverts
 /// `MigrationTargetUsed` unless every field is empty. A deposit the target
@@ -410,10 +690,14 @@ fn ensure_distinct_operator(old_operator: Address, new_operator: Address) -> any
 }
 
 /// The consequence disclosure, pure so its wording is pinned by a test.
-pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()> {
+pub(crate) fn write_disclosure(
+    w: &mut dyn io::Write,
+    p: &Plan,
+    assignment: Option<Address>,
+) -> io::Result<()> {
     writeln!(
         w,
-        "About to migrate node {:#x} from {:#x} to {:#x} in one transaction.",
+        "About to migrate node {:#x} from {:#x} to {:#x} in one `migrate` transaction.",
         p.node_id, p.old_operator, p.new_operator,
     )?;
     writeln!(
@@ -440,6 +724,19 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
          from there. {:#x} can never register again.",
         p.old_operator,
     )?;
+    match assignment {
+        Some(at) => writeln!(
+            w,
+            "Then each namespace that seats the old address as an origin moves the seat to the \
+             new address: one `pruneInactiveOrigin` each, through OriginAssignment {at:#x}."
+        )?,
+        None => writeln!(
+            w,
+            "No OriginAssignment address is set, so no origin seat moves. If this node is an \
+             origin, its namespaces lose it until the seats move: pass \
+             --origin-assignment-address <ADDR> or set blockchain.origin_assignment_address."
+        )?,
+    }
     writeln!(
         w,
         "Before restarting the node, point its Ethereum keystore (`identity.eth_keystore`) at \
@@ -458,11 +755,14 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
 pub(crate) fn write_plan(
     w: &mut impl io::Write,
     p: &Plan,
+    seats: &SeatMoves,
     json: bool,
     tx: Option<B256>,
     dry_run: bool,
 ) -> io::Result<()> {
-    let submitted = tx.is_some();
+    // Any transaction this run sent that may have taken effect: the `migrate`,
+    // or a prune on a re-run that only moves seats.
+    let submitted = tx.is_some() || seats.any_landed();
     let phase = p.phase.label();
     if json {
         let value = serde_json::json!({
@@ -477,6 +777,18 @@ pub(crate) fn write_plan(
             "deposit_base": p.deposit.to_string(),
             "declared_mbps": p.declared_mbps,
             "migrate_tx": tx_hex(tx),
+            "origin_assignment": seats.assignment.map(|a| format!("{a:#x}")),
+            "seats": seats.seats.as_ref().map(|list| {
+                list.iter()
+                    .map(|(namespace, outcome)| {
+                        serde_json::json!({
+                            "namespace": namespace,
+                            "state": outcome.label(),
+                            "tx": outcome.tx().map(|h| format!("{h:#x}")),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }),
         });
         return writeln!(w, "{value}");
     }
@@ -491,6 +803,27 @@ pub(crate) fn write_plan(
     match tx {
         Some(h) => writeln!(w, "migrate_tx={h:#x}")?,
         None => writeln!(w, "migrate_tx=skipped")?,
+    }
+    match seats.assignment {
+        Some(a) => writeln!(w, "origin_assignment={a:#x}")?,
+        None => writeln!(w, "origin_assignment=none")?,
+    }
+    match &seats.seats {
+        None => writeln!(w, "seat_namespaces=unread")?,
+        Some(list) => {
+            let namespaces: Vec<u64> = list.iter().map(|(namespace, _)| *namespace).collect();
+            writeln!(w, "seat_namespaces={}", format_namespaces(&namespaces))?;
+            for (namespace, outcome) in list {
+                match outcome.tx() {
+                    Some(h) => writeln!(
+                        w,
+                        "  namespace={namespace} state={} tx={h:#x}",
+                        outcome.label()
+                    )?,
+                    None => writeln!(w, "  namespace={namespace} state={}", outcome.label())?,
+                }
+            }
+        }
     }
     writeln!(w, "submitted={submitted} dry_run={dry_run}")
 }
