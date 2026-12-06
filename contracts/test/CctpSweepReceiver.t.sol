@@ -59,6 +59,8 @@ contract CctpSweepReceiverTest is Test {
             admin: admin
         });
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
+        vm.prank(admin);
+        router.setKnownPool(address(receiver), SRC, pool, true);
     }
 
     function _share(address op, uint256 servedBytes, uint256 amount)
@@ -150,6 +152,25 @@ contract CctpSweepReceiverTest is Test {
         assertEq(dstUsdc.balanceOf(address(router)), 0, "router keeps nothing");
         assertEq(dstUsdc.balanceOf(address(receiver)), 0, "receiver keeps nothing");
         assertEq(router.bytesPerEpoch(operator, _epoch()), 1234, "credit");
+    }
+
+    /// A burn from a sender that governance has not listed as a pool lands
+    /// and pays the fee recipient, but earns no weight.
+    function test_receiveSweep_unknownSenderCreditsNothing() public {
+        address forger = address(0xBAD);
+        srcUsdc.mint(forger, 1000e6);
+        vm.startPrank(forger);
+        srcUsdc.approve(address(srcMessenger), 1000e6);
+        bytes32 to = CctpMessage.toBytes32(address(receiver));
+        srcMessenger.depositForBurnWithHook(
+            1000e6, DST, to, address(srcUsdc), to, 0, 2000, abi.encode(_share(operator, 1234, 1000e6))
+        );
+        vm.stopPrank();
+
+        receiver.receiveSweep(srcMessenger.lastMessage(), hex"01");
+        assertEq(dstUsdc.balanceOf(feeRecipient), 1000e6, "fee recipient still paid");
+        assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "no credit");
+        assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
     }
 
     function test_receiveSweep_emitsSweepReceived() public {

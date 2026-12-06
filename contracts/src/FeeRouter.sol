@@ -16,9 +16,9 @@ import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 /// @title FeeRouter
 /// @notice Governance-chain receiver of payment-chain sweeps and the canonical
 ///         served-bytes accountant (ADR 016 § Contract: FeeRouter, ADR 036).
-///         `deposit` is permissionless and knows no bridge: a bridge adapter
-///         receives a sweep and deposits the USDC that arrived (ADR 016 §
-///         Bridge adapters).
+///         A bridge adapter receives a sweep and calls `depositSweep` with the
+///         USDC that arrived; the sweep earns weight only from a known pool
+///         (ADR 016 § Bridge adapters). `deposit` credits only its caller.
 /// @dev    Each deposit pays the whole amount to the fee recipient in the same
 ///         call; the router holds no USDC. The deposit credits vote weight
 ///         only while the operator participates, priced on the USDC paid and
@@ -81,6 +81,10 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     mapping(address operator => mapping(uint64 epoch => uint256)) internal _bytesPerEpoch;
     mapping(uint64 epoch => uint256) internal _totalBytesPerEpoch;
 
+    /// @dev The pools whose sweeps earn weight, per receiving adapter and
+    ///      CCTP source domain. Set by `setKnownPool`.
+    mapping(address adapter => mapping(uint32 sourceDomain => mapping(address pool => bool))) internal _knownPools;
+
     /// @dev Checkpointed `windowEpochs` history. `DecdnGovernor` reads it at a
     ///      proposal's snapshot, so a setter change never shifts an in-flight
     ///      vote.
@@ -106,6 +110,9 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
     /// @notice The trailing-window length changed.
     event WindowEpochsUpdated(uint64 oldValue, uint64 newValue);
+    /// @notice A pool was added to (`known`) or removed from the known pools
+    ///         of `adapter` on `sourceDomain`.
+    event KnownPoolSet(address indexed adapter, uint32 indexed sourceDomain, address indexed pool, bool known);
 
     // -----------------------------------------------------------------
     // Errors
@@ -180,25 +187,24 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // -----------------------------------------------------------------
 
     /// @inheritdoc IFeeRouter
-    function deposit(address operator, uint256 servedBytes, uint256 amount)
+    function deposit(uint256 servedBytes, uint256 amount) external override nonReentrant whenNotPaused {
+        _deposit(msg.sender, servedBytes, amount, true);
+    }
+
+    /// @inheritdoc IFeeRouter
+    function depositSweep(uint32 sourceDomain, address pool, address operator, uint256 servedBytes, uint256 amount)
         external
         override
         nonReentrant
         whenNotPaused
     {
         if (operator == address(0)) revert ZeroAddress();
-        if (amount == 0) revert ZeroAmount();
+        _deposit(operator, servedBytes, amount, _knownPools[msg.sender][sourceDomain][pool]);
+    }
 
-        // forge-lint: disable-next-line(block-timestamp)
-        uint64 epoch = uint64(block.timestamp / epochLength);
-        uint256 credit = 0;
-        if (operatorRegistry.isParticipating(operator, epoch)) {
-            credit = _credit(operator, epoch, servedBytes, amount);
-        }
-
-        usdc.safeTransferFrom(msg.sender, feeRecipient, amount);
-
-        emit Deposited(msg.sender, operator, amount, servedBytes, credit, epoch);
+    /// @inheritdoc IFeeRouter
+    function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view override returns (bool) {
+        return _knownPools[adapter][sourceDomain][pool];
     }
 
     // -----------------------------------------------------------------
@@ -262,6 +268,19 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
         emit FeeRecipientUpdated(old, newAddr);
     }
 
+    /// @notice Add `pool` on CCTP domain `sourceDomain` to the known pools of
+    ///         `adapter` (`known`), or remove it. A sweep from a known pool
+    ///         earns weight; any other sweep pays the fee recipient and earns
+    ///         none (ADR 016 § Bridge adapters).
+    function setKnownPool(address adapter, uint32 sourceDomain, address pool, bool known)
+        external
+        onlyRole(GOVERNANCE_ROLE)
+    {
+        if (adapter == address(0) || pool == address(0)) revert ZeroAddress();
+        _knownPools[adapter][sourceDomain][pool] = known;
+        emit KnownPoolSet(adapter, sourceDomain, pool, known);
+    }
+
     /// @notice Set the weight-credit price (bounded [1, 1000]).
     function setDeliveryFloor(uint256 newFloor) external onlyRole(GOVERNANCE_ROLE) {
         _enforceFloorBounds(newFloor);
@@ -283,7 +302,8 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // Pause control
     // -----------------------------------------------------------------
 
-    /// @notice Block `deposit`. Bridge messages stay valid until unpause.
+    /// @notice Block both deposit paths. Bridge messages stay valid until
+    ///         unpause.
     function pause() external onlyRole(PAUSER_ROLE) {
         _requirePauseWindowOpen();
         _pause();
@@ -297,6 +317,25 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
     // -----------------------------------------------------------------
     // Internal
     // -----------------------------------------------------------------
+
+    /// @dev Pay `amount` from the caller to the fee recipient and, if
+    ///      `eligible` and `operator` participates in the arrival epoch,
+    ///      credit it. `deposit` is always eligible, because it credits only
+    ///      its caller; `depositSweep` is eligible only from a known pool.
+    function _deposit(address operator, uint256 servedBytes, uint256 amount, bool eligible) internal {
+        if (amount == 0) revert ZeroAmount();
+
+        // forge-lint: disable-next-line(block-timestamp)
+        uint64 epoch = uint64(block.timestamp / epochLength);
+        uint256 credit = 0;
+        if (eligible && operatorRegistry.isParticipating(operator, epoch)) {
+            credit = _credit(operator, epoch, servedBytes, amount);
+        }
+
+        usdc.safeTransferFrom(msg.sender, feeRecipient, amount);
+
+        emit Deposited(msg.sender, operator, amount, servedBytes, credit, epoch);
+    }
 
     /// @dev The USDC-backed credit, clamped to `d(operator, epoch) ×
     ///      epochLength × 125 000` bytes, written to the operator and network

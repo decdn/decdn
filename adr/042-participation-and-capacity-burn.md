@@ -156,7 +156,7 @@ An origin registers its NodeId with `registerNode` and the Ed25519 ownership pro
 Participation gates two things:
 
 - **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`, so one NodeId per operator is in the set ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)).
-- **Vote credit.** `FeeRouter.deposit` credits served bytes only while `isParticipating(operator, arrivalEpoch)` is true. It clamps the credit to `declaredMbpsAtEpoch(operator, epoch) × epochLength × 125 000` bytes. `DecdnGovernor` ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+- **Vote credit.** `FeeRouter` credits served bytes only while `isParticipating(operator, arrivalEpoch)` is true. It clamps the credit to `declaredMbpsAtEpoch(operator, epoch) × epochLength × 125 000` bytes. `DecdnGovernor` ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 Participation does not gate these:
 

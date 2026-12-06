@@ -1003,8 +1003,18 @@ Each `redeemMany` pays the operator share on the payment chain at once. The
 pool keeps the protocol share as `pending(operator)` until a sweep sends it
 over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
 `FeeRouter`, which pays it to the fee recipient in the same call. The sweep
-carries the operator's vote weight. The
-daemon does not sweep: run it by hand, about once per epoch.
+carries the operator's vote weight, if governance lists the `PaymentPool`
+deployment (the contract, not a pool that `openPool` creates in it) as a known
+pool in `FeeRouter`. A sweep from any other deployment pays the fee recipient
+and earns no weight. `decdn node receive-sweeps` reports the credit of each
+received sweep and warns when the deployment is not a known pool. To check a
+deployment by hand, with `$DOMAIN` the payment chain's CCTP domain:
+
+```bash
+cast call $FEE_ROUTER "isKnownPool(address,uint32,address)(bool)" $RECEIVER $DOMAIN $POOL --rpc-url $GOVERNANCE_RPC
+```
+
+The daemon does not sweep: run it by hand, about once per epoch.
 
 One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
 transfer on the payment chain and one receive on the governance chain, whose
@@ -1098,12 +1108,13 @@ Each week of outage removes about 1/`windowEpochs` of the new weight. Before
 a vote that must pass, or once the outage reaches 4 to 6 weeks, operators
 that need weight deposit USDC directly into `FeeRouter` on the governance
 chain. `$USDC` is the governance chain's USDC, `$FEE_ROUTER` the `FeeRouter`,
-`$OPERATOR` the operator address the weight is for, `$AMOUNT` the deposit in
-micro-USDC and `$BYTES` the served bytes it credits:
+`$AMOUNT` the deposit in micro-USDC and `$BYTES` the served bytes it credits.
+The deposit credits only its sender, so send it from the operator address the
+weight is for:
 
 ```bash
 cast send $USDC "approve(address,uint256)" $FEE_ROUTER $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
-cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
+cast send $FEE_ROUTER "deposit(uint256,uint256)" $BYTES $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
 ```
 
 - Size `$BYTES` to about one normal epoch of the operator's traffic.
@@ -1115,6 +1126,8 @@ cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUN
   operator's weight from the other operators' bytes, so one depositor alone
   gets no weight.
 - The credit counts after its arrival epoch fully elapses.
+- Check the `credit` field of the `Deposited` log in the receipt. A deposit
+  sent from another address pays the fee recipient and credits 0.
 
 **Recover:**
 

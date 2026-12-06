@@ -35,8 +35,16 @@ contract MockFeeRouter is IFeeRouter {
         _totalBytes[epoch] = amount;
     }
 
-    function deposit(address, uint256, uint256) external pure override {
+    function deposit(uint256, uint256) external pure override {
         revert("MockFeeRouter: not implemented");
+    }
+
+    function depositSweep(uint32, address, address, uint256, uint256) external pure override {
+        revert("MockFeeRouter: not implemented");
+    }
+
+    function isKnownPool(address, uint32, address) external pure override returns (bool) {
+        return false;
     }
 
     function operatorRegistry() external pure override returns (IOperatorRegistry) {

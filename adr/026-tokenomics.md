@@ -66,7 +66,7 @@ The deposit and its burn are TOKEN's one protocol use. [ADR 042](042-participati
 Each redemption splits in two steps. The split runs on two chains ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 
 1. **Operator share, payment chain.** `PaymentPool.redeemMany` pays `operatorBps` of the paid amount to the operator in the same transaction. The reference deployment sets `operatorBps` to 9000 (90%). `operatorBps` is an immutable of each pool, so governance cannot lower it.
-2. **Service fee, governance chain.** The rest of the redemption (10%) accrues in the pool. A permissionless `sweep` sends it over CCTP to `CctpSweepReceiver`, together with the operator's served bytes. The receiver calls `FeeRouter.deposit`, which pays the whole amount to the fee recipient in the same call. `FeeRouter` holds no USDC.
+2. **Service fee, governance chain.** The rest of the redemption (10%) accrues in the pool. A permissionless `sweep` sends it over CCTP to `CctpSweepReceiver`, together with the operator's served bytes. The receiver calls `FeeRouter.depositSweep`, which pays the whole amount to the fee recipient in the same call. `FeeRouter` holds no USDC.
 
 **The payment path is immutable.** `PaymentPool.sweepRecipient → CctpSweepReceiver.feeRouter → FeeRouter → OperatorRegistry`. Each pointer is an immutable, and the deploy checks the governance-chain part ([ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)).
 

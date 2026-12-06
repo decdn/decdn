@@ -8,27 +8,42 @@ import { IOperatorRegistry } from "./IOperatorRegistry.sol";
 ///         payment-chain sweeps (ADR 016 § Contract: FeeRouter, ADR 026 §
 ///         Fee split) and the canonical served-bytes accountant that
 ///         `DecdnGovernor` reads for voting weight (ADR 036).
-/// @dev    `deposit` is the one bytes path. It knows no bridge: a bridge
-///         adapter (`CctpSweepReceiver` for CCTP V2) receives a sweep and
-///         calls it with the USDC that arrived (ADR 016 § Bridge adapters).
-///         The weight credit is priced on USDC paid to the fee recipient, so
-///         the caller needs no authorization.
+/// @dev    Two deposit paths write the bytes counters. `depositSweep` is the
+///         bridge path: a bridge adapter (`CctpSweepReceiver` for CCTP V2)
+///         receives a sweep and deposits the USDC that arrived, and the credit
+///         needs the adapter, source domain and pool to be a known pool
+///         (ADR 016 § Bridge adapters). `deposit` is the direct path and
+///         credits only its caller. So no party credits bytes to an operator
+///         other than itself, except through a known pool.
 interface IFeeRouter {
     // ─── Deposit entrypoint ───────────────────────────────────────────
 
     /// @notice Move `amount` USDC from the caller to the fee recipient and,
-    ///         while `operator` participates, credit up to `servedBytes` to it
-    ///         in the arrival epoch. Permissionless.
-    function deposit(address operator, uint256 servedBytes, uint256 amount) external;
+    ///         while the caller participates, credit up to `servedBytes` to
+    ///         the caller in the arrival epoch.
+    function deposit(uint256 servedBytes, uint256 amount) external;
+
+    /// @notice Move `amount` USDC from the caller (normally a bridge adapter;
+    ///         any caller may call it) to the
+    ///         fee recipient and, while `operator` participates, credit up to
+    ///         `servedBytes` to it in the arrival epoch. The credit is 0 unless
+    ///         `isKnownPool(msg.sender, sourceDomain, pool)`; the USDC is paid
+    ///         in every case.
+    function depositSweep(uint32 sourceDomain, address pool, address operator, uint256 servedBytes, uint256 amount)
+        external;
+
+    /// @notice True if a sweep that `adapter` receives from `pool` on CCTP
+    ///         domain `sourceDomain` earns weight credit. Set by governance.
+    function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view returns (bool);
 
     // ─── Per-epoch byte accounting (ADR 036) ──────────────────────────
 
-    /// @notice Per-operator credited bytes in `epoch`. Written by `deposit`.
+    /// @notice Per-operator credited bytes in `epoch`. Written by both deposit paths.
     ///         The governance vote-weight source per ADR 036.
     function bytesPerEpoch(address operator, uint64 epoch) external view returns (uint256);
 
-    /// @notice Network-wide credited bytes in `epoch`. Written by `deposit`
-    ///         alongside the per-operator counter. Used by `DecdnGovernor` for
+    /// @notice Network-wide credited bytes in `epoch`. Written by both deposit
+    ///         paths alongside the per-operator counter. Used by `DecdnGovernor` for
     ///         the per-operator vote cap and the quorum and threshold
     ///         denominators per ADR 036.
     function totalBytesPerEpoch(uint64 epoch) external view returns (uint256);
@@ -55,7 +70,7 @@ interface IFeeRouter {
     ///         `declaredMbpsAtEpoch` and `bytesPerEpoch` index the same epochs.
     function epochLength() external view returns (uint64);
 
-    /// @notice The registry `deposit` reads for participation and the clamp.
+    /// @notice The registry each deposit reads for participation and the clamp.
     ///         Immutable.
     function operatorRegistry() external view returns (IOperatorRegistry);
 

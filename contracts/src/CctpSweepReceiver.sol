@@ -15,7 +15,9 @@ import { PaymentPoolBase, SWEEP_BATCH_LIMIT } from "./PaymentPoolBase.sol";
 /// @notice The CCTP V2 bridge adapter (ADR 016 § Bridge adapters). Receives one
 ///         sweep from a payment-chain `PaymentPool` and deposits the USDC that
 ///         arrived into `FeeRouter`, one deposit per operator in the hook
-///         data's `SweepShare[]`.
+///         data's `SweepShare[]`. Each deposit names the burn's source domain
+///         and sender, and earns weight only if `FeeRouter` lists that pool as
+///         known for this receiver.
 /// @dev    Stateless, no roles, no setters. Each sweep names this contract as
 ///         `mintRecipient` and `destinationCaller`, so only this contract can
 ///         receive it, and anyone can make it do so. Message layout follows
@@ -160,7 +162,7 @@ contract CctpSweepReceiver is ReentrancyGuard {
             emit SweepReceived(sourceDomain, pool, s.operator, share);
             // Each deposit is one operator's credit: a batch is a loop of them.
             // slither-disable-next-line calls-loop
-            feeRouter.deposit(s.operator, s.servedBytes, share);
+            feeRouter.depositSweep(sourceDomain, pool, s.operator, s.servedBytes, share);
         }
     }
 

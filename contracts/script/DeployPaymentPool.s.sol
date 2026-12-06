@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import { Script } from "forge-std/Script.sol";
+import { Script, console2 } from "forge-std/Script.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import { PaymentPool } from "../src/PaymentPool.sol";
@@ -12,6 +12,12 @@ import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 ///         `deployments/<chainId>-payment.json`. The pool has no admin and no
 ///         roles, so there is no handoff: every parameter below is fixed for the
 ///         contract's life.
+///
+///         The pool's sweeps earn vote weight only after governance lists it on
+///         the governance chain with `FeeRouter.setKnownPool(SWEEP_RECIPIENT,
+///         <this chain's CCTP domain>, pool, true)`, an ordinary proposal
+///         (ADR 016 § Bridge adapters). Until then its sweeps pay the fee
+///         recipient and credit no weight.
 ///
 ///         Required env vars:
 ///           - `USDC_ADDRESS`          — native USDC on this chain
@@ -66,6 +72,13 @@ contract DeployPaymentPool is Script {
         vm.stopBroadcast();
 
         _writeManifest(cfg, pool, deployer);
+        // The operator must act on this output: an unlisted pool earns no weight.
+        // solhint-disable no-console
+        console2.log("PaymentPool:", address(pool));
+        console2.log("Next: list it on the governance chain, or its sweeps earn no vote weight:");
+        console2.log("  FeeRouter.setKnownPool(receiver, <this chain's CCTP domain>, pool, true)");
+        console2.log("  receiver:", cfg.sweepRecipient);
+        // solhint-enable no-console
     }
 
     /// @notice Construct the pool from `cfg`. The constructor rejects zero

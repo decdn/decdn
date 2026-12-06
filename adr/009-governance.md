@@ -74,7 +74,7 @@ Quorum and proposal threshold are calibrated against `FeeRouter.totalBytesInWind
 
 #### Non-operator holder protection
 
-The operator guarantee is contract-level. Each `PaymentPool` fixes `operatorBps` as an immutable, so governance cannot lower the operator's share of a redemption ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). The payment path from each pool to `FeeRouter` is immutable. Governance chooses only who receives the service fee from then on, through a sensitive proposal. No vote reaches money already paid.
+The operator guarantee is contract-level. Each `PaymentPool` fixes `operatorBps` as an immutable, so governance cannot lower the operator's share of a redemption ([ADR 026 § Fee split](026-tokenomics.md#fee-split)). The payment path from each pool to `FeeRouter` is immutable. Governance chooses only who receives the service fee from then on, through a sensitive proposal. Through an ordinary proposal, it also chooses which `PaymentPool` deployments earn vote credit ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)). No vote reaches money already paid.
 
 #### Investor disposition
 
@@ -94,7 +94,7 @@ A proposal is sensitive when it changes who is paid the service fee or who may a
 - calls `grantRole`, `revokeRole` or `renounceRole` on any target, except for `VETTER_ROLE`;
 - calls `registerRegionalBody(bytes32,address)` or `deregisterRegionalBody(bytes32)` on any target. These grant and revoke a role inside `ContentBlacklist`.
 
-Two kinds of call stay ordinary. A cut to the vote cap can only spread votes, because the cap only decreases. A `VETTER_ROLE` change on the origin vetting policy reaches no further than a new vetting policy would, and compliance needs it fast. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
+Three kinds of call stay ordinary. A cut to the vote cap can only spread votes, because the cap only decreases. A `VETTER_ROLE` change on the origin vetting policy reaches no further than a new vetting policy would, and compliance needs it fast. A `setKnownPool` call changes which `PaymentPool` deployments earn vote credit. It does not change who is paid or who may act: every sweep pays the fee recipient whether or not its deployment is listed. A new payment chain must also be listed without the wait of a sensitive proposal. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
 
 A sensitive proposal passes only when:
 
@@ -141,6 +141,7 @@ All economic parameters across the protocol are governable within hardcoded safe
 | --- | --- | --- |
 | `feeRecipient` | `FeeRouter` | Never zero. Never the Timelock. `setFeeRecipient` is a sensitive proposal |
 | `operatorBps` | each `PaymentPool` | Immutable per pool; 9000 in the reference deployment |
+| Known pools | `FeeRouter` (`setKnownPool`) | An ordinary proposal. Only a sweep from a known pool earns vote weight ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)) |
 
 #### Burn and governance parameters (per [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters))
 

@@ -51,8 +51,8 @@ contract LifecycleUSDC is ERC20 {
 ///         register in epoch 0, so each participates from epoch 1. We then
 ///         walk forward 60 epochs (≈ 420 days, past the default 6-month age
 ///         ramp so `age_ramp == 1`). Across the trailing 13 epochs we call
-///         the permissionless `FeeRouter.deposit` to populate `bytesPerEpoch`
-///         for each operator. With equal bytes and `voteCapBps` at its 1000 bps
+///         each operator's own `FeeRouter.deposit` to populate `bytesPerEpoch`
+///         for it. With equal bytes and `voteCapBps` at its 1000 bps
 ///         launch value, each operator's weight is capped at 1/9 of the others'
 ///         bytes: three operators voting `For` hold 2/9 of the window, which
 ///         clears the 4% ordinary quorum and the 20% sensitive quorum, and
@@ -169,8 +169,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             assertEq(operatorRegistry.participatingSince(ops[i]), 1, "operator does not join next epoch");
         }
 
-        usdc.approve(address(router), type(uint256).max);
-
         // Walk forward `FINAL_EPOCH` epochs in chronological order. Settlement
         // is recorded for the trailing `WINDOW_EPOCHS` epochs so every
         // operator's `bytesInWindow` is non-zero at the eventual proposal
@@ -180,7 +178,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             if (e + WINDOW_EPOCHS > FINAL_EPOCH) {
                 for (uint256 k = 0; k < ops.length; k++) {
                     // 1_000_000 bytes / 1e6 USDC unit per deposit.
-                    router.deposit(ops[k], 1_000_000, 1e6);
+                    _selfDeposit(ops[k], 1_000_000, 1e6);
                 }
             }
         }
@@ -278,8 +276,18 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         desc = string(abi.encodePacked("lifecycle proposal #", vm.toString(_propCounter)));
     }
 
+    /// @dev `op` deposits `amount` USDC from the harness for itself: a direct
+    ///      deposit credits only its caller.
+    function _selfDeposit(address op, uint256 servedBytes, uint256 amount) internal {
+        usdc.transfer(op, amount);
+        vm.startPrank(op);
+        usdc.approve(address(router), amount);
+        router.deposit(servedBytes, amount);
+        vm.stopPrank();
+    }
+
     // =================================================================
-    // FeeRouter (3 setters)
+    // FeeRouter (4 setters)
     // =================================================================
 
     // -----------------------------------------------------------------
@@ -322,8 +330,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertEq(gov.getVotes(moved, gov.clock() - 1), 0, "the window's bytes stay with the old address");
 
         for (uint256 i = 0; i < 3; i++) {
-            router.deposit(moved, 1_000_000, 1e6);
-            router.deposit(voter2, 1_000_000, 1e6);
+            _selfDeposit(moved, 1_000_000, 1e6);
+            _selfDeposit(voter2, 1_000_000, 1e6);
             vm.warp(block.timestamp + EPOCH);
         }
         uint256 movedVotes = gov.getVotes(moved, gov.clock() - 1);
@@ -343,6 +351,14 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setFeeRecipient, (newAddr)));
         assertTrue(gov.isSensitive(id));
         assertEq(router.feeRecipient(), newAddr);
+    }
+
+    function test_lifecycle_FeeRouter_setKnownPool_happy() public {
+        address adapter = address(0xCAFE);
+        address pool = address(0x9001);
+        uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setKnownPool, (adapter, 3, pool, true)));
+        assertFalse(gov.isSensitive(id));
+        assertTrue(router.isKnownPool(adapter, 3, pool));
     }
 
     function test_lifecycle_FeeRouter_setWindowEpochs_happy() public {

@@ -9,8 +9,8 @@
 //! - Four operators register with a deposit and participate from the next
 //!   epoch. The chain then runs 26 epochs forward, past the 6-month tenure
 //!   ramp, so each operator votes at full weight.
-//! - In one epoch, each operator is credited 1 GB in `FeeRouter`, through
-//!   the permissionless `FeeRouter.deposit` a bridge adapter calls. Once
+//! - In one epoch, each operator credits itself 1 GB in `FeeRouter`, through
+//!   a direct `FeeRouter.deposit`, which credits only its caller. Once
 //!   that epoch has elapsed, it is in every proposal's vote window. Each
 //!   operator's weight is its credit capped at 10% of the total weight,
 //!   which the cap sizes from the other three operators' bytes:
@@ -227,7 +227,7 @@ async fn run() -> anyhow::Result<()> {
             "the deposit still pays the credit epoch"
         );
         let deposit = chain
-            .deposit_fee(op, U256::from(CREDIT_BYTES), U256::from(CREDIT_USDC))
+            .deposit_fee(operator, U256::from(CREDIT_BYTES), U256::from(CREDIT_USDC))
             .await?;
         assert_eq!(deposit.credit, U256::from(CREDIT_BYTES));
     }

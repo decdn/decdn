@@ -111,6 +111,9 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             minDeposit_: 0,
             pauser_: emergencyMultisig
         });
+        // Governance lists the pool so its sweeps earn weight.
+        vm.prank(address(d.timelock));
+        d.router.setKnownPool(address(d.sweepReceiver), 0, address(pool), true);
 
         // Fund the pool owner with the USDC it will deposit.
         usdc.transfer(owner, 10_000e6);
@@ -182,6 +185,21 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "first epoch paid");
         _warpToNextEpoch();
         assertFalse(d.operatorRegistry.isParticipating(operator, _epoch()), "lapsed in the second epoch");
+
+        _redeemAndCheckPending();
+        _sweep();
+        _assertFeePaidWithoutCredit();
+    }
+
+    /// @notice A participating operator whose pool governance delists is
+    ///         still paid in the pool, and its fee still reaches the
+    ///         recipient through the real receiver, but it earns no vote bytes.
+    function test_e2e_delistedPoolEarnsNoCredit() public {
+        _join(operator, 10 * SEAT_PER_EPOCH);
+        _warpToNextEpoch();
+        assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "operator participates");
+        vm.prank(address(d.timelock));
+        d.router.setKnownPool(address(d.sweepReceiver), 0, address(pool), false);
 
         _redeemAndCheckPending();
         _sweep();

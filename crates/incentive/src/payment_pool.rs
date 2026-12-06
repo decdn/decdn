@@ -471,19 +471,33 @@ mod sol_types {
     }
 
     alloy::sol! {
+        /// The governance-chain fee router. Mirrors
+        /// `contracts/src/FeeRouter.sol`.
         #[sol(rpc)]
         contract FeeRouter {
-            /// Governance-chain entry for one swept protocol share: pulls
-            /// `amount` USDC from the caller, pays the rebate to an active
-            /// `operator`, sends the rest to the treasury, and credits
-            /// `servedBytes` toward the operator's vote weight.
-            /// Mirrors `contracts/src/FeeRouter.sol`.
-            function deposit(address operator, uint256 servedBytes, uint256 amount) external;
+            /// Direct deposit: pulls `amount` USDC from the caller to the fee
+            /// recipient and credits up to `servedBytes` to the caller's own
+            /// vote weight while it participates.
+            function deposit(uint256 servedBytes, uint256 amount) external;
 
-            /// Share of each deposit rebated to an active operator, in bps.
-            function rebateBps() external view returns (uint256);
+            /// Governance-chain entry for one swept protocol share, normally
+            /// called by a bridge adapter (any caller may call it): pulls `amount` USDC to the fee recipient and
+            /// credits up to `servedBytes` to `operator` only if `pool` on
+            /// `sourceDomain` is a known pool for the calling adapter.
+            function depositSweep(
+                uint32 sourceDomain,
+                address pool,
+                address operator,
+                uint256 servedBytes,
+                uint256 amount
+            ) external;
 
-            /// USDC per MiB that prices a deposit's vote-weight byte credit.
+            /// True if a sweep `adapter` receives from `pool` on
+            /// `sourceDomain` earns vote-weight credit.
+            function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view returns (bool);
+
+            /// USDC base units per MiB that price a deposit's vote-weight
+            /// byte credit.
             function deliveryFloor() external view returns (uint256);
 
             /// One deposit landed. `credit` is the bytes added to the
@@ -504,7 +518,9 @@ mod sol_types {
         contract CctpSweepReceiver {
             /// Receive one attested CCTP sweep batch and deposit the minted
             /// USDC into `FeeRouter`, pro rata, for each operator in the hook
-            /// data. Permissionless. Mirrors `contracts/src/CctpSweepReceiver.sol`.
+            /// data. Permissionless; the deposits earn weight only if the
+            /// burn's sender is a known pool in `FeeRouter`.
+            /// Mirrors `contracts/src/CctpSweepReceiver.sol`.
             function receiveSweep(bytes calldata message, bytes calldata attestation) external;
 
             /// The `FeeRouter` every sweep is deposited into.

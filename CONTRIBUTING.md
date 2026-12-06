@@ -346,7 +346,7 @@ CI (`.github/workflows/ci.yml`) runs Solidity jobs that fail on warnings local `
 
 `script/DeployProtocol.s.sol` deploys the governance-chain suite (including `FeeRouter` and the `CctpSweepReceiver`), hands all governance roles to the `TimelockController`, and writes a `deployments/<chainId>.json` manifest. `script/DeployPaymentPool.s.sol` deploys one `PaymentPool` on a payment chain and writes `deployments/<chainId>-payment.json`. Neither script deploys USDC or CCTP — they wrap existing contracts — so a local deploy first stands up the `MintableUSDC` mock from `test/mocks/` and the testnet-only `LoopbackCctp` from `testnet/`, which plays CCTP V2 on both sides of one chain.
 
-**One-command setup:** from `contracts/`, run [`./dev-deploy.sh`](contracts/dev-deploy.sh). It boots Anvil, deploys the USDC mock, the loopback CCTP, the governance suite, a payment pool and a TOKEN budget for three operator accounts, prints the deployed addresses, and stays in the foreground (Ctrl-C tears it all down). The manual steps below show what it does end to end.
+**One-command setup:** from `contracts/`, run [`./dev-deploy.sh`](contracts/dev-deploy.sh). It boots Anvil, deploys the USDC mock, the loopback CCTP, the governance suite, a payment pool (listed as a known pool, so its sweeps earn vote weight) and a TOKEN budget for three operator accounts, prints the deployed addresses, and stays in the foreground (Ctrl-C tears it all down). The manual steps below show what it does end to end.
 
 Run everything from `contracts/`. The addresses/keys below are Anvil's deterministic defaults (accounts #0–#2); never use them anywhere but a local chain.
 
@@ -406,7 +406,21 @@ forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
   --broadcast
 
-# 6. Read back the deployed addresses.
+# 6. List the pool as a known pool, so its sweeps earn vote weight. The
+#    Timelock holds GOVERNANCE_ROLE; on anvil, act as it. The `0` is the
+#    loopback CCTP's domain from step 3. On a real chain the Timelock's
+#    proposer schedules this call as an ordinary proposal.
+TIMELOCK=$(jq -r .contracts.TimelockController deployments/31337.json)
+cast rpc anvil_impersonateAccount "$TIMELOCK" --rpc-url http://127.0.0.1:8545
+cast rpc anvil_setBalance "$TIMELOCK" 0xDE0B6B3A7640000 --rpc-url http://127.0.0.1:8545
+cast send "$(jq -r .contracts.FeeRouter deployments/31337.json)" \
+  "setKnownPool(address,uint32,address,bool)" \
+  "$(jq -r .contracts.CctpSweepReceiver deployments/31337.json)" 0 \
+  "$(jq -r .contracts.PaymentPool deployments/31337-payment.json)" true \
+  --from "$TIMELOCK" --unlocked --rpc-url http://127.0.0.1:8545
+cast rpc anvil_stopImpersonatingAccount "$TIMELOCK" --rpc-url http://127.0.0.1:8545
+
+# 7. Read back the deployed addresses.
 jq . deployments/31337.json deployments/31337-payment.json
 ```
 

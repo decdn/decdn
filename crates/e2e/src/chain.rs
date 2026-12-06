@@ -1081,18 +1081,19 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "setDeliveryFloor")
     }
 
-    /// Deposit `amount` USDC into `FeeRouter` for `operator` with
-    /// `served_bytes`, as a bridge adapter does on a received sweep:
-    /// `FeeRouter.deposit` is permissionless. The admin mints and approves
-    /// the USDC. Returns the deposit's `Deposited` event.
+    /// `operator` deposits `amount` USDC into `FeeRouter` for itself with
+    /// `served_bytes`: a direct deposit credits only its caller. The admin
+    /// mints the USDC to the operator, which approves and deposits it.
+    /// Returns the deposit's `Deposited` event.
     pub async fn deposit_fee(
         &self,
-        operator: Address,
+        operator: &PrivateKeySigner,
         served_bytes: U256,
         amount: U256,
     ) -> anyhow::Result<FeeRouter::Deposited> {
-        self.mint_usdc(self.admin_addr, amount).await?;
-        let approve = Erc20::new(self.usdc, &self.admin)
+        self.mint_usdc(operator.address(), amount).await?;
+        let provider = self.provider_for(operator);
+        let approve = Erc20::new(self.usdc, &provider)
             .approve(self.addrs.fee_router, amount)
             .send()
             .await
@@ -1101,8 +1102,8 @@ impl ChainFixture {
             .await
             .context("usdc.approve FeeRouter receipt")?;
         crate::ensure_mined(&approve, "usdc.approve FeeRouter")?;
-        let receipt = FeeRouter::new(self.addrs.fee_router, &self.admin)
-            .deposit(operator, served_bytes, amount)
+        let receipt = FeeRouter::new(self.addrs.fee_router, &provider)
+            .deposit(served_bytes, amount)
             .send()
             .await
             .context("FeeRouter.deposit send")?
@@ -1727,6 +1728,10 @@ struct CachePaths {
     manifest: PathBuf,
 }
 
+/// The CCTP domain the loopback CCTP stamps on every message. The payment pool
+/// sweeps to it, and `FeeRouter` lists the pool under it as its source domain.
+const LOOPBACK_DOMAIN: u32 = 0;
+
 /// Run the one-time deploy in a throwaway anvil and commit its state snapshot +
 /// manifests to the cache. The caller holds the bootstrap lock for the
 /// duration.
@@ -1754,7 +1759,7 @@ async fn deploy_and_snapshot(
         &anvil.admin,
         contracts,
         "LoopbackCctp",
-        &(0u32,).abi_encode_params(),
+        &(LOOPBACK_DOMAIN,).abi_encode_params(),
     )
     .await?;
     let token_holder = admin_address()?;
@@ -1773,6 +1778,7 @@ async fn deploy_and_snapshot(
         "manifest externalDeps.usdc {} disagrees with deployed mock USDC {usdc}",
         manifest.usdc
     );
+    list_known_pool(&anvil.admin, &anvil.rpc_url, &manifest.addrs).await?;
 
     // Snapshot the fully-deployed chain. `anvil_dumpState` returns a gzip-hex
     // blob that `anvil_loadState` replays verbatim (the CLI `--dump-state` /
@@ -1799,6 +1805,47 @@ async fn deploy_and_snapshot(
         state_path: paths.state.clone(),
         manifest,
     })
+}
+
+/// List the payment pool as a known pool of the sweep receiver on the
+/// loopback domain 0, as the Timelock (anvil impersonation), so the
+/// fixture's sweeps earn vote weight the way a governed deployment's do.
+async fn list_known_pool(
+    admin: &DynProvider,
+    rpc_url: &str,
+    addrs: &ContractAddrs,
+) -> anyhow::Result<()> {
+    let _: serde_json::Value = admin
+        .raw_request("anvil_impersonateAccount".into(), (addrs.timelock,))
+        .await
+        .context("anvil_impersonateAccount timelock")?;
+    let wei = U256::from(10u64).pow(U256::from(18));
+    let _: serde_json::Value = admin
+        .raw_request("anvil_setBalance".into(), (addrs.timelock, wei))
+        .await
+        .context("anvil_setBalance timelock")?;
+    let url: reqwest::Url = rpc_url.parse().context("parse anvil rpc url")?;
+    let raw = ProviderBuilder::new().connect_http(url).erased();
+    let receipt = FeeRouter::new(addrs.fee_router, &raw)
+        .setKnownPool(
+            addrs.cctp_sweep_receiver,
+            LOOPBACK_DOMAIN,
+            addrs.payment_pool,
+            true,
+        )
+        .from(addrs.timelock)
+        .send()
+        .await
+        .context("setKnownPool send")?
+        .get_receipt()
+        .await
+        .context("setKnownPool receipt")?;
+    crate::ensure_mined(&receipt, "setKnownPool")?;
+    let _: serde_json::Value = admin
+        .raw_request("anvil_stopImpersonatingAccount".into(), (addrs.timelock,))
+        .await
+        .context("anvil_stopImpersonatingAccount timelock")?;
+    Ok(())
 }
 
 /// Load a previously committed deployment, or `None` if the cache is absent or
@@ -1862,7 +1909,7 @@ fn cache_dir(contracts: &Path) -> PathBuf {
 /// environment. `SCHEMA` is bumped by hand when the snapshot encoding or this
 /// fixture's deploy wiring changes in a way the bytecode alone does not capture.
 fn artifact_cache_key(contracts: &Path) -> anyhow::Result<String> {
-    const SCHEMA: &str = "v3";
+    const SCHEMA: &str = "v4";
     let usdc_bc = artifact_bytecode(&contracts.join("out/MintableUSDC.sol/MintableUSDC.json"))?;
     let cctp_bc = artifact_bytecode(&contracts.join("out/LoopbackCctp.sol/LoopbackCctp.json"))?;
     let deploy_bc =

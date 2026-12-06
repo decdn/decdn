@@ -136,14 +136,17 @@ alloy::sol! {
     }
 
     /// `FeeRouter`: the governance-canonical served-bytes counter (ADR 036),
-    /// the deposit that pays the fee recipient and credits vote weight, and
-    /// the two governed setters the governance journeys propose.
+    /// the direct deposit that pays the fee recipient and credits the
+    /// caller's vote weight, and the governed setters the fixture and the
+    /// governance journeys send.
     #[sol(rpc)]
     contract FeeRouter {
         function bytesPerEpoch(address operator, uint64 epoch) external view returns (uint256);
         function feeRecipient() external view returns (address);
         function deliveryFloor() external view returns (uint256);
-        function deposit(address operator, uint256 servedBytes, uint256 amount) external;
+        function deposit(uint256 servedBytes, uint256 amount) external;
+        function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view returns (bool);
+        function setKnownPool(address adapter, uint32 sourceDomain, address pool, bool known) external;
         function setFeeRecipient(address newAddr) external;
         function setDeliveryFloor(uint256 newFloor) external;
         /// One deposit landed: `amount` went to the fee recipient and
