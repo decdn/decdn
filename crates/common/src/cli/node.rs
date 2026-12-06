@@ -834,7 +834,8 @@ pub struct DepositFundArgs {
     pub amount: Option<String>,
 
     /// Fund this operator's deposit instead of the signer's own. The signer
-    /// pays; anyone may fund any operator.
+    /// pays; anyone may fund any operator. The top-up never starts a run:
+    /// an operator with no run starts one with `decdn node deposit rejoin`.
     #[arg(long = "for", value_name = "ADDR")]
     pub for_operator: Option<String>,
 

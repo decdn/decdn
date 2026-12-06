@@ -294,8 +294,52 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
         assertEq(_deposit(op), 500e18);
         assertEq(_deposit(patron), 0);
-        assertEq(registry.participatingSince(op), e0 + 1);
+        assertEq(registry.participatingSince(op), 0, "a patron's fund starts no run");
         assertEq(token.balanceOf(address(registry)), 500e18);
+
+        vm.prank(op);
+        registry.rejoin();
+        assertEq(registry.participatingSince(op), e0 + 1, "the operator starts its own run");
+    }
+
+    /// An idle operator whose leftover deposit comes to cover an epoch stays
+    /// out when another caller funds it: only the operator's own fund joins.
+    function test_fund_byOtherCallerNeverStartsRun() public {
+        address op = _newOp("op");
+        _declare(op, 1000);
+        _fund(op, 500e18);
+        _register(op);
+        assertEq(registry.participatingSince(op), 0, "500 TOKEN is short of a 1000 Mbps epoch");
+
+        _declare(op, 100);
+        assertEq(registry.participatingSince(op), 0, "a declaration starts no run");
+
+        address stranger = _newOp("stranger");
+        vm.prank(stranger);
+        registry.fund(op, 1);
+        assertEq(registry.participatingSince(op), 0, "a stranger's fund starts no run");
+
+        _warpEpochs(3);
+        _poke(op);
+        assertEq(_deposit(op), 500e18 + 1, "nothing burns without a run");
+
+        _fund(op, 1);
+        assertEq(registry.participatingSince(op), _ep() + 1, "the operator's own fund joins");
+    }
+
+    /// An origin registers with no deposit and never participates, also when
+    /// another caller funds a deposit that covers many epochs.
+    function test_fund_byOtherCallerNeverJoinsOrigin() public {
+        address origin = _newOp("origin");
+        _register(origin);
+        address patron = _newOp("patron");
+        vm.prank(patron);
+        registry.fund(origin, 1000e18);
+        assertEq(registry.participatingSince(origin), 0);
+
+        _warpEpochs(5);
+        assertEq(registry.projectedDeposit(origin), 1000e18, "nothing burns without a run");
+        assertFalse(registry.isParticipating(origin, _ep()));
     }
 
     function test_fund_revertsOnZeroOperatorOrAmount() public {

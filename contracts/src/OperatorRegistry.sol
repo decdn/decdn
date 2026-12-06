@@ -332,9 +332,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     // -----------------------------------------------------------------
 
     /// @notice Add `amount` TOKEN from the caller to `operator`'s deposit.
-    ///         Permissionless, so an operator tops up from any wallet. A
-    ///         registered operator with no run joins from the next epoch when
-    ///         the deposit covers one epoch at the current rate. Never paused.
+    ///         Permissionless, so an operator tops up from any wallet. Only
+    ///         the operator's own `fund` starts a run: a registered operator
+    ///         with no run joins from the next epoch when its own fund leaves
+    ///         a deposit that covers one epoch at the current rate. A run
+    ///         burns the deposit, so a fund from another caller only adds to
+    ///         the deposit. Never paused.
     function fund(address operator, uint256 amount) external nonReentrant burnsCharges {
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
@@ -344,7 +347,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.deposit = (uint256(a.deposit) + amount).toUint128();
         // `since == 0` is the "no run" sentinel, never a compared amount.
         // slither-disable-next-line incorrect-equality
-        if (a.since == 0 && _nodes[operator].active) _tryJoin(operator, a);
+        if (a.since == 0 && msg.sender == operator && _nodes[operator].active) _tryJoin(operator, a);
         _accounts[operator] = a;
         emit Funded(operator, msg.sender, amount, a.deposit);
     }

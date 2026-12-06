@@ -6,12 +6,14 @@
 //! from the next epoch once registered with a deposit that covers one.
 //!
 //! - `fund` adds TOKEN to any operator's deposit. The signer pays, so a
-//!   cold wallet can top up a hot operator with `--for`. The default amount is
-//!   [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the operator's
-//!   effective capacity and the live rate (`k × totalSupply / 1e18`), the rate
-//!   the next epoch and a join are priced at. After the send it reads the
-//!   operator's run back, so a registered operator whose deposit still does
-//!   not cover one epoch hears that it does not participate.
+//!   cold wallet can top up a hot operator with `--for`. Only the operator's
+//!   own fund starts a run: a `--for` top-up of an operator with no run only
+//!   adds to the deposit, and the operator then runs `rejoin`. The default
+//!   amount is [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the
+//!   operator's effective capacity and the live rate (`k × totalSupply /
+//!   1e18`), the rate the next epoch and a join are priced at. After the send
+//!   it reads the operator's run back, so a registered operator left with no
+//!   run hears why and what starts one.
 //! - `withdraw` sends TOKEN from the signer's own deposit to `--to` (default:
 //!   the operator). With no `--amount` it withdraws everything: the call
 //!   carries `type(uint256).max`, which the contract reads as "all of it".
@@ -391,18 +393,30 @@ pub(crate) fn unregistered_target_note(plan: &FundPlan) -> Option<String> {
 }
 
 /// A note for a registered operator that a landed `fund` left with no live
-/// run: the deposit does not cover one epoch at the rate the join was checked
-/// against, so it does not participate.
+/// run. A fund from another wallet never starts a run, so the operator's own
+/// key must `rejoin`. The operator's own fund starts one unless the deposit
+/// is short of one epoch at the rate the join was checked against.
 pub(crate) fn no_join_note(plan: &FundPlan, outcome: &FundOutcome) -> Option<String> {
-    (plan.state.registered && outcome.since_after == Some(0)).then(|| {
-        format!(
-            "note: {:#x} has no live run: its deposit does not cover one epoch's burn at the \
-             live rate (about {} base units), so it does not participate. Fund more with \
-             `decdn node deposit fund`.",
+    if !plan.state.registered || outcome.since_after != Some(0) {
+        return None;
+    }
+    if plan.payer != plan.operator {
+        return Some(format!(
+            "note: {:#x} has no live run, and a fund from another wallet never starts one. \
+             With the operator's key, run `decdn node deposit rejoin` to participate from the \
+             next epoch (the deposit must cover one epoch's burn at the live rate, about {} \
+             base units).",
             plan.operator,
             plan.state.epoch_burn(),
-        )
-    })
+        ));
+    }
+    Some(format!(
+        "note: {:#x} has no live run: its deposit does not cover one epoch's burn at the live \
+         rate (about {} base units), so it does not participate. Fund more with `decdn node \
+         deposit fund`.",
+        plan.operator,
+        plan.state.epoch_burn(),
+    ))
 }
 
 /// Refuse a payer whose TOKEN balance is short of the amount.

@@ -84,7 +84,7 @@ Declared capacity is self-attested. No contract checks it against delivery. It b
 
 #### Step 2.2: Fund the deposit
 
-Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X] [--for <ADDR>]`). The CLI approves only when the allowance is short. By default it funds 26 epochs: `26 × effectiveMbps(operator) × currentRate()`, all read on chain. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)).
+Call `TOKEN.approve(operatorRegistry, amount)`, then `OperatorRegistry.fund(operator, amount)` (`decdn node deposit fund [--epochs N | --amount X] [--for <ADDR>]`). The CLI approves only when the allowance is short. By default it funds 26 epochs: `26 × effectiveMbps(operator) × currentRate()`, all read on chain. `--amount` funds an exact TOKEN amount. `fund` is permissionless, so `--for` funds another operator's deposit from the signer's wallet ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). A `--for` fund only adds to the deposit. It never starts a run: the operator starts its run with its own `fund` or with `rejoin()`.
 
 The deposit earns nothing and gives no vote. Each epoch the registry burns that epoch's charge from it. The operator withdraws the rest at any time with `decdn node deposit withdraw [--amount X] [--to <ADDR>]`, which withdraws the whole deposit by default.
 
