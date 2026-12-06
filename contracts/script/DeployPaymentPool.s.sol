@@ -72,10 +72,13 @@ contract DeployPaymentPool is Script {
         vm.stopBroadcast();
 
         _writeManifest(cfg, pool, deployer);
+        // The operator must act on this output: an unlisted pool earns no weight.
+        // solhint-disable no-console
         console2.log("PaymentPool:", address(pool));
         console2.log("Next: list it on the governance chain, or its sweeps earn no vote weight:");
         console2.log("  FeeRouter.setKnownPool(receiver, <this chain's CCTP domain>, pool, true)");
         console2.log("  receiver:", cfg.sweepRecipient);
+        // solhint-enable no-console
     }
 
     /// @notice Construct the pool from `cfg`. The constructor rejects zero
