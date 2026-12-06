@@ -6,7 +6,12 @@ import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 
+import { OriginAssignment } from "../src/OriginAssignment.sol";
+import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
+import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
+
 import { OperatorRegistryFixture } from "./OperatorRegistry.t.sol";
+import { MockPublisherRegistry } from "./OriginAssignment.t.sol";
 
 /// @notice ERC-1271 wallet that accepts exactly one approved hash.
 contract MockErc1271Wallet {
@@ -430,5 +435,51 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(registry.nodeIdBoundEpoch(to), _ep());
         assertEq(registry.nodeIdToAddress(_nodeId(from)), address(0));
         assertEq(registry.getNodeByAddress(to).nodeId, rotated);
+    }
+
+    /// `OriginAssignment` over this registry, with `from` seated in one
+    /// namespace by a vetted publisher.
+    function _seatFrom(uint256 ns) internal returns (OriginAssignment oa) {
+        address publisher = makeAddr("publisher");
+        MockPublisherRegistry publishers = new MockPublisherRegistry();
+        publishers.setOwner(ns, publisher);
+        ManualVettingPolicy policy = new ManualVettingPolicy(admin, admin);
+        vm.prank(admin);
+        policy.setVetted(publisher, true);
+        oa = new OriginAssignment(registry, publishers, IVettingPolicy(address(policy)), admin);
+        vm.prank(publisher);
+        oa.addOrigin(ns, from);
+    }
+
+    /// Issue #3120: after `migrate`, a prune moves the origin seat to the new
+    /// address, and the namespace keeps its origin.
+    function test_migrate_pruneMovesOriginSeat() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.OriginMigrated(1, from, to, address(this));
+        oa.pruneInactiveOrigin(1, from);
+
+        address[] memory seats = oa.getOrigins(1);
+        assertEq(seats.length, 1);
+        assertEq(seats[0], to);
+        assertEq(oa.assignedNamespaceCount(), 1);
+    }
+
+    /// The seat follows two moves to the registered end of the chain.
+    function test_migrate_pruneFollowsChainedMoves() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+        uint256 thirdPk = 0xF00D;
+        address third = vm.addr(thirdPk);
+        bytes memory sig = _accept(thirdPk, to, third);
+        vm.prank(to);
+        registry.migrate(third, sig);
+
+        oa.pruneInactiveOrigin(1, from);
+
+        assertTrue(oa.isAuthorizedOrigin(1, third));
+        assertFalse(oa.isAuthorizedOrigin(1, to));
     }
 }

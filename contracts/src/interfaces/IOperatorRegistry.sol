@@ -5,7 +5,8 @@ pragma solidity 0.8.28;
 /// @notice The `OperatorRegistry` reads other protocol contracts make:
 ///         `FeeRouter` gates and clamps vote credit with them, `DecdnGovernor`
 ///         reads tenure and the per-epoch clamp, and `OriginAssignment`
-///         checks registration (ADR 042, ADR 036 § Formula).
+///         checks registration and follows a `migrate` (ADR 042, ADR 036 §
+///         Formula).
 /// @dev    Epochs are `block.timestamp / epochLength()`.
 interface IOperatorRegistry {
     /// @notice The epoch length in seconds (7 days). `FeeRouter` asserts it
@@ -16,6 +17,10 @@ interface IOperatorRegistry {
     ///         with no deposit, so registration alone says nothing about
     ///         participation.
     function isRegistered(address operator) external view returns (bool);
+
+    /// @notice The address `operator` migrated its registration to, or zero.
+    ///         A migrated address never registers or migrates again.
+    function migratedTo(address operator) external view returns (address);
 
     /// @notice True when `operator` participates in `epoch`: it is registered
     ///         and its deposit covers that epoch's burn. Answers for the

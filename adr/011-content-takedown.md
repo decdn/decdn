@@ -215,6 +215,12 @@ interface IOriginAssignment {
     // already skip an unregistered operator at routing time, so cleanup latency
     // does not affect delivery. It keeps the on-chain set from accumulating dead
     // entries against maxOriginsPerNamespace.
+    // An operator that migrated keeps its seat, and consumers route to its new
+    // address only after this call. The prune follows
+    // OperatorRegistry.migratedTo to the end of the chain. When that address
+    // is registered and not seated, the seat moves to it and the call emits
+    // OriginMigrated. Otherwise the call removes the seat and emits
+    // InactiveOriginPruned.
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
 
     // ---- Suspension: emergency authority, bounded (see § Namespace suspension) ----
@@ -255,6 +261,7 @@ interface IOriginAssignment {
     event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
+    event OriginMigrated(uint256 indexed namespaceId, address indexed from, address indexed to, address pruner);
     event NamespaceSuspended(uint256 indexed namespaceId, uint64 until, bytes32 noticeDigest, address indexed by);
     event NamespaceSuspensionLifted(uint256 indexed namespaceId, address indexed by);
 }
@@ -272,6 +279,7 @@ interface IOriginAssignment {
 - **`maxOriginsPerNamespace` lowered below a live set**: nothing is evicted. The cap binds `addOrigin` only, so an existing set may exceed it until the publisher removes operators.
 - **A reverting or misconfigured policy**: `addOrigin` reverts and fails closed. Governance owns the policy address, so a loud failure is preferable to silently denying every publisher.
 - **A seated origin leaves the registry**: nothing on `OriginAssignment` reacts. The seat set is a routing hint, and consumers of `getOrigins` drop an unregistered operator. `pruneInactiveOrigin` clears the stale entry.
+- **A seated origin migrates**: `OperatorRegistry.migrate` moves the registration to a new address ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)). The seat stays on the old address until a prune. `pruneInactiveOrigin` then moves the seat to the registered end of the `migratedTo` chain, and the namespace keeps its origin. The publisher does not seat the new address again. Only the operator's own `migrate`, which the new address signs, moves a seat. The publisher can unseat the new address with `removeOrigin`. The move swaps one seat for another, so it holds at the cap. `decdn node rotate-key --key eth` sends the prune for each namespace right after the migration. A suspended namespace hides its seats from that read, so its seat moves at a later prune by any caller.
 - **`removeOrigin` of a non-member operator**: reverts. This is typo protection: the explicit error surfaces an address mismatch that would otherwise pass silently.
 
 ### Lifecycle
@@ -314,7 +322,7 @@ The contract rejects an `addOrigin` for an operator already seated in the namesp
 
 - `OriginAssignment` reads `PublisherRegistry.ownerOf(namespaceId)` to validate that the caller owns the namespace it seats or unseats an origin for.
 - `OriginAssignment` makes no `PublisherRegistry.namespaceCount` read. Vetting is the installed policy's concern, and `OriginAssignment` only asks it `isVetted(publisher)`. A policy that gates its own application on namespace ownership reads `namespaceCount` itself.
-- `OriginAssignment` reads `OperatorRegistry.isRegistered(operator)` to validate an origin candidate at seating time. The check runs at seating only. Consumers filter an operator that deregisters while seated through their own registration check, so a lookup makes no cross-contract call. `pruneInactiveOrigin` reads the same `isRegistered` to clean up an entry once the operator leaves the registry, one (`namespaceId`, operator) pair at a time.
+- `OriginAssignment` reads `OperatorRegistry.isRegistered(operator)` to validate an origin candidate at seating time. The check runs at seating only. Consumers filter an operator that deregisters while seated through their own registration check, so a lookup makes no cross-contract call. `pruneInactiveOrigin` reads the same `isRegistered` to clean up an entry once the operator leaves the registry, one (`namespaceId`, operator) pair at a time. It also reads `OperatorRegistry.migratedTo` to move the seat of an operator that migrated.
 - `OriginAssignment` holds no `ContentBlacklist` binding, and `ContentBlacklist` holds no `OriginAssignment` binding.
 
 ### Permissionless property

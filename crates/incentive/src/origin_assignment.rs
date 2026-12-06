@@ -12,7 +12,8 @@
 //! `setVettingPolicy`); a vetted publisher then seats and unseats origins for
 //! its own namespaces instantly, one operator at a time. So every event here is
 //! a single-operator delta — `OriginAdded` seats one, `OriginRemoved` /
-//! `InactiveOriginPruned` remove one. Namespace 0 has no publisher
+//! `InactiveOriginPruned` remove one, and `OriginMigrated` moves one to the
+//! address its operator migrated to. Namespace 0 has no publisher
 //! and no authorized origins, so `getOrigins(0)` is always empty.
 //!
 //! A `VETTER_ROLE` holder on the installed policy (an operator, a sign-up
@@ -93,6 +94,14 @@ mod sol_types {
             /// authorized origin. Instant; reverts if the operator is not seated.
             function removeOrigin(uint256 namespaceId, address operator) external;
 
+            /// Permissionless: remove `operator`, which has left the registry,
+            /// from `namespaceId`'s set. When `operator` migrated and the end of
+            /// its `migratedTo` chain is registered and not seated, the seat
+            /// moves there (`OriginMigrated`). Reverts `OperatorStillRegistered`
+            /// for a registered operator and `NotAuthorizedOrigin` for one not
+            /// seated.
+            function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
+
             // -----------------------------------------------------------------
             // Per-namespace origin-membership events
             // -----------------------------------------------------------------
@@ -120,6 +129,16 @@ mod sol_types {
                 uint256 indexed namespaceId,
                 address indexed operator,
                 address indexed pruner
+            );
+
+            /// A prune moved `from`'s seat in `namespaceId` to `to`, the
+            /// registered address `from` migrated to. Cache effect: remove one,
+            /// seat one.
+            event OriginMigrated(
+                uint256 indexed namespaceId,
+                address indexed from,
+                address indexed to,
+                address pruner
             );
         }
 

@@ -19,6 +19,13 @@
 //! - A run in progress carries over, but tenure restarts at the current
 //!   epoch, so the governance age-ramp rebuilds from there.
 //! - The old address is marked migrated and can never register again.
+//! - An origin seat moves too. After the migration the command reads every
+//!   `OriginAssignment` namespace that still seats the old address and sends
+//!   one `pruneInactiveOrigin(namespace, old)` for each. The contract moves
+//!   each seat to the new address. This needs
+//!   `blockchain.origin_assignment_address` in the config. A suspended
+//!   namespace shows no seats, so its seat stays until any caller prunes it
+//!   after the suspension.
 //!
 //! The registry accepts only a fresh target: one that never registered, holds
 //! no node id, and did not migrate before. The command checks each of these
@@ -27,7 +34,9 @@
 //! already holds is no bar: it joins the moved deposit, so funding the target
 //! cannot block the move, and the confirmation names it. A re-run after a
 //! landed migration reads the old address as migrated and the new one as
-//! registered, and reports `phase=complete` without sending anything.
+//! registered, and reports `phase=complete`. It sends no `migrate`, but it
+//! moves any origin seat the old address still holds, so a re-run finishes an
+//! interrupted seat move.
 
 use std::io;
 use std::path::Path;
@@ -38,9 +47,11 @@ use alloy::signers::Signer;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_incentive::operator_registry::OperatorRegistry;
+use decdn_incentive::origin_assignment::OriginAssignment;
 
 use crate::commands::deposit::tx_hex;
 use crate::commands::rotate_key::confirm_or_bail;
+use crate::commands::seat::{format_namespaces, read_seated};
 use crate::commands::{chain_ctx, terms};
 
 /// Entry point for `decdn node rotate-key --key eth`.
@@ -80,10 +91,24 @@ pub(crate) async fn run(
     let registry = OperatorRegistry::new(registry_addr, &provider);
     let plan = build_plan(&registry, old_operator, new_operator).await?;
     let json = args.chain.common.json;
+    let assignment = file
+        .blockchain
+        .as_ref()
+        .and_then(|b| b.origin_assignment_address.as_deref())
+        .map(|raw| chain_ctx::parse_nonzero_address(raw, "origin_assignment_address"))
+        .transpose()?
+        .map(|at| OriginAssignment::new(at, &provider));
+    let mut seats = SeatMoves {
+        assignment: assignment.as_ref().map(|a| *a.address()),
+        ..SeatMoves::default()
+    };
 
     if args.chain.common.dry_run {
+        if let Some(assignment) = &assignment {
+            seats.namespaces = read_seated(assignment, old_operator).await?;
+        }
         let mut out = io::stdout().lock();
-        return write_plan(&mut out, &plan, json, None, true)
+        return write_plan(&mut out, &plan, &seats, json, None, true)
             .context("failed to write dry-run output");
     }
 
@@ -98,9 +123,13 @@ pub(crate) async fn run(
         Phase::Migrate => migrate(&registry, &plan, &new_signer, args.accept_terms, &mut tx).await,
         Phase::Complete => Ok(()),
     };
+    let result = match (result, &assignment) {
+        (Ok(()), Some(assignment)) => move_seats(assignment, old_operator, &mut seats).await,
+        (result, _) => result,
+    };
 
     let mut out = io::stdout().lock();
-    let written = write_plan(&mut out, &plan, json, tx, false);
+    let written = write_plan(&mut out, &plan, &seats, json, tx, false);
     drop(out);
     settle_receipt(result, written, &mut io::stderr().lock())
 }
@@ -172,6 +201,65 @@ pub(crate) struct Plan {
     pub(crate) target_deposit: U256,
     /// The declared capacity that moves (Mbps).
     pub(crate) declared_mbps: u64,
+}
+
+/// The origin seats that follow the migration: the namespaces whose
+/// `OriginAssignment` set seats the old address, and the prunes that move
+/// each seat to the new address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeatMoves {
+    /// The `OriginAssignment` contract, or `None` when the config sets no
+    /// `blockchain.origin_assignment_address`. Then no seat is read or moved.
+    pub(crate) assignment: Option<Address>,
+    /// The namespaces that seat the old address, ascending.
+    pub(crate) namespaces: Vec<u64>,
+    /// One `pruneInactiveOrigin` per namespace, in the order of
+    /// `namespaces`. Shorter than `namespaces` when a prune failed.
+    pub(crate) txs: Vec<B256>,
+}
+
+/// Move every origin seat of `old_operator` to the address it migrated to.
+/// The contract does the move: a prune of a migrated operator seats the
+/// registered end of its `migratedTo` chain. A failed prune stops the loop,
+/// and a re-run reads the seats again and moves the rest.
+async fn move_seats<P: Provider + Clone>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    old_operator: Address,
+    seats: &mut SeatMoves,
+) -> anyhow::Result<()> {
+    seats.namespaces = read_seated(assignment, old_operator).await?;
+    for &namespace in &seats.namespaces {
+        let mut landed = None;
+        let sent = send_prune(assignment, namespace, old_operator, &mut landed).await;
+        seats.txs.extend(landed);
+        sent.with_context(|| {
+            format!(
+                "the registration moved, but the origin seat in namespace {namespace} did not; \
+                 re-run this command to move the remaining seats"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// One `pruneInactiveOrigin(namespace, old_operator)`.
+pub(crate) async fn send_prune<P: Provider + Clone>(
+    assignment: &OriginAssignment::OriginAssignmentInstance<P>,
+    namespace: u64,
+    old_operator: Address,
+    tx: &mut Option<B256>,
+) -> anyhow::Result<()> {
+    chain_ctx::send(
+        assignment.pruneInactiveOrigin(U256::from(namespace), old_operator),
+        "pruneInactiveOrigin",
+        Some(
+            "the old address must be unregistered and seated in the namespace; another caller \
+             may have moved the seat first, so re-run this command to re-read the seats",
+        ),
+        tx,
+    )
+    .await?;
+    Ok(())
 }
 
 /// What the registry holds for the migration target. `migrate` reverts
@@ -442,6 +530,12 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
     )?;
     writeln!(
         w,
+        "Each namespace that seats the old address as an origin then moves the seat to the \
+         new address, one `pruneInactiveOrigin` each, when the config sets \
+         `blockchain.origin_assignment_address`."
+    )?;
+    writeln!(
+        w,
         "Before restarting the node, point its Ethereum keystore (`identity.eth_keystore`) at \
          the new keystore: the daemon signs as the registered operator."
     )?;
@@ -458,6 +552,7 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, p: &Plan) -> io::Result<()
 pub(crate) fn write_plan(
     w: &mut impl io::Write,
     p: &Plan,
+    seats: &SeatMoves,
     json: bool,
     tx: Option<B256>,
     dry_run: bool,
@@ -477,6 +572,9 @@ pub(crate) fn write_plan(
             "deposit_base": p.deposit.to_string(),
             "declared_mbps": p.declared_mbps,
             "migrate_tx": tx_hex(tx),
+            "origin_assignment": seats.assignment.map(|a| format!("{a:#x}")),
+            "seat_namespaces": seats.namespaces,
+            "seat_txs": seats.txs.iter().map(|h| format!("{h:#x}")).collect::<Vec<_>>(),
         });
         return writeln!(w, "{value}");
     }
@@ -492,6 +590,26 @@ pub(crate) fn write_plan(
         Some(h) => writeln!(w, "migrate_tx={h:#x}")?,
         None => writeln!(w, "migrate_tx=skipped")?,
     }
+    match seats.assignment {
+        Some(a) => writeln!(w, "origin_assignment={a:#x}")?,
+        None => writeln!(w, "origin_assignment=none")?,
+    }
+    writeln!(
+        w,
+        "seat_namespaces={}",
+        format_namespaces(&seats.namespaces)
+    )?;
+    let seat_txs = if seats.txs.is_empty() {
+        "none".to_owned()
+    } else {
+        seats
+            .txs
+            .iter()
+            .map(|h| format!("{h:#x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    writeln!(w, "seat_txs={seat_txs}")?;
     writeln!(w, "submitted={submitted} dry_run={dry_run}")
 }
 

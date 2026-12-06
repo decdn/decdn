@@ -16,9 +16,27 @@ fn plan(phase: Phase) -> Plan {
 }
 
 fn rendered(p: &Plan, json: bool, tx: Option<B256>, dry_run: bool) -> String {
+    rendered_with(p, &SeatMoves::default(), json, tx, dry_run)
+}
+
+fn rendered_with(
+    p: &Plan,
+    seats: &SeatMoves,
+    json: bool,
+    tx: Option<B256>,
+    dry_run: bool,
+) -> String {
     let mut buf = Vec::new();
-    write_plan(&mut buf, p, json, tx, dry_run).expect("write to a Vec cannot fail");
+    write_plan(&mut buf, p, seats, json, tx, dry_run).expect("write to a Vec cannot fail");
     String::from_utf8(buf).expect("output is ASCII")
+}
+
+fn moved_seats() -> SeatMoves {
+    SeatMoves {
+        assignment: Some(Address::repeat_byte(0x0A)),
+        namespaces: vec![1, 7],
+        txs: vec![B256::repeat_byte(0x01), B256::repeat_byte(0x07)],
+    }
 }
 
 fn disclosure(p: &Plan) -> String {
@@ -132,6 +150,10 @@ fn disclosure_names_what_moves_and_what_restarts() {
     assert!(s.contains("node id stays"), "{s}");
     assert!(s.contains("Tenure restarts"), "{s}");
     assert!(s.contains("can never register again"), "{s}");
+    assert!(
+        s.contains("pruneInactiveOrigin"),
+        "names the seat move: {s}"
+    );
     assert!(s.contains("identity.eth_keystore"), "{s}");
     assert!(s.contains("voucherSigner"), "{s}");
 }
@@ -150,6 +172,9 @@ fn report_lists_every_key() {
         "deposit_base=50000".to_owned(),
         "declared_mbps=500".to_owned(),
         format!("migrate_tx={tx:#x}"),
+        "origin_assignment=none".to_owned(),
+        "seat_namespaces=none".to_owned(),
+        "seat_txs=none".to_owned(),
         "submitted=true dry_run=false".to_owned(),
     ] {
         assert!(s.lines().any(|l| l == line), "missing `{line}` in:\n{s}");
@@ -256,4 +281,76 @@ fn a_lost_receipt_after_a_landed_migration_is_an_error() {
     )
     .unwrap_err();
     assert!(format!("{err:#}").contains("re-run"), "{err:#}");
+}
+
+/// The report names the namespaces whose seat moved and one prune per
+/// namespace.
+#[test]
+fn report_lists_the_moved_seats() {
+    let s = rendered_with(&plan(Phase::Complete), &moved_seats(), false, None, false);
+    for line in [
+        format!("origin_assignment={:#x}", Address::repeat_byte(0x0A)),
+        "seat_namespaces=1,7".to_owned(),
+        format!(
+            "seat_txs={:#x},{:#x}",
+            B256::repeat_byte(0x01),
+            B256::repeat_byte(0x07)
+        ),
+    ] {
+        assert!(s.lines().any(|l| l == line), "missing `{line}` in:\n{s}");
+    }
+}
+
+#[test]
+fn json_carries_the_moved_seats() {
+    let s = rendered_with(&plan(Phase::Migrate), &moved_seats(), true, None, false);
+    let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+    assert_eq!(
+        v["origin_assignment"],
+        format!("{:#x}", Address::repeat_byte(0x0A))
+    );
+    assert_eq!(v["seat_namespaces"], serde_json::json!([1, 7]));
+    assert_eq!(
+        v["seat_txs"],
+        serde_json::json!([
+            format!("{:#x}", B256::repeat_byte(0x01)),
+            format!("{:#x}", B256::repeat_byte(0x07)),
+        ])
+    );
+
+    let none = rendered(&plan(Phase::Migrate), true, None, false);
+    let v: serde_json::Value = serde_json::from_str(&none).expect("valid JSON");
+    assert!(v["origin_assignment"].is_null(), "present-and-null: {none}");
+    assert_eq!(v["seat_namespaces"], serde_json::json!([]));
+    assert_eq!(v["seat_txs"], serde_json::json!([]));
+}
+
+/// A seat moves through one `pruneInactiveOrigin(namespace, old)` call: the
+/// contract seats the address the old one migrated to.
+#[tokio::test]
+async fn send_prune_sends_one_prune_call() {
+    use alloy::sol_types::SolCall;
+    use decdn_incentive::test_rpc::{ScriptedRpc, mined_receipt};
+
+    let assignment_addr = Address::repeat_byte(0x0A);
+    let rpc = ScriptedRpc::mined(mined_receipt(assignment_addr, Vec::new()));
+    let assignment = OriginAssignment::new(assignment_addr, rpc.clone().provider());
+    let old_operator = Address::repeat_byte(0x0E);
+    let mut tx = None;
+    send_prune(&assignment, 7, old_operator, &mut tx)
+        .await
+        .unwrap();
+
+    let sent = rpc.sent_inputs();
+    assert_eq!(
+        sent.iter().map(|b| b.to_vec()).collect::<Vec<_>>(),
+        vec![
+            OriginAssignment::pruneInactiveOriginCall {
+                namespaceId: U256::from(7u64),
+                operator: old_operator,
+            }
+            .abi_encode()
+        ]
+    );
+    assert!(tx.is_some(), "the landed prune is recorded");
 }

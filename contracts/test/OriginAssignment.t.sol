@@ -371,6 +371,99 @@ contract OriginAssignmentTest is Test {
         oa.pruneInactiveOrigin(NS, opC);
     }
 
+    /// Issue #3120: the operator migrated, so the prune moves its seat to the
+    /// registered successor instead of dropping it.
+    function test_prune_reseatsRegisteredSuccessor() public {
+        _vet(publisher);
+        _seat(opA);
+        address opD = address(0xD);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setRegistered(opD, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginMigrated(NS, opA, opD, stranger);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opA));
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
+        assertEq(oa.getOrigins(NS).length, 1);
+        assertEq(oa.assignedNamespaceCount(), 1, "namespace stays assigned");
+    }
+
+    /// The seat follows a chain of migrations to its registered end.
+    function test_prune_followsMigrationChain() public {
+        _vet(publisher);
+        _seat(opA);
+        address opD = address(0xD);
+        address opE = address(0xE);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setMigratedTo(opD, opE);
+        opReg.setRegistered(opE, true);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.OriginMigrated(NS, opA, opE, stranger);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opD));
+        assertTrue(oa.isAuthorizedOrigin(NS, opE));
+        assertEq(oa.getOrigins(NS).length, 1);
+    }
+
+    /// A successor that has since left the registry takes no seat, and the
+    /// last seat's prune still withdraws the namespace.
+    function test_prune_dropsWhenSuccessorUnregistered() public {
+        _vet(publisher);
+        _seat(opA);
+        address opD = address(0xD);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.InactiveOriginPruned(NS, opA, stranger);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertFalse(oa.isAuthorizedOrigin(NS, opD));
+        assertEq(oa.getOrigins(NS).length, 0);
+        assertEq(oa.assignedNamespaceCount(), 0);
+    }
+
+    /// A successor the publisher already seated keeps its one seat; the old
+    /// address goes.
+    function test_prune_successorAlreadySeated() public {
+        _vetAndSeatBoth();
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opB);
+
+        vm.expectEmit(true, true, true, true);
+        emit OriginAssignment.InactiveOriginPruned(NS, opA, stranger);
+        vm.prank(stranger);
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertTrue(oa.isAuthorizedOrigin(NS, opB));
+        assertEq(oa.getOrigins(NS).length, 1);
+    }
+
+    /// The move swaps one seat for another, so a full set still takes it.
+    function test_prune_reseatsAtCap() public {
+        _vetAndSeatBoth();
+        vm.prank(admin);
+        oa.setMaxOriginsPerNamespace(2);
+        address opD = address(0xD);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setRegistered(opD, true);
+
+        oa.pruneInactiveOrigin(NS, opA);
+
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
+        assertEq(oa.getOrigins(NS).length, 2);
+    }
+
     // -----------------------------------------------------------------
     // Governance setters
     // -----------------------------------------------------------------
@@ -609,6 +702,25 @@ contract OriginAssignmentTest is Test {
     }
 
     /// A suspension of one namespace leaves the others alone.
+    /// A prune during a suspension still moves the seat to the successor, and
+    /// the moved seat counts once the term ends.
+    function test_suspend_pruneMovesSeatInStorage() public {
+        _vetAndSeatBoth();
+        _grantEmergency();
+        _suspend(NS);
+        address opD = address(0xD);
+        opReg.setRegistered(opA, false);
+        opReg.setMigratedTo(opA, opD);
+        opReg.setRegistered(opD, true);
+
+        oa.pruneInactiveOrigin(NS, opA);
+        assertFalse(oa.isAuthorizedOrigin(NS, opD), "suspended seats do not count");
+
+        vm.warp(block.timestamp + 14 days);
+        assertTrue(oa.isAuthorizedOrigin(NS, opD));
+        assertFalse(oa.isAuthorizedOrigin(NS, opA));
+    }
+
     function test_suspend_scopesToOneNamespace() public {
         _vet(publisher);
         registry.setOwner(2, publisher);

@@ -40,7 +40,8 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         `OperatorRegistry.isRegistered` themselves. Origins register with
 ///         no deposit, so seating checks registration only.
 ///         `pruneInactiveOrigin` keeps the set from accumulating operators
-///         that have left the registry.
+///         that have left the registry, and moves the seat of an operator
+///         that migrated to its registered successor.
 contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     using EnumerableSet for EnumerableSet.AddressSet;
     using EnumerableSet for EnumerableSet.UintSet;
@@ -125,6 +126,9 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
+    /// @notice A prune moved `from`'s seat to `to`, the registered address
+    ///         that `from` migrated to.
+    event OriginMigrated(uint256 indexed namespaceId, address indexed from, address indexed to, address pruner);
     event MaxOriginsPerNamespaceUpdated(uint256 oldValue, uint256 newValue);
     event VettingPolicyUpdated(address indexed oldPolicy, address indexed newPolicy);
     /// @notice `noticeDigest` commits to the notice document that justifies the
@@ -257,16 +261,30 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @notice Permissionless: remove an operator that has left the registry
     ///         from a namespace's set. The contract checks
     ///         `OperatorRegistry.isRegistered` itself, so a caller cannot grief
-    ///         by naming a registered operator. Storage hygiene, not
-    ///         enforcement: consumers already skip an unregistered operator at
-    ///         routing time, so
-    ///         this only keeps the on-chain set from accumulating dead entries
-    ///         against the per-namespace cap.
+    ///         by naming a registered operator. Consumers already skip an
+    ///         unregistered operator at routing time, so a removal only keeps
+    ///         the on-chain set from accumulating dead entries against the
+    ///         per-namespace cap.
+    ///
+    ///         An operator that migrated keeps its seat: the seat moves to the
+    ///         end of its `migratedTo` chain when that address is registered
+    ///         and not seated yet. Only the operator's own `migrate`, which the
+    ///         new address signs, moves a seat, and the publisher can still
+    ///         `removeOrigin` the new address. The move swaps one seat for
+    ///         another, so it holds at the cap and keeps the namespace
+    ///         assigned.
     // slither-disable-next-line reentrancy-no-eth
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external nonReentrant {
         // aderyn-ignore-next-line(reentrancy-state-change)
         if (operatorRegistry.isRegistered(operator)) revert OperatorStillRegistered(operator);
-        if (!_origins[namespaceId].remove(operator)) revert NotAuthorizedOrigin(namespaceId, operator);
+        // aderyn-ignore-next-line(reentrancy-state-change)
+        address successor = _registeredSuccessor(operator);
+        EnumerableSet.AddressSet storage set = _origins[namespaceId];
+        if (!set.remove(operator)) revert NotAuthorizedOrigin(namespaceId, operator);
+        if (successor != address(0) && set.add(successor)) {
+            emit OriginMigrated(namespaceId, operator, successor, msg.sender);
+            return;
+        }
         _pruneEmptyNamespace(namespaceId);
         emit InactiveOriginPruned(namespaceId, operator, msg.sender);
     }
@@ -393,6 +411,23 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // -----------------------------------------------------------------
     // Internal
     // -----------------------------------------------------------------
+
+    /// @dev The registered address at the end of `operator`'s `migratedTo`
+    ///      chain, or zero when `operator` never migrated or the end has left
+    ///      the registry. Each hop is a `migrate` the operator sent, and a
+    ///      migrated address cannot migrate again or be a migration target,
+    ///      so the chain ends.
+    function _registeredSuccessor(address operator) internal view returns (address) {
+        address end = address(0);
+        for (address next = operatorRegistry.migratedTo(operator); next != address(0);) {
+            end = next;
+            // One read per `migrate` the operator sent; the chain ends.
+            // slither-disable-next-line calls-loop
+            next = operatorRegistry.migratedTo(next);
+        }
+        if (end == address(0) || !operatorRegistry.isRegistered(end)) return address(0);
+        return end;
+    }
 
     /// @dev Withdraw `namespaceId` from the key set once its last authorized
     ///      operator is gone, keeping `_assignedNamespaces` equal to
