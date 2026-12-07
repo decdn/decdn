@@ -48,7 +48,6 @@ mod sol_types {
                 bytes32 nodeId;
                 address ethAddress;
                 bool active;
-                uint64 lastMultiaddrUpdate;
                 bytes multiaddrs;
                 string regionHint;
             }
@@ -164,12 +163,8 @@ mod sol_types {
             /// Zero-valued for a never-registered address.
             function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
 
-            /// Governable ceiling (bytes) on the packed `multiaddrs` field.
-            function maxMultiaddrSize() external view returns (uint256);
-
-            /// Governable minimum interval (seconds) between an operator's
-            /// `updateMultiaddrs` calls.
-            function multiaddrUpdateCooldown() external view returns (uint256);
+            /// Fixed ceiling (bytes) on the packed `multiaddrs` field.
+            function maxMultiaddrSize() external pure returns (uint256);
 
             /// Per-nodeId registration nonce. Feeds the ed25519
             /// ownership-proof digest (ADR 019 § Step 2.3). `0` for a

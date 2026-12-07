@@ -281,33 +281,23 @@ async fn run_rotation() -> anyhow::Result<()> {
 
     // ---- 7. Money still works across the rotation, in both directions.
     //
-    // Backwards: the delivery paid for under the OLD identity settles. Paid
-    // bytes are WIRE bytes (content plus interleaved bao proof nodes, ADR 038
-    // § Payment metering), and the closing partial-group voucher may or may not
-    // have landed by read time — so bound it on both sides the way
-    // `g_node_01_onboarding.rs` does rather than asserting an exact figure (#1381).
-    let content_bytes = U256::from(payload.len());
-    let wire_bytes = U256::from(
-        decdn_bao_range::align_range(0, 0, u64::try_from(payload.len())?)
-            .context("align whole-blob payload for its wire length")?
-            .wire_len(),
-    );
-    let served = poll(Duration::from_secs(90), || async {
-        let b = chain
-            .served_bytes(operator)
+    // Backwards: the delivery paid for under the OLD identity settles. The
+    // closing partial-group voucher may or may not have landed by read time,
+    // so assert the pool holds a non-zero pending protocol share rather than
+    // an exact figure (#1381).
+    let pending = poll(Duration::from_secs(90), || async {
+        let p = chain
+            .pending_usdc(operator)
             .await
-            .context("read served bytes")?;
-        Ok((b >= content_bytes).then_some(b))
+            .context("read pending protocol share")?;
+        Ok((p > U256::ZERO).then_some(p))
     })
     .await?
     .context(
         "vouchers signed against the pre-rotation identity never settled on-chain — rotation \
          must not strand a lane the operator already earned on",
     )?;
-    assert!(
-        served >= content_bytes && served <= wire_bytes,
-        "settled bytes {served} must land in [{content_bytes}, {wire_bytes}]"
-    );
+    assert!(pending > U256::ZERO, "pending protocol share {pending}");
     let lane = decdn_e2e::assert::read_watermark(
         chain.admin(),
         chain.addrs().payment_pool,

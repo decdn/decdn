@@ -33,8 +33,8 @@ contract CctpSweepReceiver is ReentrancyGuard {
     uint256 internal constant MESSAGE_SENDER_INDEX = 100;
     uint256 internal constant HOOK_DATA_INDEX = 228;
     /// @dev The shortest `abi.encode(SweepShare[])` hook data: the array
-    ///      offset, its length and one 96-byte entry.
-    uint256 internal constant MIN_HOOK_DATA_LENGTH = 160;
+    ///      offset, its length and one 64-byte entry.
+    uint256 internal constant MIN_HOOK_DATA_LENGTH = 128;
 
     /// @notice Most entries one sweep message carries (`SWEEP_BATCH_LIMIT`),
     ///         so a full batch receives in a small fraction of a block.

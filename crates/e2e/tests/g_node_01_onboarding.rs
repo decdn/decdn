@@ -445,32 +445,21 @@ async fn run_journey() -> anyhow::Result<()> {
         e2e_assert::read_pool(chain.admin(), chain.addrs().payment_pool, expected_pid).await?;
     assert_eq!(pool.deposit, DEPOSIT_MICRO_USDC);
 
-    // ---- 9. Settlement lands on-chain: the seller redeemed, so `FeeRouter`
-    // accumulates paid bytes. Paid bytes are WIRE bytes (content + interleaved
-    // bao proof nodes, ADR 038 §Payment metering), and whether the trailing
-    // sub-threshold proof delta has settled by read time is a race — so bound it
-    // on both sides rather than asserting either endpoint (the #1381 flake).
-    let content_bytes = U256::from(payload.len());
-    let wire_bytes = U256::from(
-        decdn_bao_range::align_range(0, 0, u64::try_from(payload.len())?)
-            .context("align whole-blob payload for its wire length")?
-            .wire_len(),
-    );
-    let served = poll(Duration::from_secs(90), || async {
-        let b = chain
-            .served_bytes(operator)
+    // ---- 9. Settlement lands on-chain: the seller redeemed, so the pool holds
+    // the protocol share of the payout as the operator's pending sweep. The
+    // amount depends on how many vouchers landed by read time (the trailing
+    // sub-threshold proof delta is a race, the #1381 flake), so assert it is
+    // non-zero rather than an exact figure.
+    let pending = poll(Duration::from_secs(90), || async {
+        let p = chain
+            .pending_usdc(operator)
             .await
-            .context("read served bytes")?;
-        Ok((b >= content_bytes).then_some(b))
+            .context("read pending protocol share")?;
+        Ok((p > U256::ZERO).then_some(p))
     })
     .await?
-    .context(
-        "on-chain served-bytes never reached the content total (seller redeem did not land)",
-    )?;
-    assert!(
-        served >= content_bytes && served <= wire_bytes,
-        "on-chain served-bytes {served} must land in [{content_bytes}, {wire_bytes}]"
-    );
+    .context("the pool never held a pending protocol share (seller redeem did not land)")?;
+    assert!(pending > U256::ZERO, "pending protocol share {pending}");
 
     Ok(())
 }

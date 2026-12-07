@@ -2,7 +2,6 @@
 pragma solidity 0.8.28;
 
 import { Test } from "forge-std/Test.sol";
-import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
@@ -22,8 +21,7 @@ contract PublisherRegistryTest is Test {
     // Constructor
     // -----------------------------------------------------------------
 
-    function test_constructor_setsDefaultsAndRoles() public view {
-        assertEq(reg.maxNamespacesPerPublisher(), 100);
+    function test_constructor_setsRoles() public view {
         assertTrue(reg.hasRole(reg.DEFAULT_ADMIN_ROLE(), admin));
         assertTrue(reg.hasRole(reg.GOVERNANCE_ROLE(), admin));
     }
@@ -58,17 +56,13 @@ contract PublisherRegistryTest is Test {
         assertEq(reg.ownerOf(0), address(0));
     }
 
-    function test_createNamespace_revertsAtCap() public {
-        vm.prank(admin);
-        reg.setMaxNamespacesPerPublisher(2);
-
-        vm.prank(alice);
-        reg.createNamespace();
-        vm.prank(alice);
-        reg.createNamespace();
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(PublisherRegistry.NamespaceCapReached.selector, 2));
-        reg.createNamespace();
+    function test_createNamespace_hasNoPerPublisherLimit() public {
+        vm.startPrank(alice);
+        for (uint256 i = 0; i < 150; i++) {
+            reg.createNamespace();
+        }
+        vm.stopPrank();
+        assertEq(reg.namespaceCount(alice), 150);
     }
 
     // -----------------------------------------------------------------
@@ -183,35 +177,29 @@ contract PublisherRegistryTest is Test {
         reg.acceptNamespace(id);
     }
 
-    function test_transfer_revertsWhenRecipientAtCap() public {
-        // The anti-squatting cap must hold on the receiving side too —
-        // otherwise it's bypassable by minting namespaces under throwaway
-        // addresses and transferring them to one publisher.
-        vm.prank(admin);
-        reg.setMaxNamespacesPerPublisher(1);
-
-        vm.prank(bob);
-        reg.createNamespace(); // bob now at the cap
+    function test_transfer_recipientHoldsManyNamespaces() public {
+        vm.startPrank(bob);
+        for (uint256 i = 0; i < 150; i++) {
+            reg.createNamespace();
+        }
+        vm.stopPrank();
 
         vm.prank(alice);
         uint256 id = reg.createNamespace();
         vm.prank(alice);
         reg.transferNamespace(id, bob);
-
         vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(PublisherRegistry.NamespaceCapReached.selector, 1));
         reg.acceptNamespace(id);
+
+        assertEq(reg.ownerOf(id), bob);
+        assertEq(reg.namespaceCount(bob), 151);
+        assertEq(reg.namespaceCount(alice), 0);
     }
 
-    function test_transfer_selfTransferExemptFromCap() public {
-        vm.prank(admin);
-        reg.setMaxNamespacesPerPublisher(1);
-
+    function test_transfer_selfTransferKeepsCount() public {
         vm.prank(alice);
-        uint256 id = reg.createNamespace(); // alice at the cap
+        uint256 id = reg.createNamespace();
 
-        // Transferring to oneself leaves the count unchanged, so the cap
-        // check must not block it.
         vm.prank(alice);
         reg.transferNamespace(id, alice);
         vm.prank(alice);
@@ -219,34 +207,6 @@ contract PublisherRegistryTest is Test {
 
         assertEq(reg.ownerOf(id), alice);
         assertEq(reg.namespaceCount(alice), 1);
-    }
-
-    // -----------------------------------------------------------------
-    // Governable setters
-    // -----------------------------------------------------------------
-
-    function test_setMaxNamespaces_withinBounds() public {
-        vm.prank(admin);
-        reg.setMaxNamespacesPerPublisher(500);
-        assertEq(reg.maxNamespacesPerPublisher(), 500);
-    }
-
-    function test_setMaxNamespaces_revertsOutOfBounds() public {
-        vm.prank(admin);
-        vm.expectRevert();
-        reg.setMaxNamespacesPerPublisher(0);
-        vm.prank(admin);
-        vm.expectRevert();
-        reg.setMaxNamespacesPerPublisher(1001);
-    }
-
-    function test_setMaxNamespaces_revertsWithoutRole() public {
-        bytes32 govRole = reg.GOVERNANCE_ROLE();
-        vm.expectRevert(
-            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, alice, govRole)
-        );
-        vm.prank(alice);
-        reg.setMaxNamespacesPerPublisher(50);
     }
 
     // -----------------------------------------------------------------

@@ -27,7 +27,6 @@ abstract contract OperatorRegistryFixture is Test {
     uint256 internal constant SUPPLY0 = 1_000_000_000e18;
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant START_TS = 1_800_000_000;
-    uint256 internal constant COOLDOWN = 1 hours;
     uint256 internal constant MAX_MULTIADDR = 1024;
     uint256 internal constant OP_TOKENS = 1_000_000e18;
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
@@ -38,20 +37,24 @@ abstract contract OperatorRegistryFixture is Test {
     OperatorRegistry internal registry;
 
     address internal admin = address(0xA11CE);
+    address internal foundation = address(0xF00D);
     uint64 internal e0;
 
     function setUp() public virtual {
         vm.warp(START_TS);
         token = new Token(admin);
         verifier = new MockEd25519Verifier();
-        registry = new OperatorRegistry(token, verifier, admin, K, COOLDOWN, MAX_MULTIADDR, TERMS_HASH);
+        registry = new OperatorRegistry(token, verifier, admin, K, TERMS_HASH);
         e0 = _ep();
 
         bytes32 pauser = registry.PAUSER_ROLE();
+        bytes32 foundationRole = registry.FOUNDATION_ROLE();
         vm.startPrank(admin);
-        registry.grantRole(pauser, admin);
+        registry.grantRole(foundationRole, foundation);
         token.approve(address(registry), type(uint256).max);
         vm.stopPrank();
+        vm.prank(foundation);
+        registry.grantRole(pauser, admin);
     }
 
     function _ep() internal view returns (uint64) {
@@ -136,8 +139,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(registry.k(), K);
         assertEq(registry.minDeclaredMbps(), 100);
         assertEq(registry.epochLength(), EPOCH);
-        assertEq(registry.multiaddrUpdateCooldown(), COOLDOWN);
-        assertEq(registry.maxMultiaddrSize(), MAX_MULTIADDR);
         assertEq(registry.currentTermsHash(), TERMS_HASH);
         assertEq(registry.currentRate(), RATE0, "the deploy epoch reads the live rate");
         assertEq(registry.cumulativeRate(e0 - 1), 0);
@@ -164,7 +165,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     ///         epoch 1 and an operator joining in epoch 0 pays from epoch 1.
     function test_deployInEpochZero_chargesFromEpochOne() public {
         vm.warp(1000);
-        OperatorRegistry early = new OperatorRegistry(token, verifier, admin, K, 0, MAX_MULTIADDR, TERMS_HASH);
+        OperatorRegistry early = new OperatorRegistry(token, verifier, admin, K, TERMS_HASH);
         assertEq(early.startEpoch(), 1);
         assertEq(early.currentRate(), RATE0);
         assertEq(early.cumulativeRate(0), 0);
@@ -192,7 +193,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     ///         the step's limits measure from the launch `k`.
     function test_scaleK_inDeployEpochZero() public {
         vm.warp(1000);
-        OperatorRegistry early = new OperatorRegistry(token, verifier, admin, K, 0, MAX_MULTIADDR, TERMS_HASH);
+        OperatorRegistry early = new OperatorRegistry(token, verifier, admin, K, TERMS_HASH);
         vm.prank(admin);
         early.scaleK(12_000, 0);
         assertEq(early.k(), 1.2e9);
@@ -205,30 +206,26 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
     function test_constructor_revertsOnZeroAddresses() public {
         vm.expectRevert(OperatorRegistry.ZeroAddress.selector);
-        new OperatorRegistry(IERC20(address(0)), verifier, admin, K, 0, MAX_MULTIADDR, TERMS_HASH);
+        new OperatorRegistry(IERC20(address(0)), verifier, admin, K, TERMS_HASH);
         vm.expectRevert(OperatorRegistry.ZeroAddress.selector);
-        new OperatorRegistry(token, IEd25519Verifier(address(0)), admin, K, 0, MAX_MULTIADDR, TERMS_HASH);
+        new OperatorRegistry(token, IEd25519Verifier(address(0)), admin, K, TERMS_HASH);
         vm.expectRevert(OperatorRegistry.ZeroAddress.selector);
-        new OperatorRegistry(token, verifier, address(0), K, 0, MAX_MULTIADDR, TERMS_HASH);
+        new OperatorRegistry(token, verifier, address(0), K, TERMS_HASH);
     }
 
     function test_constructor_revertsOnZeroK() public {
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.KStepOutOfBounds.selector, 0, 0));
-        new OperatorRegistry(token, verifier, admin, 0, 0, MAX_MULTIADDR, TERMS_HASH);
+        new OperatorRegistry(token, verifier, admin, 0, TERMS_HASH);
     }
 
     function test_constructor_revertsOnZeroTermsHash() public {
         vm.expectRevert(OperatorRegistry.ZeroTermsHash.selector);
-        new OperatorRegistry(token, verifier, admin, K, 0, MAX_MULTIADDR, bytes32(0));
+        new OperatorRegistry(token, verifier, admin, K, bytes32(0));
     }
 
-    function test_constructor_revertsOnRegistryParamsOutOfBounds() public {
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, 1 days + 1, 0, 1 days));
-        new OperatorRegistry(token, verifier, admin, K, 1 days + 1, MAX_MULTIADDR, TERMS_HASH);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, 63, 64, 1024));
-        new OperatorRegistry(token, verifier, admin, K, 0, 63, TERMS_HASH);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, 1025, 64, 1024));
-        new OperatorRegistry(token, verifier, admin, K, 0, 1025, TERMS_HASH);
+    function test_frozenConstants_readable() public view {
+        assertEq(registry.maxMultiaddrSize(), 1024);
+        assertEq(registry.MAX_MULTIADDR_SIZE(), 1024);
     }
 
     // -----------------------------------------------------------------
@@ -1224,7 +1221,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     }
 
     function test_scaleK_neverReachesZero() public {
-        OperatorRegistry tiny = new OperatorRegistry(token, verifier, admin, 1, 0, MAX_MULTIADDR, TERMS_HASH);
+        OperatorRegistry tiny = new OperatorRegistry(token, verifier, admin, 1, TERMS_HASH);
         vm.prank(admin);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.KStepOutOfBounds.selector, 0, 1));
         tiny.scaleK(5000, e0);
@@ -1404,7 +1401,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.reclaimNodeId(_nodeId(op), hex"01");
         vm.stopPrank();
 
-        vm.warp(block.timestamp + COOLDOWN);
         vm.startPrank(op);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         registry.updateMultiaddrs(hex"01");
@@ -1445,8 +1441,26 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.pause();
     }
 
-    function test_pauserRole_isAdministeredByGovernance() public view {
-        assertEq(registry.getRoleAdmin(registry.PAUSER_ROLE()), registry.GOVERNANCE_ROLE());
+    function test_pauserRole_isAdministeredByFoundation() public view {
+        assertEq(registry.getRoleAdmin(registry.PAUSER_ROLE()), registry.FOUNDATION_ROLE());
+    }
+
+    function test_foundationRole_isAdministeredByGovernance() public view {
+        assertEq(registry.getRoleAdmin(registry.FOUNDATION_ROLE()), registry.GOVERNANCE_ROLE());
+    }
+
+    function test_pauserRole_governanceCannotGrant() public {
+        bytes32 pauser = registry.PAUSER_ROLE();
+        _expectMissingRole(admin, registry.FOUNDATION_ROLE());
+        vm.prank(admin);
+        registry.grantRole(pauser, address(0xBEEF));
+    }
+
+    function test_foundationRole_isRenounceable() public {
+        bytes32 foundationRole = registry.FOUNDATION_ROLE();
+        vm.prank(foundation);
+        registry.renounceRole(foundationRole, foundation);
+        assertFalse(registry.hasRole(foundationRole, foundation));
     }
 
     // -----------------------------------------------------------------
@@ -1460,18 +1474,20 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         _expectMissingRole(op, gov);
         vm.prank(op);
         registry.setMinDeclaredMbps(200);
+    }
 
-        _expectMissingRole(op, gov);
+    function test_setCurrentTermsHash_onlyFoundation() public {
+        address op = _newOp("op");
+        bytes32 foundationRole = registry.FOUNDATION_ROLE();
+
+        _expectMissingRole(op, foundationRole);
         vm.prank(op);
         registry.setCurrentTermsHash(keccak256("v2"));
 
-        _expectMissingRole(op, gov);
-        vm.prank(op);
-        registry.setMultiaddrUpdateCooldown(0);
-
-        _expectMissingRole(op, gov);
-        vm.prank(op);
-        registry.setMaxMultiaddrSize(512);
+        // Governance holds no foundation power.
+        _expectMissingRole(admin, foundationRole);
+        vm.prank(admin);
+        registry.setCurrentTermsHash(keccak256("v2"));
     }
 
     function test_renounceRole_governanceRoleReverts() public {
@@ -1480,30 +1496,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
         registry.renounceRole(gov, admin);
         assertTrue(registry.hasRole(gov, admin));
-    }
-
-    function test_setMultiaddrUpdateCooldown_boundsAndEvent() public {
-        vm.startPrank(admin);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, 1 days + 1, 0, 1 days));
-        registry.setMultiaddrUpdateCooldown(1 days + 1);
-        vm.expectEmit(false, false, false, true, address(registry));
-        emit OperatorRegistry.MultiaddrUpdateCooldownUpdated(COOLDOWN, 1 days);
-        registry.setMultiaddrUpdateCooldown(1 days);
-        vm.stopPrank();
-        assertEq(registry.multiaddrUpdateCooldown(), 1 days);
-    }
-
-    function test_setMaxMultiaddrSize_boundsAndEvent() public {
-        vm.startPrank(admin);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, 63, 64, 1024));
-        registry.setMaxMultiaddrSize(63);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, 1025, 64, 1024));
-        registry.setMaxMultiaddrSize(1025);
-        vm.expectEmit(false, false, false, true, address(registry));
-        emit OperatorRegistry.MaxMultiaddrSizeUpdated(MAX_MULTIADDR, 64);
-        registry.setMaxMultiaddrSize(64);
-        vm.stopPrank();
-        assertEq(registry.maxMultiaddrSize(), 64);
     }
 
     // -----------------------------------------------------------------
@@ -1529,7 +1521,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         bytes32 next = keccak256("decdn operator terms v2");
         vm.expectEmit(false, false, false, true, address(registry));
         emit OperatorRegistry.CurrentTermsHashUpdated(TERMS_HASH, next);
-        vm.prank(admin);
+        vm.prank(foundation);
         registry.setCurrentTermsHash(next);
         assertEq(registry.currentTermsHash(), next);
 
@@ -1543,7 +1535,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     }
 
     function test_setCurrentTermsHash_revertsOnZero() public {
-        vm.prank(admin);
+        vm.prank(foundation);
         vm.expectRevert(OperatorRegistry.ZeroTermsHash.selector);
         registry.setCurrentTermsHash(bytes32(0));
     }
@@ -1561,7 +1553,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(info.nodeId, _nodeId(op));
         assertEq(info.ethAddress, op);
         assertTrue(info.active);
-        assertEq(info.lastMultiaddrUpdate, block.timestamp);
         assertEq(info.multiaddrs, hex"c0ffee");
         assertEq(info.regionHint, "us-east");
         assertEq(registry.nodeIdToAddress(_nodeId(op)), op);
@@ -1667,7 +1658,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
     function test_bindNodeId_rebindRequiresNoTermsAcceptance() public {
         address op = _onboard("op", 0, 0);
-        vm.prank(admin);
+        vm.prank(foundation);
         registry.setCurrentTermsHash(keccak256("decdn operator terms v2"));
         bytes32 rotated = keccak256("rotated");
         vm.prank(op);
@@ -1728,13 +1719,8 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     // Multiaddrs and region (ADR 030)
     // -----------------------------------------------------------------
 
-    function test_updateMultiaddrs_cooldownAndSize() public {
+    function test_updateMultiaddrs_sizeAndBackToBack() public {
         address op = _onboard("op", 0, 0);
-        vm.prank(op);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MultiaddrCooldownActive.selector, START_TS + COOLDOWN));
-        registry.updateMultiaddrs(hex"01");
-
-        vm.warp(START_TS + COOLDOWN);
         bytes memory big = new bytes(MAX_MULTIADDR + 1);
         vm.prank(op);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MultiaddrsTooLarge.selector, MAX_MULTIADDR + 1, 1024));
@@ -1745,13 +1731,10 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.prank(op);
         registry.updateMultiaddrs(hex"beef");
         assertEq(registry.getNodeByAddress(op).multiaddrs, hex"beef");
-        assertEq(registry.getNodeByAddress(op).lastMultiaddrUpdate, START_TS + COOLDOWN);
 
         vm.prank(op);
-        vm.expectRevert(
-            abi.encodeWithSelector(OperatorRegistry.MultiaddrCooldownActive.selector, START_TS + 2 * COOLDOWN)
-        );
         registry.updateMultiaddrs(hex"01");
+        assertEq(registry.getNodeByAddress(op).multiaddrs, hex"01");
     }
 
     function test_updateMultiaddrs_revertsWhenNotRegistered() public {
@@ -1982,9 +1965,8 @@ contract OperatorRegistryInvariantTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         token = new Token(admin);
-        registry = new OperatorRegistry(
-            token, new MockEd25519Verifier(), admin, 1e9, 0, 1024, keccak256("decdn operator terms v1")
-        );
+        registry =
+            new OperatorRegistry(token, new MockEd25519Verifier(), admin, 1e9, keccak256("decdn operator terms v1"));
         handler = new OperatorRegistryHandler(registry, token, admin);
         vm.prank(admin);
         token.transfer(address(handler), 100_000_000e18);
@@ -2079,7 +2061,7 @@ contract OperatorRegistryRealVerifierTest is Test {
         vm.warp(1_800_000_000);
         token = new Token(admin);
         verifier = new Ed25519Verifier();
-        registry = new OperatorRegistry(token, verifier, admin, 1e9, 0, 1024, REG_TERMS_HASH);
+        registry = new OperatorRegistry(token, verifier, admin, 1e9, REG_TERMS_HASH);
 
         vm.prank(admin);
         token.transfer(REG_OPERATOR, 10_000e18);

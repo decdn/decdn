@@ -568,11 +568,8 @@ pub struct PoolEarnings {
 /// The pending protocol share of one operator in one `PaymentPool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolShare {
-    /// Micro-USDC waiting for a sweep (`pending(operator).usdcAmount`).
+    /// Micro-USDC waiting for a sweep (`pending(operator)`).
     pub pending_micro_usdc: u64,
-    /// The paid-proportional bytes that ride with it
-    /// (`pending(operator).servedBytes`).
-    pub pending_bytes: u64,
 }
 
 /// The settlements landed in one period, summed.

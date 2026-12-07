@@ -31,8 +31,8 @@ contract LoopbackCctpTest is Test {
         bytes32 to = bytes32(uint256(uint160(address(receiver))));
         vm.recordLogs();
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](2);
-        shares[0] = PaymentPoolBase.SweepShare({ operator: operator, servedBytes: 777, amount: 32e6 });
-        shares[1] = PaymentPoolBase.SweepShare({ operator: other, servedBytes: 333, amount: 8e6 });
+        shares[0] = PaymentPoolBase.SweepShare({ operator: operator, amount: 32e6 });
+        shares[1] = PaymentPoolBase.SweepShare({ operator: other, amount: 8e6 });
         cctp.depositForBurnWithHook(40e6, 0, to, address(usdc), to, 0, 2000, abi.encode(shares));
         vm.stopPrank();
 

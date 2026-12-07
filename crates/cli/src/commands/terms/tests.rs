@@ -45,7 +45,7 @@ fn embedded_terms_hash_is_nonzero_and_versioned() {
 /// `cast keccak 0x$(xxd -p -c1000000 crates/cli/TERMS.md)`).
 /// Editing TERMS.md deliberately flips this — that is intended: the hash is
 /// consensus-critical, so a terms change is a gated event that must be paired
-/// with a governance `setCurrentTermsHash` bump and a new deploy value.
+/// with a foundation `setCurrentTermsHash` bump and a new deploy value.
 #[test]
 fn embedded_terms_hash_matches_committed_terms_md() {
     let expected = alloy::primitives::b256!(
@@ -55,7 +55,7 @@ fn embedded_terms_hash_matches_committed_terms_md() {
         terms_hash(),
         expected,
         "TERMS.md changed — update this lock AND the network's currentTermsHash \
-         (governance setCurrentTermsHash + CURRENT_TERMS_HASH deploy value)"
+         (foundation setCurrentTermsHash + CURRENT_TERMS_HASH deploy value)"
     );
 }
 

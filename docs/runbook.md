@@ -331,9 +331,9 @@ mechanism.
 3. **If you believe the entry is wrong, raise it with the region's body.**
    There is no per-entry appeal contract. Only the body registered for the
    region can call `removeTag`: for it this is one transaction, no vote. If the
-   body will not act, governance must replace it with `deregisterRegionalBody`
-   then `registerRegionalBody`, and the new body removes the tag. That is two
-   governance actions, so budget more than one timelock cycle. A removal lifts
+   body will not act, the foundation replaces it with `deregisterRegionalBody`
+   then `registerRegionalBody`, and the new body removes the tag. The foundation
+   acts directly, with no vote and no timelock delay. A removal lifts
    the tag refusal only. The node's eviction of the blob stays in place.
    Semantics:
    [ADR 011 § Removing a wrongful entry](../adr/011-content-takedown.md#removing-a-wrongful-entry).
@@ -733,9 +733,12 @@ holds no vote weight. A lapse is sticky. The operator stays out until it acts,
 also when the rate later falls. Lapsed epochs are not charged, and the rest of
 the deposit stays withdrawable. Payment is not gated: clients that reach the
 node still pay it. A lapsed operator leaves the network capacity total only
-after someone settles it. Any caller can run
-`cast send $OPERATOR_REGISTRY "poke(address)" <operator>` to do that. Until
-then the operator stays in the total, which only raises quorum.
+after someone settles it. Nodes have no incentive to settle a lapsed peer, and
+no node-side keeper does it. The foundation, or anyone, settles lapsed
+operators in a batch. Any caller can run
+`cast send $OPERATOR_REGISTRY "poke(address[])" "[<operator>,<operator>]"` to
+do that (`poke(address)` settles one). Until then the operator stays in the
+total, which only raises quorum.
 
 **Remediate:**
 
@@ -1037,8 +1040,8 @@ CCTP minimum fee, the messenger can refuse a total below it.
    failed read sends no transaction. For each pool with a share it prints the
    batch total, the number of operators in the batch and any listed operator
    it skipped. After the sweep it prints the transaction, the `SweepSent`
-   total and bridge fee, and one line per swept operator with its share and
-   served bytes. `--json` gives the same data as JSON, with `pending` and
+   total and bridge fee, and one line per swept operator with its share.
+   `--json` gives the same data as JSON, with `pending` and
    `batch` in place of the count and the skipped list.
    `--pool eip155:<chainId>:<address>` sweeps one pool. The operator keystore
    pays the gas on each payment chain.

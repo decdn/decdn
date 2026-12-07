@@ -19,7 +19,7 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 | `OriginAssignment` | Namespace origin sets: a vetted publisher seats and unseats registered nodes as origins for its namespaces | [011](../adr/011-content-takedown.md) |
 | `ManualVettingPolicy` | Genesis vetting policy: a `VETTER_ROLE` holder approves which publishers may seat origins | [011](../adr/011-content-takedown.md#vetting-policies) |
 | `OpenVettingPolicy` | Vetting policy that vets every publisher; for local and test deployments only | [011](../adr/011-content-takedown.md#vetting-policies) |
-| `ContentBlacklist` | Regional notice lists of one-way deny tags, each written only by the body governance registers for that region, plus an append-only mutation ledger nodes follow | [011](../adr/011-content-takedown.md) |
+| `ContentBlacklist` | Regional notice lists of one-way deny tags, each written only by the body the foundation registers for that region, plus an append-only mutation ledger nodes follow | [011](../adr/011-content-takedown.md) |
 | `PublisherRegistry` | Permissionless namespace creation and two-step namespace ownership transfer | [002](../adr/002-content-addressing.md) |
 | `DecdnGovernor` | Capacity-weighted on-chain governor with a Timelock executor; sensitive proposals need two thirds of votes cast, a 20% quorum and a 7-day delay | [036](../adr/036-capacity-voting-weight.md), [009](../adr/009-governance.md) |
 | `Ed25519Verifier` | RFC 8032 PureEdDSA verifier (crypto-lib EIP-6565) with strict canonicalization guards | — |

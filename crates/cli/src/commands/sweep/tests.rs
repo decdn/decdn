@@ -122,10 +122,9 @@ fn receipt(logs: Vec<Log>) -> TransactionReceipt {
     }
 }
 
-fn swept(operator: Address, amount: u64, bytes: u64) -> LogData {
+fn swept(operator: Address, amount: u64) -> LogData {
     PaymentPool::Swept {
         operator,
-        servedBytes: U256::from(bytes),
         amount: U256::from(amount),
     }
     .encode_log_data()
@@ -144,17 +143,16 @@ fn sweep_sent(amount: u64, max_fee: u64) -> LogData {
 #[test]
 fn swept_shares_and_total_are_read_from_the_pools_events() {
     let r = receipt(vec![
-        log(Address::repeat_byte(0x01), swept(OPERATOR, 9, 9)),
+        log(Address::repeat_byte(0x01), swept(OPERATOR, 9)),
         log(Address::repeat_byte(0x01), sweep_sent(9, 9)),
-        log(POOL, swept(OPERATOR, 1_500_000, 4_096)),
-        log(POOL, swept(OTHER, 500_000, 1_024)),
+        log(POOL, swept(OPERATOR, 1_500_000)),
+        log(POOL, swept(OTHER, 500_000)),
         log(POOL, sweep_sent(2_000_000, 7)),
     ]);
     let events = swept_from_receipt(&r, POOL);
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].operator, OPERATOR);
     assert_eq!(events[0].amount, U256::from(1_500_000u64));
-    assert_eq!(events[0].servedBytes, U256::from(4_096u64));
     assert_eq!(events[1].operator, OTHER);
     let sent = sweep_sent_from_receipt(&r, POOL).expect("the pool's SweepSent");
     assert_eq!(sent.amount, U256::from(2_000_000u64));
@@ -164,16 +162,15 @@ fn swept_shares_and_total_are_read_from_the_pools_events() {
 }
 
 /// The hook data is `abi.encode(SweepShare[])`: an offset word, the length,
-/// then one `(operator, servedBytes, amount)` entry per operator. This pins
+/// then one `(operator, amount)` entry per operator. This pins
 /// the decode to the layout `CctpSweepReceiver` decodes.
 #[test]
 fn sweep_shares_decode_the_hook_data_layout() {
     let mut hook = Vec::new();
     hook.extend_from_slice(U256::from(0x20u64).to_be_bytes::<32>().as_slice());
     hook.extend_from_slice(U256::from(2u64).to_be_bytes::<32>().as_slice());
-    for (operator, bytes, amount) in [(OPERATOR, 4_096u64, 1_500_000u64), (OTHER, 1_024, 500_000)] {
+    for (operator, amount) in [(OPERATOR, 1_500_000u64), (OTHER, 500_000)] {
         hook.extend_from_slice(operator.into_word().as_slice());
-        hook.extend_from_slice(U256::from(bytes).to_be_bytes::<32>().as_slice());
         hook.extend_from_slice(U256::from(amount).to_be_bytes::<32>().as_slice());
     }
     let mut message = vec![0u8; HOOK_DATA];
@@ -181,7 +178,6 @@ fn sweep_shares_decode_the_hook_data_layout() {
     let shares = sweep_shares(&message).expect("the hook data decodes");
     assert_eq!(shares.len(), 2);
     assert_eq!(shares[0].operator, OPERATOR);
-    assert_eq!(shares[0].servedBytes, U256::from(4_096u64));
     assert_eq!(shares[0].amount, U256::from(1_500_000u64));
     assert_eq!(shares[1].operator, OTHER);
     assert_eq!(
@@ -189,12 +185,10 @@ fn sweep_shares_decode_the_hook_data_layout() {
         vec![
             PaymentPool::SweepShare {
                 operator: OPERATOR,
-                servedBytes: U256::from(4_096u64),
                 amount: U256::from(1_500_000u64),
             },
             PaymentPool::SweepShare {
                 operator: OTHER,
-                servedBytes: U256::from(1_024u64),
                 amount: U256::from(500_000u64),
             },
         ]
@@ -239,12 +233,10 @@ fn cctp_message(source: u32, nonce: B256, caller: Address) -> Bytes {
         &vec![
             PaymentPool::SweepShare {
                 operator: OPERATOR,
-                servedBytes: U256::from(4_096u64),
                 amount: U256::from(1_500_000u64),
             },
             PaymentPool::SweepShare {
                 operator: OTHER,
-                servedBytes: U256::from(1_024u64),
                 amount: U256::from(500_000u64),
             },
         ]
@@ -274,8 +266,8 @@ fn sweep_receipt() -> TransactionReceipt {
         message: cctp_message(3, B256::ZERO, RECEIVER),
     };
     receipt(vec![
-        log(POOL, swept(OPERATOR, 1_500_000, 4_096)),
-        log(POOL, swept(OTHER, 500_000, 1_024)),
+        log(POOL, swept(OPERATOR, 1_500_000)),
+        log(POOL, swept(OTHER, 500_000)),
         log(POOL, sweep_sent(2_000_000, 0)),
         log(Address::repeat_byte(0xEE), sent.encode_log_data()),
     ])
@@ -493,7 +485,6 @@ fn a_failed_line_prints_its_tx_and_swept_shares() {
     line.swept = vec![SweptShare {
         operator: OPERATOR,
         micro_usdc: 900,
-        served_bytes: 7,
     }];
     line.fail(SweepOutcome::Failed, &anyhow::anyhow!("no SweepSent event"));
     let text = line.text();
@@ -564,7 +555,7 @@ fn the_run_fails_on_a_failed_or_reverting_pool() {
 
 /// The ABI answer of `pending` with `micro` micro-USDC.
 fn pending_answer(micro: u64) -> Bytes {
-    Bytes::from((U256::from(10u8), U256::from(micro)).abi_encode())
+    Bytes::from(U256::from(micro).abi_encode())
 }
 
 /// A mocked pool that answers `pending` with `shares`, then
@@ -741,7 +732,7 @@ async fn a_failed_simulation_is_an_error() {
 /// The receipt of a sweep of `OPERATOR`'s 900 micro-USDC, with its `SweepSent`
 /// event when `sweep_sent` is true.
 fn landed(sweep_sent: bool) -> TransactionReceipt {
-    let mut logs = vec![log(POOL, swept(OPERATOR, 900, 7))];
+    let mut logs = vec![log(POOL, swept(OPERATOR, 900))];
     if sweep_sent {
         logs.push(log(POOL, self::sweep_sent(900, 3)));
     }

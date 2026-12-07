@@ -6,6 +6,7 @@ import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 import { IGovernor } from "@openzeppelin/contracts/governance/IGovernor.sol";
+import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
@@ -13,6 +14,8 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
+import { OriginAssignment } from "../src/OriginAssignment.sol";
+import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
@@ -90,6 +93,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     FeeRouter internal router;
     ContentBlacklist internal blacklist;
     PublisherRegistry internal registry;
+    OriginAssignment internal originAssignment;
+    ManualVettingPolicy internal vettingPolicy;
     TimelockController internal timelock;
     DecdnGovernor internal gov;
 
@@ -102,6 +107,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     address internal voter2 = address(0xCCCC);
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
     address internal multisig = address(0xC0DE);
+    address internal foundation = address(0xF0F0);
     address internal feeRecipient = address(0xFEE);
     bytes32 internal constant REGION_DE = bytes32("DE");
 
@@ -123,6 +129,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             ed25519Verifier: ed25519,
             deployer: address(this),
             emergencyMultisig: multisig,
+            foundation: foundation,
             // Token is minted entirely to the test harness so it can fund
             // operator deposits downstream.
             initialTokenHolder: address(this),
@@ -133,8 +140,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            multiaddrUpdateCooldown: 0,
-            maxMultiaddrSize: 1024,
             currentTermsHash: TERMS_HASH,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
@@ -146,6 +151,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         router = d.router;
         blacklist = d.blacklist;
         registry = d.registry;
+        originAssignment = d.originAssignment;
+        vettingPolicy = d.vettingPolicy;
         timelock = d.timelock;
         gov = d.governor;
 
@@ -395,38 +402,28 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertEq(operatorRegistry.k(), kBefore * 9000 / 10_000);
     }
 
-    function test_lifecycle_OperatorRegistry_setCurrentTermsHash_happy() public {
+    /// @notice The terms hash is a foundation call: it needs no proposal, and
+    ///         a Timelock proposal for it reverts at execution.
+    function test_foundation_setCurrentTermsHash() public {
         bytes32 newHash = keccak256("decdn operator terms v2");
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setCurrentTermsHash, (newHash)));
+        vm.prank(foundation);
+        operatorRegistry.setCurrentTermsHash(newHash);
         assertEq(operatorRegistry.currentTermsHash(), newHash);
-    }
 
-    function test_lifecycle_OperatorRegistry_setMultiaddrUpdateCooldown_happy() public {
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMultiaddrUpdateCooldown, (1 hours)));
-        assertEq(operatorRegistry.multiaddrUpdateCooldown(), 1 hours);
-    }
-
-    function test_lifecycle_OperatorRegistry_setMultiaddrUpdateCooldown_outOfBounds() public {
         _runLifecycleExpectExecuteRevert(
             address(operatorRegistry),
-            abi.encodeCall(OperatorRegistry.setMultiaddrUpdateCooldown, (uint256(2 days))),
-            abi.encodeWithSelector(
-                OperatorRegistry.ParamOutOfBounds.selector, uint256(2 days), uint256(0), uint256(1 days)
-            )
+            abi.encodeCall(OperatorRegistry.setCurrentTermsHash, (keccak256("v3"))),
+            _missingRole(address(timelock), FOUNDATION_ROLE)
         );
     }
 
-    function test_lifecycle_OperatorRegistry_setMaxMultiaddrSize_happy() public {
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMaxMultiaddrSize, (512)));
-        assertEq(operatorRegistry.maxMultiaddrSize(), 512);
+    function _missingRole(address account, bytes32 role) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, account, role);
     }
 
-    function test_lifecycle_OperatorRegistry_setMaxMultiaddrSize_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(operatorRegistry),
-            abi.encodeCall(OperatorRegistry.setMaxMultiaddrSize, (uint256(32))),
-            abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, uint256(32), uint256(64), uint256(1024))
-        );
+    function test_frozenConstants_readableOnChain() public view {
+        assertEq(operatorRegistry.maxMultiaddrSize(), 1024);
+        assertEq(originAssignment.MAX_ORIGINS_PER_NAMESPACE(), 10);
     }
 
     // =================================================================
@@ -482,15 +479,13 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     // =================================================================
-    // ContentBlacklist (2 setters)
+    // ContentBlacklist (2 foundation calls)
     // =================================================================
 
-    function test_lifecycle_ContentBlacklist_registerRegionalBody_happy() public {
+    function test_foundation_registerRegionalBody_happy() public {
         address regionalBody = address(0xEEEE01);
-        uint256 id = _runLifecycle(
-            address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
-        );
-        assertFalse(gov.isSensitive(id));
+        vm.prank(foundation);
+        blacklist.registerRegionalBody(REGION_DE, regionalBody);
         assertEq(blacklist.regionalBodyOf(REGION_DE), regionalBody);
         assertEq(blacklist.regionOfBody(regionalBody), REGION_DE);
 
@@ -501,40 +496,107 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertTrue(blacklist.isTagged(REGION_DE, tag));
     }
 
-    function test_lifecycle_ContentBlacklist_registerRegionalBody_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, address(0))),
-            abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector)
-        );
+    function test_foundation_registerRegionalBody_zeroAddressReverts() public {
+        vm.prank(foundation);
+        vm.expectRevert(abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector));
+        blacklist.registerRegionalBody(REGION_DE, address(0));
     }
 
-    function test_lifecycle_ContentBlacklist_deregisterRegionalBody_happy() public {
+    function test_foundation_deregisterRegionalBody_happy() public {
         address regionalBody = address(0xEEEE02);
-        _runLifecycle(
-            address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
-        );
-        uint256 id =
-            _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)));
-        assertFalse(gov.isSensitive(id));
+        vm.startPrank(foundation);
+        blacklist.registerRegionalBody(REGION_DE, regionalBody);
+        blacklist.deregisterRegionalBody(REGION_DE);
+        vm.stopPrank();
         assertEq(blacklist.regionalBodyOf(REGION_DE), address(0));
         assertEq(blacklist.regionOfBody(regionalBody), bytes32(0));
     }
 
-    function test_lifecycle_ContentBlacklist_deregisterRegionalBody_outOfBounds() public {
+    function test_foundation_deregisterRegionalBody_unregisteredReverts() public {
+        vm.prank(foundation);
+        vm.expectRevert(abi.encodeWithSelector(ContentBlacklist.RegionalBodyNotRegistered.selector, REGION_DE));
+        blacklist.deregisterRegionalBody(REGION_DE);
+    }
+
+    /// @notice A Timelock proposal cannot register a regional body: the
+    ///         call needs `FOUNDATION_ROLE`.
+    function test_lifecycle_registerRegionalBody_timelockDenied() public {
         _runLifecycleExpectExecuteRevert(
             address(blacklist),
-            abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)),
-            abi.encodeWithSelector(ContentBlacklist.RegionalBodyNotRegistered.selector, REGION_DE)
+            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, address(0xEEEE03))),
+            _missingRole(address(timelock), FOUNDATION_ROLE)
         );
     }
 
     // =================================================================
-    // PublisherRegistry (1 setter)
+    // Replacing the foundation (a sensitive proposal)
     // =================================================================
 
-    function test_lifecycle_PublisherRegistry_setMaxNamespacesPerPublisher_happy() public {
-        _runLifecycle(address(registry), abi.encodeCall(PublisherRegistry.setMaxNamespacesPerPublisher, (uint256(500))));
-        assertEq(registry.maxNamespacesPerPublisher(), 500);
+    /// @notice The Timelock holds `GOVERNANCE_ROLE`, the admin of
+    ///         `FOUNDATION_ROLE`. One proposal revokes the foundation and
+    ///         grants its successor on every foundation target. The proposal
+    ///         is sensitive because it calls `grantRole` and `revokeRole`.
+    function test_lifecycle_replaceFoundation_isSensitiveAndMovesEveryRole() public {
+        address successor = address(0xF0F1);
+        address[5] memory targetList = [
+            address(operatorRegistry),
+            address(router),
+            address(blacklist),
+            address(originAssignment),
+            address(vettingPolicy)
+        ];
+        address[] memory targets = new address[](10);
+        uint256[] memory values = new uint256[](10);
+        bytes[] memory calldatas = new bytes[](10);
+        for (uint256 i = 0; i < targetList.length; i++) {
+            targets[2 * i] = targetList[i];
+            calldatas[2 * i] = abi.encodeCall(IAccessControl.revokeRole, (FOUNDATION_ROLE, foundation));
+            targets[2 * i + 1] = targetList[i];
+            calldatas[2 * i + 1] = abi.encodeCall(IAccessControl.grantRole, (FOUNDATION_ROLE, successor));
+        }
+        string memory desc = "replace the foundation";
+
+        vm.prank(proposer);
+        uint256 id = gov.propose(targets, values, calldatas, desc);
+        assertTrue(gov.isSensitive(id), "replacing the foundation is sensitive");
+
+        vm.warp(block.timestamp + gov.votingDelay() + 1);
+        vm.prank(proposer);
+        gov.castVote(id, 1);
+        vm.prank(voter1);
+        gov.castVote(id, 1);
+        vm.prank(voter2);
+        gov.castVote(id, 1);
+        vm.warp(block.timestamp + gov.votingPeriod() + 1);
+        bytes32 descHash = keccak256(bytes(desc));
+        gov.queue(targets, values, calldatas, descHash);
+        vm.warp(gov.proposalEta(id) + 1);
+        gov.execute(targets, values, calldatas, descHash);
+
+        for (uint256 i = 0; i < targetList.length; i++) {
+            IAccessControl t = IAccessControl(targetList[i]);
+            assertFalse(t.hasRole(FOUNDATION_ROLE, foundation), "old foundation revoked");
+            assertTrue(t.hasRole(FOUNDATION_ROLE, successor), "successor granted");
+        }
+        vm.prank(successor);
+        operatorRegistry.setCurrentTermsHash(keccak256("successor terms"));
+        vm.prank(foundation);
+        vm.expectRevert(_missingRole(foundation, FOUNDATION_ROLE));
+        operatorRegistry.setCurrentTermsHash(keccak256("old foundation terms"));
+    }
+
+    /// @notice The foundation does not hold `GOVERNANCE_ROLE`, so it cannot
+    ///         grant `FOUNDATION_ROLE` to itself or anyone else.
+    function test_foundation_cannotGrantFoundationRole() public {
+        vm.prank(foundation);
+        vm.expectRevert(_missingRole(foundation, GOVERNANCE_ROLE));
+        operatorRegistry.grantRole(FOUNDATION_ROLE, address(0xBAD));
+    }
+
+    /// @notice The foundation cannot set its own payee.
+    function test_foundation_cannotSetFeeRecipient() public {
+        vm.prank(foundation);
+        vm.expectRevert(_missingRole(foundation, GOVERNANCE_ROLE));
+        router.setFeeRecipient(foundation);
     }
 }

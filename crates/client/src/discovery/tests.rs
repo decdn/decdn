@@ -8,7 +8,6 @@ fn node_info(node_id: [u8; 32], active: bool) -> OperatorRegistry::NodeInfo {
         nodeId: FixedBytes::from(node_id),
         ethAddress: Address::repeat_byte(0xab),
         active,
-        lastMultiaddrUpdate: 0,
         multiaddrs: Bytes::new(),
         regionHint: "US".to_string(),
     }

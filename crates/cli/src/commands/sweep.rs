@@ -7,7 +7,7 @@
 //! plus any `--with` operators that agree to share the governance-chain
 //! receive. The pool burns the batch total over CCTP V2 to the governance
 //! chain's `CctpSweepReceiver` when it is non-zero, with one `SweepShare`
-//! (operator, served bytes, amount) per swept operator as the hook data. The
+//! (operator, amount) per swept operator as the hook data. The
 //! pool sets no floor, and this command sends whenever the batch total is
 //! non-zero. CCTP then needs an attestation from Circle's attestation service
 //! (Iris). `receive-sweeps` finds every batch that carried the operator's
@@ -203,8 +203,6 @@ pub(crate) struct SweptShare {
     pub(crate) operator: Address,
     /// The share sent, micro-USDC.
     pub(crate) micro_usdc: u64,
-    /// The served bytes sent with it.
-    pub(crate) served_bytes: u64,
 }
 
 /// What `decdn node sweep` did with one pool.
@@ -338,10 +336,9 @@ impl SweepLine {
         std::iter::once(head)
             .chain(self.swept.iter().map(|share| {
                 format!(
-                    "  operator={} swept_usdc={} served_bytes={}",
+                    "  operator={} swept_usdc={}",
                     share.operator,
-                    format_usdc(share.micro_usdc),
-                    share.served_bytes
+                    format_usdc(share.micro_usdc)
                 )
             }))
             .collect::<Vec<_>>()
@@ -438,7 +435,7 @@ async fn plan_on<P: Provider>(
         .await?;
         line.pending.push(PendingShare {
             operator,
-            micro_usdc: u64::try_from(share.usdcAmount).unwrap_or(u64::MAX),
+            micro_usdc: u64::try_from(share).unwrap_or(u64::MAX),
         });
     }
     let max_batch = bounded(
@@ -576,7 +573,6 @@ async fn send_on<P: Provider>(
         .map(|swept| SweptShare {
             operator: swept.operator,
             micro_usdc: u64::try_from(swept.amount).unwrap_or(u64::MAX),
-            served_bytes: u64::try_from(swept.servedBytes).unwrap_or(u64::MAX),
         })
         .collect();
     let sent = sweep_sent_from_receipt(&receipt, pool)

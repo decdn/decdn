@@ -31,7 +31,7 @@
 //!   `ownerPoolNonce(owner)` (next
 //!   nonce used to derive a pool id), `getPools(owner, offset, limit)` (page
 //!   of an owner's pool ids), `pending(operator)` (the operator's unswept
-//!   protocol share and the served bytes that ride with it), and the issuer
+//!   protocol share), and the issuer
 //!   reads `issuerValidUntil(poolId, issuer)`, `isIssuer(poolId, issuer)` and
 //!   their batch companion `getIssuers(poolIds, issuers)`;
 //! - owner writes: `openPool` (escrow a deposit and derive a fresh
@@ -220,9 +220,8 @@ mod sol_types {
             /// Immutable CCTP domain of the governance chain.
             function sweepDomain() external view returns (uint32);
 
-            /// The operator's unswept protocol share and the paid-proportional
-            /// served bytes that ride with it.
-            function pending(address operator) external view returns (uint256 servedBytes, uint256 usdcAmount);
+            /// The operator's unswept protocol share, in USDC base units.
+            function pending(address operator) external view returns (uint256);
 
             /// Full on-chain pool record.
             function getPool(bytes32 poolId) external view returns (Pool memory);
@@ -363,7 +362,6 @@ mod sol_types {
             /// order is part of the ABI tuple; do not rearrange.
             struct SweepShare {
                 address operator;
-                uint256 servedBytes;
                 uint256 amount;
             }
 
@@ -454,9 +452,9 @@ mod sol_types {
             /// to `owner` and the pool is now `Closed`.
             event PoolReclaimed(bytes32 indexed poolId, address indexed owner, uint256 ownerRefund);
 
-            /// `sweep` sent `amount` and `servedBytes` for `operator` to the
-            /// governance chain. One per swept operator in the batch.
-            event Swept(address indexed operator, uint256 servedBytes, uint256 amount);
+            /// `sweep` sent `amount` for `operator` to the governance chain.
+            /// One per swept operator in the batch.
+            event Swept(address indexed operator, uint256 amount);
 
             /// `sweep` burned the batch total `amount` over CCTP. `maxFee` is
             /// the bridge fee the sweep allowed. One per batch.

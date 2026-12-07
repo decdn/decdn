@@ -2,7 +2,6 @@
 pragma solidity 0.8.28;
 
 import { GovernedAccessControl } from "./GovernedAccessControl.sol";
-import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 
 /// @title PublisherRegistry — namespace ownership and lifecycle (ADR 002)
 /// @notice Permissionless namespace creation (publisher identity is implicit
@@ -14,9 +13,8 @@ import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 ///         PublisherRegistry.
 ///
 /// @dev    OZ composition: `AccessControl` (through `GovernedAccessControl`)
-///         only — the one governable
-///         parameter (`maxNamespacesPerPublisher`) carries `GOVERNANCE_ROLE`,
-///         held by the Timelock post-deploy.
+///         only. It has no setters and no per-publisher limit: namespaces
+///         live in mappings and no call walks a publisher's namespaces.
 ///
 ///         No `ReentrancyGuard`: the contract makes no external calls and
 ///         holds no funds — every function is pure storage bookkeeping, so a
@@ -28,13 +26,6 @@ import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 ///         namespace (ADR 002 § Namespace 0) and is never assigned — the
 ///         counter starts at 1.
 contract PublisherRegistry is GovernedAccessControl {
-    using SafeCast for uint256;
-
-    // Governable-parameter defaults + bounds (ADR 002 / ADR 009).
-    uint64 internal constant DEFAULT_MAX_NAMESPACES = 100;
-    uint256 internal constant MAX_NAMESPACES_FLOOR = 1;
-    uint256 internal constant MAX_NAMESPACES_CEILING = 1000;
-
     /// @notice Owner of each namespace. `address(0)` for unassigned ids
     ///         (including the reserved no-namespace id 0).
     mapping(uint256 namespaceId => address) public ownerOf;
@@ -46,14 +37,6 @@ contract PublisherRegistry is GovernedAccessControl {
     ///         `acceptNamespace`. `address(0)` if no offer is open.
     mapping(uint256 namespaceId => address) public pendingOwnerOf;
 
-    // The two fields below are both uint64 and declared consecutively so they
-    // pack into a single storage slot. `createNamespace` reads the cap and
-    // increments `_nextNamespaceId`, so each call warms one slot.
-
-    /// @notice Per-publisher namespace cap (anti-squatting). Default 100,
-    ///         bounded `[1, 1000]` (well within uint64).
-    uint64 public maxNamespacesPerPublisher;
-
     /// @dev Monotonic namespace id allocator. Pre-incremented so the first
     ///      assigned id is 1, leaving 0 as the reserved no-namespace id.
     uint64 internal _nextNamespaceId;
@@ -62,21 +45,16 @@ contract PublisherRegistry is GovernedAccessControl {
     /// @dev `to == address(0)` withdraws the open offer.
     event NamespaceTransferStarted(uint256 indexed namespaceId, address indexed from, address indexed to);
     event NamespaceTransferred(uint256 indexed namespaceId, address indexed from, address indexed to);
-    event MaxNamespacesPerPublisherUpdated(uint256 oldValue, uint256 newValue);
 
     error ZeroAddress();
-    error NamespaceCapReached(uint256 cap);
     error NotNamespaceOwner(uint256 namespaceId, address caller);
     error NotPendingOwner(uint256 namespaceId, address caller);
-    error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
 
     /// @param admin Initial `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder
     ///              (Timelock at mainnet per ADR 016 § Deployment Order).
-    ///              The governable namespace cap starts at its ADR 002
-    ///              default; no economic constructor args (ADR 016 step 8).
+    ///              No economic constructor args (ADR 016 step 8).
     constructor(address admin) {
         if (admin == address(0)) revert ZeroAddress();
-        maxNamespacesPerPublisher = DEFAULT_MAX_NAMESPACES;
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GOVERNANCE_ROLE, admin);
     }
@@ -89,9 +67,6 @@ contract PublisherRegistry is GovernedAccessControl {
     ///         the first call from an address implicitly makes it a publisher.
     /// @return namespaceId The newly assigned id (>= 1).
     function createNamespace() external returns (uint256 namespaceId) {
-        if (namespaceCount[msg.sender] >= maxNamespacesPerPublisher) {
-            revert NamespaceCapReached(maxNamespacesPerPublisher);
-        }
         namespaceId = ++_nextNamespaceId; // uint64, widened to the uint256 return
         ownerOf[namespaceId] = msg.sender;
         namespaceCount[msg.sender] += 1;
@@ -115,33 +90,12 @@ contract PublisherRegistry is GovernedAccessControl {
         if (msg.sender != pendingOwnerOf[namespaceId]) revert NotPendingOwner(namespaceId, msg.sender);
 
         address from = ownerOf[namespaceId];
-        // Enforce the anti-squatting cap on the receiving side too — otherwise
-        // it could be bypassed by creating namespaces under throwaway addresses
-        // and transferring them to one publisher. Self-transfers (from ==
-        // newOwner) leave the count unchanged, so they're exempt.
-        if (from != msg.sender && namespaceCount[msg.sender] >= maxNamespacesPerPublisher) {
-            revert NamespaceCapReached(maxNamespacesPerPublisher);
-        }
         ownerOf[namespaceId] = msg.sender;
         namespaceCount[from] -= 1;
         namespaceCount[msg.sender] += 1;
         delete pendingOwnerOf[namespaceId];
 
         emit NamespaceTransferred(namespaceId, from, msg.sender);
-    }
-
-    // -----------------------------------------------------------------
-    // Governable setters
-    // -----------------------------------------------------------------
-
-    function setMaxNamespacesPerPublisher(uint256 newMax) external onlyRole(GOVERNANCE_ROLE) {
-        if (newMax < MAX_NAMESPACES_FLOOR || newMax > MAX_NAMESPACES_CEILING) {
-            revert ParamOutOfBounds(newMax, MAX_NAMESPACES_FLOOR, MAX_NAMESPACES_CEILING);
-        }
-        uint256 old = maxNamespacesPerPublisher;
-        // newMax <= 1000 after the bound check, so the cast never reverts.
-        maxNamespacesPerPublisher = newMax.toUint64();
-        emit MaxNamespacesPerPublisherUpdated(old, newMax);
     }
 
     // -----------------------------------------------------------------

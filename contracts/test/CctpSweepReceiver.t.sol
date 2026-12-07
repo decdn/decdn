@@ -47,19 +47,15 @@ contract CctpSweepReceiverTest is Test {
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
     }
 
-    function _share(address op, uint256 servedBytes, uint256 amount)
-        internal
-        pure
-        returns (PaymentPoolBase.SweepShare[] memory shares)
-    {
+    function _share(address op, uint256 amount) internal pure returns (PaymentPoolBase.SweepShare[] memory shares) {
         shares = new PaymentPoolBase.SweepShare[](1);
-        shares[0] = PaymentPoolBase.SweepShare({ operator: op, servedBytes: servedBytes, amount: amount });
+        shares[0] = PaymentPoolBase.SweepShare({ operator: op, amount: amount });
     }
 
     /// @dev Burns `amount` on the source side the way `PaymentPool.sweep` does
     ///      and returns the message Circle would attest.
-    function _sweep(address op, uint256 servedBytes, uint256 amount) internal returns (bytes memory) {
-        return _sweepShares(_share(op, servedBytes, amount), amount);
+    function _sweep(address op, uint256 amount) internal returns (bytes memory) {
+        return _sweepShares(_share(op, amount), amount);
     }
 
     function _sweepShares(PaymentPoolBase.SweepShare[] memory shares, uint256 amount) internal returns (bytes memory) {
@@ -77,7 +73,7 @@ contract CctpSweepReceiverTest is Test {
         view
         returns (bytes memory)
     {
-        return _burnShares(recipient, mintRecipient, burnToken, fee, abi.encode(_share(operator, 5, 1000e6)));
+        return _burnShares(recipient, mintRecipient, burnToken, fee, abi.encode(_share(operator, 1000e6)));
     }
 
     /// @dev A message as Circle would attest it, with a 1000 USDC burn.
@@ -123,7 +119,7 @@ contract CctpSweepReceiverTest is Test {
     }
 
     function test_receiveSweep_depositsMintedUsdc() public {
-        bytes memory message = _sweep(operator, 1234, 1000e6);
+        bytes memory message = _sweep(operator, 1000e6);
         vm.prank(relayer);
         receiver.receiveSweep(message, hex"01");
 
@@ -140,7 +136,7 @@ contract CctpSweepReceiverTest is Test {
         srcUsdc.approve(address(srcMessenger), 1000e6);
         bytes32 to = CctpMessage.toBytes32(address(receiver));
         srcMessenger.depositForBurnWithHook(
-            1000e6, DST, to, address(srcUsdc), to, 0, 2000, abi.encode(_share(operator, 1234, 1000e6))
+            1000e6, DST, to, address(srcUsdc), to, 0, 2000, abi.encode(_share(operator, 1000e6))
         );
         vm.stopPrank();
 
@@ -150,7 +146,7 @@ contract CctpSweepReceiverTest is Test {
     }
 
     function test_receiveSweep_emitsSweepReceived() public {
-        bytes memory message = _sweep(operator, 1, 2e6);
+        bytes memory message = _sweep(operator, 2e6);
         vm.expectEmit(true, true, true, true, address(receiver));
         emit SweepReceived(SRC, pool, operator, 2e6);
         receiver.receiveSweep(message, hex"01");
@@ -212,7 +208,7 @@ contract CctpSweepReceiverTest is Test {
         address[] memory ops = _ops(3);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](3);
         for (uint256 i = 0; i < 3; i++) {
-            shares[i] = PaymentPoolBase.SweepShare({ operator: ops[i], servedBytes: 100 + i, amount: (i + 1) * 4e6 });
+            shares[i] = PaymentPoolBase.SweepShare({ operator: ops[i], amount: (i + 1) * 4e6 });
         }
         bytes memory message = _sweepShares(shares, 24e6);
         for (uint256 i = 0; i < 3; i++) {
@@ -230,7 +226,7 @@ contract CctpSweepReceiverTest is Test {
         address[] memory ops = _ops(max);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](max);
         for (uint256 i = 0; i < max; i++) {
-            shares[i] = PaymentPoolBase.SweepShare({ operator: ops[i], servedBytes: 7, amount: 1e6 });
+            shares[i] = PaymentPoolBase.SweepShare({ operator: ops[i], amount: 1e6 });
         }
         receiver.receiveSweep(_sweepShares(shares, max * 1e6), hex"01");
         assertEq(dstUsdc.balanceOf(feeRecipient), max * 1e6, "fee recipient");
@@ -241,9 +237,9 @@ contract CctpSweepReceiverTest is Test {
     function test_receiveSweep_splitsFeeProRataRemainderToLast() public {
         address[] memory ops = _ops(3);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](3);
-        shares[0] = PaymentPoolBase.SweepShare({ operator: ops[0], servedBytes: 1, amount: 300e6 });
-        shares[1] = PaymentPoolBase.SweepShare({ operator: ops[1], servedBytes: 1, amount: 300e6 });
-        shares[2] = PaymentPoolBase.SweepShare({ operator: ops[2], servedBytes: 1, amount: 400e6 });
+        shares[0] = PaymentPoolBase.SweepShare({ operator: ops[0], amount: 300e6 });
+        shares[1] = PaymentPoolBase.SweepShare({ operator: ops[1], amount: 300e6 });
+        shares[2] = PaymentPoolBase.SweepShare({ operator: ops[2], amount: 400e6 });
         uint256 minted = 1000e6 - (1e6 + 1);
 
         vm.expectEmit(true, true, true, true, address(receiver));
@@ -263,8 +259,8 @@ contract CctpSweepReceiverTest is Test {
     function test_receiveSweep_skipsZeroShare() public {
         address[] memory ops = _ops(2);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](2);
-        shares[0] = PaymentPoolBase.SweepShare({ operator: ops[0], servedBytes: 11, amount: 1 });
-        shares[1] = PaymentPoolBase.SweepShare({ operator: ops[1], servedBytes: 22, amount: 1000e6 - 1 });
+        shares[0] = PaymentPoolBase.SweepShare({ operator: ops[0], amount: 1 });
+        shares[1] = PaymentPoolBase.SweepShare({ operator: ops[1], amount: 1000e6 - 1 });
 
         vm.expectEmit(true, true, true, true, address(receiver));
         emit SweepReceived(SRC, pool, ops[1], 999e6);
@@ -272,6 +268,35 @@ contract CctpSweepReceiverTest is Test {
 
         assertEq(dstUsdc.balanceOf(feeRecipient), 999e6, "every minted unit lands");
         assertEq(dstUsdc.balanceOf(address(receiver)), 0, "receiver keeps nothing");
+    }
+
+    /// The hook data is an offset word, a length word, then one
+    /// `(operator, amount)` entry of 64 bytes per operator, and the receiver
+    /// accepts a message whose hook data is exactly that minimum.
+    function test_hookData_layoutIsOffsetLengthThenSixtyFourByteEntries() public {
+        bytes memory one = abi.encode(_share(operator, 7e6));
+        assertEq(one.length, 128, "one entry is the minimum hook data");
+        assertEq(uint256(bytes32(_word(one, 0))), 0x20, "array offset");
+        assertEq(uint256(bytes32(_word(one, 1))), 1, "array length");
+        assertEq(address(uint160(uint256(bytes32(_word(one, 2))))), operator, "operator");
+        assertEq(uint256(bytes32(_word(one, 3))), 7e6, "amount");
+
+        address[] memory ops = _ops(2);
+        PaymentPoolBase.SweepShare[] memory two = new PaymentPoolBase.SweepShare[](2);
+        two[0] = PaymentPoolBase.SweepShare({ operator: ops[0], amount: 1e6 });
+        two[1] = PaymentPoolBase.SweepShare({ operator: ops[1], amount: 2e6 });
+        assertEq(abi.encode(two).length, 192, "each further entry adds 64 bytes");
+
+        vm.expectEmit(true, true, true, true, address(receiver));
+        emit SweepReceived(SRC, pool, operator, 1000e6);
+        receiver.receiveSweep(_usdcBurn(0, one), hex"01");
+    }
+
+    function _word(bytes memory data, uint256 index) internal pure returns (bytes memory out) {
+        out = new bytes(32);
+        for (uint256 i = 0; i < 32; i++) {
+            out[i] = data[index * 32 + i];
+        }
     }
 
     function test_receiveSweep_rejectsEmptyBatch() public {
@@ -284,7 +309,7 @@ contract CctpSweepReceiverTest is Test {
         uint256 n = receiver.MAX_SWEEP_BATCH() + 1;
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](n);
         for (uint256 i = 0; i < n; i++) {
-            shares[i] = PaymentPoolBase.SweepShare({ operator: operator, servedBytes: 1, amount: 1 });
+            shares[i] = PaymentPoolBase.SweepShare({ operator: operator, amount: 1 });
         }
         bytes memory message = _usdcBurn(0, abi.encode(shares));
         vm.expectRevert(CctpSweepReceiver.MalformedMessage.selector);
@@ -292,13 +317,13 @@ contract CctpSweepReceiverTest is Test {
     }
 
     function test_receiveSweep_rejectsZeroSum() public {
-        bytes memory message = _usdcBurn(0, abi.encode(_share(operator, 1, 0)));
+        bytes memory message = _usdcBurn(0, abi.encode(_share(operator, 0)));
         vm.expectRevert(CctpSweepReceiver.MalformedMessage.selector);
         receiver.receiveSweep(message, hex"01");
     }
 
     function test_receiveSweep_replayReverts() public {
-        bytes memory message = _sweep(operator, 1, 1e6);
+        bytes memory message = _sweep(operator, 1e6);
         receiver.receiveSweep(message, hex"01");
         vm.expectRevert("Nonce already used");
         receiver.receiveSweep(message, hex"01");
@@ -307,7 +332,7 @@ contract CctpSweepReceiverTest is Test {
     /// Only the receiver can receive the message: a third party calling the
     /// transmitter directly fails on `destinationCaller`.
     function test_directReceiveByOthersFails() public {
-        bytes memory message = _sweep(operator, 1, 1e6);
+        bytes memory message = _sweep(operator, 1e6);
         vm.prank(relayer);
         vm.expectRevert("Invalid caller for message");
         transmitter.receiveMessage(message, hex"01");
@@ -316,9 +341,11 @@ contract CctpSweepReceiverTest is Test {
     /// While FeeRouter is paused the receive reverts and the message stays
     /// valid: it lands after unpause.
     function test_pausedRouterLeavesMessageReceivable() public {
-        bytes memory message = _sweep(operator, 9, 1e6);
+        bytes memory message = _sweep(operator, 1e6);
         bytes32 role = router.PAUSER_ROLE();
+        bytes32 foundation = router.FOUNDATION_ROLE();
         vm.startPrank(admin);
+        router.grantRole(foundation, admin);
         router.grantRole(role, admin);
         router.pause();
         vm.stopPrank();

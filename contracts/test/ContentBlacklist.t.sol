@@ -19,6 +19,8 @@ contract ContentBlacklistTest is Test {
     address internal usBody = address(0xDE);
     address internal euBody = address(0xDF);
     address internal stranger = address(0xF1);
+    address internal gov = address(0x60F);
+    bytes32 internal constant FOUNDATION_ROLE = keccak256("FOUNDATION_ROLE");
 
     bytes32 internal constant REGION_US = bytes32("US");
     bytes32 internal constant REGION_EU = bytes32("EU");
@@ -32,6 +34,9 @@ contract ContentBlacklistTest is Test {
         vm.warp(1_000_000);
         blacklist = new ContentBlacklist(admin);
         vm.startPrank(admin);
+        // `admin` plays the foundation. `gov` holds `GOVERNANCE_ROLE` only.
+        blacklist.grantRole(FOUNDATION_ROLE, admin);
+        blacklist.grantRole(blacklist.GOVERNANCE_ROLE(), gov);
         blacklist.registerRegionalBody(REGION_US, usBody);
         blacklist.registerRegionalBody(REGION_EU, euBody);
         vm.stopPrank();
@@ -181,13 +186,29 @@ contract ContentBlacklistTest is Test {
         assertEq(blacklist.regionOfBody(jpBody), REGION_JP);
     }
 
-    function test_registerRegionalBody_nonGovernance_reverts() public {
-        bytes32 role = blacklist.GOVERNANCE_ROLE();
+    function test_registerRegionalBody_nonFoundation_reverts() public {
+        bytes32 role = FOUNDATION_ROLE;
         vm.prank(stranger);
         vm.expectRevert(
             abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, stranger, role)
         );
         blacklist.registerRegionalBody(REGION_JP, address(0xE0));
+    }
+
+    /// An account with `GOVERNANCE_ROLE` alone cannot register or deregister.
+    function test_regionalBodyCalls_governanceDenied() public {
+        bytes memory denied =
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, gov, FOUNDATION_ROLE);
+        vm.startPrank(gov);
+        vm.expectRevert(denied);
+        blacklist.registerRegionalBody(REGION_JP, address(0xE0));
+        vm.expectRevert(denied);
+        blacklist.deregisterRegionalBody(REGION_US);
+        vm.stopPrank();
+    }
+
+    function test_foundationRole_isAdministeredByGovernance() public view {
+        assertEq(blacklist.getRoleAdmin(FOUNDATION_ROLE), blacklist.GOVERNANCE_ROLE());
     }
 
     function test_registerRegionalBody_zeroRegion_reverts() public {
@@ -230,8 +251,8 @@ contract ContentBlacklistTest is Test {
         blacklist.addTag(REGION_US, TAG_A, NOTICE);
     }
 
-    function test_deregisterRegionalBody_nonGovernance_reverts() public {
-        bytes32 role = blacklist.GOVERNANCE_ROLE();
+    function test_deregisterRegionalBody_nonFoundation_reverts() public {
+        bytes32 role = FOUNDATION_ROLE;
         vm.prank(usBody);
         vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, usBody, role));
         blacklist.deregisterRegionalBody(REGION_US);
@@ -371,11 +392,11 @@ contract ContentBlacklistTest is Test {
     }
 
     function test_renounceRole_governanceRoleReverts() public {
-        bytes32 gov = blacklist.GOVERNANCE_ROLE();
+        bytes32 govRole = blacklist.GOVERNANCE_ROLE();
         vm.prank(admin);
         vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
-        blacklist.renounceRole(gov, admin);
-        assertTrue(blacklist.hasRole(gov, admin), "admin keeps governance");
+        blacklist.renounceRole(govRole, admin);
+        assertTrue(blacklist.hasRole(govRole, admin), "admin keeps governance");
     }
 
     /// @dev Every other role stays renounceable: the deploy renounces

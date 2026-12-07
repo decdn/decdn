@@ -74,7 +74,7 @@ One effect follows, bounded by one epoch (1 week). A declaration, a join or a le
 - A lapse removes the operator's capacity.
 - A `migrate` moves the run and leaves the total unchanged.
 
-A lapse counts only after someone settles the operator. `poke(operator)` is permissionless and settles the operator's charges through the current epoch. A lapse that the settlement finds ends the run, and the aggregate drops from the next epoch. An operator with no run settles nothing. A lapsed operator that nobody has poked stays in `total`. That error only raises the quorum, so it never lowers a threshold. The sum is therefore at least the sum of the participating operators' capacity. Each operator's own deposit pays the charge, so no party can raise `total` for free. A party that wants a lapsed operator out of `total` calls `poke` and pays only the gas.
+A lapse counts only after someone settles the operator. `poke(operator)` is permissionless and settles the operator's charges through the current epoch. A lapse that the settlement finds ends the run, and the aggregate drops from the next epoch. An operator with no run settles nothing. A lapsed operator that nobody has poked stays in `total`. That error only raises the quorum, so it never lowers a threshold. The sum is therefore at least the sum of the participating operators' capacity. Each operator's own deposit pays the charge, so no party can raise `total` for free. A party that wants a lapsed operator out of `total` calls `poke` and pays only the gas. `poke(address[])` settles a batch in one call. Nodes have no incentive to settle a lapsed peer, and no node-side keeper does it. The foundation, or anyone, pokes lapsed operators in a batch.
 
 ### Sensitive proposals
 
@@ -85,7 +85,7 @@ A proposal is sensitive when it changes the fee recipient or who may act on the 
 - A call to `setFeeRecipient`.
 - A call to `grantRole`, `revokeRole` or `renounceRole`, with no exemption for any role.
 
-A regional-body call on `ContentBlacklist` is a `GOVERNANCE_ROLE` call. It is not in this list.
+A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call. It is not in this list.
 
 ### Contracts and surface
 
@@ -98,6 +98,7 @@ The full Solidity surface is documented in [ADR 016 § Contract: OperatorRegistr
 - `function isParticipating(address op, uint64 epoch) external view returns (bool);`
 - `function participatingSince(address op) external view returns (uint64);`
 - `function poke(address operator) external;`
+- `function poke(address[] calldata operators) external;`
 
 **`DecdnGovernor._getVotes`** (pseudocode):
 
@@ -122,7 +123,7 @@ function _getVotes(address op, uint256 timepoint, bytes memory) override returns
 
 `IVotes`/IERC-5805 is not used. Voting weight comes from the registry's capacity history, not from per-account checkpoint structures, so `GovernorVotes` and `GovernorVotesQuorumFraction` are unused. `DecdnGovernor` takes the registry and the Timelock as constructor inputs and reads no other contract for weight.
 
-`FeeRouter` is only the fee-recipient router ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)). It carries no weight state. `PaymentPool` keeps a per-operator served-bytes ledger for information. No vote reads it.
+`FeeRouter` is only the fee-recipient router ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)). It carries no weight state.
 
 ### Governable parameters with safety bounds
 

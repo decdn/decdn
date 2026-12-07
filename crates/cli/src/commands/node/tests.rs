@@ -1153,7 +1153,6 @@ mod earnings {
                 settled: period(COVERED_FROM, 600_000, 1_000_000_000, 2),
                 protocol_share: Some(decdn_common::admin::ProtocolShare {
                     pending_micro_usdc: 1_500_000,
-                    pending_bytes: 4_096,
                 }),
             },
             decdn_common::admin::PoolEarnings {
@@ -1166,7 +1165,6 @@ mod earnings {
                 settled: period(COVERED_FROM, 0, 0, 0),
                 protocol_share: Some(decdn_common::admin::ProtocolShare {
                     pending_micro_usdc: 0,
-                    pending_bytes: 0,
                 }),
             },
         ];

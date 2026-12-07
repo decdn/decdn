@@ -242,7 +242,7 @@ contract BetaTokenTest is Test {
         bytes32 terms = keccak256("terms");
         // k = 1e-9: with a 1B supply one Mbps burns 1 TOKEN per epoch.
         OperatorRegistry reg = new OperatorRegistry(
-            IERC20(address(beta)), IEd25519Verifier(address(verifier)), address(this), 1e9, 1 hours, 256, terms
+            IERC20(address(beta)), IEd25519Verifier(address(verifier)), address(this), 1e9, terms
         );
 
         vm.prank(distributor);
@@ -278,7 +278,7 @@ contract BetaTokenTest is Test {
         MockEd25519Verifier verifier = new MockEd25519Verifier();
         bytes32 terms = keccak256("terms");
         OperatorRegistry reg = new OperatorRegistry(
-            IERC20(address(beta)), IEd25519Verifier(address(verifier)), address(this), 1e9, 1 hours, 256, terms
+            IERC20(address(beta)), IEd25519Verifier(address(verifier)), address(this), 1e9, terms
         );
         vm.prank(distributor);
         beta.setRegistry(address(reg));

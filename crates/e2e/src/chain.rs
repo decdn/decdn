@@ -1,6 +1,6 @@
 //! Chain fixture: spin up `anvil`, load a pre-deployed protocol state snapshot,
 //! and expose typed `alloy` handles + the helper verbs (fund gas, mint
-//! USDC/TOKEN, onboard an operator, read served bytes) the cross-layer journeys
+//! USDC/TOKEN, onboard an operator, read pending USDC) the cross-layer journeys
 //! need.
 //!
 //! The `DeployProtocol` forge script runs **once per test run**, not once per
@@ -902,13 +902,15 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "addOrigin")
     }
 
-    /// Vet `publisher` through the genesis `ManualVettingPolicy`. Governance
-    /// (the Timelock) admins `VETTER_ROLE`, so the fixture impersonates the
-    /// Timelock to grant itself `VETTER_ROLE` (idempotent) and then calls
-    /// `setVetted`. This mirrors how an operator with `VETTER_ROLE` vets a
-    /// publisher on the live network, and takes effect instantly.
+    /// Vet `publisher` through the genesis `ManualVettingPolicy`. The
+    /// foundation (`FOUNDATION_ROLE`, the deployer in this fixture) admins
+    /// `VETTER_ROLE`, so the fixture impersonates it to grant itself
+    /// `VETTER_ROLE` (idempotent) and then calls `setVetted`. This mirrors how
+    /// an operator with `VETTER_ROLE` vets a publisher on the live network, and
+    /// takes effect instantly.
     pub async fn vet_publisher(&self, publisher: Address) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
+        let foundation = foundation_address()?;
+        self.impersonate(foundation).await?;
         let raw = self.raw_provider();
         let policy = ManualVettingPolicy::new(self.addrs.manual_vetting_policy, &raw);
 
@@ -918,8 +920,8 @@ impl ChainFixture {
             .await
             .context("read VETTER_ROLE")?;
         let grant = policy
-            .grantRole(vetter_role, self.addrs.timelock)
-            .from(self.addrs.timelock)
+            .grantRole(vetter_role, foundation)
+            .from(foundation)
             .send()
             .await
             .context("grant VETTER_ROLE send")?
@@ -930,7 +932,7 @@ impl ChainFixture {
 
         let receipt = policy
             .setVetted(publisher, true)
-            .from(self.addrs.timelock)
+            .from(foundation)
             .send()
             .await
             .context("setVetted send")?
@@ -967,16 +969,14 @@ impl ChainFixture {
         Ok(Bytes::from(sig.as_bytes()))
     }
 
-    /// The bytes the fixture `PaymentPool` holds for `operator`'s next sweep
-    /// (`pending(operator).servedBytes`), an informational ledger. A
-    /// redemption raises it at once.
-    pub async fn served_bytes(&self, operator: Address) -> anyhow::Result<U256> {
-        let pending = crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
+    /// The micro-USDC the fixture `PaymentPool` holds for `operator`'s next
+    /// sweep (`pending(operator)`). A redemption raises it at once.
+    pub async fn pending_usdc(&self, operator: Address) -> anyhow::Result<U256> {
+        crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
             .pending(operator)
             .call()
             .await
-            .context("read PaymentPool.pending")?;
-        Ok(pending.servedBytes)
+            .context("read PaymentPool.pending")
     }
 
     /// Carry the listed operators' pending protocol shares to `FeeRouter` in
@@ -1151,11 +1151,12 @@ impl ChainFixture {
         raw.copy_from_slice(&region.0[..20]);
         let body = Address::from(raw);
 
-        self.impersonate(self.addrs.timelock).await?;
+        let foundation = foundation_address()?;
+        self.impersonate(foundation).await?;
         let provider = self.raw_provider();
         let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &provider)
             .registerRegionalBody(region, body)
-            .from(self.addrs.timelock)
+            .from(foundation)
             .send()
             .await
             .context("registerRegionalBody send")?
@@ -1848,10 +1849,13 @@ async fn run_deploy_script(
             .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
+            // DeployProtocol.s.sol requires the FOUNDATION_ROLE holder; the
+            // deployer plays it here and keeps the role after the handoff.
+            .env("FOUNDATION", DEPLOYER_ADDR)
             // DeployProtocol.s.sol requires a genesis VETTER_ROLE holder (a deploy
-            // with none can vet no publisher and is a governance deadlock). The
-            // deployer plays it here; `vet_publisher` grants the role to the
-            // Timelock and vets through it regardless.
+            // with none can vet no publisher). The deployer plays it here;
+            // `vet_publisher` grants the role to the foundation and vets through
+            // it regardless.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
             // The burn share.
             .env("LAUNCH_K", LAUNCH_K)
@@ -2092,6 +2096,11 @@ fn terms_hash() -> B256 {
 fn admin_address() -> anyhow::Result<Address> {
     let signer: PrivateKeySigner = ADMIN_KEY.parse().context("parse admin key")?;
     Ok(signer.address())
+}
+
+/// The foundation (`FOUNDATION_ROLE` holder) address: the deployer account.
+fn foundation_address() -> anyhow::Result<Address> {
+    DEPLOYER_ADDR.parse().context("parse deployer address")
 }
 
 /// Pack a region string (ISO 3166-1 alpha-2, or any ≤32-byte label) into the

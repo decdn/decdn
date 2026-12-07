@@ -15,22 +15,21 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///           the publisher. Anyone submits it with `claimVetting`, so the
 ///           publisher pays the gas.
 ///         Two roles keep two decisions orthogonal:
-///         - `GOVERNANCE_ROLE` is the admin of `VETTER_ROLE`, so it decides
-///           *who* may vet. It hands off to the Timelock like every other
-///           governed target.
+///         - `FOUNDATION_ROLE` is the admin of `VETTER_ROLE`, so it decides
+///           *who* may vet. The DAO replaces the `FOUNDATION_ROLE` holder.
 ///         - `VETTER_ROLE` performs the vetting. It is granted to whoever should
 ///           hold that authority — an operator EOA on the initial testnet (fast
 ///           approvals, no 48-hour Timelock delay), the signing key of a
 ///           publisher sign-up service, a multisig, a Safe, or `DecdnGovernor`
-///           — reassigned by governance with no contract swap. Only an EOA
+///           — reassigned by the foundation with no contract swap. Only an EOA
 ///           can sign a `Vetting` message.
 ///
-/// @dev    `VETTER_ROLE` is not a back door: its admin is `GOVERNANCE_ROLE`
-///         (the Timelock post-handoff), so governance revokes or re-points it at
-///         will, and it confers only publisher-vetting — no funds, no
-///         parameters. The vetting *procedure* is changed instead by swapping
-///         the whole policy via `OriginAssignment.setVettingPolicy`; this
-///         contract only varies *who* vets under the manual procedure.
+/// @dev    `VETTER_ROLE` is not a back door: its admin is `FOUNDATION_ROLE`,
+///         so the foundation revokes or re-points it at will, and it confers
+///         only publisher-vetting — no funds, no parameters. The vetting
+///         *procedure* is changed instead by swapping the whole policy via
+///         `OriginAssignment.setVettingPolicy`; this contract only varies
+///         *who* vets under the manual procedure.
 ///
 ///         `nonces` exists only to void outstanding signatures on an un-vet.
 ///         A `Vetting` signature has no expiry. Un-vetting the publisher voids
@@ -42,7 +41,7 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         Holds no funds and makes no external calls, so no `ReentrancyGuard`.
 contract ManualVettingPolicy is GovernedAccessControl, EIP712, IVettingPolicy {
     /// @notice May call `setVetted` and sign `Vetting` approvals. Held by
-    ///         whatever governance appoints.
+    ///         whatever the foundation appoints.
     bytes32 public constant VETTER_ROLE = keccak256("VETTER_ROLE");
 
     /// @notice EIP-712 type of the off-chain approval `claimVetting` accepts.
@@ -64,13 +63,13 @@ contract ManualVettingPolicy is GovernedAccessControl, EIP712, IVettingPolicy {
     /// @param admin         `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder
     ///                      (Timelock at mainnet per ADR 016 § Deployment Order).
     /// @param initialVetter Seeded `VETTER_ROLE` holder, or `address(0)` to leave
-    ///                      the role unfilled until governance grants it.
+    ///                      the role unfilled until the foundation grants it.
     constructor(address admin, address initialVetter) EIP712("ManualVettingPolicy", "1") {
         if (admin == address(0)) revert ZeroAddress();
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GOVERNANCE_ROLE, admin);
-        // Governance (not the default admin) manages the vetter set.
-        _setRoleAdmin(VETTER_ROLE, GOVERNANCE_ROLE);
+        // The foundation (not the default admin) manages the vetter set.
+        _setRoleAdmin(VETTER_ROLE, FOUNDATION_ROLE);
         if (initialVetter != address(0)) _grantRole(VETTER_ROLE, initialVetter);
     }
 

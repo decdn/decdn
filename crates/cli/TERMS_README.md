@@ -28,4 +28,4 @@ to build.
   `crates/cli/src/commands/terms.rs`. A `#[test]` there locks the embedded hash
   to a literal, so any edit to `TERMS.md` fails the test suite until that literal
   is updated too — deliberately, since a terms change is a gated event that must
-  be paired with a governance `setCurrentTermsHash` bump.
+  be paired with a foundation `setCurrentTermsHash` bump.

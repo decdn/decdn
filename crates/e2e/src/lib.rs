@@ -5,7 +5,7 @@
 //!
 //! - [`chain::ChainFixture`] — spin up `anvil`, deploy the full protocol via the
 //!   production `DeployProtocol` script, expose typed `alloy` handles, and the
-//!   helper verbs (fund / mint / onboard an operator / read served bytes).
+//!   helper verbs (fund / mint / onboard an operator / read pending USDC).
 //! - [`node::NodeFixture`] — a `decdn-node` daemon (spawned as a subprocess)
 //!   wired to the chain, with its admin RPC client and graceful teardown.
 //! - [`client::ClientFixture`] — drive the real paid client path against a node

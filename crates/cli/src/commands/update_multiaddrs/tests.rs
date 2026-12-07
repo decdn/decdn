@@ -1,7 +1,6 @@
 use super::*;
 
-/// A submittable plan: active, comfortably under the ceiling, cooldown
-/// elapsed. Individual tests knock out one field to exercise each gate.
+/// A submittable plan: active and comfortably under the ceiling. Individual tests knock out one field to exercise each gate.
 fn plan() -> Plan {
     Plan {
         operator_registry: Address::repeat_byte(0xCB),
@@ -11,10 +10,6 @@ fn plan() -> Plan {
         multiaddr_count: 1,
         packed_size: 36,
         max_multiaddr_size: U256::from(1_024),
-        last_update: 1_000,
-        cooldown_secs: 3_600,
-        ready_at: 4_600,
-        head_timestamp: 10_000,
     }
 }
 
@@ -26,7 +21,7 @@ fn rendered(p: &Plan, json: bool, tx: Option<&B256>, dry_run: bool) -> String {
 
 #[test]
 fn submittable_plan_passes() {
-    ensure_submittable(&plan()).expect("an active, in-bounds, cooled-down plan is submittable");
+    ensure_submittable(&plan()).expect("an active, in-bounds plan is submittable");
 }
 
 #[test]
@@ -96,33 +91,6 @@ fn packed_size_equal_to_ceiling_passes() {
     p.packed_size = 1_024;
     p.max_multiaddr_size = U256::from(1_024);
     ensure_submittable(&p).expect("size == ceiling is within bounds");
-}
-
-#[test]
-fn active_cooldown_reports_ready_at() {
-    let mut p = plan();
-    p.last_update = 9_000;
-    p.cooldown_secs = 3_600;
-    p.ready_at = 12_600;
-    p.head_timestamp = 10_000; // before ready_at
-    let err = ensure_submittable(&p).expect_err("within cooldown must not proceed");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("MultiaddrCooldownActive"),
-        "names the revert: {msg}"
-    );
-    assert!(msg.contains("12600"), "reports the ready-at time: {msg}");
-    assert!(msg.contains("2600"), "reports the remaining wait: {msg}");
-}
-
-/// Cooldown boundary: the contract accepts `head == ready_at` (its check is
-/// `block.timestamp < readyAt`), so the pre-check must too.
-#[test]
-fn head_equal_to_ready_at_passes() {
-    let mut p = plan();
-    p.ready_at = 10_000;
-    p.head_timestamp = 10_000;
-    ensure_submittable(&p).expect("head == ready_at clears the cooldown");
 }
 
 #[test]

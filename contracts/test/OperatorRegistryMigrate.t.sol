@@ -91,7 +91,6 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertTrue(info.active);
         assertEq(info.multiaddrs, hex"c0ffee");
         assertEq(info.regionHint, "us-east");
-        assertEq(info.lastMultiaddrUpdate, START_TS);
         assertEq(registry.getNodeByAddress(from).nodeId, bytes32(0));
         assertEq(registry.getRegisteredNodeCount(), 1);
         (OperatorRegistry.NodeInfo[] memory page,, uint64[] memory since, uint64[] memory bound) =
@@ -380,9 +379,9 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.expectRevert(OperatorRegistry.InvalidAcceptance.selector);
         registry.migrate(to, hex"");
 
-        // Signed under terms governance has since replaced.
+        // Signed under terms the foundation has since replaced.
         bytes memory stale = _accept(NEW_PK, from, to);
-        vm.prank(admin);
+        vm.prank(foundation);
         registry.setCurrentTermsHash(keccak256("decdn operator terms v2"));
         vm.prank(from);
         vm.expectRevert(OperatorRegistry.InvalidAcceptance.selector);

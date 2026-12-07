@@ -40,6 +40,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     // address directly.
     address internal constant TEST_ED25519 = address(0xeD25);
     address internal constant TEST_MULTISIG = address(0xC0DE);
+    address internal constant TEST_FOUNDATION = address(0xF0F0);
     address internal constant TEST_INITIAL_HOLDER = address(0xbEEF);
     address internal constant TEST_VETTER = address(0xDECAF);
     address internal constant TEST_TRANSMITTER = address(0xE737);
@@ -67,6 +68,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         vm.setEnv("CCTP_MESSAGE_TRANSMITTER", vm.toString(TEST_TRANSMITTER));
         vm.setEnv("CCTP_TOKEN_MESSENGER", vm.toString(TEST_MESSENGER));
         vm.setEnv("EMERGENCY_MULTISIG", vm.toString(TEST_MULTISIG));
+        vm.setEnv("FOUNDATION", vm.toString(TEST_FOUNDATION));
         vm.setEnv("INITIAL_TOKEN_HOLDER", vm.toString(TEST_INITIAL_HOLDER));
         vm.setEnv("INITIAL_VETTER", vm.toString(TEST_VETTER));
         vm.setEnv("CURRENT_TERMS_HASH", vm.toString(TEST_TERMS_HASH));
@@ -109,8 +111,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(cfg.feeRecipient, TEST_FEE_RECIPIENT, "feeRecipient");
         assertFalse(cfg.betaToken, "Token by default");
         assertEq(cfg.bootstrapMultisig, address(0), "bootstrapMultisig unset");
-        assertEq(cfg.multiaddrUpdateCooldown, DEFAULT_MULTIADDR_UPDATE_COOLDOWN, "multiaddrCooldown");
-        assertEq(cfg.maxMultiaddrSize, DEFAULT_MAX_MULTIADDR_SIZE, "maxMultiaddrSize");
+        assertEq(cfg.foundation, TEST_FOUNDATION, "foundation");
         assertEq(cfg.currentTermsHash, TEST_TERMS_HASH, "currentTermsHash");
         assertEq(address(cfg.cctpMessageTransmitter), TEST_TRANSMITTER, "transmitter");
         assertEq(cfg.cctpTokenMessenger, TEST_MESSENGER, "messenger");
@@ -198,6 +199,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
 
         assertEq(json.readAddress(".externalDeps.usdc"), TEST_USDC, "usdc");
         assertEq(json.readAddress(".externalDeps.emergencyMultisig"), TEST_MULTISIG, "multisig");
+        assertEq(json.readAddress(".externalDeps.foundation"), TEST_FOUNDATION, "foundation");
         assertEq(json.readAddress(".externalDeps.cctpMessageTransmitter"), TEST_TRANSMITTER, "transmitter");
         assertEq(json.readAddress(".externalDeps.cctpTokenMessenger"), TEST_MESSENGER, "messenger");
         // The recipient as wired on the router, not as configured.

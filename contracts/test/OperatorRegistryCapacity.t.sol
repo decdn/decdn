@@ -242,6 +242,66 @@ contract OperatorRegistryCapacityTest is OperatorRegistryFixture {
         assertTrue(registry.isParticipating(b, cur));
     }
 
+    function test_pokeBatch_lapsesSeveralAndMatchesSingles() public {
+        address a = _onboard("a", 100, 350e18);
+        address b = _onboard("b", 150, 500e18);
+        address c = _onboard("c", 200, 10_000e18);
+        _warpEpochs(10);
+        uint64 cur = _ep();
+        assertEq(_total(cur + 1), 450, "lapses stay counted until poked");
+
+        address[] memory ops = new address[](3);
+        ops[0] = a;
+        ops[1] = b;
+        ops[2] = c;
+        vm.prank(makeAddr("anyone"));
+        registry.poke(ops);
+
+        assertEq(_total(cur + 1), 200, "a and b leave, c stays");
+        assertTrue(registry.isParticipating(c, cur));
+        assertFalse(registry.isParticipating(a, cur));
+        assertFalse(registry.isParticipating(b, cur));
+
+        // A second batch over the same operators changes nothing.
+        registry.poke(ops);
+        assertEq(_total(cur + 1), 200);
+    }
+
+    function test_pokeBatch_skipsUnknownAndEmptyIsNoop() public {
+        address origin = _onboard("origin", 0, 0);
+        address stranger = makeAddr("stranger");
+        _warpEpochs(3);
+        uint256 supply = token.totalSupply();
+        uint256 totalBefore = _total(_ep() + 1);
+
+        address[] memory none = new address[](0);
+        vm.recordLogs();
+        registry.poke(none);
+        address[] memory ops = new address[](2);
+        ops[0] = stranger;
+        ops[1] = origin;
+        registry.poke(ops);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        assertEq(logs.length, 0, "no events");
+        assertEq(token.totalSupply(), supply, "no burn");
+        assertEq(_total(_ep() + 1), totalBefore, "total untouched");
+    }
+
+    function test_pokeBatch_burnsAggregateOnce() public {
+        address a = _onboard("a", 100, 350e18);
+        address b = _onboard("b", 100, 350e18);
+        _warpEpochs(10);
+        uint256 supply = token.totalSupply();
+        address[] memory ops = new address[](2);
+        ops[0] = a;
+        ops[1] = b;
+        registry.poke(ops);
+        assertEq(supply - token.totalSupply(), 600e18, "each operator pays its 300 TOKEN of unpaid epochs");
+        assertEq(_deposit(a), 50e18);
+        assertEq(_deposit(b), 50e18);
+    }
+
     function test_poke_noRunIsNoop() public {
         address origin = _onboard("origin", 0, 0);
         address stranger = makeAddr("stranger");

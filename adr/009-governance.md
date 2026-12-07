@@ -93,7 +93,7 @@ A proposal is sensitive when it changes who is paid the service fee or who may a
 - calls `setFeeRecipient(address)` on any target;
 - calls `grantRole`, `revokeRole` or `renounceRole` on any target, for every role.
 
-A regional-body call on `ContentBlacklist` is a `GOVERNANCE_ROLE` call. It is not in this list. A cut to the vote cap stays ordinary, because the cap only decreases and can only spread votes. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
+A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call. It is not in this list. A cut to the vote cap stays ordinary, because the cap only decreases and can only spread votes. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
 
 A sensitive proposal passes only when:
 
@@ -154,12 +154,12 @@ All economic parameters across the protocol are governable within hardcoded safe
 
 #### Other protocol parameters
 
-| Parameter | Contract | Min | Max |
-| --- | --- | --- | --- |
-| Multiaddr update cooldown | OperatorRegistry | 0 (disabled) | 86400 seconds (1 day) |
-| Max multiaddr size | OperatorRegistry | 64 bytes | 1024 bytes |
-| Max origins per namespace | OriginAssignment | 1 | 50 |
-| Max namespaces per publisher | PublisherRegistry | 1 | 1000 |
+| Parameter | Contract | Rule |
+| --- | --- | --- |
+| Max multiaddr size | OperatorRegistry | Constant, 1024 bytes |
+| Max origins per namespace | OriginAssignment | Constant, 10. It bounds the `getOrigins` copy that nodes read with `eth_call` |
+
+No contract caps the namespaces of a publisher, and none rate-limits `updateMultiaddrs`.
 
 `PaymentPool` has no governance parameters. Its dispute window and operator share are immutables fixed per deployment (the payment-chain admission rule is in [ADR 016 § Deployment Tiers](016-contract-interactions.md#deployment-tiers)). There is no settlement-time fee skim or discount-stake mechanic on the payment contract. The only TOKEN-side requirement on operators is the deposit ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)).
 
@@ -179,12 +179,25 @@ The burn parameters are defined in [ADR 042](042-participation-and-capacity-burn
 - **`age_ramp_months` 1–24:** The age ramp defends against "buy your way to instant governance" attacks. 1 month is the operational floor; 24 months is high enough to delay hostile-fleet votes but low enough that legitimate new operators reach full weight in a reasonable time. The ramp counts only continuous participation. A lapse, deregistration or `migrate` ends the run, and the next run restarts the ramp ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
 - **Per-operator voting cap, decrease-only within 1%–10%:** The cap launches at its 10% ceiling and governance can only lower it, so it only ever decentralizes vote weight. Launching at the ceiling keeps quorum reachable while the operator set is thin. The 1% floor prevents governance from making any single operator's vote vanishingly small. Lowering the cap toward its 1% floor is the first tightening lever if observed concentration warrants per [ADR 036 § Threat Model — Concentration](036-capacity-voting-weight.md#concentration).
 
+### Foundation
+
+`FOUNDATION_ROLE` is held by the multisig of the legal representative. It is declared once in `GovernedAccessControl`. `GOVERNANCE_ROLE` administers it, so replacing the holder is a `grantRole` or `revokeRole` proposal, which is sensitive. The holder can renounce the role.
+
+The foundation holds the legal and operational levers that no operator vote should move:
+
+- `ContentBlacklist.registerRegionalBody` and `deregisterRegionalBody`.
+- `OriginAssignment.setVettingPolicy`, the foundation branch of `removeOrigin` and the foundation branch of `liftSuspension`.
+- `setCurrentTermsHash` on `OperatorRegistry`.
+- The admin of `EMERGENCY_ROLE` on `OriginAssignment`, the admin of `VETTER_ROLE` on `ManualVettingPolicy`, and the admin of `PAUSER_ROLE` on `OperatorRegistry` and `FeeRouter`.
+
+The foundation cannot set a fee recipient, change a burn or vote parameter, or move funds. `setFeeRecipient` stays with `GOVERNANCE_ROLE`, so the foundation cannot set its own payee. The deployer holds `FOUNDATION_ROLE` during the deploy and revokes it at the handoff. The deploy takes the holder from `FOUNDATION`.
+
 ### Emergency Multisig
 
 - 3-of-5 multisig with known, trusted signers (separate from the bootstrap-governance multisig and the canceller multisig). On Ethereum the deploy refuses an emergency multisig that is the deployer or holds no code; testnet deploys may seat the deployer. The same multisig is the immutable `pauser` of each payment-chain `PaymentPool`. That pauser blocks only `openPool` and `topUp`.
 - Capabilities (exhaustive list):
   1. **Pause contracts:** halt new intake and serving for exploit response and critical bug mitigation. Pause never halts an exit. A paused `OperatorRegistry` still accepts `fund`, `withdraw`, `rejoin` and `deregisterNode`, so no operator lapses or loses its deposit because of a pause ([ADR 042 § Pause](042-participation-and-capacity-burn.md#pause)). A paused `PaymentPool` still accepts `reclaim`, `closePool`, `redeemMany` and `sweep`, so a captured PAUSER cannot trap client deposits.
-  2. **Namespace suspension:** suspend one namespace with `OriginAssignment.suspendNamespace(namespaceId, noticeDigest)` (see [ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). While the namespace is suspended, its origin seats do not count, so no node accepts its origin attestations. The suspension lapses after 14 days. The multisig can suspend each namespace one time only. Only governance can keep a namespace off the network longer. Governance or the multisig can lift a suspension at any time. A lift does not give the multisig a second suspension of that namespace. Each suspension commits to a notice document through `noticeDigest`. The multisig holds this power through `EMERGENCY_ROLE` on `OriginAssignment`. Governance administers that role, so governance assigns and rotates the holder.
+  2. **Namespace suspension:** suspend one namespace with `OriginAssignment.suspendNamespace(namespaceId, noticeDigest)` (see [ADR 011 § Namespace suspension](011-content-takedown.md#namespace-suspension)). While the namespace is suspended, its origin seats do not count, so no node accepts its origin attestations. The suspension lapses after 14 days. The multisig can suspend each namespace one time only. Only governance can keep a namespace off the network longer. Governance or the multisig can lift a suspension at any time. A lift does not give the multisig a second suspension of that namespace. Each suspension commits to a notice document through `noticeDigest`. The multisig holds this power through `EMERGENCY_ROLE` on `OriginAssignment`. The foundation administers that role, so it assigns and rotates the holder.
 - Cannot change parameters, withdraw funds, or bypass governance for non-emergency actions
 - Used for exploit response, critical bug mitigation, and time-critical removal of unlawful content when the publisher does not withdraw it
 - Sunset (capability-split): the emergency authority sunsets **by capability**, because some emergency powers discharge time-bound launch risk while others discharge permanent legal duties. The two are decoupled at the contract layer rather than sharing one deadline.

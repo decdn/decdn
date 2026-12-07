@@ -76,9 +76,9 @@ contract FeeRouter is IFeeRouter, GovernedAccessControl, ReentrancyGuard, Sunset
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GOVERNANCE_ROLE, admin);
         // Deploy renounces DEFAULT_ADMIN_ROLE, freezing the role table.
-        // PAUSER_ROLE stays rotatable under GOVERNANCE_ROLE so a timelocked
-        // proposal can evict a compromised emergency pauser.
-        _setRoleAdmin(PAUSER_ROLE, GOVERNANCE_ROLE);
+        // PAUSER_ROLE is rotatable by FOUNDATION_ROLE, so the foundation can
+        // evict a compromised emergency pauser without the Timelock delay.
+        _setRoleAdmin(PAUSER_ROLE, FOUNDATION_ROLE);
     }
 
     // -----------------------------------------------------------------

@@ -188,10 +188,9 @@ pub enum NodeCommand {
     /// Like the other on-chain `node` subcommands this talks to the chain, not
     /// a running node's admin RPC, and signs with the operator Ethereum key.
     /// The node must be active; the contract's guardrails — the
-    /// `maxMultiaddrSize` byte ceiling and the `multiaddrUpdateCooldown`
-    /// between updates — are pre-checked and reported before the send. Pass
-    /// `--dry-run` to print the plan (packed size, ceiling, cooldown state)
-    /// without submitting.
+    /// `maxMultiaddrSize` byte ceiling — is pre-checked and reported before the
+    /// send. Pass `--dry-run` to print the plan (packed size, ceiling) without
+    /// submitting.
     UpdateMultiaddrs(UpdateMultiaddrsArgs),
     /// (Re)attest this node's region on-chain via `OperatorRegistry.updateRegion`
     /// (ADR 030). The one-command fix for a node that registered the wrong

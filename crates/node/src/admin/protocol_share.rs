@@ -53,8 +53,7 @@ impl<P: Provider + Clone + 'static> ProtocolShareSource for ChainProtocolShare<P
         )
         .await?;
         Ok(ProtocolShare {
-            pending_micro_usdc: u64::try_from(pending.usdcAmount).unwrap_or(u64::MAX),
-            pending_bytes: u64::try_from(pending.servedBytes).unwrap_or(u64::MAX),
+            pending_micro_usdc: u64::try_from(pending).unwrap_or(u64::MAX),
         })
     }
 }

@@ -381,7 +381,6 @@ export interface SeatView {
 
 export interface ProtocolShare {
   pending_micro_usdc: number;
-  pending_bytes: number;
 }
 
 /** Earnings through one PaymentPool contract. */

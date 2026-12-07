@@ -480,10 +480,7 @@ fn signer_authorization_covers_a_floor_within_headroom_and_expiry() {
 /// of matching no logs.
 #[test]
 fn sweep_event_signatures_match_contracts() {
-    assert_eq!(
-        PaymentPool::Swept::SIGNATURE,
-        "Swept(address,uint256,uint256)"
-    );
+    assert_eq!(PaymentPool::Swept::SIGNATURE, "Swept(address,uint256)");
     assert_eq!(
         PaymentPool::SweepSent::SIGNATURE,
         "SweepSent(uint256,uint256)"

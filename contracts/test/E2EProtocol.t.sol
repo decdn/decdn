@@ -83,6 +83,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             ed25519Verifier: new MockEd25519Verifier(),
             deployer: address(this),
             emergencyMultisig: emergencyMultisig,
+            foundation: address(0xF0F0),
             initialTokenHolder: tokenHolder,
             betaToken: false,
             feeRecipient: FEE_RECIPIENT,
@@ -91,8 +92,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            multiaddrUpdateCooldown: 0,
-            maxMultiaddrSize: 1024,
             currentTermsHash: keccak256("decdn operator terms v1"),
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
@@ -237,9 +236,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         _redeem(poolId);
 
         assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "same-transaction operator share");
-        (uint256 pendingBytes, uint256 pendingUsdc) = pool.pending(operator);
-        assertEq(pendingUsdc, PROTOCOL_SHARE, "protocol share pending");
-        assertEq(pendingBytes, SETTLE_BYTES, "served bytes pending");
+        assertEq(pool.pending(operator), PROTOCOL_SHARE, "protocol share pending");
     }
 
     /// @dev Sweep `operator`'s pending share through CCTP and deliver it to

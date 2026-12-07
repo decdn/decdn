@@ -93,7 +93,6 @@ alloy::sol! {
             bytes32 nodeId;
             address ethAddress;
             bool active;
-            uint64 lastMultiaddrUpdate;
             bytes multiaddrs;
             string regionHint;
         }
@@ -212,7 +211,7 @@ alloy::sol! {
     /// publisher wallet may seat origins is decided by a swappable
     /// `IVettingPolicy` (see [`ManualVettingPolicy`], the genesis default);
     /// `vettingPolicy` is the installed address and `setVettingPolicy` re-points
-    /// it under `GOVERNANCE_ROLE`. A vetted publisher seats and unseats origins
+    /// it under `FOUNDATION_ROLE`. A vetted publisher seats and unseats origins
     /// itself with no wait.
     #[sol(rpc)]
     contract OriginAssignment {
@@ -231,10 +230,9 @@ alloy::sol! {
     }
 
     /// `ManualVettingPolicy` — the genesis vetting policy (ADR 011). A
-    /// `VETTER_ROLE` holder approves publishers via `setVetted`; `GOVERNANCE_ROLE`
-    /// admins `VETTER_ROLE` (the Timelock post-handoff). The `ChainFixture` vets a
-    /// publisher by impersonating the Timelock to grant itself `VETTER_ROLE` and
-    /// then calling `setVetted`. [`ChainFixture::sign_vetting`] signs the
+    /// `VETTER_ROLE` holder approves publishers via `setVetted`; `FOUNDATION_ROLE`
+    /// admins `VETTER_ROLE`. The `ChainFixture` vets a publisher by impersonating
+    /// the foundation to grant itself `VETTER_ROLE` and then calling `setVetted`. [`ChainFixture::sign_vetting`] signs the
     /// `Vetting` approval a publisher submits with `claimVetting` instead.
     ///
     /// [`ChainFixture::sign_vetting`]: crate::chain::ChainFixture::sign_vetting

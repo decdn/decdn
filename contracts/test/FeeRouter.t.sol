@@ -30,6 +30,7 @@ contract FeeRouterTest is Test {
     address internal adapter = address(0xCAFE);
     address internal stranger = address(0xB0B);
     address internal recipient = address(0xD7);
+    address internal gov = address(0x60F);
 
     event Deposited(address indexed depositor, uint256 amount);
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
@@ -37,6 +38,11 @@ contract FeeRouterTest is Test {
     function setUp() public {
         usdc = new TestUSDC();
         router = new FeeRouter(IERC20(address(usdc)), recipient, admin);
+        // `admin` plays the foundation. `gov` holds `GOVERNANCE_ROLE` only.
+        vm.startPrank(admin);
+        router.grantRole(router.FOUNDATION_ROLE(), admin);
+        router.grantRole(router.GOVERNANCE_ROLE(), gov);
+        vm.stopPrank();
 
         usdc.transfer(adapter, 1_000_000e6);
         vm.prank(adapter);
@@ -163,8 +169,8 @@ contract FeeRouterTest is Test {
     }
 
     function test_setFeeRecipient_revertsWithoutRole() public {
-        bytes32 gov = router.GOVERNANCE_ROLE();
-        _expectMissingRole(stranger, gov);
+        bytes32 govRole = router.GOVERNANCE_ROLE();
+        _expectMissingRole(stranger, govRole);
         vm.prank(stranger);
         router.setFeeRecipient(address(0x9999));
     }
@@ -196,11 +202,33 @@ contract FeeRouterTest is Test {
         router.unpause();
     }
 
+    function test_pauserRole_isAdministeredByFoundation() public {
+        assertEq(router.getRoleAdmin(router.PAUSER_ROLE()), router.FOUNDATION_ROLE());
+        assertEq(router.getRoleAdmin(router.FOUNDATION_ROLE()), router.GOVERNANCE_ROLE());
+
+        bytes32 pauserRole = router.PAUSER_ROLE();
+        _expectMissingRole(gov, router.FOUNDATION_ROLE());
+        vm.prank(gov);
+        router.grantRole(pauserRole, gov);
+    }
+
+    /// The foundation cannot set its own payee: `setFeeRecipient` needs
+    /// `GOVERNANCE_ROLE`.
+    function test_setFeeRecipient_foundationOnlyDenied() public {
+        address foundation = address(0xF0F0);
+        bytes32 foundationRole = router.FOUNDATION_ROLE();
+        vm.prank(admin);
+        router.grantRole(foundationRole, foundation);
+        _expectMissingRole(foundation, router.GOVERNANCE_ROLE());
+        vm.prank(foundation);
+        router.setFeeRecipient(foundation);
+    }
+
     function test_renounceRole_governanceRoleReverts() public {
-        bytes32 gov = router.GOVERNANCE_ROLE();
+        bytes32 govRole = router.GOVERNANCE_ROLE();
         vm.prank(admin);
         vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
-        router.renounceRole(gov, admin);
-        assertTrue(router.hasRole(gov, admin), "admin keeps governance");
+        router.renounceRole(govRole, admin);
+        assertTrue(router.hasRole(govRole, admin), "admin keeps governance");
     }
 }
