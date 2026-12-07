@@ -613,6 +613,7 @@ where
             &funder,
             self.recovery,
             credentials.as_ref(),
+            self.ledgers,
             |lane| async move {
                 let provider = lane
                     .ctx
