@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alloy::primitives::{Address, U256};
+use decdn_incentive::LaneKey;
 use decdn_protocol::client::{StreamError, VoucherRejectReason};
 
 use super::first_open;
@@ -12,8 +13,8 @@ use crate::source_set::{SourceSet, StaticSources};
 use crate::stop::{ProgressClock, StopPolicy};
 use crate::streamer::StreamCandidate;
 use crate::{
-    Cumulative, GaveUp, HealExhausted, LaneLease, NoSourceHasBlob, PoolLedger, UpstreamRefused,
-    UpstreamVoucherRejected,
+    Cumulative, GaveUp, HealExhausted, LaneHandle, LaneLease, LaneLedgers, NoSourceHasBlob,
+    PoolLedger, UpstreamRefused, UpstreamVoucherRejected,
 };
 
 const A: Address = Address::repeat_byte(0xA1);
@@ -42,7 +43,16 @@ where
     Fut: std::future::Future<Output = anyhow::Result<T>>,
 {
     let funder = FakeFunder::new(Recovery::Unavailable);
-    first_open(sources, stop, &funder, &RecoveryGate::new(), None, open).await
+    first_open(
+        sources,
+        stop,
+        &funder,
+        &RecoveryGate::new(),
+        None,
+        None,
+        open,
+    )
+    .await
 }
 
 fn provider_of(lane: &StreamCandidate<ScriptedSource>) -> Address {
@@ -298,6 +308,7 @@ async fn an_unfunded_sole_source_answers_after_a_recovery_step() -> anyhow::Resu
         &funder,
         &gate,
         None,
+        None,
         |lane| async move {
             if lane.ctx.lock().unwrap().deposit < U256::from(2_000u32) {
                 return Err(unfunded());
@@ -340,17 +351,25 @@ async fn a_first_open_sees_a_sibling_entrys_step() -> anyhow::Result<()> {
     let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), sources.holders());
     let funder = FakeFunder::new(Recovery::Unavailable);
     let gate = RecoveryGate::new();
-    let (provider, ()) = first_open(&mut set, &policy(None), &funder, &gate, None, |lane| {
-        async move {
-            let mut ctx = lane.ctx.lock().unwrap();
-            if ctx.deposit < U256::from(2_000u32) {
-                // The sibling's step lands while this open is refused.
-                ctx.deposit = U256::from(2_000u32);
-                return Err(unfunded());
+    let (provider, ()) = first_open(
+        &mut set,
+        &policy(None),
+        &funder,
+        &gate,
+        None,
+        None,
+        |lane| {
+            async move {
+                let mut ctx = lane.ctx.lock().unwrap();
+                if ctx.deposit < U256::from(2_000u32) {
+                    // The sibling's step lands while this open is refused.
+                    ctx.deposit = U256::from(2_000u32);
+                    return Err(unfunded());
+                }
+                Ok(())
             }
-            Ok(())
-        }
-    })
+        },
+    )
     .await?;
     assert_eq!(provider, A);
     assert!(funder.calls().is_empty(), "no step of its own");
@@ -391,9 +410,15 @@ async fn an_entry_with_no_lane_takes_a_siblings_top_up() -> anyhow::Result<()> {
         sources.holders(),
     );
     let funder = FakeFunder::new(Recovery::Unavailable);
-    let (provider, ()) = first_open(&mut set, &policy(None), &funder, &gate, None, |_| async {
-        Ok(())
-    })
+    let (provider, ()) = first_open(
+        &mut set,
+        &policy(None),
+        &funder,
+        &gate,
+        None,
+        None,
+        |_| async { Ok(()) },
+    )
     .await?;
     assert_eq!(provider, A);
     assert!(funder.calls().is_empty(), "no step of its own");
@@ -414,9 +439,15 @@ async fn an_entry_with_no_lane_steps_at_the_siblings_deposit() -> anyhow::Result
     );
     let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(2_000u32)));
     let gate = RecoveryGate::new();
-    let (provider, ()) = first_open(&mut set, &policy(None), &funder, &gate, None, |_| async {
-        Ok(())
-    })
+    let (provider, ()) = first_open(
+        &mut set,
+        &policy(None),
+        &funder,
+        &gate,
+        None,
+        None,
+        |_| async { Ok(()) },
+    )
     .await?;
     assert_eq!(provider, A);
     assert_eq!(funder.calls(), vec![U256::from(1_000u32)]);
@@ -476,6 +507,7 @@ async fn a_delegated_first_open_ends_with_a_typed_funding_needed() -> anyhow::Re
             &funder,
             &RecoveryGate::new(),
             Some(&slot),
+            None,
             |_lane| async move { Err::<(), _>(refusal()) },
         )
         .await
@@ -487,6 +519,108 @@ async fn a_delegated_first_open_ends_with_a_typed_funding_needed() -> anyhow::Re
             "{err:#}"
         );
         assert!(funder.calls().is_empty(), "a delegate tops nothing up");
+    }
+    Ok(())
+}
+
+/// Register a lane of `signer` at `provider` in `run`, on `slot`'s pool: built
+/// on the recorded `prior`, and signed up to `committed` since.
+fn register_spend(
+    run: &LaneLedgers,
+    slot: &crate::CredentialSlot,
+    signer: &Arc<alloy::signers::local::PrivateKeySigner>,
+    provider: Address,
+    prior: u64,
+    committed: u64,
+) {
+    let mut ctx = ctx_with(0, U256::from(1_000_000u32));
+    ctx.pool_id = slot.pool_id();
+    ctx.provider = provider;
+    ctx.client_signer = Arc::clone(signer);
+    ctx.prior_amount = U256::from(prior);
+    run.get_or_insert(
+        LaneKey {
+            pool_id: slot.pool_id(),
+            signer: signer.address(),
+            provider,
+        },
+        || LaneHandle {
+            ledger: Arc::new(PoolLedger::new(Cumulative {
+                bytes: U256::from(1u32),
+                amount: U256::from(committed),
+            })),
+            ctx: Arc::new(Mutex::new(ctx)),
+        },
+    );
+}
+
+/// The [`crate::FundingNeeded`] a delegated first open of `run` ends with, at
+/// one node that refuses it `Unfunded`.
+async fn unfunded_in_run(
+    slot: &crate::CredentialSlot,
+    run: &LaneLedgers,
+) -> anyhow::Result<crate::FundingNeeded> {
+    let sources = StaticSources::new(vec![lane(0xA1)])?;
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), sources.holders());
+    let err = first_open(
+        &mut set,
+        &policy(None),
+        &FakeFunder::new(Recovery::Unavailable),
+        &RecoveryGate::new(),
+        Some(slot),
+        Some(run),
+        |_lane| async move { Err::<(), _>(unfunded()) },
+    )
+    .await
+    .err()
+    .ok_or_else(|| anyhow::anyhow!("an unfunded delegate must end the open"))?;
+    err.downcast_ref::<crate::FundingNeeded>()
+        .copied()
+        .ok_or(err)
+}
+
+/// A cap the run spent at a node this open never asks counts as spent: the
+/// other entries' lanes are in the run's registry. An `Unfunded` refusal does
+/// not say whether the cap or the pool ran out.
+#[tokio::test(start_paused = true)]
+async fn a_cap_spent_at_another_node_of_the_run_needs_a_new_capability() -> anyhow::Result<()> {
+    let slot = delegate_slot(1_000);
+    let run = LaneLedgers::new();
+    register_spend(&run, &slot, &slot.current().signer, B, 0, 1_000);
+    assert_eq!(
+        unfunded_in_run(&slot, &run).await?,
+        crate::FundingNeeded::NewCapability {
+            pool: slot.pool_id(),
+            cause: crate::CapabilityCause::CapSpent,
+        }
+    );
+    Ok(())
+}
+
+/// Only what the current key signed counts against its cap, and each amount
+/// once. A key the run swapped out spent its own cap, and a lane resumed from a
+/// recorded amount adds only what it signed past that record.
+#[tokio::test(start_paused = true)]
+async fn spend_of_another_key_or_already_recorded_leaves_the_cap_alone() -> anyhow::Result<()> {
+    let slot = delegate_slot(10_000);
+    let current = slot.current().signer;
+    let old_key = Arc::new(alloy::signers::local::PrivateKeySigner::random());
+
+    let swapped = LaneLedgers::new();
+    register_spend(&swapped, &slot, &old_key, B, 0, 10_000);
+    // 5_500 spent in all; the recorded 5_000 counted twice would spend the cap.
+    let resumed = LaneLedgers::new();
+    slot.record_spend(current.address(), U256::from(5_000u32));
+    register_spend(&resumed, &slot, &current, B, 5_000, 5_500);
+
+    for (name, run) in [("an old key", swapped), ("a resumed lane", resumed)] {
+        assert_eq!(
+            unfunded_in_run(&slot, &run).await?,
+            crate::FundingNeeded::PublisherPool {
+                pool: slot.pool_id(),
+            },
+            "{name}"
+        );
     }
     Ok(())
 }
@@ -674,7 +808,10 @@ async fn open_unfunded(
         }
         Ok(())
     };
-    let (opened, ()) = tokio::join!(first_open(&mut set, stop, funder, &gate, None, open), halt);
+    let (opened, ()) = tokio::join!(
+        first_open(&mut set, stop, funder, &gate, None, None, open),
+        halt
+    );
     opened
 }
 

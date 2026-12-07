@@ -1666,3 +1666,91 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
     fx.ep.close().await;
     Ok(())
 }
+
+/// A cap the run spent at a node this fetch never asks counts as spent at its
+/// first open. An `Unfunded` refusal does not say whether the cap or the pool
+/// ran out, and alone reads as the publisher's pool being empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use alloy::primitives::U256;
+
+    use crate::opened::fake_node::{Answer, FakeNode};
+    use crate::{Cumulative, FundingNeeded, LaneHandle, LaneLedgers, PoolLedger};
+
+    let mut fx = LaneFixture::delegated(1).await?;
+    let node = FakeNode::spawn(
+        Answer::Refuse {
+            error: decdn_protocol::client::StreamError::Unfunded,
+            rate: 5,
+        },
+        fx.stream_dom.clone(),
+    )
+    .await?;
+    // The fetch knows this one node, and looks for no other.
+    fx.discovery.pinned = Some(crate::session::PinnedNode {
+        node_id: node.addr.id,
+        provider: node.operator_address(),
+        addr: None,
+    });
+    let slot = fx.slot.clone().with_swap_wait(std::time::Duration::ZERO);
+    let credential = slot.current();
+    let cap = U256::from(credential.capability.capability.spending_cap);
+    let mut spent = crate::source::ctx_with(0xB2, cap);
+    spent.pool_id = slot.pool_id();
+    spent.client_signer = Arc::clone(&credential.signer);
+    let run = LaneLedgers::new();
+    run.get_or_insert(
+        decdn_incentive::LaneKey {
+            pool_id: slot.pool_id(),
+            signer: credential.signer.address(),
+            provider: Address::repeat_byte(0xB2),
+        },
+        || LaneHandle {
+            ledger: Arc::new(PoolLedger::new(Cumulative {
+                bytes: U256::from(1u32),
+                amount: cap,
+            })),
+            ctx: Arc::new(Mutex::new(spent)),
+        },
+    );
+    let deps = fx.deps(0)?;
+    let sources = super::LaneSources::new(
+        &deps,
+        &fx.discovery,
+        &[],
+        crate::lanes::LanePayer::Delegated(&slot),
+        &fx.voucher_dom,
+        None,
+        Some(&run),
+        None,
+        &fx.recovery,
+    );
+    let hash = *blake3::hash(&served_blob()).as_bytes();
+    let mut targets = discover_on(&sources, &fx, &[&node], hash, super::FirstLeg::Whole).await?;
+    targets.pinned = true;
+    let claim = sources
+        .first_claim(
+            hash,
+            sources.holders_from(&targets),
+            super::FirstLeg::Whole,
+            &Arc::new(crate::PeerHealth::default()),
+            &minute_stop(),
+        )
+        .await;
+    let Err(err) = claim else {
+        anyhow::bail!("a spent capability opened a stream");
+    };
+    anyhow::ensure!(
+        err.downcast_ref::<FundingNeeded>()
+            == Some(&FundingNeeded::NewCapability {
+                pool: slot.pool_id(),
+                cause: crate::CapabilityCause::CapSpent,
+            }),
+        "{err:#}"
+    );
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
