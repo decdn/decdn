@@ -1,10 +1,11 @@
-//! `decdn node poke ADDR...` — settle lapsed operators (ADR 042).
+//! `decdn node poke (ADDR... | --all)` — settle lapsed operators (ADR 042).
 //!
 //! A lapse is lazy: an operator whose deposit ran out stays in the network
 //! capacity sum, which quorum reads, until something settles it.
-//! `poke(address[])` settles the named operators. The command reads each
-//! named operator and sends one `poke` for those whose run has lapsed but
-//! is not yet settled, so a re-run with nothing to settle submits nothing.
+//! `poke(address[])` settles the operators it names. The command reads the
+//! named operators, or with `--all` every registered operator, and sends
+//! `poke` for those whose run has lapsed but is not yet settled, in batches
+//! of `POKE_BATCH`. A re-run with nothing to settle submits nothing.
 
 use std::io;
 use std::path::Path;
@@ -16,7 +17,13 @@ use decdn_common::cli;
 use decdn_incentive::operator_registry::OperatorRegistry;
 
 use crate::commands::chain_ctx;
-use crate::commands::deposit::{tx_hex, write_tx_line};
+
+/// Most operators one `poke` transaction settles, so a large lapse set never
+/// builds a transaction near the block gas limit.
+pub(crate) const POKE_BATCH: usize = 100;
+
+/// Page size of the `getRegisteredNodes` scan behind `--all`.
+const SCAN_PAGE: u64 = 100;
 
 /// Entry point for `decdn node poke`.
 pub async fn run(args: &cli::PokeArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
@@ -26,18 +33,22 @@ pub async fn run(args: &cli::PokeArgs, global_config: Option<&Path>) -> anyhow::
     .await?;
     let registry = session.operator_registry();
 
-    let plan = build_plan(&registry, &operators).await?;
+    let plan = if args.all {
+        scan_plan(&registry).await?
+    } else {
+        build_plan(&registry, &operators).await?
+    };
     let json = args.chain.common.json;
     if args.chain.common.dry_run {
         let mut out = io::stdout().lock();
-        write_plan(&mut out, &plan, json, None, true).context("failed to write dry-run output")?;
+        write_plan(&mut out, &plan, json, &[], true).context("failed to write dry-run output")?;
         return Ok(());
     }
 
-    let mut tx = None;
-    let result = execute(&registry, &plan, &mut tx).await;
+    let mut txs = Vec::new();
+    let result = execute(&registry, &plan, &mut txs).await;
     let mut out = io::stdout().lock();
-    let write_result = write_plan(&mut out, &plan, json, tx, false);
+    let write_result = write_plan(&mut out, &plan, json, &txs, false);
     drop(out);
     if let Err(err) = &write_result {
         eprintln!("warning: failed to write the poke result to stdout: {err}");
@@ -59,7 +70,7 @@ pub(crate) fn parse_operators(raw: &[String]) -> anyhow::Result<Vec<Address>> {
     Ok(out)
 }
 
-/// One named operator's run state.
+/// One operator's run state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunState {
     /// The run is live (or starts next epoch). `poke` would settle charges
@@ -101,12 +112,16 @@ impl RunState {
 pub(crate) struct Plan {
     /// The operator registry.
     pub(crate) registry: Address,
-    /// Each named operator and its run state, in the order given.
+    /// With `--all`, how many registered operators the scan read; `None`
+    /// for named operators.
+    pub(crate) scanned: Option<u64>,
+    /// The operators to report and their run states. Named operators all
+    /// appear, in the order given. A scan lists only the lapsed ones.
     pub(crate) operators: Vec<(Address, RunState)>,
 }
 
 impl Plan {
-    /// The named operators `poke` settles: the lapsed ones.
+    /// The operators `poke` settles: the lapsed ones.
     pub(crate) fn to_poke(&self) -> Vec<Address> {
         self.operators
             .iter()
@@ -116,46 +131,111 @@ impl Plan {
     }
 }
 
+/// Read one operator's run state: `floorMbps` only matters, and is only
+/// read, when `participatingSince` is 0.
+async fn run_state<P: Provider + Clone>(
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+    op: Address,
+    since: u64,
+) -> anyhow::Result<RunState> {
+    if since != 0 {
+        return Ok(RunState::Participating);
+    }
+    let floor = registry.floorMbps(op).call().await.with_context(|| {
+        format!(
+            "failed to read floorMbps({op:#x}) from {}",
+            registry.address()
+        )
+    })?;
+    Ok(RunState::classify(0, floor))
+}
+
 /// Read each named operator's run state.
 pub(crate) async fn build_plan<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operators: &[Address],
 ) -> anyhow::Result<Plan> {
-    let ctx = |what: &str, op: &Address| {
-        format!("failed to read {what}({op:#x}) from {}", registry.address())
-    };
     let mut states = Vec::with_capacity(operators.len());
     for op in operators {
         let since = registry
             .participatingSince(*op)
             .call()
             .await
-            .with_context(|| ctx("participatingSince", op))?;
-        let floor = registry
-            .floorMbps(*op)
-            .call()
-            .await
-            .with_context(|| ctx("floorMbps", op))?;
-        states.push((*op, RunState::classify(since, floor)));
+            .with_context(|| {
+                format!(
+                    "failed to read participatingSince({op:#x}) from {}",
+                    registry.address()
+                )
+            })?;
+        states.push((*op, run_state(registry, *op, since).await?));
     }
     Ok(Plan {
         registry: *registry.address(),
+        scanned: None,
         operators: states,
     })
 }
 
-/// Send one `poke` for the lapsed operators, if any. `tx` is caller-owned so
-/// a hash survives an error.
+/// Read every registered operator through `getRegisteredNodes` and keep the
+/// lapsed ones. A lapse leaves the operator registered, so the registered
+/// set holds every lapsed run.
+pub(crate) async fn scan_plan<P: Provider + Clone>(
+    registry: &OperatorRegistry::OperatorRegistryInstance<P>,
+) -> anyhow::Result<Plan> {
+    let mut lapsed = Vec::new();
+    let mut scanned: u64 = 0;
+    loop {
+        let resp = registry
+            .getRegisteredNodes(U256::from(scanned), U256::from(SCAN_PAGE))
+            .call()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to read getRegisteredNodes(offset={scanned}) from {}",
+                    registry.address()
+                )
+            })?;
+        anyhow::ensure!(
+            resp.page.len() == resp.since.len(),
+            "getRegisteredNodes(offset={scanned}) returned mismatched page/since lengths ({} vs {})",
+            resp.page.len(),
+            resp.since.len()
+        );
+        let page_len = resp.page.len() as u64;
+        for (info, &since) in resp.page.iter().zip(resp.since.iter()) {
+            let state = run_state(registry, info.ethAddress, since).await?;
+            if state == RunState::Lapsed {
+                lapsed.push((info.ethAddress, state));
+            }
+        }
+        scanned += page_len;
+        // A short page is the last page.
+        if page_len < SCAN_PAGE {
+            break;
+        }
+    }
+    Ok(Plan {
+        registry: *registry.address(),
+        scanned: Some(scanned),
+        operators: lapsed,
+    })
+}
+
+/// Send one `poke` per [`POKE_BATCH`] lapsed operators. `txs` is
+/// caller-owned so the hashes of landed batches survive a later error.
 pub(crate) async fn execute<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     plan: &Plan,
-    tx: &mut Option<B256>,
+    txs: &mut Vec<B256>,
 ) -> anyhow::Result<()> {
-    let targets = plan.to_poke();
-    if targets.is_empty() {
-        return Ok(());
+    for batch in plan.to_poke().chunks(POKE_BATCH) {
+        let mut landed = None;
+        let sent = chain_ctx::send(registry.poke(batch.to_vec()), "poke", None, &mut landed).await;
+        if let Some(h) = landed {
+            txs.push(h);
+        }
+        sent?;
     }
-    chain_ctx::send(registry.poke(targets), "poke", None, tx).await?;
     Ok(())
 }
 
@@ -165,11 +245,12 @@ pub(crate) fn write_plan(
     w: &mut impl io::Write,
     p: &Plan,
     json: bool,
-    tx: Option<B256>,
+    txs: &[B256],
     dry_run: bool,
 ) -> io::Result<()> {
-    let submitted = tx.is_some();
+    let submitted = !txs.is_empty();
     let poked: Vec<String> = p.to_poke().iter().map(|a| format!("{a:#x}")).collect();
+    let tx_hexes: Vec<String> = txs.iter().map(|h| format!("{h:#x}")).collect();
     if json {
         let operators: Vec<_> = p
             .operators
@@ -178,20 +259,29 @@ pub(crate) fn write_plan(
             .collect();
         let value = serde_json::json!({
             "registry": format!("{:#x}", p.registry),
+            "scanned": p.scanned,
             "operators": operators,
             "poke": poked,
-            "poke_tx": tx_hex(tx),
+            "poke_txs": tx_hexes,
             "submitted": submitted,
             "dry_run": dry_run,
         });
         return writeln!(w, "{value}");
     }
     writeln!(w, "registry={:#x}", p.registry)?;
+    if let Some(n) = p.scanned {
+        writeln!(w, "scanned={n}")?;
+    }
     for (a, s) in &p.operators {
         writeln!(w, "operator={a:#x} state={}", s.as_str())?;
     }
     writeln!(w, "poke={}", poked.len())?;
-    write_tx_line(w, "poke_tx", tx)?;
+    if tx_hexes.is_empty() {
+        writeln!(w, "poke_tx=skipped")?;
+    }
+    for h in &tx_hexes {
+        writeln!(w, "poke_tx={h}")?;
+    }
     writeln!(w, "submitted={submitted} dry_run={dry_run}")
 }
 

@@ -7,13 +7,14 @@ fn addr(b: u8) -> Address {
 fn plan(states: &[(u8, RunState)]) -> Plan {
     Plan {
         registry: addr(0xee),
+        scanned: None,
         operators: states.iter().map(|(b, s)| (addr(*b), *s)).collect(),
     }
 }
 
-fn rendered(p: &Plan, json: bool, tx: Option<B256>, dry_run: bool) -> String {
+fn rendered(p: &Plan, json: bool, txs: &[B256], dry_run: bool) -> String {
     let mut buf = Vec::new();
-    write_plan(&mut buf, p, json, tx, dry_run).unwrap();
+    write_plan(&mut buf, p, json, txs, dry_run).unwrap();
     String::from_utf8(buf).unwrap()
 }
 
@@ -53,26 +54,71 @@ fn parse_operators_dedups_and_rejects_zero() {
     assert!(parse_operators(&["not-an-address".to_owned()]).is_err());
 }
 
+/// A lapse set larger than one batch splits into `POKE_BATCH`-sized pokes.
+#[test]
+fn a_large_lapse_set_splits_into_batches() {
+    let p = Plan {
+        registry: addr(0xee),
+        scanned: Some(250),
+        operators: (0..250u16)
+            .map(|i| {
+                (
+                    Address::left_padding_from(&i.to_be_bytes()),
+                    RunState::Lapsed,
+                )
+            })
+            .collect(),
+    };
+    let sizes: Vec<usize> = p
+        .to_poke()
+        .chunks(POKE_BATCH)
+        .map(<[Address]>::len)
+        .collect();
+    assert_eq!(sizes, vec![100, 100, 50]);
+}
+
 #[test]
 fn text_output_lists_each_operator_and_the_poke() {
     let p = plan(&[(1, RunState::Lapsed), (2, RunState::Participating)]);
-    let out = rendered(&p, false, None, true);
+    let out = rendered(&p, false, &[], true);
     assert!(out.contains(&format!("operator={:#x} state=lapsed", addr(1))));
     assert!(out.contains(&format!("operator={:#x} state=participating", addr(2))));
+    assert!(!out.contains("scanned="));
     assert!(out.contains("poke=1\n"));
     assert!(out.contains("poke_tx=skipped\n"));
     assert!(out.ends_with("submitted=false dry_run=true\n"));
 }
 
+/// A scan reports how many operators it read and one line per sent batch.
 #[test]
-fn json_output_carries_states_and_tx() {
-    let p = plan(&[(1, RunState::Lapsed), (3, RunState::NoRun)]);
+fn text_output_of_a_scan_reports_the_count_and_every_tx() {
+    let mut p = plan(&[(1, RunState::Lapsed)]);
+    p.scanned = Some(42);
+    let txs = [B256::repeat_byte(0x01), B256::repeat_byte(0x02)];
+    let out = rendered(&p, false, &txs, false);
+    assert!(out.contains("scanned=42\n"));
+    assert!(out.contains(&format!("poke_tx={:#x}\n", txs[0])));
+    assert!(out.contains(&format!("poke_tx={:#x}\n", txs[1])));
+    assert!(!out.contains("poke_tx=skipped"));
+    assert!(out.ends_with("submitted=true dry_run=false\n"));
+}
+
+#[test]
+fn json_output_carries_states_and_txs() {
+    let mut p = plan(&[(1, RunState::Lapsed), (3, RunState::NoRun)]);
     let tx = B256::repeat_byte(0xab);
-    let v: serde_json::Value = serde_json::from_str(&rendered(&p, true, Some(tx), false)).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&rendered(&p, true, &[tx], false)).unwrap();
+    assert_eq!(v["scanned"], serde_json::Value::Null);
     assert_eq!(v["operators"][0]["state"], "lapsed");
     assert_eq!(v["operators"][1]["state"], "no_run");
     assert_eq!(v["poke"][0], format!("{:#x}", addr(1)));
-    assert_eq!(v["poke_tx"], format!("{tx:#x}"));
+    assert_eq!(v["poke_txs"][0], format!("{tx:#x}"));
     assert_eq!(v["submitted"], true);
     assert_eq!(v["dry_run"], false);
+
+    p.scanned = Some(7);
+    let v: serde_json::Value = serde_json::from_str(&rendered(&p, true, &[], true)).unwrap();
+    assert_eq!(v["scanned"], 7);
+    assert_eq!(v["poke_txs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(v["submitted"], false);
 }
