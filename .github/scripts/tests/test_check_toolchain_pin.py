@@ -213,3 +213,138 @@ def test_missing_channel_is_a_failure(tmp_path):
     errors = ctp.check(repo)
     assert len(errors) == 1, errors
     assert "channel" in errors[0]
+
+
+# `--set` is the one writer of the pin. Each test writes with it and then asks
+# the reader, so a site the writer misses shows up as drift.
+
+
+def test_set_round_trips_through_the_check(tmp_path):
+    repo = build_repo(tmp_path)
+    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.check(repo) == []
+    sites, _ = ctp.collect_sites(repo)
+    assert {v for _, v in sites} == {"1.96.0"}, sites
+
+
+def test_set_rewrites_the_with_toolchain_input_not_the_ref(tmp_path):
+    repo = build_repo(tmp_path, refs={"ci.yml": []})
+    ci = repo / ".github/workflows/ci.yml"
+    sha = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+    ci.write_text(
+        ci.read_text()
+        + f"      - uses: dtolnay/rust-toolchain@{sha} # master\n"
+        + "        with:\n          toolchain: 1.95.0\n          components: clippy\n"
+    )
+    assert ctp.set_pin(repo, "1.96.0") == []
+    text = ci.read_text()
+    assert f"dtolnay/rust-toolchain@{sha} # master\n" in text
+    assert "          toolchain: 1.96.0\n" in text
+    assert ctp.check(repo) == []
+
+
+def test_set_rewrites_a_quoted_with_toolchain_input(tmp_path):
+    repo = build_repo(tmp_path, refs={"ci.yml": []})
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(
+        ci.read_text()
+        + "      - uses: dtolnay/rust-toolchain@master\n"
+        + '        with:\n          toolchain: "1.95.0"\n'
+    )
+    assert ctp.set_pin(repo, "1.96.0") == []
+    assert '          toolchain: "1.96.0"\n' in ci.read_text()
+    assert ctp.check(repo) == []
+
+
+def test_set_rewrites_a_bare_version_ref(tmp_path):
+    repo = build_repo(tmp_path, refs={"ci.yml": ["1.95.0"]})
+    action = repo / ".github/actions/rust-setup/action.yml"
+    action.parent.mkdir(parents=True)
+    action.write_text('runs:\n  steps:\n    - uses: "dtolnay/rust-toolchain@1.95.0"\n')
+    assert ctp.set_pin(repo, "1.96.0") == []
+    assert "      - uses: dtolnay/rust-toolchain@1.96.0\n" in (
+        repo / ".github/workflows/ci.yml"
+    ).read_text()
+    assert '"dtolnay/rust-toolchain@1.96.0"' in action.read_text()
+    assert ctp.check(repo) == []
+
+
+def test_set_refuses_a_version_that_is_not_x_y_z(tmp_path):
+    repo = build_repo(tmp_path)
+    before = {p: p.read_text() for p in repo.rglob("*") if p.is_file()}
+    for bad in ("1.96", "stable", "1.96.0-beta.1", "v1.96.0", "1.96.0\n"):
+        errors = ctp.set_pin(repo, bad)
+        assert len(errors) == 1 and "X.Y.Z" in errors[0], (bad, errors)
+    assert {p: p.read_text() for p in repo.rglob("*") if p.is_file()} == before
+
+
+def test_set_leaves_unrelated_lines_alone(tmp_path):
+    repo = build_repo(tmp_path, refs={"ci.yml": []})
+    (repo / "Cargo.toml").write_text(
+        "[workspace]\nmembers = []\n\n"
+        '[workspace.package]\nversion = "1.95.0"\nrust-version = "1.95.0"\n\n'
+        '[workspace.dependencies]\nrust-version = "1.95.0"\n'
+    )
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(
+        ci.read_text()
+        + "      - uses: dtolnay/rust-toolchain@1.95.0\n"
+        + "      # - uses: dtolnay/rust-toolchain@1.95.0\n"
+        + "      - uses: some/other-action@v1\n"
+        + "        with:\n          toolchain: 1.95.0\n"
+        + "      - run: echo 1.95.0\n"
+    )
+    assert ctp.set_pin(repo, "1.96.0") == []
+    assert (repo / "Cargo.toml").read_text() == (
+        "[workspace]\nmembers = []\n\n"
+        '[workspace.package]\nversion = "1.95.0"\nrust-version = "1.96.0"\n\n'
+        '[workspace.dependencies]\nrust-version = "1.95.0"\n'
+    )
+    text = ci.read_text()
+    assert "      - uses: dtolnay/rust-toolchain@1.96.0\n" in text
+    assert "      # - uses: dtolnay/rust-toolchain@1.95.0\n" in text
+    assert "          toolchain: 1.95.0\n" in text
+    assert "      - run: echo 1.95.0\n" in text
+    assert ctp.check(repo) == []
+
+
+def test_set_leaves_an_expression_for_the_check_to_name(tmp_path):
+    repo = build_repo(tmp_path, refs={"ci.yml": ["1.95.0"]})
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(ci.read_text() + "        with:\n          toolchain: ${{ matrix.rust }}\n")
+    assert ctp.set_pin(repo, "1.96.0") == []
+    assert "toolchain: ${{ matrix.rust }}" in ci.read_text()
+    errors = ctp.check(repo)
+    assert len(errors) == 1 and "${{" in errors[0], errors
+
+
+def test_set_updates_exact_old_pin_mentions_in_contributing(tmp_path):
+    repo = build_repo(tmp_path)
+    (repo / "CONTRIBUTING.md").write_text(
+        "pins Rust `1.95.0` with rustfmt\n"
+        "rustc --version            # 1.95.0\n"
+        "(currently `1.95.0`); other setups install `1.95.0`.\n"
+        "MSRV (→ 1.95.0) is the floor.\n"
+        "unrelated: 1.95.01, 21.95.0, 1.95.0.1, v1.95\n"
+    )
+    assert ctp.set_pin(repo, "1.96.0") == []
+    assert (repo / "CONTRIBUTING.md").read_text() == (
+        "pins Rust `1.96.0` with rustfmt\n"
+        "rustc --version            # 1.96.0\n"
+        "(currently `1.96.0`); other setups install `1.96.0`.\n"
+        "MSRV (→ 1.96.0) is the floor.\n"
+        "unrelated: 1.95.01, 21.95.0, 1.95.0.1, v1.95\n"
+    )
+
+
+def test_set_main_writes_then_exits_through_the_check(tmp_path, monkeypatch, capsys):
+    repo = build_repo(tmp_path)
+    monkeypatch.setattr(
+        ctp.subprocess,
+        "run",
+        lambda *a, **k: ctp.subprocess.CompletedProcess(a, 0, stdout=f"{repo}\n"),
+    )
+    assert ctp.main(["--set", "1.96.0"]) == 0
+    assert "toolchain pin OK (1.96.0 at 5 sites)" in capsys.readouterr().out
+    assert ctp.main(["--set", "nope"]) == 1
+    assert "X.Y.Z" in capsys.readouterr().err
