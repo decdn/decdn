@@ -18,7 +18,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use decdn_seal::{EpochKey, HEADER_LEN, Header, MasterKey, Opener, SealError};
+use decdn_seal::{EpochKey, HEADER_LEN, Header, Layout, MasterKey, Opener, SealError};
 use tokio::io::{AsyncRead, ReadBuf};
 
 /// The in-flight answer of an [`EpochKeys`] source.
@@ -112,11 +112,13 @@ enum State {
 /// An [`AsyncRead`] of a sealed blob's plaintext over a reader of its
 /// ciphertext.
 ///
-/// The first read takes the header and checks `ciphertext_len` against it. The
-/// reader then fills one ciphertext chunk, opens it under its epoch's key and
-/// hands its plaintext out before it reads the next chunk, so it reads at most
-/// one chunk ahead of its consumer. It asks `keys` for an epoch's key once, at
-/// the first chunk of that epoch.
+/// The first read checks `ciphertext_len` is a sealed size, then takes the
+/// header and checks `ciphertext_len` against it. The reader then fills one
+/// ciphertext chunk, opens it under its epoch's key and hands its plaintext
+/// out before it reads the next chunk, so it reads at most one chunk ahead of
+/// its consumer. It reads exactly `ciphertext_len` bytes and never polls the
+/// source past them. It asks `keys` for an epoch's key once, at the first
+/// chunk of that epoch.
 ///
 /// A malformed header or size, a missing key, or a chunk that fails
 /// authentication is an [`io::Error`] of kind [`io::ErrorKind::InvalidData`]
@@ -244,6 +246,8 @@ where
                     self.state = self.next_state()?;
                 }
                 State::ReadingHeader => {
+                    // A size no sealed blob has fails before the source is read.
+                    Layout::from_ciphertext_len(self.ciphertext_len).map_err(invalid)?;
                     std::task::ready!(self.poll_fill(cx))?;
                     let header = Header::decode(&self.ciphertext).map_err(invalid)?;
                     let opener = Opener::new(&header, self.ciphertext_len).map_err(invalid)?;

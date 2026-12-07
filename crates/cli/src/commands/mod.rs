@@ -23,6 +23,7 @@ pub mod gateway;
 pub mod get;
 pub mod interrupt;
 pub mod key_gen;
+pub(crate) mod key_source;
 pub(crate) mod local_http;
 pub mod manifest;
 pub mod node;

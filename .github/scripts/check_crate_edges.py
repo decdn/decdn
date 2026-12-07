@@ -89,6 +89,7 @@ ALLOWED: dict[str, frozenset[str]] = {
             "decdn-config-types",
             "decdn-incentive",
             "decdn-protocol",
+            "decdn-seal",
         }
     ),
     "decdn-e2e": ANY,

@@ -193,6 +193,24 @@ pub struct GetArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Open a sealed blob (`decdn seal`) and write its plaintext. Repeatable.
+    /// Each value is an epoch key, `seale1_<epoch>_<key>`, which opens that
+    /// one epoch, or the master key, `sealm1_<key>`, which opens every epoch
+    /// (one master key per run). A key is given as its text, as `$NAME` to
+    /// read the environment variable `NAME`, or as `-` to read the first line
+    /// of stdin (one `-` per run). A key given as text shows in process
+    /// listings such as `ps`: prefer `$NAME` or `-`.
+    ///
+    /// Takes a blob URI, or an entry URI with `-o -`. Each chunk's plaintext
+    /// is written only after the chunk authenticates; a chunk that fails, or
+    /// an epoch with no key, ends the run with an error that names it. With
+    /// `-o -`, the chunks before it are already on stdout. A file destination
+    /// fills a temp file in the same directory and renames it into place once
+    /// every chunk opens. It keeps no resume state: a run that stops starts
+    /// again from the first byte.
+    #[arg(long, value_name = "KEY", action = clap::ArgAction::Append, conflicts_with = "dry_run")]
+    pub unseal: Vec<String>,
+
     /// Retrieval flags: peer discovery, chain and payment-pool coordinates,
     /// the source cap and the give-up limit.
     #[command(flatten)]

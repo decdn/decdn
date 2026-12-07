@@ -299,6 +299,72 @@ async fn wrong_key_errors_before_any_plaintext() {
     ));
 }
 
+/// Answers the first epoch it is asked for with the key a test sends later.
+struct LateKeys(Mutex<Option<tokio::sync::oneshot::Receiver<EpochKey>>>);
+
+impl EpochKeys for LateKeys {
+    fn key(
+        &self,
+        _header: Header,
+        epoch: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>> {
+        let rx = self.0.lock().unwrap().take();
+        Box::pin(async move {
+            match rx {
+                Some(rx) => rx.await.map_err(|_| SealError::MissingEpochKey { epoch }),
+                None => Err(SealError::MissingEpochKey { epoch }),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_arrives_late_pends_the_read_then_unseals() {
+    let master = MasterKey::generate().unwrap();
+    let plain = plaintext(CHUNK_PLAINTEXT + 3);
+    let blob = sealed(&master, 0, &plain);
+    let key = master.epoch_key(&header_of(&blob).content_id, 0);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut reader = UnsealReader::new(
+        io::Cursor::new(blob.clone()),
+        len_of(&blob),
+        LateKeys(Mutex::new(Some(rx))),
+    );
+    let mut out = Vec::new();
+    let read = reader.read_to_end(&mut out);
+    tokio::pin!(read);
+
+    let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "the read waits on the epoch key");
+
+    tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        tx.send(key).unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out, plain);
+}
+
+#[tokio::test]
+async fn a_size_shorter_than_the_header_fails_before_reading_the_source() {
+    let master = MasterKey::generate().unwrap();
+    let blob = sealed(&master, 0, &plaintext(10));
+    let pulled = Arc::new(AtomicU64::new(0));
+    let source = CountingSource {
+        inner: io::Cursor::new(blob),
+        pulled: Arc::clone(&pulled),
+    };
+    let mut reader = UnsealReader::new(source, HEADER - 1, KeySet::new().with_master(master));
+    let mut buf = [0u8; 16];
+    let err = reader.read(&mut buf).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(matches!(seal_error(&err), SealError::BadLength));
+    assert_eq!(pulled.load(Ordering::SeqCst), 0, "no source byte is read");
+}
+
 #[tokio::test]
 async fn a_failed_reader_keeps_failing() {
     let master = MasterKey::generate().unwrap();

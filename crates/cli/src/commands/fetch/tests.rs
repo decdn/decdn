@@ -950,29 +950,37 @@ impl tokio::io::AsyncWrite for FailAfter {
 /// write error takes this path, a gateway `StallLimit` timeout as much as a
 /// broken pipe. This is what frees a gateway pull slot when its response
 /// stops taking bytes (#2838).
-#[tokio::test]
-async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_drive()
--> anyhow::Result<()> {
+/// A [`Streamer`] over one scripted source that serves a blob from memory.
+type ScriptedStreamer<'a> = Streamer<
+    'a,
+    decdn_client::StaticSources<decdn_client::ScriptedSource>,
+    decdn_client::FakeFunder,
+    ScratchStores<'a>,
+>;
+
+/// The stream fixture: a [`Streamer`] that serves `data` from one scripted
+/// source paying into the returned ledger, filling a scratch store under
+/// `scratch`, with the blob's root hash and length.
+fn scripted_streamer(
+    scratch: &Path,
+    data: Vec<u8>,
+) -> anyhow::Result<(
+    ScriptedStreamer<'_>,
+    [u8; 32],
+    u64,
+    Arc<decdn_client::PoolLedger>,
+)> {
     use bao_tree::io::outboard::PreOrderMemOutboard;
-    use decdn_bao_range::{CHUNK_GROUP_BYTES, IROH_BLOCK_SIZE};
+    use decdn_bao_range::IROH_BLOCK_SIZE;
     use decdn_client::{
-        Cumulative, FakeFunder, PULL_WINDOW_FLOOR, PoolLedger, Recovery, ScriptedSource,
-        StaticSources, StreamCandidate,
+        Cumulative, FakeFunder, PoolLedger, Recovery, ScriptedSource, StaticSources,
+        StreamCandidate,
     };
 
-    let scratch = tempfile::tempdir()?;
-    // Four read-ahead windows of whole chunk groups: the drive cannot reach
-    // the end of the blob while the reader stands still.
-    let len =
-        usize::try_from((4 * PULL_WINDOW_FLOOR).div_ceil(CHUNK_GROUP_BYTES) * CHUNK_GROUP_BYTES)?;
-    let data: Vec<u8> = (0..len)
-        .map(|i| u8::try_from(i % 251).unwrap_or_default())
-        .collect();
     let root = *PreOrderMemOutboard::create(&data, IROH_BLOCK_SIZE)
         .root
         .as_bytes();
-    let total = u64::try_from(len)?;
-
+    let total = u64::try_from(data.len())?;
     let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
     let source = ScriptedSource::new(data)?.paying(Arc::clone(&ledger));
     let lane_ctx = PoolContext {
@@ -986,7 +994,214 @@ async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_driv
     let holders = sources.holders();
     let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(u128::MAX)));
     let streamer =
-        Streamer::with_stores(sources, funder, ScratchStores::new(scratch.path())).holders(holders);
+        Streamer::with_stores(sources, funder, ScratchStores::new(scratch)).holders(holders);
+    Ok((streamer, root, total, ledger))
+}
+
+/// Streams the blob `data` through [`copy_stream`] into `sink`, opening it
+/// with `unseal` when set, and reporting progress to `also`.
+async fn stream_fixture(
+    data: Vec<u8>,
+    unseal: Option<&KeySet>,
+    also: Option<&ProgressCallback>,
+    sink: &mut Sink,
+) -> anyhow::Result<u64> {
+    let scratch = tempfile::tempdir()?;
+    let (streamer, root, total, _) = scripted_streamer(scratch.path(), data)?;
+    let stop = StopPolicy::new(false, None, Arc::new(ProgressClock::new()));
+    let timings = FetchTimings::start();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        copy_stream(
+            streamer,
+            (root, ProvenSize::assume_for_tests(total), None, stop),
+            &PullConfig::new(),
+            (&timings, also),
+            sink,
+            unseal,
+        ),
+    )
+    .await?
+}
+
+/// A writer that keeps every byte in a shared buffer.
+#[derive(Clone, Default)]
+struct Collected(Arc<Mutex<Vec<u8>>>);
+
+impl Collected {
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl tokio::io::AsyncWrite for Collected {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Plaintext of `len` bytes, and its sealed blob under a fresh master key
+/// with `epoch_chunks` chunks per epoch.
+fn sealed_blob(len: usize, epoch_chunks: u32) -> (Vec<u8>, Vec<u8>, decdn_seal::MasterKey) {
+    let plain: Vec<u8> = (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect();
+    let master = decdn_seal::MasterKey::generate().unwrap();
+    let blob = decdn_seal::seal(&master, epoch_chunks, &plain).unwrap();
+    (plain, blob, master)
+}
+
+/// The key of `epoch` of the sealed `blob`.
+fn epoch_key(master: &decdn_seal::MasterKey, blob: &[u8], epoch: u64) -> decdn_seal::EpochKey {
+    let header = decdn_seal::Header::decode(blob).unwrap();
+    master.epoch_key(&header.content_id, epoch)
+}
+
+const CHUNK: usize = decdn_seal::CHUNK_PLAINTEXT;
+
+/// `-o -` with `--unseal` writes the plaintext, not the ciphertext, and its
+/// progress counts plaintext bytes up to the plaintext length. The stream
+/// still lands the whole ciphertext blob.
+#[tokio::test]
+async fn stdout_stream_with_unseal_writes_the_plaintext() -> anyhow::Result<()> {
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    let keys = KeySet::new().with_epoch_key(epoch_key(&master, &blob, 0));
+    let blob_len = u64::try_from(blob.len())?;
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+    let last = Arc::new(Mutex::new((0, 0)));
+    let seen = Arc::clone(&last);
+    let also = move |received: u64, expected: u64| *seen.lock().unwrap() = (received, expected);
+
+    let landed = stream_fixture(blob, Some(&keys), Some(&also), &mut sink).await?;
+
+    assert_eq!(out.bytes(), plain, "the sink holds the plaintext");
+    assert_eq!(landed, blob_len, "the whole ciphertext blob landed");
+    assert_eq!(*last.lock().unwrap(), (200_000, 200_000));
+    Ok(())
+}
+
+/// A file destination with `--unseal` fills a temp file beside it and renames
+/// it into place only once every chunk opens. A failed run leaves no file at
+/// the destination and no temp file or resume store beside it.
+#[tokio::test]
+async fn file_output_with_unseal_writes_the_plaintext_atomically() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let listing = || -> Vec<std::ffi::OsString> {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    let keys = KeySet::new().with_master(master);
+    let staged = StagedOutput::beside(&dest)?;
+    let mut sink = staged.sink()?;
+    stream_fixture(blob.clone(), Some(&keys), None, &mut sink).await?;
+    drop(sink);
+    assert!(!dest.exists(), "the destination appears only on persist");
+    staged.persist()?;
+    assert_eq!(std::fs::read(&dest)?, plain);
+    assert_eq!(listing(), vec![std::ffi::OsString::from("out.bin")]);
+
+    std::fs::remove_file(&dest)?;
+    let other = KeySet::new().with_master(decdn_seal::MasterKey::generate()?);
+    let staged = StagedOutput::beside(&dest)?;
+    let mut sink = staged.sink()?;
+    let failed = stream_fixture(blob, Some(&other), None, &mut sink).await;
+    drop(sink);
+    drop(staged);
+    assert!(failed.is_err(), "a wrong key fails the stream");
+    assert!(listing().is_empty(), "nothing is left: {:?}", listing());
+    Ok(())
+}
+
+/// A chunk that fails authentication after earlier chunks went out ends the
+/// stream with an error that names it, and the sink holds exactly the whole
+/// chunks before it.
+#[tokio::test]
+async fn unseal_stops_on_a_tampered_chunk_with_only_whole_chunks_written() -> anyhow::Result<()> {
+    let (plain, mut blob, master) = sealed_blob(200_000, 0);
+    // A byte inside chunk 2. The blob's hash covers the tampered bytes, so
+    // the stream verifies them and only the seal catches the change.
+    let at = decdn_seal::HEADER_LEN + 2 * (CHUNK + decdn_seal::TAG_LEN) + 9;
+    let byte = blob
+        .get_mut(at)
+        .ok_or_else(|| anyhow::anyhow!("short blob"))?;
+    *byte ^= 0x01;
+    let keys = KeySet::new().with_master(master);
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+
+    let err = stream_fixture(blob, Some(&keys), None, &mut sink)
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("chunk 2"), "{msg}");
+    assert!(msg.contains("failed authentication"), "{msg}");
+    assert_eq!(out.bytes(), plain.get(..2 * CHUNK).unwrap_or_default());
+    Ok(())
+}
+
+/// A run without the key of a later epoch delivers the epochs it holds keys
+/// for, then fails naming the missing epoch, with no byte of it written.
+#[tokio::test]
+async fn unseal_names_the_epoch_when_its_key_is_missing() -> anyhow::Result<()> {
+    // One chunk per epoch: epochs 0, 1, 2 and 3.
+    let (plain, blob, master) = sealed_blob(200_000, 1);
+    let keys = KeySet::new()
+        .with_epoch_key(epoch_key(&master, &blob, 0))
+        .with_epoch_key(epoch_key(&master, &blob, 1));
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+
+    let err = stream_fixture(blob, Some(&keys), None, &mut sink)
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("no key for epoch 2"), "{msg}");
+    assert_eq!(out.bytes(), plain.get(..2 * CHUNK).unwrap_or_default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_drive()
+-> anyhow::Result<()> {
+    use decdn_bao_range::CHUNK_GROUP_BYTES;
+    use decdn_client::PULL_WINDOW_FLOOR;
+
+    let scratch = tempfile::tempdir()?;
+    // Four read-ahead windows of whole chunk groups: the drive cannot reach
+    // the end of the blob while the reader stands still.
+    let len =
+        usize::try_from((4 * PULL_WINDOW_FLOOR).div_ceil(CHUNK_GROUP_BYTES) * CHUNK_GROUP_BYTES)?;
+    let data: Vec<u8> = (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect();
+    let (streamer, root, total, ledger) = scripted_streamer(scratch.path(), data)?;
 
     let pull_config = PullConfig::new().with_read_ahead_bytes(PULL_WINDOW_FLOOR);
     let stop = StopPolicy::new(false, None, Arc::new(ProgressClock::new()));
@@ -1003,6 +1218,7 @@ async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_driv
             &pull_config,
             (&timings, None),
             &mut sink,
+            None,
         ),
     )
     .await;

@@ -14,6 +14,10 @@
 //!
 //! The URI's `ns` is the namespace hint of either route.
 //!
+//! With `--unseal`, the blob route opens a sealed blob (`decdn-seal`) as it
+//! streams and writes its plaintext. The keys resolve and parse before any
+//! other step.
+//!
 //! Every route that paid ends with the run's pull receipt (`receipt`): the
 //! block names what landed, the nodes that served it and what they were paid,
 //! and `--receipt` writes the signed evidence to a file.
@@ -38,10 +42,13 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use decdn_client::receipt::ReceiptEvidence;
+use decdn_client::unseal::KeySet;
 use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::cli::GetArgs;
+use decdn_seal::{EpochKey, MasterKey};
 
 use super::activity::ActivityRecorder;
+use super::key_source::read_key_text;
 
 /// Run `decdn get`: parse the URI and run the route its target names.
 ///
@@ -51,6 +58,9 @@ use super::activity::ActivityRecorder;
 /// route fails.
 pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let uri = parse_and_check(args)?;
+    // Every `--unseal` key resolves and parses before any other step, so a
+    // malformed key costs no unlock and no payment.
+    let unseal = key_set(args)?;
     let dest = Destination::of(args, &uri);
     if args.output.is_none() && !args.json && !args.dry_run {
         let shown = dest.shown();
@@ -84,6 +94,7 @@ pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<(
             config_path,
             &evidence,
             activity.as_ref(),
+            unseal,
         )
         .await
     } else {
@@ -115,10 +126,13 @@ fn with_resume_hint<T>(args: &GetArgs, result: anyhow::Result<T>) -> anyhow::Res
 /// The directory a stopped run must run again from to resume: the current
 /// directory, which a default destination or a relative `-o` resolves against.
 /// `None` for an absolute `-o`, whose resume state a re-run from any directory
-/// finds, for `-o -`, which keeps none, and when the current directory cannot
-/// be read.
+/// finds, for `-o -` and `--unseal`, which keep none, and when the current
+/// directory cannot be read.
 fn resume_dir(args: &GetArgs) -> Option<PathBuf> {
-    if args.output.as_deref().is_some_and(Path::is_absolute) || is_stdout(args) {
+    if args.output.as_deref().is_some_and(Path::is_absolute)
+        || is_stdout(args)
+        || !args.unseal.is_empty()
+    {
         return None;
     }
     std::env::current_dir().ok()
@@ -240,13 +254,18 @@ fn is_stdout(args: &GetArgs) -> bool {
 /// The URI `args` names, once its flags are checked against its target. Rejects
 /// a flag that does not apply: a bundle flag other than `--dry-run` on a blob
 /// URI, and `--json` there without `--dry-run`; any bundle flag on an entry
-/// URI to stdout; an entry filter on an entry URI; and `-o -` on a whole
-/// bundle.
+/// URI to stdout; an entry filter on an entry URI; `-o -` on a whole bundle;
+/// and `--unseal` on anything but a blob URI or an entry URI to stdout.
 fn parse_and_check(args: &GetArgs) -> anyhow::Result<DecdnUri> {
     let uri: DecdnUri = args
         .uri
         .parse()
         .with_context(|| format!("parse URI {:?}", args.uri))?;
+    anyhow::ensure!(
+        args.unseal.is_empty() || streams_one_blob(args, &uri),
+        "--unseal takes a blob URI (`decdn:<hash>`) or one bundle entry with `-o -` \
+         (`decdn:<hash>/<path> -o -`)"
+    );
     match &uri.target {
         UriTarget::Blob => {
             let given: Vec<_> = bundle_flags_given(args)
@@ -290,6 +309,44 @@ fn parse_and_check(args: &GetArgs) -> anyhow::Result<DecdnUri> {
          a whole bundle writes to a directory"
     );
     Ok(uri)
+}
+
+/// The keys `--unseal` names, or `None` without the flag. Each value resolves
+/// through [`read_key_text`] and parses as a `seale1_` epoch key or a
+/// `sealm1_` master key.
+///
+/// # Errors
+///
+/// A value does not resolve or parse, or two values are master keys. No error
+/// repeats a key.
+fn key_set(args: &GetArgs) -> anyhow::Result<Option<KeySet>> {
+    if args.unseal.is_empty() {
+        return Ok(None);
+    }
+    let mut set = KeySet::new();
+    let mut master = false;
+    for (n, spec) in args.unseal.iter().enumerate() {
+        let which = || format!("--unseal value {}", n.saturating_add(1));
+        let text = read_key_text(spec).with_context(which)?;
+        if text.starts_with("sealm1_") {
+            anyhow::ensure!(!master, "--unseal takes one master key per run");
+            master = true;
+            let key = text.parse::<MasterKey>().map_err(|_| malformed_key(n))?;
+            set = set.with_master(key);
+        } else {
+            let key = text.parse::<EpochKey>().map_err(|_| malformed_key(n))?;
+            set = set.with_epoch_key(key);
+        }
+    }
+    Ok(Some(set))
+}
+
+/// The error of the `--unseal` value at index `n` that is no key.
+fn malformed_key(n: usize) -> anyhow::Error {
+    anyhow::anyhow!(
+        "--unseal value {}: malformed key; expected `seale1_<epoch>_<key>` or `sealm1_<key>`",
+        n.saturating_add(1)
+    )
 }
 
 /// The bundle-only flags `args` sets, by name.

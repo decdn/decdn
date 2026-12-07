@@ -56,6 +56,7 @@ use decdn_client::session::{
 use decdn_client::targets::{
     OpenOpts, OpenSpec, ResolveConfigFault, holders_or_none, resolve_target_node,
 };
+use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_client::{
     Connections, CredentialSlot, DownloadTarget, Downloader, Holder, LaneLedgers,
     NoAffordableSource, NoCache, PeerHealth, PeerStore, PoolContext, PoolReplaced,
@@ -70,6 +71,7 @@ use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::rate::min_payment;
 use decdn_incentive::{CapabilityGrant, PoolId, operator_registry_domain};
 use decdn_protocol::client::StreamError;
+use decdn_seal::Layout;
 use iroh::{Endpoint, PublicKey, RelayUrl};
 
 use decdn_client::endpoint as client_endpoint;
@@ -538,6 +540,7 @@ pub(crate) async fn fetch(
     config_path: Option<&Path>,
     evidence: &Arc<ReceiptEvidence>,
     activity: Option<&Arc<ActivityRecorder>>,
+    unseal: Option<KeySet>,
 ) -> anyhow::Result<()> {
     let timings = FetchTimings::start();
     let (host, delegation) = FetchHost::open(&args.common, config_path, false).await?;
@@ -549,7 +552,14 @@ pub(crate) async fn fetch(
     // Ctrl-C or a fault dropped before its record committed is still named.
     let mut interrupt = Interrupt::watch(host.escrows.clone());
     let result = tokio::select! {
-        result = fetch_target(&host, &payer, (args, activity), output, uri, &timings) => result,
+        result = fetch_target(
+            &host,
+            &payer,
+            (args, activity, unseal.as_ref()),
+            output,
+            uri,
+            &timings,
+        ) => result,
         () = interrupt.wait() => Err(Interrupted.into()),
     };
     // On every exit, a Ctrl-C's included: the gate lists a replacement whose
@@ -569,11 +579,16 @@ pub(crate) async fn fetch(
 }
 
 /// Fetch what `uri` names on `host` to `output`: the blob itself, or for an
-/// entry URI the blob of that bundle entry.
+/// entry URI the blob of that bundle entry. With `unseal`, the blob is a
+/// sealed one and its plaintext goes to `output`.
 async fn fetch_target(
     host: &FetchHost,
     payer: &Payer,
-    (args, activity): (&cli::GetArgs, Option<&Arc<ActivityRecorder>>),
+    (args, activity, unseal): (
+        &cli::GetArgs,
+        Option<&Arc<ActivityRecorder>>,
+        Option<&KeySet>,
+    ),
     output: &Path,
     uri: &DecdnUri,
     timings: &FetchTimings,
@@ -594,12 +609,13 @@ async fn fetch_target(
         namespace: uri.namespace,
         output: output.to_path_buf(),
         common: args.common.clone(),
+        unseal: unseal.cloned(),
     };
     match &uri.target {
-        UriTarget::Blob => fetch_on(host, payer, &blob(uri.hash), &mut Sink::Output, timings).await,
+        UriTarget::Blob => fetch_to_output(host, payer, &blob(uri.hash), timings).await,
         UriTarget::BundleEntry(path) => {
             let hash = fetch_entry_hash(host, payer, args, uri, path).await?;
-            fetch_on(host, payer, &blob(hash), &mut Sink::Output, timings)
+            fetch_to_output(host, payer, &blob(hash), timings)
                 .await
                 .with_context(|| {
                     format!(
@@ -609,6 +625,73 @@ async fn fetch_target(
                 })
         }
         _ => anyhow::bail!("only a blob or one bundle entry streams as one blob"),
+    }
+}
+
+/// Fetch `blob` to its `--output`: stdout for `-`, else the file. An unsealed
+/// fetch to a file streams its plaintext into a [`StagedOutput`] beside the
+/// file and renames it into place once the stream ends cleanly; it keeps no
+/// resume state.
+async fn fetch_to_output(
+    host: &FetchHost,
+    payer: &Payer,
+    blob: &BlobFetch,
+    timings: &FetchTimings,
+) -> anyhow::Result<()> {
+    if blob.unseal.is_none() || wants_stdout(&blob.output) {
+        return fetch_on(host, payer, blob, &mut Sink::Output, timings).await;
+    }
+    let staged = StagedOutput::beside(&blob.output)?;
+    let mut sink = staged.sink()?;
+    fetch_on(host, payer, blob, &mut sink, timings).await?;
+    drop(sink);
+    staged.persist()
+}
+
+/// A temp file in the directory of a destination file, which an unsealed
+/// fetch fills before [`Self::persist`] renames it to the destination.
+/// Dropping it unpersisted removes it, so a failed fetch leaves nothing at
+/// the destination.
+pub(crate) struct StagedOutput {
+    temp: tempfile::NamedTempFile,
+    dest: PathBuf,
+}
+
+impl StagedOutput {
+    /// A fresh temp file in the directory of `dest`.
+    pub(crate) fn beside(dest: &Path) -> anyhow::Result<Self> {
+        let dir = dest
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp = tempfile::Builder::new()
+            .prefix(".decdn-unseal-")
+            .tempfile_in(dir)
+            .with_context(|| format!("create a temp file in {}", dir.display()))?;
+        Ok(Self {
+            temp,
+            dest: dest.to_path_buf(),
+        })
+    }
+
+    /// A [`Sink::Staged`] that writes into the temp file.
+    pub(crate) fn sink(&self) -> anyhow::Result<Sink> {
+        let file = self
+            .temp
+            .as_file()
+            .try_clone()
+            .context("open the temp file for writing")?;
+        Ok(Sink::Staged(tokio::fs::File::from_std(file)))
+    }
+
+    /// Rename the temp file to the destination, replacing a file there.
+    pub(crate) fn persist(self) -> anyhow::Result<()> {
+        let dest = self.dest;
+        self.temp
+            .persist(&dest)
+            .map(drop)
+            .map_err(|err| anyhow::Error::new(err.error))
+            .with_context(|| format!("move the plaintext to {}", dest.display()))
     }
 }
 
@@ -636,6 +719,7 @@ async fn fetch_entry_hash(
         namespace: uri.namespace,
         output: PathBuf::from("-"),
         common,
+        unseal: None,
     };
     let buf = ManifestBuf::default();
     let mut sink = Sink::Writer(Box::new(buf.clone()));
@@ -752,6 +836,10 @@ pub(crate) struct BlobFetch {
     /// Where the fetch also reports its verified content bytes, beside its
     /// own bar: set for the blob a `decdn get` run records for the dashboard.
     pub(crate) progress: Option<Arc<ProgressCallback>>,
+    /// The keys that open the blob as a sealed one (`--unseal`): the fetch
+    /// streams, and the sink takes the plaintext. `None` writes the blob's
+    /// own bytes. Never set with `range`.
+    pub(crate) unseal: Option<KeySet>,
 }
 
 /// A delegate credential held in memory: the key that signs vouchers and the
@@ -776,15 +864,18 @@ pub(crate) enum Sink {
     /// gateway hands one per HTTP response, and `decdn get` hands one to read
     /// an entry URI's manifest.
     Writer(Box<dyn tokio::io::AsyncWrite + Send + Unpin>),
+    /// The temp file of a [`StagedOutput`], filled in order as `-o -` fills
+    /// stdout. An unsealed fetch to a file writes its plaintext here.
+    Staged(tokio::fs::File),
 }
 
 impl Sink {
-    /// Whether the fetch streams in order (stdout or a writer) rather than
-    /// downloading to a file.
+    /// Whether the fetch streams in order (stdout, a writer or a staged file)
+    /// rather than downloading to a file.
     fn streams(&self, output: &Path) -> bool {
         match self {
             Self::Output => wants_stdout(output),
-            Self::Writer(_) => true,
+            Self::Writer(_) | Self::Staged(_) => true,
         }
     }
 }
@@ -1330,6 +1421,10 @@ pub(crate) async fn fetch_on(
         !(args.size_only && args.range.is_some()),
         "a size lookup takes no byte window"
     );
+    anyhow::ensure!(
+        args.unseal.is_none() || (streams && args.range.is_none()),
+        "an unsealed blob streams whole"
+    );
     // The holders to start from: the explicit `--node-id`, or auto-discovery.
     // A malformed `--node-id` ends the fetch here, before the keystore prompts
     // for a password; with no holder yet, the first open discovers them. The
@@ -1591,6 +1686,7 @@ pub(crate) async fn fetch_on(
                     args.progress.as_deref(),
                     &mut *sink,
                     stream_cache.as_ref(),
+                    args.unseal.as_ref(),
                 )
                 .await
             } else {
@@ -1911,6 +2007,9 @@ fn stream_read_ahead(read_ahead: Option<u64>) -> u64 {
 /// The stream fills `stream_cache` when the host has one, so the bytes it
 /// pays for stay for a later request; otherwise a scratch directory under the
 /// data dir that it removes when it ends.
+///
+/// With `unseal`, the blob is a sealed one: `sink` takes its plaintext, as
+/// [`copy_stream`] describes.
 #[allow(clippy::too_many_arguments)]
 async fn stream_out<P>(
     deps: &LaneDeps<'_, P>,
@@ -1929,6 +2028,7 @@ async fn stream_out<P>(
     also: Option<&ProgressCallback>,
     sink: &mut Sink,
     stream_cache: Option<&CacheStores>,
+    unseal: Option<&KeySet>,
 ) -> anyhow::Result<u64>
 where
     P: alloy::providers::Provider + Clone,
@@ -1939,29 +2039,41 @@ where
     let what = (hash, total_bytes, range, stop);
     if let Some(stores) = stream_cache {
         let streamer = streamer_over(deps, sources, holders, health, stores.clone());
-        copy_stream(streamer, what, &pull_config, (timings, also), sink).await
+        copy_stream(streamer, what, &pull_config, (timings, also), sink, unseal).await
     } else {
         let scratch = stream_scratch(deps)?;
         let stores = ScratchStores::new(scratch.path());
         let streamer = streamer_over(deps, sources, holders, health, stores);
-        copy_stream(streamer, what, &pull_config, (timings, also), sink).await
+        copy_stream(streamer, what, &pull_config, (timings, also), sink, unseal).await
     }
 }
 
 /// Open `streamer` on `hash` (the byte window `range`, or the whole blob) and
-/// copy its verified bytes to `sink`, as [`stream_out`] describes.
+/// copy its verified bytes to `sink`, as [`stream_out`] describes. Returns
+/// the blob bytes the stream verified.
+///
+/// With `unseal`, the whole blob is a sealed one: an [`UnsealReader`] over
+/// the verified bytes hands `sink` each chunk's plaintext once the chunk
+/// authenticates, and progress counts plaintext bytes against the plaintext
+/// length the blob's size fixes. A chunk that fails, or an epoch with no key,
+/// ends the copy with an error naming it, after the chunks before it.
 async fn copy_stream<Pv, F, O>(
     streamer: Streamer<'_, Pv, F, O>,
     (hash, total_bytes, range, stop): ([u8; 32], ProvenSize, Option<(u64, u64)>, StopPolicy),
     pull_config: &PullConfig,
     (timings, also): (&FetchTimings, Option<&ProgressCallback>),
     sink: &mut Sink,
+    unseal: Option<&KeySet>,
 ) -> anyhow::Result<u64>
 where
     Pv: decdn_client::SourceProvider,
     F: decdn_client::Funder,
     O: StreamStores,
 {
+    anyhow::ensure!(
+        unseal.is_none() || range.is_none(),
+        "an unsealed blob streams whole"
+    );
     // A window streams exactly its bytes, paid for by the aligned span around
     // them; the whole blob otherwise.
     let (mut reader, mut drive) = match range {
@@ -1984,10 +2096,17 @@ where
         }
     };
     let expected = range.map_or(total_bytes.get(), |(_, len)| len);
+    // An unsealed stream counts plaintext. A size no sealed blob has keeps
+    // the blob's own count; the first read fails on it.
+    let shown_total = match unseal {
+        Some(_) => Layout::from_ciphertext_len(expected).map_or(expected, |l| l.plaintext_len),
+        None => expected,
+    };
 
     // The bar draws on stderr, so it shows only when stderr is a terminal and
-    // the bytes go to stdout; stdout carries the verified bytes either way.
-    let bar = (matches!(sink, Sink::Output)
+    // the bytes go to stdout or a staged file; stdout carries the verified
+    // bytes either way.
+    let bar = (matches!(sink, Sink::Output | Sink::Staged(_))
         && std::io::IsTerminal::is_terminal(&std::io::stderr()))
     .then(delivery_progress);
     // `copy_verified` reports after each write, so the first report with a
@@ -2010,19 +2129,25 @@ where
     let mut stdout;
     let out: &mut (dyn tokio::io::AsyncWrite + Send + Unpin) = match sink {
         Sink::Writer(writer) => writer.as_mut(),
+        Sink::Staged(file) => file,
         Sink::Output => {
             stdout = tokio::io::stdout();
             &mut stdout
         }
     };
-    let copy_result = drive
-        .alongside(copy_verified(
-            &mut reader,
-            out,
-            expected,
-            Some(&on_progress),
-        ))
-        .await;
+    let copy = async {
+        match unseal {
+            // Every chunk opened, so the stream verified the whole blob.
+            Some(keys) => {
+                let mut plain = UnsealReader::new(&mut reader, expected, keys.clone());
+                copy_verified(&mut plain, out, shown_total, Some(&on_progress))
+                    .await
+                    .map(|_| expected)
+            }
+            None => copy_verified(&mut reader, out, expected, Some(&on_progress)).await,
+        }
+    };
+    let copy_result = drive.alongside(copy).await;
 
     if let Some((bar, _, _)) = &bar {
         bar.finish_and_clear();
