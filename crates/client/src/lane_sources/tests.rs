@@ -1668,8 +1668,8 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
 }
 
 /// A cap the run spent at a node this fetch never asks counts as spent at its
-/// first open. Nodes refuse an open past a spent cap with a plain `Unfunded`,
-/// which alone would read as the publisher's pool being empty.
+/// first open. An `Unfunded` refusal does not say whether the cap or the pool
+/// ran out, and alone reads as the publisher's pool being empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Result<()> {
     use std::sync::{Arc, Mutex};
@@ -1695,12 +1695,16 @@ async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Res
         addr: None,
     });
     let slot = fx.slot.clone().with_swap_wait(std::time::Duration::ZERO);
-    let cap = U256::from(1_000u32);
+    let credential = slot.current();
+    let cap = U256::from(credential.capability.capability.spending_cap);
+    let mut spent = crate::source::ctx_with(0xB2, cap);
+    spent.pool_id = slot.pool_id();
+    spent.client_signer = Arc::clone(&credential.signer);
     let run = LaneLedgers::new();
     run.get_or_insert(
         decdn_incentive::LaneKey {
             pool_id: slot.pool_id(),
-            signer: slot.current().signer.address(),
+            signer: credential.signer.address(),
             provider: Address::repeat_byte(0xB2),
         },
         || LaneHandle {
@@ -1708,7 +1712,7 @@ async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Res
                 bytes: U256::from(1u32),
                 amount: cap,
             })),
-            ctx: Arc::new(Mutex::new(crate::source::ctx_with(0xB2, cap))),
+            ctx: Arc::new(Mutex::new(spent)),
         },
     );
     let deps = fx.deps(0)?;
