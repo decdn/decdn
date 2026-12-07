@@ -332,11 +332,12 @@ Anvil and deploys the full protocol, a mock USDC, and a TOKEN faucet. See
 [CONTRIBUTING.md § Local deployment](CONTRIBUTING.md#local-deployment-anvil).
 
 The `decdn-e2e` tests are runnable end-to-end journeys: onboarding, paid fetch, and
-publishing. They need `cargo-nextest` and Foundry, and they drive the debug binaries, so
-build those first:
+publishing. They need `cargo-nextest`, Foundry and Python 3, and they drive the debug
+binaries, so build those first:
 
 ```bash
 cargo build -p decdn-cli -p decdn-node
+cargo build -p decdn-ffi --features bindgen
 cargo nextest run -p decdn-e2e --features anvil-e2e
 ```
 

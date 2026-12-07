@@ -16,36 +16,21 @@
     clippy::indexing_slicing
 )]
 
-use std::process::Stdio;
 use std::time::Duration;
 
 use alloy::primitives::U256;
 use anyhow::Context;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
-use decdn_e2e::ports::PortReservation;
+use decdn_e2e::sponsor::{Sponsor, TOKEN};
 use decdn_incentive::{CapabilityGrant, eth_identity, voucher_domain};
 
 const KEYSTORE_PASSWORD: &str = "cli-sponsor-e2e-password";
-const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 /// Opened below the keeper's low-water mark, so its first check tops it up.
 const OPEN_DEPOSIT: u64 = 1_000_000;
 const LOW_WATER: u64 = 2_000_000;
 const REFILL: u64 = 3_000_000;
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
-
-/// The `decdn sponsor` process, killed and reaped if the test ends before it
-/// exits on its own, so a failed assertion never leaves it running.
-struct Sponsor(Option<std::process::Child>);
-
-impl Drop for Sponsor {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
 
 #[tokio::test]
 async fn sponsor_signs_tops_up_and_shuts_down() -> anyhow::Result<()> {
@@ -116,24 +101,20 @@ async fn run() -> anyhow::Result<()> {
         .and_then(|v| v["poolId"].as_str().map(str::to_owned))
         .with_context(|| format!("no poolId in `pool open` output: {stdout}"))?;
 
-    let token_file = home.path().join("token");
-    std::fs::write(&token_file, TOKEN)?;
-
-    // Held until the test ends, so no other process takes the port first.
-    let reservation = PortReservation::tcp()?;
-    let base = format!("http://{}", reservation.addr());
-    let mut sponsor = Sponsor(Some(
-        decdn_command(home.path(), KEYSTORE_PASSWORD)?
-            .args(["sponsor", "--pool-id", &pool_id])
-            .args(["--listen", &reservation.addr().to_string()])
-            .args(["--token-file", &token_file.display().to_string()])
-            .args(["--low-water-micro-usdc", &LOW_WATER.to_string()])
-            .args(["--refill-micro-usdc", &REFILL.to_string()])
-            .args(&chain_argv)
-            .stdout(Stdio::null())
-            .spawn()?,
-    ));
-    let pid = sponsor.0.as_ref().map(std::process::Child::id).unwrap();
+    let keeper = [
+        "--pool-id".to_owned(),
+        pool_id,
+        "--low-water-micro-usdc".to_owned(),
+        LOW_WATER.to_string(),
+        "--refill-micro-usdc".to_owned(),
+        REFILL.to_string(),
+    ];
+    let sponsor = Sponsor::start(
+        home.path(),
+        KEYSTORE_PASSWORD,
+        &[keeper.as_slice(), &chain_argv].concat(),
+    )?;
+    let base = sponsor.base().to_owned();
 
     // Up, and the keeper's first check has topped the pool up.
     let mut text = String::new();
@@ -195,12 +176,7 @@ async fn run() -> anyhow::Result<()> {
     anyhow::ensure!(refused.status() == reqwest::StatusCode::UNAUTHORIZED);
 
     // SIGTERM: a clean exit.
-    let killed = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()?;
-    anyhow::ensure!(killed.success());
-    let mut child = sponsor.0.take().unwrap();
-    let exit = tokio::task::spawn_blocking(move || child.wait()).await??;
+    let exit = sponsor.terminate().await?;
     anyhow::ensure!(exit.success(), "{exit}");
     Ok(())
 }

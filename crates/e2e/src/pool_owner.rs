@@ -18,6 +18,7 @@ use reqwest::StatusCode;
 use crate::chain::ChainFixture;
 use crate::cli::decdn_command;
 use crate::node::NodeFixture;
+use crate::sponsor::Sponsor;
 
 /// An owner's pool deposit: 10 USDC.
 pub const DEPOSIT_MICRO_USDC: u64 = 10_000_000;
@@ -96,6 +97,21 @@ impl PoolOwner {
             .find(|line| line.starts_with("dcap1:"))
             .map(str::to_owned)
             .with_context(|| format!("the dcap1: token in `pool assign` output for {signer}"))
+    }
+
+    /// A `decdn sponsor` that signs capabilities from this owner's pool.
+    ///
+    /// # Errors
+    ///
+    /// It cannot start.
+    pub fn sponsor(&self, chain: &ChainFixture) -> anyhow::Result<Sponsor> {
+        let args = [
+            vec!["--pool-id".to_owned(), format!("{:#x}", self.pool_id)],
+            pool_flags(chain),
+            owner_flags(&self.keystore, self.dir.path()),
+        ]
+        .concat();
+        Sponsor::start(self.dir.path(), KEYSTORE_PASSWORD, &args)
     }
 
     /// The `PUT /_capability` body that registers a capability this owner

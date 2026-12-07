@@ -310,6 +310,8 @@ jobs:
               # *.snap would have rust=false and skip the `public-api` job that
               # validates it — letting a stale/incorrect baseline merge.
               - '**/*.snap'
+              # The application the `ffi_python` journey runs.
+              - 'crates/**/*.py'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -692,6 +694,10 @@ jobs:
       # journeys run.
       - name: Build daemon + CLI for cross-layer fixtures
         run: cargo build -p decdn-node -p decdn-cli
+      # The `ffi_python` journey loads this library into the runner's own
+      # `python3`, through bindings this `uniffi-bindgen` generates.
+      - name: Build the client bindings for the Python journey
+        run: cargo build -p decdn-ffi --features bindgen
       # Cross-layer journeys (G-NODE-04 blacklist compliance #1031, the
       # CLI journeys and the rest of `crates/e2e/tests`).
       # --test-threads 2: each journey runs its own anvil + forge deploy +
