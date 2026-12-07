@@ -104,15 +104,26 @@ The user's client then pulls with the token: `decdn get <uri> --capability
 The client SDK's `sponsored::SponsoredClient`
 ([docs](https://docs.rs/decdn-client/latest/decdn_client/sponsored/)) makes the
 throwaway key, pulls, and asks for another token when one runs out. Your app
-gives it two things: the network to download from, and a function that takes an
-address and returns a token. Have the function call your backend, and the
-backend call `POST /v1/capabilities` with that address as `signer`.
+gives it three things:
+
+- The network to download from: RPC URLs, chain ids and contract addresses (the
+  testnet's are in `contracts/deployments/421614.json`). Your users get the RPC
+  URLs with the app, so use ones you can make public.
+- A private directory for its key and payment records. Let the client create it,
+  and keep it out of device backups.
+- A function that takes an address and returns a token. Have it call your
+  backend, and the backend call `POST /v1/capabilities` with that address as
+  `signer`.
+
+Nodes set their own prices. `max_rate_per_mb` limits what the client pays for a
+MiB, in micro-USDC.
 
 The function runs while a download waits, so do not ask more of the user there
 than you want to ask mid-download. One token pays for every download until its
 `spending_cap` is spent or it expires, so set both to cover the downloads you
-expect. Each new token is for a new address. A call that failed or was cancelled
-is repeated for the same address: answer it again.
+expect. Each new token is for a new address. The client can also ask again for
+an address you already answered, when the call was cut short or it could not
+check the token: answer it again.
 
 ## What it protects, and what it leaves to you
 

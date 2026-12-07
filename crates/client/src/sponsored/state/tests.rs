@@ -149,9 +149,17 @@ fn a_pull_goes_from_queued_through_its_phases_to_done() {
     assert_eq!(state.progress().phase, Phase::Finding);
     state.set_phase(Phase::AwaitingToken);
     assert_eq!(state.progress().phase, Phase::AwaitingToken);
-    Observer(Arc::clone(&state)).run_started(None);
+    state.set_phase(Phase::Finding);
+    let observer = Observer(Arc::clone(&state));
+    observer.run_started(None);
+    let file = observer.file_started(&paths(&["a"]), 0);
+    // Finding the nodes is all a pull does when none has its content.
+    assert_eq!(state.progress().phase, Phase::Finding);
+    file.delivered(5, 20);
     assert_eq!(state.progress().phase, Phase::Downloading);
     state.end(Err(SponsoredError::Cancelled));
+    assert_eq!(state.progress().phase, Phase::Done);
+    file.delivered(6, 20);
     assert_eq!(state.progress().phase, Phase::Done);
 }
 

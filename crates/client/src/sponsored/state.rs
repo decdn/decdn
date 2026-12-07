@@ -171,10 +171,7 @@ pub(super) struct Observer(pub(super) Arc<PullState>);
 
 impl BundleObserver for Observer {
     fn run_started(&self, total: Option<u64>) {
-        self.0.now.send_modify(|now| {
-            now.total = total;
-            now.phase = Phase::Downloading;
-        });
+        self.0.now.send_modify(|now| now.total = total);
     }
 
     fn file_started(&self, paths: &[String], total: u64) -> Arc<dyn FileObserver> {
@@ -206,6 +203,13 @@ impl FileObserver for BlobObserver {
         self.state.blob(&self.key, |blob| {
             blob.received = blob.received.max(received);
             blob.expected = expected;
+        });
+        self.state.now.send_if_modified(|now| {
+            let first = now.phase == Phase::Finding;
+            if first {
+                now.phase = Phase::Downloading;
+            }
+            first
         });
     }
 

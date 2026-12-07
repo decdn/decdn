@@ -123,9 +123,14 @@ async fn a_pull_waits_for_the_token_and_a_cancel_ends_the_wait() {
     until(&pull, Phase::AwaitingToken).await;
     pull.cancel();
     assert_eq!(soon(pull.wait()).await, Err(SponsoredError::Cancelled));
-    let next = client.pull(fx.request());
-    until(&next, Phase::AwaitingToken).await;
-    assert_eq!(fx.asked(), 2);
+    let _next = client.pull(fx.request());
+    // The phase starts a little before the ask.
+    soon(async {
+        while fx.asked() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -331,6 +336,20 @@ fn a_pull_with_a_failed_file_fails() {
     assert_eq!(end, Err(SponsoredError::Entries(vec![failure])));
 }
 
+/// A lone blob fails as one file, so a count alone would say nothing.
+#[test]
+fn failed_files_say_why() {
+    let failed = |n: usize| {
+        let failure = |i| EntryFailure {
+            path: format!("{i}.bin"),
+            error: "gone".to_owned(),
+        };
+        SponsoredError::Entries((0..n).map(failure).collect()).to_string()
+    };
+    assert_eq!(failed(1), "0.bin: gone");
+    assert_eq!(failed(3), "0.bin: gone (and 2 more files failed)");
+}
+
 #[test]
 fn a_summary_counts_every_file_and_every_attempts_bytes() {
     let mut summary = Summary::default();
@@ -380,6 +399,15 @@ fn a_pull_that_stops_says_why() {
     let disk = BundleEnd::Stopped(anyhow::anyhow!("no space left"));
     let err = end(disk).unwrap_err();
     assert_eq!(err, SponsoredError::Other("no space left".to_owned()));
+}
+
+/// An RPC URL can carry an API key.
+#[test]
+fn an_error_never_tells_an_rpcs_url() {
+    let err = anyhow::anyhow!("connect to https://rpc.example/v2/SECRET").context("read a pool");
+    let told = failed(err).to_string();
+    assert!(told.contains("read a pool"), "{told}");
+    assert!(!told.contains("SECRET"), "{told}");
 }
 
 /// The manifest fetch reports it under context, and the pull asks for a new

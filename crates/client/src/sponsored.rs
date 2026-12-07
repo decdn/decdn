@@ -83,11 +83,23 @@ pub enum SponsoredError {
     Funding(FundingNeeded),
     /// These files failed, and every other file is in place. A later pull
     /// retries them.
-    #[error("{} of the files failed", .0.len())]
+    #[error("{}", first_failure(.0))]
     Entries(Vec<EntryFailure>),
     /// Anything else, with secrets redacted.
     #[error("{0}")]
     Other(String),
+}
+
+/// The first of `failures`, and how many more there are.
+fn first_failure(failures: &[EntryFailure]) -> String {
+    let Some((EntryFailure { path, error }, more)) = failures.split_first() else {
+        return "no file failed".to_owned();
+    };
+    match more.len() {
+        0 => format!("{path}: {error}"),
+        1 => format!("{path}: {error} (and 1 more file failed)"),
+        more => format!("{path}: {error} (and {more} more files failed)"),
+    }
 }
 
 /// Where a [`SponsoredClient`] gets its capability tokens.
@@ -114,19 +126,27 @@ pub struct SponsoredConfig {
     pub governance: GovernanceChain,
     /// The payment pool contract the publisher's pool is on.
     pub pool: PaymentPoolChain,
-    /// The directory of the client's key and payment records. The client
-    /// creates it, for its user only, and uses it alone. Keep one for each
+    /// The directory of the client's key and payment records. Let the client
+    /// create it, and keep nothing else there: on Unix it refuses a symlink,
+    /// and a directory that other users can access. Use one for each
     /// publisher: a capability pays from one publisher's pool.
+    ///
+    /// The key is not encrypted. Keep the directory in private storage, and
+    /// out of backups: a copy on another device pays with the same key, and
+    /// the two spoil each other's payments.
     pub data_dir: PathBuf,
     /// The iroh relays to dial nodes through. Empty uses iroh's own.
     pub relays: Vec<RelayUrl>,
     /// How a pull finds the nodes that hold its content.
     pub discovery: DiscoveryOptions,
+    /// The most to pay a node for a MiB, in micro-USDC. A pull leaves out a
+    /// node that asks more. `0` sets no limit.
+    pub max_rate_per_mb: u64,
 }
 
 impl SponsoredConfig {
-    /// A config with no relays of its own, and the default discovery with a
-    /// registry read bounded by 30 seconds.
+    /// A config with no relays of its own, no price limit, and the default
+    /// discovery with a registry read bounded by 30 seconds.
     #[must_use]
     pub fn new(
         governance: GovernanceChain,
@@ -142,6 +162,7 @@ impl SponsoredConfig {
                 registry_timeout: Duration::from_secs(30),
                 ..DiscoveryOptions::default()
             },
+            max_rate_per_mb: 0,
         }
     }
 }
@@ -245,14 +266,19 @@ impl SponsoredPull {
         self.state.progress()
     }
 
-    /// Stop the pull. [`Self::wait`] returns once it has stopped. What it
-    /// downloaded is kept, and a later pull of the same URI into the same
-    /// directory resumes.
+    /// Stop the pull. [`Self::wait`] returns once it has stopped. What reached
+    /// the disk is kept, which can be a few MiB less than was received, and a
+    /// later pull of the same URI into the same directory resumes from it.
     pub fn cancel(&self) {
         self.state.cancel();
     }
 
-    /// The pull's result, once it ends.
+    /// The pull's result, once it ends. Dropping the wait leaves the pull
+    /// running: [`Self::cancel`] stops it.
+    ///
+    /// A pull fails after 10 minutes without a new byte, as when no node has
+    /// its content, and the pulls started after it wait until then. The wait
+    /// for a token does not count.
     ///
     /// # Errors
     ///
@@ -302,7 +328,8 @@ pub enum Phase {
     /// Waiting for the client's earlier pulls.
     #[default]
     Queued,
-    /// Finding the nodes, and fetching a bundle's list of files.
+    /// Finding the nodes, and fetching a bundle's list of files, until the
+    /// first bytes of a file arrive.
     Finding,
     /// Waiting for the application's [`TokenSource`].
     AwaitingToken,
@@ -319,10 +346,12 @@ pub struct Progress {
     /// What the pull is doing.
     pub phase: Phase,
     /// The verified bytes of its files. Those already in place count once the
-    /// pull succeeds.
+    /// pull succeeds, if `total` is known.
     pub received: u64,
-    /// The bytes of all its files, those already in place included, once
-    /// known. A blob that lands at several paths counts once.
+    /// The bytes of its files, once known: as the bundle declares them, or
+    /// else as the nodes prove them. A file the bundle declares no size for
+    /// can be missing from it, and a lone blob that was already in place
+    /// never gets one. A blob that lands at several paths counts once.
     pub total: Option<u64>,
     /// The files it has downloaded. Those already in place count once the
     /// pull succeeds, and only then is every file in place.

@@ -14,7 +14,7 @@
 
 mod http_stub;
 
-pub use http_stub::GasStub;
+pub use http_stub::{GasStub, METHOD_NOT_FOUND, RpcAnswer, RpcStub};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};

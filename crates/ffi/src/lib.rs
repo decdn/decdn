@@ -29,9 +29,14 @@ uniffi::setup_scaffolding!();
 /// The network to download from, and where to keep the client's state.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ClientConfig {
-    /// The directory of the client's key and payment records. The client
-    /// creates it, for its user only, and uses it alone. Keep one for each
+    /// The directory of the client's key and payment records. Let the client
+    /// create it, and keep nothing else there: on Unix it refuses a symlink,
+    /// and a directory that other users can access. Use one for each
     /// publisher.
+    ///
+    /// The key is not encrypted. Keep the directory in private storage, and
+    /// out of backups: a copy on another device pays with the same key, and
+    /// the two spoil each other's payments.
     pub data_dir: String,
     /// The JSON-RPC endpoint of the chain the nodes are registered on.
     pub governance_rpc_url: String,
@@ -48,6 +53,10 @@ pub struct ClientConfig {
     /// The iroh relays to dial nodes through. Empty uses iroh's own.
     #[uniffi(default = [])]
     pub relay_urls: Vec<String>,
+    /// The most to pay a node for a MiB, in micro-USDC. A pull leaves out a
+    /// node that asks more. `0` sets no limit.
+    #[uniffi(default = 0)]
+    pub max_rate_per_mb: u64,
 }
 
 impl TryFrom<ClientConfig> for sponsored::SponsoredConfig {
@@ -70,6 +79,7 @@ impl TryFrom<ClientConfig> for sponsored::SponsoredConfig {
         for url in &config.relay_urls {
             parsed.relays.push(parse("relay_urls", url)?);
         }
+        parsed.max_rate_per_mb = config.max_rate_per_mb;
         Ok(parsed)
     }
 }
@@ -211,7 +221,8 @@ impl sponsored::TokenSource for Tokens {
 pub enum Phase {
     /// Waiting for the client's earlier pulls.
     Queued,
-    /// Finding the nodes, and fetching a bundle's list of files.
+    /// Finding the nodes, and fetching a bundle's list of files, until the
+    /// first bytes of a file arrive.
     Finding,
     /// Waiting for the application's [`TokenSource`].
     AwaitingToken,
@@ -227,10 +238,12 @@ pub struct PullProgress {
     /// What the pull is doing.
     pub phase: Phase,
     /// The verified bytes of its files. Those already in place count once the
-    /// pull succeeds.
+    /// pull succeeds, if `total` is known.
     pub received: u64,
-    /// The bytes of all its files, those already in place included, once
-    /// known. A blob that lands at several paths counts once.
+    /// The bytes of its files, once known: as the bundle declares them, or
+    /// else as the nodes prove them. A file the bundle declares no size for
+    /// can be missing from it, and a lone blob that was already in place
+    /// never gets one. A blob that lands at several paths counts once.
     pub total: Option<u64>,
     /// The files it has downloaded. Those already in place count once the
     /// pull succeeds, and only then is every file in place.
@@ -338,14 +351,19 @@ impl SponsoredPull {
         }
     }
 
-    /// Stop the pull. [`Self::wait`] returns once it has stopped. What it
-    /// downloaded is kept, and a later pull of the same URI into the same
-    /// directory resumes.
+    /// Stop the pull. [`Self::wait`] returns once it has stopped. What reached
+    /// the disk is kept, which can be a few MiB less than was received, and a
+    /// later pull of the same URI into the same directory resumes from it.
     pub fn cancel(&self) {
         self.pull.cancel();
     }
 
-    /// The pull's result, once it ends.
+    /// The pull's result, once it ends. Cancelling the wait leaves the pull
+    /// running: [`Self::cancel`] stops it.
+    ///
+    /// A pull fails after 10 minutes without a new byte, as when no node has
+    /// its content, and the pulls started after it wait until then. The wait
+    /// for a token does not count.
     pub async fn wait(&self) -> Result<Summary, ClientError> {
         let summary = self.pull.wait().await?;
         Ok(Summary {

@@ -380,7 +380,9 @@ The rules below apply to every pull:
   (`.decdn-partial/store/`), and the store keeps what each entry fetched, so
   a rerun pays for no byte twice. A pull that lands every entry removes the
   staging directory (`.decdn-partial/`) with the store. The bytes of an entry
-  that the pull did not select go with it.
+  that the pull did not select go with it. A sponsored client stages each URI
+  in its own subdirectory of `.decdn-partial/`, and removes only that
+  subdirectory.
 - **Output** files are written under the output directory at each entry's
   relative path, resolved with the § Path-safety rules above (`..`,
   absolute, and escaping paths rejected). The pull holds the output

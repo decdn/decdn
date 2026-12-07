@@ -28,6 +28,7 @@ fn config(dir: &tempfile::TempDir) -> ClientConfig {
         payment_chain_id: 2,
         payment_pool: "0x2222222222222222222222222222222222222222".to_owned(),
         relay_urls: vec!["https://relay.example".to_owned()],
+        max_rate_per_mb: 25,
     }
 }
 
@@ -55,6 +56,7 @@ fn each_setting_reaches_its_own_chain() {
     assert_eq!(pool.deployment.chain_id, 2);
     assert_eq!(pool.deployment.payment_pool, Address::repeat_byte(0x22));
     assert_eq!(parsed.relays.len(), 1);
+    assert_eq!(parsed.max_rate_per_mb, 25);
 }
 
 #[test]

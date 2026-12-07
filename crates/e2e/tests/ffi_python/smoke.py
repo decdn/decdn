@@ -19,7 +19,7 @@ UNREAD, BUNDLE = SETTINGS["blobs"]["unread"], SETTINGS["bundle"]
 
 # The node charges 10 micro-USDC a MiB, so a short token runs out a few MiB
 # into the large blob, and an ample one does not.
-SHORT, AMPLE = 30, 5_000_000
+RATE, SHORT, AMPLE = 10, 30, 5_000_000
 
 
 def post(url, body, **headers):
@@ -78,8 +78,9 @@ class Failing(decdn.TokenSource):
         raise self.error
 
 
-async def open_client(name, tokens):
-    config = decdn.ClientConfig(data_dir=str(SCRATCH / name / "client"), **SETTINGS["network"])
+async def open_client(name, tokens, **settings):
+    data_dir = str(SCRATCH / name / "client")
+    config = decdn.ClientConfig(data_dir=data_dir, **SETTINGS["network"], **settings)
     return await decdn.SponsoredClient.open(config, tokens)
 
 
@@ -89,6 +90,15 @@ async def raises(error, awaitable):
     except error as e:
         return e
     raise AssertionError(f"expected {error}")
+
+
+async def finds_no_node(pull):
+    """`pull` is refused by the node, and looks for another until cancelled."""
+    await asyncio.sleep(3)
+    assert pull.progress().phase == decdn.Phase.FINDING, pull.progress()
+    assert pull.progress().received == 0, pull.progress()
+    pull.cancel()
+    await raises(decdn.ClientError.Cancelled, pull.wait())
 
 
 def check_file(path, blob):
@@ -191,15 +201,37 @@ async def a_bundle_downloads_whole_or_one_file_of_it():
 async def a_pull_carries_the_namespace_of_its_uri():
     out = SCRATCH / "namespace" / "out"
     client = await open_client("namespace", Backend())
+    # It has its token, and its way to the node.
+    await client.pull(SMALL["uri"], str(out), "small.bin").wait()
     # The node reads its origin for the namespaces it serves, and 7 is not
     # one. The blob is nowhere else.
-    pull = client.pull(UNREAD["uri"] + "?ns=7", str(out), "unread.bin")
-    await asyncio.sleep(3)
-    assert pull.progress().received == 0, pull.progress()
-    pull.cancel()
-    await raises(decdn.ClientError, pull.wait())
+    await finds_no_node(client.pull(UNREAD["uri"] + "?ns=7", str(out), "unread.bin"))
     await client.pull(UNREAD["uri"], str(out), "unread.bin").wait()
     check_file(out / "unread.bin", UNREAD)
+    await client.shutdown()
+
+
+async def a_client_pays_no_more_than_its_limit():
+    out = SCRATCH / "limit" / "out"
+    client = await open_client("limit", Backend(), max_rate_per_mb=RATE)
+    await client.pull(SMALL["uri"], str(out), "small.bin").wait()
+    await client.shutdown()
+    client = await open_client("limit", Backend(), max_rate_per_mb=RATE - 1)
+    await finds_no_node(client.pull(SMALL["uri"], str(SCRATCH / "limit" / "dear")))
+    await client.shutdown()
+
+
+async def a_bundle_whose_capability_runs_out_goes_on_from_its_bytes():
+    out = SCRATCH / "bundle-rekey" / "out"
+    size = sum(Path(blob["path"]).stat().st_size for blob in (SMALL, LARGE))
+    backend = Backend(short=1)
+    client = await open_client("bundle-rekey", backend)
+    summary = await client.pull(BUNDLE["uri"], str(out)).wait()
+    assert len(backend.asked) == 2, backend.asked
+    assert summary.files == 2, summary
+    assert summary.resumed_bytes > 0, summary
+    assert summary.downloaded_bytes + summary.resumed_bytes == size, summary
+    assert not (out / ".decdn-partial").exists()
     await client.shutdown()
 
 
@@ -256,6 +288,8 @@ async def main():
         a_capability_that_runs_out_is_replaced_mid_pull,
         a_pull_cancelled_while_it_waits_for_a_token_resumes,
         a_bundle_downloads_whole_or_one_file_of_it,
+        a_bundle_whose_capability_runs_out_goes_on_from_its_bytes,
+        a_client_pays_no_more_than_its_limit,
         a_pull_of_what_is_there_downloads_nothing,
         a_pull_carries_the_namespace_of_its_uri,
         an_application_that_fails_to_get_a_token_hears_why,

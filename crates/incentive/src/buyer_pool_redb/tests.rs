@@ -129,6 +129,36 @@ fn read_only_open_creates_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A full disk fails the first open part-way. What that leaves is no store,
+/// and every later open would refuse it.
+#[test]
+fn a_failed_first_open_leaves_no_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("d");
+    let failed = RedbBuyerPoolStore::open_with(&data, |path| {
+        std::fs::write(path, [0; 4096])?;
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+    });
+    anyhow::ensure!(failed.is_err(), "the open failed");
+    anyhow::ensure!(!data.join(BUYER_POOLS_DB_FILE).exists(), "a file is left");
+    store(&dir)?;
+    Ok(())
+}
+
+/// A store that is there holds what was paid, so a failed open keeps it.
+#[test]
+fn a_failed_later_open_keeps_the_store() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("d");
+    let salt = store(&dir)?.lane_salt()?;
+    let failed = RedbBuyerPoolStore::open_with(&data, |_| {
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+    });
+    anyhow::ensure!(failed.is_err(), "the open failed");
+    anyhow::ensure!(store(&dir)?.lane_salt()? == salt, "the store is kept");
+    Ok(())
+}
+
 #[test]
 fn rejects_zero_length_db_file() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;

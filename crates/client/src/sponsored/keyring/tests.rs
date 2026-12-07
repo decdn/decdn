@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use alloy::hex;
 use alloy::primitives::Address;
+use alloy::sol_types::{SolCall as _, SolValue as _};
+use decdn_incentive::test_rpc::{METHOD_NOT_FOUND, RpcStub};
 
 use super::*;
 use crate::sponsored::BoxError;
@@ -340,10 +343,108 @@ async fn checked_at(url: String) -> SponsoredError {
     check.await.expect("the check gives up").unwrap_err()
 }
 
+/// An RPC URL can carry an API key, and an application shows its users what
+/// went wrong.
 #[tokio::test]
-async fn an_rpc_that_is_down_refuses_no_token() {
-    let err = checked_at("http://127.0.0.1:1".to_owned()).await;
+async fn an_rpc_that_is_down_refuses_no_token_and_keeps_its_url() {
+    let err = checked_at("http://127.0.0.1:1/v2/SECRET".to_owned()).await;
     assert!(matches!(err, SponsoredError::Other(_)), "{err:?}");
+    assert!(!err.to_string().contains("SECRET"), "{err}");
+}
+
+/// What the on-chain check says of a token of cap 1000 for a pool that reads
+/// as `pool`, with `spent` of the token's key spent. `issuer` is whether the
+/// key that signed the token is an issuer of the pool. `pool` takes that key.
+async fn checked_against(
+    pool: impl Fn(Address) -> PaymentPool::Pool,
+    issuer: bool,
+    spent: u64,
+) -> Result<(), SponsoredError> {
+    let token = token_for(Address::repeat_byte(0x77), 1_000, unix_now() + DAY);
+    let grant = CapabilityGrant::from_token(&token).unwrap();
+    let signed_by = grant.owner(&deployment(0xA1).voucher_domain()).unwrap();
+    let reads = [
+        (
+            PaymentPool::getPoolCall::SELECTOR,
+            pool(signed_by).abi_encode(),
+        ),
+        (PaymentPool::isIssuerCall::SELECTOR, issuer.abi_encode()),
+        (
+            PaymentPool::getAuthorizationCall::SELECTOR,
+            PaymentPool::Authorization {
+                cap: 1_000,
+                expiry: u64::MAX,
+                spent,
+            }
+            .abi_encode(),
+        ),
+    ];
+    let rpc = RpcStub::spawn(move |method, params| {
+        let call = params.get(0).filter(|_| method == "eth_call");
+        let input = call.and_then(|call| call.get("input")?.as_str());
+        let read = reads.iter().find(|(selector, _)| {
+            input.is_some_and(|i| i.starts_with(&hex::encode_prefixed(selector)))
+        });
+        read.map_or(METHOD_NOT_FOUND, |(_, result)| {
+            Ok(hex::encode_prefixed(result).into())
+        })
+    })
+    .await
+    .unwrap();
+    let pool = OnChain(PaymentPoolChain {
+        rpc_url: rpc.url().to_owned(),
+        deployment: deployment(0xA1),
+    });
+    pool.check(&grant).await
+}
+
+const fn pool_of(owner: Address, status: Status) -> PaymentPool::Pool {
+    PaymentPool::Pool {
+        owner,
+        status,
+        disputeDeadline: 0,
+        deposit: 1_000_000,
+        totalRedeemed: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_token_the_pools_owner_or_issuer_signed_pays() {
+    let owned = checked_against(|key| pool_of(key, Status::Open), false, 999).await;
+    assert_eq!(owned, Ok(()));
+    let other = Address::repeat_byte(0x0C);
+    let issued = checked_against(|_| pool_of(other, Status::Open), true, 0).await;
+    assert_eq!(issued, Ok(()));
+}
+
+/// Each is the token's fault. Read as the chain's, it keeps a client paying
+/// with a capability no node takes.
+#[tokio::test]
+async fn a_token_the_chain_refuses_is_a_bad_one() {
+    let other = Address::repeat_byte(0x0C);
+    for (why, checked) in [
+        (
+            "neither the owner",
+            checked_against(|_| pool_of(other, Status::Open), false, 0).await,
+        ),
+        (
+            "does not exist",
+            checked_against(|_| pool_of(Address::ZERO, Status::Open), false, 0).await,
+        ),
+        (
+            "closed or closing",
+            checked_against(|key| pool_of(key, Status::Closing), false, 0).await,
+        ),
+        (
+            "cap is spent",
+            checked_against(|key| pool_of(key, Status::Open), false, 1_000).await,
+        ),
+    ] {
+        let Err(SponsoredError::BadToken(reason)) = checked else {
+            panic!("{why}: {checked:?}");
+        };
+        assert!(reason.contains(why), "{reason}");
+    }
 }
 
 /// An RPC that takes the request and never answers it holds up every pull.

@@ -156,6 +156,7 @@ impl Worker {
             data_dir,
             relays,
             discovery,
+            max_rate_per_mb,
             ..
         } = &self.config;
         let site = PullSite {
@@ -192,6 +193,7 @@ impl Worker {
             nodes,
         )
         .relays(relays.clone())
+        .max_rate_per_mb(*max_rate_per_mb)
         .namespace(job.request.uri.namespace)
         .staging_target(staging_target(&job.request.uri))
         .observer(Arc::new(Observer(Arc::clone(&job.state))));

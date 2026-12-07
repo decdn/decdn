@@ -701,6 +701,7 @@ pub fn decdn_client::sponsored::SponsoredClient::drop(&mut self)
 pub decdn_client::sponsored::SponsoredConfig::data_dir: std::path::PathBuf
 pub decdn_client::sponsored::SponsoredConfig::discovery: decdn_client::session::DiscoveryOptions
 pub decdn_client::sponsored::SponsoredConfig::governance: decdn_client::session::GovernanceChain
+pub decdn_client::sponsored::SponsoredConfig::max_rate_per_mb: u64
 pub decdn_client::sponsored::SponsoredConfig::pool: decdn_client::session::PaymentPoolChain
 pub decdn_client::sponsored::SponsoredConfig::relays: alloc::vec::Vec<iroh_base::relay_url::RelayUrl>
 impl decdn_client::sponsored::SponsoredConfig

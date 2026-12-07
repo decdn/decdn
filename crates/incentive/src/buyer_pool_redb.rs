@@ -20,7 +20,7 @@
 use std::path::Path;
 
 use alloy::primitives::{Address, U256};
-use redb::{Database, ReadOnlyDatabase};
+use redb::{Database, DatabaseError, ReadOnlyDatabase};
 
 use crate::buyer_pool::{
     AdvanceOutcome, BuyerLaneProgress, BuyerLoad, BuyerPoolState, BuyerPoolStore, DepositOutcome,
@@ -52,6 +52,14 @@ impl RedbBuyerPoolStore {
     /// [`StoreError::Backend`] if the data dir cannot be created/hardened or
     /// redb cannot open the database.
     pub fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with(data_dir, |path| Database::create(path))
+    }
+
+    /// [`Self::open`], with `create` to open or create the database file.
+    fn open_with(
+        data_dir: &Path,
+        create: impl FnOnce(&Path) -> Result<Database, DatabaseError>,
+    ) -> Result<Self, StoreError> {
         decdn_common::identity::ensure_data_dir(data_dir)
             .map_err(|err| StoreError::Backend(format!("ensure data dir: {err}")))?;
         let path = data_dir.join(BUYER_POOLS_DB_FILE);
@@ -75,14 +83,22 @@ impl RedbBuyerPoolStore {
                 ),
             });
         }
+        let is_new = std::fs::File::create_new(&path).is_ok();
         // A second concurrent opener (another `decdn get`
         // on the same data dir) trips redb's process-exclusive write lock.
         // Surface that as a clear, dedicated error instead of a raw backend
         // string — two processes must not share one pool's voucher
         // watermark (#942).
-        let db = Database::create(&path).map_err(|err| match err {
-            redb::DatabaseError::DatabaseAlreadyOpen => StoreError::AlreadyOpen { path },
-            other => StoreError::Backend(format!("open buyer pool db: {other}")),
+        let db = create(&path).map_err(|err| match err {
+            DatabaseError::DatabaseAlreadyOpen => StoreError::AlreadyOpen { path },
+            other => {
+                // A full disk leaves part of a database, which no later open
+                // takes. A file this call made has no record to lose.
+                if is_new && let Err(e) = std::fs::remove_file(&path) {
+                    tracing::warn!(path = %path.display(), error = %e, "could not remove an incomplete buyer pool store");
+                }
+                StoreError::Backend(format!("open buyer pool db: {other}"))
+            }
         })?;
         Ok(Self { db })
     }
