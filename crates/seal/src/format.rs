@@ -72,6 +72,18 @@ impl Header {
     }
 }
 
+/// The 12-byte chunk nonce: the chunk index (u64 LE), three zero bytes, then
+/// `1` for the final chunk and `0` otherwise.
+pub(crate) fn chunk_nonce(index: u64, is_final: bool) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    let (counter, flag) = nonce.split_at_mut(8);
+    counter.copy_from_slice(&index.to_le_bytes());
+    if let Some(last) = flag.last_mut() {
+        *last = u8::from(is_final);
+    }
+    nonce
+}
+
 /// The shape of a sealed blob: its plaintext length and chunk count. The
 /// ciphertext length fixes both, so a proven blob size names the final chunk
 /// without reading the tail.

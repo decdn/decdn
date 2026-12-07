@@ -40,6 +40,7 @@ fn decode_key(text: &str) -> Result<[u8; KEY_LEN], SealError> {
 /// The publisher's root secret. It never leaves the publisher: it derives the
 /// [`EpochKey`]s a participant receives. Its text form is `sealm1_<key>`
 /// (base64url, unpadded). The bytes are zeroed on drop and `Debug` omits them.
+#[derive(Clone)]
 pub struct MasterKey([u8; KEY_LEN]);
 
 impl MasterKey {
@@ -60,9 +61,13 @@ impl MasterKey {
         info.extend_from_slice(EPOCH_KEY_INFO);
         info.extend_from_slice(&epoch.to_le_bytes());
         let mut key = [0u8; KEY_LEN];
-        // `expand` fails only when the output exceeds 255 hash blocks; 32 bytes never does.
-        let expanded = Hkdf::<Sha256>::new(Some(&content_id.0), &self.0).expand(&info, &mut key);
-        debug_assert!(expanded.is_ok());
+        #[expect(
+            clippy::expect_used,
+            reason = "a 32-byte HKDF-SHA256 output never exceeds the expand limit"
+        )]
+        Hkdf::<Sha256>::new(Some(&content_id.0), &self.0)
+            .expand(&info, &mut key)
+            .expect("32 bytes is within the HKDF-SHA256 output limit");
         EpochKey { epoch, key }
     }
 }
@@ -111,7 +116,6 @@ impl EpochKey {
     }
 
     /// The raw key bytes, which the chunk cipher keys on.
-    #[allow(dead_code)] // the cipher paths read it; the key tests read it today
     pub(crate) const fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.key
     }
@@ -143,7 +147,11 @@ impl FromStr for EpochKey {
         // The base64url alphabet contains `_`, so split at the first one: the
         // epoch is decimal digits and holds none.
         let (epoch, body) = rest.split_once('_').ok_or(SealError::BadKey)?;
-        if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+        // The epoch is canonical decimal: no leading zero except `0` itself.
+        if epoch.is_empty()
+            || !epoch.bytes().all(|b| b.is_ascii_digit())
+            || (epoch.len() > 1 && epoch.starts_with('0'))
+        {
             return Err(SealError::BadKey);
         }
         let epoch = epoch.parse::<u64>().map_err(|_| SealError::BadKey)?;

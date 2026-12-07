@@ -67,11 +67,27 @@ fn key_debug_hides_bytes() {
     let epoch_key = master.epoch_key(&id, 1);
     let body = master.to_string();
     let body = body.strip_prefix("sealm1_").unwrap();
+    let epoch_text = epoch_key.to_string();
+    let epoch_body = epoch_text.strip_prefix("seale1_1_").unwrap();
     for shown in [format!("{master:?}"), format!("{epoch_key:?}")] {
         assert!(!shown.contains(body), "{shown}");
-        assert!(!shown.contains(&epoch_key.to_string()), "{shown}");
+        assert!(!shown.contains(epoch_body), "{shown}");
     }
-    assert!(format!("{epoch_key:?}").contains('1'));
+    assert_eq!(format!("{master:?}"), "MasterKey(..)");
+    assert_eq!(format!("{epoch_key:?}"), "EpochKey { epoch: 1, key: .. }");
+}
+
+#[test]
+fn epoch_text_rejects_leading_zeros_but_accepts_zero() {
+    let master = MasterKey::generate().unwrap();
+    let id = ContentId::generate().unwrap();
+    let zero = master.epoch_key(&id, 0).to_string();
+    assert!(zero.starts_with("seale1_0_"));
+    assert_eq!(zero.parse::<EpochKey>().unwrap().epoch(), 0);
+    let body = zero.strip_prefix("seale1_0_").unwrap();
+    assert!(format!("seale1_00_{body}").parse::<EpochKey>().is_err());
+    assert!(format!("seale1_01_{body}").parse::<EpochKey>().is_err());
+    assert!(format!("seale1_10_{body}").parse::<EpochKey>().is_ok());
 }
 
 #[test]

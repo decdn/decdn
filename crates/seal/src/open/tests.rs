@@ -1,0 +1,190 @@
+use super::*;
+use crate::{CHUNK_PLAINTEXT, HEADER_LEN, Header, MasterKey, TAG_LEN, seal};
+
+const FULL: usize = CHUNK_PLAINTEXT + TAG_LEN;
+
+fn data(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from(i * 31 % 251).unwrap())
+        .collect()
+}
+
+/// A 3-chunk blob (two full chunks and a 100-byte last one) and keys for epochs 0..=3.
+fn sealed_three(epoch_chunks: u32) -> (MasterKey, Vec<u8>, Vec<EpochKey>) {
+    let master = MasterKey::generate().unwrap();
+    let sealed = seal(&master, epoch_chunks, &data(2 * CHUNK_PLAINTEXT + 100)).unwrap();
+    let header = Header::decode(&sealed).unwrap();
+    let keys = (0..4)
+        .map(|e| master.epoch_key(&header.content_id, e))
+        .collect();
+    (master, sealed, keys)
+}
+
+fn chunk_range(index: usize) -> std::ops::Range<usize> {
+    let start = HEADER_LEN + index * FULL;
+    let len = if index == 2 { 100 + TAG_LEN } else { FULL };
+    start..start + len
+}
+
+#[test]
+fn opener_reports_layout_and_chunk_sizes() {
+    let (_, sealed, _) = sealed_three(0);
+    let header = Header::decode(&sealed).unwrap();
+    let opener = Opener::new(&header, sealed.len() as u64).unwrap();
+    assert_eq!(opener.layout().chunks, 3);
+    assert_eq!(
+        opener.layout().plaintext_len,
+        (2 * CHUNK_PLAINTEXT + 100) as u64
+    );
+    assert_eq!(opener.chunk_ciphertext_len(0), FULL);
+    assert_eq!(opener.chunk_ciphertext_len(1), FULL);
+    assert_eq!(opener.chunk_ciphertext_len(2), 100 + TAG_LEN);
+    assert_eq!(opener.chunk_ciphertext_len(3), 0);
+    assert!(matches!(Opener::new(&header, 5), Err(SealError::BadLength)));
+}
+
+#[test]
+fn open_chunk_opens_chunks_one_at_a_time() {
+    let (_, sealed, keys) = sealed_three(0);
+    let header = Header::decode(&sealed).unwrap();
+    let opener = Opener::new(&header, sealed.len() as u64).unwrap();
+    let plaintext = data(2 * CHUNK_PLAINTEXT + 100);
+    let first = opener
+        .open_chunk(0, &keys[0], &sealed[chunk_range(0)])
+        .unwrap();
+    assert_eq!(first, plaintext[..CHUNK_PLAINTEXT]);
+    let last = opener
+        .open_chunk(2, &keys[0], &sealed[chunk_range(2)])
+        .unwrap();
+    assert_eq!(last, plaintext[2 * CHUNK_PLAINTEXT..]);
+    // A chunk of the wrong length and an index past the end are length errors.
+    assert!(matches!(
+        opener.open_chunk(0, &keys[0], &sealed[chunk_range(2)]),
+        Err(SealError::BadLength)
+    ));
+    assert!(matches!(
+        opener.open_chunk(3, &keys[0], &sealed[chunk_range(2)]),
+        Err(SealError::BadLength)
+    ));
+}
+
+#[test]
+fn flipping_a_byte_fails() {
+    let (_, sealed, keys) = sealed_three(0);
+    assert!(open(&keys, &sealed).is_ok());
+    let mut positions: Vec<usize> = (0..HEADER_LEN).collect();
+    for index in 0..3 {
+        let range = chunk_range(index);
+        let (start, end) = (range.start, range.end);
+        positions.extend([
+            start,
+            start + (end - start - TAG_LEN) / 2,
+            end - TAG_LEN - 1,
+        ]);
+        positions.extend(end - TAG_LEN..end);
+    }
+    for position in positions {
+        let mut tampered = sealed.clone();
+        tampered[position] ^= 0x01;
+        assert!(
+            open(&keys, &tampered).is_err(),
+            "flip at {position} was accepted"
+        );
+    }
+}
+
+#[test]
+fn truncating_at_a_chunk_boundary_fails() {
+    let (_, sealed, keys) = sealed_three(0);
+    for cut in [HEADER_LEN, HEADER_LEN + FULL, HEADER_LEN + 2 * FULL] {
+        assert!(
+            open(&keys, &sealed[..cut]).is_err(),
+            "cut at {cut} was accepted"
+        );
+    }
+    assert!(open(&keys, &sealed[..HEADER_LEN - 1]).is_err());
+}
+
+#[test]
+fn dropping_the_final_chunk_fails() {
+    let (_, sealed, keys) = sealed_three(0);
+    let without_last = &sealed[..chunk_range(2).start];
+    assert!(open(&keys, without_last).is_err());
+    // Dropping a middle chunk fails as well.
+    let mut without_middle = sealed[..chunk_range(1).start].to_vec();
+    without_middle.extend_from_slice(&sealed[chunk_range(2)]);
+    assert!(open(&keys, &without_middle).is_err());
+}
+
+#[test]
+fn appending_bytes_fails() {
+    let (_, sealed, keys) = sealed_three(0);
+    for extra in [1, TAG_LEN, FULL] {
+        let mut longer = sealed.clone();
+        longer.extend(std::iter::repeat_n(0u8, extra));
+        assert!(
+            open(&keys, &longer).is_err(),
+            "{extra} appended bytes were accepted"
+        );
+    }
+}
+
+#[test]
+fn reordering_two_chunks_fails() {
+    let (_, sealed, keys) = sealed_three(0);
+    let mut swapped = sealed[..HEADER_LEN].to_vec();
+    swapped.extend_from_slice(&sealed[chunk_range(1)]);
+    swapped.extend_from_slice(&sealed[chunk_range(0)]);
+    swapped.extend_from_slice(&sealed[chunk_range(2)]);
+    assert!(matches!(
+        open(&keys, &swapped),
+        Err(SealError::Authentication { chunk: 0, .. })
+    ));
+}
+
+#[test]
+fn wrong_epoch_key_fails_on_that_epochs_first_chunk() {
+    let master = MasterKey::generate().unwrap();
+    let sealed = seal(&master, 2, &data(4 * CHUNK_PLAINTEXT + 1)).unwrap();
+    let header = Header::decode(&sealed).unwrap();
+    // Epochs: chunks 0,1 -> 0; chunks 2,3 -> 1; chunk 4 -> 2.
+    let other = MasterKey::generate().unwrap();
+    let keys = vec![
+        master.epoch_key(&header.content_id, 0),
+        other.epoch_key(&header.content_id, 1),
+        master.epoch_key(&header.content_id, 2),
+    ];
+    assert!(matches!(
+        open(&keys, &sealed),
+        Err(SealError::Authentication { chunk: 2, epoch: 1 })
+    ));
+
+    // A key of another epoch does not open the chunk, even with a valid tag.
+    let opener = Opener::new(&header, sealed.len() as u64).unwrap();
+    let chunk = &sealed[HEADER_LEN + 2 * FULL..HEADER_LEN + 3 * FULL];
+    let right = master.epoch_key(&header.content_id, 1);
+    assert!(opener.open_chunk(2, &right, chunk).is_ok());
+    assert!(matches!(
+        opener.open_chunk(2, &keys[0], chunk),
+        Err(SealError::Authentication { chunk: 2, epoch: 1 })
+    ));
+}
+
+#[test]
+fn missing_epoch_key_reports_the_epoch() {
+    let master = MasterKey::generate().unwrap();
+    let sealed = seal(&master, 2, &data(4 * CHUNK_PLAINTEXT + 1)).unwrap();
+    let header = Header::decode(&sealed).unwrap();
+    let keys = vec![
+        master.epoch_key(&header.content_id, 0),
+        master.epoch_key(&header.content_id, 2),
+    ];
+    assert!(matches!(
+        open(&keys, &sealed),
+        Err(SealError::MissingEpochKey { epoch: 1 })
+    ));
+    assert!(matches!(
+        open(&[], &sealed),
+        Err(SealError::MissingEpochKey { epoch: 0 })
+    ));
+}

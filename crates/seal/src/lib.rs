@@ -19,7 +19,11 @@
 mod error;
 mod format;
 mod key;
+mod open;
+mod seal;
 
 pub use error::SealError;
 pub use format::{CHUNK_PLAINTEXT, HEADER_LEN, Header, Layout, TAG_LEN};
 pub use key::{ContentId, EpochKey, MasterKey};
+pub use open::{Opener, open};
+pub use seal::{SealWriter, seal};
