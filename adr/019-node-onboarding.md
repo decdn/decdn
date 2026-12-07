@@ -97,7 +97,7 @@ Call `OperatorRegistry.registerNode(nodeId, multiaddrs, regionHint, termsHash, e
 This single transaction atomically:
 
 - Requires `termsHash == currentTermsHash` and establishes the `nodeId → ethAddress` mapping for response attribution and payment attribution, with `ethAddress = msg.sender`. The operator's transaction carries `termsHash`, so it records the operator's terms acceptance ([§ Operator Safety Obligations](#operator-safety-obligations)).
-- Verifies the `ed25519Signature` over `keccak256(abi.encodePacked(nodeId, ethAddress, chainId, registrationNonce[nodeId]))`, proving the operator controls the iroh private key (prevents NodeId squatting). (`ethAddress` is `msg.sender` and `chainId` is `block.chainid` on-chain; this ADR uses operator-perspective names for consistency with the signing pseudo-code below.)
+- Verifies the `ed25519Signature` over the ownership message below, proving the operator controls the iroh private key (prevents NodeId squatting), and increments `registrationNonce[nodeId]` so the signature works once. (`ethAddress` is `msg.sender` and `chainId` is `block.chainid` on-chain; this ADR uses operator-perspective names for consistency with the signing pseudo-code below.)
 - Records `NodeInfo` and sets `active = true` in the registry. When the NodeId is new to the address, it records the current epoch as the NodeId bind epoch ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)).
 - Joins the operator from the next epoch when its deposit covers one epoch at the current rate. The join fixes the operator's floor and starts its tenure ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). A node registered without such a deposit joins later through its own `fund` or through `rejoin()`.
 - Emits `TermsAccepted(nodeId, termsHash, timestamp)`.
@@ -114,8 +114,11 @@ See [NAT and Multiaddr Handling](#nat-and-multiaddr-handling) below.
 
 ```
 ed25519Signature = ed25519 sign(nodePrivKey,
-                    keccak256(abi.encodePacked(nodeId, ethAddress, chainId, registrationNonce[nodeId])))
+                    keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, registryAddress,
+                                               nodeId, ethAddress, chainId, registrationNonce[nodeId])))
 ```
+
+[ADR 003 § Signed message](003-payments.md#signed-message) defines each field.
 
 The `decdn` CLI builds it (`decdn node register` prints the required parameters, signs locally, submits the transaction). The Ethereum key signs only the transaction. That transaction carries `termsHash`, so registration records the operator's acceptance of the current operator terms — see [§ Operator Safety Obligations](#operator-safety-obligations). `registerNode` requires `termsHash == currentTermsHash` and emits `TermsAccepted(nodeId, termsHash, timestamp)` ([ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). Rebinding a NodeId later (`bindNodeId`, key rotation) carries no `termsHash`.
 

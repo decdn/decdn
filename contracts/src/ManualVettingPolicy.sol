@@ -20,9 +20,12 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///         - `VETTER_ROLE` performs the vetting. It is granted to whoever should
 ///           hold that authority — an operator EOA on the initial testnet (fast
 ///           approvals, no 48-hour Timelock delay), the signing key of a
-///           publisher sign-up service, a multisig, a Safe, or `DecdnGovernor`
-///           — reassigned by the foundation with no contract swap. Only an EOA
-///           can sign a `Vetting` message.
+///           publisher sign-up service, a multisig, a Safe, or the Timelock,
+///           which calls `setVetted` through an ordinary DAO proposal —
+///           reassigned by the foundation with no contract swap. Only an EOA
+///           can sign a `Vetting` message. `DecdnGovernor` itself never acts:
+///           its `relay` reverts and every proposal executes from the
+///           Timelock.
 ///
 /// @dev    `VETTER_ROLE` is not a back door: its admin is `FOUNDATION_ROLE`,
 ///         so the foundation revokes or re-points it at will, and it confers

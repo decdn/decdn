@@ -47,6 +47,14 @@ interface IGovernorTimelock {
 ///         is what ADR 009 § Transition means by "the bootstrap-multisig cannot be
 ///         reinstated" — no *standing* party can undo it.
 ///
+///         **Check pending operations first.** An operation the multisig
+///         scheduled before the transition stays executable after it, and the
+///         Timelock executor is open. Before executing the batch, read every
+///         `CallScheduled` event from the multisig that has no matching
+///         `CallExecuted` or `Cancelled`, and cancel any that grants a role. After
+///         the batch, the Governor and the canceller multisig hold
+///         `CANCELLER_ROLE` and cancel one inside its delay.
+///
 ///         Env vars:
 ///           - `GOVERNANCE_TIMELOCK` — the deployed TimelockController
 ///           - `DECDN_GOVERNOR`      — the deployed DecdnGovernor

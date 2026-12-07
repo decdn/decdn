@@ -22,6 +22,15 @@ import { p, d, pMINUS_1, pp3div8, sqrtm1 } from "crypto-lib/fields/SCL_wei25519.
 ///      a NodeId with a signature the network itself rejects, so parity is the
 ///      security bar. All work is `view` (modexp via the 0x05 precompile under
 ///      STATICCALL), so callers stay reentrancy-safe.
+///
+///      One case differs and is accepted: a mixed-order public key (a
+///      prime-order point plus a torsion component). SCL checks the cofactorless
+///      equation through `[n − k]A`, which differs from dalek's `−[k]A` by a
+///      torsion term, so for such a key the two verifiers can disagree. Only
+///      the holder of that key can make the signature, and normal key
+///      generation never yields such a key, so the difference lets nobody bind
+///      a NodeId whose key they do not hold. Rejecting it would cost one extra
+///      scalar multiplication on every verification.
 contract Ed25519Verifier is IEd25519Verifier {
     /// @dev Low 255 bits of the natural-form encoding select `y`; bit 255 is the
     ///      sign (low bit) of `x`.

@@ -215,7 +215,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     // Holding PAUSER_ROLE is necessary but not sufficient: the deployed multisig
     // must ACTUALLY pause, and a whenNotPaused entrypoint must then revert.
-    // `declareMbps` is a clean whenNotPaused entrypoint (no token prerequisites).
+    // A `declareMbps` raise is a clean paused-blocked entrypoint (no token
+    // prerequisites).
     function test_emergencyMultisig_canPauseAndBlockEntrypoint() public {
         vm.prank(emergencyMultisig);
         d.operatorRegistry.pause();
@@ -1083,6 +1084,15 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         DeployConfig memory bad = _mainnetConfig();
         bad.foundation = bad.deployer;
         vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.FoundationIsDeployer.selector, bad.deployer));
+        this.externalRunFullDeploy(bad);
+    }
+
+    /// @notice On Ethereum mainnet the deployer key cannot be the initial vetter.
+    function test_mainnet_revertsWhenInitialVetterIsDeployer() public {
+        vm.chainId(1);
+        DeployConfig memory bad = _mainnetConfig();
+        bad.initialVetter = bad.deployer;
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.InitialVetterIsDeployer.selector, bad.deployer));
         this.externalRunFullDeploy(bad);
     }
 

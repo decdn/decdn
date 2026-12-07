@@ -741,6 +741,7 @@ impl ChainFixture {
             .context("read currentTermsHash")?;
 
         let digest = node_register::ownership_message_digest(
+            self.addrs.operator_registry,
             node_id,
             op_addr,
             self.chain_id,

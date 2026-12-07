@@ -279,6 +279,20 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(registry.declaredMbpsAtEpoch(third, cur + 1), 250, "the run carries its capacity forward");
     }
 
+    /// The ownership message `sender` signs for `nodeId` at its current nonce.
+    function _ownershipMessage(bytes32 nodeId, address sender) internal view returns (bytes32) {
+        return keccak256(
+            abi.encodePacked(
+                registry.NODE_ID_OWNERSHIP_TAG(),
+                address(registry),
+                nodeId,
+                sender,
+                block.chainid,
+                registry.registrationNonce(nodeId)
+            )
+        );
+    }
+
     /// The move uses up the NodeId's registration nonce, so the ownership
     /// signature the old address registered with opens nothing afterwards.
     function test_migrate_bumpsRegistrationNonce() public {
@@ -294,8 +308,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
     function test_migrate_oldAddressCannotReclaimWithItsRegistrationSignature() public {
         bytes32 nodeId = _nodeId(from);
         bytes memory registrationSig = hex"01";
-        bytes32 registeredMessage =
-            keccak256(abi.encodePacked(nodeId, from, block.chainid, registry.registrationNonce(nodeId)));
+        bytes32 registeredMessage = _ownershipMessage(nodeId, from);
         _migrate();
 
         verifier.setAccept(false);
@@ -318,8 +331,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         bytes32 nodeId = _nodeId(from);
         address holder = makeAddr("holder");
         bytes memory staleSig = hex"02";
-        bytes32 staleMessage =
-            keccak256(abi.encodePacked(nodeId, holder, block.chainid, registry.registrationNonce(nodeId)));
+        bytes32 staleMessage = _ownershipMessage(nodeId, holder);
         _migrate();
 
         verifier.setAccept(false);

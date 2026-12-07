@@ -83,6 +83,8 @@ contract ContentBlacklist is GovernedAccessControl {
 
     error ZeroAddress();
     error ZeroTag();
+    /// @notice `addTag` names no notice, so the listing has no audit link.
+    error ZeroNoticeDigest();
     error MissingRegion();
     /// @notice The caller is not the body registered for `region`.
     error NotRegionalBodyFor(bytes32 region, address caller);
@@ -112,6 +114,7 @@ contract ContentBlacklist is GovernedAccessControl {
     function addTag(bytes32 region, bytes32 tag, bytes32 noticeDigest) external {
         _requireBodyFor(region);
         if (tag == bytes32(0)) revert ZeroTag();
+        if (noticeDigest == bytes32(0)) revert ZeroNoticeDigest();
         if (_regionTags[region].add(tag)) _log(MutationKind.TAG_ADD, region, tag);
         emit TagAdded(region, tag, noticeDigest);
     }

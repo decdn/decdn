@@ -11,7 +11,8 @@
 //!   3. One off-curve public key (`OFF_CURVE_PK`) for `Ed25519Verifier.t.sol`.
 //!   4. An `OperatorRegistry.registerNode` vector for `OperatorRegistry.t.sol`:
 //!      a real ed25519 signature over the on-chain ownership digest
-//!      `keccak256(nodeId ‖ operator ‖ chainId ‖ registrationNonce)`, so the
+//!      `keccak256(tag ‖ registry ‖ nodeId ‖ operator ‖ chainId ‖
+//!      registrationNonce)`, so the
 //!      e2e test can register a node through the production verifier.
 //!
 //! Sections 1–3 form one `AUTO-GENERATED` block in `Ed25519Verifier.t.sol`;
@@ -216,14 +217,16 @@ fn build_verifier_block() -> String {
 /// `OperatorRegistry._verifyEd25519OwnershipSignature` checks
 /// `ed25519Verifier.verify(nodeId, messageHash, sig)` where
 ///   messageHash = keccak256(abi.encodePacked(
+///       NODE_ID_OWNERSHIP_TAG (bytes32), address(this) (address, 20B),
 ///       nodeId (bytes32), msg.sender (address, 20B),
 ///       block.chainid (uint256, 32B BE), registrationNonce[nodeId] (uint64, 8B BE)))
 /// and the verifier treats the 32-byte `messageHash` as the ed25519 message. So
 /// the signature must be a `verify_strict`-valid ed25519 signature over those 32
 /// bytes, with the public key equal to `nodeId`.
 ///
-/// The operator address feeds the digest, so it must be fixed at generation
-/// time. We use Foundry's default account #0 (mnemonic "test test ... junk"),
+/// The registry and operator addresses feed the digest, so both are fixed at
+/// generation time. `OperatorRegistry.t.sol` deploys the registry at
+/// `REG_REGISTRY` with `deployCodeTo`. We use Foundry's default account #0 (mnemonic "test test ... junk"),
 /// whose private key is forge-signable in the test (for the EIP-712 binding
 /// signature) and whose address is well-known and stable.
 /// `OperatorRegistry.t.sol` asserts `vm.addr(REG_OP_PK) == REG_OPERATOR` so
@@ -233,6 +236,9 @@ fn build_register_node_block() -> String {
     const REG_OP_PK: [u8; 32] =
         hex_lit("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
     const REG_OPERATOR: [u8; 20] = hex_lit("f39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+    // The address the test deploys the registry at.
+    const REG_REGISTRY: [u8; 20] = hex_lit("00000000000000000000000000000000000dec0d");
+    const TAG_PREIMAGE: &[u8] = b"decdn.OperatorRegistry.nodeIdOwnership";
     // Foundry's default test chain id.
     const CHAIN_ID: u64 = 31337;
     // registrationNonce[nodeId] is 0 for a never-registered nodeId.
@@ -247,12 +253,15 @@ fn build_register_node_block() -> String {
         "register-node public key unexpectedly small order"
     );
 
-    // Build the abi.encodePacked preimage: 32 + 20 + 32 + 8 = 92 bytes.
-    let mut preimage = [0u8; 92];
-    preimage[0..32].copy_from_slice(&node_id);
-    preimage[32..52].copy_from_slice(&REG_OPERATOR);
-    preimage[52..84].copy_from_slice(&u256_be(CHAIN_ID));
-    preimage[84..92].copy_from_slice(&NONCE.to_be_bytes());
+    // Build the abi.encodePacked preimage: 32 + 20 + 32 + 20 + 32 + 8 = 144 bytes.
+    let tag: [u8; 32] = Keccak256::digest(TAG_PREIMAGE).into();
+    let mut preimage = [0u8; 144];
+    preimage[0..32].copy_from_slice(&tag);
+    preimage[32..52].copy_from_slice(&REG_REGISTRY);
+    preimage[52..84].copy_from_slice(&node_id);
+    preimage[84..104].copy_from_slice(&REG_OPERATOR);
+    preimage[104..136].copy_from_slice(&u256_be(CHAIN_ID));
+    preimage[136..144].copy_from_slice(&NONCE.to_be_bytes());
     let digest: [u8; 32] = Keccak256::digest(preimage).into();
 
     // Sign the 32-byte digest as the ed25519 message; confirm strict acceptance.
@@ -284,6 +293,11 @@ fn build_register_node_block() -> String {
         o,
         "    uint256 internal constant REG_OP_PK = 0x{};",
         h(&REG_OP_PK)
+    );
+    let _ = writeln!(
+        o,
+        "    address internal constant REG_REGISTRY = 0x{};",
+        eip55(&REG_REGISTRY)
     );
     let _ = writeln!(
         o,

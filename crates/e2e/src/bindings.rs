@@ -116,6 +116,7 @@ alloy::sol! {
         // `max(declaredMbps, floor)`: the capacity the operator pays for.
         function effectiveMbps(address operator) external view returns (uint256);
         function minDeclaredMbps() external view returns (uint256);
+        function setMinDeclaredMbps(uint256 newMin) external;
         // First epoch of the current run, `0` while none runs. It anchors the
         // Governor tenure ramp; an iroh-key rotation keeps it and an
         // Ethereum-key migration restarts it at the migration epoch (G-NODE-07).

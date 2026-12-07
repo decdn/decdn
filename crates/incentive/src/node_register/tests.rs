@@ -9,18 +9,25 @@ use alloy::primitives::{address, b256};
 // on-chain encoding, not a self-consistent round-trip.
 const REG_NODE_ID: B256 = b256!("d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737");
 const REG_OPERATOR: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+const REG_REGISTRY: Address = address!("00000000000000000000000000000000000dec0d");
 const REG_CHAIN_ID: u64 = 31_337;
 const REG_NONCE: u64 = 0;
 const REG_ED25519_SIG: [u8; 64] = [
-    0x2d, 0x1b, 0x18, 0x05, 0xfe, 0x88, 0x07, 0x82, 0xcc, 0x1b, 0x60, 0xbc, 0x49, 0xf7, 0xd1, 0xe2,
-    0x74, 0x45, 0x87, 0x0c, 0x01, 0xe1, 0xde, 0x19, 0x59, 0x80, 0x97, 0x0a, 0x65, 0xf4, 0xe0, 0xc7,
-    0xfa, 0x9e, 0xa3, 0x03, 0x47, 0xbb, 0x87, 0x6c, 0x4b, 0x1c, 0xe6, 0x41, 0x74, 0xfd, 0x8d, 0x6a,
-    0x2b, 0x90, 0x52, 0x0d, 0x7e, 0xd4, 0xde, 0xa1, 0x2d, 0x80, 0x5d, 0x40, 0x1e, 0xa5, 0xe4, 0x05,
+    0x61, 0xb2, 0x4a, 0xfc, 0x4b, 0xe9, 0x0a, 0xb8, 0x03, 0x27, 0x70, 0x30, 0x73, 0x76, 0x96, 0x73,
+    0xc8, 0x51, 0xae, 0xd8, 0x95, 0x19, 0x27, 0x1b, 0xa0, 0x9f, 0x92, 0xdb, 0x99, 0x1f, 0x28, 0xc1,
+    0x22, 0xb1, 0x4d, 0xe6, 0xac, 0x6d, 0x8c, 0x63, 0x9a, 0x6c, 0x8d, 0x52, 0xa5, 0x55, 0x5e, 0x9d,
+    0xf5, 0xff, 0x5b, 0xab, 0x51, 0x6d, 0x63, 0x66, 0x75, 0x89, 0x31, 0x7a, 0x3c, 0x5d, 0x9b, 0x0c,
 ];
 
 #[test]
 fn ownership_digest_matches_published_vector() {
-    let digest = ownership_message_digest(REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, REG_NONCE);
+    let digest = ownership_message_digest(
+        REG_REGISTRY,
+        REG_NODE_ID,
+        REG_OPERATOR,
+        REG_CHAIN_ID,
+        REG_NONCE,
+    );
 
     // The vector's signature is a strict-valid ed25519 signature over the
     // contract's ownership digest, with the public key equal to the nodeId.
@@ -35,9 +42,17 @@ fn ownership_digest_matches_published_vector() {
 
 #[test]
 fn ownership_digest_is_nonce_sensitive() {
-    let d0 = ownership_message_digest(REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, 0);
-    let d1 = ownership_message_digest(REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, 1);
+    let d0 = ownership_message_digest(REG_REGISTRY, REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, 0);
+    let d1 = ownership_message_digest(REG_REGISTRY, REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, 1);
     assert_ne!(d0, d1, "registrationNonce must feed the digest");
+}
+
+#[test]
+fn ownership_digest_is_registry_sensitive() {
+    let other = Address::repeat_byte(0x11);
+    let d0 = ownership_message_digest(REG_REGISTRY, REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, 0);
+    let d1 = ownership_message_digest(other, REG_NODE_ID, REG_OPERATOR, REG_CHAIN_ID, 0);
+    assert_ne!(d0, d1, "the registry address must feed the digest");
 }
 
 #[test]

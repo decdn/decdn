@@ -228,11 +228,13 @@ contract DecdnGovernorSensitiveTest is Test {
         assertTrue(_isSensitive(address(gov), ""));
     }
 
-    function test_classify_governorSetVoteCapBpsIsOrdinary() public {
-        assertFalse(_isSensitive(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (500))));
+    /// @notice #3115: a cap cut lowers every capped vote but not the quorum,
+    ///         so it needs the sensitive bar.
+    function test_classify_governorSetVoteCapBpsIsSensitive() public {
+        assertTrue(_isSensitive(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (500))));
     }
 
-    /// @notice `setVoteCapBps` is ordinary only on the Governor itself.
+    /// @notice The selector alone does not make a call sensitive.
     function test_classify_setVoteCapBpsElsewhereIsOrdinary() public {
         assertFalse(_isSensitive(address(target), abi.encodeCall(DecdnGovernor.setVoteCapBps, (500))));
     }

@@ -34,7 +34,7 @@ Each operator has one TOKEN deposit in `OperatorRegistry`. The deposit pays the 
 - **`rejoin()`.** A registered operator with no run starts a new run from the next epoch. The deposit must cover one epoch at the current rate, or the call reverts `InsufficientDeposit`. A participating operator gets `AlreadyParticipating`.
 - **Views.** `depositOf(op)` returns the settled deposit and the epoch it is settled through. `projectedDeposit(op)` returns the deposit after the charges due through the current epoch.
 
-A pause never blocks `fund`, `withdraw`, `rejoin` or `deregisterNode` ([§ Pause](#pause)).
+A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a capacity cut ([§ Pause](#pause)).
 
 ### Participation
 
@@ -197,7 +197,7 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 
 ### Pause
 
-`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, `declareMbps`, `bindNodeId`, `reclaimNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin` or `deregisterNode`. No operator lapses or loses tenure because of a pause.
+`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, a `declareMbps` that raises the declared capacity, `bindNodeId`, `reclaimNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a `declareMbps` that keeps or lowers the declared capacity. The burn runs during a pause, so an operator can always cut what it pays. No operator lapses or loses tenure because of a pause.
 
 ### Beta TOKEN
 

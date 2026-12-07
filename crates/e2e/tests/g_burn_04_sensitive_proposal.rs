@@ -18,8 +18,8 @@
 //! - `FeeRouter.setFeeRecipient` with every operator voting for: sensitive,
 //!   passes the 20% bar, and queues with a 7-day eta. It cannot execute
 //!   after 48 hours and executes after 7 days.
-//! - `DecdnGovernor.setVoteCapBps` with every operator voting for: ordinary,
-//!   queues with the 48-hour Timelock minimum and executes after it.
+//! - `OperatorRegistry.setMinDeclaredMbps` with every operator voting for:
+//!   ordinary, queues with the 48-hour Timelock minimum and executes after it.
 //! - `FeeRouter.setFeeRecipient` with one operator voting for: the same
 //!   weight passes an ordinary proposal's 4% quorum but not the 20% a
 //!   sensitive one needs, so it is defeated.
@@ -47,7 +47,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::sol_types::SolCall;
 use anyhow::Context;
 use decdn_e2e::assert::expect_revert_anyhow;
-use decdn_e2e::bindings::{DecdnGovernor, FeeRouter, Timelock};
+use decdn_e2e::bindings::{DecdnGovernor, FeeRouter, OperatorRegistry, Timelock};
 use decdn_e2e::chain::{ChainFixture, EPOCH_LENGTH_SECS, FEE_RECIPIENT};
 
 /// No daemon and no poll: anvil launch and the deploy dominate. Standard
@@ -69,8 +69,8 @@ const BITS_PER_MBPS: u64 = 1_000_000;
 /// `voteCapBps` at launch: 10%.
 const VOTE_CAP_BPS: u64 = 1_000;
 
-/// The cap the ordinary proposal sets: 9%.
-const NEW_VOTE_CAP_BPS: u64 = 900;
+/// The joining floor the ordinary proposal sets, in Mbps.
+const NEW_MIN_DECLARED_MBPS: u64 = 200;
 
 /// `GovernorCountingSimple` support value for a vote in favour.
 const FOR: u8 = 1;
@@ -240,12 +240,12 @@ async fn run() -> anyhow::Result<()> {
         "g-burn-04: pay fees to a new recipient",
     );
     let ordinary = Proposal::single(
-        addrs.governor,
-        DecdnGovernor::setVoteCapBpsCall {
-            newValue: U256::from(NEW_VOTE_CAP_BPS),
+        addrs.operator_registry,
+        OperatorRegistry::setMinDeclaredMbpsCall {
+            newMin: U256::from(NEW_MIN_DECLARED_MBPS),
         }
         .abi_encode(),
-        "g-burn-04: lower the vote cap",
+        "g-burn-04: raise the joining floor",
     );
     let under_voted = Proposal::single(
         addrs.fee_router,
@@ -341,8 +341,11 @@ async fn run() -> anyhow::Result<()> {
     ordinary.execute(addrs.governor, &proposer).await?;
     assert_eq!(governor.state(ordinary_id).call().await?, EXECUTED);
     assert_eq!(
-        governor.voteCapBps().call().await?,
-        U256::from(NEW_VOTE_CAP_BPS)
+        OperatorRegistry::new(addrs.operator_registry, chain.admin())
+            .minDeclaredMbps()
+            .call()
+            .await?,
+        U256::from(NEW_MIN_DECLARED_MBPS)
     );
 
     let err = sensitive

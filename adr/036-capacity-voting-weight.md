@@ -81,7 +81,7 @@ A lapse counts only after someone settles the operator. `poke(operator)` is perm
 A proposal is sensitive when it changes the fee recipient or who may act on the protocol ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). The classification rules are:
 
 - A call to the Timelock.
-- A call to `DecdnGovernor`, except `setVoteCapBps`.
+- A call to `DecdnGovernor`. This includes `setVoteCapBps`, because a lower cap lowers every capped vote but not the quorum ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
 - A call to `setFeeRecipient`.
 - A call to `grantRole`, `revokeRole` or `renounceRole`, with no exemption for any role.
 

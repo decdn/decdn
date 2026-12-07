@@ -65,4 +65,74 @@ contract DeployPaymentPoolTest is Test, DeployPaymentPool {
         assertEq(json.readUint(".chainId"), CHAIN_ID, "chainId");
         vm.removeFile(path);
     }
+
+    // -----------------------------------------------------------------
+    // _checkConfig
+    // -----------------------------------------------------------------
+
+    uint256 internal constant ARBITRUM_ONE = 42_161;
+    address internal constant DEPLOYER = address(0xD0);
+
+    function externalCheckConfig(PoolConfig memory cfg, address deployer, string memory govManifest) external view {
+        _checkConfig(cfg, deployer, govManifest);
+    }
+
+    function _cfg() internal view returns (PoolConfig memory cfg) {
+        cfg = this.externalReadConfig();
+    }
+
+    /// @dev A governance manifest under `./deployments` naming `receiver`.
+    ///      Tests run in parallel, so each receiver gets its own file.
+    function _govManifest(address receiver) internal returns (string memory path) {
+        string memory id = vm.toString(receiver);
+        path = string.concat("./deployments/test-gov-manifest-", id, ".json");
+        string memory c = vm.serializeAddress(string.concat("gov-contracts-", id), "CctpSweepReceiver", receiver);
+        vm.writeJson(vm.serializeString(string.concat("gov-root-", id), "contracts", c), path);
+    }
+
+    function test_checkConfig_testChainAcceptsDefaults() public view {
+        this.externalCheckConfig(_cfg(), DEPLOYER, "");
+    }
+
+    function test_checkConfig_rejectsShortDisputeWindow() public {
+        PoolConfig memory cfg = _cfg();
+        cfg.disputeWindow = uint32(MIN_DISPUTE_WINDOW);
+        vm.expectRevert(abi.encodeWithSelector(DisputeWindowTooShort.selector, MIN_DISPUTE_WINDOW, MIN_DISPUTE_WINDOW));
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+        cfg.disputeWindow = 0;
+        vm.expectRevert(abi.encodeWithSelector(DisputeWindowTooShort.selector, 0, MIN_DISPUTE_WINDOW));
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+    }
+
+    function test_checkConfig_rejectsWrongSweepRecipient() public {
+        string memory path = _govManifest(address(0xBEEF));
+        PoolConfig memory cfg = _cfg();
+        vm.expectRevert(abi.encodeWithSelector(SweepRecipientMismatch.selector, TEST_RECEIVER, address(0xBEEF)));
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+        vm.removeFile(path);
+    }
+
+    function test_checkConfig_productionChainNeedsManifest() public {
+        PoolConfig memory cfg = _cfg();
+        vm.chainId(ARBITRUM_ONE);
+        vm.expectRevert(GovManifestRequired.selector);
+        this.externalCheckConfig(cfg, DEPLOYER, "");
+    }
+
+    function test_checkConfig_productionChainRejectsDeployerPauser() public {
+        string memory path = _govManifest(TEST_RECEIVER);
+        vm.chainId(ARBITRUM_ONE);
+        PoolConfig memory cfg = _cfg();
+        cfg.pauser = DEPLOYER;
+        vm.expectRevert(abi.encodeWithSelector(PauserIsDeployer.selector, DEPLOYER));
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+
+        cfg.pauser = TEST_PAUSER;
+        vm.expectRevert(abi.encodeWithSelector(PauserNotAContract.selector, TEST_PAUSER));
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+
+        vm.etch(TEST_PAUSER, hex"00");
+        this.externalCheckConfig(cfg, DEPLOYER, path);
+        vm.removeFile(path);
+    }
 }
