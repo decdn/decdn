@@ -99,6 +99,19 @@ curl -fsS -X POST http://127.0.0.1:8090/v1/capabilities \
 The user's client then pulls with the token: `decdn get <uri> --capability
 <token> --keystore <their key>`, or the same through the client SDK.
 
+## In your own app
+
+The client SDK's `sponsored::SponsoredClient`
+([docs](https://docs.rs/decdn-client/latest/decdn_client/sponsored/)) makes the
+throwaway key, pulls, and asks for another token when one runs out. Your app
+gives it two things: the network to download from, and a function that takes an
+address and returns a token. Have the function call your backend, and the
+backend call `POST /v1/capabilities` with that address as `signer`.
+
+The function runs while a download waits, and for a new address each time, so
+do not ask more of the user there than you want to ask mid-download. Set
+`spending_cap` to cover a whole download and it runs once.
+
 ## What it protects, and what it leaves to you
 
 `decdn sponsor` signs whatever terms a caller with the token asks for. It does

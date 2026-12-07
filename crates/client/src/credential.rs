@@ -6,7 +6,9 @@
 //! capability runs low, the application gets a new one from the owner and
 //! pushes it into the fetch's [`CredentialSlot`]. The fetch then retires every
 //! lane on the old key at a voucher boundary and opens new lanes under the new
-//! key, from the delivered frontier. Nothing is fetched or paid twice.
+//! key, from the delivered frontier. Nothing is fetched or paid twice. A
+//! [`crate::sponsored`] pull swaps nothing: it ends, asks its application for
+//! a capability for a new key, and runs again.
 //!
 //! The fetch computes the signal itself, with no chain read: the capability's
 //! headroom against every voucher signed under its key (earlier fetches'

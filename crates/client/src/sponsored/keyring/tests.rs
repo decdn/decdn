@@ -150,8 +150,8 @@ async fn only_the_owner_can_read_the_key_file() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// Nodes refuse a registered key on new terms, so each capability names a new
-/// key.
+/// A capability's cap counts everything its key ever signed, so one with the
+/// same cap buys no more for the same key.
 #[tokio::test]
 async fn a_renewed_capability_names_a_new_key() {
     let fx = Fixture::new(&[GOOD, GOOD]);

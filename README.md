@@ -76,7 +76,8 @@ Later, `decdn self-update` moves the installed binary to the latest signed relea
 The [catalogue on decdn.org](https://decdn.org/#try) lists more seeded content. To pay for
 your own users' downloads the same way, run [`decdn sponsor`](docs/sponsor.md) beside your
 backend, and put [the onramp](https://github.com/decdn/onramp), or your own gate, in front
-of it.
+of it. To build those downloads into your own app, embed
+[the client](docs/sponsor.md#in-your-own-app).
 
 ## ✨ Features
 
@@ -479,7 +480,7 @@ how they interact.
 | Operating a node | [Operator runbook](docs/runbook.md), [key rotation](adr/appendix-operator-key-rotation.md), [upgrade path](adr/appendix-operator-upgrade-path.md) |
 | Monitoring | [Dashboards and alert rules](https://github.com/decdn/devops/tree/main/charts/decdn-node/files/monitoring) (in `decdn/devops`); [metric surface](adr/appendix-observability.md) |
 | Contracts | [`contracts/README.md`](contracts/README.md) |
-| Sponsored downloads | [`docs/sponsor.md`](docs/sponsor.md): the capability signer; [decdn/onramp](https://github.com/decdn/onramp): the gate page and the `decdn.sh` / `decdn.ps1` installers |
+| Sponsored downloads | [`docs/sponsor.md`](docs/sponsor.md): the capability signer, and the client to embed in your app; [decdn/onramp](https://github.com/decdn/onramp): the gate page and the `decdn.sh` / `decdn.ps1` installers |
 | Releases | [RELEASING.md](RELEASING.md): cutting, signing, and publishing a release |
 
 ## 🤝 Contributing

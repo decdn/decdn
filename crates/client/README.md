@@ -5,7 +5,7 @@ Part of [deCDN](https://github.com/decdn/decdn) — a decentralized CDN where no
 > **Status: early implementation.** deCDN runs a public testnet on Arbitrum Sepolia and is pre-mainnet. Wire formats, APIs and on-chain interfaces change without compatibility shims until mainnet.
 
 The deCDN client SDK: fetch BLAKE3-addressed blobs from deCDN nodes, pay for them per megabyte
-from a USDC payment pool, and verify every byte as it arrives. Two entry points cover most uses:
+from a USDC payment pool, and verify every byte as it arrives. The entry points:
 
 - `Downloader` saves a blob, or a set of blobs, to files at full throughput across every holder,
   and resumes a partial download.
@@ -14,6 +14,10 @@ from a USDC payment pool, and verify every byte as it arrives. Two entry points 
 - `bundle::BundlePuller` pulls a whole bundle manifest into a directory. It finds the holders,
   opens or reuses the pool (or pays under a delegated capability), skips and links what is
   already on disk, resumes partial files, and records what every lane paid.
+- `sponsored::SponsoredClient` is for an app whose users hold no wallet: you pay for their
+  downloads from [your pool](https://github.com/decdn/decdn/blob/main/docs/sponsor.md). The app
+  gives it a function that gets a capability token from your backend, and the client does the
+  rest, a new key and token when one runs out included.
 
 The crate documentation has the setup sequence, the guarantees, and the mistakes to avoid. The
 `download` and `stream` examples run the whole sequence end to end against a live deployment.
