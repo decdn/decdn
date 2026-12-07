@@ -215,6 +215,19 @@ def test_missing_channel_is_a_failure(tmp_path):
     assert "channel" in errors[0]
 
 
+def fake_toplevel(monkeypatch, repo: Path) -> None:
+    """Make `main`'s `git rev-parse --show-toplevel` name `repo`."""
+    monkeypatch.setattr(
+        ctp.subprocess,
+        "run",
+        lambda *a, **k: ctp.subprocess.CompletedProcess(a, 0, stdout=f"{repo}\n"),
+    )
+
+
+def snapshot(repo: Path) -> dict[Path, bytes]:
+    return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+
+
 # `--set` is the only tool that writes the pin. Most tests write with it and
 # then ask the reader, so a site the writer misses shows up as drift.
 
@@ -271,12 +284,12 @@ def test_set_rewrites_a_bare_version_ref(tmp_path):
 
 def test_set_refuses_a_version_that_is_not_x_y_z(tmp_path):
     repo = build_repo(tmp_path)
-    before = {p: p.read_text() for p in repo.rglob("*") if p.is_file()}
+    before = snapshot(repo)
     for bad in ("1.96", "stable", "1.96.0-beta.1", "v1.96.0", "1.96.0\n"):
         errors, warnings = ctp.set_pin(repo, bad)
         assert warnings == []
         assert len(errors) == 1 and "X.Y.Z" in errors[0], (bad, errors)
-    assert {p: p.read_text() for p in repo.rglob("*") if p.is_file()} == before
+    assert snapshot(repo) == before
 
 
 def test_set_leaves_unrelated_lines_alone(tmp_path):
@@ -342,11 +355,7 @@ def test_set_updates_exact_old_pin_mentions_in_every_prose_file(tmp_path):
 
 def test_set_main_writes_then_exits_through_the_check(tmp_path, monkeypatch, capsys):
     repo = build_repo(tmp_path)
-    monkeypatch.setattr(
-        ctp.subprocess,
-        "run",
-        lambda *a, **k: ctp.subprocess.CompletedProcess(a, 0, stdout=f"{repo}\n"),
-    )
+    fake_toplevel(monkeypatch, repo)
     assert ctp.main(["--set", "1.96.0"]) == 0
     assert "toolchain pin OK (1.96.0 at 5 sites)" in capsys.readouterr().out
     assert ctp.main(["--set", "nope"]) == 1
@@ -393,12 +402,8 @@ def test_set_with_a_floating_old_channel_leaves_prose_alone_and_warns(tmp_path):
 def test_main_with_no_arguments_only_checks(tmp_path, monkeypatch, capsys):
     """CI and the pre-commit hook run with no arguments: a drifted repo stays drifted."""
     repo = build_repo(tmp_path, rust_version="1.94.0")
-    before = {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
-    monkeypatch.setattr(
-        ctp.subprocess,
-        "run",
-        lambda *a, **k: ctp.subprocess.CompletedProcess(a, 0, stdout=f"{repo}\n"),
-    )
+    before = snapshot(repo)
+    fake_toplevel(monkeypatch, repo)
     assert ctp.main([]) == 1
     assert "Cargo.toml" in capsys.readouterr().err
-    assert {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()} == before
+    assert snapshot(repo) == before

@@ -69,6 +69,20 @@ def indent_of(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
+def live_lines(text: str) -> list[str]:
+    """The lines of a workflow file with YAML comments stripped.
+
+    The reader and the writer both index steps by these lines, so they see the
+    same steps. The indices match `text.splitlines(keepends=True)`.
+    """
+    return [COMMENT.sub("", line) for line in text.splitlines()]
+
+
+def write_if_changed(path: Path, before: str, after: str) -> None:
+    if after != before:
+        path.write_text(after)
+
+
 def action_steps(lines: list[str]) -> list[tuple[int, int | None, str]]:
     """Every `dtolnay/rust-toolchain` step in comment-stripped lines.
 
@@ -110,8 +124,10 @@ def action_steps(lines: list[str]) -> list[tuple[int, int | None, str]]:
 
 def action_sites(path: Path, label: str) -> list[tuple[str, str]]:
     """Every `dtolnay/rust-toolchain` step in one file, as (label:line, version)."""
-    lines = [COMMENT.sub("", raw) for raw in path.read_text().splitlines()]
-    return [(f"{label}:{i + 1}", version) for i, _, version in action_steps(lines)]
+    return [
+        (f"{label}:{i + 1}", version)
+        for i, _, version in action_steps(live_lines(path.read_text()))
+    ]
 
 
 def site_files(repo_root: Path) -> list[Path]:
@@ -245,9 +261,9 @@ def set_pin(repo_root: Path, new: str) -> tuple[list[str], list[str]]:
     set_toml_key(repo_root / "Cargo.toml", "workspace.package", "rust-version", new)
 
     for path in site_files(repo_root):
-        raw = path.read_text().splitlines(keepends=True)
-        lines = [COMMENT.sub("", r.rstrip("\r\n")) for r in raw]
-        for uses_line, input_line, version in action_steps(lines):
+        original = path.read_text()
+        raw = original.splitlines(keepends=True)
+        for uses_line, input_line, version in action_steps(live_lines(original)):
             if not SEMVER.fullmatch(version):
                 continue
             if input_line is not None:
@@ -255,9 +271,7 @@ def set_pin(repo_root: Path, new: str) -> tuple[list[str], list[str]]:
             else:
                 target, pattern = uses_line, r"(dtolnay/rust-toolchain@)" + re.escape(version)
             raw[target] = re.sub(pattern, lambda m: m.group(1) + new, raw[target], count=1)
-        text = "".join(raw)
-        if text != path.read_text():
-            path.write_text(text)
+        write_if_changed(path, original, "".join(raw))
 
     if not (isinstance(old, str) and SEMVER.fullmatch(old)):
         return [], [
@@ -271,9 +285,7 @@ def set_pin(repo_root: Path, new: str) -> tuple[list[str], list[str]]:
         if not path.exists():
             continue
         text = path.read_text()
-        updated = exact.sub(new, text)
-        if updated != text:
-            path.write_text(updated)
+        write_if_changed(path, text, exact.sub(new, text))
     return [], []
 
 

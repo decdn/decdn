@@ -48,6 +48,8 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The bump always starts from main, whatever ref a manual run names.
+          ref: main
           persist-credentials: false
 
       - name: Compare the pin with the latest stable release
@@ -76,6 +78,22 @@ jobs:
           PY
           cat "$GITHUB_OUTPUT"
 
+      - name: Close a bump PR that main has overtaken
+        # With no newer stable release, an open bump PR targets at most the
+        # stable version, and main already pins that or later (a hand bump).
+        if: steps.compare.outputs.newer == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.TOOLCHAIN_BUMP_TOKEN }}
+          CURRENT: ${{ steps.compare.outputs.current }}
+        run: |
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head chore/toolchain-bump \
+            --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          if [ -n "$open" ]; then
+            gh pr close "$open" --repo "$GITHUB_REPOSITORY" \
+              --comment "main already pins Rust ${CURRENT}, at or past this PR's target."
+          fi
+
       - name: Move every pin site
         if: steps.compare.outputs.newer == 'true'
         env:
@@ -97,26 +115,31 @@ jobs:
           title="chore(toolchain): bump rust from ${CURRENT} to ${STABLE}"
           body="Moves every Rust toolchain pin site from ${CURRENT} to ${STABLE}, the version in the stable channel manifest (https://static.rust-lang.org/dist/channel-rust-stable.toml). \`.github/scripts/check_toolchain_pin.py --set ${STABLE}\` wrote the change and its check passed. Release notes: https://github.com/rust-lang/rust/releases/tag/${STABLE}
 
-          Opened by \`.github/workflows/toolchain-bump.yml\`. Close this PR unmerged to decline ${STABLE}; the workflow then waits for the next stable release."
+          Opened by \`.github/workflows/toolchain-bump.yml\`. Close this PR unmerged to decline ${STABLE}; the workflow then waits for the next stable release. Keep the title as it is: the workflow reads the target version from it."
           # A bump PR to this version that a maintainer closed unmerged is a
           # decline, so it stays closed. The match is on the target version
           # only, so a later hand bump of main does not bring it back. Each
           # `gh` call runs as a plain assignment, so a failed call fails the
           # step. STABLE is X.Y.Z (the compare step checks it), so it is safe
-          # inside the jq filter.
+          # inside the jq filter. `--head` matches a fork's branch of the same
+          # name too, so both queries drop cross-repository PRs.
           closed=$(gh pr list --repo "$GITHUB_REPOSITORY" --state closed --head "$branch" \
-            --limit 100 --json title,mergedAt \
-            --jq "[.[] | select(.mergedAt == null and (.title | endswith(\" to ${STABLE}\")))] | length")
+            --limit 100 --json title,mergedAt,isCrossRepository \
+            --jq "[.[] | select((.isCrossRepository | not) and .mergedAt == null and (.title | endswith(\" to ${STABLE}\")))] | length")
           if [ "$closed" != "0" ]; then
             echo "a bump PR to ${STABLE} was closed unmerged; not reopening it"
             exit 0
           fi
           open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" \
-            --json number,title --jq '.[0] // empty | "\(.number) \(.title)"')
-          open_number=${open%% *}
-          if [ -n "$open" ] && [ "${open%" to ${STABLE}"}" != "$open" ]; then
-            echo "the open bump PR #${open_number} already targets ${STABLE}; its branch is left as it is"
-            exit 0
+            --json number,title,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0] // empty | "\(.number) \(.title)"')
+          open_number=""
+          if [ -n "$open" ]; then
+            open_number=${open%% *}
+            if [[ "$open" == *" to ${STABLE}" ]]; then
+              echo "the open bump PR #${open_number} already targets ${STABLE}; its branch is left as it is"
+              exit 0
+            fi
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898828+github-actions[bot]@users.noreply.github.com"
@@ -124,7 +147,7 @@ jobs:
           git commit -am "$title"
           # The token goes in the push URL, never in .git/config.
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
-          if [ -n "$open" ]; then
+          if [ -n "$open_number" ]; then
             gh pr edit "$open_number" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
           else
             gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body"
