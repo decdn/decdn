@@ -235,7 +235,11 @@ impl<G: GrantCheck> Credentials for Keyring<G> {
                 None
             }
             // A chain that cannot be read says nothing about the capability.
-            Ok(()) | Err(_) => Some(credential),
+            Err(e) => {
+                tracing::warn!(error = %e, "the stored capability could not be checked");
+                Some(credential)
+            }
+            Ok(()) => Some(credential),
         }
     }
 

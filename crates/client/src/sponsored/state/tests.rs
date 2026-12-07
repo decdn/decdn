@@ -254,3 +254,11 @@ fn a_pull_that_succeeds_ends_at_its_total() {
         }
     );
 }
+
+/// An application divides by the total it is given.
+#[test]
+fn an_empty_bundle_has_no_total_to_divide_by() {
+    let state = started();
+    state.plan(0);
+    assert_eq!(state.progress().total, None);
+}

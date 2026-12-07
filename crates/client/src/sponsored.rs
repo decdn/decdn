@@ -318,10 +318,11 @@ pub enum Phase {
 pub struct Progress {
     /// What the pull is doing.
     pub phase: Phase,
-    /// The verified bytes of its files.
+    /// The verified bytes of its files. Those already in place count once the
+    /// pull succeeds.
     pub received: u64,
-    /// The bytes to download for all its files, once known. Those of a blob
-    /// that lands at several paths count once.
+    /// The bytes of all its files, those already in place included, once
+    /// known. A blob that lands at several paths counts once.
     pub total: Option<u64>,
     /// The files it has downloaded. Those already in place count once the
     /// pull succeeds, and only then is every file in place.

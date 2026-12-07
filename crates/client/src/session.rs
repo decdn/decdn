@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use alloy::primitives::{Address, U256};
+use anyhow::Context as _;
 use decdn_incentive::Deployment;
 use iroh::PublicKey;
 
@@ -135,6 +136,14 @@ impl ChainConfig {
             crate::provider::served_chain_id(url)
                 .await
                 .map(|chain_id| (*url, chain_id))
+                // Never the URL, which can carry an API key.
+                .with_context(|| {
+                    if *url == self.governance.rpc_url {
+                        "governance chain RPC"
+                    } else {
+                        "payment pool RPC"
+                    }
+                })
         }))
         .await?;
         let served_by = |url: &str| {

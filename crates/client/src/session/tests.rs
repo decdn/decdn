@@ -59,6 +59,23 @@ async fn verify_names_a_governance_rpc_on_another_chain() {
     assert!(err.contains("serves chain 1"), "{err}");
 }
 
+/// A config names two RPCs, and the error says which one is down without
+/// echoing its URL.
+#[tokio::test]
+async fn verify_names_the_rpc_that_is_down() {
+    let stub = GasStub::spawn(21_000).await.unwrap();
+    let down = "http://127.0.0.1:1";
+    let error = async |governance: &str, pool: &str| {
+        let err = config(governance, pool, 1).verify().await.unwrap_err();
+        format!("{err:#}")
+    };
+    let governance = error(down, stub.url()).await;
+    assert!(governance.starts_with("governance chain"), "{governance}");
+    let pool = error(stub.url(), down).await;
+    assert!(pool.starts_with("payment pool"), "{pool}");
+    assert!(!pool.contains(down), "{pool}");
+}
+
 /// A passed check holds for every clone: a clone verifies with its RPC gone.
 #[tokio::test]
 async fn a_passed_check_holds_for_every_clone() {
