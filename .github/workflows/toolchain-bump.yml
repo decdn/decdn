@@ -1,6 +1,6 @@
 name: Toolchain bump
 
-# Opens one PR per new stable Rust release, with every pin site moved by
+# Opens a PR for each new stable Rust release, with every pin site moved by
 # `check_toolchain_pin.py --set` (the one writer of the pin) and checked by
 # the same script before the commit. Dependabot cannot do this: it does not
 # read the `toolchain:` input of a dtolnay/rust-toolchain step.
@@ -87,19 +87,34 @@ jobs:
           CURRENT: ${{ steps.compare.outputs.current }}
           STABLE: ${{ steps.compare.outputs.stable }}
         run: |
-          branch="chore/toolchain-bump-${STABLE}"
+          # One fixed branch holds at most one bump PR: a newer stable release
+          # replaces the open PR's commit and title, and an open PR that has
+          # fallen behind main is rebuilt from main.
+          branch="chore/toolchain-bump"
           title="chore(toolchain): bump rust from ${CURRENT} to ${STABLE}"
-          if [ -n "$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[].number')" ]; then
-            echo "an open PR already carries ${branch}; nothing to do"
+          body="Moves every Rust toolchain pin site from ${CURRENT} to ${STABLE}, the version in the stable channel manifest (https://static.rust-lang.org/dist/channel-rust-stable.toml). \`.github/scripts/check_toolchain_pin.py --set ${STABLE}\` wrote the change and its check passed. Release notes: https://github.com/rust-lang/rust/releases/tag/${STABLE}
+
+          Opened by \`.github/workflows/toolchain-bump.yml\`. Close this PR unmerged to decline ${STABLE}; the workflow then waits for the next stable release."
+          # A bump PR for this version that a maintainer closed unmerged is a
+          # decline, so it stays closed. Each `gh` call runs on its own line, so
+          # a failed call fails the step.
+          closed=$(gh pr list --repo "$GITHUB_REPOSITORY" --state closed --head "$branch" \
+            --search "\"${title}\" in:title" --json title,mergedAt \
+            --jq "[.[] | select(.mergedAt == null and .title == \"${title}\")] | length")
+          if [ "$closed" != "0" ]; then
+            echo "a bump PR to ${STABLE} was closed unmerged; not reopening it"
             exit 0
           fi
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" \
+            --json number --jq '.[0].number // ""')
           git config user.name "github-actions[bot]"
           git config user.email "41898828+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git commit -am "$title"
           # The token goes in the push URL, never in .git/config.
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
-          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" \
-            --body "Moves every Rust toolchain pin site from ${CURRENT} to ${STABLE}, the version in the stable channel manifest (https://static.rust-lang.org/dist/channel-rust-stable.toml). \`.github/scripts/check_toolchain_pin.py --set ${STABLE}\` wrote the change and its check passed. Release notes: https://github.com/rust-lang/rust/releases/tag/${STABLE}
-
-          Opened by \`.github/workflows/toolchain-bump.yml\`."
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body"
+          fi

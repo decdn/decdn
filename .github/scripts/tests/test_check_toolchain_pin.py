@@ -221,7 +221,7 @@ def test_missing_channel_is_a_failure(tmp_path):
 
 def test_set_round_trips_through_the_check(tmp_path):
     repo = build_repo(tmp_path)
-    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
     assert ctp.check(repo) == []
     sites, _ = ctp.collect_sites(repo)
     assert {v for _, v in sites} == {"1.96.0"}, sites
@@ -236,7 +236,7 @@ def test_set_rewrites_the_with_toolchain_input_not_the_ref(tmp_path):
         + f"      - uses: dtolnay/rust-toolchain@{sha} # master\n"
         + "        with:\n          toolchain: 1.95.0\n          components: clippy\n"
     )
-    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
     text = ci.read_text()
     assert f"dtolnay/rust-toolchain@{sha} # master\n" in text
     assert "          toolchain: 1.96.0\n" in text
@@ -251,7 +251,7 @@ def test_set_rewrites_a_quoted_with_toolchain_input(tmp_path):
         + "      - uses: dtolnay/rust-toolchain@master\n"
         + '        with:\n          toolchain: "1.95.0"\n'
     )
-    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
     assert '          toolchain: "1.96.0"\n' in ci.read_text()
     assert ctp.check(repo) == []
 
@@ -261,7 +261,7 @@ def test_set_rewrites_a_bare_version_ref(tmp_path):
     action = repo / ".github/actions/rust-setup/action.yml"
     action.parent.mkdir(parents=True)
     action.write_text('runs:\n  steps:\n    - uses: "dtolnay/rust-toolchain@1.95.0"\n')
-    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
     assert "      - uses: dtolnay/rust-toolchain@1.96.0\n" in (
         repo / ".github/workflows/ci.yml"
     ).read_text()
@@ -273,7 +273,8 @@ def test_set_refuses_a_version_that_is_not_x_y_z(tmp_path):
     repo = build_repo(tmp_path)
     before = {p: p.read_text() for p in repo.rglob("*") if p.is_file()}
     for bad in ("1.96", "stable", "1.96.0-beta.1", "v1.96.0", "1.96.0\n"):
-        errors = ctp.set_pin(repo, bad)
+        errors, warnings = ctp.set_pin(repo, bad)
+        assert warnings == []
         assert len(errors) == 1 and "X.Y.Z" in errors[0], (bad, errors)
     assert {p: p.read_text() for p in repo.rglob("*") if p.is_file()} == before
 
@@ -294,7 +295,7 @@ def test_set_leaves_unrelated_lines_alone(tmp_path):
         + "        with:\n          toolchain: 1.95.0\n"
         + "      - run: echo 1.95.0\n"
     )
-    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
     assert (repo / "Cargo.toml").read_text() == (
         "[workspace]\nmembers = []\n\n"
         '[workspace.package]\nversion = "1.95.0"\nrust-version = "1.96.0"\n\n'
@@ -312,13 +313,13 @@ def test_set_leaves_an_expression_for_the_check_to_name(tmp_path):
     repo = build_repo(tmp_path, refs={"ci.yml": ["1.95.0"]})
     ci = repo / ".github/workflows/ci.yml"
     ci.write_text(ci.read_text() + "        with:\n          toolchain: ${{ matrix.rust }}\n")
-    assert ctp.set_pin(repo, "1.96.0") == []
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
     assert "toolchain: ${{ matrix.rust }}" in ci.read_text()
     errors = ctp.check(repo)
     assert len(errors) == 1 and "${{" in errors[0], errors
 
 
-def test_set_updates_exact_old_pin_mentions_in_contributing(tmp_path):
+def test_set_updates_exact_old_pin_mentions_in_every_prose_file(tmp_path):
     repo = build_repo(tmp_path)
     (repo / "CONTRIBUTING.md").write_text(
         "pins Rust `1.95.0` with rustfmt\n"
@@ -327,7 +328,9 @@ def test_set_updates_exact_old_pin_mentions_in_contributing(tmp_path):
         "MSRV (→ 1.95.0) is the floor.\n"
         "unrelated: 1.95.01, 21.95.0, 1.95.0.1, v1.95\n"
     )
-    assert ctp.set_pin(repo, "1.96.0") == []
+    (repo / "CLAUDE.md").write_text("**Language:** Rust (edition 2024, MSRV 1.95.0).\n")
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
+    assert (repo / "CLAUDE.md").read_text() == "**Language:** Rust (edition 2024, MSRV 1.96.0).\n"
     assert (repo / "CONTRIBUTING.md").read_text() == (
         "pins Rust `1.96.0` with rustfmt\n"
         "rustc --version            # 1.96.0\n"
@@ -348,3 +351,54 @@ def test_set_main_writes_then_exits_through_the_check(tmp_path, monkeypatch, cap
     assert "toolchain pin OK (1.96.0 at 5 sites)" in capsys.readouterr().out
     assert ctp.main(["--set", "nope"]) == 1
     assert "X.Y.Z" in capsys.readouterr().err
+
+
+def test_set_leaves_a_sha_or_branch_ref_with_no_input_alone(tmp_path):
+    """A ref that is not X.Y.Z names the action's code; rewriting it would unpin it."""
+    repo = build_repo(tmp_path, refs={"ci.yml": ["1.95.0"]})
+    ci = repo / ".github/workflows/ci.yml"
+    sha = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+    sha_line = f"      - uses: dtolnay/rust-toolchain@{sha} # master\n"
+    master_line = "      - uses: dtolnay/rust-toolchain@master\n"
+    ci.write_text(ci.read_text() + sha_line + master_line)
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
+    text = ci.read_text()
+    assert sha_line in text and master_line in text
+    errors = ctp.check(repo)
+    assert any("ci.yml:5" in e and sha in e for e in errors), errors
+    assert any("ci.yml:6" in e and "master" in e for e in errors), errors
+
+
+def test_set_leaves_a_floating_toolchain_input_for_the_check_to_name(tmp_path):
+    repo = build_repo(tmp_path, refs={"ci.yml": ["1.95.0"]})
+    ci = repo / ".github/workflows/ci.yml"
+    ci.write_text(ci.read_text() + "        with:\n          toolchain: stable\n")
+    assert ctp.set_pin(repo, "1.96.0") == ([], [])
+    assert "          toolchain: stable\n" in ci.read_text()
+    errors = ctp.check(repo)
+    assert any("ci.yml:4" in e and "stable" in e for e in errors), errors
+
+
+def test_set_with_a_floating_old_channel_leaves_prose_alone_and_warns(tmp_path):
+    repo = build_repo(tmp_path, channel="stable")
+    prose = "use the stable toolchain; CI pins 1.95.0\n"
+    (repo / "CONTRIBUTING.md").write_text(prose)
+    errors, warnings = ctp.set_pin(repo, "1.96.0")
+    assert errors == []
+    assert len(warnings) == 1 and "'stable'" in warnings[0], warnings
+    assert (repo / "CONTRIBUTING.md").read_text() == prose
+    assert ctp.check(repo) == []
+
+
+def test_main_with_no_arguments_only_checks(tmp_path, monkeypatch, capsys):
+    """CI and the pre-commit hook run with no arguments: a drifted repo stays drifted."""
+    repo = build_repo(tmp_path, rust_version="1.94.0")
+    before = {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+    monkeypatch.setattr(
+        ctp.subprocess,
+        "run",
+        lambda *a, **k: ctp.subprocess.CompletedProcess(a, 0, stdout=f"{repo}\n"),
+    )
+    assert ctp.main([]) == 1
+    assert "Cargo.toml" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()} == before

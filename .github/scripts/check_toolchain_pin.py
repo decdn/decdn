@@ -33,8 +33,9 @@ which no workflow here sets. The release images copy prebuilt binaries, so
 the Dockerfile names no `rust:` tag.
 
 `--set X.Y.Z` is the one writer of the pin: it moves every site the reader
-enumerates, plus the prose mentions of the old version in CONTRIBUTING.md,
-and then runs the same check, so the writer and the guard cannot disagree.
+enumerates, plus the exact prose mentions of the old version in PROSE_FILES,
+and then runs the same check, so the writer and the guard cannot disagree on
+a pin site. The guard does not read the prose files.
 `.github/workflows/toolchain-bump.yml` runs it for each new stable release.
 
 Run: .github/scripts/check-toolchain-pin.sh [--set X.Y.Z]
@@ -196,13 +197,17 @@ def check(repo_root: Path) -> list[str]:
     return errors
 
 
+# Docs that name the pinned version in prose. `--set` rewrites each exact
+# mention of the old version in them.
+PROSE_FILES = ("CONTRIBUTING.md", "CLAUDE.md")
 TOML_HEADER = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
 
 
 def set_toml_key(path: Path, section: str, key: str, new: str) -> None:
     """Rewrite the quoted value of `key` under `[section]`, if it is there.
 
-    A missing key is left missing: the check that follows names it.
+    A key this line reader cannot find (missing, an inline table, a dotted key)
+    is left as it is: the check that follows names it.
     """
     value = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)([\"'])[^\"']*\2")
     lines = path.read_text().splitlines(keepends=True)
@@ -217,19 +222,21 @@ def set_toml_key(path: Path, section: str, key: str, new: str) -> None:
             return
 
 
-def set_pin(repo_root: Path, new: str) -> list[str]:
-    """Write `new` to every site `collect_sites` reads, and to CONTRIBUTING.md.
+def set_pin(repo_root: Path, new: str) -> tuple[list[str], list[str]]:
+    """Write `new` to every site `collect_sites` reads, and to PROSE_FILES.
 
-    The writer walks the same files and steps as the reader. A step's
-    `with: toolchain:` input is rewritten when it has one, and its `@ref`
-    otherwise. Three values are left as they are, and the check that runs
-    next names each: an expression, which this writer cannot resolve; a ref
-    that is not `X.Y.Z`, which names the action's code (a SHA or a branch),
-    not a version; and a missing TOML key. In CONTRIBUTING.md each exact
-    occurrence of the old channel becomes `new`.
+    Returns (errors, warnings); on an error nothing is written. The writer
+    walks the same files and steps as the reader. A step's `with: toolchain:`
+    input is rewritten when it has one, and its `@ref` otherwise. A value that
+    is not `X.Y.Z` is left as it is, and the check that runs next names it: an
+    expression, which this writer cannot resolve; a ref that names the
+    action's code (a SHA or a branch); a floating input such as `stable`. So
+    is a TOML key that `set_toml_key` cannot find. In PROSE_FILES each exact
+    occurrence of the old channel becomes `new`; when the old channel is not
+    `X.Y.Z` there is nothing exact to find, and a warning says so.
     """
     if not SEMVER.fullmatch(new):
-        return [f"--set {new!r} is not an exact X.Y.Z version"]
+        return [f"--set {new!r} is not an exact X.Y.Z version"], []
 
     toolchain_file = repo_root / "rust-toolchain.toml"
     old = tomllib.loads(toolchain_file.read_text()).get("toolchain", {}).get("channel")
@@ -240,28 +247,33 @@ def set_pin(repo_root: Path, new: str) -> list[str]:
         raw = path.read_text().splitlines(keepends=True)
         lines = [COMMENT.sub("", r.rstrip("\r\n")) for r in raw]
         for uses_line, input_line, version in action_steps(lines):
-            if "${{" in version:
+            if not SEMVER.fullmatch(version):
                 continue
             if input_line is not None:
                 target, pattern = input_line, r"(\btoolchain:\s*['\"]?)" + re.escape(version)
-            elif SEMVER.fullmatch(version):
-                target, pattern = uses_line, r"(dtolnay/rust-toolchain@)" + re.escape(version)
             else:
-                continue
+                target, pattern = uses_line, r"(dtolnay/rust-toolchain@)" + re.escape(version)
             raw[target] = re.sub(pattern, lambda m: m.group(1) + new, raw[target], count=1)
         text = "".join(raw)
         if text != path.read_text():
             path.write_text(text)
 
-    contributing = repo_root / "CONTRIBUTING.md"
-    if isinstance(old, str) and SEMVER.fullmatch(old) and old != new and contributing.exists():
-        # Bounded so that `1.99.1` does not match inside `1.99.10` or `21.99.1`.
-        exact = re.compile(rf"(?<![\w.]){re.escape(old)}(?!\w|\.\d)")
-        text = contributing.read_text()
+    if not (isinstance(old, str) and SEMVER.fullmatch(old)):
+        return [], [
+            f"rust-toolchain.toml channel {old!r} is not X.Y.Z, so no prose mention of it "
+            f"was updated in {', '.join(PROSE_FILES)}"
+        ]
+    # Bounded so that `1.99.1` does not match inside `1.99.10` or `21.99.1`.
+    exact = re.compile(rf"(?<![\w.]){re.escape(old)}(?!\w|\.\d)")
+    for name in PROSE_FILES:
+        path = repo_root / name
+        if not path.exists():
+            continue
+        text = path.read_text()
         updated = exact.sub(new, text)
         if updated != text:
-            contributing.write_text(updated)
-    return []
+            path.write_text(updated)
+    return [], []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -272,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         "--set",
         metavar="X.Y.Z",
         dest="new_version",
-        help="write X.Y.Z to every pin site (and CONTRIBUTING.md), then run the check",
+        help="write X.Y.Z to every pin site (and PROSE_FILES), then run the check",
     )
     args = parser.parse_args(argv)
     repo_root = Path(
@@ -284,7 +296,9 @@ def main(argv: list[str] | None = None) -> int:
         ).stdout.strip()
     )
     if args.new_version is not None:
-        errors = set_pin(repo_root, args.new_version)
+        errors, warnings = set_pin(repo_root, args.new_version)
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
         if errors:
             for e in errors:
                 print(f"error: {e}", file=sys.stderr)

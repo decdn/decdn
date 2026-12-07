@@ -438,7 +438,7 @@ Notes and common snags:
 
 `rust-toolchain.toml` pins an exact stable release (currently `1.99.1`); CI uses the same pin via the `toolchain: 1.99.1` input of every `dtolnay/rust-toolchain` step (the action itself is pinned by commit SHA) so pre-commit's `cargo clippy` runs the identical lint *rules* as CI. Identical rules, not identical coverage: the hook runs one invocation over the default-feature workspace, while the `clippy` job runs four (see [Build and Test](#build-and-test)). Under a rustup-managed `cargo`, the pinned toolchain auto-installs and is selected on first `cargo` invocation; other setups need to install `1.99.1` manually.
 
-A toolchain bump touches three kinds of site: `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` and the workflows' `toolchain:` inputs. `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so they move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version. `.github/scripts/check-toolchain-pin.sh --set X.Y.Z` is the one writer: it moves every site, and each mention of the old version in this file, then runs the same check. The weekly `toolchain-bump` workflow runs it for each new stable release and opens the PR. That workflow pushes and opens the PR with the `TOOLCHAIN_BUMP_TOKEN` repository secret, because a PR opened with the default `GITHUB_TOKEN` starts no CI.
+A toolchain bump touches three kinds of site: `rust-toolchain.toml`, `Cargo.toml`'s `rust-version` and the workflows' `toolchain:` inputs. `.github/scripts/check-toolchain-pin.sh` (the `toolchain-pin` hook and the `packaging` CI job) refuses them to differ, so they move in the same PR. All carry the same `X.Y.Z`; a two-part `rust-version` is refused for that reason, and a `with: toolchain:` input on a `dtolnay/rust-toolchain` step counts as that step's version. `.github/scripts/check-toolchain-pin.sh --set X.Y.Z` is the one writer: it moves every site, and each exact mention of the old version in CONTRIBUTING.md and CLAUDE.md, then runs the same check. The weekly `toolchain-bump` workflow runs it for each new stable release and opens the PR. That workflow pushes and opens the PR with the `TOOLCHAIN_BUMP_TOKEN` repository secret, because a PR opened with the default `GITHUB_TOKEN` starts no CI.
 
 MSRV (`rust-version.workspace = true` → 1.99.1) is the lower bound the workspace must compile under. It equals the stable lint pin, so there is no separate MSRV job: every Rust job compiles on that toolchain (only release `verify`'s cargo-semver-checks step builds rustdoc JSON on `stable`), and the pin check keeps the two from drifting apart. If MSRV is ever lowered below the pinned toolchain, add a dedicated `cargo check` job on the older floor and relax the pin check to a floor comparison.
 
@@ -446,7 +446,7 @@ The workspace is on `resolver = "3"`, which reads that `rust-version`: it defaul
 
 ## Code Style
 
-**Language:** Rust (edition 2024, MSRV 1.99).
+**Language:** Rust (edition 2024, MSRV 1.99.1).
 
 `rustfmt.toml` sets `max_width = 100`.
 

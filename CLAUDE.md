@@ -41,7 +41,7 @@ Full Solidity workflow, CI gotchas, static analysis, coverage, and gas snapshots
 
 ## Architecture
 
-**Language:** Rust (edition 2024, MSRV 1.99). **Networking:** iroh (QUIC transport, NAT traversal, content-addressed blobs).
+**Language:** Rust (edition 2024, MSRV 1.99.1). **Networking:** iroh (QUIC transport, NAT traversal, content-addressed blobs).
 
 **Code style:** `rustfmt.toml` sets `max_width = 100`.
 
