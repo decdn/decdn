@@ -192,6 +192,11 @@ mod sol_types {
             /// Start a new run from the next epoch.
             function rejoin() external;
 
+            /// Settle each of `operators` through the current epoch, so a
+            /// lapse leaves the network capacity sum. Permissionless. An
+            /// operator with no run settles nothing.
+            function poke(address[] operators) external;
+
             /// Declare serving capacity; the paid capacity follows from the
             /// next epoch.
             function declareMbps(uint256 mbps) external;

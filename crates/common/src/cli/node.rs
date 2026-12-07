@@ -149,6 +149,13 @@ pub enum NodeCommand {
     /// the capacity is already declared. Pass `--dry-run` to print the plan
     /// without submitting.
     Declare(DeclareArgs),
+    /// Settle the named operators via `OperatorRegistry.poke` (ADR 042), so
+    /// a lapsed run leaves the network capacity sum that quorum reads. Sends
+    /// one transaction for the named operators whose run has lapsed but is
+    /// not yet settled, and nothing when there is none. Anyone may poke; the
+    /// signer pays the gas. Pass `--dry-run` to print the plan without
+    /// submitting.
+    Poke(PokeArgs),
     /// Leave the registry on-chain via `deregisterNode` (ADR 003 § Node
     /// Registry), the reverse of `decdn node register`. The node stops
     /// participating, and its deposit stays in the registry, withdrawable
@@ -882,6 +889,19 @@ pub struct DeclareArgs {
     /// lower live `minDeclaredMbps`.
     #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
+
+    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
+    #[command(flatten)]
+    pub chain: ChainArgs,
+}
+
+/// `decdn node poke ADDR...` — settle lapsed operators via
+/// `OperatorRegistry.poke` (ADR 042).
+#[derive(Args, Debug)]
+pub struct PokeArgs {
+    /// Operator addresses to settle. At least one.
+    #[arg(value_name = "ADDR", required = true)]
+    pub operators: Vec<String>,
 
     /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
     #[command(flatten)]

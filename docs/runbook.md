@@ -736,9 +736,10 @@ node still pay it. A lapsed operator leaves the network capacity total only
 after someone settles it. Nodes have no incentive to settle a lapsed peer, and
 no node-side keeper does it. The foundation, or anyone, settles lapsed
 operators in a batch. Any caller can run
-`cast send $OPERATOR_REGISTRY "poke(address[])" "[<operator>,<operator>]"` to
-do that (`poke(address)` settles one). Until then the operator stays in the
-total, which only raises quorum.
+`decdn node poke <operator> [<operator>...]` to do that. It checks each named
+operator and sends one `poke(address[])` for the lapsed ones that are not yet
+settled, and nothing when there is none (`--dry-run` prints the plan). Until
+then the operator stays in the total, which only raises quorum.
 
 **Remediate:**
 

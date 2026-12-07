@@ -226,6 +226,7 @@ pub async fn node_dispatch(
         cli::NodeCommand::Register(r) => crate::commands::register::run(r, global_config).await,
         cli::NodeCommand::Deposit(d) => crate::commands::deposit::run(d, global_config).await,
         cli::NodeCommand::Declare(d) => crate::commands::declare::run(d, global_config).await,
+        cli::NodeCommand::Poke(p) => crate::commands::poke::run(p, global_config).await,
         cli::NodeCommand::Deregister(d) => crate::commands::deregister::run(d, global_config).await,
         cli::NodeCommand::RotateKey(r) => crate::commands::rotate_key::run(r, global_config).await,
         cli::NodeCommand::UpdateMultiaddrs(u) => {
