@@ -18,6 +18,7 @@ members = [
     "crates/common",
     "crates/client",
     "crates/cli",
+    "crates/ffi",
     "crates/e2e",
 ]
 exclude = ["contracts"]
@@ -114,6 +115,9 @@ iroh-io = { version = "0.6", default-features = false }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+# The generated bindings check at load that they match the library's version,
+# so `decdn-ffi` builds its own `uniffi-bindgen` from this one.
+uniffi = "0.33"
 # Sharded concurrent map: the client handler's lane registry (#1731) so
 # independent lanes look up on different shards instead of one global mutex.
 dashmap = "6"

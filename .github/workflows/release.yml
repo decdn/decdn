@@ -169,7 +169,7 @@ jobs:
               '.packages[] | select(.version != $v) | "\(.name)=\(.version)"')
           if [ -n "$MISMATCHED" ]; then
             echo "::error::tag says $VERSION but these crates disagree: $MISMATCHED"
-            echo "Cut releases with \`cargo release\` so all sixteen stay in step."
+            echo "Cut releases with \`cargo release\` so they all stay in step."
             exit 1
           fi
           echo "All crates are at $VERSION."

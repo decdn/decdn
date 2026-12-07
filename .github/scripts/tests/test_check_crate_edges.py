@@ -1,7 +1,7 @@
 """Regression tests for the crate dependency-direction checker.
 
 Cargo enforces acyclicity and nothing more. The direction the crates depend on
-each other — three leaves, `cli`/`e2e` as sinks, a CLI that links no blob
+each other — three leaves, `cli`/`ffi`/`e2e` as sinks, a CLI that links no blob
 store — is a design decision only this check holds, and a bug here degrades to
 a quiet false pass. The tests hand it `cargo metadata`-shaped JSON and
 `cargo tree`-shaped text built by hand, so they need no toolchain.
@@ -60,6 +60,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-incentive",
         "decdn-protocol",
     ],
+    "decdn-ffi": ["decdn-client", "decdn-incentive"],
     "decdn-e2e": [
         "decdn-bao-range",
         "decdn-cache",
@@ -183,6 +184,7 @@ def test_leaf_gaining_an_external_looking_internal_edge_is_an_error():
     [
         ("decdn-node", "decdn-cli"),
         ("decdn-node", "decdn-e2e"),
+        ("decdn-node", "decdn-ffi"),
     ],
 )
 def test_nothing_may_depend_on_a_sink(dependant, sink):
@@ -234,6 +236,7 @@ def test_client_sdk_is_guarded_without_the_cli():
     """A third party links the SDK without the CLI, so its closure is walked on its own."""
     graph = {k: list(v) for k, v in GRAPH.items()}
     graph["decdn-cli"].remove("decdn-client")
+    graph["decdn-ffi"].remove("decdn-client")
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-client"] = ["aws-sdk-s3"]
     errors = [e for e in run(graph=graph, external_edges=ext) if " links " in e]
@@ -278,9 +281,10 @@ def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-incentive"] = ["origin-sdk"]
     errors = run(external_edges=ext, external=external)
-    assert len(errors) == 2, errors
+    assert len(errors) == 3, errors
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-cli" in errors[0], errors[0]
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-client" in errors[1], errors[1]
+    assert errors[2].startswith(f"decdn-ffi links {forbidden}"), errors[2]
 
 
 def test_aws_lc_reached_through_rustls_is_an_error():
@@ -289,8 +293,8 @@ def test_aws_lc_reached_through_rustls_is_an_error():
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-common"].append("rustls")
     errors = run(external_edges=ext, external=external)
-    # aws-lc-rs and aws-lc-sys, for each of the CLI and the SDK.
-    assert len(errors) == 4, errors
+    # aws-lc-rs and aws-lc-sys, for each of the CLI, the SDK and its bindings.
+    assert len(errors) == 6, errors
     assert "aws-lc-sys ← aws-lc-rs ← rustls ← decdn-common ← decdn-client" in "\n".join(errors)
 
 

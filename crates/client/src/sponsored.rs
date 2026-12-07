@@ -290,7 +290,6 @@ impl PullRequest {
 
 /// What a pull is doing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Phase {
     /// Waiting for the client's earlier pulls.
     #[default]

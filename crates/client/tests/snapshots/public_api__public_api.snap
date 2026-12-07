@@ -662,7 +662,7 @@ impl<S> core::fmt::Debug for decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub const decdn_client::source_set::ABSENT_AFTER_NOT_FOUND: u32
 pub mod decdn_client::sponsored
-#[non_exhaustive] pub enum decdn_client::sponsored::Phase
+pub enum decdn_client::sponsored::Phase
 pub decdn_client::sponsored::Phase::AwaitingToken
 pub decdn_client::sponsored::Phase::Done
 pub decdn_client::sponsored::Phase::Downloading

@@ -437,6 +437,7 @@ crates/
   client/       — `cdn/client/v1` paid-pull requester and buyer-side pool open, shared by node and cli
   incentive/    — payment pools, operator deposits, vouchers (alloy for Ethereum)
   reputation/   — local per-peer reputation scoring (ADR 008)
+  ffi/          — UniFFI bindings (Kotlin, Swift, Python) for the client's sponsored downloads
   e2e/          — test-only Rust↔contract fixtures (anvil + the production deploy script)
 contracts/      — Solidity contracts + Foundry (excluded from the Cargo workspace)
 ```
