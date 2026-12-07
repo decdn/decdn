@@ -251,7 +251,13 @@ Origin-backed nodes hold the canonical bytes and are pulled only on cache miss; 
 
 ## Sealed Content
 
-A publisher can seal content before it publishes it. A sealed blob is an ordinary blob. Its hash is the BLAKE3 hash of the ciphertext. Nodes cache, serve, and verify it like any other blob, and clients pay for it in the same way ([ADR 005](005-protocol.md#adr-005-wire-protocol)). The network does not enforce access control. Access control belongs to the holder of the keys: the publisher, or the publisher's key service. A key service hands an epoch key only to a participant it entitles. The `decdn-seal` crate defines the format: a master key derives one key for each epoch of each object. The content blacklist applies to public content, which operators and vetters can see. Operators host sealed bytes that they cannot read. Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has rotating epochs and a key server. Revocation is forward-only. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the revocation window, and the publisher does not re-encrypt old content. Operators still see the hash, the size, the request timing, and who asks.
+A publisher can seal content before it publishes it. A sealed blob is an ordinary blob. Its hash is the BLAKE3 hash of the ciphertext. Nodes cache, serve, and verify it like any other blob, and clients pay for it in the same way ([ADR 005](005-protocol.md#adr-005-wire-protocol)).
+
+The network does not enforce access control. Access control belongs to the holder of the keys: the publisher, or the publisher's key service. The `decdn-seal` crate defines the format. A master key derives one key for each epoch of each object. A key service hands an epoch key only to a participant it entitles. The content blacklist applies to public content, which operators and vetters can see. Operators host sealed bytes that they cannot read. Operators still see the hash, the size, the request timing, and who asks.
+
+Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has rotating epochs and a key server. Revocation is forward-only. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the revocation window. The publisher does not re-encrypt old content.
+
+The `decdn` CLI has four commands for sealed content. `decdn seal key-gen` makes a master key. `decdn seal` encrypts a file into a sealed blob. `decdn seal derive` gives the epoch key of one epoch of one object. `decdn get --unseal` fetches a sealed blob and writes its plaintext.
 
 ## Observability
 
@@ -259,7 +265,7 @@ The daemon serves an OpenMetrics `/metrics` endpoint (loopback, default `:9090`)
 
 ## Non-Goals
 
-- **DRM / content protection** — blobs are served public-by-default; confidentiality is an app-layer concern.
+- **DRM / content protection** — blobs are served public-by-default; confidentiality is an app-layer concern. A publisher seals content with keys it holds; see [Sealed Content](#sealed-content).
 - **Transcoding / adaptive formats** — content-addressed bytes are delivered verbatim; transforming them would break the hash.
 - **Search, discovery, recommendation** — an external/additive layer, not the core protocol.
 - **Mobile or web clients** — the reference client is a native binary; other surfaces are downstream.
