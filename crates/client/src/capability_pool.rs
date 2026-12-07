@@ -1,5 +1,5 @@
-//! Which configured `PaymentPool` contract a capability spends from (ADR 012
-//! § Delegated capabilities). A capability's EIP-712 domain binds one
+//! Which configured `PaymentPool` contract a capability spends from (ADR 003
+//! § Capability delegation). A capability's EIP-712 domain binds one
 //! contract, its payment chain id and address, so its signature recovers to
 //! the pool's owner or one of its issuers under that contract's domain only.
 //! The gateway's capability registration, `decdn get --capability` and a

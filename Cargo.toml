@@ -50,7 +50,7 @@ categories = ["network-programming", "web-programming"]
 # inheritance would break packaging (cargo copies a workspace-root readme into
 # the .crate quite happily) but because these are public crates.io landing
 # pages and each one needs to describe its own crate. Inheriting would put the
-# same text on all sixteen. check_workspace_manifests.py requires both per
+# same text on all of them. check_workspace_manifests.py requires both per
 # publishable crate.
 
 [workspace.dependencies]

@@ -75,13 +75,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets
         env:
           CARGO_BUILD_WARNINGS: deny
-      # `--workspace` unifies features, so `decdn-cli` turns on
-      # `decdn-incentive/redb` for everyone and the two configurations the
-      # feature split exists to create are never actually compiled: the node's
-      # (`buyer-store-core` without `redb`, #1246) and the contracts/voucher
-      # consumer's (neither, so redb isn't linked). Both are real — a plain
-      # `cargo build -p decdn-node`, or any downstream taking `decdn-incentive`
-      # alone — and both break silently under unification. Check them directly.
+      # `--workspace` unifies features, so `decdn-client` turns on
+      # `decdn-incentive/redb` for everyone and two configurations are never
+      # compiled: the shared table alone (`buyer-store-core` without `redb`,
+      # #1246) and neither (so redb isn't linked). A downstream that takes
+      # `decdn-incentive` alone can build either, and both break silently under
+      # unification. Check them directly.
       - run: cargo clippy -p decdn-incentive --no-default-features
         env:
           CARGO_BUILD_WARNINGS: deny

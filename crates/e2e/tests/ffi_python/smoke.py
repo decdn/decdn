@@ -15,7 +15,7 @@ import decdn_ffi as decdn
 SETTINGS = json.loads(sys.argv[1])
 SCRATCH = Path(SETTINGS["scratch"])
 SMALL, LARGE = SETTINGS["blobs"]["small"], SETTINGS["blobs"]["large"]
-BUNDLE = SETTINGS["bundle"]
+UNREAD, BUNDLE = SETTINGS["blobs"]["unread"], SETTINGS["bundle"]
 
 # The node charges 10 micro-USDC a MiB, so a short token runs out a few MiB
 # into the large blob, and an ample one does not.
@@ -136,7 +136,10 @@ async def a_pull_cancelled_while_it_waits_for_a_token_resumes():
     await raises(decdn.ClientError.Cancelled, pull.wait())
     assert not (out / "large.bin").exists()
 
+    # The spent capability is met again as a bundle's list of files is fetched.
     backend.answer = True
+    bundle = await client.pull(BUNDLE["uri"], str(out / "bundle")).wait()
+    assert bundle.files == 2, bundle
     summary = await client.pull(LARGE["uri"], str(out), "large.bin").wait()
     check_file(out / "large.bin", LARGE)
     assert summary.resumed_bytes > 0, summary
@@ -150,9 +153,11 @@ async def a_pull_cancelled_while_it_downloads_resumes():
     out = SCRATCH / "cancel" / "out"
     client = await open_client("cancel", Backend())
     pull = client.pull(LARGE["uri"], str(out), "large.bin")
-    while (progress := pull.progress()).phase != decdn.Phase.DOWNLOADING or not progress.received:
+    # The first bytes of a download are in memory, and a cancel loses them.
+    while (progress := pull.progress()).received < 1 << 20:
         assert progress.phase != decdn.Phase.DONE, progress
         await asyncio.sleep(0.001)
+    assert progress.phase == decdn.Phase.DOWNLOADING, progress
     pull.cancel()
     await raises(decdn.ClientError.Cancelled, pull.wait())
     assert not (out / "large.bin").exists()
@@ -177,6 +182,30 @@ async def a_bundle_downloads_whole_or_one_file_of_it():
     summary = await client.pull(entry, str(out / "one"), "one.bin").wait()
     assert summary.files == 1, summary
     check_file(out / "one" / "one.bin", SMALL)
+    await client.shutdown()
+
+
+async def a_pull_carries_the_namespace_of_its_uri():
+    out = SCRATCH / "namespace" / "out"
+    client = await open_client("namespace", Backend())
+    # The node reads its origin for the namespaces it serves, and 7 is not
+    # one. The blob is nowhere else.
+    pull = client.pull(UNREAD["uri"] + "?ns=7", str(out), "unread.bin")
+    await asyncio.sleep(3)
+    assert pull.progress().received == 0, pull.progress()
+    pull.cancel()
+    await raises(decdn.ClientError, pull.wait())
+    await client.pull(UNREAD["uri"], str(out), "unread.bin").wait()
+    check_file(out / "unread.bin", UNREAD)
+    await client.shutdown()
+
+
+async def a_pull_of_what_is_there_downloads_nothing():
+    out = SCRATCH / "again" / "out"
+    client = await open_client("again", Backend())
+    await client.pull(SMALL["uri"], str(out), "small.bin").wait()
+    summary = await client.pull(SMALL["uri"], str(out), "small.bin").wait()
+    assert (summary.files, summary.downloaded_bytes) == (1, 0), summary
     await client.shutdown()
 
 
@@ -225,13 +254,19 @@ async def an_application_that_fails_to_get_a_token_hears_why():
 async def main():
     # The client asks for tokens from a thread of its own.
     decdn.uniffi_set_default_event_loop(asyncio.get_running_loop())
-    await a_capability_that_runs_out_is_replaced_mid_pull()
-    await a_pull_cancelled_while_it_waits_for_a_token_resumes()
-    await a_pull_cancelled_while_it_downloads_resumes()
-    await a_bundle_downloads_whole_or_one_file_of_it()
-    await an_application_that_fails_to_get_a_token_hears_why()
-    # Last: no pull is paid for after it.
-    await a_stored_capability_whose_pool_closes_is_asked_for_again()
+    for part in [
+        a_pull_cancelled_while_it_downloads_resumes,
+        a_capability_that_runs_out_is_replaced_mid_pull,
+        a_pull_cancelled_while_it_waits_for_a_token_resumes,
+        a_bundle_downloads_whole_or_one_file_of_it,
+        a_pull_of_what_is_there_downloads_nothing,
+        a_pull_carries_the_namespace_of_its_uri,
+        an_application_that_fails_to_get_a_token_hears_why,
+        # Last: no pull is paid for after it.
+        a_stored_capability_whose_pool_closes_is_asked_for_again,
+    ]:
+        print(part.__name__, flush=True)
+        await asyncio.wait_for(part(), 90)
 
 
 asyncio.run(main())

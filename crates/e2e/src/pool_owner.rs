@@ -2,6 +2,7 @@
 //! operator's controller does: [`PoolOwner::open`] opens a pool from a
 //! funded keystore, [`PoolOwner::assign`] issues a `dcap1:` capability from
 //! it, and [`register_capability`] registers one to a gateway's pending key.
+//! [`PoolOwner::sponsor`] starts a `decdn sponsor` that issues from it instead.
 //! A gateway holds no keystore and no pool of its own, so every journey that
 //! runs one funds it this way.
 
@@ -102,19 +103,21 @@ impl PoolOwner {
             .with_context(|| format!("the dcap1: token in `pool assign` output for {signer}"))
     }
 
-    /// A `decdn sponsor` that signs capabilities from this owner's pool.
+    /// A `decdn sponsor`, up, that signs capabilities from this owner's pool.
     ///
     /// # Errors
     ///
-    /// It cannot start.
-    pub fn sponsor(&self, chain: &ChainFixture) -> anyhow::Result<Sponsor> {
+    /// It cannot start, or never answers.
+    pub async fn sponsor(&self, chain: &ChainFixture) -> anyhow::Result<Sponsor> {
         let args = [
             vec!["--pool-id".to_owned(), format!("{:#x}", self.pool_id)],
             pool_flags(chain),
             owner_flags(&self.keystore, self.dir.path()),
         ]
         .concat();
-        Sponsor::start(self.dir.path(), KEYSTORE_PASSWORD, &args)
+        let sponsor = Sponsor::start(self.dir.path(), KEYSTORE_PASSWORD, &args)?;
+        sponsor.ready().await?;
+        Ok(sponsor)
     }
 
     /// The `PUT /_capability` body that registers a capability this owner

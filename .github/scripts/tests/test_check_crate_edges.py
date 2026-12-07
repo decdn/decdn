@@ -1,8 +1,8 @@
 """Regression tests for the crate dependency-direction checker.
 
 Cargo enforces acyclicity and nothing more. The direction the crates depend on
-each other — three leaves, `cli`/`ffi`/`e2e` as sinks, a CLI that links no blob
-store — is a design decision only this check holds, and a bug here degrades to
+each other — three leaves, `cli`/`ffi`/`e2e` as sinks, a CLI that links no AWS
+SDK — is a design decision only this check holds, and a bug here degrades to
 a quiet false pass. The tests hand it `cargo metadata`-shaped JSON and
 `cargo tree`-shaped text built by hand, so they need no toolchain.
 """

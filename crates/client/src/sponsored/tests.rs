@@ -2,10 +2,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloy::primitives::Address;
 use decdn_incentive::Deployment;
+use decdn_incentive::test_rpc::GasStub;
 
-use super::pull::{blob_manifest, check, select};
+use super::pull::{blob_manifest, check, conclude, select, staging_target};
 use super::*;
-use crate::bundle::{BundleManifest, ManifestEntry};
+use crate::bundle::{BundleEnd, BundleManifest, BundleOutcome, BundleReport, ManifestEntry};
 use crate::uri::UriTarget;
 
 const HASH: [u8; 32] = [0x11; 32];
@@ -32,19 +33,26 @@ impl TokenSource for App {
 struct Fixture {
     dir: tempfile::TempDir,
     app: Arc<App>,
+    /// Serves chain 1, and no contract read.
+    rpc: GasStub,
 }
 
 impl Fixture {
-    fn new(app: App) -> Self {
+    async fn new(app: App) -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
             app: Arc::new(app),
+            rpc: GasStub::spawn(21_000).await.unwrap(),
         }
     }
 
     async fn open(&self) -> Result<SponsoredClient, SponsoredError> {
-        // No test here reaches a chain.
-        let rpc_url = "http://127.0.0.1:1".to_owned();
+        self.open_on(1).await
+    }
+
+    /// A client configured for payment chain `chain_id`.
+    async fn open_on(&self, chain_id: u64) -> Result<SponsoredClient, SponsoredError> {
+        let rpc_url = self.rpc.url().to_owned();
         let config = SponsoredConfig::new(
             GovernanceChain {
                 rpc_url: rpc_url.clone(),
@@ -54,7 +62,7 @@ impl Fixture {
             PaymentPoolChain {
                 rpc_url,
                 deployment: Deployment {
-                    chain_id: 1,
+                    chain_id,
                     payment_pool: Address::repeat_byte(2),
                 },
             },
@@ -100,7 +108,7 @@ fn a_client_and_its_pulls_can_be_shared_between_threads() {
 /// The payment records take one writer.
 #[tokio::test]
 async fn a_data_dir_takes_one_client_at_a_time() {
-    let fx = Fixture::new(App::default());
+    let fx = Fixture::new(App::default()).await;
     let first = fx.open().await.unwrap();
     assert_eq!(fx.open().await.unwrap_err(), SponsoredError::Busy);
     soon(first.close()).await;
@@ -109,7 +117,7 @@ async fn a_data_dir_takes_one_client_at_a_time() {
 
 #[tokio::test]
 async fn a_pull_waits_for_the_token_and_a_cancel_ends_the_wait() {
-    let fx = Fixture::new(App::default());
+    let fx = Fixture::new(App::default()).await;
     let client = fx.open().await.unwrap();
     let pull = client.pull(fx.request());
     until(&pull, Phase::AwaitingToken).await;
@@ -122,7 +130,7 @@ async fn a_pull_waits_for_the_token_and_a_cancel_ends_the_wait() {
 
 #[tokio::test]
 async fn a_dropped_handle_cancels_its_pull() {
-    let fx = Fixture::new(App::default());
+    let fx = Fixture::new(App::default()).await;
     let client = fx.open().await.unwrap();
     let pull = client.pull(fx.request());
     let next = client.pull(fx.request());
@@ -134,7 +142,7 @@ async fn a_dropped_handle_cancels_its_pull() {
 
 #[tokio::test]
 async fn closing_a_client_ends_its_pulls() {
-    let fx = Fixture::new(App::default());
+    let fx = Fixture::new(App::default()).await;
     let client = fx.open().await.unwrap();
     let running = client.pull(fx.request());
     let queued = client.pull(fx.request());
@@ -148,7 +156,7 @@ async fn closing_a_client_ends_its_pulls() {
 
 #[tokio::test]
 async fn a_dropped_client_ends_its_pulls() {
-    let fx = Fixture::new(App::default());
+    let fx = Fixture::new(App::default()).await;
     let client = fx.open().await.unwrap();
     let pull = client.pull(fx.request());
     until(&pull, Phase::AwaitingToken).await;
@@ -161,7 +169,8 @@ async fn a_failed_token_source_ends_the_pull_and_not_the_client() {
     let fx = Fixture::new(App {
         fails: true,
         ..App::default()
-    });
+    })
+    .await;
     let client = fx.open().await.unwrap();
     for _ in 0..2 {
         let result = soon(client.pull(fx.request()).wait()).await;
@@ -172,7 +181,7 @@ async fn a_failed_token_source_ends_the_pull_and_not_the_client() {
 
 #[tokio::test]
 async fn a_pull_that_cannot_run_asks_for_no_token() {
-    let fx = Fixture::new(App::default());
+    let fx = Fixture::new(App::default()).await;
     let client = fx.open().await.unwrap();
     let request = PullRequest {
         file_name: Some("../up".to_owned()),
@@ -183,6 +192,17 @@ async fn a_pull_that_cannot_run_asks_for_no_token() {
         matches!(result, Err(SponsoredError::Other(_))),
         "{result:?}"
     );
+    assert_eq!(fx.asked(), 0);
+}
+
+/// Against the wrong chain every capability reads as refused, so a pull that
+/// asked would waste one at each try.
+#[tokio::test]
+async fn a_pull_on_the_wrong_chain_asks_for_no_token() {
+    let fx = Fixture::new(App::default()).await;
+    let client = fx.open_on(2).await.unwrap();
+    let err = soon(client.pull(fx.request()).wait()).await.unwrap_err();
+    assert!(err.to_string().contains("serves chain 1"), "{err}");
     assert_eq!(fx.asked(), 0);
 }
 
@@ -261,4 +281,111 @@ fn a_file_the_bundle_lacks_is_an_error() {
     let missing = UriTarget::BundleEntry("three.bin".to_owned());
     let err = select(bundle(), &request(missing, None)).unwrap_err();
     assert!(err.to_string().contains("three.bin"), "{err}");
+}
+
+/// A pull that lands deletes its staging directory, so one shared with
+/// another URI would take that URI's bytes with it.
+#[test]
+fn each_uri_stages_apart_and_a_repeat_stages_where_it_did() {
+    let target = |text: &str| staging_target(&format!("decdn:{text}").parse().unwrap());
+    let hash = "11".repeat(32);
+    let uris = ["", "/", "/a", "/b", "/a/b"].map(|path| target(&format!("{hash}{path}")));
+    let distinct: std::collections::HashSet<_> = uris.iter().collect();
+    assert_eq!(distinct.len(), uris.len(), "{uris:?}");
+    // The namespace says who serves the bytes, and not which they are.
+    assert_eq!(Some(&target(&format!("{hash}/a?ns=7"))), uris.get(2));
+}
+
+fn outcome(end: BundleEnd, report: BundleReport) -> BundleOutcome {
+    BundleOutcome {
+        report,
+        end,
+        replaced: Vec::new(),
+    }
+}
+
+fn funding() -> FundingNeeded {
+    FundingNeeded::NewCapability {
+        pool: alloy::primitives::B256::ZERO,
+        cause: crate::CapabilityCause::CapSpent,
+    }
+}
+
+/// A bundle whose files did not all land still ends `Complete`.
+#[test]
+fn a_pull_with_a_failed_file_fails() {
+    let failure = EntryFailure {
+        path: "a.bin".to_owned(),
+        error: "gone".to_owned(),
+    };
+    let report = BundleReport {
+        fetched: 1,
+        failed: 1,
+        failures: vec![failure.clone()],
+        ..BundleReport::default()
+    };
+    let end = conclude(
+        outcome(BundleEnd::Complete, report),
+        &mut Summary::default(),
+    );
+    assert_eq!(end, Err(SponsoredError::Entries(vec![failure])));
+}
+
+#[test]
+fn a_summary_counts_every_file_and_every_attempts_bytes() {
+    let mut summary = Summary::default();
+    let first = BundleReport {
+        fetched: 1,
+        downloaded: 10,
+        resumed_bytes: 1,
+        ..BundleReport::default()
+    };
+    let needed = funding();
+    let spent = BundleEnd::FundingNeeded {
+        needed,
+        error: needed.into(),
+    };
+    assert_eq!(
+        conclude(outcome(spent, first), &mut summary),
+        Err(SponsoredError::Funding(needed))
+    );
+    let last = BundleReport {
+        fetched: 1,
+        linked: 2,
+        skipped: 3,
+        reused: 4,
+        downloaded: 20,
+        resumed_bytes: 2,
+        ..BundleReport::default()
+    };
+    assert_eq!(
+        conclude(outcome(BundleEnd::Complete, last), &mut summary),
+        Ok(Summary {
+            files: 10,
+            downloaded_bytes: 30,
+            resumed_bytes: 3,
+        })
+    );
+}
+
+#[test]
+fn a_pull_that_stops_says_why() {
+    let end = |end| {
+        conclude(
+            outcome(end, BundleReport::default()),
+            &mut Summary::default(),
+        )
+    };
+    assert_eq!(end(BundleEnd::Interrupted), Err(SponsoredError::Cancelled));
+    let disk = BundleEnd::Stopped(anyhow::anyhow!("no space left"));
+    let err = end(disk).unwrap_err();
+    assert_eq!(err, SponsoredError::Other("no space left".to_owned()));
+}
+
+/// The manifest fetch reports it under context, and the pull asks for a new
+/// capability only if it is still seen.
+#[test]
+fn funding_is_seen_through_the_context_around_it() {
+    let err = anyhow::Error::new(funding()).context("fetch the manifest");
+    assert_eq!(failed(&err), SponsoredError::Funding(funding()));
 }

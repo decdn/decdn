@@ -1,5 +1,6 @@
 use decdn_client::bundle::EntryFailure;
 use decdn_client::{CapabilityCause, FundingNeeded};
+use decdn_incentive::test_rpc::GasStub;
 
 use super::*;
 
@@ -19,7 +20,7 @@ impl TokenSource for NoToken {
 fn config(dir: &tempfile::TempDir) -> ClientConfig {
     ClientConfig {
         data_dir: dir.path().join("client").display().to_string(),
-        // No test here reaches a chain.
+        // For a test that reaches no chain.
         governance_rpc_url: "http://127.0.0.1:1".to_owned(),
         governance_chain_id: 1,
         operator_registry: "0x1111111111111111111111111111111111111111".to_owned(),
@@ -27,6 +28,16 @@ fn config(dir: &tempfile::TempDir) -> ClientConfig {
         payment_chain_id: 2,
         payment_pool: "0x2222222222222222222222222222222222222222".to_owned(),
         relay_urls: vec!["https://relay.example".to_owned()],
+    }
+}
+
+/// [`config`] with both chains at `rpc`, which serves chain 1.
+fn config_at(rpc: &GasStub, dir: &tempfile::TempDir) -> ClientConfig {
+    ClientConfig {
+        governance_rpc_url: rpc.url().to_owned(),
+        payment_rpc_url: rpc.url().to_owned(),
+        payment_chain_id: 1,
+        ..config(dir)
     }
 }
 
@@ -88,11 +99,12 @@ fn a_malformed_setting_is_named() {
 #[tokio::test]
 async fn a_pull_asks_the_application_and_reports_what_it_said() {
     let dir = tempfile::tempdir().unwrap();
-    let client = SponsoredClient::open(config(&dir), Arc::new(NoToken))
+    let rpc = GasStub::spawn(21_000).await.unwrap();
+    let client = SponsoredClient::open(config_at(&rpc, &dir), Arc::new(NoToken))
         .await
         .unwrap();
     let out = dir.path().join("out").display().to_string();
-    let pull = client.pull(URI, out, None).unwrap();
+    let pull = Arc::clone(&client).pull(URI, out, None).unwrap();
     let err = pull.wait().await.unwrap_err();
     let ClientError::Token { reason } = err else {
         panic!("{err:?}")
@@ -106,6 +118,21 @@ async fn a_pull_asks_the_application_and_reports_what_it_said() {
     SponsoredClient::open(config(&dir), Arc::new(NoToken))
         .await
         .unwrap();
+}
+
+/// A garbage collector releases a client nothing names any more, also while
+/// the application awaits its pull.
+#[tokio::test]
+async fn a_pull_outlives_the_applications_reference_to_its_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let rpc = GasStub::spawn(21_000).await.unwrap();
+    let client = SponsoredClient::open(config_at(&rpc, &dir), Arc::new(NoToken))
+        .await
+        .unwrap();
+    let out = dir.path().join("out").display().to_string();
+    let pull = client.pull(URI, out, None).unwrap();
+    let err = pull.wait().await.unwrap_err();
+    assert!(matches!(err, ClientError::Token { .. }), "{err:?}");
 }
 
 #[tokio::test]

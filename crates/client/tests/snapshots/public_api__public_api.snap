@@ -678,7 +678,7 @@ pub decdn_client::sponsored::SponsoredError::Other(alloc::string::String)
 pub decdn_client::sponsored::SponsoredError::Token(alloc::string::String)
 #[non_exhaustive] pub struct decdn_client::sponsored::Progress
 pub decdn_client::sponsored::Progress::files_done: u64
-pub decdn_client::sponsored::Progress::files_total: u64
+pub decdn_client::sponsored::Progress::files_total: core::option::Option<u64>
 pub decdn_client::sponsored::Progress::phase: decdn_client::sponsored::Phase
 pub decdn_client::sponsored::Progress::received: u64
 pub decdn_client::sponsored::Progress::total: core::option::Option<u64>

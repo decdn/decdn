@@ -15,10 +15,11 @@ use super::asking::{Attempted, Credentials, run_attempts};
 use super::keyring::{Keyring, OnChain};
 use super::state::{Job, Observer, PullState, serve};
 use super::{
-    Phase, PullRequest, SponsoredConfig, SponsoredError, Summary, TokenSource, failed, other,
+    Phase, PullRequest, SponsoredConfig, SponsoredError, Summary, TokenSource, failed, in_time,
+    other,
 };
 use crate::bundle::{
-    BundleEnd, BundleManifest, BundlePuller, Funding, ManifestEntry, NodeSelection,
+    BundleEnd, BundleManifest, BundleOutcome, BundlePuller, Funding, ManifestEntry, NodeSelection,
     path_segment_problem, select_nodes,
 };
 use crate::credential::{Credential, CredentialSlot};
@@ -103,6 +104,8 @@ impl Worker {
 
     async fn pull(&self, job: &Job) -> Result<Summary, SponsoredError> {
         check(&job.request)?;
+        // Before the first read of a chain, the capability's included.
+        unless_cancelled(&job.state, self.chain.verify()).await?;
         let mut asking = Asking {
             keyring: Keyring::open(
                 &self.config.data_dir,
@@ -179,7 +182,7 @@ impl Worker {
             slot,
             pool: pool.deployment,
         };
-        BundlePuller::builder(
+        let puller = BundlePuller::builder(
             self.chain.clone(),
             site,
             endpoint.clone(),
@@ -191,9 +194,8 @@ impl Worker {
         .relays(relays.clone())
         .namespace(job.request.uri.namespace)
         .staging_target(staging_target(&job.request.uri))
-        .observer(Arc::new(Observer(Arc::clone(&job.state))))
-        .build()
-        .await
+        .observer(Arc::new(Observer(Arc::clone(&job.state))));
+        in_time(puller.build()).await?
     }
 }
 
@@ -220,7 +222,16 @@ async fn fetch(
     let outcome = puller
         .pull(manifest, &request.out_dir, false, &state.cancel)
         .await;
-    let (report, summary) = (outcome.report, &mut found.summary);
+    conclude(outcome, &mut found.summary)
+}
+
+/// What a pull's attempt that ended with `outcome` came to. Adds what it
+/// downloaded to `summary`, the pull's so far.
+pub(super) fn conclude(
+    outcome: BundleOutcome,
+    summary: &mut Summary,
+) -> Result<Summary, SponsoredError> {
+    let report = outcome.report;
     summary.downloaded_bytes = summary.downloaded_bytes.saturating_add(report.downloaded);
     summary.resumed_bytes = summary.resumed_bytes.saturating_add(report.resumed_bytes);
     match outcome.end {
@@ -302,12 +313,10 @@ pub(super) fn check(request: &PullRequest) -> Result<(), SponsoredError> {
 /// The directory name a pull of `uri` stages under, one per thing a pull can
 /// land: a pull resumes from it, whatever else lands in the same directory.
 pub(super) fn staging_target(uri: &DecdnUri) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&uri.hash);
-    if let UriTarget::BundleEntry(path) = &uri.target {
-        hasher.update(path.as_bytes());
-    }
-    hasher.finalize().to_hex().to_string()
+    let lands = DecdnUri::new(uri.hash, uri.target.clone(), None);
+    blake3::hash(lands.to_string().as_bytes())
+        .to_hex()
+        .to_string()
 }
 
 /// What a pull of a lone blob lands: it, as the one file of a bundle.

@@ -307,9 +307,9 @@ impl std::fmt::Display for CapabilityCause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FundingNeeded {
-    /// The capability no longer pays, and no swap came within the slot's
-    /// wait. The pool owner issues a new capability for a new signer key.
-    #[error("funding needed: the capability for pool {pool} {cause}, and no new credential came")]
+    /// The capability does not pay, and the fetch got no other that does. The
+    /// pool owner issues a new capability for a new signer key.
+    #[error("funding needed: the capability for pool {pool} {cause}")]
     NewCapability {
         /// The pool the capability draws from.
         pool: B256,

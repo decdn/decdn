@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::process::{Child, ExitStatus, Stdio};
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -53,6 +54,26 @@ impl Sponsor {
     #[must_use]
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// Wait until it answers.
+    ///
+    /// # Errors
+    ///
+    /// It does not within a minute.
+    pub async fn ready(&self) -> anyhow::Result<()> {
+        let metrics = format!("{}/metrics", self.base);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let Err(e) = reqwest::get(&metrics).await else {
+                return Ok(());
+            };
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "decdn sponsor never answered: {e}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Ask it to stop (SIGTERM), and wait until it has.

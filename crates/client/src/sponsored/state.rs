@@ -22,10 +22,10 @@ pub(super) struct PullState {
 #[derive(Debug, Default)]
 struct Now {
     phase: Phase,
-    /// The bytes of every file, when the manifest declares them.
+    /// The bytes of the distinct blobs, as far as the manifest declares them.
     total: Option<u64>,
-    /// How many files the pull lands.
-    files_total: u64,
+    /// How many files the pull lands, once known.
+    files_total: Option<u64>,
     /// The blobs the pull has started, by the first path each lands at. They
     /// outlive an attempt, so a file an earlier attempt landed still counts.
     blobs: HashMap<String, Blob>,
@@ -102,7 +102,7 @@ impl PullState {
     /// The pull lands `files` files.
     pub(super) fn plan(&self, files: usize) {
         let files = u64::try_from(files).unwrap_or(u64::MAX);
-        self.now.send_modify(|now| now.files_total = files);
+        self.now.send_modify(|now| now.files_total = Some(files));
     }
 
     pub(super) fn progress(&self) -> Progress {
@@ -131,8 +131,8 @@ impl Now {
         let started = sum(|blob| blob.paths);
         let sized = self.blobs.values().all(|blob| blob.expected > 0);
         let total = self.total.or_else(|| {
-            let known = self.files_total > 0 && started >= self.files_total && sized;
-            known.then(|| sum(|blob| blob.expected))
+            let started = self.files_total.is_some_and(|files| started >= files);
+            (started && sized).then(|| sum(|blob| blob.expected))
         });
         // A pull that succeeded has every file, those on disk before it
         // included, which report no progress.
@@ -147,10 +147,10 @@ impl Now {
                 None => received,
             },
             total,
-            files_done: if complete {
-                self.files_total
-            } else {
-                files_done.min(self.files_total)
+            files_done: match self.files_total {
+                Some(files) if complete => files,
+                Some(files) => files_done.min(files),
+                None => 0,
             },
             files_total: self.files_total,
         }

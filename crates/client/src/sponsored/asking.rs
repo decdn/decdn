@@ -17,7 +17,7 @@ pub(super) trait Credentials {
     /// nothing.
     async fn renew(&mut self) -> Result<Self::Credential, SponsoredError>;
 
-    /// The stored credential, or a new one when none is stored.
+    /// The stored credential while it can pay, or else a new one.
     async fn current(&mut self) -> Result<Self::Credential, SponsoredError> {
         match self.stored().await {
             Some(credential) => Ok(credential),

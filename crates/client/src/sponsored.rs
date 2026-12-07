@@ -96,9 +96,12 @@ pub trait TokenSource: Send + Sync {
     /// The `dcap1:` token of a capability issued to `address`, from the
     /// application's backend.
     ///
-    /// The client calls it for a key that has paid for nothing yet. It may
-    /// call it again for the same address when an earlier call failed. A pull
-    /// waits as long as the call takes, and a cancelled pull drops it.
+    /// The client calls it for a key that has paid for nothing yet. It calls
+    /// it again for the same address when the call failed or was dropped, or
+    /// when it could not check the token on-chain, so the backend must be able
+    /// to answer for one address twice. After a token it refuses
+    /// ([`SponsoredError::BadToken`]), it asks for a new address. A pull waits
+    /// as long as the call takes, and a cancelled pull drops it.
     async fn token(&self, address: Address) -> Result<String, BoxError>;
 }
 
@@ -317,12 +320,14 @@ pub struct Progress {
     pub phase: Phase,
     /// The verified bytes of its files.
     pub received: u64,
-    /// The bytes of all its files, once known.
+    /// The bytes to download for all its files, once known. Those of a blob
+    /// that lands at several paths count once.
     pub total: Option<u64>,
-    /// The files in place.
+    /// The files it has downloaded. Those already in place count once the
+    /// pull succeeds, and only then is every file in place.
     pub files_done: u64,
-    /// All its files; 0 until they are known.
-    pub files_total: u64,
+    /// How many files it lands, once known.
+    pub files_total: Option<u64>,
 }
 
 /// What a pull that succeeded did.
@@ -337,6 +342,25 @@ pub struct Summary {
     /// an earlier pull or from before a new capability. Never part of
     /// `downloaded_bytes`.
     pub resumed_bytes: u64,
+}
+
+/// How long a pull waits for the payment chain's RPC to answer.
+const CHAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What `reads` of the payment chain give.
+///
+/// # Errors
+///
+/// They take longer than [`CHAIN_TIMEOUT`].
+async fn in_time<T>(reads: impl Future<Output = T>) -> anyhow::Result<T> {
+    tokio::time::timeout(CHAIN_TIMEOUT, reads)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the payment chain's RPC did not answer within {}s",
+                CHAIN_TIMEOUT.as_secs()
+            )
+        })
 }
 
 /// `err` as the funding it says is needed, or else as [`other`].

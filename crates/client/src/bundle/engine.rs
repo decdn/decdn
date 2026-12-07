@@ -2578,11 +2578,10 @@ impl<P: Provider + Clone> PullCtx<P> {
             return GroupRun::done(materialize_from_donor(landing, slots, donor, len).await);
         }
 
-        // Staged once per group: the entry's fetch finalizes to
-        // `out_root/.decdn-partial/<hex>` (#1497), streaming into the run's store
-        // rather than buffering the blob, which is what lets a large entry top
-        // up mid-fetch. The staging path derived from `out_root`
-        // is only created once a group actually has something to write, never for
+        // Staged once per group: the entry's fetch finalizes to `<hex>` in the
+        // staging directory (#1497), streaming into the run's store rather than
+        // buffering the blob, which is what lets a large entry top up
+        // mid-fetch. The staging directory is only created once a group actually has something to write, never for
         // an all-skipped group.
         let staging = match staging_path(&self.run_store.staging_dir(landing.root()), hash) {
             Ok(p) => p,

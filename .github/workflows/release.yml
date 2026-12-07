@@ -153,7 +153,7 @@ jobs:
       # The version bump happens locally and is unpoliced by CI, so confirm the
       # tag matches the manifests it claims to describe. Catches a hand-typed
       # tag or a tag pushed without `cargo release`. Checks every crate, not
-      # just one: `shared-version` is supposed to move all sixteen in lockstep,
+      # just one: `shared-version` is supposed to move them all in lockstep,
       # and a partially-applied bump is exactly what this is here to catch.
       # `shell: bash` is deliberate: the default shell for a `run:` block is
       # `bash -e` with NO pipefail, so a `cargo metadata` failure here would be

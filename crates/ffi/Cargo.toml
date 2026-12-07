@@ -27,11 +27,12 @@ decdn-client = { workspace = true }
 decdn-incentive = { workspace = true }
 alloy = { workspace = true }
 async-trait = { workspace = true }
-iroh = { workspace = true }
 thiserror = { workspace = true }
 uniffi = { workspace = true }
 
 [dev-dependencies]
+# `test-util` brings `test_rpc::GasStub`, an RPC endpoint.
+decdn-incentive = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

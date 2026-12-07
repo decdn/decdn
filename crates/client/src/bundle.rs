@@ -72,7 +72,8 @@ pub use crate::lane_sources::FaultContext;
 /// The directory under the output root where a pull stages the blobs it
 /// fetches: the run's download store (`store/`, one for every entry) while a
 /// blob is in flight, and `<hex>` once it is verified and before it lands at
-/// its paths.
+/// its paths. A [`crate::sponsored`] pull keeps both in a subdirectory of its
+/// own.
 pub const STAGING_DIR: &str = ".decdn-partial";
 
 /// The largest bundle manifest a pull fetches, in bytes. A manifest fetch
@@ -1011,7 +1012,8 @@ impl BundlePuller {
 
     /// Wait for every queued peer-record and watermark write to land, and close
     /// the run's download store: once every pull settled every entry, the
-    /// store and each pull's staging directory (`.decdn-partial/`) are
+    /// store and each pull's staging directory (`.decdn-partial/`, or a sponsored
+    /// pull's own directory in it) are
     /// removed, and otherwise they are kept for the next run. The store is
     /// also removed when an entry met a lost export of its blob. Call it
     /// before the process exits, after a cancelled pull too, so the next run

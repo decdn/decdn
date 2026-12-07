@@ -155,6 +155,15 @@ fn a_pull_goes_from_queued_through_its_phases_to_done() {
     assert_eq!(state.progress().phase, Phase::Done);
 }
 
+/// An application that divides by a total must see that there is none yet.
+#[test]
+fn the_number_of_files_is_unknown_until_the_plan() {
+    let state = started();
+    assert_eq!(state.progress().files_total, None);
+    state.plan(3);
+    assert_eq!(state.progress().files_total, Some(3));
+}
+
 #[test]
 fn progress_sums_the_files() {
     let state = started();
@@ -173,7 +182,7 @@ fn progress_sums_the_files() {
             received: 15,
             total: Some(30),
             files_done: 2,
-            files_total: 3,
+            files_total: Some(3),
         }
     );
 }
@@ -241,7 +250,7 @@ fn a_pull_that_succeeds_ends_at_its_total() {
             received: 30,
             total: Some(30),
             files_done: 2,
-            files_total: 2,
+            files_total: Some(2),
         }
     );
 }

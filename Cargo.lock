@@ -2977,7 +2977,6 @@ dependencies = [
  "async-trait",
  "decdn-client",
  "decdn-incentive",
- "iroh",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -314,6 +314,47 @@ async fn a_refused_token_is_followed_by_an_ask_for_a_new_key() {
     assert_ne!(asked.first(), asked.last());
 }
 
+/// The token may be good, so a backend that gives each address one token
+/// must be asked for the same one.
+#[tokio::test]
+async fn a_token_that_could_not_be_checked_is_asked_for_again() {
+    let fx = Fixture::new(&[GOOD, GOOD]);
+    let unread = SponsoredError::Other("no route to host".to_owned());
+    let err = fx.open_for(0xA1, Some(unread.clone())).current().await;
+    assert_eq!(err.unwrap_err(), unread);
+    fx.open().current().await.unwrap();
+    let asked = fx.app.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked.first(), asked.last());
+}
+
+/// What the on-chain check says of a good token while its RPC is at `url`.
+async fn checked_at(url: String) -> SponsoredError {
+    let pool = OnChain(PaymentPoolChain {
+        rpc_url: url,
+        deployment: deployment(0xA1),
+    });
+    let token = token_for(Address::repeat_byte(0x77), 1_000, unix_now() + DAY);
+    let grant = CapabilityGrant::from_token(&token).unwrap();
+    let check = tokio::time::timeout(std::time::Duration::from_secs(60), pool.check(&grant));
+    check.await.expect("the check gives up").unwrap_err()
+}
+
+#[tokio::test]
+async fn an_rpc_that_is_down_refuses_no_token() {
+    let err = checked_at("http://127.0.0.1:1".to_owned()).await;
+    assert!(matches!(err, SponsoredError::Other(_)), "{err:?}");
+}
+
+/// An RPC that takes the request and never answers it holds up every pull.
+#[tokio::test(start_paused = true)]
+async fn an_rpc_that_never_answers_is_given_up_on() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err = checked_at(format!("http://{}", silent.local_addr().unwrap())).await;
+    assert!(err.to_string().contains("did not answer"), "{err:?}");
+    assert!(matches!(err, SponsoredError::Other(_)), "{err:?}");
+}
+
 #[test]
 fn only_an_open_pool_pays_and_up_to_the_cap() {
     let token = token_for(Address::repeat_byte(0x77), 1_000, unix_now() + DAY);

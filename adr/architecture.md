@@ -258,5 +258,5 @@ The daemon serves an OpenMetrics `/metrics` endpoint (loopback, default `:9090`)
 - **DRM / content protection** — blobs are served public-by-default; confidentiality is an app-layer concern.
 - **Transcoding / adaptive formats** — content-addressed bytes are delivered verbatim; transforming them would break the hash.
 - **Search, discovery, recommendation** — an external/additive layer, not the core protocol.
-- **Web clients** — the client is native code, which a page cannot run; a page downloads through a public HTTP gateway ([appendix](appendix-gateway.md#appendix-public-http-gateway)). A mobile application embeds the client SDK ([ADR 012 § Scope](012-client.md#scope)).
+- **Web clients** — the client is native code. A page cannot run it. A page downloads through a public HTTP gateway ([appendix](appendix-gateway.md#appendix-public-http-gateway)). A mobile application embeds the client SDK ([ADR 012 § Scope](012-client.md#scope)).
 - **Erasure coding** — blobs are fully replicated across nodes, not erasure-coded.

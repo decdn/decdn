@@ -13,7 +13,7 @@ use decdn_incentive::{CapabilityGrant, Deployment};
 use serde::{Deserialize, Serialize};
 
 use super::asking::Credentials;
-use super::{SponsoredError, TokenSource, other};
+use super::{SponsoredError, TokenSource, in_time, other};
 use crate::capability_pool::{CapabilityPoolError, capability_pool, read_pool_signer};
 use crate::credential::{Credential, NODE_EXPIRY_MARGIN_SECS, unix_now};
 use crate::session::PaymentPoolChain;
@@ -33,6 +33,13 @@ pub(super) struct OnChain(pub(super) PaymentPoolChain);
 
 impl GrantCheck for OnChain {
     async fn check(&self, grant: &CapabilityGrant) -> Result<(), SponsoredError> {
+        in_time(self.read(grant)).await.map_err(|e| other(&e))?
+    }
+}
+
+impl OnChain {
+    /// [`GrantCheck::check`], for as long as the chain takes to answer.
+    async fn read(&self, grant: &CapabilityGrant) -> Result<(), SponsoredError> {
         capability_pool(
             grant,
             std::slice::from_ref(&self.0),
@@ -87,7 +94,8 @@ struct KeyFile {
     pool: String,
     /// The key the client pays with, and its capability token.
     current: Option<Issued>,
-    /// A key the application was asked about and has given no token for yet.
+    /// A key the application was asked about, with no token accepted or
+    /// refused yet.
     pending: Option<B256>,
 }
 

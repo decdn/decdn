@@ -108,9 +108,11 @@ gives it two things: the network to download from, and a function that takes an
 address and returns a token. Have the function call your backend, and the
 backend call `POST /v1/capabilities` with that address as `signer`.
 
-The function runs while a download waits, and for a new address each time, so
-do not ask more of the user there than you want to ask mid-download. Set
-`spending_cap` to cover a whole download and it runs once.
+The function runs while a download waits, so do not ask more of the user there
+than you want to ask mid-download. One token pays for every download until its
+`spending_cap` is spent or it expires, so set both to cover the downloads you
+expect. Each new token is for a new address. A call that failed or was cancelled
+is repeated for the same address: answer it again.
 
 ## What it protects, and what it leaves to you
 

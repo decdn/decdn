@@ -41,6 +41,7 @@ async fn run() -> anyhow::Result<()> {
 
     let chain = ChainFixture::launch().await?;
     let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 32 * MIB));
+    let unread = blob(4, MIB);
     let bundle = serde_json::json!({
         "version": 1,
         "entries": [
@@ -49,16 +50,20 @@ async fn run() -> anyhow::Result<()> {
         ],
     })
     .to_string();
-    let served = [&warm, &small, &large, bundle.as_bytes()];
+    let served = [&warm, &small, &large, &unread, bundle.as_bytes()];
     let (node, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &served).await?;
-    let [warm_hash, small_hash, large_hash, bundle_hash] = hashes.as_slice() else {
+    let [warm_hash, small_hash, large_hash, unread_hash, bundle_hash] = hashes.as_slice() else {
         anyhow::bail!("one hash per blob, not {hashes:?}")
     };
     let owner = PoolOwner::open(&chain, &node, warm_hash).await?;
-    let sponsor = owner.sponsor(&chain)?;
+    let sponsor = owner.sponsor(&chain).await?;
 
     let mut blobs = serde_json::Map::new();
-    for (name, hash, bytes) in [("small", small_hash, &small), ("large", large_hash, &large)] {
+    for (name, hash, bytes) in [
+        ("small", small_hash, &small),
+        ("large", large_hash, &large),
+        ("unread", unread_hash, &unread),
+    ] {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes)?;
         let uri = format!("decdn:{}", hash.to_hex());
@@ -91,23 +96,18 @@ async fn run() -> anyhow::Result<()> {
         },
     });
 
-    let output = tokio::process::Command::new("python3")
+    // Its output is this test's, so a hang shows how far it got.
+    let status = tokio::process::Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ffi_python/smoke.py"))
         .arg(settings.to_string())
         .env("PYTHONPATH", dir.path())
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("HOME", dir.path())
         .kill_on_drop(true)
-        .output()
+        .status()
         .await
         .context("run python3")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "smoke.py failed ({}):\n{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    anyhow::ensure!(status.success(), "smoke.py failed: {status}");
     Ok(())
 }
 

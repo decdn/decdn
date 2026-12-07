@@ -14,7 +14,7 @@
 //!   isolated `HOME`, so a journey never touches the developer's `~/.decdn`.
 //! - [`ports`] — loopback ports a spawned process binds without a race.
 //! - [`pool_owner`] — a pool owner that funds a `decdn gateway` through a
-//!   capability registered to its pending key.
+//!   capability registered to its pending key, or runs a `decdn sponsor`.
 //! - [`sponsor::Sponsor`] — a running `decdn sponsor`.
 //! - [`sdk_contract`] — run an SDK's contract suite (a [`sdk_contract::Suite`])
 //!   against a real `decdn gateway`, public or loopback.

@@ -187,8 +187,11 @@ pub trait TokenSource: Send + Sync {
     /// The `dcap1:` token of a capability issued to `address`, from the
     /// application's backend.
     ///
-    /// The client calls it for a key that has paid for nothing yet. It may
-    /// call it again for the same address when an earlier call failed. A pull
+    /// The client calls it for a key that has paid for nothing yet. It calls
+    /// it again for the same address when the call failed or the pull was
+    /// cancelled, or when it could not check the token on-chain, so the
+    /// backend must be able to answer for one address twice. After a token it
+    /// refuses ([`ClientError::BadToken`]), it asks for a new address. A pull
     /// waits as long as the call takes, so give the call a time limit.
     async fn token(&self, address: String) -> Result<String, TokenError>;
 }
@@ -225,12 +228,14 @@ pub struct PullProgress {
     pub phase: Phase,
     /// The verified bytes of its files.
     pub received: u64,
-    /// The bytes of all its files, once known.
+    /// The bytes to download for all its files, once known. Those of a blob
+    /// that lands at several paths count once.
     pub total: Option<u64>,
-    /// The files in place.
+    /// The files it has downloaded. Those already in place count once the
+    /// pull succeeds, and only then is every file in place.
     pub files_done: u64,
-    /// All its files; 0 until they are known.
-    pub files_total: u64,
+    /// How many files it lands, once known.
+    pub files_total: Option<u64>,
 }
 
 /// What a pull that succeeded did.
@@ -246,8 +251,8 @@ pub struct Summary {
 }
 
 /// A client whose downloads a publisher pays for. Its pulls run one at a
-/// time, in the order they were started. Releasing it cancels what still
-/// runs.
+/// time, in the order they were started. It stops at `shutdown`, or once it
+/// and every pull of it are released.
 #[derive(Debug, uniffi::Object)]
 pub struct SponsoredClient(sponsored::SponsoredClient);
 
@@ -281,7 +286,7 @@ impl SponsoredClient {
     /// file of a bundle at its path in the bundle. A whole bundle takes none.
     #[uniffi::method(default(file_name = None))]
     pub fn pull(
-        &self,
+        self: Arc<Self>,
         uri: &str,
         out_dir: String,
         file_name: Option<String>,
@@ -289,7 +294,10 @@ impl SponsoredClient {
         let uri: DecdnUri = parse("uri", uri)?;
         let mut request = sponsored::PullRequest::new(uri, out_dir);
         request.file_name = file_name;
-        Ok(Arc::new(SponsoredPull(self.0.pull(request))))
+        Ok(Arc::new(SponsoredPull {
+            pull: self.0.pull(request),
+            _client: self,
+        }))
     }
 
     /// Cancel every pull and stop. Once this returns, another client can open
@@ -301,14 +309,19 @@ impl SponsoredClient {
 
 /// One pull of a [`SponsoredClient`]. Releasing it cancels the pull.
 #[derive(Debug, uniffi::Object)]
-pub struct SponsoredPull(sponsored::SponsoredPull);
+pub struct SponsoredPull {
+    pull: sponsored::SponsoredPull,
+    /// Keeps the client running: a garbage collector may release the
+    /// application's own reference as soon as the pull has started.
+    _client: Arc<SponsoredClient>,
+}
 
 #[uniffi::export]
 impl SponsoredPull {
     /// How far the pull is.
     #[must_use]
     pub fn progress(&self) -> PullProgress {
-        let progress = self.0.progress();
+        let progress = self.pull.progress();
         PullProgress {
             phase: match progress.phase {
                 sponsored::Phase::Queued => Phase::Queued,
@@ -328,12 +341,12 @@ impl SponsoredPull {
     /// downloaded is kept, and a later pull of the same URI into the same
     /// directory resumes.
     pub fn cancel(&self) {
-        self.0.cancel();
+        self.pull.cancel();
     }
 
     /// The pull's result, once it ends.
     pub async fn wait(&self) -> Result<Summary, ClientError> {
-        let summary = self.0.wait().await?;
+        let summary = self.pull.wait().await?;
         Ok(Summary {
             files: summary.files,
             downloaded_bytes: summary.downloaded_bytes,
