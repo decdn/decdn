@@ -1,7 +1,7 @@
 name: Toolchain bump
 
 # Opens a PR for each new stable Rust release, with every pin site moved by
-# `check_toolchain_pin.py --set` (the one writer of the pin) and checked by
+# `check_toolchain_pin.py --set` (the only tool that writes the pin) and checked by
 # the same script before the commit. Dependabot cannot do this: it does not
 # read the `toolchain:` input of a dtolnay/rust-toolchain step.
 #
@@ -11,7 +11,9 @@ name: Toolchain bump
 # A PR that the default GITHUB_TOKEN opens starts no `pull_request` workflow,
 # so the bump would sit with no CI. The push and the PR use the
 # TOOLCHAIN_BUMP_TOKEN repository secret instead: a fine-grained token with
-# Contents and Pull requests write on this repository. The job fails, and
+# Contents, Pull requests and Workflows write on this repository. A bump edits
+# files under .github/workflows/, and GitHub rejects such a push from a token
+# without Workflows write. The job fails, and
 # names the secret, when it is absent.
 
 on:
@@ -40,7 +42,7 @@ jobs:
           TOKEN: ${{ secrets.TOOLCHAIN_BUMP_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "::error::The TOOLCHAIN_BUMP_TOKEN repository secret is not set. A PR opened with the default GITHUB_TOKEN starts no CI, so this workflow needs a fine-grained token with Contents and Pull requests write on ${GITHUB_REPOSITORY}. Add it under Settings > Secrets and variables > Actions."
+            echo "::error::The TOOLCHAIN_BUMP_TOKEN repository secret is not set. A PR opened with the default GITHUB_TOKEN starts no CI, so this workflow needs a fine-grained token with Contents, Pull requests and Workflows write on ${GITHUB_REPOSITORY} (a bump edits files under .github/workflows/). Add it under Settings > Secrets and variables > Actions."
             exit 1
           fi
 
@@ -87,26 +89,35 @@ jobs:
           CURRENT: ${{ steps.compare.outputs.current }}
           STABLE: ${{ steps.compare.outputs.stable }}
         run: |
-          # One fixed branch holds at most one bump PR: a newer stable release
-          # replaces the open PR's commit and title, and an open PR that has
-          # fallen behind main is rebuilt from main.
+          # One fixed branch holds at most one bump PR. An open PR that already
+          # targets this version is left as it is, so commits a maintainer adds
+          # to it (lint fixes for the new release) stay. An open PR for an older
+          # version is rebuilt from main and retitled.
           branch="chore/toolchain-bump"
           title="chore(toolchain): bump rust from ${CURRENT} to ${STABLE}"
           body="Moves every Rust toolchain pin site from ${CURRENT} to ${STABLE}, the version in the stable channel manifest (https://static.rust-lang.org/dist/channel-rust-stable.toml). \`.github/scripts/check_toolchain_pin.py --set ${STABLE}\` wrote the change and its check passed. Release notes: https://github.com/rust-lang/rust/releases/tag/${STABLE}
 
           Opened by \`.github/workflows/toolchain-bump.yml\`. Close this PR unmerged to decline ${STABLE}; the workflow then waits for the next stable release."
-          # A bump PR for this version that a maintainer closed unmerged is a
-          # decline, so it stays closed. Each `gh` call runs on its own line, so
-          # a failed call fails the step.
+          # A bump PR to this version that a maintainer closed unmerged is a
+          # decline, so it stays closed. The match is on the target version
+          # only, so a later hand bump of main does not bring it back. Each
+          # `gh` call runs as a plain assignment, so a failed call fails the
+          # step. STABLE is X.Y.Z (the compare step checks it), so it is safe
+          # inside the jq filter.
           closed=$(gh pr list --repo "$GITHUB_REPOSITORY" --state closed --head "$branch" \
-            --search "\"${title}\" in:title" --json title,mergedAt \
-            --jq "[.[] | select(.mergedAt == null and .title == \"${title}\")] | length")
+            --limit 100 --json title,mergedAt \
+            --jq "[.[] | select(.mergedAt == null and (.title | endswith(\" to ${STABLE}\")))] | length")
           if [ "$closed" != "0" ]; then
             echo "a bump PR to ${STABLE} was closed unmerged; not reopening it"
             exit 0
           fi
           open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" \
-            --json number --jq '.[0].number // ""')
+            --json number,title --jq '.[0] // empty | "\(.number) \(.title)"')
+          open_number=${open%% *}
+          if [ -n "$open" ] && [ "${open%" to ${STABLE}"}" != "$open" ]; then
+            echo "the open bump PR #${open_number} already targets ${STABLE}; its branch is left as it is"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898828+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
@@ -114,7 +125,7 @@ jobs:
           # The token goes in the push URL, never in .git/config.
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
           if [ -n "$open" ]; then
-            gh pr edit "$open" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            gh pr edit "$open_number" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
           else
             gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body"
           fi

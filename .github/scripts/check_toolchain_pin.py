@@ -13,9 +13,8 @@ and none derivable from another:
 
 Without this check nothing compares them. The workflows pin
 `dtolnay/rust-toolchain` by commit SHA and name the version in its
-`toolchain:` input, which Dependabot does not read, so a toolchain bump is a
-hand edit of every site, and this check turns that PR red until all of them
-move in the same change.
+`toolchain:` input, which Dependabot does not read. `--set` moves every site,
+and this check turns a PR red until all of them agree.
 
 All sites must carry the identical `X.Y.Z` string. A two-part `rust-version`
 ("X.Y") satisfies cargo but is not the string the other sites carry, and
@@ -32,10 +31,10 @@ is refused rather than skipped. Out of scope: a `RUSTUP_TOOLCHAIN` env var,
 which no workflow here sets. The release images copy prebuilt binaries, so
 the Dockerfile names no `rust:` tag.
 
-`--set X.Y.Z` is the one writer of the pin: it moves every site the reader
-enumerates, plus the exact prose mentions of the old version in PROSE_FILES,
-and then runs the same check, so the writer and the guard cannot disagree on
-a pin site. The guard does not read the prose files.
+`--set X.Y.Z` is the only tool that writes the pin: it moves every site the
+reader enumerates, plus the exact prose mentions of the old version in
+PROSE_FILES, and then runs the same check, so a site the writer misses fails
+the run. The check does not read the prose files.
 `.github/workflows/toolchain-bump.yml` runs it for each new stable release.
 
 Run: .github/scripts/check-toolchain-pin.sh [--set X.Y.Z]
@@ -226,12 +225,14 @@ def set_pin(repo_root: Path, new: str) -> tuple[list[str], list[str]]:
     """Write `new` to every site `collect_sites` reads, and to PROSE_FILES.
 
     Returns (errors, warnings); on an error nothing is written. The writer
-    walks the same files and steps as the reader. A step's `with: toolchain:`
-    input is rewritten when it has one, and its `@ref` otherwise. A value that
-    is not `X.Y.Z` is left as it is, and the check that runs next names it: an
-    expression, which this writer cannot resolve; a ref that names the
-    action's code (a SHA or a branch); a floating input such as `stable`. So
-    is a TOML key that `set_toml_key` cannot find. In PROSE_FILES each exact
+    walks the same workflow files and steps as the reader. A step's
+    `with: toolchain:` input is rewritten when it has one, and its `@ref`
+    otherwise. In a step, a value that is not `X.Y.Z` is left as it is, and
+    the check that runs next names it: an expression, which this writer cannot
+    resolve; a ref that names the action's code (a SHA or a branch); a
+    floating input such as `stable`. In the TOML files `set_toml_key` replaces
+    whatever quoted value it finds, `stable` included; a key it cannot find is
+    left for the check to name. In PROSE_FILES each exact
     occurrence of the old channel becomes `new`; when the old channel is not
     `X.Y.Z` there is nothing exact to find, and a warning says so.
     """

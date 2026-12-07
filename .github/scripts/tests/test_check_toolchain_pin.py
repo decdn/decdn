@@ -215,8 +215,8 @@ def test_missing_channel_is_a_failure(tmp_path):
     assert "channel" in errors[0]
 
 
-# `--set` is the one writer of the pin. Each test writes with it and then asks
-# the reader, so a site the writer misses shows up as drift.
+# `--set` is the only tool that writes the pin. Most tests write with it and
+# then ask the reader, so a site the writer misses shows up as drift.
 
 
 def test_set_round_trips_through_the_check(tmp_path):
