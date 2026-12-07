@@ -257,7 +257,7 @@ The network does not enforce access control. Access control belongs to the holde
 
 Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has rotating epochs and a key server. Revocation is forward-only. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the revocation window. The publisher does not re-encrypt old content.
 
-The `decdn` CLI has four commands for sealed content. `decdn seal key-gen` makes a master key. `decdn seal` encrypts a file into a sealed blob. `decdn seal derive` gives the epoch key of one epoch of one object. `decdn get --unseal` fetches a sealed blob and writes its plaintext.
+The `decdn` CLI has five commands for sealed content. `decdn seal key-gen` makes a master key. `decdn seal` encrypts a file into a sealed blob. `decdn seal derive` gives the epoch key of one epoch of one object. `decdn get --unseal` fetches a sealed blob and writes its plaintext. `decdn seal open` decrypts a sealed blob that is already on disk, such as one fetched through a gateway.
 
 ## Observability
 

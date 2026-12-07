@@ -3,10 +3,10 @@ use std::path::Path;
 use std::str::FromStr as _;
 
 use clap::Parser as _;
-use decdn_common::cli::{Cli, Command, DeriveArgs, SealArgs, SealCommand};
+use decdn_common::cli::{Cli, Command, DeriveArgs, OpenArgs, SealArgs, SealCommand};
 use decdn_seal::{CHUNK_PLAINTEXT, EpochKey, HEADER_LEN, Header, MasterKey};
 
-use super::{derived_key, seal_into, sealed};
+use super::{derived_key, open, seal_into, sealed};
 
 const CHUNK: usize = CHUNK_PLAINTEXT;
 
@@ -456,4 +456,133 @@ fn json_needs_a_file_output() {
 fn seal_and_derive_do_not_mix_their_flags() {
     assert!(parse(&["--key", "k", "-i", "a", "-o", "b", "derive", "--key", "k"]).is_err());
     assert!(parse(&["--key", "k"]).is_err(), "-i and -o are required");
+}
+
+fn open_args(argv: &[&str]) -> OpenArgs {
+    match parse(&[&["open"], argv].concat()).unwrap().command {
+        Some(SealCommand::Open(open)) => open,
+        other => panic!("parsed {other:?}, not open"),
+    }
+}
+
+/// Opens `blob` into `dir/plain.bin` with `keys` and the `extra` flags.
+async fn open_file(
+    blob: &Path,
+    dir: &Path,
+    keys: &[String],
+    extra: &[&str],
+) -> anyhow::Result<std::path::PathBuf> {
+    let output = dir.join("plain.bin");
+    let mut argv: Vec<&str> = Vec::new();
+    for key in keys {
+        argv.extend_from_slice(&["--key", key]);
+    }
+    argv.extend_from_slice(&["-i", blob.to_str().unwrap(), "-o", output.to_str().unwrap()]);
+    argv.extend_from_slice(extra);
+    open(&open_args(&argv)).await?;
+    Ok(output)
+}
+
+#[tokio::test]
+async fn open_round_trips_with_the_master_key_or_every_epoch_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(3 * CHUNK + 17);
+    let (report, blob) = seal_file(&master, dir.path(), &data, &["--epoch-size", "1"])
+        .await
+        .unwrap();
+
+    let out = open_file(&blob, dir.path(), &[master.to_string()], &[])
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+    std::fs::remove_file(&out).unwrap();
+
+    let bytes = std::fs::read(&blob).unwrap();
+    let keys: Vec<String> = all_epoch_keys(&master, &bytes, report.epochs)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let out = open_file(&blob, dir.path(), &keys, &["--hash", &report.uri])
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), data);
+}
+
+#[tokio::test]
+async fn open_without_a_later_epoch_key_leaves_no_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(2 * CHUNK);
+    let (_, blob) = seal_file(&master, dir.path(), &data, &["--epoch-size", "1"])
+        .await
+        .unwrap();
+    let bytes = std::fs::read(&blob).unwrap();
+    let first = all_epoch_keys(&master, &bytes, 1)[0].to_string();
+
+    let err = open_file(&blob, dir.path(), &[first], &[])
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("open the sealed blob"),
+        "{err:#}"
+    );
+    assert!(!dir.path().join("plain.bin").exists());
+}
+
+#[tokio::test]
+async fn open_refuses_a_hash_mismatch_or_a_tampered_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(CHUNK + 5);
+    let (report, blob) = seal_file(&master, dir.path(), &data, &[]).await.unwrap();
+    let key = [master.to_string()];
+
+    let wrong = format!("decdn:{}", blake3::hash(b"other").to_hex());
+    let err = open_file(&blob, dir.path(), &key, &["--hash", &wrong])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not the --hash"), "{err:#}");
+    assert!(
+        open_file(&blob, dir.path(), &key, &["--hash", "zz"])
+            .await
+            .is_err()
+    );
+
+    let mut bytes = std::fs::read(&blob).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&blob, &bytes).unwrap();
+    let err = open_file(&blob, dir.path(), &key, &[]).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("open the sealed blob"),
+        "{err:#}"
+    );
+    assert!(!dir.path().join("plain.bin").exists());
+    let err = open_file(&blob, dir.path(), &key, &["--hash", &report.uri])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not the --hash"), "{err:#}");
+}
+
+#[tokio::test]
+async fn open_refuses_stdin_and_the_input_as_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let (_, blob) = seal_file(&master, dir.path(), b"x", &[]).await.unwrap();
+    let key = master.to_string();
+    let b = blob.to_str().unwrap();
+
+    let err = open(&open_args(&["--key", &key, "-i", "-", "-o", "out"]))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stdin"), "{err}");
+    let err = open(&open_args(&["--key", &key, "-i", b, "-o", b]))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("same file"), "{err}");
+    assert!(
+        parse(&["open", "-i", b, "-o", "out"]).is_err(),
+        "--key is required"
+    );
 }

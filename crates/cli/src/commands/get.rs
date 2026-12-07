@@ -45,10 +45,9 @@ use decdn_client::receipt::ReceiptEvidence;
 use decdn_client::unseal::KeySet;
 use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::cli::GetArgs;
-use decdn_seal::{EpochKey, MasterKey};
 
 use super::activity::ActivityRecorder;
-use super::key_source::read_key_text;
+use super::key_source;
 
 /// Run `decdn get`: parse the URI and run the route its target names.
 ///
@@ -312,42 +311,17 @@ fn parse_and_check(args: &GetArgs) -> anyhow::Result<DecdnUri> {
     Ok(uri)
 }
 
-/// The keys `--unseal` names, or `None` without the flag. Each value resolves
-/// through [`read_key_text`] and parses as a `seale1_` epoch key or a
-/// `sealm1_` master key.
+/// The keys `--unseal` names, or `None` without the flag; see
+/// [`key_source::key_set`].
 ///
 /// # Errors
 ///
-/// A value does not resolve or parse, two values are master keys, or the set
-/// holds neither the master key nor a key for epoch 0, which every sealed
-/// blob's first chunk needs. No error repeats a key.
+/// As [`key_source::key_set`].
 fn key_set(args: &GetArgs) -> anyhow::Result<Option<KeySet>> {
     if args.unseal.is_empty() {
         return Ok(None);
     }
-    let mut set = KeySet::new();
-    let mut master = false;
-    let mut epoch_zero = false;
-    for (n, spec) in args.unseal.iter().enumerate() {
-        let which = || format!("--unseal value {}", n.saturating_add(1));
-        let text = read_key_text(spec).with_context(which)?;
-        if text.starts_with("sealm1_") {
-            anyhow::ensure!(!master, "--unseal takes one master key per run");
-            master = true;
-            let key = text.parse::<MasterKey>().map_err(|_| malformed_key(n))?;
-            set = set.with_master(key);
-        } else {
-            let key = text.parse::<EpochKey>().map_err(|_| malformed_key(n))?;
-            epoch_zero |= key.epoch() == 0;
-            set = set.with_epoch_key(key);
-        }
-    }
-    anyhow::ensure!(
-        master || epoch_zero,
-        "--unseal needs the master key or a key for epoch 0: every sealed blob starts in \
-         epoch 0, so without one no byte opens"
-    );
-    Ok(Some(set))
+    key_source::key_set("--unseal", &args.unseal).map(Some)
 }
 
 /// Refuse an `--unseal` run whose destination `dest` is an existing
@@ -366,14 +340,6 @@ fn refuse_unseal_into_dir(args: &GetArgs, dest: &Path) -> anyhow::Result<()> {
          file path, such as {}",
         dest.display(),
         dest.join("<name>").display()
-    )
-}
-
-/// The error of the `--unseal` value at index `n` that is no key.
-fn malformed_key(n: usize) -> anyhow::Error {
-    anyhow::anyhow!(
-        "--unseal value {}: malformed key; expected `seale1_<epoch>_<key>` or `sealm1_<key>`",
-        n.saturating_add(1)
     )
 }
 

@@ -55,7 +55,7 @@ pub use publish::{
 };
 pub use receipt::{ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyArgs};
 pub use run::RunArgs;
-pub use seal::{DeriveArgs, SealArgs, SealCommand};
+pub use seal::{DeriveArgs, OpenArgs, SealArgs, SealCommand};
 pub use self_update::SelfUpdateArgs;
 pub use setup::SetupArgs;
 pub use sponsor::SponsorArgs;

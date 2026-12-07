@@ -17,7 +17,9 @@ use std::io::{BufRead as _, IsTerminal as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
+use decdn_client::unseal::KeySet;
 use decdn_incentive::eth_identity::{self, PasswordSource, PasswordUse};
+use decdn_seal::{EpochKey, MasterKey};
 
 /// Whether a key of this run has come from stdin.
 static STDIN_TAKEN: AtomicBool = AtomicBool::new(false);
@@ -37,6 +39,47 @@ const ENV_PREFIX: &str = "env:";
 /// came from stdin. No error repeats `spec`, which may be a mistyped key.
 pub(crate) fn read_key_text(spec: &str) -> anyhow::Result<String> {
     resolve(spec, |name| std::env::var_os(name), stdin_key, &STDIN_TAKEN)
+}
+
+/// The keys that open a sealed blob, from the values of the repeatable key
+/// flag `flag`. Each value resolves through [`read_key_text`] and parses as a
+/// `seale1_` epoch key or a `sealm1_` master key.
+///
+/// # Errors
+///
+/// A value does not resolve or parse, two values are master keys, or the set
+/// holds neither the master key nor a key for epoch 0, which every sealed
+/// blob's first chunk needs. No error repeats a key.
+pub(crate) fn key_set(flag: &str, specs: &[String]) -> anyhow::Result<KeySet> {
+    let mut set = KeySet::new();
+    let mut master = false;
+    let mut epoch_zero = false;
+    for (n, spec) in specs.iter().enumerate() {
+        let which = || format!("{flag} value {}", n.saturating_add(1));
+        let malformed = || {
+            anyhow::anyhow!(
+                "{}: malformed key; expected `seale1_<epoch>_<key>` or `sealm1_<key>`",
+                which()
+            )
+        };
+        let text = read_key_text(spec).with_context(which)?;
+        if text.starts_with("sealm1_") {
+            anyhow::ensure!(!master, "{flag} takes one master key per run");
+            master = true;
+            let key = text.parse::<MasterKey>().map_err(|_| malformed())?;
+            set = set.with_master(key);
+        } else {
+            let key = text.parse::<EpochKey>().map_err(|_| malformed())?;
+            epoch_zero |= key.epoch() == 0;
+            set = set.with_epoch_key(key);
+        }
+    }
+    anyhow::ensure!(
+        master || epoch_zero,
+        "{flag} needs the master key or a key for epoch 0: every sealed blob starts in \
+         epoch 0, so without one no byte opens"
+    );
+    Ok(set)
 }
 
 /// The key from stdin: read without echo after a prompt when stdin is a

@@ -1,12 +1,14 @@
-//! `decdn seal`, `decdn seal key-gen` and `decdn seal derive`: the publisher
-//! side of sealed blobs.
+//! `decdn seal`, `decdn seal key-gen`, `decdn seal derive` and
+//! `decdn seal open`: sealed blobs on disk.
 //!
 //! `decdn seal` streams a plaintext through [`SealWriter`] into a sealed blob
 //! and reports the blob's `decdn:` URI, its content id and its epoch count. A
 //! file output is staged beside its path and renamed once the whole blob is
 //! sealed, so a failed run leaves nothing at the path. `decdn seal key-gen`
 //! prints a fresh master key. `decdn seal derive` turns the master key into
-//! the epoch key of one epoch of one sealed object. A command that takes the
+//! the epoch key of one epoch of one sealed object. `decdn seal open` streams
+//! a sealed blob held as a file through [`UnsealReader`], the reader
+//! `decdn get --unseal` opens a download with. A command that takes the
 //! master key reads it from its text, `env:NAME` or stdin, and never prints
 //! it.
 
@@ -15,11 +17,13 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
 use anyhow::Context as _;
-use decdn_common::cli::{DeriveArgs, SealArgs, SealCommand};
+use decdn_client::unseal::UnsealReader;
+use decdn_common::cli::{DeriveArgs, OpenArgs, SealArgs, SealCommand};
 use decdn_seal::{CHUNK_PLAINTEXT, ContentId, HEADER_LEN, Header, Layout, MasterKey, SealWriter};
+use tokio::io::AsyncWriteExt as _;
 
 use super::fetch::StagedOutput;
-use super::key_source::read_key_text;
+use super::key_source::{self, read_key_text};
 
 /// What a finished `decdn seal` reports.
 #[derive(Debug)]
@@ -62,6 +66,7 @@ pub async fn seal_dispatch(args: &SealArgs) -> anyhow::Result<()> {
     match &args.command {
         Some(SealCommand::KeyGen) => key_gen(),
         Some(SealCommand::Derive(derive_args)) => derive(derive_args),
+        Some(SealCommand::Open(open_args)) => open(open_args).await,
         None => seal(args).await,
     }
 }
@@ -263,6 +268,92 @@ pub(crate) fn derived_key(args: &DeriveArgs) -> anyhow::Result<String> {
     let master = MasterKey::from_str(&read_key_text(&args.key)?)
         .map_err(|_| anyhow::anyhow!("--key is not a master key (`sealm1_...`)"))?;
     Ok(master.epoch_key(&content_id, args.epoch).to_string())
+}
+
+/// `decdn seal open`: decrypt the sealed blob at `-i` into `-o`.
+///
+/// With `--hash`, the input is hashed first and a mismatch fails the run
+/// before any byte is opened. The blob's file length is its ciphertext
+/// length, which fixes every chunk, so a truncated blob fails at its last
+/// chunk rather than ending early.
+///
+/// # Errors
+///
+/// A key, the hash, the input or the output is unusable, the hash does not
+/// match, the blob is malformed, a chunk fails authentication, or an epoch
+/// has no key. A failed run leaves nothing at a file output.
+pub(crate) async fn open(args: &OpenArgs) -> anyhow::Result<()> {
+    let keys = key_source::key_set("--key", &args.key)?;
+    let expected = args.hash.as_deref().map(parse_hash).transpose()?;
+    let input = &args.input;
+    anyhow::ensure!(
+        !is_stdio(input),
+        "-i takes a file: the blob's length fixes its chunks, so stdin cannot be opened"
+    );
+    if !is_stdio(&args.output) {
+        anyhow::ensure!(
+            !same_file(input, &args.output)?,
+            "the input and the output are the same file: {}",
+            input.display()
+        );
+    }
+    if let Some(expected) = expected {
+        let path = input.clone();
+        let actual = tokio::task::spawn_blocking(move || hash_file(&path))
+            .await
+            .context("the hash task failed")??;
+        anyhow::ensure!(
+            actual == expected,
+            "{} hashes to decdn:{}, not the --hash decdn:{}",
+            input.display(),
+            actual.to_hex(),
+            expected.to_hex()
+        );
+    }
+    let file = tokio::fs::File::open(input)
+        .await
+        .with_context(|| format!("open the input {}", input.display()))?;
+    let len = file
+        .metadata()
+        .await
+        .with_context(|| format!("read the length of {}", input.display()))?
+        .len();
+    let mut plain = UnsealReader::new(file, len, keys);
+    if is_stdio(&args.output) {
+        let mut out = tokio::io::stdout();
+        tokio::io::copy(&mut plain, &mut out)
+            .await
+            .context("open the sealed blob")?;
+        out.flush().await.context("flush stdout")?;
+        return Ok(());
+    }
+    let staged = StagedOutput::beside(&args.output)?;
+    let mut out = tokio::fs::File::from_std(staged.writer()?);
+    tokio::io::copy(&mut plain, &mut out)
+        .await
+        .context("open the sealed blob")?;
+    out.flush().await.context("write the plaintext")?;
+    drop(out);
+    staged.persist()?;
+    Ok(())
+}
+
+/// The BLAKE3 hash `text` names, as `decdn:<hex>` or 64 hex digits.
+fn parse_hash(text: &str) -> anyhow::Result<blake3::Hash> {
+    let hex = text.strip_prefix("decdn:").unwrap_or(text);
+    blake3::Hash::from_hex(hex)
+        .map_err(|_| anyhow::anyhow!("--hash is not `decdn:<hex>` or 64 hex digits"))
+}
+
+/// The BLAKE3 hash of the file at `path`.
+fn hash_file(path: &Path) -> anyhow::Result<blake3::Hash> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("open the input {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(file)
+        .with_context(|| format!("hash the input {}", path.display()))?;
+    Ok(hasher.finalize())
 }
 
 /// The header of the sealed blob at `path`: only its first
