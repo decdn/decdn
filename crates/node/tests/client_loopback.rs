@@ -2367,7 +2367,7 @@ impl StalledDelivery {
             // Exactly the advertised-rate minimum for the bytes served, which
             // clears the handler's exact per-delta `verify_rate`. The
             // node applies no cumulative rate-floor check — the delivery floor
-            // is a redemption-time credit clamp only.
+            // only prices `FeeRouter` vote credit.
             amount: settled.amount,
             bytes_delivered: U256::from(settled.wire_bytes),
             chain_root: B256::ZERO,

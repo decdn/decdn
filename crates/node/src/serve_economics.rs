@@ -14,7 +14,7 @@ const BPS_DENOMINATOR: u64 = 10_000;
 /// Inputs to the buy ceiling, gathered per cache-miss.
 #[derive(Debug, Clone, Copy)]
 pub struct ServeEconomicsCtx {
-    /// The node's own sell rate, per MB, already raised to the on-chain floor.
+    /// The node's own sell rate, per MB: its configured `payment.rate_per_mb`.
     pub sell_rate_per_mb: u64,
     /// Operator basis points (`PaymentPool.operatorBps()`); `(1 - f)` numerator.
     pub operator_bps: u16,

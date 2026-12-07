@@ -367,7 +367,7 @@ async fn run_journey() -> anyhow::Result<()> {
     // ---- 6. ADR 019 Phase 3 state sync, now that the node is servable.
     //
     // The node advertises its configured rate verbatim — the delivery floor is
-    // a redemption-time credit clamp, not a quote gate — so it is enough here
+    // the `FeeRouter` vote-credit price, not a quote gate — so it is enough here
     // that a servable node answers a discovery open with a real rate.
     //
     // A node serves its own backend's content only while it holds an origin

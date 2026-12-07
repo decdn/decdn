@@ -181,7 +181,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 #### Step 3.3 — Configure local rate
 
-Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This rate is advertised verbatim in every `StreamResponse`; the node never raises it to the delivery floor. The floor is a redemption-time credit clamp, not a quote gate ([ADR 003 § Rate-floor enforcement](003-payments.md#rate-floor-enforcement)): a rate below the floor still sells and settles, and only its vote-weight byte credit is clamped. An operator that wants full vote-weight credit sets `rate_per_mb` at or above the current `deliveryFloor`, but this is a revenue choice, not a protocol requirement. Discovery opens are the canonical rate-discovery channel; a rate change reaches each requester in the next signed answer ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
+Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This rate is advertised verbatim in every `StreamResponse`; the node never raises it to the delivery floor. The floor is the `FeeRouter` price of vote credit, not a quote gate ([ADR 003 § Rate-floor enforcement](003-payments.md#rate-floor-enforcement)): a rate below the floor still sells and settles, and the `FeeRouter` credits fewer vote-weight bytes for it. An operator that wants full vote-weight credit sets `rate_per_mb` at or above the current `deliveryFloor`, but this is a revenue choice, not a protocol requirement. Discovery opens are the canonical rate-discovery channel; a rate change reaches each requester in the next signed answer ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
 
 ### Phase 4 — Accepting Paid Delivery
 

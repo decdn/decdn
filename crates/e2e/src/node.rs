@@ -197,11 +197,9 @@ impl NodeFixture {
     /// as a value fixed at startup — so repricing a running node means
     /// rewriting the config and bouncing the process ([`Self::restart`]).
     ///
-    /// The returned value is the configured rate this call wrote. The rate the node
-    /// signs is clamped into the on-chain `[floor, ceiling]` band per response
-    /// (`handlers::client::wire::clamped_rate`), so a caller that needs a raised
-    /// rate asserts on the `rate_per_mb` inside the captured `StreamResponse` —
-    /// the signed bytes that become evidence.
+    /// The returned value is the configured rate this call wrote. The node signs
+    /// that rate verbatim in every `StreamResponse` to a peer outside its
+    /// `payment.free_peers` list.
     pub async fn set_rate_per_mb(&self, rate: u64) -> anyhow::Result<u64> {
         let config = std::fs::read_to_string(&self.config_path).context("read node config")?;
         let rewritten = rewrite_int(&config, "payment", "rate_per_mb", rate)?;

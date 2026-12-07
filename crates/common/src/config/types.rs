@@ -381,7 +381,7 @@ pub struct CacheConfig {
     /// accept a provider to quote — on top of the always-applied bound to the
     /// rate the chosen candidate quoted at discovery. This is a buyer-side ceiling; the node never bounds its own
     /// sell rate (a rate below the on-chain delivery floor still sells and
-    /// settles, with only its vote-weight byte credit clamped at redemption).
+    /// settles; the `FeeRouter` credits fewer vote-weight bytes for it).
     pub max_rate_per_mb: Option<u64>,
     /// Single origin backend for cache pull-through (#437). Absent =>
     /// no origin (unless [`Self::origins`] is set); the node serves only
