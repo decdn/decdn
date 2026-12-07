@@ -191,7 +191,7 @@ contract RegistryCapacityHandler is Test {
         uint256 pk = _nextPk++;
         address to = vm.addr(pk);
         bool active = registry.isRegistered(from);
-        if (active && preFund % 2 == 0) {
+        if (active && uint256(keccak256(abi.encode(preFund))) % 2 == 0) {
             preFund = bound(preFund, 1, 3000e18);
             token.approve(address(registry), preFund);
             registry.fund(to, preFund);
@@ -247,7 +247,9 @@ contract RegistryCapacityHandler is Test {
     ///         so several actions usually share an epoch; the rest jump one to
     ///         two epochs.
     function warp(uint256 secs) external observed {
-        uint256 step = secs % 4 == 0 ? bound(secs, 7 days, 2 * 7 days) : bound(secs, 1 hours, 1 days);
+        uint256 step = uint256(keccak256(abi.encode(secs))) % 4 == 0
+            ? bound(secs, 7 days, 2 * 7 days)
+            : bound(secs, 1 hours, 1 days);
         vm.warp(block.timestamp + step);
     }
 
@@ -271,8 +273,10 @@ contract RegistryCapacityHandler is Test {
 
     /// @dev Read each address's weight for the current and the last fully
     ///      elapsed epoch, and record each sum and capacity read for the
-    ///      first time. Every write lands at the next epoch, so both values
-    ///      are final for these epochs.
+    ///      first time. Every write lands at the next epoch, except the 0
+    ///      `migrate` writes for its fresh target at the current one, which
+    ///      lands before the handler first reads the target; so both values
+    ///      are final when read.
     function _observe() internal {
         uint64 cur = _epoch();
         for (uint64 e = cur - 1; e <= cur; e++) {

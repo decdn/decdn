@@ -253,10 +253,11 @@ contract PaymentPoolHandler is Test {
         if (_poolIds.length == 0) return;
         bytes32 poolId = _pickPool(poolSeed);
         PaymentPoolBase.Pool memory p = pool.getPool(poolId);
+        // forge-lint: disable-next-line(block-timestamp)
+        bool inGrace = block.timestamp < p.disputeDeadline;
         if (p.status != PaymentPoolBase.Status.Closing) {
             vm.expectRevert(PaymentPoolBase.PoolNotClosing.selector);
-            // forge-lint: disable-next-line(block-timestamp)
-        } else if (block.timestamp < p.disputeDeadline) {
+        } else if (inGrace) {
             vm.expectRevert(PaymentPoolBase.GraceWindowActive.selector);
         } else {
             reclaims++;
@@ -265,10 +266,11 @@ contract PaymentPoolHandler is Test {
     }
 
     /// @notice Advance time: three in four steps are short (1 minute to 3
-    ///         days); the rest are long enough (3 to 40 days) to pass grace
-    ///         windows, issuer windows and capability expiries.
+    ///         days); the rest are long (3 to 40 days), past every 48-hour
+    ///         grace and issuer window and often past a capability's expiry
+    ///         (up to 30 days).
     function warp(uint256 secs) external checked {
-        uint256 step = secs % 4 == 0 ? bound(secs, 3 days, 40 days) : bound(secs, 1 minutes, 3 days);
+        uint256 step = _sub(secs, 0) % 4 == 0 ? bound(secs, 3 days, 40 days) : bound(secs, 1 minutes, 3 days);
         vm.warp(block.timestamp + step);
     }
 
@@ -276,7 +278,7 @@ contract PaymentPoolHandler is Test {
     // Signing
     // -----------------------------------------------------------------
 
-    /// @dev Half the time the newest pool, so redemptions build up on one
+    /// @dev At least half the time the newest pool, so redemptions build up on one
     ///      pool; otherwise any pool.
     function _pickPool(uint256 seed) internal view returns (bytes32) {
         if (_sub(seed, 0) % 2 == 0) return _poolIds[_poolIds.length - 1];
@@ -296,9 +298,8 @@ contract PaymentPoolHandler is Test {
     ///      the owner sign it. One in four has an issuer key sign it, which
     ///      registers while the key is an active issuer or a revoked one
     ///      inside its `validUntil`, and is rejected if the owner never made
-    ///      it an issuer. One in eight expires before it lands, and a zero cap
-    ///      never registers. Records in `r` whether the signing key may sign
-    ///      for the pool now.
+    ///      it an issuer. One in eight expires before it lands. Records in `r`
+    ///      whether the signing key may sign for the pool now.
     function _capability(Redeem memory r, uint256 seed)
         internal
         view
@@ -478,13 +479,13 @@ contract PaymentPoolHandler is Test {
 
 /// @title PaymentPool invariants
 /// @notice The pool holds exactly every live pool's unspent deposit plus
-///         every operator's unswept share; each pool's redeemed total is what
-///         its signers spent and its lanes were paid; no pool pays out more
-///         than its deposit and no signer more than its cap; only the owner
-///         or a valid issuer sets terms, and only the signer's own key moves
-///         a lane, never past its claim; capability terms, lane watermarks
-///         and pool status only move forward; and a lane's bytes advance only
-///         by the share its payment covers.
+///         the unswept protocol share accrued under every operator; each
+///         pool's redeemed total is what its signers spent and its lanes were
+///         paid; no pool pays out more than its deposit and no signer more
+///         than its cap; only the owner or a valid issuer sets terms, and only
+///         the signer's own key moves a lane, never past its claim; capability
+///         terms, lane watermarks and pool status only move forward; and a
+///         lane's bytes advance only by the share its payment covers.
 /// forge-config: default.invariant.fail-on-revert = true
 contract PaymentPoolInvariantTest is Test {
     uint32 internal constant SRC_DOMAIN = 3;
