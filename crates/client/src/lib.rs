@@ -203,6 +203,8 @@ pub mod uri;
 // Hidden engine seams with `//!` docs in their own files: how a paid fetch
 // finds holders, builds and funds its lanes, and records what they paid. The
 // `decdn` CLI drives them; they carry no stability promise.
+#[doc(hidden)]
+pub mod capability_pool;
 /// What a failed lane, lane build, or discovery means for the acquire loop
 /// (ADR 039 § Failure handling: reassign-only tail): a pure classifier over
 /// `anyhow::Error`.

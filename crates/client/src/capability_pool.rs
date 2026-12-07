@@ -2,17 +2,18 @@
 //! § Delegated capabilities). A capability's EIP-712 domain binds one
 //! contract, its payment chain id and address, so its signature recovers to
 //! the pool's owner or one of its issuers under that contract's domain only.
-//! The gateway's capability registration and `decdn get --capability` both
-//! resolve the pool here.
+//! The gateway's capability registration, `decdn get --capability` and a
+//! sponsored client all resolve the pool here.
 
 use alloy::primitives::Address;
-use decdn_client::session::PaymentPoolChain;
 use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::{CapabilityGrant, Deployment, PoolId};
 
+use crate::session::PaymentPoolChain;
+
 /// Why a capability resolves to no configured pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CapabilityPoolError {
+pub enum CapabilityPoolError {
     /// The capability's signature is malformed.
     Malformed(String),
     /// Every configured pool was read, and none has an owner or issuer that
@@ -24,11 +25,11 @@ pub(crate) enum CapabilityPoolError {
 
 /// What one pool's chain state says about the key a capability recovers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct PoolSigner {
+pub struct PoolSigner {
     /// The pool's on-chain owner; zero when the pool does not exist.
-    pub(crate) owner: Address,
+    pub owner: Address,
     /// Whether the key may sign capabilities for the pool as an issuer now.
-    pub(crate) issuer: bool,
+    pub issuer: bool,
 }
 
 impl std::fmt::Display for CapabilityPoolError {
@@ -45,11 +46,7 @@ impl std::error::Error for CapabilityPoolError {}
 
 /// Whether a pool whose chain state is `on_chain` accepts a capability its
 /// signature recovers to `signed_by`: the key is the owner or an issuer.
-pub(crate) fn signer_matches(
-    on_chain: PoolSigner,
-    signed_by: Address,
-    pool_id: PoolId,
-) -> Result<(), String> {
+fn signer_matches(on_chain: PoolSigner, signed_by: Address, pool_id: PoolId) -> Result<(), String> {
     if on_chain.owner.is_zero() {
         Err(format!(
             "pool {pool_id} does not exist on this deployment\n"
@@ -75,7 +72,7 @@ pub(crate) fn signer_matches(
 /// [`CapabilityPoolError::Unread`] when no pool matches and a read failed,
 /// and [`CapabilityPoolError::NoMatch`] when every pool was read and none
 /// matches.
-pub(crate) async fn capability_pool<F, Fut>(
+pub async fn capability_pool<F, Fut>(
     grant: &CapabilityGrant,
     pools: &[PaymentPoolChain],
     read_signer: F,
@@ -126,12 +123,12 @@ where
 /// # Errors
 ///
 /// The RPC URL is malformed, or a read fails.
-pub(crate) async fn read_pool_signer(
+pub async fn read_pool_signer(
     pool: &PaymentPoolChain,
     pool_id: PoolId,
     key: Address,
 ) -> anyhow::Result<PoolSigner> {
-    let rpc = decdn_client::provider::build_read_provider(&pool.rpc_url)?;
+    let rpc = crate::provider::build_read_provider(&pool.rpc_url)?;
     let contract = PaymentPool::new(pool.deployment.payment_pool, rpc);
     let owner = contract.getPool(pool_id).call().await?.owner;
     let issuer = !owner.is_zero() && owner != key && contract.isIssuer(pool_id, key).call().await?;

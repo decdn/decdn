@@ -175,6 +175,7 @@ use alloy::primitives::{Address, B256, U256};
 use anyhow::Context as _;
 use bytes::Bytes;
 use decdn_client::bundle::{BundleManifest, MalformedManifest};
+use decdn_client::capability_pool::{CapabilityPoolError, capability_pool, read_pool_signer};
 use decdn_client::session::ChainConfig;
 use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::address::parse_nonzero_address;
@@ -194,7 +195,6 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
 
 use decdn_cache::{CacheEngine, CacheMetrics, Flights};
 
-use super::capability_pool::{CapabilityPoolError, capability_pool, read_pool_signer};
 use super::fetch::{
     BlobFetch, CacheStores, Credential, MALFORMED_MANIFEST, MAX_MANIFEST_BYTES, manifest_cap_mb,
     resolve_chain,

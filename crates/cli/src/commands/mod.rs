@@ -8,7 +8,6 @@
 pub(crate) mod activity;
 pub mod bundle_pull;
 pub(crate) mod buyer_store;
-pub(crate) mod capability_pool;
 pub mod chain_ctx;
 pub(crate) mod civil_time;
 pub mod config;

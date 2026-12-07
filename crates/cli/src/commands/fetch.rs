@@ -2347,7 +2347,7 @@ pub(crate) struct Delegation {
     /// The capability the pool owner issued to the delegate key.
     pub(crate) grant: CapabilityGrant,
     /// The configured contract whose on-chain owner of the grant's pool
-    /// signed it ([`super::capability_pool::capability_pool`]). Every fetch
+    /// signed it ([`decdn_client::capability_pool::capability_pool`]). Every fetch
     /// under the delegation pays through it.
     pub(crate) pool: decdn_incentive::Deployment,
 }
@@ -2380,13 +2380,13 @@ pub(crate) async fn resolve_delegation(
     chain.working_deposit = U256::ZERO;
     // The owner read below runs on the configured RPCs.
     chain.config.verify().await?;
-    let pool = super::capability_pool::capability_pool(
+    let pool = decdn_client::capability_pool::capability_pool(
         &grant,
         &chain.config.payment_pools,
         |pool, pool_id, key| {
             let pool = pool.clone();
             async move {
-                super::capability_pool::read_pool_signer(&pool, pool_id, key)
+                decdn_client::capability_pool::read_pool_signer(&pool, pool_id, key)
                     .await
                     .map_err(|e| format!("{e:#}"))
             }
