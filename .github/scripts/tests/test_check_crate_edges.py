@@ -32,6 +32,7 @@ GRAPH: dict[str, list[str]] = {
     "decdn-protocol": [],
     "decdn-config-types": [],
     "decdn-bao-range": [],
+    "decdn-seal": [],
     "decdn-common": ["decdn-config-types", "decdn-protocol"],
     "decdn-reputation": ["decdn-protocol"],
     "decdn-incentive": ["decdn-common", "decdn-protocol"],
@@ -41,6 +42,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-common",
         "decdn-incentive",
         "decdn-protocol",
+        "decdn-seal",
     ],
     "decdn-node": [
         "decdn-bao-range",
@@ -59,6 +61,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-config-types",
         "decdn-incentive",
         "decdn-protocol",
+        "decdn-seal",
     ],
     "decdn-e2e": [
         "decdn-bao-range",
