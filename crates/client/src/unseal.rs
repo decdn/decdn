@@ -18,8 +18,14 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use decdn_seal::{EpochKey, HEADER_LEN, Header, Layout, MasterKey, Opener, SealError};
+use decdn_seal::{HEADER_LEN, Layout, Opener};
 use tokio::io::{AsyncRead, ReadBuf};
+
+/// The `decdn-seal` key and header types this module's API takes and returns:
+/// a [`KeySet`] holds [`EpochKey`]s and a [`MasterKey`], an [`EpochKeys`]
+/// source answers for a [`Header`] (whose [`ContentId`] names the object), and
+/// a failed open is a [`SealError`].
+pub use decdn_seal::{ContentId, EpochKey, Header, MasterKey, SealError};
 
 /// The in-flight answer of an [`EpochKeys`] source.
 type EpochKeyFuture = Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>>;

@@ -735,6 +735,11 @@ pub fn decdn_client::streamer::Streamer<'_, P, F, O>::recovery(self, alloc::sync
 impl<P, F, O> core::fmt::Debug for decdn_client::streamer::Streamer<'_, P, F, O>
 pub fn decdn_client::streamer::Streamer<'_, P, F, O>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub mod decdn_client::unseal
+pub use decdn_client::unseal::ContentId
+pub use decdn_client::unseal::EpochKey
+pub use decdn_client::unseal::Header
+pub use decdn_client::unseal::MasterKey
+pub use decdn_client::unseal::SealError
 pub struct decdn_client::unseal::KeySet
 impl decdn_client::unseal::KeySet
 pub fn decdn_client::unseal::KeySet::new() -> Self
