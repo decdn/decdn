@@ -62,6 +62,7 @@ categories = ["network-programming", "web-programming"]
 decdn-protocol = { path = "crates/protocol", version = "0.3.1" }
 decdn-config-types = { path = "crates/config-types", version = "0.3.1" }
 decdn-bao-range = { path = "crates/bao-range", version = "0.3.1" }
+decdn-seal = { path = "crates/seal", version = "0.3.1" }
 # Store-only by default: a member that needs `S3Origin` turns on `s3`.
 decdn-cache = { path = "crates/cache", version = "0.3.1", default-features = false }
 decdn-incentive = { path = "crates/incentive", version = "0.3.1" }

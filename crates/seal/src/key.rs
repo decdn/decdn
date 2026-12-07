@@ -103,6 +103,7 @@ impl FromStr for MasterKey {
 /// else. Its text form is `seale1_<epoch>_<key>`: the epoch number is part of
 /// the text, so a set of keys is self-describing. The bytes are zeroed on drop
 /// and `Debug` shows the epoch only.
+#[derive(Clone)]
 pub struct EpochKey {
     epoch: u64,
     key: [u8; KEY_LEN],

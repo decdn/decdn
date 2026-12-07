@@ -67,7 +67,7 @@ ALLOWED: dict[str, frozenset[str]] = {
     "decdn-incentive": frozenset({"decdn-common", "decdn-protocol"}),
     "decdn-cache": frozenset({"decdn-bao-range", "decdn-config-types", "decdn-protocol"}),
     "decdn-client": frozenset(
-        {"decdn-bao-range", "decdn-common", "decdn-incentive", "decdn-protocol"}
+        {"decdn-bao-range", "decdn-common", "decdn-incentive", "decdn-protocol", "decdn-seal"}
     ),
     "decdn-node": frozenset(
         {

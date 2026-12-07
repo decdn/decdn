@@ -299,6 +299,8 @@ pub mod source;
 /// each holder's health, lane, and retry timing behind the injected
 /// [`source_set::SourceProvider`] seam.
 pub mod source_set;
+// Docs live in `unseal.rs` as `//!`, for the same reason as `sink` above.
+pub mod unseal;
 
 // The SDK surface: the two faces, the setup sequence the crate guide walks
 // through, and every type their signatures name.

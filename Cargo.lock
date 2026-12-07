@@ -2843,6 +2843,7 @@ dependencies = [
  "decdn-common",
  "decdn-incentive",
  "decdn-protocol",
+ "decdn-seal",
  "futures-util",
  "icu_normalizer",
  "insta",
