@@ -376,8 +376,7 @@ async fn scan_pool(
         in_week,
         in_since,
         share: Some(ProtocolShare {
-            pending_micro_usdc: u64::try_from(pending.usdcAmount).unwrap_or(u64::MAX),
-            pending_bytes: u64::try_from(pending.servedBytes).unwrap_or(u64::MAX),
+            pending_micro_usdc: u64::try_from(pending).unwrap_or(u64::MAX),
         }),
     })
 }

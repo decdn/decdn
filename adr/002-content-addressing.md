@@ -56,8 +56,7 @@ Whether a node relays a miss it cannot serve from itself — a blob it neither h
 interface IPublisherRegistry {
     // Namespace creation — permissionless. The first successful call from a
     // given address implicitly registers it as a publisher (no separate
-    // registration step). Every call — including the first — reverts if it
-    // would push namespaceCount(caller) above maxNamespacesPerPublisher.
+    // registration step). No per-publisher cap applies.
     function createNamespace() external returns (uint256 namespaceId);
 
     // Namespace ownership transfer in two steps. transferNamespace (owner
@@ -71,24 +70,17 @@ interface IPublisherRegistry {
     function ownerOf(uint256 namespaceId) external view returns (address);
     function namespaceCount(address publisher) external view returns (uint256);
     function pendingOwnerOf(uint256 namespaceId) external view returns (address);
-    function maxNamespacesPerPublisher() external view returns (uint64);
-
-    // Governable parameter setter (GOVERNANCE_ROLE; standard 48h timelock).
-    // Bounds enforced at the contract layer per ADR 009:
-    //   - maxNamespacesPerPublisher: [1, 1000]
-    function setMaxNamespacesPerPublisher(uint256 newMax) external;
 
     // Events
     event NamespaceCreated(uint256 indexed namespaceId, address indexed owner);
     event NamespaceTransferStarted(uint256 indexed namespaceId, address indexed from, address indexed to);
     event NamespaceTransferred(uint256 indexed namespaceId, address indexed from, address indexed to);
-    event MaxNamespacesPerPublisherUpdated(uint256 oldValue, uint256 newValue);
 }
 ```
 
 `PublisherRegistry` records namespace ownership and lifecycle. The hash→namespace association is supplied by the requester at fetch time (see [§ Hash-to-namespace association](#hash-to-namespace-association)). Origin authorization for a namespace lives in `OriginAssignment` ([ADR 011](011-content-takedown.md#origin-assignment-authority)).
 
-The per-publisher namespace cap is a governable parameter with safety bounds (see [ADR 009](009-governance.md#adr-009-governance-model)). The default is `maxNamespacesPerPublisher = 100` (anti-squatting; bounded `[1, 1000]`). It is stored on `PublisherRegistry` itself and updated via `setMaxNamespacesPerPublisher` under the standard `TimelockController` delay (`172800` seconds / 48 h); the contract enforces the safety bounds at the setter and rejects out-of-range writes regardless of caller. The `maxNamespacesPerPublisher` cap is enforced at both `createNamespace` and `acceptNamespace` (on the recipient; self-transfers exempt), so it cannot be bypassed by minting namespaces under throwaway addresses and transferring them to a single publisher.
+`PublisherRegistry` sets no cap on the namespaces of a publisher. `createNamespace` writes one owner per sequential id, and no on-chain code enumerates the namespaces of an address. A namespace gives no power by itself: a publisher must pass the vetting policy to seat an origin ([ADR 011](011-content-takedown.md#origin-assignment-authority)).
 
 ### Namespace transfer
 

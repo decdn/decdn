@@ -107,13 +107,16 @@ log "deploying governance-chain suite (DeployProtocol)"
 # operator-terms hash (OperatorRegistry rejects the zero sentinel). For local dev
 # any non-zero placeholder is fine; production supplies keccak256(TERMS.md).
 # DeployProtocol also requires INITIAL_VETTER (a deploy with no genesis
-# VETTER_ROLE holder is a governance deadlock); the local deployer plays it.
+# VETTER_ROLE holder cannot vet any publisher); the local deployer plays it.
+# It requires FOUNDATION (the FOUNDATION_ROLE holder); the local deployer plays
+# it, so it keeps FOUNDATION_ROLE after the handoff.
 # It requires LAUNCH_K (the burn share the operator budgets assume) and
 # FEE_RECIPIENT (never the Timelock); the local deployer receives the fees.
 USDC_ADDRESS="$USDC" \
 CCTP_MESSAGE_TRANSMITTER="$CCTP" \
 CCTP_TOKEN_MESSENGER="$CCTP" \
 EMERGENCY_MULTISIG="$ACC1_ADDR" \
+FOUNDATION="$ACC0_ADDR" \
 INITIAL_TOKEN_HOLDER="$ACC0_ADDR" \
 INITIAL_VETTER="$ACC0_ADDR" \
 LAUNCH_K="$K_WAD" \
@@ -139,24 +142,6 @@ PAUSER="$ACC1_ADDR" \
 forge script script/DeployPaymentPool.s.sol:DeployPaymentPool \
   --rpc-url "$RPC_URL" --sender "$ACC0_ADDR" --private-key "$ACC0_KEY" --broadcast
 [[ -f "$POOL_MANIFEST" ]] || die "pool deploy did not write $POOL_MANIFEST"
-
-# --- List the pool as known ---------------------------------------------------
-# A sweep earns vote weight only from a pool that governance lists in
-# FeeRouter. The Timelock holds GOVERNANCE_ROLE; act as it on anvil.
-POOL=$(jq -r '.contracts.PaymentPool // empty' "$POOL_MANIFEST")
-FEE_ROUTER=$(jq -r '.contracts.FeeRouter // empty' "$MANIFEST")
-TIMELOCK=$(jq -r '.contracts.TimelockController // empty' "$MANIFEST")
-for v in POOL FEE_ROUTER TIMELOCK; do
-  [[ "${!v}" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "manifest missing/invalid address for $v"
-done
-log "listing PaymentPool $POOL as a known pool of $RECEIVER"
-cast rpc anvil_impersonateAccount "$TIMELOCK" --rpc-url "$RPC_URL" >/dev/null
-cast rpc anvil_setBalance "$TIMELOCK" 0xDE0B6B3A7640000 --rpc-url "$RPC_URL" >/dev/null
-cast send "$FEE_ROUTER" "setKnownPool(address,uint32,address,bool)" "$RECEIVER" 0 "$POOL" true \
-  --from "$TIMELOCK" --unlocked --rpc-url "$RPC_URL" >/dev/null
-cast rpc anvil_stopImpersonatingAccount "$TIMELOCK" --rpc-url "$RPC_URL" >/dev/null
-[ "$(cast call "$FEE_ROUTER" "isKnownPool(address,uint32,address)(bool)" "$RECEIVER" 0 "$POOL" \
-  --rpc-url "$RPC_URL")" = "true" ] || die "FeeRouter does not list the pool ${POOL} as a known pool"
 
 # --- Distribute operator budgets ---------------------------------------------
 log "distributing TOKEN budgets to accounts #2-#4 (${EPOCHS} epochs at k=${K_WAD})"

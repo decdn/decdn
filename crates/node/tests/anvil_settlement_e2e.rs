@@ -124,7 +124,7 @@ const DEPLOYER_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 // it would desync alloy's cached nonce ("nonce too low").
 const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
-const RATE_PER_MB: u64 = 10; // µUSDC per MiB (within deliveryFloor/ceiling)
+const RATE_PER_MB: u64 = 10; // µUSDC per MiB
 const MIB: usize = 1024 * 1024;
 
 // The redeem threshold sits below the seller stream's ~15 µUSDC claim so the
@@ -904,16 +904,14 @@ async fn run_e2e() -> anyhow::Result<()> {
         "on-chain redeem never landed (normalized v-byte not accepted, or capability lane not registered)"
     );
 
-    // Protocol share: the redeem credited its byte delta and the protocol's
-    // USDC share to the operator's pending sweep (`pending(operator)`), which
-    // a sweep carries to the governance chain's `FeeRouter`. Which voucher the
-    // single redeem lands on is timing-dependent, so assert it grew, not an
-    // exact value.
+    // Protocol share: the redeem credited the protocol's USDC share to the
+    // operator's pending sweep (`pending(operator)`), which a sweep carries to
+    // the governance chain's `FeeRouter`. Which voucher the single redeem
+    // lands on is timing-dependent, so assert it grew, not an exact value.
     let pending = pool_read.pending(node_addr).call().await?;
     anyhow::ensure!(
-        pending.servedBytes > U256::ZERO,
-        "PaymentPool.pending did not credit the operator's served bytes: {}",
-        pending.servedBytes
+        pending > U256::ZERO,
+        "PaymentPool.pending did not credit the operator's protocol share: {pending}"
     );
 
     // ------------------------------------------------------------
@@ -1604,6 +1602,7 @@ async fn run_deploy_script(
             .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
+            .env("FOUNDATION", DEPLOYER_ADDR)
             // DeployProtocol.s.sol requires a genesis VETTER_ROLE holder (a deploy
             // with none can vet no publisher and is a governance deadlock). This
             // suite exercises settlement, not vetting; the deployer plays the role.

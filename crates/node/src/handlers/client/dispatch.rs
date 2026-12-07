@@ -542,11 +542,7 @@ impl ClientHandler {
         // tier: zero for a peer in `payment.free_peers`, decided here, before
         // any pool gate (ADR 005 § Quote rules); the configured `rate_per_mb`,
         // quoted verbatim, for every other peer. The QUIC handshake proves the
-        // peer's NodeId, so no other peer can claim the zero quote. The
-        // delivery floor never rewrites the rate — a sub-floor rate still
-        // sells, and the floor prices only the vote-weight credit the
-        // governance chain's `FeeRouter` grants on a sweep (ADR 003 §
-        // Rate-floor enforcement).
+        // peer's NodeId, so no other peer can claim the zero quote.
         let rate_per_mb = self.quote_for(&peer);
         let free = rate_per_mb == 0;
 

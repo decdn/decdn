@@ -19,7 +19,7 @@ interface IGovernorTimelock {
 
 /// @title TransitionToGovernor — end the ADR 009 bootstrap-multisig phase.
 /// @notice ADR 009 § Bootstrap-multisig phase: at launch the operator set is too
-///         thin for served-bytes-weighted DAO voting to be safe against a cheap
+///         thin for capacity-weighted DAO voting to be safe against a cheap
 ///         operator-fleet takeover, so `DeployProtocol` (with `BOOTSTRAP_MULTISIG`
 ///         set) seats the bootstrap multisig as the `TimelockController`'s sole
 ///         `PROPOSER_ROLE`/`CANCELLER_ROLE` holder and grants `DecdnGovernor`

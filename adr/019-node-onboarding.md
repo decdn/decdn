@@ -78,7 +78,7 @@ An origin runs Step 2.3 only. Registration needs no deposit ([ADR 042 § Origins
 
 Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
 
-Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It caps the operator's vote credit per epoch at `d × epochLength × 125 000` bytes ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)). A higher declaration costs more burn and buys only a higher vote cap.
+Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It sets the operator's vote weight, capped by the share cap ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). A higher declaration costs more burn and buys only more vote weight.
 
 **Gas:** one small governance-chain transaction.
 
@@ -181,7 +181,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 #### Step 3.3 — Configure local rate
 
-Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This rate is advertised verbatim in every `StreamResponse`; the node never raises it to the delivery floor. The floor is a redemption-time credit clamp, not a quote gate ([ADR 003 § Rate-floor enforcement](003-payments.md#rate-floor-enforcement)): a rate below the floor still sells and settles, and only its vote-weight byte credit is clamped. An operator that wants full vote-weight credit sets `rate_per_mb` at or above the current `deliveryFloor`, but this is a revenue choice, not a protocol requirement. Discovery opens are the canonical rate-discovery channel; a rate change reaches each requester in the next signed answer ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
+Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This rate is advertised verbatim in every `StreamResponse`; the rate is a revenue choice, and it has no effect on vote weight. Discovery opens are the canonical rate-discovery channel; a rate change reaches each requester in the next signed answer ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
 
 ### Phase 4 — Accepting Paid Delivery
 
@@ -193,12 +193,11 @@ After Phase 3, the node can accept connections immediately, even before its run 
 | # | Check | How to verify |
 |---|-------|---------------|
 | 1 | Node participates in the current epoch | `OperatorRegistry.isActiveNode(nodeId)` returns `true` |
-| 2 | Rate floor loaded | Node has `deliveryFloor` in memory |
-| 3 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
-| 4 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
-| 5 | Reachability known | The bring-up reachability log line reports the public address as registered, or reports the node as behind NAT. `decdn_node_public_address` carries the same result. |
+| 2 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
+| 3 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
+| 4 | Reachability known | The bring-up reachability log line reports the public address as registered, or reports the node as behind NAT. `decdn_node_public_address` carries the same result. |
 
-A node satisfying all five criteria is ready to:
+A node satisfying all four criteria is ready to:
 
 - Answer discovery opens and accept paid `StreamRequest` messages on `cdn/client/v1`
 - Earn USDC via voucher-based payment pools opened by clients and other nodes
@@ -216,11 +215,9 @@ the software grants itself.
 
 Two external mechanisms do the actual work, and both are already in place.
 
-**No governance weight.** `FeeRouter` credits served bytes only while the
-operator participates, and caps them per epoch by the capacity the operator
-pays for ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
-An operator that never registered never participates, so every delivered byte
-credits zero weight.
+**No governance weight.** Vote weight is the capacity an operator pays the
+burn for, counted only while the operator participates ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
+An operator that never registered never participates, so it holds zero weight.
 
 **No counterparty.** A client selects an upstream from the on-chain registry.
 It recovers each signed answer to the operator address that the registry binds
@@ -258,9 +255,9 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 - The operator runs `decdn node update-multiaddrs` when the host's public address changes, or when the bring-up line names a missing address. The node does not submit the update itself. The pkarr record carries the new address in the meantime.
 - When a forwarded or load-balancer address changes, the operator updates `network.external_addrs` and restarts the node. The pkarr record then carries the new address. The operator also runs `decdn node update-multiaddrs` for the registry record.
-- A governable cooldown prevents rapid address flipping by a compromised key ([ADR 003 § Multiaddr Update Policy](003-payments.md#multiaddr-update-policy)).
+- No contract limits the update rate. An update costs about 60k gas and changes only what clients dial first, so a compromised key gains no spend from a flip ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
 
-**Multiaddr encoding:** `multiaddrs` is a packed `bytes` field: a sequence of `(uint16 length, bytes data)` entries. Each entry is a QUIC multiaddr string (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1`). A dual-stack node registers one entry per family on the same port (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1` and `/ip6/2001:db8::10/udp/4433/quic-v1`). Maximum total size: 1,024 bytes (governable).
+**Multiaddr encoding:** `multiaddrs` is a packed `bytes` field: a sequence of `(uint16 length, bytes data)` entries. Each entry is a QUIC multiaddr string (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1`). A dual-stack node registers one entry per family on the same port (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1` and `/ip6/2001:db8::10/udp/4433/quic-v1`). Maximum total size: 1,024 bytes (a contract constant).
 
 ### Re-Onboarding after Deregistration
 
@@ -268,7 +265,7 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 A node that deregistered must re-onboard. The flow is identical to initial onboarding with three differences:
 
-1. **Tenure restarts.** The new run starts in the epoch after the re-registration, and `participatingSince` moves to it. The `age_ramp` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)) restarts with it. The join takes the live `minDeclaredMbps` as the new floor ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
+1. **Tenure restarts.** The new run starts in the epoch after the re-registration, and `participatingSince` moves to it. The `age_ramp` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)) restarts with it. The join takes the live `minDeclaredMbps` as the new floor ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
 
 2. **`registrationNonce` is incremented.** On deregistration, `registrationNonce[nodeId]` is incremented. The operator must sign a fresh `ed25519Signature` with the new nonce before calling `registerNode` again.
 
@@ -284,7 +281,7 @@ Cache-and-serve operators handle third-party content the network does not inspec
 
 **Acceptance at registration.** Accepting the network's operator terms is a precondition of registration. The terms ship as text embedded in the node software; `decdn node register` (and `decdn setup`) displays them and requires an explicit affirmative acknowledgement before proceeding — registration does not continue without it. Acceptance is carried in the registration transaction the operator signs at [Step 2.3](#step-23--register-node): its calldata carries `termsHash = keccak256(termsText)`, and the contract emits `TermsAccepted(nodeId, termsHash, timestamp)`. The displayed text is the exact preimage of the hash, so the operator assents to precisely the bytes recorded on-chain — there is no external document to fetch or substitute.
 
-**Governance-canonical terms version.** `OperatorRegistry` holds the canonical `currentTermsHash` as a governance parameter, swapped through `setCurrentTermsHash` under `GOVERNANCE_ROLE` (`DecdnGovernor` after timelock) — the same control surface as the other tunable parameters, with no privileged owner path. Registration enforces the current version: `registerNode` reverts if the submitted `termsHash` does not equal `currentTermsHash`. A hash carries no `[floor, ceiling]` safety rail because it has no monotonic direction; the rail is instead a governance norm that every proposal setting `currentTermsHash` references the document text and its review record. Governance *adopts* the canonical version — it does not author or adjudicate the wording. A terms revision is therefore an ordinary parameter change: the network may launch with an initial version and adopt a reviewed successor later by bumping the hash, with no contract migration.
+**Foundation-canonical terms version.** `OperatorRegistry` holds the canonical `currentTermsHash`, swapped through `setCurrentTermsHash` under `FOUNDATION_ROLE`. The foundation is the legal representative that authors the terms, so it publishes each revision with no vote and no timelock delay. Registration enforces the current version: `registerNode` reverts if the submitted `termsHash` does not equal `currentTermsHash`. A hash carries no `[floor, ceiling]` safety rail because it has no monotonic direction; the rail is instead a norm that every revision of `currentTermsHash` references the document text and its review record. A terms revision is therefore a single foundation call: the network may launch with an initial version and adopt a reviewed successor later by bumping the hash, with no contract migration.
 
 Enforcement is evaluated **at registration only**. A later bump of `currentTermsHash` binds new registrants; operators already registered under a prior version keep their recorded acceptance, which continues to evidence notice and assent at the time they joined. Tooling may prompt existing operators to re-accept a new version, but the cache-serving role does not require it.
 
@@ -311,11 +308,11 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 
 - Operators have a single, ordered reference for joining the PoC testnet.
 - A node participates from the epoch after its deposit covers one epoch, so every peer sees the same participating set for a whole epoch.
-- All startup prerequisites (rate floor, notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
+- All startup prerequisites (notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
 - Re-onboarding after deregistration is explicitly covered, preventing nonce confusion.
 - Onboarding records an explicit operator-duty floor, foreclosing the unaware-operator posture without adding any on-chain content gate.
-- Terms versioning is an ordinary governance parameter (`currentTermsHash`), so the network can launch with an initial version and adopt a reviewed successor by a hash bump, with no contract migration.
+- Terms versioning is a foundation-set value (`currentTermsHash`), so the network can launch with an initial version and adopt a reviewed successor by a hash bump, with no contract migration.
 
 ### Negative
 

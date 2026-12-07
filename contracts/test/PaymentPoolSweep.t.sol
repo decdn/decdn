@@ -12,7 +12,6 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 import { MintableUSDC } from "./mocks/MintableUSDC.sol";
-import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 import { CctpMessage, MockMessageTransmitterV2, MockTokenMessengerV2 } from "./mocks/MockCctp.sol";
 
 /// @notice The payment-chain side of the split: the operator share paid at
@@ -37,7 +36,6 @@ contract PaymentPoolSweepTest is Test {
     MockTokenMessengerV2 internal srcMessenger;
     MockTokenMessengerV2 internal dstMessenger;
     MockMessageTransmitterV2 internal transmitter;
-    MockOperatorRegistry internal opReg;
     FeeRouter internal router;
     CctpSweepReceiver internal receiver;
     PaymentPool internal pool;
@@ -50,7 +48,7 @@ contract PaymentPoolSweepTest is Test {
     address internal feeRecipient = address(0xD7);
     uint64 internal expiry;
 
-    event Swept(address indexed operator, uint256 servedBytes, uint256 amount);
+    event Swept(address indexed operator, uint256 amount);
     event SweepSent(uint256 amount, uint256 maxFee);
 
     function setUp() public {
@@ -69,20 +67,9 @@ contract PaymentPoolSweepTest is Test {
         dstMessenger.setLocalToken(CctpMessage.toBytes32(address(srcUsdc)), dstUsdc);
         srcMessenger.setRemote(DST, address(dstMessenger));
 
-        opReg = new MockOperatorRegistry(EPOCH);
-        opReg.set(operator, true, 1000);
-        router = new FeeRouter({
-            usdc_: dstUsdc,
-            operatorRegistry_: opReg,
-            feeRecipient_: feeRecipient,
-            epochLength_: EPOCH,
-            windowEpochs_: 13,
-            deliveryFloor_: 1,
-            admin: address(this)
-        });
+        router = new FeeRouter(dstUsdc, feeRecipient, address(this));
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
         pool = _deploy(srcMessenger, address(receiver), OPERATOR_BPS, pauser);
-        router.setKnownPool(address(receiver), SRC, address(pool), true);
 
         srcUsdc.mint(owner, 100_000e6);
         vm.prank(owner);
@@ -165,7 +152,7 @@ contract PaymentPoolSweepTest is Test {
         return pool.redeemMany(batches);
     }
 
-    function _pending(address op) internal view returns (uint256 servedBytes, uint256 usdc) {
+    function _pending(address op) internal view returns (uint256) {
         return pool.pending(op);
     }
 
@@ -183,7 +170,6 @@ contract PaymentPoolSweepTest is Test {
         ops = new address[](n);
         for (uint256 i = 0; i < n; i++) {
             ops[i] = address(uint160(0x10000 + i));
-            opReg.set(ops[i], true, 1000);
             _redeem(poolId, ops[i], amount, servedBytes);
         }
     }
@@ -221,9 +207,7 @@ contract PaymentPoolSweepTest is Test {
         uint256 paid = _redeem(id, operator, 100e6, 5_000_000);
         assertEq(paid, 100e6);
         assertEq(srcUsdc.balanceOf(operator), 60e6, "operatorBps same-tx");
-        (uint256 b, uint256 u) = _pending(operator);
-        assertEq(u, 40e6, "protocol share pending");
-        assertEq(b, 5_000_000, "bytes pending, unclamped");
+        assertEq(_pending(operator), 40e6, "protocol share pending");
         assertEq(srcUsdc.balanceOf(address(pool)), DEPOSIT - 60e6, "pool keeps deposit minus payout");
     }
 
@@ -238,9 +222,7 @@ contract PaymentPoolSweepTest is Test {
         bytes32 id = _open();
         _redeem(id, operator, 10e6, 100);
         _redeem(id, operator, 30e6, 300);
-        (uint256 b, uint256 u) = _pending(operator);
-        assertEq(u, 12e6);
-        assertEq(b, 300);
+        assertEq(_pending(operator), 12e6);
     }
 
     function test_redeem_operatorBpsWholeLeavesNothingPending() public {
@@ -249,9 +231,7 @@ contract PaymentPoolSweepTest is Test {
         srcUsdc.approve(address(pool), type(uint256).max);
         bytes32 id = _open();
         _redeem(id, operator, 10e6, 7);
-        (uint256 b, uint256 u) = _pending(operator);
-        assertEq(u, 0);
-        assertEq(b, 7);
+        assertEq(_pending(operator), 0);
         assertEq(srcUsdc.balanceOf(operator), 10e6);
     }
 
@@ -263,11 +243,9 @@ contract PaymentPoolSweepTest is Test {
     function test_sweep_sendsTheSmallestShare() public {
         bytes32 id = _open();
         _redeem(id, operator, 5, 1);
-        (, uint256 u) = _pending(operator);
-        assertEq(u, 2, "a share of 2 base units");
+        assertEq(_pending(operator), 2, "a share of 2 base units");
         pool.sweep(_one(operator));
-        (, u) = _pending(operator);
-        assertEq(u, 0, "pending usdc reset");
+        assertEq(_pending(operator), 0, "pending usdc reset");
         assertEq(uint256(bytes32(_slice(srcMessenger.lastMessage(), 148 + 68, 32))), 2, "amount");
     }
 
@@ -276,15 +254,13 @@ contract PaymentPoolSweepTest is Test {
         _redeem(id, operator, 100e6, 5_000_000);
 
         vm.expectEmit(true, true, true, true, address(pool));
-        emit Swept(operator, 5_000_000, 40e6);
+        emit Swept(operator, 40e6);
         vm.expectEmit(true, true, true, true, address(pool));
         emit SweepSent(40e6, 0);
         vm.prank(stranger);
         pool.sweep(_one(operator));
 
-        (uint256 b, uint256 u) = _pending(operator);
-        assertEq(u, 0, "pending usdc reset");
-        assertEq(b, 0, "pending bytes reset");
+        assertEq(_pending(operator), 0, "pending usdc reset");
         assertEq(srcUsdc.balanceOf(address(pool)), DEPOSIT - 100e6, "protocol share left the pool");
 
         bytes memory m = srcMessenger.lastMessage();
@@ -295,7 +271,7 @@ contract PaymentPoolSweepTest is Test {
         assertEq(bytes32(_slice(m, 148 + 100, 32)), CctpMessage.toBytes32(address(pool)), "messageSender");
         assertEq(uint256(bytes32(_slice(m, 148 + 132, 32))), 0, "maxFee without getMinFeeAmount");
         PaymentPoolBase.SweepShare[] memory want = new PaymentPoolBase.SweepShare[](1);
-        want[0] = PaymentPoolBase.SweepShare({ operator: operator, servedBytes: 5_000_000, amount: 40e6 });
+        want[0] = PaymentPoolBase.SweepShare({ operator: operator, amount: 40e6 });
         assertEq(_slice(m, 148 + 228, m.length - 148 - 228), abi.encode(want), "hookData");
     }
 
@@ -316,9 +292,7 @@ contract PaymentPoolSweepTest is Test {
         pool.sweep(ops);
 
         for (uint256 i = 0; i < ops.length; i++) {
-            (uint256 b, uint256 left) = _pending(ops[i]);
-            assertEq(left, 0, "pending usdc reset");
-            assertEq(b, 0, "pending bytes reset");
+            assertEq(_pending(ops[i]), 0, "pending usdc reset");
         }
         bytes memory m = srcMessenger.lastMessage();
         assertEq(uint256(bytes32(_slice(m, 148 + 68, 32))), 10e6, "one burn of the total");
@@ -326,7 +300,6 @@ contract PaymentPoolSweepTest is Test {
         assertEq(shares.length, 5);
         for (uint256 i = 0; i < shares.length; i++) {
             assertEq(shares[i].operator, ops[i], "input order");
-            assertEq(shares[i].servedBytes, 7);
             assertEq(shares[i].amount, 2e6);
         }
     }
@@ -336,7 +309,7 @@ contract PaymentPoolSweepTest is Test {
         address[] memory ops = _operators(id, 3, 10e6, 9);
         for (uint256 i = 0; i < ops.length; i++) {
             vm.expectEmit(true, true, true, true, address(pool));
-            emit Swept(ops[i], 9, 4e6);
+            emit Swept(ops[i], 4e6);
         }
         vm.expectEmit(true, true, true, true, address(pool));
         emit SweepSent(12e6, 0);
@@ -350,7 +323,7 @@ contract PaymentPoolSweepTest is Test {
         pool.sweep(ops);
         assertEq(_lastShares().length, max);
         // The burn body stays under CCTP V2's 8192-byte `maxMessageBodySize`.
-        assertEq(srcMessenger.lastMessage().length - 148, 3364, "message body size");
+        assertEq(srcMessenger.lastMessage().length - 148, 2340, "message body size");
     }
 
     function test_sweep_revertsEmpty() public {
@@ -391,8 +364,7 @@ contract PaymentPoolSweepTest is Test {
         PaymentPoolBase.SweepShare[] memory shares = _lastShares();
         assertEq(shares.length, 1);
         assertEq(shares[0].operator, operator);
-        (, uint256 u) = _pending(operator);
-        assertEq(u, 0);
+        assertEq(_pending(operator), 0);
     }
 
     /// A batch whose every entry is empty moves nothing.
@@ -405,11 +377,10 @@ contract PaymentPoolSweepTest is Test {
     }
 
     /// The sweep lands end to end: CCTP mints to the receiver, which deposits
-    /// into FeeRouter and credits each operator.
+    /// into FeeRouter and pays the fee recipient.
     function test_sweep_landsInFeeRouter() public {
         bytes32 id = _open();
         address other = address(0xCAFE);
-        opReg.set(other, true, 1000);
         _redeem(id, operator, 100e6, 5_000_000);
         _redeem(id, other, 50e6, 2_000_000);
         address[] memory ops = new address[](2);
@@ -418,12 +389,9 @@ contract PaymentPoolSweepTest is Test {
         pool.sweep(ops);
         receiver.receiveSweep(srcMessenger.lastMessage(), hex"01");
 
-        uint64 epoch = uint64(block.timestamp / EPOCH);
         assertEq(dstUsdc.balanceOf(feeRecipient), 60e6, "fee recipient takes the protocol share");
         assertEq(dstUsdc.balanceOf(operator), 0, "operator paid only on the payment chain");
         assertEq(dstUsdc.balanceOf(address(router)), 0, "router holds nothing");
-        assertEq(router.bytesPerEpoch(operator, epoch), 5_000_000, "operator credit");
-        assertEq(router.bytesPerEpoch(other, epoch), 2_000_000, "other credit");
     }
 
     /// Gas of a full batch on both chains, logged per operator. The receive
@@ -466,7 +434,6 @@ contract PaymentPoolSweepTest is Test {
         vm.cool(address(transmitter));
         vm.cool(address(router));
         vm.cool(address(receiver));
-        vm.cool(address(opReg));
     }
 
     function _sweepGas(address[] memory ops) internal returns (uint256) {

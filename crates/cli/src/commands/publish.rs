@@ -158,8 +158,7 @@ pub(crate) enum NamespaceStatus {
     /// [`decdn_incentive::tx::send_broadcast_unknown`] reads as uncertain.
     /// The transaction may have
     /// minted a namespace, but no hash was captured, so the outcome is unknown
-    /// and a blind retry can burn quota against `maxNamespacesPerPublisher`
-    /// (#1577).
+    /// and a blind retry can mint a second namespace (#1577).
     MaybeBroadcast,
     /// The transaction was broadcast but its receipt was unreadable, so a
     /// namespace may or may not exist. Keeps the hash — the only handle on it.
@@ -314,8 +313,7 @@ async fn namespace_create(
             // Every decode failure below happens AFTER the namespace exists
             // on-chain, so it must not short-circuit the receipt — the tx hash is
             // the only handle the publisher has on a namespace whose id was lost,
-            // and a blind retry mints a second one against
-            // `maxNamespacesPerPublisher`. The receipt's hash always exists on a
+            // and a blind retry mints a second one. The receipt's hash always exists on a
             // confirmed create, so `Created` carries it unconditionally.
             Ok(receipt) => {
                 created = decode_created_namespace(&receipt);
@@ -378,19 +376,15 @@ async fn namespace_create(
 /// Extra guidance to attach to a `namespace create` failure, or `None` when the
 /// underlying error already says everything true.
 ///
-/// A namespace cannot be un-created, and creating it already incremented
-/// `namespaceCount` against `maxNamespacesPerPublisher` — so an operator who
-/// retries blind burns quota to mint a second one while the first stays owned
-/// with its id still unrecovered. That warning is only honest once something
-/// reached the chain: a rejected send minted nothing and has no hash to point
-/// at. It is also the modal failure, since `NamespaceCapReached` is
-/// `createNamespace`'s only revert and so surfaces from the pre-flight gas
-/// estimate, before anything is broadcast.
+/// A namespace cannot be un-created, so an operator who retries blind mints a
+/// second one while the first stays owned with its id still unrecovered. That
+/// warning is only honest once something reached the chain: a rejected send
+/// minted nothing and has no hash to point at.
 const fn namespace_failure_context(status: NamespaceStatus) -> Option<&'static str> {
     match status {
         NamespaceStatus::InFlight(_) => Some(
             "the transaction was broadcast — check the tx above before re-running, since a \
-             create that landed already counts against maxNamespacesPerPublisher",
+             create that landed already minted a namespace",
         ),
         // A send whose broadcast is unknown may have minted too, but has no hash
         // to point at, so the note sends the operator to this signer's own
@@ -398,7 +392,7 @@ const fn namespace_failure_context(status: NamespaceStatus) -> Option<&'static s
         NamespaceStatus::MaybeBroadcast => Some(
             "the send returned no tx hash, but the transaction may be in a mempool — check \
              this signer's pending and mined transactions before re-running, since a create that \
-             landed already counts against maxNamespacesPerPublisher",
+             landed already minted a namespace",
         ),
         // Names a log query rather than the receipt's own log, and deliberately
         // not `ownerOf`. `ownerOf` maps id → owner, so it needs the very id that
@@ -517,7 +511,7 @@ fn single_tx_receipt(decoded: Option<String>, tx: Option<B256>) -> String {
 const ADD_ORIGIN_HINT: &str = "the signer must be a vetted publisher (see `decdn publish vet`) \
      and own the namespace; the operator must \
      be a registered node, not blacklisted, not already seated, and must fit under \
-     maxOriginsPerNamespace";
+     the per-namespace origin cap";
 
 /// What happened to one operator in the seating loop.
 ///

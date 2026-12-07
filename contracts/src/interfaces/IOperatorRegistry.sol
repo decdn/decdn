@@ -3,14 +3,12 @@ pragma solidity 0.8.28;
 
 /// @title IOperatorRegistry
 /// @notice The `OperatorRegistry` reads other protocol contracts make:
-///         `FeeRouter` gates and clamps vote credit with them, `DecdnGovernor`
-///         reads tenure and the per-epoch clamp, and `OriginAssignment`
-///         checks registration and follows a `migrate` (ADR 042, ADR 036 §
-///         Formula).
+///         `DecdnGovernor` reads participation, tenure and declared capacity,
+///         and `OriginAssignment` checks registration and follows a `migrate`
+///         (ADR 042, ADR 036 § Formula).
 /// @dev    Epochs are `block.timestamp / epochLength()`.
 interface IOperatorRegistry {
-    /// @notice The epoch length in seconds (7 days). `FeeRouter` asserts it
-    ///         equals its own, so both contracts index the same epochs.
+    /// @notice The epoch length in seconds (7 days).
     function epochLength() external view returns (uint64);
 
     /// @notice True while `operator` holds a registered node. Origins register
@@ -45,4 +43,12 @@ interface IOperatorRegistry {
     ///         before the operator's first run. The value says nothing about
     ///         participation; callers check `isParticipating` for that.
     function declaredMbpsAtEpoch(address operator, uint64 epoch) external view returns (uint256);
+
+    /// @notice The network sum of the capacity operators pay for in `epoch`,
+    ///         in Mbps. It counts every operator whose stored account holds a
+    ///         run, so a lapsed operator stays in the sum until someone calls
+    ///         `poke` for it. The sum is therefore at least the sum of
+    ///         `declaredMbpsAtEpoch` over the participating operators. A read
+    ///         for a past epoch never changes.
+    function totalDeclaredMbpsAtEpoch(uint64 epoch) external view returns (uint256);
 }

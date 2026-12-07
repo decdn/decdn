@@ -55,6 +55,11 @@ contract OriginAssignmentTest is Test {
 
     uint256 internal constant NS = 1;
     bytes32 internal constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
+    bytes32 internal constant FOUNDATION_ROLE = keccak256("FOUNDATION_ROLE");
+
+    /// @dev Holds `GOVERNANCE_ROLE` only. `admin` also holds `FOUNDATION_ROLE`
+    ///      and plays the foundation in these tests.
+    address internal gov = address(0x60F);
 
     function setUp() public {
         opReg = new MockOperatorRegistry(7 days);
@@ -64,6 +69,11 @@ contract OriginAssignmentTest is Test {
         policy = new ManualVettingPolicy(admin, admin);
 
         oa = new OriginAssignment(opReg, registry, IVettingPolicy(address(policy)), admin);
+        vm.startPrank(admin);
+        oa.grantRole(FOUNDATION_ROLE, admin);
+        oa.grantRole(GOVERNANCE_ROLE, gov);
+        policy.grantRole(FOUNDATION_ROLE, admin);
+        vm.stopPrank();
 
         registry.setOwner(NS, publisher);
         registry.setNamespaceCount(publisher, 1);
@@ -219,25 +229,31 @@ contract OriginAssignmentTest is Test {
     /// duplicate — ADR 011 § Edge cases states that unconditionally, and
     /// `TooManyOrigins` would name a count the set never reaches.
     function test_addOrigin_duplicateOutranksCapWhenFull() public {
-        vm.prank(admin);
-        oa.setMaxOriginsPerNamespace(1);
         _vet(publisher);
-        _seat(opA);
+        _seatFull();
 
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.DuplicateOperator.selector, opA));
-        oa.addOrigin(NS, opA);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.DuplicateOperator.selector, address(0x1000)));
+        oa.addOrigin(NS, address(0x1000));
     }
 
     function test_addOrigin_revertsAtCap() public {
-        vm.prank(admin);
-        oa.setMaxOriginsPerNamespace(1);
         _vet(publisher);
-        _seat(opA);
+        _seatFull();
+        assertEq(oa.MAX_ORIGINS_PER_NAMESPACE(), 10);
 
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.TooManyOrigins.selector, uint256(2), uint256(1)));
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.TooManyOrigins.selector, uint256(11), uint256(10)));
         oa.addOrigin(NS, opB);
+    }
+
+    /// @dev Seat ten registered operators, filling the namespace.
+    function _seatFull() internal {
+        for (uint160 i = 0; i < 10; i++) {
+            address op = address(0x1000 + i);
+            opReg.setRegistered(op, true);
+            _seat(op);
+        }
     }
 
     /// The #1107 regression, stated as an invariant: seating B validates B and
@@ -489,66 +505,71 @@ contract OriginAssignmentTest is Test {
 
     /// The move swaps one seat for another, so a full set still takes it.
     function test_prune_reseatsAtCap() public {
-        _vetAndSeatBoth();
-        vm.prank(admin);
-        oa.setMaxOriginsPerNamespace(2);
+        _vet(publisher);
+        _seatFull();
         address opD = address(0xD);
-        opReg.setRegistered(opA, false);
-        opReg.setMigratedTo(opA, opD);
+        address first = address(0x1000);
+        opReg.setRegistered(first, false);
+        opReg.setMigratedTo(first, opD);
         opReg.setRegistered(opD, true);
 
-        oa.pruneInactiveOrigin(NS, opA);
+        oa.pruneInactiveOrigin(NS, first);
 
         assertTrue(oa.isAuthorizedOrigin(NS, opD));
-        assertEq(oa.getOrigins(NS).length, 2);
+        assertEq(oa.getOrigins(NS).length, 10);
     }
 
     // -----------------------------------------------------------------
-    // Governance setters
+    // Foundation setter
     // -----------------------------------------------------------------
 
-    /// ADR 011 § Contract promises each governance setter emits its own update
-    /// event. Nothing asserted the payloads, so a swapped old/new argument — the
-    /// classic slip in a two-value update event — would ship silently.
-    function test_governanceSetters_emitOldThenNew() public {
+    /// ADR 011 § Contract promises the setter emits its update event. A swapped
+    /// old/new argument would ship silently without this payload check.
+    function test_setVettingPolicy_emitsOldThenNew() public {
         RejectAllVettingPolicy rejectAll = new RejectAllVettingPolicy();
         vm.expectEmit(true, true, true, true);
         emit OriginAssignment.VettingPolicyUpdated(address(policy), address(rejectAll));
         vm.prank(admin);
         oa.setVettingPolicy(IVettingPolicy(address(rejectAll)));
-
-        vm.expectEmit(true, true, true, true);
-        emit OriginAssignment.MaxOriginsPerNamespaceUpdated(10, 5);
-        vm.prank(admin);
-        oa.setMaxOriginsPerNamespace(5);
     }
 
-    function test_setMaxOrigins_enforcesBounds() public {
-        vm.prank(admin);
-        vm.expectRevert(
-            abi.encodeWithSelector(OriginAssignment.ParamOutOfBounds.selector, uint256(0), uint256(1), uint256(50))
-        );
-        oa.setMaxOriginsPerNamespace(0);
-        vm.prank(admin);
-        vm.expectRevert(
-            abi.encodeWithSelector(OriginAssignment.ParamOutOfBounds.selector, uint256(51), uint256(1), uint256(50))
-        );
-        oa.setMaxOriginsPerNamespace(51);
-    }
-
-    /// Both governance setters share one role gate; a missing `onlyRole` on
-    /// either would hand anyone the power to swap the vetting policy or move the
-    /// per-namespace origin cap.
-    function test_governanceSetters_rejectNonGovernance() public {
-        bytes memory denied =
-            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, stranger, GOVERNANCE_ROLE);
+    /// `setVettingPolicy` needs `FOUNDATION_ROLE`. A stranger and a
+    /// `GOVERNANCE_ROLE`-only account are both denied.
+    function test_setVettingPolicy_onlyFoundation() public {
         RejectAllVettingPolicy rejectAll = new RejectAllVettingPolicy();
-        vm.startPrank(stranger);
-        vm.expectRevert(denied);
+        vm.prank(stranger);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, stranger, FOUNDATION_ROLE)
+        );
         oa.setVettingPolicy(IVettingPolicy(address(rejectAll)));
-        vm.expectRevert(denied);
-        oa.setMaxOriginsPerNamespace(5);
-        vm.stopPrank();
+        vm.prank(gov);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, gov, FOUNDATION_ROLE)
+        );
+        oa.setVettingPolicy(IVettingPolicy(address(rejectAll)));
+    }
+
+    /// The governance branch of `removeOrigin` belongs to the foundation, not
+    /// to a `GOVERNANCE_ROLE`-only account.
+    function test_removeOrigin_governanceOnlyDenied() public {
+        _vetAndSeatBoth();
+        vm.prank(gov);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotNamespaceOwner.selector, NS, gov));
+        oa.removeOrigin(NS, opA);
+    }
+
+    /// A `GOVERNANCE_ROLE`-only account cannot lift a suspension.
+    function test_lift_governanceOnlyDenied() public {
+        _grantEmergency();
+        _suspend(NS);
+        vm.prank(gov);
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotFoundationOrEmergency.selector, gov));
+        oa.liftSuspension(NS);
+    }
+
+    /// `FOUNDATION_ROLE` is administered by `GOVERNANCE_ROLE`.
+    function test_foundationRole_isGovernanceAdministered() public view {
+        assertEq(oa.getRoleAdmin(FOUNDATION_ROLE), GOVERNANCE_ROLE);
     }
 
     /// `isVettedPublisher` is a public mapping, so `InterfaceFreeze` cannot
@@ -871,16 +892,24 @@ contract OriginAssignmentTest is Test {
         _grantEmergency();
         _suspend(NS);
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotGovernanceOrEmergency.selector, stranger));
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotFoundationOrEmergency.selector, stranger));
         oa.liftSuspension(NS);
         vm.prank(publisher);
-        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotGovernanceOrEmergency.selector, publisher));
+        vm.expectRevert(abi.encodeWithSelector(OriginAssignment.NotFoundationOrEmergency.selector, publisher));
         oa.liftSuspension(NS);
     }
 
-    /// Governance assigns and rotates the emergency authority.
-    function test_emergencyRole_isGovernanceAdministered() public view {
-        assertEq(oa.getRoleAdmin(EMERGENCY_ROLE), GOVERNANCE_ROLE);
+    /// The foundation assigns and rotates the emergency authority.
+    function test_emergencyRole_isFoundationAdministered() public view {
+        assertEq(oa.getRoleAdmin(EMERGENCY_ROLE), FOUNDATION_ROLE);
+    }
+
+    function test_emergencyRole_governanceCannotGrant() public {
+        vm.prank(gov);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, gov, FOUNDATION_ROLE)
+        );
+        oa.grantRole(EMERGENCY_ROLE, emergency);
     }
 
     function test_suspensionEventTopics_frozen() public pure {

@@ -13,12 +13,6 @@ import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 ///         roles, so there is no handoff: every parameter below is fixed for the
 ///         contract's life.
 ///
-///         The pool's sweeps earn vote weight only after governance lists it on
-///         the governance chain with `FeeRouter.setKnownPool(SWEEP_RECIPIENT,
-///         <this chain's CCTP domain>, pool, true)`, an ordinary proposal
-///         (ADR 016 § Bridge adapters). Until then its sweeps pay the fee
-///         recipient and credit no weight.
-///
 ///         Required env vars:
 ///           - `USDC_ADDRESS`          — native USDC on this chain
 ///           - `CCTP_TOKEN_MESSENGER`  — this chain's CCTP V2 `TokenMessengerV2`
@@ -72,12 +66,8 @@ contract DeployPaymentPool is Script {
         vm.stopBroadcast();
 
         _writeManifest(cfg, pool, deployer);
-        // The operator must act on this output: an unlisted pool earns no weight.
         // solhint-disable no-console
         console2.log("PaymentPool:", address(pool));
-        console2.log("Next: list it on the governance chain, or its sweeps earn no vote weight:");
-        console2.log("  FeeRouter.setKnownPool(receiver, <this chain's CCTP domain>, pool, true)");
-        console2.log("  receiver:", cfg.sweepRecipient);
         // solhint-enable no-console
     }
 

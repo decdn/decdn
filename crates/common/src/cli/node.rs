@@ -149,6 +149,14 @@ pub enum NodeCommand {
     /// the capacity is already declared. Pass `--dry-run` to print the plan
     /// without submitting.
     Declare(DeclareArgs),
+    /// Settle lapsed operators via `OperatorRegistry.poke` (ADR 042), so a
+    /// lapsed run leaves the network capacity sum that quorum reads. Checks
+    /// the named operators, or every registered operator with `--all`, and
+    /// pokes those whose run has lapsed but is not yet settled, up to 100 per
+    /// transaction. Sends nothing when there is none. Anyone may poke; the
+    /// signer pays the gas. Pass `--dry-run` to print the plan without
+    /// submitting.
+    Poke(PokeArgs),
     /// Leave the registry on-chain via `deregisterNode` (ADR 003 § Node
     /// Registry), the reverse of `decdn node register`. The node stops
     /// participating, and its deposit stays in the registry, withdrawable
@@ -188,10 +196,9 @@ pub enum NodeCommand {
     /// Like the other on-chain `node` subcommands this talks to the chain, not
     /// a running node's admin RPC, and signs with the operator Ethereum key.
     /// The node must be active; the contract's guardrails — the
-    /// `maxMultiaddrSize` byte ceiling and the `multiaddrUpdateCooldown`
-    /// between updates — are pre-checked and reported before the send. Pass
-    /// `--dry-run` to print the plan (packed size, ceiling, cooldown state)
-    /// without submitting.
+    /// `maxMultiaddrSize` byte ceiling — is pre-checked and reported before the
+    /// send. Pass `--dry-run` to print the plan (packed size, ceiling) without
+    /// submitting.
     UpdateMultiaddrs(UpdateMultiaddrsArgs),
     /// (Re)attest this node's region on-chain via `OperatorRegistry.updateRegion`
     /// (ADR 030). The one-command fix for a node that registered the wrong
@@ -883,6 +890,28 @@ pub struct DeclareArgs {
     /// lower live `minDeclaredMbps`.
     #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
+
+    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
+    #[command(flatten)]
+    pub chain: ChainArgs,
+}
+
+/// `decdn node poke (ADDR... | --all)` — settle lapsed operators via
+/// `OperatorRegistry.poke` (ADR 042).
+#[derive(Args, Debug)]
+pub struct PokeArgs {
+    /// Operator addresses to settle. At least one, unless `--all`.
+    #[arg(
+        value_name = "ADDR",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    pub operators: Vec<String>,
+
+    /// Scan every registered operator instead of naming them, and settle
+    /// each lapsed one. Lists only the lapsed operators it finds.
+    #[arg(long)]
+    pub all: bool,
 
     /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
     #[command(flatten)]

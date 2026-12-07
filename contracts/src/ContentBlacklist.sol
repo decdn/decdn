@@ -12,7 +12,7 @@ import { GovernedAccessControl } from "./GovernedAccessControl.sol";
 ///         looks up and tests it against the lists of the regions it follows. A
 ///         reader who does not already know `H` learns nothing from a tag.
 /// @dev    Only the body registered for a region writes that region's list.
-///         Governance registers and deregisters bodies. The contract holds no
+///         The `FOUNDATION_ROLE` holder registers and deregisters bodies. The contract holds no
 ///         funds, makes no external calls and has no pause.
 contract ContentBlacklist is GovernedAccessControl {
     using EnumerableSet for EnumerableSet.Bytes32Set;
@@ -184,9 +184,9 @@ contract ContentBlacklist is GovernedAccessControl {
     // Regional bodies (ADR 011 § Regional bodies)
     // -----------------------------------------------------------------
 
-    /// @notice Bind `body` to `region`. Governance only. One body per region
-    ///         and one region per body.
-    function registerRegionalBody(bytes32 region, address body) external onlyRole(GOVERNANCE_ROLE) {
+    /// @notice Bind `body` to `region`. `FOUNDATION_ROLE` only. One body per
+    ///         region and one region per body.
+    function registerRegionalBody(bytes32 region, address body) external onlyRole(FOUNDATION_ROLE) {
         if (region == bytes32(0)) revert MissingRegion();
         if (body == address(0)) revert ZeroAddress();
         address current = regionalBodyOf[region];
@@ -200,9 +200,9 @@ contract ContentBlacklist is GovernedAccessControl {
         emit RegionalBodyRegistered(region, body);
     }
 
-    /// @notice Unbind `region`'s body. Governance only. The region's tags stay
-    ///         listed.
-    function deregisterRegionalBody(bytes32 region) external onlyRole(GOVERNANCE_ROLE) {
+    /// @notice Unbind `region`'s body. `FOUNDATION_ROLE` only. The region's
+    ///         tags stay listed.
+    function deregisterRegionalBody(bytes32 region) external onlyRole(FOUNDATION_ROLE) {
         address body = regionalBodyOf[region];
         if (body == address(0)) revert RegionalBodyNotRegistered(region);
         delete regionalBodyOf[region];

@@ -15,11 +15,6 @@ const OPERATOR: Address = Address::repeat_byte(0x0E);
 const POOL: Address = Address::repeat_byte(0xB0);
 const RECEIVER: Address = Address::repeat_byte(0xC5);
 const TRANSMITTER: Address = Address::repeat_byte(0xD7);
-const FEE_ROUTER: Address = Address::repeat_byte(0xFE);
-const CONTRACTS: GovernanceContracts = GovernanceContracts {
-    transmitter: TRANSMITTER,
-    fee_router: FEE_ROUTER,
-};
 const SWEEP_TX: B256 = B256::repeat_byte(0x55);
 
 const OTHER: Address = Address::repeat_byte(0x0F);
@@ -127,10 +122,9 @@ fn receipt(logs: Vec<Log>) -> TransactionReceipt {
     }
 }
 
-fn swept(operator: Address, amount: u64, bytes: u64) -> LogData {
+fn swept(operator: Address, amount: u64) -> LogData {
     PaymentPool::Swept {
         operator,
-        servedBytes: U256::from(bytes),
         amount: U256::from(amount),
     }
     .encode_log_data()
@@ -149,17 +143,16 @@ fn sweep_sent(amount: u64, max_fee: u64) -> LogData {
 #[test]
 fn swept_shares_and_total_are_read_from_the_pools_events() {
     let r = receipt(vec![
-        log(Address::repeat_byte(0x01), swept(OPERATOR, 9, 9)),
+        log(Address::repeat_byte(0x01), swept(OPERATOR, 9)),
         log(Address::repeat_byte(0x01), sweep_sent(9, 9)),
-        log(POOL, swept(OPERATOR, 1_500_000, 4_096)),
-        log(POOL, swept(OTHER, 500_000, 1_024)),
+        log(POOL, swept(OPERATOR, 1_500_000)),
+        log(POOL, swept(OTHER, 500_000)),
         log(POOL, sweep_sent(2_000_000, 7)),
     ]);
     let events = swept_from_receipt(&r, POOL);
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].operator, OPERATOR);
     assert_eq!(events[0].amount, U256::from(1_500_000u64));
-    assert_eq!(events[0].servedBytes, U256::from(4_096u64));
     assert_eq!(events[1].operator, OTHER);
     let sent = sweep_sent_from_receipt(&r, POOL).expect("the pool's SweepSent");
     assert_eq!(sent.amount, U256::from(2_000_000u64));
@@ -169,16 +162,15 @@ fn swept_shares_and_total_are_read_from_the_pools_events() {
 }
 
 /// The hook data is `abi.encode(SweepShare[])`: an offset word, the length,
-/// then one `(operator, servedBytes, amount)` entry per operator. This pins
+/// then one `(operator, amount)` entry per operator. This pins
 /// the decode to the layout `CctpSweepReceiver` decodes.
 #[test]
 fn sweep_shares_decode_the_hook_data_layout() {
     let mut hook = Vec::new();
     hook.extend_from_slice(U256::from(0x20u64).to_be_bytes::<32>().as_slice());
     hook.extend_from_slice(U256::from(2u64).to_be_bytes::<32>().as_slice());
-    for (operator, bytes, amount) in [(OPERATOR, 4_096u64, 1_500_000u64), (OTHER, 1_024, 500_000)] {
+    for (operator, amount) in [(OPERATOR, 1_500_000u64), (OTHER, 500_000)] {
         hook.extend_from_slice(operator.into_word().as_slice());
-        hook.extend_from_slice(U256::from(bytes).to_be_bytes::<32>().as_slice());
         hook.extend_from_slice(U256::from(amount).to_be_bytes::<32>().as_slice());
     }
     let mut message = vec![0u8; HOOK_DATA];
@@ -186,7 +178,6 @@ fn sweep_shares_decode_the_hook_data_layout() {
     let shares = sweep_shares(&message).expect("the hook data decodes");
     assert_eq!(shares.len(), 2);
     assert_eq!(shares[0].operator, OPERATOR);
-    assert_eq!(shares[0].servedBytes, U256::from(4_096u64));
     assert_eq!(shares[0].amount, U256::from(1_500_000u64));
     assert_eq!(shares[1].operator, OTHER);
     assert_eq!(
@@ -194,12 +185,10 @@ fn sweep_shares_decode_the_hook_data_layout() {
         vec![
             PaymentPool::SweepShare {
                 operator: OPERATOR,
-                servedBytes: U256::from(4_096u64),
                 amount: U256::from(1_500_000u64),
             },
             PaymentPool::SweepShare {
                 operator: OTHER,
-                servedBytes: U256::from(1_024u64),
                 amount: U256::from(500_000u64),
             },
         ]
@@ -227,11 +216,6 @@ fn a_repeated_sweep_transaction_is_kept_once() {
 /// finality thresholds, then a burn body whose hook data is a two-operator
 /// batch: `OPERATOR` with 1.5 USDC and `OTHER` with 0.5 USDC.
 fn cctp_message(source: u32, nonce: B256, caller: Address) -> Bytes {
-    cctp_message_from(source, nonce, caller, POOL)
-}
-
-/// A sweep message whose burn body names `sender` as its `messageSender`.
-fn cctp_message_from(source: u32, nonce: B256, caller: Address, sender: Address) -> Bytes {
     let mut m = Vec::new();
     m.extend_from_slice(&1u32.to_be_bytes());
     m.extend_from_slice(&source.to_be_bytes());
@@ -243,18 +227,16 @@ fn cctp_message_from(source: u32, nonce: B256, caller: Address, sender: Address)
     m.extend_from_slice(&2_000u32.to_be_bytes());
     m.extend_from_slice(&2_000u32.to_be_bytes());
     let mut body = [0u8; 228];
-    body[100..132].copy_from_slice(sender.into_word().as_slice());
+    body[100..132].copy_from_slice(POOL.into_word().as_slice());
     m.extend_from_slice(&body);
     m.extend_from_slice(
         &vec![
             PaymentPool::SweepShare {
                 operator: OPERATOR,
-                servedBytes: U256::from(4_096u64),
                 amount: U256::from(1_500_000u64),
             },
             PaymentPool::SweepShare {
                 operator: OTHER,
-                servedBytes: U256::from(1_024u64),
                 amount: U256::from(500_000u64),
             },
         ]
@@ -284,8 +266,8 @@ fn sweep_receipt() -> TransactionReceipt {
         message: cctp_message(3, B256::ZERO, RECEIVER),
     };
     receipt(vec![
-        log(POOL, swept(OPERATOR, 1_500_000, 4_096)),
-        log(POOL, swept(OTHER, 500_000, 1_024)),
+        log(POOL, swept(OPERATOR, 1_500_000)),
+        log(POOL, swept(OTHER, 500_000)),
         log(POOL, sweep_sent(2_000_000, 0)),
         log(Address::repeat_byte(0xEE), sent.encode_log_data()),
     ])
@@ -328,22 +310,11 @@ fn sweep_tx() -> SweepTx {
 }
 
 /// Receive one sweep against a mocked governance chain whose `usedNonces`
-/// answers `used` and whose `isKnownPool` answers `known`.
-async fn receive(used: bool, known: bool, iris_message: Bytes, dry_run: bool) -> Vec<ReceiveLine> {
-    receive_on(&Asserter::new(), used, known, iris_message, dry_run).await
-}
-
-/// [`receive`] on `asserter`, which keeps the requests sent.
-async fn receive_on(
-    asserter: &Asserter,
-    used: bool,
-    known: bool,
-    iris_message: Bytes,
-    dry_run: bool,
-) -> Vec<ReceiveLine> {
+/// answers `used`.
+async fn receive(used: bool, iris_message: Bytes, dry_run: bool) -> Vec<ReceiveLine> {
+    let asserter = Asserter::new();
     let server = iris(&iris_message).await;
     asserter.push_success(&Bytes::from(U256::from(u8::from(used)).abi_encode()));
-    asserter.push_success(&Bytes::from(known.abi_encode()));
     let governance = ProviderBuilder::new().connect_mocked_client(asserter.clone());
     let client = iris::client().unwrap();
     let wait = IrisWait {
@@ -361,7 +332,7 @@ async fn receive_on(
         wait: &wait,
         dry_run,
     };
-    receive_one(&sweep_tx(), &sweep_receipt(), CONTRACTS, &on)
+    receive_one(&sweep_tx(), &sweep_receipt(), TRANSMITTER, &on)
         .await
         .unwrap()
 }
@@ -372,7 +343,7 @@ async fn receive_on(
 #[tokio::test]
 async fn an_already_received_sweep_is_skipped() {
     let message = cctp_message(3, B256::repeat_byte(0x01), RECEIVER);
-    let lines = receive(true, true, message, false).await;
+    let lines = receive(true, message, false).await;
     assert_eq!(
         lines,
         vec![ReceiveLine {
@@ -382,8 +353,6 @@ async fn an_already_received_sweep_is_skipped() {
             batch_operators: Some(2),
             share_micro_usdc: Some(1_500_000),
             receive_tx: None,
-            known_pool: None,
-            credit_bytes: None,
         }]
     );
 }
@@ -393,61 +362,16 @@ async fn an_already_received_sweep_is_skipped() {
 #[tokio::test]
 async fn a_pending_then_complete_sweep_is_ready_to_receive() {
     let message = cctp_message(3, B256::repeat_byte(0x02), RECEIVER);
-    let lines = receive(false, true, message, true).await;
+    let lines = receive(false, message, true).await;
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].outcome, "dry_run");
-    assert_eq!(lines[0].known_pool, Some(true));
+    assert_eq!(lines[0].share_micro_usdc, Some(1_500_000));
 }
 
-/// A dry run reads whether `FeeRouter` lists the deployment, before any gas
-/// is spent: a sweep from an unlisted deployment earns no vote weight.
-#[tokio::test]
-async fn a_dry_run_reports_an_unlisted_pool() {
-    let message = cctp_message(3, B256::repeat_byte(0x04), RECEIVER);
-    let lines = receive(false, false, message, true).await;
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].outcome, "dry_run");
-    assert_eq!(lines[0].known_pool, Some(false));
-    assert_eq!(lines[0].credit_bytes, None);
-}
-
-/// The known-pool read names the burn sender and source domain of the
-/// attested message itself, not the deployment the sweep was found under: one
-/// transaction can sweep several deployments to the same receiver.
-#[tokio::test]
-async fn the_known_pool_read_names_the_messages_own_sender() {
-    let sender = Address::repeat_byte(0x5E);
-    let message = cctp_message_from(3, B256::repeat_byte(0x05), RECEIVER, sender);
-    let asserter = Asserter::new();
-    let lines = receive_on(&asserter, false, false, message, true).await;
-    assert_eq!(lines[0].known_pool, Some(false));
-    let call = asserter
-        .take_requests()
-        .into_iter()
-        .filter(|request| request.method() == "eth_call")
-        .map(|request| {
-            let params: Vec<serde_json::Value> =
-                serde_json::from_str(request.params().unwrap().get()).unwrap();
-            let tx = &params[0];
-            let input = tx.get("input").or_else(|| tx.get("data")).unwrap();
-            (
-                tx["to"].as_str().unwrap().parse::<Address>().unwrap(),
-                input.as_str().unwrap().parse::<Bytes>().unwrap(),
-            )
-        })
-        .find(|(to, _)| *to == FEE_ROUTER)
-        .expect("an isKnownPool read");
-    let read = FeeRouter::isKnownPoolCall::abi_decode(&call.1).unwrap();
-    assert_eq!(
-        (read.adapter, read.sourceDomain, read.pool),
-        (RECEIVER, 3, sender)
-    );
-}
-
-/// The text line carries the known-pool answer and the credit, not only the
-/// JSON line.
+/// The text line carries the batch size, this operator's share and the
+/// receive transaction.
 #[test]
-fn the_text_line_reports_known_pool_and_credit() {
+fn the_text_line_reports_the_share() {
     let line = ReceiveLine {
         pool: POOL_ACCOUNT.to_owned(),
         sweep_tx: format!("{SWEEP_TX:#x}"),
@@ -455,39 +379,11 @@ fn the_text_line_reports_known_pool_and_credit() {
         batch_operators: Some(2),
         share_micro_usdc: Some(1_500_000),
         receive_tx: Some("0xab".to_owned()),
-        known_pool: Some(true),
-        credit_bytes: Some(4_096),
     };
     let text = line.text();
-    assert!(text.contains(" known_pool=true"), "{text}");
-    assert!(text.contains(" credit_bytes=4096"), "{text}");
-}
-
-fn deposited(operator: Address, credit: u64) -> LogData {
-    FeeRouter::Deposited {
-        depositor: RECEIVER,
-        operator,
-        amount: U256::from(1_000u64),
-        servedBytes: U256::from(credit),
-        credit: U256::from(credit),
-        epoch: 9,
-    }
-    .encode_log_data()
-}
-
-/// The credit sums this operator's `Deposited` logs from the receiver's
-/// `FeeRouter`; another operator's entry and another emitter's look-alike
-/// log do not count.
-#[test]
-fn credited_bytes_sums_this_operators_deposits_in_the_router() {
-    let receipt = receipt(vec![
-        log(FEE_ROUTER, deposited(OPERATOR, 4_096)),
-        log(FEE_ROUTER, deposited(OTHER, 1_024)),
-        log(FEE_ROUTER, deposited(OPERATOR, 100)),
-        log(Address::repeat_byte(0x99), deposited(OPERATOR, 7)),
-    ]);
-    assert_eq!(credited_bytes(&receipt, FEE_ROUTER, OPERATOR), 4_196);
-    assert_eq!(credited_bytes(&receipt, FEE_ROUTER, THIRD), 0);
+    assert!(text.contains(" batch_operators=2"), "{text}");
+    assert!(text.contains(" share_usdc="), "{text}");
+    assert!(text.contains(" receive_tx=0xab"), "{text}");
 }
 
 /// A message whose destination caller is another contract is not ours to
@@ -513,7 +409,7 @@ async fn a_message_for_another_receiver_is_left_alone() {
         wait: &wait,
         dry_run: false,
     };
-    let lines = receive_one(&sweep_tx(), &sweep_receipt(), CONTRACTS, &on)
+    let lines = receive_one(&sweep_tx(), &sweep_receipt(), TRANSMITTER, &on)
         .await
         .unwrap();
     assert_eq!(lines[0].outcome, "not_for_receiver");
@@ -534,7 +430,7 @@ async fn a_receipt_without_a_cctp_message_is_an_error() {
         wait: &wait,
         dry_run: true,
     };
-    let err = receive_one(&sweep_tx(), &receipt(vec![]), CONTRACTS, &on)
+    let err = receive_one(&sweep_tx(), &receipt(vec![]), TRANSMITTER, &on)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("MessageSent"), "{err}");
@@ -589,7 +485,6 @@ fn a_failed_line_prints_its_tx_and_swept_shares() {
     line.swept = vec![SweptShare {
         operator: OPERATOR,
         micro_usdc: 900,
-        served_bytes: 7,
     }];
     line.fail(SweepOutcome::Failed, &anyhow::anyhow!("no SweepSent event"));
     let text = line.text();
@@ -660,7 +555,7 @@ fn the_run_fails_on_a_failed_or_reverting_pool() {
 
 /// The ABI answer of `pending` with `micro` micro-USDC.
 fn pending_answer(micro: u64) -> Bytes {
-    Bytes::from((U256::from(10u8), U256::from(micro)).abi_encode())
+    Bytes::from(U256::from(micro).abi_encode())
 }
 
 /// A mocked pool that answers `pending` with `shares`, then
@@ -837,7 +732,7 @@ async fn a_failed_simulation_is_an_error() {
 /// The receipt of a sweep of `OPERATOR`'s 900 micro-USDC, with its `SweepSent`
 /// event when `sweep_sent` is true.
 fn landed(sweep_sent: bool) -> TransactionReceipt {
-    let mut logs = vec![log(POOL, swept(OPERATOR, 900, 7))];
+    let mut logs = vec![log(POOL, swept(OPERATOR, 900))];
     if sweep_sent {
         logs.push(log(POOL, self::sweep_sent(900, 3)));
     }

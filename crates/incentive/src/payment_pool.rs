@@ -31,7 +31,7 @@
 //!   `ownerPoolNonce(owner)` (next
 //!   nonce used to derive a pool id), `getPools(owner, offset, limit)` (page
 //!   of an owner's pool ids), `pending(operator)` (the operator's unswept
-//!   protocol share and the served bytes that ride with it), and the issuer
+//!   protocol share), and the issuer
 //!   reads `issuerValidUntil(poolId, issuer)`, `isIssuer(poolId, issuer)` and
 //!   their batch companion `getIssuers(poolIds, issuers)`;
 //! - owner writes: `openPool` (escrow a deposit and derive a fresh
@@ -220,9 +220,8 @@ mod sol_types {
             /// Immutable CCTP domain of the governance chain.
             function sweepDomain() external view returns (uint32);
 
-            /// The operator's unswept protocol share and the paid-proportional
-            /// served bytes that ride with it.
-            function pending(address operator) external view returns (uint256 servedBytes, uint256 usdcAmount);
+            /// The operator's unswept protocol share, in USDC base units.
+            function pending(address operator) external view returns (uint256);
 
             /// Full on-chain pool record.
             function getPool(bytes32 poolId) external view returns (Pool memory);
@@ -363,7 +362,6 @@ mod sol_types {
             /// order is part of the ABI tuple; do not rearrange.
             struct SweepShare {
                 address operator;
-                uint256 servedBytes;
                 uint256 amount;
             }
 
@@ -454,9 +452,9 @@ mod sol_types {
             /// to `owner` and the pool is now `Closed`.
             event PoolReclaimed(bytes32 indexed poolId, address indexed owner, uint256 ownerRefund);
 
-            /// `sweep` sent `amount` and `servedBytes` for `operator` to the
-            /// governance chain. One per swept operator in the batch.
-            event Swept(address indexed operator, uint256 servedBytes, uint256 amount);
+            /// `sweep` sent `amount` for `operator` to the governance chain.
+            /// One per swept operator in the batch.
+            event Swept(address indexed operator, uint256 amount);
 
             /// `sweep` burned the batch total `amount` over CCTP. `maxFee` is
             /// the bridge fee the sweep allowed. One per batch.
@@ -475,41 +473,11 @@ mod sol_types {
         /// `contracts/src/FeeRouter.sol`.
         #[sol(rpc)]
         contract FeeRouter {
-            /// Direct deposit: pulls `amount` USDC from the caller to the fee
-            /// recipient and credits up to `servedBytes` to the caller's own
-            /// vote weight while it participates.
-            function deposit(uint256 servedBytes, uint256 amount) external;
+            /// Pulls `amount` USDC from the caller to the fee recipient.
+            function deposit(uint256 amount) external;
 
-            /// Governance-chain entry for one swept protocol share, normally
-            /// called by a bridge adapter (any caller may call it): pulls `amount` USDC to the fee recipient and
-            /// credits up to `servedBytes` to `operator` only if `pool` on
-            /// `sourceDomain` is a known pool for the calling adapter.
-            function depositSweep(
-                uint32 sourceDomain,
-                address pool,
-                address operator,
-                uint256 servedBytes,
-                uint256 amount
-            ) external;
-
-            /// True if a sweep `adapter` receives from `pool` on
-            /// `sourceDomain` earns vote-weight credit.
-            function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view returns (bool);
-
-            /// USDC base units per MiB that price a deposit's vote-weight
-            /// byte credit.
-            function deliveryFloor() external view returns (uint256);
-
-            /// One deposit landed. `credit` is the bytes added to the
-            /// operator's epoch counter; `epoch` is the arrival epoch.
-            event Deposited(
-                address indexed depositor,
-                address indexed operator,
-                uint256 amount,
-                uint256 servedBytes,
-                uint256 credit,
-                uint64 indexed epoch
-            );
+            /// One deposit landed.
+            event Deposited(address indexed depositor, uint256 amount);
         }
     }
 
@@ -518,8 +486,7 @@ mod sol_types {
         contract CctpSweepReceiver {
             /// Receive one attested CCTP sweep batch and deposit the minted
             /// USDC into `FeeRouter`, pro rata, for each operator in the hook
-            /// data. Permissionless; the deposits earn weight only if the
-            /// burn's sender is a known pool in `FeeRouter`.
+            /// data. Permissionless.
             /// Mirrors `contracts/src/CctpSweepReceiver.sol`.
             function receiveSweep(bytes calldata message, bytes calldata attestation) external;
 

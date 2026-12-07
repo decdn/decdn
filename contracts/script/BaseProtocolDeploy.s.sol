@@ -60,14 +60,19 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                         `_initialProposer` — the Governor, or
 ///                                         the bootstrap multisig when one is
 ///                                         configured (ADR 009).
-///           4. `_wireCrossContractRoles` — peer role grants (emergency multisig
+///           4. `_wireCrossContractRoles` — FOUNDATION_ROLE to the foundation (and
+///                                          transiently to the deployer, so it can
+///                                          grant the roles the foundation admins),
+///                                          then peer role grants (emergency multisig
 ///                                          on OriginAssignment, PAUSER_ROLE on every
 ///                                          Pausable target), run here while the
 ///                                          deployer still holds the role admin so
 ///                                          they skip the Timelock delay they would
 ///                                          otherwise incur post-handoff.
 ///           5. `_handOffGovernance`      — hand GOVERNANCE_ROLE to the Timelock
-///                                          (grant-before-revoke), then renounce
+///                                          (grant-before-revoke), revoke the
+///                                          deployer's transient FOUNDATION_ROLE
+///                                          while it still holds the admin, then renounce
 ///                                          DEFAULT_ADMIN_ROLE to no one (#2028) so
 ///                                          the role table freezes, and finally
 ///                                          renounce the deployer's admin on the
@@ -81,7 +86,8 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          FeeRouter → OperatorRegistry`) or the
 ///                                          fee recipient is mis-wired, if the
 ///                                          deployer still holds
-///                                          GOVERNANCE_ROLE on any target, if the
+///                                          GOVERNANCE_ROLE (or, when it is not the
+///                                          foundation, FOUNDATION_ROLE) on any target, if the
 ///                                          Timelock does not hold GOVERNANCE_ROLE,
 ///                                          if anyone still holds DEFAULT_ADMIN_ROLE
 ///                                          (#2028), if a target lets GOVERNANCE_ROLE
@@ -96,18 +102,19 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 ///                                          the seated address holds the role and
 ///                                          the Governor does not.
 ///           7. `_assertPeerRolesWired`   — reverts if any phase-4 peer-role grant
-///                                          or address binding (pausers, emergency
-///                                          multisig, vetting policy) did not
-///                                          land.
+///                                          or address binding (foundation, pausers,
+///                                          emergency multisig, vetting policy) did
+///                                          not land.
 ///                                          `grantRole` to a wrong address does not
 ///                                          revert, so without this a half-wired
 ///                                          protocol would ship silently.
 abstract contract BaseProtocolDeploy is Script {
     bytes32 internal constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
+    bytes32 internal constant FOUNDATION_ROLE = keccak256("FOUNDATION_ROLE");
     bytes32 internal constant DEFAULT_ADMIN_ROLE = 0x00;
 
-    /// @dev Ethereum mainnet, the governance chain the emergency-multisig and
-    ///      bootstrap-multisig checks apply to.
+    /// @dev Ethereum mainnet, the governance chain the emergency-multisig,
+    ///      foundation and bootstrap-multisig checks apply to.
     uint256 internal constant ETHEREUM_MAINNET_CHAIN_ID = 1;
 
     struct DeployConfig {
@@ -117,6 +124,10 @@ abstract contract BaseProtocolDeploy is Script {
         // Roles + recipients.
         address deployer;
         address emergencyMultisig;
+        // Holder of FOUNDATION_ROLE on every target that has a foundation-gated
+        // call: the legal representative's multisig. Required. The DAO replaces
+        // it with a sensitive proposal.
+        address foundation;
         // Holder of the genesis supply. For a `BetaToken` deploy it is the
         // distributor and must be the deployer, which names the registry on
         // the token in the same deploy.
@@ -128,14 +139,14 @@ abstract contract BaseProtocolDeploy is Script {
         // script deploys.
         address feeRecipient;
         // ManualVettingPolicy VETTER_ROLE holder at genesis (ADR 011). May be
-        // `address(0)`: then no genesis vetter is seated and governance grants
+        // `address(0)`: then no genesis vetter is seated and the foundation grants
         // VETTER_ROLE post-deploy. On the initial testnet this is the operator
         // that approves publishers without a 48-hour Timelock delay.
         address initialVetter;
         // Governance / Timelock
         uint256 timelockDelay;
         // ADR 009 § Bootstrap-multisig phase. `address(0)` (the default) seats
-        // `DecdnGovernor` as the Timelock's proposer, so served-bytes-weighted DAO
+        // `DecdnGovernor` as the Timelock's proposer, so capacity-weighted DAO
         // voting is live from block one. A non-zero address instead seats THIS
         // multisig as the sole proposer and leaves the Governor without the role, so
         // only the multisig can schedule while the operator set is thin. Either way
@@ -147,16 +158,10 @@ abstract contract BaseProtocolDeploy is Script {
         // OperatorRegistry params. `launchK` is the burn share per Mbps per
         // epoch, 18 decimals (ADR 042 § k).
         uint256 launchK;
-        uint256 multiaddrUpdateCooldown;
-        uint256 maxMultiaddrSize;
         // ADR 019 § Terms Acceptance — genesis operator-terms hash
-        // (keccak256 of the shipped TERMS.md). Governance-swappable post-deploy
+        // (keccak256 of the shipped TERMS.md). The foundation swaps it post-deploy
         // via OperatorRegistry.setCurrentTermsHash.
         bytes32 currentTermsHash;
-        // FeeRouter params (ADR 016 § Tunable Economics).
-        uint64 feeRouterEpochLength;
-        uint64 feeRouterWindowEpochs;
-        uint256 feeRouterDeliveryFloor;
         // Governance-chain CCTP V2 contracts the `CctpSweepReceiver` binds.
         IMessageTransmitterV2 cctpMessageTransmitter;
         address cctpTokenMessenger;
@@ -241,10 +246,16 @@ abstract contract BaseProtocolDeploy is Script {
     /// @notice On Ethereum mainnet, `DeployConfig.emergencyMultisig` holds no code, so
     ///         it cannot be the multisig ADR 009 § Emergency Multisig specifies.
     error EmergencyMultisigNotAContract(address account);
+    /// @notice On Ethereum mainnet, `DeployConfig.foundation` is the deployer EOA,
+    ///         so one key would hold the moderation and legal-exposure powers.
+    error FoundationIsDeployer(address account);
+    /// @notice On Ethereum mainnet, `DeployConfig.foundation` holds no code, so it
+    ///         cannot be the legal representative's multisig.
+    error FoundationNotAContract(address account);
     /// @notice On Ethereum mainnet, `DeployConfig.bootstrapMultisig` is unset. The
     ///         deploy would seat `DecdnGovernor` as proposer at block one, when
-    ///         proposalThreshold and quorum are zero against an empty served-bytes
-    ///         window, so the first operator with any vote weight could pass a
+    ///         proposalThreshold and quorum are zero against an empty capacity
+    ///         sum, so the first operator with any vote weight could pass a
     ///         proposal alone. ADR 009
     ///         § Bootstrap-multisig phase requires the multisig at launch.
     error BootstrapMultisigRequired();
@@ -301,24 +312,30 @@ abstract contract BaseProtocolDeploy is Script {
     {
         d.timelock = timelock;
 
-        // Fail-fast on the five fields whose absence either reverts a
+        // Fail-fast on the fields whose absence either reverts a
         // constructor with an opaque error (`usdc`, `ed25519Verifier`,
         // `initialTokenHolder`) or silently mis-wires a role grant downstream
         // (`emergencyMultisig`: OriginAssignment would grant EMERGENCY_ROLE
-        // to `address(0)`).
+        // to `address(0)`; `foundation`: every foundation-gated call would be
+        // unreachable).
         if (address(cfg.usdc) == address(0)) revert ZeroAddress("usdc");
         if (address(cfg.ed25519Verifier) == address(0)) revert ZeroAddress("ed25519Verifier");
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
         if (cfg.emergencyMultisig == address(0)) revert ZeroAddress("emergencyMultisig");
+        if (cfg.foundation == address(0)) revert ZeroAddress("foundation");
         // On mainnet the emergency multisig holds every PAUSER_ROLE and the
         // namespace suspension, so it must be a real multisig, never the
         // deployer key. Testnet and e2e deploys seat the deployer on purpose.
         if (block.chainid == ETHEREUM_MAINNET_CHAIN_ID) {
             if (cfg.emergencyMultisig == cfg.deployer) revert EmergencyMultisigIsDeployer(cfg.deployer);
             if (cfg.emergencyMultisig.code.length == 0) revert EmergencyMultisigNotAContract(cfg.emergencyMultisig);
+            // The foundation holds the moderation and legal-exposure powers with
+            // no Timelock delay, so it must be a real multisig too.
+            if (cfg.foundation == cfg.deployer) revert FoundationIsDeployer(cfg.deployer);
+            if (cfg.foundation.code.length == 0) revert FoundationNotAContract(cfg.foundation);
             // Without a bootstrap multisig the Governor is the Timelock's proposer
             // at genesis, while proposalThreshold and quorum are zero against an
-            // empty served-bytes window. ADR 009 requires the bootstrap phase at
+            // empty capacity sum. ADR 009 requires the bootstrap phase at
             // launch.
             if (cfg.bootstrapMultisig == address(0)) revert BootstrapMultisigRequired();
         }
@@ -341,21 +358,11 @@ abstract contract BaseProtocolDeploy is Script {
             ed25519Verifier_: cfg.ed25519Verifier,
             admin: cfg.deployer,
             k_: cfg.launchK,
-            multiaddrUpdateCooldown_: cfg.multiaddrUpdateCooldown,
-            maxMultiaddrSize_: cfg.maxMultiaddrSize,
             currentTermsHash_: cfg.currentTermsHash
         });
         if (cfg.betaToken) BetaToken(address(d.token)).setRegistry(address(d.operatorRegistry));
 
-        d.router = new FeeRouter({
-            usdc_: cfg.usdc,
-            operatorRegistry_: IOperatorRegistry(address(d.operatorRegistry)),
-            feeRecipient_: cfg.feeRecipient,
-            epochLength_: cfg.feeRouterEpochLength,
-            windowEpochs_: cfg.feeRouterWindowEpochs,
-            deliveryFloor_: cfg.feeRouterDeliveryFloor,
-            admin: cfg.deployer
-        });
+        d.router = new FeeRouter({ usdc_: cfg.usdc, feeRecipient_: cfg.feeRecipient, admin: cfg.deployer });
 
         // CctpSweepReceiver (ADR 016 § Bridge adapters): the CCTP V2 adapter
         // every payment-chain PaymentPool sweeps to. Stateless, no roles.
@@ -379,13 +386,13 @@ abstract contract BaseProtocolDeploy is Script {
         // ManualVettingPolicy (ADR 011): the genesis vetting policy, consumed by
         // `OriginAssignment` below as a constructor arg. Deployer is admin +
         // GOVERNANCE_ROLE (handed to the Timelock in phase 5); `initialVetter`
-        // (may be zero) is seeded with VETTER_ROLE, whose admin is GOVERNANCE_ROLE
-        // so governance re-points it post-handoff.
+        // (may be zero) is seeded with VETTER_ROLE, whose admin is FOUNDATION_ROLE
+        // so the foundation re-points it post-handoff.
         d.vettingPolicy = new ManualVettingPolicy({ admin: cfg.deployer, initialVetter: cfg.initialVetter });
 
         // OriginAssignment (ADR 011): the seat set is a routing hint. The
         // vetting policy is a constructor
-        // immutable-shaped binding (governance swaps it via `setVettingPolicy`),
+        // immutable-shaped binding (the foundation swaps it via `setVettingPolicy`),
         // non-zero from genesis.
         d.originAssignment = new OriginAssignment({
             operatorRegistry_: IOperatorRegistry(address(d.operatorRegistry)),
@@ -402,7 +409,7 @@ abstract contract BaseProtocolDeploy is Script {
     // in both modes — so every parameter change carries the standard 48-hour delay
     // either way — and what differs is who can propose one:
     //
-    //   - default (`bootstrapMultisig == 0`) — the Governor, so served-bytes-weighted
+    //   - default (`bootstrapMultisig == 0`) — the Governor, so capacity-weighted
     //     DAO voting is live from block one.
     //   - bootstrap — the bootstrap multisig, and the Governor gets NOTHING. It is
     //     deployed and its vote-weight sources are wired (ADR 009 § Transition: wired
@@ -410,7 +417,7 @@ abstract contract BaseProtocolDeploy is Script {
     //     can reach execution while the operator set is too thin for capacity-weighted
     //     voting to be safe.
     function _deployGovernor(DeployConfig memory cfg, Deployment memory d) internal {
-        d.governor = new DecdnGovernor(d.router, d.operatorRegistry, d.timelock);
+        d.governor = new DecdnGovernor(d.operatorRegistry, d.timelock);
 
         // Validate the bootstrap multisig BEFORE seating it. `_assertNoBackDoors`
         // cannot catch either failure below, because in both cases the address
@@ -483,24 +490,35 @@ abstract contract BaseProtocolDeploy is Script {
     //
     // These grants all require the deployer to still hold the role's admin on
     // the target, so they run before the phase-5 handoff. After it, a role's
-    // fate follows its admin. `EMERGENCY_ROLE` on OriginAssignment and
-    // `PAUSER_ROLE` on OperatorRegistry and FeeRouter are admin'd by
-    // `GOVERNANCE_ROLE`, so they stay rotatable behind the 48h Timelock.
+    // fate follows its admin. `EMERGENCY_ROLE` on OriginAssignment,
+    // `PAUSER_ROLE` on OperatorRegistry and FeeRouter and `VETTER_ROLE` on
+    // ManualVettingPolicy are admin'd by `FOUNDATION_ROLE`, so the foundation
+    // rotates them without the Timelock delay.
     function _wireCrossContractRoles(DeployConfig memory cfg, Deployment memory d) internal {
+        // FOUNDATION_ROLE: the foundation on every target with a foundation-gated
+        // call. The deployer holds GOVERNANCE_ROLE (FOUNDATION_ROLE's admin), so it
+        // grants the role. It also grants itself FOUNDATION_ROLE for the peer
+        // grants below, whose admin is FOUNDATION_ROLE, and revokes that grant in
+        // the handoff. A deployer that is the foundation (a testnet deploy) keeps
+        // the one grant.
+        IAccessControl[5] memory foundationTargets = _foundationTargets(d);
+        for (uint256 i = 0; i < foundationTargets.length; i++) {
+            foundationTargets[i].grantRole(FOUNDATION_ROLE, cfg.foundation);
+            if (cfg.deployer != cfg.foundation) foundationTargets[i].grantRole(FOUNDATION_ROLE, cfg.deployer);
+        }
+
         // EMERGENCY_ROLE on OriginAssignment: the emergency authority's namespace
-        // suspension. Its admin is GOVERNANCE_ROLE, so governance rotates it.
+        // suspension. Its admin is FOUNDATION_ROLE, so the foundation rotates it.
         d.originAssignment.grantRole(d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
 
         // PAUSER_ROLE → the emergency multisig on every Pausable target (ADR 016
         // § Role Inventory: `EMERGENCY_ROLE` holds `pause()` on fund-holding /
         // Pausable contracts, a 3-of-5 multisig). No constructor grants
         // PAUSER_ROLE, so without this wiring the system comes up with no live
-        // pauser: post-handoff PAUSER_ROLE is GOVERNANCE_ROLE-administered (#2028),
-        // so a first grant would then need a 48h-delayed governance proposal —
-        // defeating the emergency path. Granted here, before the handoff (the
-        // deployer still holds GOVERNANCE_ROLE, PAUSER_ROLE's admin), so the
-        // multisig can pause from block one. Post-freeze a compromised pauser is
-        // still rotatable through that same GOVERNANCE_ROLE admin.
+        // pauser. Granted here, before the handoff (the deployer holds
+        // FOUNDATION_ROLE, PAUSER_ROLE's admin), so the multisig can pause from
+        // block one. Post-freeze a compromised pauser is still rotatable through
+        // that same FOUNDATION_ROLE admin.
         d.operatorRegistry.grantRole(d.operatorRegistry.PAUSER_ROLE(), cfg.emergencyMultisig);
         d.router.grantRole(d.router.PAUSER_ROLE(), cfg.emergencyMultisig);
 
@@ -523,23 +541,27 @@ abstract contract BaseProtocolDeploy is Script {
     // over the role table — a holder could `grantRole(GOVERNANCE_ROLE, anyEOA)` and
     // hand that EOA the whole governance surface with no vote and no Timelock delay,
     // bypassing every other hardening. Renouncing it freezes the table: GOVERNANCE_ROLE
-    // can no longer be granted or rotated. The narrow, genuinely-rotatable off-chain-key
-    // roles (PAUSER / EMERGENCY) are GOVERNANCE_ROLE-administered by
-    // each constructor, so governance keeps exactly that minimal rotation
-    // power and nothing more. Migrating governance to a successor Governor is a
+    // can no longer be granted or rotated. FOUNDATION_ROLE is GOVERNANCE_ROLE-administered,
+    // so the Timelock replaces the foundation. The narrow, genuinely-rotatable off-chain-key
+    // roles (PAUSER / EMERGENCY / VETTER) are FOUNDATION_ROLE-administered by
+    // each constructor. Migrating governance to a successor Governor is a
     // redeploy, consistent with the no-proxy philosophy.
     //
-    // Ordering is mandatory per target: grant GOVERNANCE_ROLE to the Timelock and
-    // revoke it from the deployer BEFORE renouncing DEFAULT_ADMIN_ROLE. Revoking
-    // GOVERNANCE_ROLE needs the deployer's still-held admin, and once DEFAULT_ADMIN_ROLE
-    // is renounced no admin-gated grant/revoke can succeed — so the renounce is the
-    // last role op on each target.
+    // Ordering is mandatory per target: grant GOVERNANCE_ROLE to the Timelock, revoke
+    // the deployer's transient FOUNDATION_ROLE (it needs the deployer's still-held
+    // GOVERNANCE_ROLE admin), and revoke GOVERNANCE_ROLE from the deployer BEFORE
+    // renouncing DEFAULT_ADMIN_ROLE. Revoking GOVERNANCE_ROLE needs the deployer's
+    // still-held admin, and once DEFAULT_ADMIN_ROLE is renounced no admin-gated
+    // grant/revoke can succeed — so the renounce is the last role op on each target.
     function _handOffGovernance(DeployConfig memory cfg, Deployment memory d) internal {
         IAccessControl[6] memory targets = _governedTargets(d);
         address tl = address(d.timelock);
         for (uint256 i = 0; i < targets.length; i++) {
             IAccessControl target = targets[i];
             target.grantRole(GOVERNANCE_ROLE, tl);
+            if (cfg.deployer != cfg.foundation && target.hasRole(FOUNDATION_ROLE, cfg.deployer)) {
+                target.revokeRole(FOUNDATION_ROLE, cfg.deployer);
+            }
             target.revokeRole(GOVERNANCE_ROLE, cfg.deployer);
             // Last op on this target — freezes the role table. renounceRole drops
             // the deployer's own DEFAULT_ADMIN_ROLE with no onward grant.
@@ -563,16 +585,13 @@ abstract contract BaseProtocolDeploy is Script {
         address tl = address(d.timelock);
 
         // The immutable payment path: every CCTP sweep lands through the
-        // receiver into this router, which pays the named fee recipient and
-        // credits votes against this registry. Each pointer is immutable
-        // except the recipient, which only a sensitive proposal moves. Every
-        // payment chain's `PaymentPool.sweepRecipient` names the receiver
-        // (`DeployPaymentPool` checks it).
+        // receiver into this router, which pays the named fee recipient. Each
+        // pointer is immutable except the recipient, which only a sensitive
+        // proposal moves. Every payment chain's `PaymentPool.sweepRecipient`
+        // names the receiver (`DeployPaymentPool` checks it).
         _requireBinding(address(d.sweepReceiver), address(d.router), address(d.sweepReceiver.feeRouter()));
-        _requireBinding(address(d.router), address(d.operatorRegistry), address(d.router.operatorRegistry()));
         _requireBinding(address(d.router), cfg.feeRecipient, d.router.feeRecipient());
         _requireBinding(address(d.governor), address(d.operatorRegistry), address(d.governor.operatorRegistry()));
-        _requireBinding(address(d.governor), address(d.router), address(d.governor.feeRouter()));
         _requireBinding(address(d.operatorRegistry), address(d.token), address(d.operatorRegistry.token()));
         if (cfg.betaToken) {
             _requireBinding(address(d.token), address(d.operatorRegistry), BetaToken(address(d.token)).registry());
@@ -582,6 +601,9 @@ abstract contract BaseProtocolDeploy is Script {
             IAccessControl target = targets[i];
             if (target.hasRole(GOVERNANCE_ROLE, cfg.deployer)) {
                 revert DeployerStillHoldsRole(address(target), GOVERNANCE_ROLE);
+            }
+            if (cfg.deployer != cfg.foundation && target.hasRole(FOUNDATION_ROLE, cfg.deployer)) {
+                revert DeployerStillHoldsRole(address(target), FOUNDATION_ROLE);
             }
             if (!target.hasRole(GOVERNANCE_ROLE, tl)) {
                 revert GovernanceNotHandedOff(address(target), GOVERNANCE_ROLE);
@@ -643,20 +665,28 @@ abstract contract BaseProtocolDeploy is Script {
     // property. This phase re-reads each one so a dropped or mis-targeted grant
     // fails the deploy loudly instead of shipping a half-wired protocol.
     function _assertPeerRolesWired(DeployConfig memory cfg, Deployment memory d) internal view {
+        // FOUNDATION_ROLE on every target with a foundation-gated call, administered
+        // by GOVERNANCE_ROLE so a sensitive proposal replaces the foundation.
+        IAccessControl[5] memory foundationTargets = _foundationTargets(d);
+        for (uint256 i = 0; i < foundationTargets.length; i++) {
+            _requireRole(foundationTargets[i], FOUNDATION_ROLE, cfg.foundation);
+            _requireRoleAdmin(foundationTargets[i], FOUNDATION_ROLE, GOVERNANCE_ROLE);
+        }
         // EMERGENCY_ROLE on the origin seat set.
         _requireRole(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
         // PAUSER_ROLE on every deployed Pausable target.
         _requireRole(d.operatorRegistry, d.operatorRegistry.PAUSER_ROLE(), cfg.emergencyMultisig);
         _requireRole(d.router, d.router.PAUSER_ROLE(), cfg.emergencyMultisig);
 
-        // #2028 — the rotatable off-chain-key roles must be GOVERNANCE_ROLE-administered
+        // #2028 — the rotatable off-chain-key roles must be FOUNDATION_ROLE-administered
         // so a compromised key can be rotated out after DEFAULT_ADMIN_ROLE is renounced.
         // A dropped constructor `_setRoleAdmin` would silently leave the role admined by
         // the now-unheld DEFAULT_ADMIN_ROLE — permanently frozen, unrotatable — and only
         // this read surfaces it. Checked on every deployed Pausable target.
-        _requireRoleAdmin(d.operatorRegistry, d.operatorRegistry.PAUSER_ROLE(), GOVERNANCE_ROLE);
-        _requireRoleAdmin(d.router, d.router.PAUSER_ROLE(), GOVERNANCE_ROLE);
-        _requireRoleAdmin(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), GOVERNANCE_ROLE);
+        _requireRoleAdmin(d.operatorRegistry, d.operatorRegistry.PAUSER_ROLE(), FOUNDATION_ROLE);
+        _requireRoleAdmin(d.router, d.router.PAUSER_ROLE(), FOUNDATION_ROLE);
+        _requireRoleAdmin(d.originAssignment, d.originAssignment.EMERGENCY_ROLE(), FOUNDATION_ROLE);
+        _requireRoleAdmin(d.vettingPolicy, d.vettingPolicy.VETTER_ROLE(), FOUNDATION_ROLE);
 
         // Address bindings.
         // OriginAssignment.vettingPolicy is a constructor binding, but re-read it
@@ -703,10 +733,19 @@ abstract contract BaseProtocolDeploy is Script {
     ///      the governed set can't drift between them. The array width MUST equal
     ///      the number of role-bearing `Deployment` members; adding a target
     ///      requires widening it. `ManualVettingPolicy`'s VETTER_ROLE is admin'd
-    ///      by its GOVERNANCE_ROLE, so handing off GOVERNANCE_ROLE gives the
-    ///      Timelock control of the vetter set too.
+    ///      by FOUNDATION_ROLE, which the Timelock admins.
     function _governedTargets(Deployment memory d) internal pure returns (IAccessControl[6] memory) {
         IAccessControl router = IAccessControl(address(d.router));
         return [router, d.operatorRegistry, d.blacklist, d.registry, d.originAssignment, d.vettingPolicy];
+    }
+
+    /// @dev The five targets with a foundation-gated call or a role the foundation
+    ///      admins (router, operator registry, blacklist, originAssignment,
+    ///      vettingPolicy): single source of truth for the FOUNDATION_ROLE grant in
+    ///      `_wireCrossContractRoles` and its assertions. `PublisherRegistry` has no
+    ///      foundation-gated call.
+    function _foundationTargets(Deployment memory d) internal pure returns (IAccessControl[5] memory) {
+        IAccessControl router = IAccessControl(address(d.router));
+        return [router, d.operatorRegistry, d.blacklist, d.originAssignment, d.vettingPolicy];
     }
 }

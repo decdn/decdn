@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import { IOperatorRegistry } from "../../src/interfaces/IOperatorRegistry.sol";
 
 /// @notice Test-only stand-in for `OperatorRegistry`. Tests set each read
-///         `FeeRouter`, `DecdnGovernor` and `OriginAssignment` make.
+///         `DecdnGovernor` and `OriginAssignment` make.
 contract MockOperatorRegistry is IOperatorRegistry {
     uint64 public immutable epochLengthValue;
 
@@ -19,6 +19,9 @@ contract MockOperatorRegistry is IOperatorRegistry {
     mapping(address => uint256) public mbpsOf;
     mapping(address => mapping(uint64 => uint256)) public mbpsAtOf;
     mapping(address => mapping(uint64 => bool)) public mbpsAtSet;
+    uint256 public totalMbps;
+    mapping(uint64 => uint256) public totalMbpsAtOf;
+    mapping(uint64 => bool) public totalMbpsAtSet;
 
     constructor(uint64 epochLengthValue_) {
         epochLengthValue = epochLengthValue_;
@@ -75,5 +78,21 @@ contract MockOperatorRegistry is IOperatorRegistry {
     function declaredMbpsAtEpoch(address operator, uint64 epoch) external view override returns (uint256) {
         if (mbpsAtSet[operator][epoch]) return mbpsAtOf[operator][epoch];
         return mbpsOf[operator];
+    }
+
+    /// @notice Network capacity for every epoch, unless an epoch-specific
+    ///         value is set.
+    function setTotalMbps(uint256 mbps) external {
+        totalMbps = mbps;
+    }
+
+    function setTotalMbpsAt(uint64 epoch, uint256 mbps) external {
+        totalMbpsAtSet[epoch] = true;
+        totalMbpsAtOf[epoch] = mbps;
+    }
+
+    function totalDeclaredMbpsAtEpoch(uint64 epoch) external view override returns (uint256) {
+        if (totalMbpsAtSet[epoch]) return totalMbpsAtOf[epoch];
+        return totalMbps;
     }
 }

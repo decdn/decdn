@@ -37,6 +37,10 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///           - `CCTP_MESSAGE_TRANSMITTER`  — local CCTP V2 `MessageTransmitterV2`
 ///           - `CCTP_TOKEN_MESSENGER`      — local CCTP V2 `TokenMessengerV2`
 ///           - `EMERGENCY_MULTISIG`        — 3-of-5 multisig per ADR 009
+///           - `FOUNDATION`                — holder of `FOUNDATION_ROLE`, the
+///                                            legal representative's multisig
+///                                            (ADR 009). On Ethereum mainnet it
+///                                            must be a contract and not the deployer
 ///           - `INITIAL_TOKEN_HOLDER`      — 1B TOKEN recipient at genesis; for a
 ///                                            `BETA_TOKEN` deploy, the distributor,
 ///                                            which must be the `--sender`
@@ -51,10 +55,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///                                            it is zero and `FeeRecipientIsTimelock`
 ///                                            when it names the TimelockController
 ///                                            this script deploys
-///
-///         The FeeRouter epoch length is NOT an env var: it must equal
-///         `OperatorRegistry.EPOCH_LENGTH` (a compile-time `7 days` constant the
-///         FeeRouter constructor cross-checks).
 ///
 ///         Optional env vars (defaults from ADR 026 / ADR 009 / 036):
 ///           - `BETA_TOKEN`                 (default `false`) — deploy `BetaToken`
@@ -75,9 +75,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///                                            `TransitionToGovernor` batch — manual,
 ///                                            no threshold automation.
 ///           - `TIMELOCK_DELAY`             (default 48h; floor MIN_TIMELOCK_DELAY)
-///           - `MULTIADDR_UPDATE_COOLDOWN`  (default 0)
-///           - `MAX_MULTIADDR_SIZE`         (default 1024)
-///           - `FEE_ROUTER_WINDOW_EPOCHS`   (default 13; bounded [4, 26] per ADR 036)
 contract DeployProtocol is BaseProtocolDeploy {
     // Defaults — ADR 026 / 009 values.
     uint256 internal constant DEFAULT_TIMELOCK_DELAY = 48 hours;
@@ -86,16 +83,6 @@ contract DeployProtocol is BaseProtocolDeploy {
     // OZ's TimelockController silently accepts). Production should use the 48h
     // default per ADR 009; the floor only blocks footgun values.
     uint256 internal constant MIN_TIMELOCK_DELAY = 1 hours;
-    uint256 internal constant DEFAULT_MULTIADDR_UPDATE_COOLDOWN = 0;
-    uint256 internal constant DEFAULT_MAX_MULTIADDR_SIZE = 1024;
-    // Fixed, NOT env-tunable: must equal `OperatorRegistry.EPOCH_LENGTH` (also 7 days).
-    // The FeeRouter constructor reverts `EpochLengthMismatch` if they ever drift,
-    // so this constant + that cross-check is the single enforced source of truth.
-    uint64 internal constant FEE_ROUTER_EPOCH_LENGTH = 7 days;
-    uint64 internal constant DEFAULT_FEE_ROUTER_WINDOW_EPOCHS = 13;
-
-    // Launch weight-credit price: one fee USDC base unit per MiB (ADR 016).
-    uint256 internal constant LAUNCH_DELIVERY_FLOOR = 1;
 
     /// @notice The deploy refuses to overwrite an existing manifest unless
     ///         `FORCE_OVERWRITE_MANIFEST=true`. Prevents the case where a
@@ -105,9 +92,8 @@ contract DeployProtocol is BaseProtocolDeploy {
 
     /// @notice `INITIAL_VETTER` was unset (or zero). A deploy with no genesis
     ///         `VETTER_ROLE` holder cannot vet any publisher, so no origin is ever
-    ///         seated and no bytes are served — and served-bytes governance
-    ///         (ADR 036) cannot start to grant the role after the fact. The
-    ///         deploy refuses rather than ship that deadlock.
+    ///         seated until the foundation grants the role. The
+    ///         deploy refuses rather than ship a network that cannot publish.
     error MissingInitialVetter();
 
     /// @notice `tx.origin` was the forge-default sender (no `--sender` flag).
@@ -158,16 +144,16 @@ contract DeployProtocol is BaseProtocolDeploy {
         // `_runFullDeploy`. `_deployTargets`' zero-address guard still protects
         // any caller that forgets to set it.
         cfg.emergencyMultisig = vm.envAddress("EMERGENCY_MULTISIG");
+        cfg.foundation = vm.envAddress("FOUNDATION");
         cfg.initialTokenHolder = vm.envAddress("INITIAL_TOKEN_HOLDER");
         cfg.betaToken = vm.envOr("BETA_TOKEN", false);
         cfg.feeRecipient = vm.envAddress("FEE_RECIPIENT");
         cfg.launchK = vm.envUint("LAUNCH_K");
         // Genesis ManualVettingPolicy VETTER_ROLE holder (ADR 011). REQUIRED: a
-        // deploy with no vetter is a deadlock — no VETTER_ROLE holder means no
-        // publisher can be vetted, so no origin can be seated and nothing gets
-        // published; and served-bytes governance cannot begin until bytes are
-        // served (ADR 036), so there is no one to grant the role after the fact
-        // either. Fail fast rather than ship that chicken-and-egg.
+        // deploy with no vetter vets no publisher, so no origin is seated and
+        // nothing gets published until the foundation grants the role
+        // (ADR 011). Fail fast rather than ship a network that cannot
+        // publish.
         cfg.initialVetter = vm.envOr("INITIAL_VETTER", address(0));
         if (cfg.initialVetter == address(0)) revert MissingInitialVetter();
         // `--sender` on the command line becomes `tx.origin` for the script;
@@ -186,22 +172,12 @@ contract DeployProtocol is BaseProtocolDeploy {
         // withhold the role from `DecdnGovernor` until the transition batch runs
         // (see `script/TransitionToGovernor.s.sol`, issue #1175).
         cfg.bootstrapMultisig = vm.envOr("BOOTSTRAP_MULTISIG", address(0));
-        cfg.multiaddrUpdateCooldown = vm.envOr("MULTIADDR_UPDATE_COOLDOWN", DEFAULT_MULTIADDR_UPDATE_COOLDOWN);
-        cfg.maxMultiaddrSize = vm.envOr("MAX_MULTIADDR_SIZE", DEFAULT_MAX_MULTIADDR_SIZE);
         // ADR 019 § Terms Acceptance — genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). REQUIRED, no default: genesis
         // must commit to a real (possibly draft) terms version, and
         // `OperatorRegistry`'s constructor rejects the zero sentinel. This forbids
         // an accidental terms-disabled deployment.
         cfg.currentTermsHash = vm.envBytes32("CURRENT_TERMS_HASH");
-
-        // Epoch length is fixed (see FEE_ROUTER_EPOCH_LENGTH) rather than a
-        // "tunable" env var that could only ever be 7 days.
-        cfg.feeRouterEpochLength = FEE_ROUTER_EPOCH_LENGTH;
-        uint256 windowEpochs = vm.envOr("FEE_ROUTER_WINDOW_EPOCHS", uint256(DEFAULT_FEE_ROUTER_WINDOW_EPOCHS));
-        if (windowEpochs > type(uint64).max) revert ParamOverflowsUint64("FEE_ROUTER_WINDOW_EPOCHS", windowEpochs);
-        cfg.feeRouterWindowEpochs = uint64(windowEpochs);
-        cfg.feeRouterDeliveryFloor = LAUNCH_DELIVERY_FLOOR;
     }
 
     // -----------------------------------------------------------------
@@ -255,12 +231,10 @@ contract DeployProtocol is BaseProtocolDeploy {
         vm.serializeAddress(deps, "cctpMessageTransmitter", address(cfg.cctpMessageTransmitter));
         vm.serializeAddress(deps, "cctpTokenMessenger", cfg.cctpTokenMessenger);
         vm.serializeAddress(deps, "emergencyMultisig", cfg.emergencyMultisig);
+        vm.serializeAddress(deps, "foundation", cfg.foundation);
         string memory depsJson = vm.serializeAddress(deps, "usdc", address(cfg.usdc));
 
         string memory params = "config";
-        vm.serializeUint(params, "feeRouterDeliveryFloor", cfg.feeRouterDeliveryFloor);
-        vm.serializeUint(params, "feeRouterEpochLength", cfg.feeRouterEpochLength);
-        vm.serializeUint(params, "feeRouterWindowEpochs", cfg.feeRouterWindowEpochs);
         vm.serializeBool(params, "betaToken", cfg.betaToken);
         vm.serializeUint(params, "launchK", cfg.launchK);
         string memory paramsJson = vm.serializeUint(params, "timelockDelay", cfg.timelockDelay);

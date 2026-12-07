@@ -1,6 +1,6 @@
 //! Chain fixture: spin up `anvil`, load a pre-deployed protocol state snapshot,
 //! and expose typed `alloy` handles + the helper verbs (fund gas, mint
-//! USDC/TOKEN, onboard an operator, read served bytes) the cross-layer journeys
+//! USDC/TOKEN, onboard an operator, read pending USDC) the cross-layer journeys
 //! need.
 //!
 //! The `DeployProtocol` forge script runs **once per test run**, not once per
@@ -80,8 +80,8 @@ pub const FEE_RECIPIENT: Address = address!("0x000000000000000000000000000000000
 /// lapses mid-journey.
 pub const ONBOARD_DEPOSIT_EPOCHS: u64 = 52;
 
-/// `FeeRouter`/`OperatorRegistry` epoch length (seconds). The registry's epoch
-/// is `block.timestamp / EPOCH_LENGTH_SECS`.
+/// `OperatorRegistry` epoch length (seconds). The registry's epoch is
+/// `block.timestamp / EPOCH_LENGTH_SECS`.
 pub const EPOCH_LENGTH_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Seconds past an epoch boundary [`ChainFixture::warp_to_next_epoch`] lands
@@ -902,13 +902,15 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "addOrigin")
     }
 
-    /// Vet `publisher` through the genesis `ManualVettingPolicy`. Governance
-    /// (the Timelock) admins `VETTER_ROLE`, so the fixture impersonates the
-    /// Timelock to grant itself `VETTER_ROLE` (idempotent) and then calls
-    /// `setVetted`. This mirrors how an operator with `VETTER_ROLE` vets a
-    /// publisher on the live network, and takes effect instantly.
+    /// Vet `publisher` through the genesis `ManualVettingPolicy`. The
+    /// foundation (`FOUNDATION_ROLE`, the deployer in this fixture) admins
+    /// `VETTER_ROLE`, so the fixture impersonates it to grant itself
+    /// `VETTER_ROLE` (idempotent) and then calls `setVetted`. This mirrors how
+    /// an operator with `VETTER_ROLE` vets a publisher on the live network, and
+    /// takes effect instantly.
     pub async fn vet_publisher(&self, publisher: Address) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
+        let foundation = foundation_address()?;
+        self.impersonate(foundation).await?;
         let raw = self.raw_provider();
         let policy = ManualVettingPolicy::new(self.addrs.manual_vetting_policy, &raw);
 
@@ -918,8 +920,8 @@ impl ChainFixture {
             .await
             .context("read VETTER_ROLE")?;
         let grant = policy
-            .grantRole(vetter_role, self.addrs.timelock)
-            .from(self.addrs.timelock)
+            .grantRole(vetter_role, foundation)
+            .from(foundation)
             .send()
             .await
             .context("grant VETTER_ROLE send")?
@@ -930,7 +932,7 @@ impl ChainFixture {
 
         let receipt = policy
             .setVetted(publisher, true)
-            .from(self.addrs.timelock)
+            .from(foundation)
             .send()
             .await
             .context("setVetted send")?
@@ -967,40 +969,21 @@ impl ChainFixture {
         Ok(Bytes::from(sig.as_bytes()))
     }
 
-    /// The bytes `operator` was paid for: the served bytes the fixture
-    /// `PaymentPool` holds for its next sweep (`pending(operator)`), plus
-    /// `FeeRouter.bytesPerEpoch(operator)` for the epoch at the chain's head
-    /// timestamp, the governance-canonical counter a received sweep credits
-    /// (ADR 036). A redemption raises the first at once.
-    pub async fn served_bytes(&self, operator: Address) -> anyhow::Result<U256> {
-        let block = self
-            .admin
-            .get_block(alloy::eips::BlockId::latest())
-            .await
-            .context("get latest block")?
-            .ok_or_else(|| anyhow::anyhow!("no latest block"))?;
-        let epoch = block.header.timestamp / EPOCH_LENGTH_SECS;
-        let fee = crate::bindings::FeeRouter::new(self.addrs.fee_router, &self.admin);
-        let swept = fee
-            .bytesPerEpoch(operator, epoch)
-            .call()
-            .await
-            .context("read bytesPerEpoch")?;
-        let pending = crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
+    /// The micro-USDC the fixture `PaymentPool` holds for `operator`'s next
+    /// sweep (`pending(operator)`). A redemption raises it at once.
+    pub async fn pending_usdc(&self, operator: Address) -> anyhow::Result<U256> {
+        crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
             .pending(operator)
             .call()
             .await
-            .context("read PaymentPool.pending")?;
-        Ok(swept.saturating_add(pending.servedBytes))
+            .context("read PaymentPool.pending")
     }
 
-    /// Carry the listed operators' pending protocol shares and served bytes
-    /// to `FeeRouter` in one batch, as `decdn node sweep` and
-    /// `decdn node receive-sweeps` do: `PaymentPool.sweep(operators)` burns
-    /// through the loopback CCTP, and [`Self::receive_sweep`] delivers its
-    /// message. The served bytes then count in `FeeRouter`'s epoch counter,
-    /// which governance vote weight reads. Returns the `FeeRouter` deposits
-    /// the delivery made, one per swept operator.
+    /// Carry the listed operators' pending protocol shares to `FeeRouter` in
+    /// one batch, as `decdn node sweep` and `decdn node receive-sweeps` do:
+    /// `PaymentPool.sweep(operators)` burns through the loopback CCTP, and
+    /// [`Self::receive_sweep`] delivers its message. Returns the `FeeRouter`
+    /// deposits the delivery made.
     pub async fn sweep(&self, operators: &[Address]) -> anyhow::Result<Vec<FeeRouter::Deposited>> {
         let receipt = crate::bindings::PaymentPool::new(self.addrs.payment_pool, &self.admin)
             .sweep(operators.to_vec())
@@ -1064,68 +1047,6 @@ impl ChainFixture {
         crate::ensure_mined(&receipt, "scaleK")
     }
 
-    /// `FeeRouter.setDeliveryFloor(floor)`, sent as the Timelock (anvil
-    /// impersonation): the USDC base units one credited MiB costs.
-    pub async fn set_delivery_floor(&self, floor: u64) -> anyhow::Result<()> {
-        self.impersonate(self.addrs.timelock).await?;
-        let raw = self.raw_provider();
-        let receipt = FeeRouter::new(self.addrs.fee_router, &raw)
-            .setDeliveryFloor(U256::from(floor))
-            .from(self.addrs.timelock)
-            .send()
-            .await
-            .context("setDeliveryFloor send")?
-            .get_receipt()
-            .await
-            .context("setDeliveryFloor receipt")?;
-        crate::ensure_mined(&receipt, "setDeliveryFloor")
-    }
-
-    /// `operator` deposits `amount` USDC into `FeeRouter` for itself with
-    /// `served_bytes`: a direct deposit credits only its caller. The admin
-    /// mints the USDC to the operator, which approves and deposits it.
-    /// Returns the deposit's `Deposited` event.
-    pub async fn deposit_fee(
-        &self,
-        operator: &PrivateKeySigner,
-        served_bytes: U256,
-        amount: U256,
-    ) -> anyhow::Result<FeeRouter::Deposited> {
-        self.mint_usdc(operator.address(), amount).await?;
-        let provider = self.provider_for(operator);
-        let approve = Erc20::new(self.usdc, &provider)
-            .approve(self.addrs.fee_router, amount)
-            .send()
-            .await
-            .context("usdc.approve FeeRouter send")?
-            .get_receipt()
-            .await
-            .context("usdc.approve FeeRouter receipt")?;
-        crate::ensure_mined(&approve, "usdc.approve FeeRouter")?;
-        let receipt = FeeRouter::new(self.addrs.fee_router, &provider)
-            .deposit(served_bytes, amount)
-            .send()
-            .await
-            .context("FeeRouter.deposit send")?
-            .get_receipt()
-            .await
-            .context("FeeRouter.deposit receipt")?;
-        crate::ensure_mined(&receipt, "FeeRouter.deposit")?;
-        fee_router_deposits(&receipt, self.addrs.fee_router)
-            .pop()
-            .context("FeeRouter.deposit emitted no Deposited")
-    }
-
-    /// `FeeRouter.bytesPerEpoch(operator, epoch)`: the credited bytes that
-    /// count toward `operator`'s vote weight.
-    pub async fn bytes_per_epoch(&self, operator: Address, epoch: u64) -> anyhow::Result<U256> {
-        FeeRouter::new(self.addrs.fee_router, &self.admin)
-            .bytesPerEpoch(operator, epoch)
-            .call()
-            .await
-            .context("read bytesPerEpoch")
-    }
-
     /// `FeeRouter.feeRecipient()`: the address every deposit pays.
     pub async fn fee_recipient(&self) -> anyhow::Result<Address> {
         FeeRouter::new(self.addrs.fee_router, &self.admin)
@@ -1133,16 +1054,6 @@ impl ChainFixture {
             .call()
             .await
             .context("read feeRecipient")
-    }
-
-    /// `FeeRouter.deliveryFloor()`: the USDC base units one credited MiB
-    /// costs.
-    pub async fn delivery_floor(&self) -> anyhow::Result<U256> {
-        FeeRouter::new(self.addrs.fee_router, &self.admin)
-            .deliveryFloor()
-            .call()
-            .await
-            .context("read deliveryFloor")
     }
 
     /// Mock-USDC balance of `who` (base units).
@@ -1240,11 +1151,12 @@ impl ChainFixture {
         raw.copy_from_slice(&region.0[..20]);
         let body = Address::from(raw);
 
-        self.impersonate(self.addrs.timelock).await?;
+        let foundation = foundation_address()?;
+        self.impersonate(foundation).await?;
         let provider = self.raw_provider();
         let receipt = ContentBlacklist::new(self.addrs.content_blacklist, &provider)
             .registerRegionalBody(region, body)
-            .from(self.addrs.timelock)
+            .from(foundation)
             .send()
             .await
             .context("registerRegionalBody send")?
@@ -1729,7 +1641,7 @@ struct CachePaths {
 }
 
 /// The CCTP domain the loopback CCTP stamps on every message. The payment pool
-/// sweeps to it, and `FeeRouter` lists the pool under it as its source domain.
+/// sweeps to it.
 const LOOPBACK_DOMAIN: u32 = 0;
 
 /// Run the one-time deploy in a throwaway anvil and commit its state snapshot +
@@ -1778,7 +1690,6 @@ async fn deploy_and_snapshot(
         "manifest externalDeps.usdc {} disagrees with deployed mock USDC {usdc}",
         manifest.usdc
     );
-    list_known_pool(&anvil.admin, &anvil.rpc_url, &manifest.addrs).await?;
 
     // Snapshot the fully-deployed chain. `anvil_dumpState` returns a gzip-hex
     // blob that `anvil_loadState` replays verbatim (the CLI `--dump-state` /
@@ -1805,47 +1716,6 @@ async fn deploy_and_snapshot(
         state_path: paths.state.clone(),
         manifest,
     })
-}
-
-/// List the payment pool as a known pool of the sweep receiver on the
-/// loopback domain 0, as the Timelock (anvil impersonation), so the
-/// fixture's sweeps earn vote weight the way a governed deployment's do.
-async fn list_known_pool(
-    admin: &DynProvider,
-    rpc_url: &str,
-    addrs: &ContractAddrs,
-) -> anyhow::Result<()> {
-    let _: serde_json::Value = admin
-        .raw_request("anvil_impersonateAccount".into(), (addrs.timelock,))
-        .await
-        .context("anvil_impersonateAccount timelock")?;
-    let wei = U256::from(10u64).pow(U256::from(18));
-    let _: serde_json::Value = admin
-        .raw_request("anvil_setBalance".into(), (addrs.timelock, wei))
-        .await
-        .context("anvil_setBalance timelock")?;
-    let url: reqwest::Url = rpc_url.parse().context("parse anvil rpc url")?;
-    let raw = ProviderBuilder::new().connect_http(url).erased();
-    let receipt = FeeRouter::new(addrs.fee_router, &raw)
-        .setKnownPool(
-            addrs.cctp_sweep_receiver,
-            LOOPBACK_DOMAIN,
-            addrs.payment_pool,
-            true,
-        )
-        .from(addrs.timelock)
-        .send()
-        .await
-        .context("setKnownPool send")?
-        .get_receipt()
-        .await
-        .context("setKnownPool receipt")?;
-    crate::ensure_mined(&receipt, "setKnownPool")?;
-    let _: serde_json::Value = admin
-        .raw_request("anvil_stopImpersonatingAccount".into(), (addrs.timelock,))
-        .await
-        .context("anvil_stopImpersonatingAccount timelock")?;
-    Ok(())
 }
 
 /// Load a previously committed deployment, or `None` if the cache is absent or
@@ -1909,7 +1779,7 @@ fn cache_dir(contracts: &Path) -> PathBuf {
 /// environment. `SCHEMA` is bumped by hand when the snapshot encoding or this
 /// fixture's deploy wiring changes in a way the bytecode alone does not capture.
 fn artifact_cache_key(contracts: &Path) -> anyhow::Result<String> {
-    const SCHEMA: &str = "v4";
+    const SCHEMA: &str = "v5";
     let usdc_bc = artifact_bytecode(&contracts.join("out/MintableUSDC.sol/MintableUSDC.json"))?;
     let cctp_bc = artifact_bytecode(&contracts.join("out/LoopbackCctp.sol/LoopbackCctp.json"))?;
     let deploy_bc =
@@ -1979,10 +1849,13 @@ async fn run_deploy_script(
             .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
+            // DeployProtocol.s.sol requires the FOUNDATION_ROLE holder; the
+            // deployer plays it here and keeps the role after the handoff.
+            .env("FOUNDATION", DEPLOYER_ADDR)
             // DeployProtocol.s.sol requires a genesis VETTER_ROLE holder (a deploy
-            // with none can vet no publisher and is a governance deadlock). The
-            // deployer plays it here; `vet_publisher` grants the role to the
-            // Timelock and vets through it regardless.
+            // with none can vet no publisher). The deployer plays it here;
+            // `vet_publisher` grants the role to the foundation and vets through
+            // it regardless.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
             // The burn share.
             .env("LAUNCH_K", LAUNCH_K)
@@ -2223,6 +2096,11 @@ fn terms_hash() -> B256 {
 fn admin_address() -> anyhow::Result<Address> {
     let signer: PrivateKeySigner = ADMIN_KEY.parse().context("parse admin key")?;
     Ok(signer.address())
+}
+
+/// The foundation (`FOUNDATION_ROLE` holder) address: the deployer account.
+fn foundation_address() -> anyhow::Result<Address> {
+    DEPLOYER_ADDR.parse().context("parse deployer address")
 }
 
 /// Pack a region string (ISO 3166-1 alpha-2, or any ≤32-byte label) into the

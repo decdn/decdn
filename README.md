@@ -99,8 +99,8 @@ of it.
   ([ADR 005](adr/005-protocol.md#signer-binding)). A publisher withdraws its content
   through origin attestations, and each node follows its region's notice list
   ([ADR 011](adr/011-content-takedown.md)).
-- **Governed by service.** No TOKEN balance carries a vote. Vote weight is trailing-window
-  served bytes ([ADR 036](adr/036-served-bytes-voting-weight.md)).
+- **Governed by capacity.** No TOKEN balance carries a vote. Vote weight is the capacity an
+  operator pays the burn for ([ADR 036](adr/036-capacity-voting-weight.md)).
 
 ## 🧭 Status
 
@@ -445,7 +445,7 @@ The daemon is itself a paying client on its upstream cache-miss leg, so `node` d
 free of any AWS SDK. `.github/scripts/check_crate_edges.py` enforces that boundary in CI.
 
 The contracts cover the operator registry with its TOKEN deposits and burn, USDC settlement and the fee split,
-served-bytes governance, content takedown, and publisher namespaces.
+capacity-weighted governance, content takedown, and publisher namespaces.
 [`contracts/README.md`](contracts/README.md) lists each contract, and
 [ADR 016 § Contract Inventory](adr/016-contract-interactions.md#contract-inventory) maps
 how they interact.
@@ -461,9 +461,9 @@ how they interact.
 | Discovery | Clients never query the DHT: they pick participating nodes from their peer store or the `OperatorRegistry` by measured RTT. Nodes find holders for a cache miss through the `cdn/dht/v1` Kademlia DHT; for a namespaced request, the on-chain origin set is the directory of last resort. Latency-driven proxy warming creates regional copies where demand is. | [012](adr/012-client.md), [022](adr/022-content-discovery.md), [037](adr/037-regional-proxy-warming.md) |
 | Delivery | A large fetch spreads disjoint byte ranges across several holders, at most one per operator, and reassigns ranges as sources finish or stall. Cache admission and eviction are node-local. A node refuses a cache miss whose upstream price leaves no margin after the fee split. | [039](adr/039-multi-source-parallel-fetch.md), [040](adr/040-cache-policy.md), [041](adr/041-refuse-to-serve.md) |
 | Payments | A client funds one shared `PaymentPool` and pays each provider with cumulative off-chain vouchers. Only the provider redeems its own vouchers, so a pool owner's close cannot understate what a node earned. A close starts a grace window in which nodes keep redeeming, and each node's periodic sweep redeems well inside it. | [003](adr/003-payments.md) |
-| Tokenomics | USDC pays for bytes: the operator keeps 90% of each redemption, and the 10% fee goes in full to the fee recipient. Each epoch, an operator burns `max(declaredMbps, floor) × k × totalSupply` TOKEN from its deposit, so TOKEN supply only falls. Participation (a paid epoch) gates the DHT and vote credit. Governance moves `k` by at most 50% down or 20% up per epoch. Origins register free. | [026](adr/026-tokenomics.md), [042](adr/042-participation-and-capacity-burn.md), [016](adr/016-contract-interactions.md) |
+| Tokenomics | USDC pays for bytes: the operator keeps 90% of each redemption, and the 10% fee goes in full to the fee recipient. Each epoch, an operator burns `max(declaredMbps, floor) × k × totalSupply` TOKEN from its deposit, so TOKEN supply only falls. Participation (a paid epoch) gates the DHT and vote weight. Governance moves `k` by at most 50% down or 20% up per epoch. Origins register free. | [026](adr/026-tokenomics.md), [042](adr/042-participation-and-capacity-burn.md), [016](adr/016-contract-interactions.md) |
 | Enforcement | Every `StreamResponse` carries a secp256k1 EIP-712 signature by the operator's Ethereum key, which `OperatorRegistry` binds to its NodeId. The client protects itself: it verifies every byte and signs the price into each voucher. The Ed25519 NodeId authenticates connections and the registration proof. A node serves a hash only under a live origin attestation, so a publisher withdraws content network-wide. Each node follows its region's notice list of one-way content tags. An operator withdraws the unburned deposit at any time, also during a pause. Reputation is a local per-peer EWMA. | [005](adr/005-protocol.md#signer-binding), [011](adr/011-content-takedown.md), [042](adr/042-participation-and-capacity-burn.md#the-deposit), [008](adr/008-reputation.md) |
-| Governance | `DecdnGovernor` with a `TimelockController`. No TOKEN balance carries a vote. Vote weight is trailing-window served bytes, capped per epoch by declared capacity and overall by a per-operator share, and ramped by tenure: the time since the operator's current run of participation began. A lapse ends the run. Credit accrues only while the operator participates. Proposals that change the fee recipient or who may act on the protocol need two thirds of the votes cast and a 7-day delay. The process moves from admin key to bootstrap multisig to DAO; the contract set stays the same. | [009](adr/009-governance.md), [036](adr/036-served-bytes-voting-weight.md) |
+| Governance | `DecdnGovernor` with a `TimelockController`. No TOKEN balance carries a vote. Vote weight is the capacity an operator pays the burn for, capped by a per-operator share of the network and ramped by tenure: the time since the operator's current run of participation began. A lapse ends the run. Weight counts only while the operator participates. Proposals that change the fee recipient or who may act on the protocol need two thirds of the votes cast and a 7-day delay. The process moves from admin key to bootstrap multisig to DAO; the contract set stays the same. | [009](adr/009-governance.md), [036](adr/036-capacity-voting-weight.md) |
 | Evolution | Varint-length framing, protocol enums, and a three-tier schema-evolution model. Governance runs on Ethereum L1 and payments run on any admitted chain. | [013](adr/013-schema-evolution.md), [chain admission appendix](adr/appendix-l2-deployment.md) |
 
 </details>

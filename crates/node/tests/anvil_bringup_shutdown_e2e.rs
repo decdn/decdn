@@ -256,6 +256,7 @@ async fn run_deploy_script(
             .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
+            .env("FOUNDATION", DEPLOYER_ADDR)
             // DeployProtocol requires a genesis VETTER_ROLE holder (a deploy with
             // none is a governance deadlock); the deployer plays it here.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)

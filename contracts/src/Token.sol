@@ -20,7 +20,7 @@ import { ERC20Permit } from "@openzeppelin/contracts/token/ERC20/extensions/ERC2
 ///             `safeTransferFrom` against a prior `approve`.
 ///
 ///         `ERC20Votes` is intentionally omitted. Governance vote weight is
-///         sourced from `FeeRouter.bytesInWindow` per ADR 036 § Formula,
+///         sourced from declared capacity per ADR 036 § Formula,
 ///         not from raw-TOKEN checkpoints.
 ///
 ///         Audit checklist (this contract is intentionally tiny):

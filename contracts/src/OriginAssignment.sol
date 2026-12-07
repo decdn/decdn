@@ -13,10 +13,11 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 /// @notice The DAO's positive origin authority (ADR 011 § Origin Assignment
 ///         Authority), split into two planes:
 ///         - **Vetting (cold).** Whether a publisher wallet may seat origins is
-///           decided by a swappable `IVettingPolicy`. Governance re-points it
-///           with `setVettingPolicy` to move between vetting procedures (manual
-///           approval, a timelocked governance grant, an on-chain attestation,
-///           or no gate) without changing this contract. `addOrigin` asks the
+///           decided by a swappable `IVettingPolicy`. The `FOUNDATION_ROLE`
+///           holder re-points it with `setVettingPolicy` to move between
+///           vetting procedures (manual approval, a timelocked governance
+///           grant, an on-chain attestation, or no gate) without changing this
+///           contract. `addOrigin` asks the
 ///           installed policy `isVetted(msg.sender)` and nothing more.
 ///         - **Origins (hot).** A vetted publisher seats and unseats origins for
 ///           its OWN namespaces instantly, one operator at a time, choosing
@@ -26,8 +27,9 @@ import { IVettingPolicy } from "./interfaces/IVettingPolicy.sol";
 ///           namespace is suspended its seats do not count: `getOrigins` is
 ///           empty and `isAuthorizedOrigin` is false, so every origin
 ///           attestation under it fails at the node's next seat read. The
-///           suspension lapses at the end of its term. Governance or the
-///           emergency authority lifts it earlier with `liftSuspension`.
+///           suspension lapses at the end of its term. The `FOUNDATION_ROLE`
+///           holder or the emergency authority lifts it earlier with
+///           `liftSuspension`.
 ///         Namespace 0 (`namespaceId == 0`) has no publisher, so no operator is
 ///         ever seated for it — `getOrigins(0)` is empty and
 ///         `isAuthorizedOrigin(0, op)` is always false. Authorized sets are
@@ -51,26 +53,28 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // -----------------------------------------------------------------
 
     /// @notice The emergency authority (ADR 009 § Emergency Multisig). Holds
-    ///         `suspendNamespace` and `liftSuspension` only. Its admin is `GOVERNANCE_ROLE`, so
-    ///         governance assigns and rotates the holder.
+    ///         `suspendNamespace` and `liftSuspension` only. Its admin is
+    ///         `FOUNDATION_ROLE`, so the foundation assigns and rotates the
+    ///         holder.
     bytes32 public constant EMERGENCY_ROLE = keccak256("EMERGENCY_ROLE");
 
     // -----------------------------------------------------------------
-    // Constants (ADR 009 § Governable parameters with safety bounds)
+    // Constants
     // -----------------------------------------------------------------
 
     /// @notice How long an emergency suspension lasts. It is longer than one
-    ///         governance vote, so governance can unseat or lift before it
+    ///         governance vote, so the foundation can unseat or lift before it
     ///         lapses.
     uint64 public constant SUSPENSION_TERM = 14 days;
 
-    uint256 internal constant MAX_ORIGINS_FLOOR = 1;
-    uint256 internal constant MAX_ORIGINS_CEILING = 50;
-
-    uint256 internal constant DEFAULT_MAX_ORIGINS = 10;
+    /// @notice The most origins one namespace seats. `getOrigins` copies the
+    ///         whole seat set into memory for every reader, nodes included, so
+    ///         the bound keeps that read inside a node's `eth_call` gas limit.
+    ///         It is a constant with no setter.
+    uint256 public constant MAX_ORIGINS_PER_NAMESPACE = 10;
 
     // -----------------------------------------------------------------
-    // Immutables + governable state
+    // Immutables + state
     // -----------------------------------------------------------------
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
@@ -79,11 +83,9 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     IPublisherRegistryOwnership public immutable publisherRegistry;
 
-    uint256 public maxOriginsPerNamespace;
-
     /// @notice The swappable vetting authority. `addOrigin` seats an origin only
-    ///         when `vettingPolicy.isVetted(msg.sender)` is true. Governance
-    ///         re-points it with `setVettingPolicy` to change the vetting
+    ///         when `vettingPolicy.isVetted(msg.sender)` is true. The
+    ///         foundation re-points it with `setVettingPolicy` to change the vetting
     ///         procedure without changing this contract. Always a concrete
     ///         contract — never `address(0)` (rejected in the constructor and the
     ///         setter), so `addOrigin` needs no zero branch and fails closed.
@@ -116,7 +118,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @notice Whether the emergency authority has used its one suspension of
     ///         this namespace. A lift does not reset it, so the emergency
     ///         authority cannot keep a namespace suspended past one term
-    ///         without a governance vote.
+    ///         without the foundation.
     mapping(uint256 namespaceId => bool used) public emergencySuspensionUsed;
 
     // -----------------------------------------------------------------
@@ -129,7 +131,6 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @notice A prune moved `from`'s seat to `to`, the registered end of
     ///         `from`'s `migratedTo` chain.
     event OriginMigrated(uint256 indexed namespaceId, address indexed from, address indexed to, address pruner);
-    event MaxOriginsPerNamespaceUpdated(uint256 oldValue, uint256 newValue);
     event VettingPolicyUpdated(address indexed oldPolicy, address indexed newPolicy);
     /// @notice `noticeDigest` commits to the notice document that justifies the
     ///         suspension, so each use is publicly attributable.
@@ -147,7 +148,6 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     error OperatorNotRegistered(address operator);
     error NotAuthorizedOrigin(uint256 namespaceId, address operator);
     error OperatorStillRegistered(address operator);
-    error ParamOutOfBounds(uint256 value, uint256 floor, uint256 ceiling);
     error PublisherNotVetted(address publisher);
     /// @notice The vetting policy address holds no code. `addOrigin` would revert
     ///         on the `isVetted` ABI decode, bricking seating with an opaque
@@ -156,7 +156,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     error EmergencySuspensionUsed(uint256 namespaceId);
     error ZeroNoticeDigest();
     error NotSuspended(uint256 namespaceId);
-    error NotGovernanceOrEmergency(address caller);
+    error NotFoundationOrEmergency(address caller);
 
     // -----------------------------------------------------------------
     // Constructor (ADR 016 § Deployment Order, step 10)
@@ -167,6 +167,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     /// @param vettingPolicy_      Installed vetting authority. A concrete policy
     ///                            exists from genesis — no `address(0)` phase.
     /// @param admin               `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` holder.
+    ///                            `FOUNDATION_ROLE` is granted separately.
     constructor(
         IOperatorRegistry operatorRegistry_,
         IPublisherRegistryOwnership publisherRegistry_,
@@ -188,11 +189,9 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         publisherRegistry = publisherRegistry_;
         vettingPolicy = vettingPolicy_;
 
-        maxOriginsPerNamespace = DEFAULT_MAX_ORIGINS;
-
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GOVERNANCE_ROLE, admin);
-        _setRoleAdmin(EMERGENCY_ROLE, GOVERNANCE_ROLE);
+        _setRoleAdmin(EMERGENCY_ROLE, FOUNDATION_ROLE);
     }
 
     // -----------------------------------------------------------------
@@ -228,11 +227,8 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         // already spent.
         EnumerableSet.AddressSet storage set = _origins[namespaceId];
         if (set.contains(operator)) revert DuplicateOperator(operator);
-        // The cap binds ADDS ONLY, so it is not a set-wide invariant: lowering
-        // `maxOriginsPerNamespace` leaves larger existing sets in place rather
-        // than evicting from them.
         uint256 seated = set.length();
-        if (seated >= maxOriginsPerNamespace) revert TooManyOrigins(seated + 1, maxOriginsPerNamespace);
+        if (seated >= MAX_ORIGINS_PER_NAMESPACE) revert TooManyOrigins(seated + 1, MAX_ORIGINS_PER_NAMESPACE);
         // Necessarily true: the `contains` guard above already rejected a repeat.
         // slither-disable-next-line unused-return
         set.add(operator);
@@ -244,10 +240,11 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         emit OriginAdded(namespaceId, operator, msg.sender);
     }
 
-    /// @notice Publisher (own namespace) or governance (any) unseats one operator.
+    /// @notice Publisher (own namespace) or the `FOUNDATION_ROLE` holder (any)
+    ///         unseats one operator.
     // slither-disable-next-line reentrancy-no-eth
     function removeOrigin(uint256 namespaceId, address operator) external nonReentrant {
-        if (!hasRole(GOVERNANCE_ROLE, msg.sender)) {
+        if (!hasRole(FOUNDATION_ROLE, msg.sender)) {
             // aderyn-ignore-next-line(reentrancy-state-change)
             if (publisherRegistry.ownerOf(namespaceId) != msg.sender) {
                 revert NotNamespaceOwner(namespaceId, msg.sender);
@@ -292,14 +289,15 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     }
 
     // -----------------------------------------------------------------
-    // Suspension (emergency authority, bounded; governance lifts)
+    // Suspension (emergency authority, bounded; the foundation lifts)
     // -----------------------------------------------------------------
 
     /// @notice The emergency authority suspends `namespaceId` for
     ///         `SUSPENSION_TERM`. Its seats stop counting at once and count
     ///         again when the term ends. The emergency authority suspends each
-    ///         namespace at most once; a later suspension needs governance,
-    ///         which unseats the namespace's origins with `removeOrigin`.
+    ///         namespace at most once; a later suspension needs the
+    ///         foundation, which unseats the namespace's origins with
+    ///         `removeOrigin`.
     /// @param noticeDigest Commits to the notice document behind the
     ///         suspension. Zero is rejected.
     function suspendNamespace(uint256 namespaceId, bytes32 noticeDigest) external onlyRole(EMERGENCY_ROLE) {
@@ -311,13 +309,13 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
         emit NamespaceSuspended(namespaceId, until, noticeDigest, msg.sender);
     }
 
-    /// @notice Governance or the emergency authority ends a live suspension
-    ///         before its term. The namespace's seats count again at once. A
-    ///         lift leaves `emergencySuspensionUsed` set, so the emergency
-    ///         authority cannot suspend the namespace again.
+    /// @notice The `FOUNDATION_ROLE` holder or the emergency authority ends a
+    ///         live suspension before its term. The namespace's seats count
+    ///         again at once. A lift leaves `emergencySuspensionUsed` set, so
+    ///         the emergency authority cannot suspend the namespace again.
     function liftSuspension(uint256 namespaceId) external {
-        if (!hasRole(GOVERNANCE_ROLE, msg.sender) && !hasRole(EMERGENCY_ROLE, msg.sender)) {
-            revert NotGovernanceOrEmergency(msg.sender);
+        if (!hasRole(FOUNDATION_ROLE, msg.sender) && !hasRole(EMERGENCY_ROLE, msg.sender)) {
+            revert NotFoundationOrEmergency(msg.sender);
         }
         if (!isSuspended(namespaceId)) revert NotSuspended(namespaceId);
         suspendedUntil[namespaceId] = 0;
@@ -325,17 +323,8 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     }
 
     // -----------------------------------------------------------------
-    // Governance setters
+    // Foundation setter
     // -----------------------------------------------------------------
-
-    function setMaxOriginsPerNamespace(uint256 cap) external onlyRole(GOVERNANCE_ROLE) {
-        if (cap < MAX_ORIGINS_FLOOR || cap > MAX_ORIGINS_CEILING) {
-            revert ParamOutOfBounds(cap, MAX_ORIGINS_FLOOR, MAX_ORIGINS_CEILING);
-        }
-        uint256 old = maxOriginsPerNamespace;
-        maxOriginsPerNamespace = cap;
-        emit MaxOriginsPerNamespaceUpdated(old, cap);
-    }
 
     /// @notice Install a different vetting policy, changing the vetting procedure
     ///         without touching this contract. Rejecting `address(0)` keeps
@@ -344,7 +333,7 @@ contract OriginAssignment is GovernedAccessControl, ReentrancyGuard {
     ///         policy must be a contract: an EOA (or not-yet-deployed address)
     ///         would make `addOrigin`'s `isVetted` call revert on ABI decode, so
     ///         a misconfiguration fails loudly here instead of bricking seating.
-    function setVettingPolicy(IVettingPolicy newPolicy) external onlyRole(GOVERNANCE_ROLE) {
+    function setVettingPolicy(IVettingPolicy newPolicy) external onlyRole(FOUNDATION_ROLE) {
         if (address(newPolicy) == address(0)) revert ZeroAddress();
         if (address(newPolicy).code.length == 0) revert VettingPolicyNotAContract(address(newPolicy));
         address old = address(vettingPolicy);

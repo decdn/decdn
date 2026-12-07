@@ -28,7 +28,7 @@ contract E2EUSDC is ERC20 {
 ///        registering its owner-signed capability on first redemption →
 ///        sweep the protocol share through CCTP → `CctpSweepReceiver` deposits
 ///        it into `FeeRouter` → the whole fee to the fee recipient, and
-///        served-bytes credit for an operator participating in the epoch.
+///        vote weight that comes from declared capacity alone.
 /// @dev   Runs the real `_runFullDeploy` pipeline (mock ed25519 verifier +
 ///        mock USDC) with `LoopbackCctp` as the governance chain's CCTP, and a
 ///        `PaymentPool` on the same chain that sweeps into the deployed
@@ -55,6 +55,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     ///      so the 100 Mbps floor seat burns 100 TOKEN an epoch.
     uint256 internal constant LAUNCH_K = 1e9;
     address internal constant FEE_RECIPIENT = address(0xFEE);
+    uint256 internal constant DECLARED_MBPS = 100;
     uint256 internal constant SEAT_PER_EPOCH = 100e18;
     uint256 internal constant OPERATOR_BPS = 9000;
     uint64 internal constant DEPOSIT = 1000e6;
@@ -82,6 +83,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             ed25519Verifier: new MockEd25519Verifier(),
             deployer: address(this),
             emergencyMultisig: emergencyMultisig,
+            foundation: address(0xF0F0),
             initialTokenHolder: tokenHolder,
             betaToken: false,
             feeRecipient: FEE_RECIPIENT,
@@ -90,12 +92,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            multiaddrUpdateCooldown: 0,
-            maxMultiaddrSize: 1024,
             currentTermsHash: keccak256("decdn operator terms v1"),
-            feeRouterEpochLength: 7 days,
-            feeRouterWindowEpochs: 13,
-            feeRouterDeliveryFloor: 1,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
         });
@@ -111,10 +108,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
             minDeposit_: 0,
             pauser_: emergencyMultisig
         });
-        // Governance lists the pool so its sweeps earn weight.
-        vm.prank(address(d.timelock));
-        d.router.setKnownPool(address(d.sweepReceiver), 0, address(pool), true);
-
         // Fund the pool owner with the USDC it will deposit.
         usdc.transfer(owner, 10_000e6);
         vm.prank(owner);
@@ -129,12 +122,14 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     uint256 internal constant PROTOCOL_SHARE = SETTLE_AMOUNT - OPERATOR_SHARE;
 
     /// @notice A participating operator: the pool pays its share at
-    ///         redemption, the sweep carries the fee to the recipient whole,
-    ///         and the operator's served bytes are credited for the epoch.
+    ///         redemption and the sweep carries the fee to the recipient
+    ///         whole. The operator's vote weight is its declared capacity,
+    ///         unchanged by the sweep.
     function test_e2e_openPoolRedeemSweepSettlesThroughFeeRouter() public {
         _join(operator, 10 * SEAT_PER_EPOCH);
         _warpToNextEpoch();
         assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "operator participates");
+        _assertCapacity(DECLARED_MBPS);
 
         bytes32 poolId = _redeemAndCheckPending();
         _sweep();
@@ -143,10 +138,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         assertEq(usdc.balanceOf(FEE_RECIPIENT), PROTOCOL_SHARE, "whole fee to the recipient");
         assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
         assertEq(usdc.balanceOf(address(d.sweepReceiver)), 0, "receiver holds nothing");
-
-        uint64 epoch = _epoch();
-        assertEq(d.router.bytesPerEpoch(operator, epoch), SETTLE_BYTES, "served bytes credited");
-        assertEq(d.router.totalBytesPerEpoch(epoch), SETTLE_BYTES, "network total credited");
+        _assertCapacity(DECLARED_MBPS);
 
         // Watermark + authorization advanced.
         PaymentPoolBase.Lane memory lane = pool.getWatermark(poolId, signer, operator);
@@ -155,64 +147,58 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     }
 
     /// @notice An operator that never joined the registry is paid in the
-    ///         pool like any other, and its fee still reaches the recipient,
-    ///         but it earns no vote bytes.
-    function test_e2e_nonParticipatingOperatorEarnsNoCredit() public {
+    ///         pool like any other and its fee still reaches the recipient.
+    ///         The sweep gives it no weight.
+    function test_e2e_nonParticipatingOperatorHasNoWeight() public {
         _redeemAndCheckPending();
         _sweep();
-        _assertFeePaidWithoutCredit();
+        assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
+        assertEq(usdc.balanceOf(FEE_RECIPIENT), PROTOCOL_SHARE, "whole fee to the recipient");
+        assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
+        _assertCapacity(0);
     }
 
-    /// @notice Joining takes effect from the next epoch, so bytes swept in
-    ///         the joining epoch earn no credit.
-    function test_e2e_operatorBeforeItsFirstEpochEarnsNoCredit() public {
+    /// @notice Joining takes effect from the next epoch: the declared capacity
+    ///         is not visible in the joining epoch and appears in the next.
+    function test_e2e_capacityCountsFromTheEpochAfterJoining() public {
         _join(operator, 10 * SEAT_PER_EPOCH);
         assertTrue(d.operatorRegistry.isRegistered(operator), "registered");
         assertFalse(d.operatorRegistry.isParticipating(operator, _epoch()), "joins next epoch");
+        _assertCapacity(0);
 
         _redeemAndCheckPending();
         _sweep();
-        _assertFeePaidWithoutCredit();
+        _assertCapacity(0);
+
+        _warpToNextEpoch();
+        assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "participates next epoch");
+        _assertCapacity(DECLARED_MBPS);
     }
 
-    /// @notice A deposit that covers one and a half epochs at the floor seat
-    ///         pays for the first epoch only; from the second the operator has
-    ///         lapsed and earns no credit, while its fee still reaches the
-    ///         recipient.
-    function test_e2e_lapsedOperatorEarnsNoCredit() public {
+    /// @notice A deposit that covers one and a half epochs at the seat pays
+    ///         for the first epoch only. From the second the operator has
+    ///         lapsed and no longer participates, while its fee still reaches
+    ///         the recipient.
+    function test_e2e_lapsedOperatorStillPaysTheFee() public {
         _join(operator, SEAT_PER_EPOCH * 3 / 2);
         _warpToNextEpoch();
         assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "first epoch paid");
+        _assertCapacity(DECLARED_MBPS);
         _warpToNextEpoch();
         assertFalse(d.operatorRegistry.isParticipating(operator, _epoch()), "lapsed in the second epoch");
 
         _redeemAndCheckPending();
         _sweep();
-        _assertFeePaidWithoutCredit();
-    }
-
-    /// @notice A participating operator whose pool governance delists is
-    ///         still paid in the pool, and its fee still reaches the
-    ///         recipient through the real receiver, but it earns no vote bytes.
-    function test_e2e_delistedPoolEarnsNoCredit() public {
-        _join(operator, 10 * SEAT_PER_EPOCH);
-        _warpToNextEpoch();
-        assertTrue(d.operatorRegistry.isParticipating(operator, _epoch()), "operator participates");
-        vm.prank(address(d.timelock));
-        d.router.setKnownPool(address(d.sweepReceiver), 0, address(pool), false);
-
-        _redeemAndCheckPending();
-        _sweep();
-        _assertFeePaidWithoutCredit();
-    }
-
-    function _assertFeePaidWithoutCredit() internal view {
         assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "operator keeps only its pool share");
         assertEq(usdc.balanceOf(FEE_RECIPIENT), PROTOCOL_SHARE, "whole fee to the recipient");
-        assertEq(usdc.balanceOf(address(d.router)), 0, "router holds nothing");
+    }
+
+    /// @dev The operator's declared capacity and the network total at the
+    ///      current epoch.
+    function _assertCapacity(uint256 mbps) internal view {
         uint64 epoch = _epoch();
-        assertEq(d.router.bytesPerEpoch(operator, epoch), 0, "no served-bytes credit");
-        assertEq(d.router.totalBytesPerEpoch(epoch), 0, "no network credit");
+        assertEq(d.operatorRegistry.declaredMbpsAtEpoch(operator, epoch), mbps, "operator declared capacity");
+        assertEq(d.operatorRegistry.totalDeclaredMbpsAtEpoch(epoch), mbps, "network declared capacity");
     }
 
     // -----------------------------------------------------------------
@@ -220,19 +206,21 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
     // -----------------------------------------------------------------
 
     function _epoch() internal view returns (uint64) {
-        return uint64(block.timestamp / cfg.feeRouterEpochLength);
+        return uint64(block.timestamp / d.operatorRegistry.epochLength());
     }
 
     function _warpToNextEpoch() internal {
-        vm.warp((uint256(_epoch()) + 1) * cfg.feeRouterEpochLength);
+        vm.warp((uint256(_epoch()) + 1) * d.operatorRegistry.epochLength());
     }
 
-    /// @dev `op` deposits `amount` TOKEN and registers its node. A deposit
-    ///      that covers one epoch at the floor seat joins from the next epoch.
+    /// @dev `op` declares `DECLARED_MBPS`, deposits `amount` TOKEN and
+    ///      registers its node. A deposit that covers one epoch at the seat
+    ///      joins from the next epoch.
     function _join(address op, uint256 amount) internal {
         vm.prank(tokenHolder);
         assertTrue(d.token.transfer(op, amount), "TOKEN to operator");
         vm.startPrank(op);
+        d.operatorRegistry.declareMbps(DECLARED_MBPS);
         assertTrue(d.token.approve(address(d.operatorRegistry), amount), "approve registry");
         d.operatorRegistry.fund(op, amount);
         d.operatorRegistry
@@ -248,9 +236,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         _redeem(poolId);
 
         assertEq(usdc.balanceOf(operator), OPERATOR_SHARE, "same-transaction operator share");
-        (uint256 pendingBytes, uint256 pendingUsdc) = pool.pending(operator);
-        assertEq(pendingUsdc, PROTOCOL_SHARE, "protocol share pending");
-        assertEq(pendingBytes, SETTLE_BYTES, "served bytes pending");
+        assertEq(pool.pending(operator), PROTOCOL_SHARE, "protocol share pending");
     }
 
     /// @dev Sweep `operator`'s pending share through CCTP and deliver it to
