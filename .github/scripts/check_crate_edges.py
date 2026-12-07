@@ -22,8 +22,8 @@ Two passes:
 * **Closure**, over one `cargo tree -p <crate>` per FOOTPRINT_GUARDED crate —
   the `decdn-cli` binary and the `decdn-client` SDK it builds on. Their
   transitive normal and build dependencies must not include the blob store,
-  the AWS SDK, the aws-lc crypto library, the JSON-RPC server or the HPKE
-  key-wrap library (MUST_NOT_LINK), except what MAY_LINK grants one of them: the SDK keeps each
+  the AWS SDK, the aws-lc crypto library, the JSON-RPC server or the grant
+  libraries, HPKE and ML-DSA (MUST_NOT_LINK), except what MAY_LINK grants one of them: the SDK keeps each
   download in the blob store, so it and the crates built on it may link it.
   The direct table cannot see this: `cli → cache` is allowed, so `cache`'s S3
   client turned on by default would pass the first pass and still put the AWS
@@ -101,9 +101,10 @@ SINKS = frozenset({"decdn-cli", "decdn-e2e"})
 # resumable store (#2881), and so does the CLI built on it, whose gateway cache
 # is the blob store too. Both link one TLS backend, ring, and no JSON-RPC
 # server (#2454): aws-lc is a second crypto library and a C build on every
-# client target, and only the daemon serves the admin RPC. Neither links hpke:
-# `decdn-seal` builds it only under its `grant` feature, for an application's
-# key server, and a client opens sealed blobs with epoch keys alone.
+# client target, and only the daemon serves the admin RPC. Neither links hpke
+# or ml-dsa: `decdn-seal` builds them only under its `grant` feature, for an
+# application's key server, and a client opens sealed blobs with epoch keys
+# alone.
 FOOTPRINT_GUARDED = ("decdn-cli", "decdn-client")
 MUST_NOT_LINK = frozenset(
     {
@@ -114,6 +115,7 @@ MUST_NOT_LINK = frozenset(
         "aws-types",
         "aws-sigv4",
         "hpke",
+        "ml-dsa",
         "jsonrpsee-server",
     }
 )
@@ -272,7 +274,7 @@ def check_closure(root: str, tree: str) -> list[str]:
                 f"{root} links {name} via " + " ← ".join(path) + " — only the client SDK, "
                 "the CLI and the crates built on the SDK link the blob store (#2881), none "
                 "links the AWS SDK (#578), none links aws-lc or a JSON-RPC server "
-                "(#2454), and none links hpke (the `decdn-seal` `grant` feature); the edge "
+                "(#2454), and none links hpke or ml-dsa (the `decdn-seal` `grant` feature); the edge "
                 "that introduced it must go"
             )
     return errors

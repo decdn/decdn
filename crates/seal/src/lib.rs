@@ -10,7 +10,7 @@
 //! | Keys | [`MasterKey`] (publisher-held), [`EpochKey`] (opens one epoch of one object), [`ContentId`] |
 //! | Layout | [`Header`], [`Layout`], and the size constants |
 //! | Errors | [`SealError`] |
-//! | Grants (feature `grant`) | `KeyServer`, `Entitlement`, `GrantRequest`, `Grant`, `RecipientKey`, `RecipientSecret`, `GrantError` |
+//! | Grants (feature `grant`) | `KeyServer`, `ServerKey`, `ServerVerifyingKey`, `Entitlement`, `GrantRequest`, `Grant`, `GrantSignature`, `RecipientKey`, `RecipientSecret`, `GrantError` |
 //!
 //! The master key and a random per-object [`ContentId`] derive each epoch key,
 //! so every epoch key is unique to its object. That uniqueness makes the
@@ -19,7 +19,8 @@
 //!
 //! The `grant` feature adds the publisher's key server for rotating-epoch
 //! content: it answers an entitled participant with an epoch key wrapped to
-//! that participant (HPKE) and signed by the server (Ed25519).
+//! that participant (HPKE with the X-Wing hybrid KEM, X25519 + ML-KEM-768) and
+//! signed by the server (Ed25519 and ML-DSA-44, both required).
 
 mod error;
 mod format;
@@ -33,8 +34,9 @@ pub use error::SealError;
 pub use format::{CHUNK_PLAINTEXT, HEADER_LEN, Header, Layout, TAG_LEN};
 #[cfg(feature = "grant")]
 pub use grant::{
-    Entitlement, Grant, GrantError, GrantRequest, KeyServer, RecipientKey, RecipientSecret,
-    Signature, SigningKey, VerifyingKey,
+    Entitlement, GRANT_SIGNATURE_LEN, Grant, GrantError, GrantRequest, GrantSignature, KeyServer,
+    RECIPIENT_KEY_LEN, RecipientKey, RecipientSecret, SERVER_KEY_LEN, ServerKey,
+    ServerVerifyingKey,
 };
 pub use key::{ContentId, EpochKey, MasterKey};
 pub use open::{Opener, open};

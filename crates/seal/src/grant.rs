@@ -3,11 +3,15 @@
 //! A participant asks the publisher's [`KeyServer`] for the key of one epoch of
 //! one object, naming its [`RecipientKey`]. The server asks its
 //! [`Entitlement`], derives the [`EpochKey`] from the master key, wraps it to
-//! the participant with HPKE (RFC 9180: base mode, DHKEM(X25519, HKDF-SHA256),
-//! HKDF-SHA256, ChaCha20-Poly1305) and signs the result with Ed25519. The
-//! participant checks the signature and unwraps the key with
-//! [`Grant::open`], then opens the epoch with the ordinary
-//! [`Opener`](crate::Opener).
+//! the participant with HPKE (RFC 9180 base mode with the X-Wing hybrid KEM,
+//! X25519 + ML-KEM-768, then HKDF-SHA256 and ChaCha20-Poly1305) and signs the
+//! result with both Ed25519 and ML-DSA-44 (FIPS 204). The participant checks
+//! both signatures and unwraps the key with [`Grant::open`], then opens the
+//! epoch with the ordinary [`Opener`](crate::Opener).
+//!
+//! Every primitive pairs a classical half with a post-quantum half, and a
+//! grant needs both: an attacker has to break X25519 and ML-KEM to read a
+//! recorded grant, and Ed25519 and ML-DSA to forge one.
 //!
 //! The application carries requests and grants and decides entitlement: this
 //! module holds no transport and no storage.
@@ -15,26 +19,49 @@
 use std::fmt;
 
 use ed25519_dalek::Signer as _;
-pub use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::XWing;
 use hpke::{Deserializable as _, Kem as _, OpModeR, OpModeS, Serializable as _};
+use ml_dsa::MlDsa44;
+use ml_dsa::signature::{Keypair as _, Verifier as _};
+use sha2::Sha256;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::SealError;
 use crate::key::{ContentId, EpochKey, MasterKey};
 
-type Kem = X25519HkdfSha256;
+type Kem = XWing;
 type PublicKey = <Kem as hpke::Kem>::PublicKey;
 type PrivateKey = <Kem as hpke::Kem>::PrivateKey;
 type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
 
-const X25519_LEN: usize = 32;
+/// The length of a participant's secret: an X-Wing seed.
+const SECRET_LEN: usize = 32;
+/// The length of a participant's public key: an X-Wing encapsulation key.
+pub const RECIPIENT_KEY_LEN: usize = 1216;
+/// The length of the HPKE encapsulated key at the front of a wrapped key.
+const ENCAPPED_LEN: usize = 1120;
+/// The length of a server key's seed.
+const SEED_LEN: usize = 32;
+const ED25519_PUBLIC_LEN: usize = 32;
+const ED25519_SIGNATURE_LEN: usize = 64;
+const ML_DSA_PUBLIC_LEN: usize = 1312;
+const ML_DSA_SIGNATURE_LEN: usize = 2420;
+/// The length of a [`ServerVerifyingKey`]: Ed25519 then ML-DSA-44.
+pub const SERVER_KEY_LEN: usize = ED25519_PUBLIC_LEN + ML_DSA_PUBLIC_LEN;
+/// The length of a [`GrantSignature`]: Ed25519 then ML-DSA-44.
+pub const GRANT_SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA_SIGNATURE_LEN;
+
 /// The HPKE `info` of every grant.
 const HPKE_INFO: &[u8] = b"decdn-seal grant";
-/// The domain-separation prefix of the server's signature.
+/// The domain-separation prefix of the server's signatures.
 const SIGNATURE_DOMAIN: &[u8] = b"decdn-seal grant signature";
+/// The HKDF `info` that derives the Ed25519 key from a server seed.
+const ED25519_SEED_INFO: &[u8] = b"decdn-seal server key ed25519";
+/// The HKDF `info` that derives the ML-DSA-44 key from a server seed.
+const ML_DSA_SEED_INFO: &[u8] = b"decdn-seal server key ml-dsa-44";
 
 /// The AAD of the wrapped key and the body of the signature: the content id
 /// (16 bytes) then the epoch (u64 LE).
@@ -56,38 +83,48 @@ fn signed_message(content_id: &ContentId, epoch: u64, wrapped_key: &[u8]) -> Vec
     message
 }
 
-/// A participant's X25519 public key: the key a [`Grant`] is wrapped to and
+/// Writes the first `bytes` bytes of `key` in hex, then `..`.
+fn hex_prefix(f: &mut fmt::Formatter<'_>, key: &[u8], bytes: usize) -> fmt::Result {
+    key.iter()
+        .take(bytes)
+        .try_for_each(|byte| write!(f, "{byte:02x}"))?;
+    f.write_str("..")
+}
+
+/// A participant's X-Wing public key: the key a [`Grant`] is wrapped to and
 /// the identity an [`Entitlement`] decides on.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecipientKey(PublicKey);
 
 impl RecipientKey {
-    /// The key from its 32 bytes.
-    #[must_use]
-    pub fn from_bytes(bytes: [u8; X25519_LEN]) -> Self {
-        Self(x25519_from_bytes(&bytes))
+    /// The key from its [`RECIPIENT_KEY_LEN`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::BadRecipient`] when `bytes` has the wrong length
+    /// or does not encode a valid X-Wing public key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GrantError> {
+        PublicKey::from_bytes(bytes)
+            .map(Self)
+            .map_err(|_| GrantError::BadRecipient)
     }
 
-    /// The key's 32 bytes.
+    /// The key's [`RECIPIENT_KEY_LEN`] bytes.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; X25519_LEN] {
-        let mut out = [0u8; X25519_LEN];
-        self.0.write_exact(&mut out);
-        out
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.0.to_bytes().to_vec()
     }
 }
 
 impl fmt::Debug for RecipientKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RecipientKey(")?;
-        self.to_bytes()
-            .iter()
-            .try_for_each(|byte| write!(f, "{byte:02x}"))?;
-        write!(f, ")")
+        f.write_str("RecipientKey(")?;
+        hex_prefix(f, &self.to_bytes(), 8)?;
+        f.write_str(")")
     }
 }
 
-/// A participant's X25519 secret key, which opens the grants wrapped to its
+/// A participant's X-Wing secret key, which opens the grants wrapped to its
 /// [`RecipientKey`]. The bytes are zeroed on drop and `Debug` omits them.
 #[derive(Clone)]
 pub struct RecipientSecret(PrivateKey);
@@ -99,25 +136,27 @@ impl RecipientSecret {
     ///
     /// Returns [`SealError::Io`] when the operating system's random source fails.
     pub fn generate() -> Result<Self, SealError> {
-        let mut bytes = [0u8; X25519_LEN];
-        getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
-        let secret = Self::from_bytes(&bytes);
-        bytes.zeroize();
-        Ok(secret)
+        let mut bytes = Zeroizing::new([0u8; SECRET_LEN]);
+        getrandom::fill(bytes.as_mut_slice()).map_err(std::io::Error::other)?;
+        Ok(Self::from_bytes(&bytes))
     }
 
-    /// The secret from its 32 bytes. X25519 clamps them, so every value is a
-    /// valid secret. The caller keeps ownership of `bytes` and zeroes them.
+    /// The secret from its 32-byte seed. Every 32-byte value is a valid
+    /// seed. The caller keeps ownership of `bytes` and zeroes them.
     #[must_use]
-    pub fn from_bytes(bytes: &[u8; X25519_LEN]) -> Self {
-        Self(x25519_from_bytes(bytes))
+    pub fn from_bytes(bytes: &[u8; SECRET_LEN]) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "an X-Wing secret decodes from any 32 bytes; only the length is checked"
+        )]
+        Self(PrivateKey::from_bytes(bytes).expect("an X-Wing secret is 32 bytes"))
     }
 
-    /// The secret's 32 bytes (clamped), for the participant to store. The
-    /// returned bytes are zeroed on drop.
+    /// The secret's 32-byte seed, for the participant to store. The returned
+    /// bytes are zeroed on drop.
     #[must_use]
-    pub fn to_bytes(&self) -> Zeroizing<[u8; X25519_LEN]> {
-        let mut out = Zeroizing::new([0u8; X25519_LEN]);
+    pub fn to_bytes(&self) -> Zeroizing<[u8; SECRET_LEN]> {
+        let mut out = Zeroizing::new([0u8; SECRET_LEN]);
         self.0.write_exact(out.as_mut_slice());
         out
     }
@@ -135,13 +174,185 @@ impl fmt::Debug for RecipientSecret {
     }
 }
 
-/// An X25519 key from exactly 32 bytes.
-fn x25519_from_bytes<K: hpke::Deserializable>(bytes: &[u8; X25519_LEN]) -> K {
+/// The key server's signing key: an Ed25519 key and an ML-DSA-44 key, both
+/// derived from one 32-byte seed with HKDF-SHA256. The seed is zeroed on drop
+/// and `Debug` omits it.
+pub struct ServerKey {
+    seed: Zeroizing<[u8; SEED_LEN]>,
+    ed25519: ed25519_dalek::SigningKey,
+    ml_dsa: ml_dsa::SigningKey<MlDsa44>,
+}
+
+impl ServerKey {
+    /// A fresh random key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::Io`] when the operating system's random source fails.
+    pub fn generate() -> Result<Self, SealError> {
+        let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+        getrandom::fill(seed.as_mut_slice()).map_err(std::io::Error::other)?;
+        Ok(Self::from_seed(&seed))
+    }
+
+    /// The key from its 32-byte seed. Every 32-byte value is a valid seed.
+    /// The caller keeps ownership of `seed` and zeroes it.
+    #[must_use]
+    pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
+        let ed25519_seed = derive_seed(seed, ED25519_SEED_INFO);
+        let mut ml_dsa_seed = ml_dsa::B32::from(*derive_seed(seed, ML_DSA_SEED_INFO));
+        let ml_dsa = ml_dsa::SigningKey::from_seed(&ml_dsa_seed);
+        ml_dsa_seed.zeroize();
+        Self {
+            seed: Zeroizing::new(*seed),
+            ed25519: ed25519_dalek::SigningKey::from_bytes(&ed25519_seed),
+            ml_dsa,
+        }
+    }
+
+    /// The key's 32-byte seed, for the publisher to store. The returned bytes
+    /// are zeroed on drop.
+    #[must_use]
+    pub fn to_seed(&self) -> Zeroizing<[u8; SEED_LEN]> {
+        self.seed.clone()
+    }
+
+    /// The public half, which participants check grants against.
+    #[must_use]
+    pub fn verifying_key(&self) -> ServerVerifyingKey {
+        ServerVerifyingKey {
+            ed25519: self.ed25519.verifying_key(),
+            ml_dsa: self.ml_dsa.verifying_key(),
+        }
+    }
+
+    fn sign(&self, message: &[u8]) -> GrantSignature {
+        GrantSignature {
+            ed25519: self.ed25519.sign(message),
+            ml_dsa: self.ml_dsa.sign(message),
+        }
+    }
+}
+
+impl fmt::Debug for ServerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServerKey(..)")
+    }
+}
+
+/// One 32-byte key seed from a server seed, separated by `info`.
+fn derive_seed(seed: &[u8; SEED_LEN], info: &[u8]) -> Zeroizing<[u8; SEED_LEN]> {
+    let mut out = Zeroizing::new([0u8; SEED_LEN]);
     #[expect(
         clippy::expect_used,
-        reason = "an X25519 key decodes from any 32 bytes; only the length is checked"
+        reason = "a 32-byte HKDF-SHA256 output never exceeds the expand limit"
     )]
-    K::from_bytes(bytes).expect("an X25519 key is 32 bytes")
+    Hkdf::<Sha256>::new(None, seed)
+        .expand(info, out.as_mut_slice())
+        .expect("32 bytes is within the HKDF-SHA256 output limit");
+    out
+}
+
+/// The key server's public key: an Ed25519 key then an ML-DSA-44 key.
+#[derive(Clone)]
+pub struct ServerVerifyingKey {
+    ed25519: ed25519_dalek::VerifyingKey,
+    ml_dsa: ml_dsa::VerifyingKey<MlDsa44>,
+}
+
+impl ServerVerifyingKey {
+    /// The key from its [`SERVER_KEY_LEN`] bytes: the Ed25519 key (32 bytes)
+    /// then the ML-DSA-44 key (1312 bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::BadServerKey`] when `bytes` has the wrong length
+    /// or its Ed25519 half is not a valid point.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GrantError> {
+        let (ed25519, ml_dsa) = bytes
+            .split_first_chunk::<ED25519_PUBLIC_LEN>()
+            .ok_or(GrantError::BadServerKey)?;
+        let ed25519 = ed25519_dalek::VerifyingKey::from_bytes(ed25519)
+            .map_err(|_| GrantError::BadServerKey)?;
+        let ml_dsa = ml_dsa::EncodedVerifyingKey::<MlDsa44>::try_from(ml_dsa)
+            .map_err(|_| GrantError::BadServerKey)?;
+        Ok(Self {
+            ed25519,
+            ml_dsa: ml_dsa::VerifyingKey::decode(&ml_dsa),
+        })
+    }
+
+    /// The key's [`SERVER_KEY_LEN`] bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SERVER_KEY_LEN);
+        out.extend_from_slice(self.ed25519.as_bytes());
+        out.extend_from_slice(&self.ml_dsa.encode());
+        out
+    }
+
+    /// Whether both halves of `signature` verify over `message`.
+    fn verify(&self, message: &[u8], signature: &GrantSignature) -> bool {
+        self.ed25519
+            .verify_strict(message, &signature.ed25519)
+            .is_ok()
+            && self.ml_dsa.verify(message, &signature.ml_dsa).is_ok()
+    }
+}
+
+impl PartialEq for ServerVerifyingKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_bytes() == other.to_bytes()
+    }
+}
+
+impl Eq for ServerVerifyingKey {}
+
+impl fmt::Debug for ServerVerifyingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServerVerifyingKey(")?;
+        hex_prefix(f, self.ed25519.as_bytes(), 8)?;
+        f.write_str(")")
+    }
+}
+
+/// The key server's signature over a grant: an Ed25519 signature then an
+/// ML-DSA-44 signature, over the same message. A grant opens only when both
+/// verify.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrantSignature {
+    ed25519: ed25519_dalek::Signature,
+    ml_dsa: ml_dsa::Signature<MlDsa44>,
+}
+
+impl GrantSignature {
+    /// The signature from its [`GRANT_SIGNATURE_LEN`] bytes: the Ed25519
+    /// signature (64 bytes) then the ML-DSA-44 signature (2420 bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::BadSignature`] when `bytes` has the wrong length
+    /// or its ML-DSA-44 half is malformed.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GrantError> {
+        let (ed25519, ml_dsa) = bytes
+            .split_first_chunk::<ED25519_SIGNATURE_LEN>()
+            .ok_or(GrantError::BadSignature)?;
+        let ml_dsa = ml_dsa::EncodedSignature::<MlDsa44>::try_from(ml_dsa)
+            .map_err(|_| GrantError::BadSignature)?;
+        Ok(Self {
+            ed25519: ed25519_dalek::Signature::from_bytes(ed25519),
+            ml_dsa: ml_dsa::Signature::decode(&ml_dsa).ok_or(GrantError::BadSignature)?,
+        })
+    }
+
+    /// The signature's [`GRANT_SIGNATURE_LEN`] bytes.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(GRANT_SIGNATURE_LEN);
+        out.extend_from_slice(&self.ed25519.to_bytes());
+        out.extend_from_slice(&self.ml_dsa.encode());
+        out
+    }
 }
 
 /// Decides whether a participant may hold the key of one epoch of one object.
@@ -166,45 +377,46 @@ pub struct GrantRequest {
 /// An epoch key wrapped to one participant and signed by the key server.
 ///
 /// It names no participant: two grants of one epoch to one participant differ
-/// byte for byte, because each wrap draws a fresh HPKE ephemeral key.
+/// byte for byte, because each wrap draws fresh HPKE encapsulation randomness.
 #[derive(Clone, Debug)]
 pub struct Grant {
     /// The epoch the wrapped key opens.
     pub epoch: u64,
-    /// The HPKE encapsulated key (32 bytes) followed by the sealed epoch key
+    /// The HPKE encapsulated key (1120 bytes) followed by the sealed epoch key
     /// (32 bytes plus a 16-byte tag). The HPKE AAD is the content id followed
     /// by the epoch (u64 LE).
     pub wrapped_key: Vec<u8>,
-    /// The server's Ed25519 signature over `"decdn-seal grant signature"`, the
-    /// content id, the epoch (u64 LE) and `wrapped_key`.
-    pub signature: Signature,
+    /// The server's Ed25519 and ML-DSA-44 signatures, each over
+    /// `"decdn-seal grant signature"`, the content id, the epoch (u64 LE) and
+    /// `wrapped_key`.
+    pub signature: GrantSignature,
 }
 
 impl Grant {
-    /// Verifies the server's signature, then unwraps the epoch key with the
-    /// participant's secret.
+    /// Verifies both of the server's signatures, then unwraps the epoch key
+    /// with the participant's secret.
     ///
     /// # Errors
     ///
-    /// - [`GrantError::BadSignature`] when the signature does not verify under
-    ///   `server` for `content_id`, this epoch and this wrapped key.
+    /// - [`GrantError::BadSignature`] when either signature does not verify
+    ///   under `server` for `content_id`, this epoch and this wrapped key.
     /// - [`GrantError::Unwrap`] when the wrapped key is malformed or was
     ///   wrapped to another participant.
     pub fn open(
         &self,
         me: &RecipientSecret,
-        server: &VerifyingKey,
+        server: &ServerVerifyingKey,
         content_id: &ContentId,
     ) -> Result<EpochKey, GrantError> {
-        server
-            .verify_strict(
-                &signed_message(content_id, self.epoch, &self.wrapped_key),
-                &self.signature,
-            )
-            .map_err(|_| GrantError::BadSignature)?;
+        if !server.verify(
+            &signed_message(content_id, self.epoch, &self.wrapped_key),
+            &self.signature,
+        ) {
+            return Err(GrantError::BadSignature);
+        }
         let (encapped, sealed) = self
             .wrapped_key
-            .split_at_checked(X25519_LEN)
+            .split_at_checked(ENCAPPED_LEN)
             .ok_or(GrantError::Unwrap)?;
         let encapped = EncappedKey::from_bytes(encapped).map_err(|_| GrantError::Unwrap)?;
         let mut opened = hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
@@ -228,11 +440,14 @@ pub enum GrantError {
     /// The entitlement refuses the participant this epoch of this object.
     #[error("participant is not entitled to this epoch")]
     NotEntitled,
-    /// The participant's key is a low-order X25519 point, which no grant can
-    /// be wrapped to.
+    /// The participant's key is not a valid X-Wing public key, or HPKE cannot
+    /// wrap a key to it.
     #[error("participant key cannot receive a grant")]
     BadRecipient,
-    /// The signature does not verify under the server's key.
+    /// The bytes do not encode a key server's public key.
+    #[error("malformed key server public key")]
+    BadServerKey,
+    /// A signature is malformed or does not verify under the server's key.
     #[error("grant signature does not verify")]
     BadSignature,
     /// The wrapped key is malformed or does not open with the participant's
@@ -255,7 +470,7 @@ pub enum GrantError {
 /// window.
 pub struct KeyServer<E: Entitlement> {
     master: MasterKey,
-    signer: SigningKey,
+    signer: ServerKey,
     entitlement: E,
 }
 
@@ -263,7 +478,7 @@ impl<E: Entitlement> KeyServer<E> {
     /// A server that derives epoch keys from `master`, signs grants with
     /// `signer` and asks `entitlement` before each grant.
     #[must_use]
-    pub const fn new(master: MasterKey, signer: SigningKey, entitlement: E) -> Self {
+    pub const fn new(master: MasterKey, signer: ServerKey, entitlement: E) -> Self {
         Self {
             master,
             signer,
@@ -276,13 +491,13 @@ impl<E: Entitlement> KeyServer<E> {
     /// # Errors
     ///
     /// - [`GrantError::NotEntitled`] when the entitlement refuses the request.
-    /// - [`GrantError::BadRecipient`] when the participant key is a low-order
-    ///   point.
+    /// - [`GrantError::BadRecipient`] when HPKE cannot wrap a key to the
+    ///   participant key.
     ///
     /// # Panics
     ///
     /// Panics when the operating system's random source fails while drawing
-    /// the HPKE ephemeral key.
+    /// the HPKE encapsulation randomness.
     pub fn grant(&self, req: &GrantRequest) -> Result<Grant, GrantError> {
         if !self
             .entitlement
@@ -299,7 +514,7 @@ impl<E: Entitlement> KeyServer<E> {
             &binding(&req.content_id, req.epoch),
         )
         .map_err(|_| GrantError::BadRecipient)?;
-        let mut wrapped_key = Vec::with_capacity(X25519_LEN + sealed.len());
+        let mut wrapped_key = Vec::with_capacity(ENCAPPED_LEN + sealed.len());
         wrapped_key.extend_from_slice(&encapped.to_bytes());
         wrapped_key.extend_from_slice(&sealed);
         let signature = self

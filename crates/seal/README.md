@@ -9,9 +9,10 @@ ciphertext. A publisher's master key and a per-object content id derive one key 
 (a run of chunks), so a holder of an epoch key opens exactly one epoch of one object.
 
 The `grant` feature adds the publisher's key server for rotating-epoch content: given a
-participant's X25519 key, a content id and an epoch that the application's entitlement
+participant's X-Wing key, a content id and an epoch that the application's entitlement
 allows, it answers with the epoch key HPKE-wrapped to that participant and signed with
-Ed25519. A participant keeps every epoch it was granted, so the epoch length is the
+both Ed25519 and ML-DSA-44. Each step pairs a classical and a post-quantum primitive
+(X-Wing is X25519 + ML-KEM-768), and a grant needs both halves. A participant keeps every epoch it was granted, so the epoch length is the
 revocation window.
 
 A leaf crate: no other `decdn-*` crate, no async runtime, no networking.

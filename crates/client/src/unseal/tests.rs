@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use decdn_seal::{
     CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GrantRequest, HEADER_LEN, Header, KeyServer,
-    MasterKey, RecipientKey, RecipientSecret, SealError, SigningKey, TAG_LEN, VerifyingKey,
+    MasterKey, RecipientKey, RecipientSecret, SealError, ServerKey, ServerVerifyingKey, TAG_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
@@ -396,7 +396,7 @@ impl Entitlement for Epochs {
 /// Asks a key server for a grant per epoch and opens it as the participant.
 struct GrantedKeys {
     server: KeyServer<Epochs>,
-    server_key: VerifyingKey,
+    server_key: ServerVerifyingKey,
     me: RecipientSecret,
     asked: Arc<Mutex<Vec<u64>>>,
 }
@@ -428,11 +428,11 @@ async fn content_spanning_an_epoch_boundary_unseals_with_grants_for_both_epochs(
     // Two chunks per epoch over four chunks: epochs 0, 0, 1, 1.
     let plain = plaintext(3 * CHUNK_PLAINTEXT + 10);
     let blob = sealed(&master, 2, &plain);
-    let signer = SigningKey::from_bytes(&[9; 32]);
+    let signer = || ServerKey::from_seed(&[9; 32]);
     let asked = Arc::new(Mutex::new(Vec::new()));
     let keys = |entitled: Vec<u64>| GrantedKeys {
-        server: KeyServer::new(master.clone(), signer.clone(), Epochs(entitled)),
-        server_key: signer.verifying_key(),
+        server: KeyServer::new(master.clone(), signer(), Epochs(entitled)),
+        server_key: signer().verifying_key(),
         me: RecipientSecret::from_bytes(&[1; 32]),
         asked: Arc::clone(&asked),
     };

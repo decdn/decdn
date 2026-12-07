@@ -1,6 +1,8 @@
 use crate::{
-    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GrantError, GrantRequest, HEADER_LEN,
-    Header, KeyServer, MasterKey, Opener, RecipientKey, RecipientSecret, SealError, SigningKey,
+    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GRANT_SIGNATURE_LEN, GrantError,
+    GrantRequest, GrantSignature, HEADER_LEN, Header, KeyServer, MasterKey, Opener,
+    RECIPIENT_KEY_LEN, RecipientKey, RecipientSecret, SERVER_KEY_LEN, SealError, ServerKey,
+    ServerVerifyingKey,
 };
 
 /// Allows the listed participants every epoch of every object.
@@ -20,8 +22,12 @@ fn bob() -> RecipientSecret {
     RecipientSecret::from_bytes(&[2; 32])
 }
 
-fn signer() -> SigningKey {
-    SigningKey::from_bytes(&[9; 32])
+fn signer() -> ServerKey {
+    ServerKey::from_seed(&[9; 32])
+}
+
+fn server_key() -> ServerVerifyingKey {
+    signer().verifying_key()
 }
 
 fn server(master: &MasterKey) -> KeyServer<Allow> {
@@ -82,9 +88,7 @@ fn entitled_participant_gets_a_key_that_opens_epoch_n_content() {
 
     let grant = server.grant(&request(&alice(), content_id, 1)).unwrap();
     assert_eq!(grant.epoch, 1);
-    let key = grant
-        .open(&alice(), &signer().verifying_key(), &content_id)
-        .unwrap();
+    let key = grant.open(&alice(), &server_key(), &content_id).unwrap();
 
     assert_eq!(key.epoch(), 1);
     assert_eq!(
@@ -107,21 +111,17 @@ fn non_entitled_participant_is_refused() {
 }
 
 #[test]
-fn low_order_participant_key_is_refused() {
-    let sealed = sealed();
-    let zero = RecipientKey::from_bytes([0; 32]);
-    let server = KeyServer::new(sealed.master.clone(), signer(), Allow(vec![zero.clone()]));
-
-    let refused = server.grant(&GrantRequest {
-        participant: zero,
-        content_id: sealed.header.content_id,
-        epoch: 0,
-    });
-
-    assert!(
-        matches!(refused, Err(GrantError::BadRecipient)),
-        "{refused:?}"
-    );
+fn malformed_participant_key_is_refused() {
+    // Wrong length.
+    assert!(matches!(
+        RecipientKey::from_bytes(&[0; 32]),
+        Err(GrantError::BadRecipient)
+    ));
+    // Right length, but every ML-KEM coefficient is above the modulus.
+    assert!(matches!(
+        RecipientKey::from_bytes(&[0xff; RECIPIENT_KEY_LEN]),
+        Err(GrantError::BadRecipient)
+    ));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn epoch_n_plus_1_key_cannot_open_epoch_n_content() {
     let next = server
         .grant(&request(&alice(), content_id, 2))
         .unwrap()
-        .open(&alice(), &signer().verifying_key(), &content_id)
+        .open(&alice(), &server_key(), &content_id)
         .unwrap();
 
     // As issued, labelled epoch 2.
@@ -159,7 +159,7 @@ fn grant_wrapped_to_another_participant_fails() {
     let content_id = sealed.header.content_id;
     let grant = server.grant(&request(&alice(), content_id, 0)).unwrap();
 
-    let opened = grant.open(&bob(), &signer().verifying_key(), &content_id);
+    let opened = grant.open(&bob(), &server_key(), &content_id);
 
     assert!(matches!(opened, Err(GrantError::Unwrap)), "{opened:?}");
 }
@@ -170,7 +170,6 @@ fn grant_with_a_bad_signature_is_rejected() {
     let server = server(&sealed.master);
     let content_id = sealed.header.content_id;
     let grant = server.grant(&request(&alice(), content_id, 1)).unwrap();
-    let server_key = signer().verifying_key();
     let rejected = |result: Result<EpochKey, GrantError>| {
         assert!(
             matches!(result, Err(GrantError::BadSignature)),
@@ -180,16 +179,41 @@ fn grant_with_a_bad_signature_is_rejected() {
 
     let mut tampered = grant.clone();
     tampered.wrapped_key[40] ^= 1;
-    rejected(tampered.open(&alice(), &server_key, &content_id));
+    rejected(tampered.open(&alice(), &server_key(), &content_id));
 
     let mut other_epoch = grant.clone();
     other_epoch.epoch = 2;
-    rejected(other_epoch.open(&alice(), &server_key, &content_id));
+    rejected(other_epoch.open(&alice(), &server_key(), &content_id));
 
-    rejected(grant.open(&alice(), &server_key, &ContentId([7; 16])));
+    rejected(grant.open(&alice(), &server_key(), &ContentId([7; 16])));
 
-    let impostor = SigningKey::from_bytes(&[8; 32]).verifying_key();
+    let impostor = ServerKey::from_seed(&[8; 32]).verifying_key();
     rejected(grant.open(&alice(), &impostor, &content_id));
+}
+
+/// A grant needs both signatures: a valid Ed25519 half with a foreign ML-DSA
+/// half fails, and so does the reverse.
+#[test]
+fn grant_needs_both_signatures() {
+    let sealed = sealed();
+    let server = server(&sealed.master);
+    let content_id = sealed.header.content_id;
+    let grant = server.grant(&request(&alice(), content_id, 1)).unwrap();
+    let other = server.grant(&request(&alice(), content_id, 2)).unwrap();
+    let ours = grant.signature.to_bytes();
+    let theirs = other.signature.to_bytes();
+
+    for (ed25519, ml_dsa) in [(&ours, &theirs), (&theirs, &ours)] {
+        let mut spliced = ed25519[..64].to_vec();
+        spliced.extend_from_slice(&ml_dsa[64..]);
+        let mut mixed = grant.clone();
+        mixed.signature = GrantSignature::from_bytes(&spliced).unwrap();
+        let opened = mixed.open(&alice(), &server_key(), &content_id);
+        assert!(
+            matches!(opened, Err(GrantError::BadSignature)),
+            "{opened:?}"
+        );
+    }
 }
 
 #[test]
@@ -202,12 +226,12 @@ fn restarted_server_derives_the_same_key() {
     let before = first
         .grant(&request(&alice(), content_id, 2))
         .unwrap()
-        .open(&alice(), &signer().verifying_key(), &content_id)
+        .open(&alice(), &server_key(), &content_id)
         .unwrap();
     let after = restarted
         .grant(&request(&alice(), content_id, 2))
         .unwrap()
-        .open(&alice(), &signer().verifying_key(), &content_id)
+        .open(&alice(), &server_key(), &content_id)
         .unwrap();
 
     assert_eq!(before.to_string(), after.to_string());
@@ -234,8 +258,8 @@ fn grant_reveals_no_participant_identity() {
         assert!(
             !grant
                 .wrapped_key
-                .windows(identity.len())
-                .any(|window| window == identity)
+                .windows(32)
+                .any(|window| identity.windows(32).any(|part| part == window))
         );
     }
 }
@@ -248,4 +272,39 @@ fn secret_bytes_round_trip() {
     let loaded = RecipientSecret::from_bytes(&bytes);
     assert_eq!(*loaded.to_bytes(), *bytes);
     assert_eq!(loaded.public(), secret.public());
+}
+
+/// Public keys, server keys and signatures round-trip through their bytes.
+#[test]
+fn public_bytes_round_trip() {
+    let recipient = alice().public();
+    let bytes = recipient.to_bytes();
+    assert_eq!(bytes.len(), RECIPIENT_KEY_LEN);
+    assert_eq!(RecipientKey::from_bytes(&bytes).unwrap(), recipient);
+
+    let server = ServerKey::generate().unwrap();
+    let reloaded = ServerKey::from_seed(&server.to_seed());
+    assert_eq!(reloaded.verifying_key(), server.verifying_key());
+    let bytes = server.verifying_key().to_bytes();
+    assert_eq!(bytes.len(), SERVER_KEY_LEN);
+    assert_eq!(
+        ServerVerifyingKey::from_bytes(&bytes).unwrap(),
+        server.verifying_key()
+    );
+    assert!(matches!(
+        ServerVerifyingKey::from_bytes(&bytes[1..]),
+        Err(GrantError::BadServerKey)
+    ));
+
+    let sealed = sealed();
+    let grant = KeyServer::new(sealed.master.clone(), server, Allow(vec![recipient]))
+        .grant(&request(&alice(), sealed.header.content_id, 0))
+        .unwrap();
+    let bytes = grant.signature.to_bytes();
+    assert_eq!(bytes.len(), GRANT_SIGNATURE_LEN);
+    assert_eq!(GrantSignature::from_bytes(&bytes).unwrap(), grant.signature);
+    assert!(matches!(
+        GrantSignature::from_bytes(&bytes[1..]),
+        Err(GrantError::BadSignature)
+    ));
 }

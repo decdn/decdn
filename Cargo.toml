@@ -143,9 +143,11 @@ chacha20poly1305 = "0.11"
 hkdf = "0.13"
 getrandom = "0.4"
 # `decdn-seal`'s `grant` feature wraps an epoch key to a participant with HPKE
-# (RFC 9180) base mode, DHKEM(X25519, HKDF-SHA256) and ChaCha20-Poly1305. Pure
-# Rust on the RustCrypto crates above; only the X25519 suite is built.
-hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
+# (RFC 9180) base mode, the X-Wing hybrid KEM (X25519 + ML-KEM-768),
+# HKDF-SHA256 and ChaCha20-Poly1305, and signs each grant with both Ed25519 and
+# ML-DSA-44 (FIPS 204). Pure Rust on the RustCrypto crates.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
 
 # Self-update plumbing (#2537): compare the running version with the release
 # tag, unpack the release archive, and swap the running executable in place
