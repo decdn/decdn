@@ -13,11 +13,11 @@ impl Entitlement for Allow {
 }
 
 fn alice() -> RecipientSecret {
-    RecipientSecret::from_bytes([1; 32])
+    RecipientSecret::from_bytes(&[1; 32])
 }
 
 fn bob() -> RecipientSecret {
-    RecipientSecret::from_bytes([2; 32])
+    RecipientSecret::from_bytes(&[2; 32])
 }
 
 fn signer() -> SigningKey {
@@ -238,4 +238,14 @@ fn grant_reveals_no_participant_identity() {
                 .any(|window| window == identity)
         );
     }
+}
+
+/// A secret's stored bytes load back into the same secret.
+#[test]
+fn secret_bytes_round_trip() {
+    let secret = RecipientSecret::generate().unwrap();
+    let bytes = secret.to_bytes();
+    let loaded = RecipientSecret::from_bytes(&bytes);
+    assert_eq!(*loaded.to_bytes(), *bytes);
+    assert_eq!(loaded.public(), secret.public());
 }

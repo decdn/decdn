@@ -433,7 +433,7 @@ async fn content_spanning_an_epoch_boundary_unseals_with_grants_for_both_epochs(
     let keys = |entitled: Vec<u64>| GrantedKeys {
         server: KeyServer::new(master.clone(), signer.clone(), Epochs(entitled)),
         server_key: signer.verifying_key(),
-        me: RecipientSecret::from_bytes([1; 32]),
+        me: RecipientSecret::from_bytes(&[1; 32]),
         asked: Arc::clone(&asked),
     };
 

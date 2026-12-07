@@ -31,6 +31,10 @@ pub fn seal(master: &MasterKey, epoch_chunks: u32, plaintext: &[u8]) -> Result<V
 /// [`finish`](Self::finish) or until more input arrives, so the final-chunk
 /// flag is right for a plaintext that is an exact multiple of the chunk size.
 /// It buffers at most one chunk of plaintext.
+///
+/// A writer that returns an error holds an unknown part of the blob in
+/// `inner`. Discard the writer and its output after any error, and start a
+/// new blob with a new writer.
 pub struct SealWriter<W: Write> {
     inner: W,
     master: MasterKey,

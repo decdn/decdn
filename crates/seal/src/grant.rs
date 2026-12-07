@@ -20,7 +20,7 @@ use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable as _, Kem as _, OpModeR, OpModeS, Serializable as _};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::SealError;
 use crate::key::{ContentId, EpochKey, MasterKey};
@@ -101,23 +101,24 @@ impl RecipientSecret {
     pub fn generate() -> Result<Self, SealError> {
         let mut bytes = [0u8; X25519_LEN];
         getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
-        let secret = Self::from_bytes(bytes);
+        let secret = Self::from_bytes(&bytes);
         bytes.zeroize();
         Ok(secret)
     }
 
     /// The secret from its 32 bytes. X25519 clamps them, so every value is a
-    /// valid secret.
+    /// valid secret. The caller keeps ownership of `bytes` and zeroes them.
     #[must_use]
-    pub fn from_bytes(bytes: [u8; X25519_LEN]) -> Self {
-        Self(x25519_from_bytes(&bytes))
+    pub fn from_bytes(bytes: &[u8; X25519_LEN]) -> Self {
+        Self(x25519_from_bytes(bytes))
     }
 
-    /// The secret's 32 bytes (clamped), for the participant to store.
+    /// The secret's 32 bytes (clamped), for the participant to store. The
+    /// returned bytes are zeroed on drop.
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; X25519_LEN] {
-        let mut out = [0u8; X25519_LEN];
-        self.0.write_exact(&mut out);
+    pub fn to_bytes(&self) -> Zeroizing<[u8; X25519_LEN]> {
+        let mut out = Zeroizing::new([0u8; X25519_LEN]);
+        self.0.write_exact(out.as_mut_slice());
         out
     }
 
