@@ -1888,6 +1888,14 @@ impl<P: Provider + Clone> PullCtx<P> {
             .collect()
     }
 
+    /// The content bytes the run verified, on every pool a pass paid through
+    /// ([`RecoveryGate::verified`]).
+    pub(super) fn verified_bytes(&self) -> u64 {
+        std::iter::once(&self.pass)
+            .chain(self.parked.values())
+            .fold(0, |sum, pass| sum.saturating_add(pass.recovery.verified()))
+    }
+
     /// The warning for a wallet seen to hold too little USDC to top a pool
     /// up, one per pool that saw one.
     pub(super) fn funding_shortfalls(&self) -> Vec<String> {

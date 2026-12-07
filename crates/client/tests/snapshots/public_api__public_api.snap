@@ -661,6 +661,64 @@ pub fn decdn_client::source_set::StaticSources<S>::new(alloc::vec::Vec<decdn_cli
 impl<S> core::fmt::Debug for decdn_client::source_set::StaticSources<S>
 pub fn decdn_client::source_set::StaticSources<S>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub const decdn_client::source_set::ABSENT_AFTER_NOT_FOUND: u32
+pub mod decdn_client::sponsored
+#[non_exhaustive] pub enum decdn_client::sponsored::Phase
+pub decdn_client::sponsored::Phase::AwaitingToken
+pub decdn_client::sponsored::Phase::Done
+pub decdn_client::sponsored::Phase::Downloading
+pub decdn_client::sponsored::Phase::Finding
+pub decdn_client::sponsored::Phase::Queued
+#[non_exhaustive] pub enum decdn_client::sponsored::SponsoredError
+pub decdn_client::sponsored::SponsoredError::BadToken(alloc::string::String)
+pub decdn_client::sponsored::SponsoredError::Busy
+pub decdn_client::sponsored::SponsoredError::Cancelled
+pub decdn_client::sponsored::SponsoredError::Entries(alloc::vec::Vec<decdn_client::bundle::EntryFailure>)
+pub decdn_client::sponsored::SponsoredError::Funding(decdn_client::credential::FundingNeeded)
+pub decdn_client::sponsored::SponsoredError::Other(alloc::string::String)
+pub decdn_client::sponsored::SponsoredError::Token(alloc::string::String)
+#[non_exhaustive] pub struct decdn_client::sponsored::Progress
+pub decdn_client::sponsored::Progress::files_done: u64
+pub decdn_client::sponsored::Progress::files_total: u64
+pub decdn_client::sponsored::Progress::phase: decdn_client::sponsored::Phase
+pub decdn_client::sponsored::Progress::received: u64
+pub decdn_client::sponsored::Progress::total: core::option::Option<u64>
+#[non_exhaustive] pub struct decdn_client::sponsored::PullRequest
+pub decdn_client::sponsored::PullRequest::file_name: core::option::Option<alloc::string::String>
+pub decdn_client::sponsored::PullRequest::out_dir: std::path::PathBuf
+pub decdn_client::sponsored::PullRequest::uri: decdn_client::uri::DecdnUri
+impl decdn_client::sponsored::PullRequest
+pub fn decdn_client::sponsored::PullRequest::new(decdn_client::uri::DecdnUri, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub struct decdn_client::sponsored::SponsoredClient
+impl decdn_client::sponsored::SponsoredClient
+pub async fn decdn_client::sponsored::SponsoredClient::close(&self)
+pub async fn decdn_client::sponsored::SponsoredClient::open(decdn_client::sponsored::SponsoredConfig, alloc::sync::Arc<dyn decdn_client::sponsored::TokenSource>) -> core::result::Result<Self, decdn_client::sponsored::SponsoredError>
+pub fn decdn_client::sponsored::SponsoredClient::pull(&self, decdn_client::sponsored::PullRequest) -> decdn_client::sponsored::SponsoredPull
+impl core::fmt::Debug for decdn_client::sponsored::SponsoredClient
+pub fn decdn_client::sponsored::SponsoredClient::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for decdn_client::sponsored::SponsoredClient
+pub fn decdn_client::sponsored::SponsoredClient::drop(&mut self)
+#[non_exhaustive] pub struct decdn_client::sponsored::SponsoredConfig
+pub decdn_client::sponsored::SponsoredConfig::data_dir: std::path::PathBuf
+pub decdn_client::sponsored::SponsoredConfig::discovery: decdn_client::session::DiscoveryOptions
+pub decdn_client::sponsored::SponsoredConfig::governance: decdn_client::session::GovernanceChain
+pub decdn_client::sponsored::SponsoredConfig::pool: decdn_client::session::PaymentPoolChain
+pub decdn_client::sponsored::SponsoredConfig::relays: alloc::vec::Vec<iroh_base::relay_url::RelayUrl>
+impl decdn_client::sponsored::SponsoredConfig
+pub fn decdn_client::sponsored::SponsoredConfig::new(decdn_client::session::GovernanceChain, decdn_client::session::PaymentPoolChain, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub struct decdn_client::sponsored::SponsoredPull
+impl decdn_client::sponsored::SponsoredPull
+pub fn decdn_client::sponsored::SponsoredPull::cancel(&self)
+pub fn decdn_client::sponsored::SponsoredPull::progress(&self) -> decdn_client::sponsored::Progress
+pub async fn decdn_client::sponsored::SponsoredPull::wait(&self) -> core::result::Result<decdn_client::sponsored::Summary, decdn_client::sponsored::SponsoredError>
+impl core::ops::drop::Drop for decdn_client::sponsored::SponsoredPull
+pub fn decdn_client::sponsored::SponsoredPull::drop(&mut self)
+#[non_exhaustive] pub struct decdn_client::sponsored::Summary
+pub decdn_client::sponsored::Summary::downloaded_bytes: u64
+pub decdn_client::sponsored::Summary::files: u64
+pub decdn_client::sponsored::Summary::resumed_bytes: u64
+pub trait decdn_client::sponsored::TokenSource: core::marker::Send + core::marker::Sync
+pub fn decdn_client::sponsored::TokenSource::token<'life0, 'async_trait>(&'life0 self, alloy_primitives::bits::address::Address) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, decdn_client::sponsored::BoxError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub type decdn_client::sponsored::BoxError = alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>
 pub mod decdn_client::stop
 pub struct decdn_client::stop::ClockHold<'a>(_)
 impl core::ops::drop::Drop for decdn_client::stop::ClockHold<'_>

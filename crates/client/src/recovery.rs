@@ -193,6 +193,11 @@ impl RecoveryGate {
         self.verified.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// The content bytes [`Self::record_verified`] counted.
+    pub(crate) fn verified(&self) -> u64 {
+        self.verified.load(Ordering::Relaxed)
+    }
+
     /// The top-up and settle steps the gate has taken: what a caller that
     /// starts its loop now has seen ([`Self::step`]).
     #[must_use]

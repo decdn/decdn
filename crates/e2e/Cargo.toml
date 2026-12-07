@@ -22,16 +22,9 @@ default = []
 # Opt-in gate for the live anvil-backed test targets (`tests/`). Mirrors
 # `decdn-node`'s `anvil-e2e` feature: off by default so `cargo nextest run`
 # stays fast and needs no `anvil`/`forge` binaries. The fixtures themselves
-# always compile; only the tests that actually drive a chain are gated. Enables
-# `decdn-incentive`'s `redb` store here rather than on the direct dependency: the
-# only `RedbBuyerPoolStore` users are the gated `anvil-e2e` tests, so default
-# builds skip that crate's `buyer_pool_redb` module.
-#
-# What this gate buys is the *store type*, not the dependency. The shared
-# buyer-table codec/ops (`buyer_pool_table`, #1246) compile in every build of
-# this crate: `decdn-node` is a non-optional dep and enables
-# `decdn-incentive/buyer-store-core`. `redb` is not gated out here either — it
-# arrives transitively via `decdn-node`.
+# always compile; only the tests that actually drive a chain are gated. It names
+# `decdn-incentive`'s `redb` store because those tests open a
+# `RedbBuyerPoolStore` themselves; `decdn-client` links it in every build.
 anvil-e2e = ["decdn-incentive/redb"]
 # The SDK contract runs (`tests/gateway_sdk.rs` for the TypeScript SDK,
 # `tests/gateway_sdk_python.rs` for the Python SDK), enabled together with

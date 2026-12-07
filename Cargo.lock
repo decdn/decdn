@@ -2800,6 +2800,7 @@ dependencies = [
  "alloy",
  "alloy-json-rpc",
  "anyhow",
+ "async-trait",
  "bao-tree",
  "blake3",
  "bytes",

@@ -198,6 +198,8 @@ pub mod driver;
 /// the `cdn/client/v1` dial path (#935/#936).
 pub mod endpoint;
 pub mod session;
+// Docs live in `sponsored.rs` as `//!`.
+pub mod sponsored;
 // Docs live in `uri.rs` as `//!`, for the same reason as `sink` below.
 pub mod uri;
 // Hidden engine seams with `//!` docs in their own files: how a paid fetch

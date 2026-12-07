@@ -974,6 +974,12 @@ impl BundlePuller {
         self.ctx.replacements()
     }
 
+    /// The content bytes this puller BLAKE3-verified: its manifest fetches'
+    /// and its pulls', landed or not.
+    pub(crate) fn verified_bytes(&self) -> u64 {
+        self.ctx.verified_bytes()
+    }
+
     /// The warning for a wallet seen to hold too little USDC to top a pool up
     /// during this run, if one was: one line per pool that saw one.
     #[must_use]

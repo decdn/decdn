@@ -28,7 +28,9 @@ public-api-test = []
 
 [dependencies]
 decdn-protocol = { workspace = true }
-decdn-incentive = { workspace = true }
+# `redb`: a sponsored client keeps its lane records in the same store `decdn
+# get` uses (`sponsored`).
+decdn-incentive = { workspace = true, features = ["redb"] }
 # `endpoint` resolves relays + `[network.discovery]` from the shared config
 # schema and reuses the identity/redaction helpers. `decdn-common` links no
 # AWS SDK (config-vocabulary lives in the `decdn-config-types` leaf, #578).
@@ -51,6 +53,8 @@ iroh-blobs = { workspace = true }
 futures-util = { workspace = true }
 alloy = { workspace = true }
 anyhow = { workspace = true }
+# `sponsored::TokenSource`, an async trait an application implements as `dyn`.
+async-trait = { workspace = true }
 # `rayon`: a finished download's whole-file hash runs on every core
 # (`Hasher::update_rayon`).
 blake3 = { workspace = true, features = ["rayon"] }
@@ -84,11 +88,10 @@ tracing = { workspace = true }
 # does not re-export (the funding recovery tests).
 alloy-json-rpc = { workspace = true }
 decdn-bao-range = { workspace = true, features = ["test-util"] }
-# The examples keep the buyer's pool and lane records in the same redb store
-# `decdn get` uses, and print their warnings through a subscriber. `test-util`
-# brings `test_rpc::ScriptedRpc`, which the `buyer_pool` and funding tests use
-# to park a receipt wait.
-decdn-incentive = { workspace = true, features = ["redb", "test-util"] }
+# `test-util` brings `test_rpc::ScriptedRpc`, which the `buyer_pool` and
+# funding tests use to park a receipt wait.
+decdn-incentive = { workspace = true, features = ["test-util"] }
+# The examples print their warnings through a subscriber.
 tracing-subscriber = { workspace = true }
 # Public-API stability snapshot (#1150). Only exercised by the `public_api` test
 # target below, which is gated behind `public-api-test`.
