@@ -12,6 +12,7 @@ members = [
     "crates/protocol",
     "crates/config-types",
     "crates/bao-range",
+    "crates/seal",
     "crates/cache",
     "crates/incentive",
     "crates/reputation",
@@ -135,6 +136,11 @@ minisign-verify = "0.3"
 # `SHA256SUMS` manifest. Already in every crate's tree through ed25519-dalek
 # and k256.
 sha2 = "0.11"
+# `decdn-seal`: sealed blobs are chunked ChaCha20-Poly1305 under per-epoch keys
+# that HKDF-SHA256 derives from a master key and a per-object content id.
+chacha20poly1305 = "0.11"
+hkdf = "0.13"
+getrandom = "0.4"
 
 # Self-update plumbing (#2537): compare the running version with the release
 # tag, unpack the release archive, and swap the running executable in place
