@@ -14,11 +14,11 @@ import { PaymentPoolBase, SWEEP_BATCH_LIMIT } from "./PaymentPoolBase.sol";
 /// @title CctpSweepReceiver
 /// @notice The CCTP V2 bridge adapter (ADR 016 § Bridge adapters). Receives one
 ///         sweep from a payment-chain `PaymentPool` and deposits the USDC that
-///         arrived into `FeeRouter`, one deposit per operator in the hook
-///         data's `SweepShare[]`. Each deposit names the burn's source domain
-///         and sender, and earns weight only if `FeeRouter` lists that pool as
-///         known for this receiver.
-/// @dev    Stateless, no roles, no setters. Each sweep names this contract as
+///         arrived into `FeeRouter` in one call. It logs each operator's part
+///         of the sweep from the hook data's `SweepShare[]`, with the burn's
+///         source domain and sender, for indexers.
+/// @dev    Stateless, no roles, no setters. A sweep earns no vote weight, so
+///         the burn's sender needs no check. Each sweep names this contract as
 ///         `mintRecipient` and `destinationCaller`, so only this contract can
 ///         receive it, and anyone can make it do so. Message layout follows
 ///         Circle's `MessageV2` / `BurnMessageV2`.
@@ -55,7 +55,7 @@ contract CctpSweepReceiver is ReentrancyGuard {
 
     /// @notice One operator's share of a sweep landed. `pool` is the burn's
     ///         `messageSender` and `amount` the USDC deposited into
-    ///         `FeeRouter` for `operator`. Emitted once per deposited entry.
+    ///         `FeeRouter` on `operator`'s behalf. Emitted once per entry.
     event SweepReceived(uint32 indexed sourceDomain, address indexed pool, address indexed operator, uint256 amount);
 
     /// @notice A constructor address is zero.
@@ -129,21 +129,21 @@ contract CctpSweepReceiver is ReentrancyGuard {
         // slither-disable-end reentrancy-balance
 
         usdc.forceApprove(address(feeRouter), minted);
-        _depositShares(
+        _logShares(
             shares,
             sum,
             minted,
             uint32(bytes4(message[SOURCE_DOMAIN_INDEX:SOURCE_DOMAIN_INDEX + 4])),
             address(uint160(uint256(bytes32(body[MESSAGE_SENDER_INDEX:MESSAGE_SENDER_INDEX + 32]))))
         );
+        feeRouter.deposit(minted);
     }
 
-    /// @dev Deposit `minted` across `shares` pro rata to each `amount`. The
-    ///      last entry takes the rounding remainder, so the deposits sum to
-    ///      `minted`. An entry whose share is 0 is skipped: `FeeRouter`
-    ///      rejects a zero deposit, and one dust entry must not block the
-    ///      message.
-    function _depositShares(
+    /// @dev Log `minted` across `shares` pro rata to each `amount`, so an
+    ///      indexer sees each operator's part of the sweep. The last entry
+    ///      takes the rounding remainder, so the parts sum to `minted`. An
+    ///      entry whose part is 0 logs nothing.
+    function _logShares(
         PaymentPoolBase.SweepShare[] memory shares,
         uint256 sum,
         uint256 minted,
@@ -160,9 +160,6 @@ contract CctpSweepReceiver is ReentrancyGuard {
             // slither-disable-next-line incorrect-equality
             if (share == 0) continue;
             emit SweepReceived(sourceDomain, pool, s.operator, share);
-            // Each deposit is one operator's credit: a batch is a loop of them.
-            // slither-disable-next-line calls-loop
-            feeRouter.depositSweep(sourceDomain, pool, s.operator, s.servedBytes, share);
         }
     }
 

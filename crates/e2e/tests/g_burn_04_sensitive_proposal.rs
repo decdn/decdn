@@ -9,19 +9,16 @@
 //! - Four operators register with a deposit and participate from the next
 //!   epoch. The chain then runs 26 epochs forward, past the 6-month tenure
 //!   ramp, so each operator votes at full weight.
-//! - In one epoch, each operator credits itself 1 GB in `FeeRouter`, through
-//!   a direct `FeeRouter.deposit`, which credits only its caller. Once
-//!   that epoch has elapsed, it is in every proposal's vote window. Each
-//!   operator's weight is its credit capped at 10% of the total weight,
-//!   which the cap sizes from the other three operators' bytes:
-//!   `3 GB × 1000 / 9000`.
+//! - Each operator's weight is the capacity it pays for in the last elapsed
+//!   epoch, in bit/s, capped at 10% of the total weight, which the cap sizes
+//!   from the other three operators' capacity: `3 × capacity × 1000 / 9000`.
 //!
 //! Three proposals go through the full Governor lifecycle:
 //!
 //! - `FeeRouter.setFeeRecipient` with every operator voting for: sensitive,
 //!   passes the 20% bar, and queues with a 7-day eta. It cannot execute
 //!   after 48 hours and executes after 7 days.
-//! - `FeeRouter.setDeliveryFloor` with every operator voting for: ordinary,
+//! - `DecdnGovernor.setVoteCapBps` with every operator voting for: ordinary,
 //!   queues with the 48-hour Timelock minimum and executes after it.
 //! - `FeeRouter.setFeeRecipient` with one operator voting for: the same
 //!   weight passes an ordinary proposal's 4% quorum but not the 20% a
@@ -58,7 +55,7 @@ use decdn_e2e::chain::{ChainFixture, EPOCH_LENGTH_SECS, FEE_RECIPIENT};
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 
 /// Operators with vote weight. Each one's weight is capped at
-/// `(N − 1) × credit / 9`; four make the full vote one third of the window
+/// `(N − 1) × capacity / 9`; four make the full vote one third of the window
 /// total, above the sensitive 20% bar, while one operator alone is 8%.
 const OPERATORS: usize = 4;
 
@@ -66,18 +63,14 @@ const OPERATORS: usize = 4;
 /// the Governor's 6-month (180-day) tenure ramp.
 const TENURE_EPOCHS: u64 = 26;
 
-/// Bytes credited to each operator in the credit epoch.
-const CREDIT_BYTES: u64 = 1_000_000_000;
-
-/// USDC each credit deposit carries: at the 1-base-unit-per-MiB launch
-/// `deliveryFloor`, 1 USDC backs far more than `CREDIT_BYTES`.
-const CREDIT_USDC: u64 = 1_000_000;
+/// Bits per second in one Mbps.
+const BITS_PER_MBPS: u64 = 1_000_000;
 
 /// `voteCapBps` at launch: 10%.
 const VOTE_CAP_BPS: u64 = 1_000;
 
-/// The delivery floor the ordinary proposal sets.
-const NEW_DELIVERY_FLOOR: u64 = 7;
+/// The cap the ordinary proposal sets: 9%.
+const NEW_VOTE_CAP_BPS: u64 = 900;
 
 /// `GovernorCountingSimple` support value for a vote in favour.
 const FOR: u8 = 1;
@@ -218,20 +211,22 @@ async fn run() -> anyhow::Result<()> {
         .advance_time(TENURE_EPOCHS * EPOCH_LENGTH_SECS)
         .await?;
 
-    // ---- 2. Credit each operator in one epoch, then let that epoch elapse.
-    let credit_epoch = chain.current_epoch().await?;
+    // ---- 2. Every operator still participates, with the capacity it paid for.
+    let epoch = chain.current_epoch().await?;
+    let mut capacity = U256::ZERO;
     for operator in &operators {
         let op = operator.address();
         assert!(
-            chain.is_participating(op, credit_epoch).await?,
-            "the deposit still pays the credit epoch"
+            chain.is_participating(op, epoch - 1).await?,
+            "the deposit still pays the last elapsed epoch"
         );
-        let deposit = chain
-            .deposit_fee(operator, U256::from(CREDIT_BYTES), U256::from(CREDIT_USDC))
-            .await?;
-        assert_eq!(deposit.credit, U256::from(CREDIT_BYTES));
+        let mbps = chain.declared_mbps_at_epoch(op, epoch - 1).await?;
+        assert!(mbps > U256::ZERO);
+        if capacity == U256::ZERO {
+            capacity = mbps;
+        }
+        assert_eq!(mbps, capacity, "every operator declares the same capacity");
     }
-    chain.warp_to_next_epoch().await?;
 
     // ---- 3. Propose. The Governor classifies each proposal from its calls.
     let proposer = chain.provider_for(&operators[0]);
@@ -245,12 +240,12 @@ async fn run() -> anyhow::Result<()> {
         "g-burn-04: pay fees to a new recipient",
     );
     let ordinary = Proposal::single(
-        addrs.fee_router,
-        FeeRouter::setDeliveryFloorCall {
-            newFloor: U256::from(NEW_DELIVERY_FLOOR),
+        addrs.governor,
+        DecdnGovernor::setVoteCapBpsCall {
+            newValue: U256::from(NEW_VOTE_CAP_BPS),
         }
         .abi_encode(),
-        "g-burn-04: raise the delivery floor",
+        "g-burn-04: lower the vote cap",
     );
     let under_voted = Proposal::single(
         addrs.fee_router,
@@ -268,13 +263,13 @@ async fn run() -> anyhow::Result<()> {
     assert!(!governor.isSensitive(ordinary_id).call().await?);
     assert_eq!(governor.state(sensitive_id).call().await?, PENDING);
 
-    // ---- 4. Vote. Each operator's weight is its credit, capped at 10% of
-    // the total weight, sized from the other operators' bytes.
+    // ---- 4. Vote. Each operator's weight is its capacity in bit/s, capped at
+    // 10% of the total weight, sized from the other operators' capacity.
     let voting_delay = governor.votingDelay().call().await?;
     chain.advance_time(u64::try_from(voting_delay)? + 1).await?;
     assert_eq!(governor.state(sensitive_id).call().await?, ACTIVE);
     let snapshot = governor.proposalSnapshot(sensitive_id).call().await?;
-    let others = U256::from(CREDIT_BYTES) * U256::from(OPERATORS - 1);
+    let others = capacity * U256::from(BITS_PER_MBPS) * U256::from(OPERATORS - 1);
     let capped_weight = others * U256::from(VOTE_CAP_BPS) / U256::from(10_000 - VOTE_CAP_BPS);
     for operator in &operators {
         assert_eq!(
@@ -346,8 +341,8 @@ async fn run() -> anyhow::Result<()> {
     ordinary.execute(addrs.governor, &proposer).await?;
     assert_eq!(governor.state(ordinary_id).call().await?, EXECUTED);
     assert_eq!(
-        chain.delivery_floor().await?,
-        U256::from(NEW_DELIVERY_FLOOR)
+        governor.voteCapBps().call().await?,
+        U256::from(NEW_VOTE_CAP_BPS)
     );
 
     let err = sensitive

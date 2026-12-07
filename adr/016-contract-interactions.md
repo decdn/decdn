@@ -25,35 +25,29 @@ The contracts run on two kinds of chain.
 | Governance chain | `Token` (or `BetaToken` on the closed beta), `OperatorRegistry`, `Ed25519Verifier`, `ContentBlacklist`, `OriginAssignment`, `PublisherRegistry`, vetting policies, `DecdnGovernor`, `TimelockController`, `FeeRouter`, `CctpSweepReceiver` |
 | Payment chain | `PaymentPool` |
 
-Two interfaces cross between the tiers. Both ride in one message.
+One interface crosses between the tiers.
 
-1. **The sweep.** A bridge message from a payment chain to the governance chain. It carries the protocol share (USDC), which is the service fee.
-2. **The bytes feed.** The served-bytes records `(operator, bytes, amount)` in the sweep's payload, one per operator in the batch. It is the only cross-chain bytes path. An operator's direct `deposit` on the governance chain is the other bytes path, and it credits only that operator.
+- **The sweep.** A bridge message from a payment chain to the governance chain. It carries the protocol share (USDC), which is the service fee. Its payload holds the records `(operator, bytes, amount)`, one per operator in the batch. The records tell an indexer each operator's part. No contract reads them for a vote.
 
-`PaymentPool.sweep(operators[])` sends one sweep for up to `MAX_SWEEP_BATCH` (32) operators. A bridge adapter on the governance chain receives it and calls `FeeRouter.depositSweep(sourceDomain, pool, operator, bytes, amount)` once per operator, with that operator's part of the USDC that arrived ([§ Bridge adapters](#bridge-adapters)). The protocol share is the part of each redemption that is not paid to the operator on the payment chain.
+`PaymentPool.sweep(operators[])` sends one sweep for up to `MAX_SWEEP_BATCH` (32) operators. A bridge adapter on the governance chain receives it and calls `FeeRouter.deposit(amount)` once, with the USDC that arrived ([§ Bridge adapters](#bridge-adapters)). The protocol share is the part of each redemption that is not paid to the operator on the payment chain.
 
-**The payment path is immutable.** Each link is a constructor immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter` → `FeeRouter.operatorRegistry` (`OperatorRegistry`). No setter re-points any link, so governance cannot divert the sweep or change the participation source of the vote credit. Governance sets only which pools earn vote credit ([§ Bridge adapters](#bridge-adapters)). A changed link is a redeploy. `DeployProtocol`'s `_assertNoBackDoors` checks the governance-chain links and the fee recipient ([§ Deployment Order and Initialization Dependencies](#deployment-order-and-initialization-dependencies)). `DeployPaymentPool` takes the receiver address as an input.
+**The payment path is immutable.** Each link is a constructor immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter`. No setter re-points any link, so governance cannot divert the sweep. A changed link is a redeploy. `DeployProtocol`'s `_assertNoBackDoors` checks the governance-chain links and the fee recipient ([§ Deployment Order and Initialization Dependencies](#deployment-order-and-initialization-dependencies)). `DeployPaymentPool` takes the receiver address as an input.
 
 #### Bridge adapters
 
-`FeeRouter` knows no bridge protocol. It keys a sweep by its adapter and by the source-chain domain the adapter reports, which is the CCTP domain for `CctpSweepReceiver`. It has two deposit entry points. Each pulls USDC from the caller and pays it to the fee recipient. The credit is priced on the USDC paid ([§ Contract: FeeRouter](#contract-feerouter)).
+`FeeRouter` knows no bridge protocol. It has one entry point, `deposit(amount)`. It pulls USDC from the caller and pays it to the fee recipient ([§ Contract: FeeRouter](#contract-feerouter)). A deposit earns no vote weight, so `FeeRouter` keeps no list of pools and no per-caller state. Any party may call it, and any party that deposits only pays the fee recipient.
 
-- **`depositSweep(sourceDomain, pool, operator, bytes, amount)`** is the bridge path. It credits `operator` only if `pool` on `sourceDomain` is a known pool of the caller. Any party may call it.
-- **`deposit(bytes, amount)`** is the direct path. It credits only the caller.
+A bridge adapter is a stateless governance-chain contract with no roles. It speaks one bridge's receive interface, measures the USDC that arrived, and calls `FeeRouter.deposit` once for the whole sweep. It logs each operator's part with `SweepReceived(sourceDomain, pool, operator, amount)`, with the source domain and the sender of the bridge message, for indexers. The adapter makes no check of the sender, because a forged burn only pays the fee recipient. The reference deployment has one adapter, `CctpSweepReceiver`, for CCTP V2. Each `PaymentPool` deployment names its adapter and bridge as immutables.
 
-**Known pools.** A known pool is a `PaymentPool` deployment, identified by its contract address. It is the bridge message's sender. It is not a pool that `openPool` creates inside a deployment ([ADR 003](003-payments.md#adr-003-payment-model)). `FeeRouter` keeps the known pools per adapter and source domain. Governance adds or removes one with `setKnownPool(adapter, sourceDomain, pool, known)`, an ordinary proposal. A sweep from any other `PaymentPool` deployment, or through any other adapter, pays the fee recipient and earns no credit. A `PaymentPool` deployment accrues bytes only to the operator that redeems. So no party can credit an operator with bytes that the operator did not redeem or deposit itself. Without the list, any party could fill the room of operators that do not vote. That raises the quorum and can block every vote ([ADR 036 § Third-party credit](036-served-bytes-voting-weight.md#third-party-credit)).
+**Batch payload.** The sweep payload is `abi.encode(SweepShare[])`. Each `SweepShare` is `(address operator, uint256 servedBytes, uint256 amount)`, in `sweep` input order. `amount` is the operator's pending USDC on the payment chain. The adapter splits the USDC that arrived, `U`, pro rata to the entry amounts for the log: entry `i` gets `U × amount_i / Σ amount`, rounded down. The last entry gets the remainder, so the parts sum to `U`. A bridge fee therefore comes out of every share alike. The adapter logs no entry whose part is 0. The adapter rejects an empty payload, a payload longer than `MAX_SWEEP_BATCH`, and a payload whose amounts sum to 0.
 
-A bridge adapter is a stateless governance-chain contract with no roles. It speaks one bridge's receive interface, measures the USDC that arrived, and calls `depositSweep` for each operator in the batch, with the source domain and the sender of the bridge message. The reference deployment has one adapter, `CctpSweepReceiver`, for CCTP V2. Each `PaymentPool` deployment names its adapter and bridge as immutables.
+**Batch limit.** `MAX_SWEEP_BATCH` is 32. A full batch's CCTP burn body is 3364 bytes. The deployed `MessageTransmitterV2` on Ethereum and on Arbitrum Sepolia accepts a body of at most 8192 bytes (`maxMessageBodySize`).
 
-**Batch payload.** The sweep payload is `abi.encode(SweepShare[])`. Each `SweepShare` is `(address operator, uint256 servedBytes, uint256 amount)`, in `sweep` input order. `amount` is the operator's pending USDC on the payment chain. The adapter splits the USDC that arrived, `U`, pro rata to the entry amounts: entry `i` gets `U × amount_i / Σ amount`, rounded down. The last entry gets the remainder, so the deposits sum to `U`. A bridge fee therefore comes out of every share alike. The adapter skips an entry whose part is 0, because `depositSweep` rejects a zero amount and one dust entry must not block the message. The adapter rejects an empty payload, a payload longer than `MAX_SWEEP_BATCH`, and a payload whose amounts sum to 0.
-
-**Batch limit.** `MAX_SWEEP_BATCH` is 32. A full batch's CCTP burn body is 3364 bytes. The deployed `MessageTransmitterV2` on Ethereum and on Arbitrum Sepolia accepts a body of at most 8192 bytes (`maxMessageBodySize`). The governance-chain receive costs about 93k gas per operator with the real `FeeRouter` and cold storage, so a full batch adds about 3M gas to the CCTP receive. That is a small fraction of an Ethereum block.
-
-To add a bridge, deploy a new adapter on the governance chain and a `PaymentPool` variant for that bridge on the payment chain. `FeeRouter` does not change. An ordinary proposal then lists the `PaymentPool` deployment for its adapter with `setKnownPool`. A sweep from the deployment earns no credit before that. A new `PaymentPool` deployment on an existing bridge needs the same listing. A pool that `openPool` creates in a listed deployment needs none. Every `PaymentPool` variant shares one base and one external interface (`openPool`, `topUp`, `setIssuer`, `revokeIssuer`, `redeemMany`, `pending`, `sweep`, `closePool`, `reclaim`). Only the bridge call inside `sweep` differs.
+To add a bridge, deploy a new adapter on the governance chain and a `PaymentPool` variant for that bridge on the payment chain. `FeeRouter` does not change, and no proposal is needed. Every `PaymentPool` variant shares one base and one external interface (`openPool`, `topUp`, `setIssuer`, `revokeIssuer`, `redeemMany`, `pending`, `sweep`, `closePool`, `reclaim`). Only the bridge call inside `sweep` differs.
 
 A chain becomes a payment chain when it meets the rule in [the admission appendix](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission). No per-chain list lives in this ADR.
 
-The payment side has no governance. Every `PaymentPool` parameter is a constructor argument and is immutable. A `PaymentPool` reads no `OperatorRegistry` state. Governance reaches payment chains only through the fee recipient and the bytes weight on the governance-chain `FeeRouter` ([§ Tunable Economics](#tunable-economics)).
+The payment side has no governance. Every `PaymentPool` parameter is a constructor argument and is immutable. A `PaymentPool` reads no `OperatorRegistry` state. Governance reaches payment chains only through the fee recipient on the governance-chain `FeeRouter` ([§ Tunable Economics](#tunable-economics)).
 
 ### Contract Inventory
 
@@ -61,23 +55,23 @@ deCDN contracts use audited [OpenZeppelin Contracts](https://docs.openzeppelin.c
 
 | Contract | Deploys on | ADR | Holds Funds | Token Types | OZ Base Contracts |
 | --- | --- | --- | --- | --- | --- |
-| TOKEN (ERC-20) | Governance chain | [026](026-tokenomics.md#adr-026-tokenomics) | No (fungible token) | — | `ERC20`, `ERC20Burnable`, `ERC20Permit` (1,000,000,000 minted once to `initialHolder` in the constructor per [ADR 026 § Supply and distribution](026-tokenomics.md#supply-and-distribution); no mint after construction, so supply only falls. `OperatorRegistry` burns what it charges with `burn`. `ERC20Votes` is omitted because Governor vote weight comes from `FeeRouter` epoch accounting per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)) |
+| TOKEN (ERC-20) | Governance chain | [026](026-tokenomics.md#adr-026-tokenomics) | No (fungible token) | — | `ERC20`, `ERC20Burnable`, `ERC20Permit` (1,000,000,000 minted once to `initialHolder` in the constructor per [ADR 026 § Supply and distribution](026-tokenomics.md#supply-and-distribution); no mint after construction, so supply only falls. `OperatorRegistry` burns what it charges with `burn`. `ERC20Votes` is omitted because Governor vote weight comes from `OperatorRegistry` capacity history per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)) |
 | BetaToken | Governance chain (closed beta only) | [042](042-participation-and-capacity-burn.md#beta-token) | No (fungible token) | None | `ERC20`, `ERC20Burnable` (the closed-beta TOKEN, with no value. Mints 1,000,000,000 once to the `distributor`. A transfer passes only from the distributor to a listed operator, from a listed operator to the registry, or from the registry to a listed operator; burns pass; any other transfer reverts `TransferNotAllowed`. The distributor lists operators with `setListed` and names the registry once with `setRegistry`) |
-| OperatorRegistry | Governance chain | [003](003-payments.md#node-registry), [042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn) | Yes | TOKEN | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `Pausable` (via `SunsettingPausable`) (binds NodeIds to operators (`registerNode`, `bindNodeId`, `reclaimNodeId`, `migrate`) and holds each operator's TOKEN deposit (`fund`, `withdraw`, `rejoin`). Burns `d × k × totalSupply / 1e18` per participating operator per epoch, with `d = max(declaredMbps, floor)`, through a lazy rate index ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Exposes `isRegistered`, `isParticipating(op, e)`, `isActive`, `participatingSince`, `declaredMbpsAtEpoch(op, e)` and `nodeIdBoundEpoch`. Takes its token in the constructor, so `Token` and `BetaToken` share its bytecode. Links `DeclaredMbpsHistoryLib` for the per-epoch history of `d`) |
+| OperatorRegistry | Governance chain | [003](003-payments.md#node-registry), [042](042-participation-and-capacity-burn.md#adr-042-participation-and-the-capacity-burn) | Yes | TOKEN | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `Pausable` (via `SunsettingPausable`) (binds NodeIds to operators (`registerNode`, `bindNodeId`, `reclaimNodeId`, `migrate`) and holds each operator's TOKEN deposit (`fund`, `withdraw`, `rejoin`). Burns `d × k × totalSupply / 1e18` per participating operator per epoch, with `d = max(declaredMbps, floor)`, through a lazy rate index ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Exposes `isRegistered`, `isParticipating(op, e)`, `isActive`, `participatingSince`, `declaredMbpsAtEpoch(op, e)`, `totalDeclaredMbpsAtEpoch(e)` and `nodeIdBoundEpoch`. `poke(operator)` settles an operator's charges, so a lapse leaves the capacity total ([ADR 042 § The capacity total](042-participation-and-capacity-burn.md#the-capacity-total)). Takes its token in the constructor, so `Token` and `BetaToken` share its bytecode. Links `DeclaredMbpsHistoryLib` for the per-epoch history of `d`) |
 | PaymentPool | Payment chain | [003](003-payments.md#adr-003-payment-model) | Yes | USDC | `ReentrancyGuard`, `EIP712`, `SunsettingPausable` with an immutable `pauser` (USDC-only; the USDC address is fixed at deployment; one funded pool backs many capped signers to many nodes; no registry read, no governance, no roles; `redeemMany` pays `operatorBps` to the operator and accrues the protocol share in `pending`; `sweep(operators[])` sends a batch of up to 32 shares over CCTP to `CctpSweepReceiver` in one transfer) |
-| FeeRouter | Governance chain | [026](026-tokenomics.md#fee-split), [036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) | No (USDC moves from the caller straight to the fee recipient) | USDC | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `Pausable` (via `SunsettingPausable`) (`depositSweep`, the bridge path, and `deposit`, the direct path, each move the whole amount from the caller to `feeRecipient` with one `safeTransferFrom` and keep the served-bytes ledger. `depositSweep` credits weight only from a known pool of the caller; `deposit` credits only the caller; `setKnownPool` sets the known pools. Each credits weight only while `OperatorRegistry.isParticipating(operator, epoch)` and clamps it to `declaredMbpsAtEpoch(operator, epoch) × epochLength × 125 000` bytes. `operatorRegistry` is immutable) |
-| CctpSweepReceiver | Governance chain | [016](#bridge-adapters) | Yes (within the receive transaction only) | USDC | `ReentrancyGuard` (stateless CCTP V2 adapter: `receiveSweep(message, attestation)` receives one sweep and calls `FeeRouter.depositSweep` once per operator in it; no roles, no setters) |
+| FeeRouter | Governance chain | [026](026-tokenomics.md#fee-split) | No (USDC moves from the caller straight to the fee recipient) | USDC | `AccessControl` (via `GovernedAccessControl`), `ReentrancyGuard`, `Pausable` (via `SunsettingPausable`) (`deposit(amount)` moves the whole amount from the caller to `feeRecipient` with one `safeTransferFrom`. `setFeeRecipient` is a sensitive proposal. The contract keeps no weight state and reads no other contract) |
+| CctpSweepReceiver | Governance chain | [016](#bridge-adapters) | Yes (within the receive transaction only) | USDC | `ReentrancyGuard` (stateless CCTP V2 adapter: `receiveSweep(message, attestation)` receives one sweep, makes one `FeeRouter.deposit` for the USDC that arrived, and logs each operator's part with `SweepReceived`; no roles, no setters) |
 | ContentBlacklist | Governance chain | [011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment) | No | — | `AccessControl` (no `ReentrancyGuard`: no external calls, no funds; not `Pausable`. Regional notice lists of one-way tags: `addTag` / `removeTag` by the region's registered body, `registerRegionalBody` / `deregisterRegionalBody` by governance, the enumeration views `tagCount` / `tags` / `isTagged` for the node snapshot, and the append-only mutation ledger views `mutationCount` / `getMutations` that a node polls by `eth_call`; see [ADR 011 § Regional notice lists](011-content-takedown.md#regional-notice-lists)) |
 | PublisherRegistry | Governance chain | [002](002-content-addressing.md#adr-002-content-addressing) | No | — | `AccessControl` (no `ReentrancyGuard`: the contract makes no external calls and holds no funds, so a reentrancy guard would be dead weight — every function is pure storage bookkeeping) |
 | OriginAssignment | Governance chain | [011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment) | No | — | `AccessControl`, `ReentrancyGuard` (delegates the vetting decision to a swappable `IVettingPolicy` set via `setVettingPolicy`; `addOrigin` reads `vettingPolicy.isVetted(msg.sender)` and `OperatorRegistry.isRegistered(operator)`, so an origin with no deposit can be seated ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins))) |
 | ManualVettingPolicy | Governance chain | [011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment) | No | — | `AccessControl`, `EIP712` (the genesis `IVettingPolicy`: a `VETTER_ROLE` holder approves publishers via `setVetted` or a signed `Vetting` approval the publisher submits with `claimVetting`; `VETTER_ROLE`'s admin is `GOVERNANCE_ROLE`, so governance moves *who* vets without a contract swap. Alternative policies such as `OpenVettingPolicy` (testnet-only) implement the same one-function seam and are installed by `OriginAssignment.setVettingPolicy`. No `ReentrancyGuard`: pure storage bookkeeping, no external calls) |
 | Ed25519Verifier | Governance chain | [003](003-payments.md#nodeid-ownership-verification), [019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) | No | — | None — a stateless `view` verifier behind the frozen `IEd25519Verifier` interface. It holds no storage, no funds, and no roles, so no OZ base contract applies. It performs the RFC 8032 PureEdDSA check that `OperatorRegistry` runs on the NodeId ownership proof in `registerNode`, `bindNodeId`, and `reclaimNodeId`. The contract delegates the core group check to the audited Smoo.th Crypto Lib EIP-6565 routine and adds the public-key decompression plus the strict guards — reject small-order points, non-canonical `y`, off-curve keys. [ADR 003 § On-chain verification](003-payments.md#on-chain-verification) covers why parity with `ed25519-dalek::verify_strict` is the security bar |
-| DecdnGovernor | Governance chain | [009](009-governance.md#adr-009-governance-model), [036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) | No | — | OZ `Governor` + `GovernorCountingSimple`, with its own Timelock plumbing and a custom served-bytes vote source. Constructor `(feeRouter, operatorRegistry, timelock)`, all immutable. It reads `FeeRouter.bytesPerEpoch` per epoch, capped at `OperatorRegistry.declaredMbpsAtEpoch(operator, e) × epochLength × 125 000`, `FeeRouter.totalBytesInWindow` for the share cap and quorum, and `OperatorRegistry.participatingSince(operator)` for the tenure ramp per [ADR 036 § Formula](036-served-bytes-voting-weight.md#formula). OZ's `GovernorVotes` / `GovernorVotesQuorumFraction` are not used. Fixed defaults: timestamp clock, 1-day voting delay, 7-day vote, 0.1% proposal threshold, 4% quorum, 10% per-operator voting cap (launch value, decrease-only). `propose` classifies a proposal as sensitive from its calls; a sensitive proposal needs `for ≥ 2/3 × (for + against + abstain)`, votes for of at least 20% of the window's credited bytes, and a Timelock delay of at least 7 days ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). `relay` reverts `RelayDisabled`, and the Governor has no Timelock setter. EIP-712 delegation per Governor Bravo moves only the vote-casting right ([ADR 026 § Governance](026-tokenomics.md#governance)). |
+| DecdnGovernor | Governance chain | [009](009-governance.md#adr-009-governance-model), [036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight) | No | — | OZ `Governor` + `GovernorCountingSimple`, with its own Timelock plumbing and a custom capacity vote source. Constructor `(operatorRegistry, timelock)`, both immutable. It reads `OperatorRegistry.declaredMbpsAtEpoch(operator, e)` and `isParticipating(operator, e)` for the last elapsed epoch `e`, `OperatorRegistry.totalDeclaredMbpsAtEpoch(e)` for the share cap and quorum, and `OperatorRegistry.participatingSince(operator)` for the tenure ramp per [ADR 036 § Formula](036-capacity-voting-weight.md#formula). OZ's `GovernorVotes` / `GovernorVotesQuorumFraction` are not used. Fixed defaults: timestamp clock, 1-day voting delay, 7-day vote, 0.1% proposal threshold, 4% quorum, 10% per-operator voting cap (launch value, decrease-only). `propose` classifies a proposal as sensitive from its calls; a sensitive proposal needs `for ≥ 2/3 × (for + against + abstain)`, votes for of at least 20% of the network capacity total, and a Timelock delay of at least 7 days ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). `relay` reverts `RelayDisabled`, and the Governor has no Timelock setter. EIP-712 delegation per Governor Bravo moves only the vote-casting right ([ADR 026 § Governance](026-tokenomics.md#governance)). |
 | TimelockController | Governance chain | [009](009-governance.md#adr-009-governance-model) | No (the deploy refuses it as the fee recipient) | — | OZ `TimelockController` (no custom code; 48h minimum delay; holds `GOVERNANCE_ROLE` on every contract above. `DEFAULT_ADMIN_ROLE` is renounced to no one at deploy end, so no master admin key survives; see [§ Access Control Matrix](#access-control-matrix). After the bootstrap transition, the canceller multisig holds its `CANCELLER_ROLE` beside the Governor ([ADR 009 § Canceller](009-governance.md#canceller))) |
 
 #### Contract Architecture (classDiagram)
 
-The diagram below shows the full contract surface and its primary call relationships. `PaymentPool` lives on a payment chain; every other contract lives on the governance chain. `FeeRouter` is the canonical served-bytes accountant. `Governor` reads its per-epoch bytes and window totals as the voting-weight basis per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight), and reads `participatingSince` and `declaredMbpsAtEpoch` from `OperatorRegistry` for the tenure ramp and the per-epoch clamp. There is no separate emissions contract.
+The diagram below shows the full contract surface and its primary call relationships. `PaymentPool` lives on a payment chain; every other contract lives on the governance chain. `FeeRouter` is only the fee-recipient router. `Governor` reads `declaredMbpsAtEpoch`, `totalDeclaredMbpsAtEpoch`, `isParticipating` and `participatingSince` from `OperatorRegistry` as the voting-weight basis per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight). There is no separate emissions contract.
 
 ```mermaid
 classDiagram
@@ -96,19 +90,9 @@ classDiagram
         +receiveSweep(message, attestation)
     }
     class FeeRouter {
-        +deposit(bytes, amount)
-        +depositSweep(sourceDomain, pool, operator, bytes, amount)
-        +isKnownPool(adapter, sourceDomain, pool)
-        +bytesPerEpoch(op, epoch)
-        +totalBytesPerEpoch(epoch)
-        +bytesInWindow(op, endEpoch, N)
-        +totalBytesInWindow(endEpoch, N)
-        +windowEpochs()
-        +setWindowEpochs(n)
-        +setDeliveryFloor(n)
+        +deposit(amount)
         +setFeeRecipient(addr)
-        +setKnownPool(adapter, sourceDomain, pool, known)
-        immutables : usdc, operatorRegistry, epochLength
+        immutables : usdc
     }
     class OperatorRegistry {
         +fund(operator, amount) : any caller
@@ -118,9 +102,11 @@ classDiagram
         +registerNode(nodeId, ...)
         +migrate(newAddress, acceptance)
         +scaleK(bps, epoch)
+        +poke(operator)
         +isParticipating(op, epoch)
         +participatingSince(op)
         +declaredMbpsAtEpoch(op, epoch)
+        +totalDeclaredMbpsAtEpoch(epoch)
     }
     class Token {
         +burn(amount)
@@ -132,13 +118,11 @@ classDiagram
     }
     class FeeRecipient
 
-    PaymentPool ..> CctpSweepReceiver : CCTP sweep (cross-chain: USDC + bytes feed)
-    CctpSweepReceiver ..> FeeRouter : depositSweep(sourceDomain, pool, operator, bytes, amount)
-    FeeRouter ..> OperatorRegistry : isParticipating / declaredMbpsAtEpoch
+    PaymentPool ..> CctpSweepReceiver : CCTP sweep (cross-chain: USDC + ledger records)
+    CctpSweepReceiver ..> FeeRouter : deposit(amount)
     FeeRouter ..> FeeRecipient : whole deposit USDC (same call)
     OperatorRegistry ..> Token : transferFrom / transfer / burn
-    Governor ..> FeeRouter : bytesPerEpoch / totalBytesInWindow (voting weight)
-    Governor ..> OperatorRegistry : participatingSince / declaredMbpsAtEpoch
+    Governor ..> OperatorRegistry : declaredMbpsAtEpoch / totalDeclaredMbpsAtEpoch / isParticipating / participatingSince
 ```
 
 The fee split of each redemption is specified in [ADR 026 § Fee split](026-tokenomics.md#fee-split). The pool pays `operatorBps` to the operator at redemption, and `FeeRouter` pays the swept rest to the fee recipient in the receive transaction. The tunable parameters are in [§ Tunable Economics](#tunable-economics) below.
@@ -155,16 +139,13 @@ Every tunable parameter is a governance-chain parameter under `GOVERNANCE_ROLE` 
 | `maxMultiaddrSize` | `OperatorRegistry` (`setMaxMultiaddrSize`) | 1024 bytes | [64, 1024] bytes |
 | `currentTermsHash` | `OperatorRegistry` (`setCurrentTermsHash`) | Deploy input | Any non-zero `bytes32` ([§ Operator-terms acceptance](#operator-terms-acceptance)) |
 | `feeRecipient` | `FeeRouter` (`setFeeRecipient`) | `FEE_RECIPIENT` (deploy input) | Non-zero. Never the Timelock. A sensitive proposal ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)) |
-| `deliveryFloor` | `FeeRouter` (`setDeliveryFloor`) | 1 | [1, 1000] USDC base units per MiB of weight credit |
-| Known pools | `FeeRouter` (`setKnownPool`) | None | Any non-zero adapter and pool, per CCTP source domain. An ordinary proposal ([§ Bridge adapters](#bridge-adapters)) |
-| `windowEpochs` | `FeeRouter` (`setWindowEpochs`) | 13 | [4, 26] ([ADR 036 § Governable parameters](036-served-bytes-voting-weight.md#governable-parameters-with-safety-bounds)) |
-| `voteCapBps` | `DecdnGovernor` (`setVoteCapBps`) | 1000 (10%) | [100, 1000], decrease-only |
+| `voteCapBps` | `DecdnGovernor` (`setVoteCapBps`) | 1000 (10%) | [100, 1000], decrease-only ([ADR 036 § Governable parameters](036-capacity-voting-weight.md#governable-parameters-with-safety-bounds)) |
 | `ageRampMonths` | `DecdnGovernor` (`setAgeRampMonths`) | 6 | [1, 24] |
 | `operatorBps` | `PaymentPool` (none) | 9000 in the reference deployment | Immutable per pool |
 
 **Operator share.** The operator receives `operatorBps` of each redemption on the payment chain, in the redemption transaction. The reference deployment sets 9000, so the operator keeps 90% and the fee recipient receives 10%. `operatorBps` is an immutable of each pool, so governance cannot lower it.
 
-**The vote credit is priced on the whole deposit.** `FeeRouter` pays every deposit to the fee recipient, so each credited MiB costs at least `deliveryFloor` USDC base units paid to the fee recipient. An operator's direct deposit can always restore its own weight ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+**Weight is priced by the capacity burn.** `FeeRouter` pays every deposit to the fee recipient and credits nothing. The burn of `d × k × supply` TOKEN each epoch is the price of vote weight ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
 `PaymentPool` has no tunable. Its `minDeposit` (dormant at 0, see [ADR 003 § Minimum deposit](003-payments.md#minimum-deposit)) is an immutable.
 
@@ -172,131 +153,36 @@ Every tunable parameter is a governance-chain parameter under `GOVERNANCE_ROLE` 
 
 ```solidity
 interface IFeeRouter {
-    // Both deposit paths move `amount` USDC from `msg.sender` to
-    // `feeRecipient` in one `safeTransferFrom` and credit `bytes` to the
-    // operator. The router holds no USDC. The checks:
-    //   1. Eligible source: `depositSweep` credits only if
-    //      `isKnownPool(msg.sender, sourceDomain, pool)`. Otherwise the
-    //      credit is 0, and the USDC still goes to the fee recipient.
-    //      `deposit` credits only `msg.sender`.
-    //   2. Participating at arrival: the weight credit goes to the
-    //      operator only if `operatorRegistry.isParticipating(operator,
-    //      epoch)`. Otherwise the credit is 0. The USDC still goes to the
-    //      fee recipient.
-    //   3. USDC-backed credit: `credit = min(bytes, amount * 1 MiB /
-    //      deliveryFloor)`.
-    //   4. Capacity clamp: the credit cannot exceed `operatorRegistry.
-    //      declaredMbpsAtEpoch(operator, epoch) * epochLength * 125_000`
-    //      minus what `bytesPerEpoch[operator][epoch]` already holds. The
-    //      clamp binds the operator counter and the network total alike.
-    //   5. Arrival-epoch stamping: the credit is written to
-    //      `epoch = uint64(block.timestamp / epochLength)`, so a late
-    //      sweep never changes a closed epoch.
-    // Reverts on a zero operator, a zero amount, or while paused.
-    function depositSweep(
-        uint32 sourceDomain,
-        address pool,
-        address operator,
-        uint256 bytes,
-        uint256 amount
-    ) external;
+    // Moves `amount` USDC from `msg.sender` (normally a bridge adapter,
+    // but any caller may call it) to `feeRecipient` in one
+    // `safeTransferFrom`. The router holds no USDC and credits no weight.
+    // Reverts on a zero amount or while paused.
+    function deposit(uint256 amount) external;
 
-    // The direct path: the operator is `msg.sender`.
-    function deposit(uint256 bytes, uint256 amount) external;
-
-    // The pools whose sweeps earn credit, per receiving adapter and CCTP
-    // source domain. `setKnownPool` rejects a zero adapter or pool and
-    // emits `KnownPoolSet`. An ordinary proposal sets it.
-    function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view returns (bool);
-    function setKnownPool(address adapter, uint32 sourceDomain, address pool, bool known) external;
-
-    // Per-operator, per-epoch served bytes — written by
-    // both deposit paths. The governance vote-weight source per ADR 036:
-    // DecdnGovernor sums this counter over the trailing `windowEpochs`
-    // epochs via `bytesInWindow` to derive an operator's served-bytes
-    // weight. Also used off-chain for dashboards.
-    function bytesPerEpoch(address operator, uint64 epoch) external view returns (uint256);
-
-    // Global per-epoch served bytes — written by
-    // both deposit paths alongside `bytesPerEpoch`. Used by DecdnGovernor
-    // via `totalBytesInWindow` for the bytes-weighted total in the
-    // per-operator vote cap, quorum, and proposal-threshold checks per
-    // ADR 036.
-    function totalBytesPerEpoch(uint64 epoch) external view returns (uint256);
-
-    // Trailing-window helpers consumed by DecdnGovernor's `_getVotes`
-    // and quorum / proposalThreshold paths per ADR 036 § Formula. Each
-    // performs an O(N) loop of cold SLOADs across the requested window.
-    // `endEpoch` is the inclusive last epoch in the sum, typically
-    // `uint64(proposalSnapshot / EPOCH_LENGTH)`.
-    function bytesInWindow(
-        address operator,
-        uint64 endEpoch,
-        uint64 N
-    ) external view returns (uint256);
-
-    function totalBytesInWindow(
-        uint64 endEpoch,
-        uint64 N
-    ) external view returns (uint256);
-
-    // Governance-mutable trailing-window length (default 13, bounded
-    // [4, 26] per ADR 036 § Governable parameters). Stored on FeeRouter
-    // as the single source of truth for the window length DecdnGovernor
-    // reads from.
-    function windowEpochs() external view returns (uint64);
-    function setWindowEpochs(uint64 n) external;
-
-    // Window length in force at `timepoint`. DecdnGovernor reads it at a
-    // proposal's snapshot, so a setter change never shifts an in-flight
-    // vote.
-    function windowEpochsAt(uint48 timepoint) external view returns (uint64);
-
-    // Immutables: the registry read on every deposit, and the epoch
-    // length, which must equal `operatorRegistry.epochLength()`.
-    function operatorRegistry() external view returns (IOperatorRegistry);
-    function epochLength() external view returns (uint64);
-
-    // Governance-set state ([§ Tunable Economics](#tunable-economics)).
+    // The address every deposit pays.
     function feeRecipient() external view returns (address);
-    function deliveryFloor() external view returns (uint256);
 
     // `setFeeRecipient` rejects the zero address and its caller, the
     // Timelock. A proposal that calls it is sensitive (ADR 009 § Sensitive
     // proposals).
     function setFeeRecipient(address newAddr) external;
-    function setDeliveryFloor(uint256 newFloor) external;
 
-    // `pause()` blocks `deposit` and `depositSweep`. A bridge message
-    // that cannot deposit
+    // `pause()` blocks `deposit`. A bridge message that cannot deposit
     // stays unreceived and valid until unpause.
     function pause() external;
     function unpause() external;
 
     // ─── Events ───────────────────────────────────────────────────────
-    // `epoch` is `uint64(block.timestamp / EPOCH_LENGTH)` at arrival.
-    event Deposited(
-        address indexed depositor,
-        address indexed operator,
-        uint256 amount,
-        uint256 bytes,
-        uint256 credit,
-        uint64 indexed epoch
-    );
-    event DeliveryFloorUpdated(uint256 oldValue, uint256 newValue);
+    event Deposited(address indexed depositor, uint256 amount);
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
-    event WindowEpochsUpdated(uint64 oldValue, uint64 newValue);
-    event KnownPoolSet(address indexed adapter, uint32 indexed sourceDomain, address indexed pool, bool known);
 }
 ```
 
 **Notes:**
 
-- **Epoch length is immutable** (1 week, constructor-set, equal to `OperatorRegistry.EPOCH_LENGTH` on the same chain; [ADR 042 § Epochs](042-participation-and-capacity-burn.md#epochs)). `bytesPerEpoch` and `totalBytesPerEpoch` are governance-canonical because `DecdnGovernor` derives served-bytes vote weight from them per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). A `FeeRouter` migration resets the vote-weight history until traffic refills the trailing window ([ADR 036 § Consequences > Negative](036-served-bytes-voting-weight.md#negative)).
-- **`bytesPerEpoch` and `totalBytesPerEpoch` are the governance vote-weight source.** `DecdnGovernor._getVotes` sums `bytesPerEpoch(operator, e)` over the window, each epoch capped at the operator's paid capacity, and calls `bytesInWindow(operator, endEpoch, windowEpochs)` and `totalBytesInWindow(endEpoch, windowEpochs)` for the share cap. `DecdnGovernor` takes the `FeeRouter` address as a constructor argument.
-- **Wash-trading defense.** The credit is priced on the USDC paid to the fee recipient. A pool with a low or zero protocol share earns little or no weight, and self-bought weight costs real USDC at a price set on the governance chain. The credit never exceeds `bytes`, so an over-declared capacity does not translate into governance influence. Only the operator itself or a known `PaymentPool` deployment credits an operator, so no party can fill an operator's room with bytes the operator did not redeem or deposit itself ([ADR 036 § Third-party credit](036-served-bytes-voting-weight.md#third-party-credit)). A direct `deposit` restores vote weight after a window with no sweeps: each participating operator deposits USDC for itself on the governance chain ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
-- **`operatorRegistry` is immutable.** No setter re-points the participation source, so the payment path ends at a fixed registry ([§ Deployment Tiers](#deployment-tiers)).
-- **`CctpSweepReceiver`.** The CCTP V2 adapter ([§ Bridge adapters](#bridge-adapters)). `receiveSweep(message, attestation)` is permissionless. Each sweep sets the receiver as `mintRecipient` and `destinationCaller`, so only the receiver can call `MessageTransmitterV2.receiveMessage` for it. The receiver accepts a message only if the outer `recipient` is the local `TokenMessengerV2` and the burn body's `mintRecipient` is the receiver. These checks reject a generic CCTP message that only names the receiver as `destinationCaller`. The receiver does not check the burn's sender: any burner can land a message, and `FeeRouter` credits it only if the sender is a known pool. The messenger itself accepts a burn message only from its `remoteTokenMessengers(sourceDomain)`. `U` is the rise in the receiver's USDC balance across `receiveMessage`, so a burn of any other token mints no USDC and credits nothing. The receiver decodes `hookData = abi.encode(SweepShare[])` and calls `FeeRouter.depositSweep(sourceDomain, pool, operator, bytes, share)` for each entry, with `U` split pro rata ([§ Bridge adapters](#bridge-adapters)). A standard-transfer message carries no expiration block, and CCTP nonce tracking makes each sweep land once. While `FeeRouter` is paused, `receiveSweep` reverts and the message stays valid. The receiver emits `SweepReceived(sourceDomain, pool, operator, amount)` for each deposited entry, where `pool` is the burn body's `messageSender`. The operator completes its sweeps with `decdn node receive-sweeps`. The command finds each batch that carries the operator's share, gets the batch message and its attestation from Circle's attestation service once, and calls `receiveSweep` once per message. It skips a message whose nonce the `MessageTransmitterV2` marks as used. No daemon task receives sweeps.
+- **No weight state.** `FeeRouter` keeps no epoch, no byte counter and no list of pools, and it reads no other contract. `DecdnGovernor` derives vote weight from `OperatorRegistry` per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight). A `FeeRouter` replacement changes no vote weight.
+- **A deposit earns nothing.** The chain cannot verify that bytes were served, and a deposit from an operator's own pool costs the same as a direct deposit. So no deposit changes any vote weight. Weight is bought by the capacity burn ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
+- **`CctpSweepReceiver`.** The CCTP V2 adapter ([§ Bridge adapters](#bridge-adapters)). `receiveSweep(message, attestation)` is permissionless. Each sweep sets the receiver as `mintRecipient` and `destinationCaller`, so only the receiver can call `MessageTransmitterV2.receiveMessage` for it. The receiver accepts a message only if the outer `recipient` is the local `TokenMessengerV2` and the burn body's `mintRecipient` is the receiver. These checks reject a generic CCTP message that only names the receiver as `destinationCaller`. The receiver does not check the burn's sender: any burner can land a message, and a sweep earns nothing, so the USDC only reaches the fee recipient. The messenger itself accepts a burn message only from its `remoteTokenMessengers(sourceDomain)`. `U` is the rise in the receiver's USDC balance across `receiveMessage`, so a burn of any other token mints no USDC and deposits nothing. The receiver decodes `hookData = abi.encode(SweepShare[])`, logs each entry's pro rata part of `U`, and calls `FeeRouter.deposit(U)` once ([§ Bridge adapters](#bridge-adapters)). A standard-transfer message carries no expiration block, and CCTP nonce tracking makes each sweep land once. While `FeeRouter` is paused, `receiveSweep` reverts and the message stays valid. The receiver emits `SweepReceived(sourceDomain, pool, operator, amount)` for each deposited entry, where `pool` is the burn body's `messageSender`. The operator completes its sweeps with `decdn node receive-sweeps`. The command finds each batch that carries the operator's share, gets the batch message and its attestation from Circle's attestation service once, and calls `receiveSweep` once per message. It skips a message whose nonce the `MessageTransmitterV2` marks as used. No daemon task receives sweeps.
 - **No `initialize(...)` helper.** Proxies are forbidden ([§ No proxy deployment patterns](#no-proxy-deployment-patterns)). The constructor plus post-deploy setters from `TimelockController` suffice.
 
 ##### Interface: PaymentPool (payment chain)
@@ -318,8 +204,8 @@ interface IPaymentPool {
     // `sweepRecipient` (the governance-chain `CctpSweepReceiver`),
     // `maxFee = getMinFeeAmount(total)` (0 when the messenger has no such
     // function), and `hookData = abi.encode(SweepShare[])`. Emits
-    // `SweepSent(total, maxFee)`. The operator has its own reason to
-    // sweep: the sweep carries its vote weight.
+    // `SweepSent(total, maxFee)`. Any party may sweep, because a sweep
+    // earns no vote weight.
     function sweep(address[] calldata operators) external;
 
     function pending(address operator) external view returns (uint256 bytes_, uint256 usdc);
@@ -349,11 +235,12 @@ Payment-side contracts are not upgradeable and have no admin. Their domain binds
 | Group | Functions | Pause |
 | --- | --- | --- |
 | Deposit | `fund(operator, amount)` (any caller), `withdraw(amount, to)` (`type(uint256).max` withdraws all), `rejoin()` | Never paused |
+| Settlement | `poke(operator)` (any caller; settles the operator's charges through the current epoch, so a lapse leaves the capacity total) | Never paused |
 | Capacity | `declareMbps(mbps)` (at most `MAX_DECLARED_MBPS` = 1,000,000; the new `d` applies from the next epoch) | Paused |
 | Registry | `registerNode(nodeId, multiaddrs, regionHint, termsHash, ed25519Signature)` (needs no deposit; joins from the next epoch when the deposit covers one epoch), `bindNodeId`, `reclaimNodeId`, `updateMultiaddrs`, `updateRegion`, `migrate(newAddress, acceptance)` | Paused |
 | Exit | `deregisterNode()` (ends the run; the deposit stays withdrawable) | Never paused |
 | Governance | `scaleK(bps, epoch)`, `setMinDeclaredMbps`, `setCurrentTermsHash`, `setMultiaddrUpdateCooldown`, `setMaxMultiaddrSize` (`GOVERNANCE_ROLE`); `pause` / `unpause` (`PAUSER_ROLE`) | Not applicable |
-| Participation views | `isRegistered`, `isParticipating(op, e)`, `isActive(op)`, `participatingSince(op)`, `declaredMbpsAtEpoch(op, e)`, `nodeIdBoundEpoch(op)`, `migratedTo(op)` | Not applicable |
+| Participation views | `isRegistered`, `isParticipating(op, e)`, `isActive(op)`, `participatingSince(op)`, `declaredMbpsAtEpoch(op, e)`, `totalDeclaredMbpsAtEpoch(e)`, `nodeIdBoundEpoch(op)`, `migratedTo(op)` | Not applicable |
 | Burn views | `k`, `minDeclaredMbps`, `currentRate()`, `cumulativeRate(e)`, `projectedDeposit(op)`, `depositOf(op)`, `declaredMbps(op)`, `floorMbps(op)`, `effectiveMbps(op)`, `migrationDigest(from, newAddress)`, `epochLength()`, `startEpoch` | Not applicable |
 
 A settlement deducts the charge from the deposit. At the end of the same call, the registry burns every charge the call settled from its own balance with `ERC20Burnable.burn`, so the token must be burnable. Events: `Funded`, `Withdrawn`, `Charged`, `Joined`, `Lapsed`, `Left`, `EffectiveMbpsUpdated`, `MbpsDeclared`, `KScaled`, `MinDeclaredMbpsUpdated`, `Migrated`, `NodeRegistered`, `NodeIdBound(ethAddress, nodeId, boundEpoch)`, `NodeDeregistered`, `NodeIdReclaimed`, `TermsAccepted`, `RegionUpdated`. [§ Off-Chain Read API](#off-chain-read-api-client--node-bootstrap) lists the reads nodes and clients make.
@@ -404,7 +291,7 @@ graph TD
     GOV --> TL
 ```
 
-**Payment chain.** `PaymentPool` (step 7 below) is the only contract. It needs only USDC, the CCTP token messenger, the `CctpSweepReceiver` address and CCTP domain, and its constants. It deploys after `CctpSweepReceiver` because it takes the receiver's address. It needs no role grant and no other contract. Its sweeps earn vote weight only after a governance-chain proposal calls `FeeRouter.setKnownPool(CctpSweepReceiver, <payment-chain CCTP domain>, pool, true)` ([§ Bridge adapters](#bridge-adapters)). At genesis no operator has vote weight. If the Governor is the only proposer, operators first restore weight with direct deposits, and the listing passes one epoch later ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+**Payment chain.** `PaymentPool` (step 7 below) is the only contract. It needs only USDC, the CCTP token messenger, the `CctpSweepReceiver` address and CCTP domain, and its constants. It deploys after `CctpSweepReceiver` because it takes the receiver's address. It needs no role grant and no other contract. Its sweeps need no listing on the governance chain ([§ Bridge adapters](#bridge-adapters)).
 
 #### Constructor Dependencies
 
@@ -415,19 +302,19 @@ graph TD
 | 3 | TimelockController | OZ `TimelockController(minDelay, proposers, executors, admin)` — `minDelay` is 48h ([ADR 009](009-governance.md#adr-009-governance-model)). Deployed first, so the deploy can refuse its address as the fee recipient before it builds `FeeRouter` (step 6). It becomes the `GOVERNANCE_ROLE` holder of every `AccessControl`-bearing contract at the handoff (`DEFAULT_ADMIN_ROLE` is renounced to no one at deploy end, not handed to the Timelock — see [§ Access Control Matrix](#access-control-matrix)). `proposers` is initialized empty and `PROPOSER_ROLE` is granted post-deploy (step 12) — to `DecdnGovernor` by default, or to the bootstrap multisig instead during the [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase); `executors` is `[address(0)]` (anyone may execute after the delay). |
 | 4 | Ed25519Verifier | None. The verifier is stateless and takes no constructor arguments; the deploy links the Smoo.th Crypto Lib EIP-6565 library into it. It must exist before `OperatorRegistry`, whose constructor takes its address and rejects the zero address (`ZeroAddress`). A later verifier revision deploys as a fresh contract, so an `OperatorRegistry` that adopts it deploys fresh too. The address is a constructor immutable, not a setter (see [ADR 003 § NodeId Ownership Verification](003-payments.md#nodeid-ownership-verification)). |
 | 5 | OperatorRegistry | `(token, ed25519Verifier, admin, k, multiaddrUpdateCooldown, maxMultiaddrSize, currentTermsHash)`. The token, verifier and admin addresses are rejected as zero. `k` is the launch burn share per Mbps per epoch at 18 decimals, from the required `LAUNCH_K` deploy variable; the constructor rejects 0 ([ADR 042 § k](042-participation-and-capacity-burn.md#k)). The multiaddr parameters are bounds-checked with the same rails their setters enforce. `currentTermsHash` is the genesis operator-terms hash new registrants must accept per [§ Operator-terms acceptance](#operator-terms-acceptance) below; the constructor rejects the zero sentinel (`ZeroTermsHash`), so a terms-disabled deployment is not reachable. The constructor sets `minDeclaredMbps` to 100 and `startEpoch` to the epoch after deployment. `age_ramp_months` lives on `DecdnGovernor` (`setAgeRampMonths`, step 12). |
-| 6 | FeeRouter | `(usdc, operatorRegistry, feeRecipient, epochLength, windowEpochs, deliveryFloor, admin)`. `feeRecipient` is the `FEE_RECIPIENT` deploy variable. The deploy reverts `FeeRecipientRequired` when `FEE_RECIPIENT` is unset. The deploy reverts `FeeRecipientIsTimelock` when `FEE_RECIPIENT` names the `TimelockController` from step 3 ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). `epochLength` is 1 week, the canonical served-bytes voting-weight clock per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). `windowEpochs` is the initial trailing-window length (default 13, bounds-checked `[4, 26]` per [ADR 036 § Governable parameters](036-served-bytes-voting-weight.md#governable-parameters-with-safety-bounds)), and `deliveryFloor` is bounds-checked `[1, 1000]` (launch 1). The USDC, registry, fee recipient and admin addresses are rejected as zero, and `epochLength` is rejected as zero. See [§ FeeRouter construction notes](#feerouter-construction-notes). |
+| 6 | FeeRouter | `(usdc, feeRecipient, admin)`. `feeRecipient` is the `FEE_RECIPIENT` deploy variable. The deploy reverts `FeeRecipientRequired` when `FEE_RECIPIENT` is unset. The deploy reverts `FeeRecipientIsTimelock` when `FEE_RECIPIENT` names the `TimelockController` from step 3 ([ADR 009 § Other protocol parameters](009-governance.md#other-protocol-parameters)). The USDC, fee recipient and admin addresses are rejected as zero. See [§ FeeRouter construction notes](#feerouter-construction-notes). |
 | 6b | CctpSweepReceiver | USDC address, local CCTP `MessageTransmitterV2` and `TokenMessengerV2` addresses, FeeRouter address. All are rejected as zero. No admin, no roles. See [§ Bridge adapters](#bridge-adapters). |
 | 7 (payment chain) | PaymentPool | USDC address, CCTP `tokenMessenger`, the governance-chain `CctpSweepReceiver` address (`sweepRecipient`) and its CCTP domain (`sweepDomain`), `disputeWindow` (larger than the chain's censorship window; 48h in the reference deployment), `operatorBps` (`OPERATOR_BPS` in `DeployPaymentPool`, default 9000), `minDeposit` (0, dormant Sybil floor per [ADR 003 § Minimum deposit](003-payments.md#minimum-deposit)), `pauser` ([ADR 003](003-payments.md#adr-003-payment-model)). Every value is immutable. A pool is one deposit backing many capped signers to many nodes. |
 | 8 | PublisherRegistry | None. Permissionless namespace creation (publisher identity is implicit on first call); namespace cap is stored on `PublisherRegistry` itself and updated via the governable setter `setMaxNamespacesPerPublisher` per [ADR 002 § Contract: PublisherRegistry](002-content-addressing.md#contract-publisherregistry). |
-| 9 | ManualVettingPolicy | `ManualVettingPolicy(address admin, address initialVetter)`. The genesis `IVettingPolicy`. `admin` holds `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` at construction; the handoff hands `GOVERNANCE_ROLE` to the Timelock and renounces `DEFAULT_ADMIN_ROLE` to no one, like every target. `initialVetter` is seeded with `VETTER_ROLE`, whose admin is `GOVERNANCE_ROLE`. A production deploy rejects a zero `initialVetter` (`MissingInitialVetter`) — a network with no vetter can onboard no publisher, and served-bytes governance cannot start until data is published, so the deploy fails fast rather than shipping that deadlock. No other dependencies. Deployed just before `OriginAssignment`, which takes it as a constructor argument. See [ADR 011 § Vetting policies](011-content-takedown.md#vetting-policies). |
+| 9 | ManualVettingPolicy | `ManualVettingPolicy(address admin, address initialVetter)`. The genesis `IVettingPolicy`. `admin` holds `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE` at construction; the handoff hands `GOVERNANCE_ROLE` to the Timelock and renounces `DEFAULT_ADMIN_ROLE` to no one, like every target. `initialVetter` is seeded with `VETTER_ROLE`, whose admin is `GOVERNANCE_ROLE`. A production deploy rejects a zero `initialVetter` (`MissingInitialVetter`) — a network with no vetter can onboard no publisher, so the deploy fails fast rather than shipping a network that cannot onboard a publisher. No other dependencies. Deployed just before `OriginAssignment`, which takes it as a constructor argument. See [ADR 011 § Vetting policies](011-content-takedown.md#vetting-policies). |
 | 10 | OriginAssignment | OperatorRegistry, PublisherRegistry, and the vetting policy (`ManualVettingPolicy` at genesis; non-zero and required to be a contract, swappable via `setVettingPolicy`). No `ContentBlacklist` binding. The per-namespace origin cap is governance-controlled; vetting parameters, if any, live on the installed policy. See [ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority) and [§ OriginAssignment construction notes](#originassignment-construction-notes) below. |
 | 11 | ContentBlacklist | `ContentBlacklist(address admin)`. The admin is rejected as zero and receives `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE`. The contract takes no peer binding: it holds no funds and makes no external calls (see [ADR 011 § Contract: ContentBlacklist](011-content-takedown.md#contract-contentblacklist)). |
-| 12 | DecdnGovernor | OZ Governor wrapper composing `Governor` + `GovernorCountingSimple` with its own Timelock plumbing, and a custom served-bytes vote source per [ADR 036 § Formula](036-served-bytes-voting-weight.md#formula) (`_getVotes` → `FeeRouter.bytesPerEpoch` capped per epoch by `OperatorRegistry.declaredMbpsAtEpoch`, share-capped, multiplied by `age_ramp(OperatorRegistry.participatingSince)`; `quorum` / `proposalThreshold` → `FeeRouter.totalBytesInWindow`). Constructor `(feeRouter, operatorRegistry, timelock)`, each non-zero and immutable, plus the fixed [ADR 009](009-governance.md#adr-009-governance-model) defaults (timestamp clock, 1-day delay, 7-day vote, 0.1% proposal threshold, 4% quorum, 10% per-operator voting cap (launch value, decrease-only) applied against bytes-weighted total). EIP-712 delegation per Governor Bravo. After deployment, `TimelockController.grantRole(PROPOSER_ROLE, address(decdnGovernor))` (and `CANCELLER_ROLE`); execution is open (`executors == [address(0)]`, step 3). A deploy that opts into the [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase) grants those two roles to the bootstrap multisig instead and leaves the Governor with neither, so it is deployed and vote-wired but cannot propose until the transition batch moves both roles to it. The transition batch (`TransitionToGovernor.s.sol`, inputs `GOVERNANCE_TIMELOCK`, `DECDN_GOVERNOR`, `BOOTSTRAP_MULTISIG` and `CANCELLER_MULTISIG`) has five legs: grant the Governor `PROPOSER_ROLE` and `CANCELLER_ROLE`, revoke both from the bootstrap multisig, then grant `CANCELLER_ROLE` to the canceller multisig. The canceller multisig must hold code (`CancellerNotAContract`). It can cancel a queued operation and cannot propose or execute ([ADR 009 § Canceller](009-governance.md#canceller)). The Governor's constructor arguments are identical in both cases. |
+| 12 | DecdnGovernor | OZ Governor wrapper composing `Governor` + `GovernorCountingSimple` with its own Timelock plumbing, and a custom capacity vote source per [ADR 036 § Formula](036-capacity-voting-weight.md#formula) (`_getVotes` → `OperatorRegistry.declaredMbpsAtEpoch` for the last elapsed epoch, share-capped, multiplied by `age_ramp(OperatorRegistry.participatingSince)`; `quorum` / `proposalThreshold` → `OperatorRegistry.totalDeclaredMbpsAtEpoch`). Constructor `(operatorRegistry, timelock)`, each non-zero and immutable, plus the fixed [ADR 009](009-governance.md#adr-009-governance-model) defaults (timestamp clock, 1-day delay, 7-day vote, 0.1% proposal threshold, 4% quorum, 10% per-operator voting cap (launch value, decrease-only) applied against the network capacity total). EIP-712 delegation per Governor Bravo. After deployment, `TimelockController.grantRole(PROPOSER_ROLE, address(decdnGovernor))` (and `CANCELLER_ROLE`); execution is open (`executors == [address(0)]`, step 3). A deploy that opts into the [ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase) grants those two roles to the bootstrap multisig instead and leaves the Governor with neither, so it is deployed and vote-wired but cannot propose until the transition batch moves both roles to it. The transition batch (`TransitionToGovernor.s.sol`, inputs `GOVERNANCE_TIMELOCK`, `DECDN_GOVERNOR`, `BOOTSTRAP_MULTISIG` and `CANCELLER_MULTISIG`) has five legs: grant the Governor `PROPOSER_ROLE` and `CANCELLER_ROLE`, revoke both from the bootstrap multisig, then grant `CANCELLER_ROLE` to the canceller multisig. The canceller multisig must hold code (`CancellerNotAContract`). It can cancel a queued operation and cannot propose or execute ([ADR 009 § Canceller](009-governance.md#canceller)). The Governor's constructor arguments are identical in both cases. |
 
 #### FeeRouter construction notes
 
-- **OperatorRegistry is an immutable dependency.** Each deposit path reads `OperatorRegistry.isParticipating(operator, epoch)` and `OperatorRegistry.declaredMbpsAtEpoch(operator, epoch)` on each deposit. `FeeRouter` and `OperatorRegistry` share the one 7-day epoch on the same chain, so the per-epoch clamp and `FeeRouter.bytesPerEpoch` epochs line up ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)). The constructor reverts `EpochLengthMismatch` if the two lengths differ.
-- **Fee recipient from genesis.** The constructor rejects a zero fee recipient, so every deposit has a destination. `DeployProtocol` checks after the handoff that `FeeRouter.feeRecipient()` is the configured recipient, and that `CctpSweepReceiver.feeRouter()` and `FeeRouter.operatorRegistry()` name the deployed contracts (`BindingNotWired`).
+- **No dependency on other contracts.** `FeeRouter` takes only the USDC address, the fee recipient and the admin.
+- **Fee recipient from genesis.** The constructor rejects a zero fee recipient, so every deposit has a destination. `DeployProtocol` checks after the handoff that `FeeRouter.feeRecipient()` is the configured recipient, and that `CctpSweepReceiver.feeRouter()` names the deployed router (`BindingNotWired`).
 
 #### OriginAssignment construction notes
 
@@ -484,7 +371,7 @@ After all contracts are deployed, the deployer must execute these transactions b
 > can succeed, so the `GOVERNANCE_ROLE` grant to the Timelock and its revoke from
 > the deployer both precede it.
 
-> **Deployment atomicity.** The post-deployment initialization steps (1–3) SHOULD be executed atomically via a multicall contract or a deployment script that reverts on any failure. A partially initialized system (e.g., `EMERGENCY_ROLE` granted but governance not yet handed off) could create a window where some security mechanisms work and others do not. The payment chain needs no initialization. No operator participates before `startEpoch`, the epoch after the registry's deployment, so no charge or vote credit can land in the deployment epoch. A Foundry deployment script with sequential `vm.broadcast()` calls provides sufficient atomicity at launch scale.
+> **Deployment atomicity.** The post-deployment initialization steps (1–3) SHOULD be executed atomically via a multicall contract or a deployment script that reverts on any failure. A partially initialized system (e.g., `EMERGENCY_ROLE` granted but governance not yet handed off) could create a window where some security mechanisms work and others do not. The payment chain needs no initialization. No operator participates before `startEpoch`, the epoch after the registry's deployment, so no charge or vote weight can land in the deployment epoch. A Foundry deployment script with sequential `vm.broadcast()` calls provides sufficient atomicity at launch scale.
 
 **Deployment inputs and outputs.** `DeployProtocol` reads `LAUNCH_K` (required, 18 decimals), `FEE_RECIPIENT` (required, never the Timelock) and `BETA_TOKEN` (default `false`) beside its other inputs. It writes the manifest `deployments/<chainId>.json` with the registry at `contracts.OperatorRegistry`, `launchK` and `betaToken` under `config`, and the fee recipient at `externalDeps.feeRecipient`. Each payment chain runs `DeployPaymentPool` with the governance chain's `CctpSweepReceiver` address (`SWEEP_RECIPIENT`) and `OPERATOR_BPS` (default 9000).
 
@@ -504,12 +391,10 @@ graph LR
     ED["Ed25519Verifier"]
 
     SPC -->|"safeTransferFrom / safeTransfer"| ERC
-    SPC -.->|"CCTP sweep (cross-chain) via CctpSweepReceiver: USDC + bytes feed"| FR
-    FR -->|"isParticipating / declaredMbpsAtEpoch"| OREG
+    SPC -.->|"CCTP sweep (cross-chain) via CctpSweepReceiver: USDC + ledger records"| FR
     FR -->|"safeTransferFrom (caller to fee recipient)"| ERC
-    GOV -->|"bytesPerEpoch / totalBytesInWindow (vote weight)"| FR
-    GOV -->|"participatingSince / declaredMbpsAtEpoch"| OREG
-    GOV -->|"setFeeRecipient / setWindowEpochs / setDeliveryFloor / setKnownPool"| FR
+    GOV -->|"participatingSince / declaredMbpsAtEpoch / totalDeclaredMbpsAtEpoch / isParticipating (vote weight)"| OREG
+    GOV -->|"setFeeRecipient"| FR
     GOV -->|"scaleK / setMinDeclaredMbps / setCurrentTermsHash"| OREG
     OA -->|"isRegistered(operator)"| OREG
     OA -->|"ownerOf(namespaceId)"| PR
@@ -528,11 +413,10 @@ graph LR
 | PaymentPool | IERC20 (USDC) | `safeTransferFrom()` | Caller must have allowance | Yes |
 | PaymentPool | IERC20 (USDC) | `safeTransfer()` | Caller holds balance | Yes |
 | PaymentPool | CCTP `TokenMessengerV2` (payment chain) | `depositForBurnWithHook(...)` in `sweep(operators[])`; the message mints the batch total to `CctpSweepReceiver` on the governance chain, which deposits each operator's share into FeeRouter, with `hookData = abi.encode(SweepShare[])` ([ADR 026 § Fee split](026-tokenomics.md#fee-split)) | Permissionless; batch total non-zero | Yes |
-| FeeRouter | OperatorRegistry | `isParticipating(operator, epoch)` (weight-credit gate), `declaredMbpsAtEpoch(operator, epoch)` (credit clamp) | Public (read-only) | No |
 | FeeRouter | IERC20 (USDC) | `safeTransferFrom(caller, feeRecipient, amount)` (the whole deposit, same call) | Caller must have allowance | Yes |
-| Governor | FeeRouter | `bytesPerEpoch(operator, epoch)`, `bytesInWindow(operator, endEpoch, N)`, `totalBytesInWindow(endEpoch, N)`, `windowEpochsAt(timepoint)`, `epochLength()` (vote-weight source per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)); `setFeeRecipient(addr)`, `setWindowEpochs(n)`, `setDeliveryFloor(n)`, `setKnownPool(adapter, sourceDomain, pool, known)` (parameter updates, via the Timelock) | Public (read-only) for views; `GOVERNANCE_ROLE` on FeeRouter for setters; the fee recipient non-zero, and a proposal that sets it is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)); `windowEpochs` bounded `[4, 26]` per [ADR 036 § Governable parameters with safety bounds](036-served-bytes-voting-weight.md#governable-parameters-with-safety-bounds); `deliveryFloor` bounded `[1, 1000]` | View: No / Setters: Yes |
-| Governor | OperatorRegistry | `participatingSince(operator)` (tenure ramp), `declaredMbpsAtEpoch(operator, epoch)` (per-epoch clamp) per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight); `scaleK(bps, epoch)`, `setMinDeclaredMbps`, `setCurrentTermsHash`, `setMultiaddrUpdateCooldown`, `setMaxMultiaddrSize` (parameter updates via the Timelock). `scaleK` reverts unless `epoch` is the current epoch and the result is 50% to 120% of `k` at the epoch start and above 0; `minDeclaredMbps` bounded `[100, 1000]` ([ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters)) | Public (read-only) for views; `GOVERNANCE_ROLE` for setters | View: No / Setters: Yes |
-| Governor | DecdnGovernor (self) | `setVoteCapBps(bps)`, `setAgeRampMonths(months)` — self-governance of the served-bytes vote-weight tunables ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)); both checkpointed via `Checkpoints.Trace208` (snapshots read at proposal time) and emit `VoteCapBpsUpdated` / `AgeRampMonthsUpdated` | `onlyGovernance` (executed through the Governor's own timelock); `voteCapBps` launches at its 10% ceiling and is decrease-only within `[1%, 10%]` (100–1000 bps), `ageRampMonths` bounded `[1, 24]` | View: No / Setters: Yes |
+| Governor | FeeRouter | `setFeeRecipient(addr)` (parameter update, via the Timelock) | `GOVERNANCE_ROLE` on FeeRouter; the fee recipient non-zero, and a proposal that sets it is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)) | Yes |
+| Governor | OperatorRegistry | `participatingSince(operator)` (tenure ramp), `isParticipating(operator, epoch)`, `declaredMbpsAtEpoch(operator, epoch)` (own capacity) and `totalDeclaredMbpsAtEpoch(epoch)` (share cap, quorum) per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight); `scaleK(bps, epoch)`, `setMinDeclaredMbps`, `setCurrentTermsHash`, `setMultiaddrUpdateCooldown`, `setMaxMultiaddrSize` (parameter updates via the Timelock). `scaleK` reverts unless `epoch` is the current epoch and the result is 50% to 120% of `k` at the epoch start and above 0; `minDeclaredMbps` bounded `[100, 1000]` ([ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters)) | Public (read-only) for views; `GOVERNANCE_ROLE` for setters | View: No / Setters: Yes |
+| Governor | DecdnGovernor (self) | `setVoteCapBps(bps)`, `setAgeRampMonths(months)` — self-governance of the vote-weight tunables ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)); both checkpointed via `Checkpoints.Trace208` (snapshots read at proposal time) and emit `VoteCapBpsUpdated` / `AgeRampMonthsUpdated` | `onlyGovernance` (executed through the Governor's own timelock); `voteCapBps` launches at its 10% ceiling and is decrease-only within `[1%, 10%]` (100–1000 bps), `ageRampMonths` bounded `[1, 24]` | View: No / Setters: Yes |
 | OriginAssignment | OperatorRegistry | `isRegistered(operator)` (`addOrigin` seating gate + `pruneInactiveOrigin` cleanup predicate), `migratedTo(operator)` (`pruneInactiveOrigin` moves a migrated operator's seat) | Public (read-only) | No |
 | OriginAssignment | PublisherRegistry | `ownerOf(namespaceId)` | Public (read-only) | No |
 | OriginAssignment | vetting policy | `isVetted(publisher)` (the installed `IVettingPolicy`; `addOrigin` gate + `isVettedPublisher` passthrough) | Public (read-only) | No |
@@ -549,7 +433,7 @@ graph LR
 | OperatorRegistry | IERC20 (TOKEN) | `safeTransferFrom()` (`fund`, from the caller) / `safeTransfer()` (`withdraw`, to `to`) / `ERC20Burnable.burn()` (each settlement burns the charge from the registry's balance) | Caller must have allowance; the registry holds the balance it transfers or burns | Yes |
 | OperatorRegistry | `migrate` target (ERC-1271 account) | `isValidSignature(digest, acceptance)` through `SignatureChecker.isValidSignatureNow`, when the new address holds code; an EOA acceptance is checked with ECDSA and makes no call | Public (read-only) | No |
 
-**Note:** No contract calls governance functions on another deCDN contract. The cross-contract state mutations are `FeeRouter.depositSweep()` (called by `CctpSweepReceiver`) and the TOKEN transfers and burns `OperatorRegistry` makes. Any caller may call `depositSweep` or `deposit`: each moves its USDC from the caller to the fee recipient. `depositSweep` credits only through a known pool, and `deposit` credits only its caller.
+**Note:** No contract calls governance functions on another deCDN contract. The cross-contract state mutations are `FeeRouter.deposit()` (called by `CctpSweepReceiver`) and the TOKEN transfers and burns `OperatorRegistry` makes. Any caller may call `deposit`: it moves the caller's USDC to the fee recipient and credits nothing.
 
 #### Off-Chain Read API (Client / Node Bootstrap)
 
@@ -611,8 +495,8 @@ flowchart TD
     Client -->|"openPool() / topUp()<br/>deposit USDC (one pool)"| PC
     PC -->|"redeemMany(): operatorBps same-tx"| Provider
     PC -->|"reclaim(): unspent remainder"| Client
-    PC -->|"sweep(operators): CCTP burn + hook<br/>(protocol share + bytes feed)"| CSR
-    CSR -->|"depositSweep(sourceDomain, pool, operator, bytes, share)"| FR
+    PC -->|"sweep(operators): CCTP burn + hook<br/>(protocol share + ledger records)"| CSR
+    CSR -->|"deposit(amount)"| FR
     FR -->|"whole deposit, same call"| FeeRecipient
 ```
 
@@ -639,8 +523,8 @@ Each settlement burns the charge for the epochs since the operator's last settle
 | Contract | Token | Source | Release Condition |
 | --- | --- | --- | --- |
 | PaymentPool (payment chain) | USDC | Owner pool deposits plus the unswept protocol share (tracked in `pending`) | `redeemMany()` (operator share), `sweep()` (protocol share), `reclaim()` |
-| CctpSweepReceiver | USDC (transient within the receive transaction) | CCTP mint of one sweep | `FeeRouter.depositSweep` per operator entry in the same transaction |
-| FeeRouter | None | None: `deposit` and `depositSweep` move USDC from the caller straight to the fee recipient | Not applicable |
+| CctpSweepReceiver | USDC (transient within the receive transaction) | CCTP mint of one sweep | One `FeeRouter.deposit` for the sweep in the same transaction |
+| FeeRouter | None | None: `deposit` moves USDC from the caller straight to the fee recipient | Not applicable |
 | OperatorRegistry | TOKEN | `fund(operator, amount)` from any caller | `withdraw(amount, to)` by the operator, at any time, after settlement; each settlement burns the charge |
 
 (`PublisherRegistry` and `OriginAssignment` hold no funds — they are pure registry contracts.)
@@ -662,7 +546,7 @@ New top-level contracts integrate with the launch-time set via standard `AccessC
 | `EMERGENCY_ROLE` | OriginAssignment | `suspendNamespace()` (14-day term, once per namespace), `liftSuspension()` | Emergency multisig | 3-of-5 multisig; permanent, no sunset ([ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)); admined by `GOVERNANCE_ROLE`, so rotatable via timelocked proposal after the admin renounce |
 | `GOVERNANCE_ROLE` | ManualVettingPolicy | admin of `VETTER_ROLE` (`grantRole` / `revokeRole` — decides who vets) | Admin | Governor via timelock |
 | `VETTER_ROLE` | ManualVettingPolicy | `setVetted(publisher, bool)`; signs the `Vetting` approvals `claimVetting` accepts (EOA holders only) | `initialVetter` (may be unset) | Operator EOA / sign-up service key / multisig / Safe / Governor, as governance appoints |
-| `GOVERNANCE_ROLE` | ContentBlacklist, FeeRouter, OperatorRegistry, PublisherRegistry | `registerRegionalBody()`, `deregisterRegionalBody()` (ContentBlacklist); `setFeeRecipient(...)`, `setWindowEpochs(...)`, `setDeliveryFloor(...)`, `setKnownPool(...)` (FeeRouter); `scaleK`, `setMinDeclaredMbps`, `setCurrentTermsHash`, `setMultiaddrUpdateCooldown`, `setMaxMultiaddrSize` (OperatorRegistry); `setMaxNamespacesPerPublisher` (PublisherRegistry) | Admin | Governor via timelock |
+| `GOVERNANCE_ROLE` | ContentBlacklist, FeeRouter, OperatorRegistry, PublisherRegistry | `registerRegionalBody()`, `deregisterRegionalBody()` (ContentBlacklist); `setFeeRecipient(...)` (FeeRouter); `scaleK`, `setMinDeclaredMbps`, `setCurrentTermsHash`, `setMultiaddrUpdateCooldown`, `setMaxMultiaddrSize` (OperatorRegistry); `setMaxNamespacesPerPublisher` (PublisherRegistry) | Admin | Governor via timelock |
 | `PROPOSER_ROLE` | TimelockController | `schedule()`, `scheduleBatch()` | Bootstrap multisig (or `DecdnGovernor` on a testnet deploy with no `BOOTSTRAP_MULTISIG`) | `DecdnGovernor` after the transition batch ([ADR 009 § Bootstrap-multisig phase](009-governance.md#bootstrap-multisig-phase)) |
 | `CANCELLER_ROLE` | TimelockController | `cancel()` | Same holder as `PROPOSER_ROLE` | `DecdnGovernor` and the canceller multisig after the transition batch; the canceller multisig can cancel a queued operation and cannot propose or execute ([ADR 009 § Canceller](009-governance.md#canceller)) |
 | `PAUSER_ROLE` | Every governance-chain `SunsettingPausable` contract (OperatorRegistry, FeeRouter) | `pause()`, `unpause()` | Emergency multisig | 3-of-5 multisig; `pause()` reverts after each contract's immutable `pauseDeadline` (12 months from its construction); admined by `GOVERNANCE_ROLE`, so a compromised pauser is rotatable via timelocked proposal after the admin renounce |
@@ -673,7 +557,7 @@ New top-level contracts integrate with the launch-time set via standard `AccessC
 
 [§ Tunable Economics](#tunable-economics) lists every governance-controlled parameter with its contract bounds. [ADR 009 § Governable Parameters with Safety Bounds](009-governance.md#governable-parameters-with-safety-bounds) gives the rationale for each bound, and [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters) covers the burn. `PaymentPool` parameters (`disputeWindow`, `operatorBps`, `minDeposit`) are immutables with no governance bound.
 
-Sensitive proposals carry a higher bar. A proposal that calls `setFeeRecipient`, targets the Timelock, targets the Governor (except `setVoteCapBps`), calls `grantRole`, `revokeRole` or `renounceRole` (except for `VETTER_ROLE`), or calls `registerRegionalBody` or `deregisterRegionalBody` needs two thirds of the votes cast, votes for of at least 20% of the window's credited bytes, and a Timelock delay of at least 7 days ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
+Sensitive proposals carry a higher bar. A proposal that calls `setFeeRecipient`, targets the Timelock, targets the Governor (except `setVoteCapBps`), or calls `grantRole`, `revokeRole` or `renounceRole` for any role needs two thirds of the votes cast, votes for of at least 20% of the network capacity total, and a Timelock delay of at least 7 days ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
 
 #### Emergency Multisig (Production)
 
@@ -719,9 +603,9 @@ Every call that settles an account first appends the rate index through the curr
 
 | Function | External Calls | Guards |
 | --- | --- | --- |
-| `depositSweep(sourceDomain, pool, operator, bytes, amount)` and `deposit(bytes, amount)` | `OperatorRegistry.isParticipating(operator, epoch)` and `OperatorRegistry.declaredMbpsAtEpoch(operator, epoch)` (reads), then `IERC20.safeTransferFrom(caller, feeRecipient, amount)`. Derives `epoch = uint64(block.timestamp / epochLength)` at arrival and increments both `bytesPerEpoch[operator][epoch]` and `totalBytesPerEpoch[epoch]` by the USDC-backed credit, clamped to the operator's paid capacity for the epoch. `depositSweep` credits only from a known pool of the caller; `deposit` credits only the caller. These counters are the governance-canonical served-bytes vote-weight source per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight). Emits `Deposited`. | `nonReentrant`, checks-effects-interactions; any caller; reverts if paused |
-| `CctpSweepReceiver.receiveSweep(message, attestation)` | `MessageTransmitterV2.receiveMessage()` (mints USDC to the receiver), then `FeeRouter.depositSweep(sourceDomain, pool, operator, bytes, share)` per entry, with `U` split pro rata to the entry amounts. Emits `SweepReceived` per deposited entry. | `nonReentrant`; permissionless; holds no state |
-| `setFeeRecipient(addr)`, `setWindowEpochs(n)`, `setDeliveryFloor(n)`, `setKnownPool(adapter, sourceDomain, pool, known)` | None (state change only) | `GOVERNANCE_ROLE` (Governor via timelock); `setFeeRecipient` rejects the zero address and its caller (`RecipientIsGovernance`); `setKnownPool` rejects a zero adapter or pool (`ZeroAddress`) and emits `KnownPoolSet`; `setDeliveryFloor` bounded `[1, 1000]`. `setWindowEpochs` bounded `[4, 26]` per [ADR 036 § Governable parameters](036-served-bytes-voting-weight.md#governable-parameters-with-safety-bounds) |
+| `deposit(amount)` | `IERC20.safeTransferFrom(caller, feeRecipient, amount)`. Credits no weight and keeps no state. Emits `Deposited`. | `nonReentrant`, checks-effects-interactions; any caller; reverts if paused |
+| `CctpSweepReceiver.receiveSweep(message, attestation)` | `MessageTransmitterV2.receiveMessage()` (mints USDC to the receiver), then one `FeeRouter.deposit(U)`. Emits `SweepReceived` per entry, with `U` split pro rata to the entry amounts. | `nonReentrant`; permissionless; holds no state |
+| `setFeeRecipient(addr)` | None (state change only) | `GOVERNANCE_ROLE` (Governor via timelock); rejects the zero address and its caller (`RecipientIsGovernance`) |
 
 > **Operator guarantee.** The operator share `operatorBps` is paid on the payment chain at redemption and is immutable. Governance cannot lower it.
 
@@ -768,9 +652,9 @@ deCDN contracts use audited OpenZeppelin components where applicable, rather tha
 | `SafeERC20` | All contracts interacting with ERC-20 tokens | Safe wrappers for `transfer`, `transferFrom`, `approve` |
 | `EIP712` | PaymentPool, ManualVettingPolicy | Domain separator for voucher verification (`PaymentPool`) and for the signed `Vetting` approval (`ManualVettingPolicy`). `OperatorRegistry` verifies no EIP-712 signature (its `migrate` acceptance is an EIP-191 personal message). Its address still names the domain of the off-chain `StreamResponse`, `OriginAttestation` and client-binding signatures, which no contract verifies ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). DecdnGovernor gets its domain separator through OZ `Governor` rather than inheriting `EIP712` directly |
 | `SignatureChecker` | DecdnGovernor, OperatorRegistry | Unified EOA + ERC-1271 smart account signature verification for EIP-712 vote delegation and for the `migrate` acceptance ([ADR 024](024-account-abstraction.md#adr-024-account-abstraction-and-safe-smart-wallet-support)). `PaymentPool` verifies its capability and voucher signatures with plain `ECDSA.tryRecover` over a compact pair ([ADR 003 § Voucher signatures are compact, and their signers are EOAs](003-payments.md#voucher-signatures-are-compact-and-their-signers-are-eoas)) |
-| `ERC20` + `ERC20Burnable` + `ERC20Permit` | TOKEN | Fixed-supply fungible token with burn and gasless approvals. `BetaToken` uses `ERC20` + `ERC20Burnable`. `ERC20Votes` is omitted: Governor vote weight is derived from `FeeRouter` epoch accounting per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight), not from per-account checkpoint structures |
-| `Checkpoints` | OperatorRegistry (through `DeclaredMbpsHistoryLib`), FeeRouter, DecdnGovernor | The per-operator history of `d` keyed by epoch, the `windowEpochs` history, and the Governor's parameter histories |
-| `Governor` + `GovernorCountingSimple` | DecdnGovernor | Served-bytes-weighted voting; voting weight derived from `FeeRouter.bytesPerEpoch` capped per epoch by `OperatorRegistry.declaredMbpsAtEpoch`, share-capped, × `age_ramp(OperatorRegistry.participatingSince)`, per [ADR 036 § Formula](036-served-bytes-voting-weight.md#formula). The Governor schedules, executes and cancels through its immutable `TimelockController` itself, and queues a sensitive proposal with a delay of at least 7 days. EIP-712 delegation (Governor Bravo); 10% per-operator voting cap (launch value, decrease-only); OZ's `GovernorVotes` / `GovernorVotesQuorumFraction` are not used because vote weight is derived from FeeRouter epoch accounting rather than per-account checkpoints |
+| `ERC20` + `ERC20Burnable` + `ERC20Permit` | TOKEN | Fixed-supply fungible token with burn and gasless approvals. `BetaToken` uses `ERC20` + `ERC20Burnable`. `ERC20Votes` is omitted: Governor vote weight is derived from `OperatorRegistry` capacity history per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight), not from per-account checkpoint structures |
+| `Checkpoints` | OperatorRegistry (through `DeclaredMbpsHistoryLib`), DecdnGovernor | The per-operator history of `d` keyed by epoch, the network capacity total keyed by epoch, and the Governor's parameter histories |
+| `Governor` + `GovernorCountingSimple` | DecdnGovernor | Capacity-weighted voting; voting weight derived from `OperatorRegistry.declaredMbpsAtEpoch` for the last elapsed epoch, share-capped, × `age_ramp(OperatorRegistry.participatingSince)`, per [ADR 036 § Formula](036-capacity-voting-weight.md#formula). The Governor schedules, executes and cancels through its immutable `TimelockController` itself, and queues a sensitive proposal with a delay of at least 7 days. EIP-712 delegation (Governor Bravo); 10% per-operator voting cap (launch value, decrease-only); OZ's `GovernorVotes` / `GovernorVotesQuorumFraction` are not used because vote weight is derived from the registry's capacity history rather than per-account checkpoints |
 | `TimelockController` | TimelockController | Queued execution of governance proposals (48h minimum delay, 7 days for a sensitive proposal) |
 
 **Rationale:** OpenZeppelin Contracts are the most widely audited Solidity library, used by the majority of production DeFi protocols. Using audited primitives for access control, reentrancy protection, token handling, and governance eliminates entire classes of implementation bugs and reduces the surface area that a security audit must cover to deCDN-specific business logic.
@@ -784,7 +668,7 @@ The contract surface is identical at launch and at steady state — every contra
 | Fee split | `operatorBps` 9000 per pool: operator 90% at redemption, fee recipient 10% | Same; immutable per pool ([ADR 026 § Fee split](026-tokenomics.md#fee-split)) |
 | `FeeRouter` fee recipient | `FEE_RECIPIENT` (required, never the Timelock) | Re-pointable by `setFeeRecipient` through a sensitive proposal |
 | `DEFAULT_ADMIN_ROLE` holder | Deployer EOA (transient), renounced to no one at the end of deploy per [§ Post-Deployment Initialization](#post-deployment-initialization) step 3 | **No holder** — the role table is frozen; the `TimelockController` governs through `GOVERNANCE_ROLE` |
-| `DecdnGovernor` activity | Deployed but in bootstrap-multisig phase (first 6–12 months); transition to full operator-weighted DAO voting via a one-shot transition the multisig executes when the operator set is broad enough per [ADR 026 § Governance](026-tokenomics.md#governance) | Active proposal stream under served-bytes-weighted voting per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) |
+| `DecdnGovernor` activity | Deployed but in bootstrap-multisig phase (first 6–12 months); transition to full operator-weighted DAO voting via a one-shot transition the multisig executes when the operator set is broad enough per [ADR 026 § Governance](026-tokenomics.md#governance) | Active proposal stream under capacity-weighted voting per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight) |
 | Emergency multisig | Active (capability-split sunset: `pause()` expires at 12 months, unlawful-content removal permanent; bootstrap-governance multisig overlaps for the first 6–12 months) | `pause()` sunset; unlawful-content-removal capability permanent |
 | Regional governance bodies | Not registered | Per-jurisdiction multisigs registered as needed |
 | `TOKEN` supply | 1B at genesis; no mint function | Falls with every burn |
@@ -801,7 +685,7 @@ The contract surface is identical at launch and at steady state — every contra
 - Explicit deployment order prevents initialization-order bugs
 - Access control matrix makes privilege escalation paths visible and auditable
 - OZ base contract prescriptions eliminate classes of implementation bugs before code is written
-- Contract surface is intentionally small: `PaymentPool` is the only payment-chain contract and has no governance; `FeeRouter` receives sweeps, pays the fee recipient and keeps the served-bytes ledger with no claim machinery; `OperatorRegistry` holds the deposits and burns the capacity charge; there is no separate emissions contract and no standing insurance reserve
+- Contract surface is intentionally small: `PaymentPool` is the only payment-chain contract and has no governance; `FeeRouter` pays the fee recipient with no claim machinery; `OperatorRegistry` holds the deposits and burns the capacity charge; there is no separate emissions contract and no standing insurance reserve
 
 ### Negative
 

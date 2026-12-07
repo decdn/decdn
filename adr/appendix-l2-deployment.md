@@ -22,13 +22,13 @@ A chain is a payment chain when it meets all four rules:
 3. It supports Circle CCTP V2 with hooks.
 4. Its censorship window is shorter than the pool's `disputeWindow` ([ADR 003 § L2 sequencer censorship](003-payments.md#l2-sequencer-censorship)). On a rollup, that window is the forced-inclusion delay. On a layer 1, it rests on the validator set.
 
-The ADRs hold the rule, not a list of chains. Pool constants are set per deployment and live in the deployment manifests. A `PaymentPool` deployment's sweeps earn vote weight only after an ordinary proposal lists it as a known pool in `FeeRouter` ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)).
+The ADRs hold the rule, not a list of chains. Pool constants are set per deployment and live in the deployment manifests. Governance holds no list of pools, because a sweep earns no vote weight ([ADR 016 § Bridge adapters](016-contract-interactions.md#bridge-adapters)).
 
 ## Sweep cost
 
-Each redemption on a payment chain adds the writes that accrue the protocol share to `pending[operator]`. Whoever calls `sweep` pays the sweep gas on the payment chain. Whoever calls `receiveSweep` pays the receive gas on the governance chain. The operator usually does both, because the sweep carries its vote weight. One sweep carries up to 32 operators, so operators with small shares share one governance-chain receive. The pool sets no floor on a sweep. The caller pays for the sweep and decides when a batch total is worth one receive.
+Each redemption on a payment chain adds the writes that accrue the protocol share to `pending[operator]`. Whoever calls `sweep` pays the sweep gas on the payment chain. Whoever calls `receiveSweep` pays the receive gas on the governance chain. Both calls are permissionless. One sweep carries up to 32 operators, so operators with small shares share one governance-chain receive. The pool sets no floor on a sweep. The caller pays for the sweep and decides when a batch total is worth one receive.
 
-A standard CCTP transfer from an L2 reaches Ethereum in about 15 to 20 minutes. Circle encodes no expiration block in a standard-transfer message (`expirationBlock` is 0), so an attested sweep stays valid until something receives it. Circle does not re-attest a finalized message, and a standard message needs no re-attestation. `CctpSweepReceiver.receiveSweep` is permissionless, so any party can receive a pending sweep at any later time. CCTP nonce tracking makes each sweep credit once. Circle can pause message receipt. That is the same trust root as USDC itself.
+A standard CCTP transfer from an L2 reaches Ethereum in about 15 to 20 minutes. Circle encodes no expiration block in a standard-transfer message (`expirationBlock` is 0), so an attested sweep stays valid until something receives it. Circle does not re-attest a finalized message, and a standard message needs no re-attestation. `CctpSweepReceiver.receiveSweep` is permissionless, so any party can receive a pending sweep at any later time. CCTP nonce tracking makes each sweep deposit once. Circle can pause message receipt. That is the same trust root as USDC itself.
 
 [ADR 026](026-tokenomics.md#adr-026-tokenomics) adds one gate. Measure it in integration testing before mainnet.
 

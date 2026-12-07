@@ -45,6 +45,7 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
     using SafeCast for uint256;
+    using Checkpoints for Checkpoints.Trace208;
 
     // -----------------------------------------------------------------
     // Roles and constants
@@ -151,6 +152,14 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
 
     /// @dev Per-operator history of `d`, keyed by the epoch it takes effect.
     mapping(address operator => Checkpoints.Trace208) internal _effectiveMbpsHistory;
+
+    /// @dev Network sum of `d` over the operators whose stored account holds a
+    ///      run, keyed by the epoch it takes effect. Every write lands at the
+    ///      next epoch, so keys only grow and a read for a past epoch never
+    ///      changes. A lapse counts only once someone settles the operator
+    ///      (`poke`), so the sum is at least the sum of the participating
+    ///      operators' capacity.
+    Checkpoints.Trace208 internal _totalMbpsHistory;
 
     // -----------------------------------------------------------------
     // Storage: node registry (ADR 003 § Node Registry, ADR 019)
@@ -352,6 +361,18 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         emit Funded(operator, msg.sender, amount, a.deposit);
     }
 
+    /// @notice Settle `operator`'s charges through the current epoch. A
+    ///         lapse the settlement finds ends the run and leaves the network
+    ///         capacity sum from the next epoch (`totalDeclaredMbpsAtEpoch`).
+    ///         Permissionless: the charge is due whoever settles it, and an
+    ///         operator with no run settles nothing. Never paused.
+    function poke(address operator) external nonReentrant burnsCharges {
+        // `since == 0` is the "no run" sentinel, never a compared amount.
+        // slither-disable-next-line incorrect-equality
+        if (_accounts[operator].since == 0) return;
+        _settle(operator);
+    }
+
     /// @notice Settle the caller's charges, then send `amount` of its deposit
     ///         to `to`. `type(uint256).max` withdraws all of it, and reverts
     ///         `ZeroAmount` when the settled deposit is 0. The current
@@ -396,10 +417,13 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         Account memory a = _settle(msg.sender);
         uint256 old = a.mbps;
+        uint256 oldD = _effectiveMbps(a.mbps, a.floor);
         a.mbps = uint32(mbps);
         if (a.since != 0) {
             if (minDeclaredMbps < a.floor) a.floor = uint32(minDeclaredMbps);
-            _recordEffective(msg.sender, _epoch() + 1, _effectiveMbps(a.mbps, a.floor));
+            uint256 newD = _effectiveMbps(a.mbps, a.floor);
+            _recordEffective(msg.sender, _epoch() + 1, newD);
+            _moveTotal(oldD, newD);
         }
         _accounts[msg.sender] = a;
         emit MbpsDeclared(msg.sender, old, mbps);
@@ -765,6 +789,11 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         return DeclaredMbpsHistoryLib.atEpoch(_effectiveMbpsHistory, operator, epoch);
     }
 
+    /// @inheritdoc IOperatorRegistry
+    function totalDeclaredMbpsAtEpoch(uint64 epoch) external view override returns (uint256) {
+        return _totalMbpsHistory.upperLookupRecent(uint256(epoch).toUint48());
+    }
+
     /// @notice The operator's deposit after the charges due through the
     ///         current epoch.
     function projectedDeposit(address operator) external view returns (uint256) {
@@ -966,6 +995,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a = _accounts[operator];
         (uint256 charge, uint64 end, uint64 lapse) = _due(a, cur, _indexView());
         if (lapse != 0) {
+            _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
             a.since = 0;
             a.floor = 0;
             emit Lapsed(operator, lapse);
@@ -992,6 +1022,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.since = uint32(since);
         a.floor = uint32(floor);
         _recordEffective(operator, since, d);
+        _moveTotal(0, d);
         emit Joined(operator, since, floor);
         return true;
     }
@@ -1000,11 +1031,20 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     function _leave(address operator) internal {
         Account memory a = _settle(operator);
         if (a.since != 0) {
+            _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
             a.since = 0;
             a.floor = 0;
             _accounts[operator] = a;
             emit Left(operator, _epoch());
         }
+    }
+
+    /// @dev Replace `from_` with `to_` in the network capacity sum from the
+    ///      next epoch.
+    function _moveTotal(uint256 from_, uint256 to_) internal {
+        uint256 next = _totalMbpsHistory.latest() + to_ - from_;
+        // slither-disable-next-line unused-return
+        _totalMbpsHistory.push(uint256(_epoch() + 1).toUint48(), next.toUint208());
     }
 
     function _recordEffective(address operator, uint64 fromEpoch, uint256 d) internal {

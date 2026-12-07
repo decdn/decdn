@@ -8,7 +8,6 @@ import { PaymentPoolBase } from "../src/PaymentPoolBase.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { MintableUSDC } from "./mocks/MintableUSDC.sol";
-import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 import { CctpMessage, MockMessageTransmitterV2, MockTokenMessengerV2 } from "./mocks/MockCctp.sol";
 
 /// @dev Both CCTP sides live in one EVM: a source messenger on domain 3 (the
@@ -16,14 +15,12 @@ import { CctpMessage, MockMessageTransmitterV2, MockTokenMessengerV2 } from "./m
 contract CctpSweepReceiverTest is Test {
     uint32 internal constant SRC = 3;
     uint32 internal constant DST = 0;
-    uint64 internal constant EPOCH = 7 days;
 
     MintableUSDC internal srcUsdc;
     MintableUSDC internal dstUsdc;
     MockTokenMessengerV2 internal srcMessenger;
     MockTokenMessengerV2 internal dstMessenger;
     MockMessageTransmitterV2 internal transmitter;
-    MockOperatorRegistry internal opReg;
     FeeRouter internal router;
     CctpSweepReceiver internal receiver;
 
@@ -36,7 +33,6 @@ contract CctpSweepReceiverTest is Test {
     event SweepReceived(uint32 indexed sourceDomain, address indexed pool, address indexed operator, uint256 amount);
 
     function setUp() public {
-        vm.warp(EPOCH + 1);
         srcUsdc = new MintableUSDC();
         dstUsdc = new MintableUSDC();
         srcMessenger = new MockTokenMessengerV2(SRC);
@@ -47,20 +43,8 @@ contract CctpSweepReceiverTest is Test {
         dstMessenger.setLocalToken(CctpMessage.toBytes32(address(srcUsdc)), dstUsdc);
         srcMessenger.setRemote(DST, address(dstMessenger));
 
-        opReg = new MockOperatorRegistry(EPOCH);
-        opReg.set(operator, true, 1000);
-        router = new FeeRouter({
-            usdc_: dstUsdc,
-            operatorRegistry_: opReg,
-            feeRecipient_: feeRecipient,
-            epochLength_: EPOCH,
-            windowEpochs_: 13,
-            deliveryFloor_: 1,
-            admin: admin
-        });
+        router = new FeeRouter(dstUsdc, feeRecipient, admin);
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
-        vm.prank(admin);
-        router.setKnownPool(address(receiver), SRC, pool, true);
     }
 
     function _share(address op, uint256 servedBytes, uint256 amount)
@@ -131,16 +115,11 @@ contract CctpSweepReceiverTest is Test {
         );
     }
 
-    function _activeOps(uint256 n) internal returns (address[] memory ops) {
+    function _ops(uint256 n) internal pure returns (address[] memory ops) {
         ops = new address[](n);
         for (uint256 i = 0; i < n; i++) {
             ops[i] = address(uint160(0x20000 + i));
-            opReg.set(ops[i], true, 1000);
         }
-    }
-
-    function _epoch() internal view returns (uint64) {
-        return uint64(block.timestamp / EPOCH);
     }
 
     function test_receiveSweep_depositsMintedUsdc() public {
@@ -151,12 +130,10 @@ contract CctpSweepReceiverTest is Test {
         assertEq(dstUsdc.balanceOf(feeRecipient), 1000e6, "fee recipient");
         assertEq(dstUsdc.balanceOf(address(router)), 0, "router keeps nothing");
         assertEq(dstUsdc.balanceOf(address(receiver)), 0, "receiver keeps nothing");
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 1234, "credit");
     }
 
-    /// A burn from a sender that governance has not listed as a pool lands
-    /// and pays the fee recipient, but earns no weight.
-    function test_receiveSweep_unknownSenderCreditsNothing() public {
+    /// A burn from any sender lands and pays the fee recipient.
+    function test_receiveSweep_anySenderPaysFeeRecipient() public {
         address forger = address(0xBAD);
         srcUsdc.mint(forger, 1000e6);
         vm.startPrank(forger);
@@ -168,9 +145,8 @@ contract CctpSweepReceiverTest is Test {
         vm.stopPrank();
 
         receiver.receiveSweep(srcMessenger.lastMessage(), hex"01");
-        assertEq(dstUsdc.balanceOf(feeRecipient), 1000e6, "fee recipient still paid");
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "no credit");
-        assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
+        assertEq(dstUsdc.balanceOf(feeRecipient), 1000e6, "fee recipient paid");
+        assertEq(dstUsdc.balanceOf(address(receiver)), 0, "receiver keeps nothing");
     }
 
     function test_receiveSweep_emitsSweepReceived() public {
@@ -180,7 +156,7 @@ contract CctpSweepReceiverTest is Test {
         receiver.receiveSweep(message, hex"01");
     }
 
-    function test_receiveSweep_creditsAmountNetOfCctpFee() public {
+    function test_receiveSweep_paysAmountNetOfCctpFee() public {
         bytes memory message = _burn(
             CctpMessage.toBytes32(address(dstMessenger)),
             CctpMessage.toBytes32(address(receiver)),
@@ -213,7 +189,7 @@ contract CctpSweepReceiverTest is Test {
         receiver.receiveSweep(message, hex"01");
     }
 
-    /// A burn of a token that mints something other than USDC credits nothing.
+    /// A burn of a token that mints something other than USDC deposits nothing.
     function test_receiveSweep_rejectsNonUsdcMint() public {
         MintableUSDC other = new MintableUSDC();
         bytes32 otherRemote = bytes32(uint256(0xE0C));
@@ -230,10 +206,10 @@ contract CctpSweepReceiverTest is Test {
         receiver.receiveSweep(new bytes(400), hex"01");
     }
 
-    /// One message credits every operator in the batch and pays the whole
-    /// sum to the fee recipient.
-    function test_receiveSweep_creditsEachOperatorInBatch() public {
-        address[] memory ops = _activeOps(3);
+    /// One message logs every operator's share and pays the whole sum to the
+    /// fee recipient in one deposit.
+    function test_receiveSweep_logsEachOperatorInBatch() public {
+        address[] memory ops = _ops(3);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](3);
         for (uint256 i = 0; i < 3; i++) {
             shares[i] = PaymentPoolBase.SweepShare({ operator: ops[i], servedBytes: 100 + i, amount: (i + 1) * 4e6 });
@@ -245,30 +221,25 @@ contract CctpSweepReceiverTest is Test {
         }
         receiver.receiveSweep(message, hex"01");
 
-        for (uint256 i = 0; i < 3; i++) {
-            assertEq(router.bytesPerEpoch(ops[i], _epoch()), 100 + i, "credit");
-        }
         assertEq(dstUsdc.balanceOf(feeRecipient), 24e6, "fee recipient");
         assertEq(dstUsdc.balanceOf(address(receiver)), 0, "receiver keeps nothing");
     }
 
     function test_receiveSweep_maxBatch() public {
         uint256 max = receiver.MAX_SWEEP_BATCH();
-        address[] memory ops = _activeOps(max);
+        address[] memory ops = _ops(max);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](max);
         for (uint256 i = 0; i < max; i++) {
             shares[i] = PaymentPoolBase.SweepShare({ operator: ops[i], servedBytes: 7, amount: 1e6 });
         }
         receiver.receiveSweep(_sweepShares(shares, max * 1e6), hex"01");
-        for (uint256 i = 0; i < max; i++) {
-            assertEq(router.bytesPerEpoch(ops[i], _epoch()), 7, "credit");
-        }
+        assertEq(dstUsdc.balanceOf(feeRecipient), max * 1e6, "fee recipient");
     }
 
     /// A bridge fee splits pro rata; the last entry takes the rounding
     /// remainder, so the deposits sum to what was minted.
     function test_receiveSweep_splitsFeeProRataRemainderToLast() public {
-        address[] memory ops = _activeOps(3);
+        address[] memory ops = _ops(3);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](3);
         shares[0] = PaymentPoolBase.SweepShare({ operator: ops[0], servedBytes: 1, amount: 300e6 });
         shares[1] = PaymentPoolBase.SweepShare({ operator: ops[1], servedBytes: 1, amount: 300e6 });
@@ -290,7 +261,7 @@ contract CctpSweepReceiverTest is Test {
     /// An entry whose pro-rata share rounds to zero is skipped; the rest of
     /// the batch still lands.
     function test_receiveSweep_skipsZeroShare() public {
-        address[] memory ops = _activeOps(2);
+        address[] memory ops = _ops(2);
         PaymentPoolBase.SweepShare[] memory shares = new PaymentPoolBase.SweepShare[](2);
         shares[0] = PaymentPoolBase.SweepShare({ operator: ops[0], servedBytes: 11, amount: 1 });
         shares[1] = PaymentPoolBase.SweepShare({ operator: ops[1], servedBytes: 22, amount: 1000e6 - 1 });
@@ -299,8 +270,7 @@ contract CctpSweepReceiverTest is Test {
         emit SweepReceived(SRC, pool, ops[1], 999e6);
         receiver.receiveSweep(_usdcBurn(1e6, abi.encode(shares)), hex"01");
 
-        assertEq(router.bytesPerEpoch(ops[0], _epoch()), 0, "zero share credits nothing");
-        assertEq(router.bytesPerEpoch(ops[1], _epoch()), 22, "credit");
+        assertEq(dstUsdc.balanceOf(feeRecipient), 999e6, "every minted unit lands");
         assertEq(dstUsdc.balanceOf(address(receiver)), 0, "receiver keeps nothing");
     }
 
@@ -359,6 +329,6 @@ contract CctpSweepReceiverTest is Test {
         vm.prank(admin);
         router.unpause();
         receiver.receiveSweep(message, hex"01");
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 9);
+        assertEq(dstUsdc.balanceOf(feeRecipient), 1e6);
     }
 }

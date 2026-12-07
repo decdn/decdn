@@ -119,9 +119,8 @@ pub struct Voucher {
     /// index above 0 can redeem against it (ADR 003 §The sealed voucher).
     pub chain_root: B256,
     /// What one chunk of delivery adds over `amount`, in token base units.
-    /// Signed so the claim arithmetic is fixed at signing time; the floor clamp
-    /// at redemption still reads the live `deliveryFloor`. Zero on a sealed
-    /// voucher, which meters no chunk.
+    /// Signed so the claim arithmetic is fixed at signing time. Zero on a
+    /// sealed voucher, which meters no chunk.
     pub chunk_price: U256,
 }
 

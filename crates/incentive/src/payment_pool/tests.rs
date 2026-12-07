@@ -495,7 +495,7 @@ fn sweep_event_signatures_match_contracts() {
     );
     assert_eq!(
         super::FeeRouter::Deposited::SIGNATURE,
-        "Deposited(address,address,uint256,uint256,uint256,uint64)"
+        "Deposited(address,uint256)"
     );
     assert_eq!(
         super::CctpSweepReceiver::SweepReceived::SIGNATURE,
@@ -519,10 +519,7 @@ fn pool_immutable_selectors_match_contract() {
         super::CctpSweepReceiver::receiveSweepCall::SIGNATURE,
         "receiveSweep(bytes,bytes)"
     );
-    assert_eq!(
-        super::FeeRouter::isKnownPoolCall::SIGNATURE,
-        "isKnownPool(address,uint32,address)"
-    );
+    assert_eq!(super::FeeRouter::depositCall::SIGNATURE, "deposit(uint256)");
 }
 
 /// Pins the ERC-20 `Transfer` signature the settlement ledger reads the

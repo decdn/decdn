@@ -52,10 +52,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///                                            when it names the TimelockController
 ///                                            this script deploys
 ///
-///         The FeeRouter epoch length is NOT an env var: it must equal
-///         `OperatorRegistry.EPOCH_LENGTH` (a compile-time `7 days` constant the
-///         FeeRouter constructor cross-checks).
-///
 ///         Optional env vars (defaults from ADR 026 / ADR 009 / 036):
 ///           - `BETA_TOKEN`                 (default `false`) — deploy `BetaToken`
 ///                                            for the closed beta instead of `Token`
@@ -77,7 +73,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 ///           - `TIMELOCK_DELAY`             (default 48h; floor MIN_TIMELOCK_DELAY)
 ///           - `MULTIADDR_UPDATE_COOLDOWN`  (default 0)
 ///           - `MAX_MULTIADDR_SIZE`         (default 1024)
-///           - `FEE_ROUTER_WINDOW_EPOCHS`   (default 13; bounded [4, 26] per ADR 036)
 contract DeployProtocol is BaseProtocolDeploy {
     // Defaults — ADR 026 / 009 values.
     uint256 internal constant DEFAULT_TIMELOCK_DELAY = 48 hours;
@@ -88,14 +83,6 @@ contract DeployProtocol is BaseProtocolDeploy {
     uint256 internal constant MIN_TIMELOCK_DELAY = 1 hours;
     uint256 internal constant DEFAULT_MULTIADDR_UPDATE_COOLDOWN = 0;
     uint256 internal constant DEFAULT_MAX_MULTIADDR_SIZE = 1024;
-    // Fixed, NOT env-tunable: must equal `OperatorRegistry.EPOCH_LENGTH` (also 7 days).
-    // The FeeRouter constructor reverts `EpochLengthMismatch` if they ever drift,
-    // so this constant + that cross-check is the single enforced source of truth.
-    uint64 internal constant FEE_ROUTER_EPOCH_LENGTH = 7 days;
-    uint64 internal constant DEFAULT_FEE_ROUTER_WINDOW_EPOCHS = 13;
-
-    // Launch weight-credit price: one fee USDC base unit per MiB (ADR 016).
-    uint256 internal constant LAUNCH_DELIVERY_FLOOR = 1;
 
     /// @notice The deploy refuses to overwrite an existing manifest unless
     ///         `FORCE_OVERWRITE_MANIFEST=true`. Prevents the case where a
@@ -105,9 +92,8 @@ contract DeployProtocol is BaseProtocolDeploy {
 
     /// @notice `INITIAL_VETTER` was unset (or zero). A deploy with no genesis
     ///         `VETTER_ROLE` holder cannot vet any publisher, so no origin is ever
-    ///         seated and no bytes are served — and served-bytes governance
-    ///         (ADR 036) cannot start to grant the role after the fact. The
-    ///         deploy refuses rather than ship that deadlock.
+    ///         seated until a sensitive governance proposal grants the role. The
+    ///         deploy refuses rather than ship a network that cannot publish.
     error MissingInitialVetter();
 
     /// @notice `tx.origin` was the forge-default sender (no `--sender` flag).
@@ -163,11 +149,10 @@ contract DeployProtocol is BaseProtocolDeploy {
         cfg.feeRecipient = vm.envAddress("FEE_RECIPIENT");
         cfg.launchK = vm.envUint("LAUNCH_K");
         // Genesis ManualVettingPolicy VETTER_ROLE holder (ADR 011). REQUIRED: a
-        // deploy with no vetter is a deadlock — no VETTER_ROLE holder means no
-        // publisher can be vetted, so no origin can be seated and nothing gets
-        // published; and served-bytes governance cannot begin until bytes are
-        // served (ADR 036), so there is no one to grant the role after the fact
-        // either. Fail fast rather than ship that chicken-and-egg.
+        // deploy with no vetter vets no publisher, so no origin is seated and
+        // nothing gets published until a sensitive governance proposal grants
+        // the role (ADR 036). Fail fast rather than ship a network that cannot
+        // publish.
         cfg.initialVetter = vm.envOr("INITIAL_VETTER", address(0));
         if (cfg.initialVetter == address(0)) revert MissingInitialVetter();
         // `--sender` on the command line becomes `tx.origin` for the script;
@@ -194,14 +179,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         // `OperatorRegistry`'s constructor rejects the zero sentinel. This forbids
         // an accidental terms-disabled deployment.
         cfg.currentTermsHash = vm.envBytes32("CURRENT_TERMS_HASH");
-
-        // Epoch length is fixed (see FEE_ROUTER_EPOCH_LENGTH) rather than a
-        // "tunable" env var that could only ever be 7 days.
-        cfg.feeRouterEpochLength = FEE_ROUTER_EPOCH_LENGTH;
-        uint256 windowEpochs = vm.envOr("FEE_ROUTER_WINDOW_EPOCHS", uint256(DEFAULT_FEE_ROUTER_WINDOW_EPOCHS));
-        if (windowEpochs > type(uint64).max) revert ParamOverflowsUint64("FEE_ROUTER_WINDOW_EPOCHS", windowEpochs);
-        cfg.feeRouterWindowEpochs = uint64(windowEpochs);
-        cfg.feeRouterDeliveryFloor = LAUNCH_DELIVERY_FLOOR;
     }
 
     // -----------------------------------------------------------------
@@ -258,9 +235,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         string memory depsJson = vm.serializeAddress(deps, "usdc", address(cfg.usdc));
 
         string memory params = "config";
-        vm.serializeUint(params, "feeRouterDeliveryFloor", cfg.feeRouterDeliveryFloor);
-        vm.serializeUint(params, "feeRouterEpochLength", cfg.feeRouterEpochLength);
-        vm.serializeUint(params, "feeRouterWindowEpochs", cfg.feeRouterWindowEpochs);
         vm.serializeBool(params, "betaToken", cfg.betaToken);
         vm.serializeUint(params, "launchK", cfg.launchK);
         string memory paramsJson = vm.serializeUint(params, "timelockDelay", cfg.timelockDelay);

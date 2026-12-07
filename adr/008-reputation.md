@@ -5,7 +5,7 @@
 
 ## Context
 
-> **Tokenomics cross-reference.** Per [ADR 026](026-tokenomics.md#adr-026-tokenomics), operator return is entirely USDC-denominated: per-byte settlement (the pool pays the operator its `operatorBps` share, 90% in the reference deployment, at redemption). Reputation is **not** an eligibility gate, a governance input, or a component of settlement or vote weight. The on-chain defenses against capacity-inflation are structural and independent of reputation: vote weight is sourced from `FeeRouter.bytesInWindow` per [ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight) (proven delivered bytes, not declared capacity), and the capacity burn charges every declared Mbps each epoch, so over-declared capacity costs TOKEN and earns nothing ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Reputation influences only a pulling node's own upstream-selection probability ([ADR 001](001-network.md#node-selection-algorithm)).
+> **Tokenomics cross-reference.** Per [ADR 026](026-tokenomics.md#adr-026-tokenomics), operator return is entirely USDC-denominated: per-byte settlement (the pool pays the operator its `operatorBps` share, 90% in the reference deployment, at redemption). Reputation is **not** an eligibility gate, a governance input, or a component of settlement or vote weight. The on-chain defenses against capacity-inflation are structural and independent of reputation: vote weight is the declared capacity an operator pays the burn for per [ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight), and the capacity burn charges every declared Mbps each epoch, so over-declared capacity costs TOKEN and earns no traffic ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Reputation influences only a pulling node's own upstream-selection probability ([ADR 001](001-network.md#node-selection-algorithm)).
 
 The network needs to rank nodes beyond participation alone. The participation burn provides Sybil resistance but does not measure service quality. Clients need to prefer fast, reliable nodes and avoid slow or unresponsive ones without on-chain proof for every quality metric.
 
@@ -109,7 +109,7 @@ flowchart TD
 - No reputation propagation, no reporter weighting, no distinct-counterparty / settled-value machinery, no clock-sync dependency, and no eclipse or coordinated-reporting attack surface — none of it exists to attack or maintain.
 - Naturally load-spreading: a peer a node has never used stays neutral (0.5) and fully selectable, so traffic keeps exploring new and cold nodes rather than herding onto established ones (the role BitTorrent gives optimistic unchoking).
 - Score clamping limits the damage from any single bad interaction; decay prevents stale scores from persisting.
-- Reputation is decoupled from settlement and governance entirely — an operator's USDC earnings and served-bytes vote weight ([ADR 036](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight)) never depend on any peer's opinion of it.
+- Reputation is decoupled from settlement and governance entirely — an operator's USDC earnings and capacity vote weight ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)) never depend on any peer's opinion of it.
 
 ### Negative
 

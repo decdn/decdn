@@ -698,7 +698,7 @@ and restart the daemon. The boot read refills the set.
 ## Deposit low or operator lapsed
 
 **Symptoms:** the node serves paid streams but peers stop storing records with
-it and its vote credit stops. `decdn node health` shows
+it and its vote weight stops. `decdn node health` shows
 `registry_active: false`.
 
 **Detect:** `decdn_operator_deposit_epochs_remaining` below
@@ -729,10 +729,13 @@ deposit
 ([ADR 042 § The burn](../adr/042-participation-and-capacity-burn.md#the-burn)).
 An operator participates in an epoch only when its deposit paid it. At the
 first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
-earns no vote credit. A lapse is sticky. The operator stays out until it acts,
+holds no vote weight. A lapse is sticky. The operator stays out until it acts,
 also when the rate later falls. Lapsed epochs are not charged, and the rest of
 the deposit stays withdrawable. Payment is not gated: clients that reach the
-node still pay it.
+node still pay it. A lapsed operator leaves the network capacity total only
+after someone settles it. Any caller can run
+`cast send $OPERATOR_REGISTRY "poke(address)" <operator>` to do that. Until
+then the operator stays in the total, which only raises quorum.
 
 **Remediate:**
 
@@ -1004,17 +1007,9 @@ ignores a row from another deployment.
 Each `redeemMany` pays the operator share on the payment chain at once. The
 pool keeps the protocol share as `pending(operator)` until a sweep sends it
 over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
-`FeeRouter`, which pays it to the fee recipient in the same call. The sweep
-carries the operator's vote weight, if governance lists the `PaymentPool`
-deployment (the contract, not a pool that `openPool` creates in it) as a known
-pool in `FeeRouter`. A sweep from any other deployment pays the fee recipient
-and earns no weight. `decdn node receive-sweeps` reports the credit of each
-received sweep and warns when the deployment is not a known pool. To check a
-deployment by hand, with `$DOMAIN` the payment chain's CCTP domain:
-
-```bash
-cast call $FEE_ROUTER "isKnownPool(address,uint32,address)(bool)" $RECEIVER $DOMAIN $POOL --rpc-url $GOVERNANCE_RPC
-```
+`FeeRouter`, which pays it to the fee recipient in the same call. A sweep
+earns no vote weight. `decdn node receive-sweeps` reports each received
+sweep's deposit.
 
 The daemon does not sweep: run it by hand, about once per epoch.
 
@@ -1093,9 +1088,9 @@ only. It does not stop serving, payment or governance.
 - Nothing is lost. A sweep that already burned waits for its attestation,
   and standard CCTP messages never expire. A share not yet swept stays in the
   pool's `pending`.
-- Governance keeps its quorum. Vote weight is the served bytes of the last
-  `windowEpochs` epochs (13 weekly epochs by default), and quorum is a
-  fraction of the same window total. An outage lowers both together.
+- Governance keeps its quorum. Vote weight is declared capacity in
+  `OperatorRegistry`, and quorum is a fraction of the network capacity total.
+  A sweep gives no weight, so an outage changes neither.
 
 **Detect:**
 
@@ -1104,44 +1099,15 @@ only. It does not stop serving, payment or governance.
 3. If Circle has paused the burn side, `decdn node sweep` reverts and the
    share stays in `pending`. Nothing needs undoing.
 
-**Keep governance working:**
-
-Each week of outage removes about 1/`windowEpochs` of the new weight. Before
-a vote that must pass, or once the outage reaches 4 to 6 weeks, operators
-that need weight deposit USDC directly into `FeeRouter` on the governance
-chain. `$USDC` is the governance chain's USDC, `$FEE_ROUTER` the `FeeRouter`,
-`$AMOUNT` the deposit in micro-USDC and `$BYTES` the served bytes it credits.
-The deposit credits only its sender, so send it from the operator address the
-weight is for:
-
-```bash
-cast send $USDC "approve(address,uint256)" $FEE_ROUTER $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
-cast send $FEE_ROUTER "deposit(uint256,uint256)" $BYTES $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
-```
-
-- Size `$BYTES` to about one normal epoch of the operator's traffic.
-- Only an operator that participates in the arrival epoch
-  (`OperatorRegistry.isParticipating`) earns the credit.
-- The credit is at most `amount × 1 MiB / deliveryFloor`, and the capacity
-  clamp applies. The whole amount goes to the fee recipient.
-- At least two participating operators must deposit. The share cap sizes each
-  operator's weight from the other operators' bytes, so one depositor alone
-  gets no weight.
-- The credit counts after its arrival epoch fully elapses.
-- Check the `credit` field of the `Deposited` log in the receipt. A deposit
-  sent from another address pays the fee recipient and credits 0.
+Governance needs no action during the outage.
 
 **Recover:**
 
 1. When attestations complete again, list the backlog with
    `decdn node receive-sweeps --dry-run`.
-2. Receive the backlog about one epoch's worth per epoch, with
-   `decdn node receive-sweeps --pool <caip10> --tx <sweep tx hash>` for the
-   sweeps of that epoch. Bytes count in the epoch they arrive, and the
-   capacity clamp limits each operator's credit per epoch. A backlog of
-   several weeks received in one epoch loses most of its weight credit; the
-   USDC still arrives. Messages never expire, so a later receive costs
-   nothing.
+2. Receive the backlog with
+   `decdn node receive-sweeps --pool <caip10> --tx <sweep tx hash>`. Messages
+   never expire, so a later receive costs nothing.
 3. Resume normal batched sweeps (`decdn node sweep`, with `--with` for the
    operators that share the receive).
 

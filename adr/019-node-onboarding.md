@@ -78,7 +78,7 @@ An origin runs Step 2.3 only. Registration needs no deposit ([ADR 042 § Origins
 
 Call `OperatorRegistry.declareMbps(declaredMbps)` (`decdn node declare --mbps N`). The call reverts above 1,000,000 Mbps. The operator pays for `d = max(declaredMbps, floor)`, and the floor is fixed when the operator joins ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)). During a run, a new declaration takes effect from the next epoch ([ADR 042 § Next-epoch rules](042-participation-and-capacity-burn.md#next-epoch-rules)). The CLI skips the transaction when the capacity is already declared.
 
-Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It caps the operator's vote credit per epoch at `d × epochLength × 125 000` bytes ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)). A higher declaration costs more burn and buys only a higher vote cap.
+Declared capacity is self-attested. No contract checks it against delivery. It buys no traffic: requesters choose holders by their own measurements. It sets the operator's vote weight, capped by the share cap ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)). A higher declaration costs more burn and buys only more vote weight.
 
 **Gas:** one small governance-chain transaction.
 
@@ -181,7 +181,7 @@ The node reads all chain state by `eth_call`. It reads no event log. After boot,
 
 #### Step 3.3 — Configure local rate
 
-Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This rate is advertised verbatim in every `StreamResponse`; the node never raises it to the delivery floor. The floor is a redemption-time credit clamp, not a quote gate ([ADR 003 § Rate-floor enforcement](003-payments.md#rate-floor-enforcement)): a rate below the floor still sells and settles, and only its vote-weight byte credit is clamped. An operator that wants full vote-weight credit sets `rate_per_mb` at or above the current `deliveryFloor`, but this is a revenue choice, not a protocol requirement. Discovery opens are the canonical rate-discovery channel; a rate change reaches each requester in the next signed answer ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
+Set the node's `rate_per_mb`, satisfying `rate_per_mb ≤ MAX_RATE_PER_MB`. This rate is advertised verbatim in every `StreamResponse`; the rate is a revenue choice, and it has no effect on vote weight. Discovery opens are the canonical rate-discovery channel; a rate change reaches each requester in the next signed answer ([ADR 005 § Rate self-enforcement](005-protocol.md#rate-self-enforcement)).
 
 ### Phase 4 — Accepting Paid Delivery
 
@@ -193,12 +193,11 @@ After Phase 3, the node can accept connections immediately, even before its run 
 | # | Check | How to verify |
 |---|-------|---------------|
 | 1 | Node participates in the current epoch | `OperatorRegistry.isActiveNode(nodeId)` returns `true` |
-| 2 | Rate floor loaded | Node has `deliveryFloor` in memory |
-| 3 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
-| 4 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
-| 5 | Reachability known | The bring-up reachability log line reports the public address as registered, or reports the node as behind NAT. `decdn_node_public_address` carries the same result. |
+| 2 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
+| 3 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
+| 4 | Reachability known | The bring-up reachability log line reports the public address as registered, or reports the node as behind NAT. `decdn_node_public_address` carries the same result. |
 
-A node satisfying all five criteria is ready to:
+A node satisfying all four criteria is ready to:
 
 - Answer discovery opens and accept paid `StreamRequest` messages on `cdn/client/v1`
 - Earn USDC via voucher-based payment pools opened by clients and other nodes
@@ -216,11 +215,9 @@ the software grants itself.
 
 Two external mechanisms do the actual work, and both are already in place.
 
-**No governance weight.** `FeeRouter` credits served bytes only while the
-operator participates, and caps them per epoch by the capacity the operator
-pays for ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
-An operator that never registered never participates, so every delivered byte
-credits zero weight.
+**No governance weight.** Vote weight is the capacity an operator pays the
+burn for, counted only while the operator participates ([ADR 042 § What participation gates](042-participation-and-capacity-burn.md#what-participation-gates)).
+An operator that never registered never participates, so it holds zero weight.
 
 **No counterparty.** A client selects an upstream from the on-chain registry.
 It recovers each signed answer to the operator address that the registry binds
@@ -268,7 +265,7 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 A node that deregistered must re-onboard. The flow is identical to initial onboarding with three differences:
 
-1. **Tenure restarts.** The new run starts in the epoch after the re-registration, and `participatingSince` moves to it. The `age_ramp` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)) restarts with it. The join takes the live `minDeclaredMbps` as the new floor ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
+1. **Tenure restarts.** The new run starts in the epoch after the re-registration, and `participatingSince` moves to it. The `age_ramp` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)) restarts with it. The join takes the live `minDeclaredMbps` as the new floor ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
 
 2. **`registrationNonce` is incremented.** On deregistration, `registrationNonce[nodeId]` is incremented. The operator must sign a fresh `ed25519Signature` with the new nonce before calling `registerNode` again.
 
@@ -311,7 +308,7 @@ Mechanism-specific guidance — particular hash-match databases, reporting endpo
 
 - Operators have a single, ordered reference for joining the PoC testnet.
 - A node participates from the epoch after its deposit covers one epoch, so every peer sees the same participating set for a whole epoch.
-- All startup prerequisites (rate floor, notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
+- All startup prerequisites (notice lists, registry) are explicitly ordered, eliminating a silent-failure class.
 - The acceptance criteria table (Phase 4) provides a machine-checkable health signal for readiness probes and operational monitoring.
 - Re-onboarding after deregistration is explicitly covered, preventing nonce confusion.
 - Onboarding records an explicit operator-duty floor, foreclosing the unaware-operator posture without adding any on-chain content gate.

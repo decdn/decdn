@@ -12,7 +12,6 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 import { MintableUSDC } from "./mocks/MintableUSDC.sol";
-import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 import { CctpMessage, MockMessageTransmitterV2, MockTokenMessengerV2 } from "./mocks/MockCctp.sol";
 
 /// @notice The payment-chain side of the split: the operator share paid at
@@ -37,7 +36,6 @@ contract PaymentPoolSweepTest is Test {
     MockTokenMessengerV2 internal srcMessenger;
     MockTokenMessengerV2 internal dstMessenger;
     MockMessageTransmitterV2 internal transmitter;
-    MockOperatorRegistry internal opReg;
     FeeRouter internal router;
     CctpSweepReceiver internal receiver;
     PaymentPool internal pool;
@@ -69,20 +67,9 @@ contract PaymentPoolSweepTest is Test {
         dstMessenger.setLocalToken(CctpMessage.toBytes32(address(srcUsdc)), dstUsdc);
         srcMessenger.setRemote(DST, address(dstMessenger));
 
-        opReg = new MockOperatorRegistry(EPOCH);
-        opReg.set(operator, true, 1000);
-        router = new FeeRouter({
-            usdc_: dstUsdc,
-            operatorRegistry_: opReg,
-            feeRecipient_: feeRecipient,
-            epochLength_: EPOCH,
-            windowEpochs_: 13,
-            deliveryFloor_: 1,
-            admin: address(this)
-        });
+        router = new FeeRouter(dstUsdc, feeRecipient, address(this));
         receiver = new CctpSweepReceiver(dstUsdc, transmitter, address(dstMessenger), IFeeRouter(address(router)));
         pool = _deploy(srcMessenger, address(receiver), OPERATOR_BPS, pauser);
-        router.setKnownPool(address(receiver), SRC, address(pool), true);
 
         srcUsdc.mint(owner, 100_000e6);
         vm.prank(owner);
@@ -183,7 +170,6 @@ contract PaymentPoolSweepTest is Test {
         ops = new address[](n);
         for (uint256 i = 0; i < n; i++) {
             ops[i] = address(uint160(0x10000 + i));
-            opReg.set(ops[i], true, 1000);
             _redeem(poolId, ops[i], amount, servedBytes);
         }
     }
@@ -405,11 +391,10 @@ contract PaymentPoolSweepTest is Test {
     }
 
     /// The sweep lands end to end: CCTP mints to the receiver, which deposits
-    /// into FeeRouter and credits each operator.
+    /// into FeeRouter and pays the fee recipient.
     function test_sweep_landsInFeeRouter() public {
         bytes32 id = _open();
         address other = address(0xCAFE);
-        opReg.set(other, true, 1000);
         _redeem(id, operator, 100e6, 5_000_000);
         _redeem(id, other, 50e6, 2_000_000);
         address[] memory ops = new address[](2);
@@ -418,12 +403,9 @@ contract PaymentPoolSweepTest is Test {
         pool.sweep(ops);
         receiver.receiveSweep(srcMessenger.lastMessage(), hex"01");
 
-        uint64 epoch = uint64(block.timestamp / EPOCH);
         assertEq(dstUsdc.balanceOf(feeRecipient), 60e6, "fee recipient takes the protocol share");
         assertEq(dstUsdc.balanceOf(operator), 0, "operator paid only on the payment chain");
         assertEq(dstUsdc.balanceOf(address(router)), 0, "router holds nothing");
-        assertEq(router.bytesPerEpoch(operator, epoch), 5_000_000, "operator credit");
-        assertEq(router.bytesPerEpoch(other, epoch), 2_000_000, "other credit");
     }
 
     /// Gas of a full batch on both chains, logged per operator. The receive
@@ -466,7 +448,6 @@ contract PaymentPoolSweepTest is Test {
         vm.cool(address(transmitter));
         vm.cool(address(router));
         vm.cool(address(receiver));
-        vm.cool(address(opReg));
     }
 
     function _sweepGas(address[] memory ops) internal returns (uint256) {

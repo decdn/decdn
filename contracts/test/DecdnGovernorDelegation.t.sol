@@ -8,10 +8,8 @@ import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
-import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
-import { MockFeeRouter } from "./mocks/MockFeeRouter.sol";
 import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// @notice Minimal EIP-1271 smart-contract wallet: approves a signature iff it
@@ -33,26 +31,24 @@ contract MockERC1271Wallet is IERC1271 {
 /// @title DecdnGovernor vote-delegation tests
 /// @notice Exercises the EIP-712 delegation registry (ADR 009 / ADR 026,
 ///         Governor Bravo pattern): a delegatee casts an operator's vote while
-///         the served-bytes weight, deposit, and NodeId binding stay on the
+///         the capacity weight, deposit, and NodeId binding stay on the
 ///         operator. Covers direct + signed delegation, revocation, expiry,
 ///         nonce replay, the `NotDelegatee` guard, double-vote prevention
 ///         (operator-keyed `hasVoted`), the per-operator cap, batch casting,
 ///         EIP-1271 contract signers, and a full delegated pass to `Succeeded`.
-/// @dev    Uses mock `FeeRouter` + `OperatorRegistry` (as `DecdnGovernor.t.sol`
-///         does) so vote weight is injected directly; delegation mechanics are
+/// @dev    Uses a mock `OperatorRegistry` (as `DecdnGovernor.t.sol` does) so vote weight is injected directly; delegation mechanics are
 ///         independent of the weight source.
 contract DecdnGovernorDelegationTest is Test {
-    MockFeeRouter internal feeRouter;
     MockOperatorRegistry internal registry;
     TimelockController internal timelock;
     DecdnGovernor internal gov;
 
     uint64 internal constant EPOCH = 7 days;
-    uint64 internal constant WINDOW = 13;
 
-    // A base time with many elapsed epochs so the trailing window is populated.
+    // A base time with many elapsed epochs.
     uint256 internal constant T = 200 * uint256(EPOCH);
-    uint256 internal constant PER_TOTAL = 1_000_000;
+    // Network total capacity in Mbps.
+    uint256 internal constant PER_TOTAL = 1000;
 
     // Operators with known private keys so we can sign EIP-712 delegations.
     address internal proposer;
@@ -73,7 +69,6 @@ contract DecdnGovernorDelegationTest is Test {
     uint256 internal _propCounter;
 
     function setUp() public {
-        feeRouter = new MockFeeRouter(WINDOW, EPOCH);
         registry = new MockOperatorRegistry(EPOCH);
 
         address[] memory empty = new address[](0);
@@ -81,7 +76,7 @@ contract DecdnGovernorDelegationTest is Test {
         exec[0] = address(0);
         timelock = new TimelockController(2 days, empty, exec, address(this));
 
-        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
+        gov = new DecdnGovernor(IOperatorRegistry(address(registry)), timelock);
         // Production wiring: proposals open once the Governor proposes on the timelock.
         timelock.grantRole(timelock.PROPOSER_ROLE(), address(gov));
 
@@ -91,37 +86,31 @@ contract DecdnGovernorDelegationTest is Test {
 
         vm.warp(T);
 
-        // Each operator gets 10% raw byte share (at the 10% launch cap) at
+        // Each operator declares 10% of the network (at the 10% launch cap) at
         // full age ramp, so all three carry identical, non-zero vote weight.
-        _seedOperator(proposer, 100_000);
-        _seedOperator(opA, 100_000);
-        _seedOperator(opB, 100_000);
+        _seedOperator(proposer, 100);
+        _seedOperator(opA, 100);
+        _seedOperator(opB, 100);
     }
 
     // -----------------------------------------------------------------
     // Seeding + proposal helpers
     // -----------------------------------------------------------------
 
-    /// @dev Seed `op` with `perOp` bytes/epoch across a band that covers every
-    ///      trailing window read during propose (`clock()-1`) and voting
-    ///      (`proposalSnapshot`). Total bytes/epoch is set once per epoch.
+    /// @dev Register `op` as participating in every epoch with `perOp` Mbps
+    ///      declared, on a run from epoch 1 (past the 6-month ramp). The network
+    ///      total is fixed at `PER_TOTAL` Mbps.
     function _seedOperator(address op, uint256 perOp) internal {
-        registry.setParticipatingSince(op, 1); // a run from epoch 1: past the 6-month ramp
-        for (uint64 e = 180; e <= 205; e++) {
-            feeRouter.setBytes(op, e, perOp);
-            feeRouter.setTotalBytes(e, PER_TOTAL);
-            // Ample declared capacity so the ADR 036 per-epoch cap does not
-            // bind for these fixtures; cap-binding is covered explicitly in
-            // DecdnGovernor.t.sol's declared-capacity tests.
-            registry.setDeclaredMbpsAtEpoch(op, e, 1000);
-        }
+        registry.setParticipatingSince(op, 1);
+        registry.set(op, true, perOp);
+        registry.setTotalMbps(PER_TOTAL);
     }
 
     /// @dev Propose an ordinary no-op action and warp into the active voting
     ///      window.
     function _activeProposal() internal returns (uint256 proposalId, uint256 snapshot) {
         address[] memory targets = new address[](1);
-        targets[0] = address(feeRouter);
+        targets[0] = address(registry);
         uint256[] memory values = new uint256[](1);
         bytes[] memory calldatas = new bytes[](1);
         calldatas[0] = "";

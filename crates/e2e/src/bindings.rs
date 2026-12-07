@@ -64,8 +64,8 @@ alloy::sol! {
         // The cumulative rate index `I(epoch)`; an epoch not yet appended is
         // projected at the live rate.
         function cumulativeRate(uint64 epoch) external view returns (uint256);
-        // The capacity the operator pays for in `epoch`, which also clamps
-        // its `FeeRouter` credit for that epoch.
+        // The capacity the operator pays for in `epoch`, which is its vote
+        // weight base for that epoch.
         function declaredMbpsAtEpoch(address operator, uint64 epoch) external view returns (uint256);
         /// `scaleK` named an epoch other than the current one.
         error WrongEpoch(uint64 named, uint64 current);
@@ -135,33 +135,18 @@ alloy::sol! {
         error AddressMigrated(address operator);
     }
 
-    /// `FeeRouter`: the governance-canonical served-bytes counter (ADR 036),
-    /// the direct deposit that pays the fee recipient and credits the
-    /// caller's vote weight, and the governed setters the fixture and the
-    /// governance journeys send.
+    /// `FeeRouter`: the direct deposit that pays the fee recipient, and the
+    /// governed setter the fixture and the governance journeys send.
     #[sol(rpc)]
     contract FeeRouter {
-        function bytesPerEpoch(address operator, uint64 epoch) external view returns (uint256);
         function feeRecipient() external view returns (address);
-        function deliveryFloor() external view returns (uint256);
-        function deposit(uint256 servedBytes, uint256 amount) external;
-        function isKnownPool(address adapter, uint32 sourceDomain, address pool) external view returns (bool);
-        function setKnownPool(address adapter, uint32 sourceDomain, address pool, bool known) external;
+        function deposit(uint256 amount) external;
         function setFeeRecipient(address newAddr) external;
-        function setDeliveryFloor(uint256 newFloor) external;
-        /// One deposit landed: `amount` went to the fee recipient and
-        /// `credit` bytes were added to `bytesPerEpoch[operator][epoch]`.
-        event Deposited(
-            address indexed depositor,
-            address indexed operator,
-            uint256 amount,
-            uint256 servedBytes,
-            uint256 credit,
-            uint64 indexed epoch
-        );
+        /// One deposit landed: `amount` went to the fee recipient.
+        event Deposited(address indexed depositor, uint256 amount);
     }
 
-    /// `DecdnGovernor`: the served-bytes-weighted Governor that proposes
+    /// `DecdnGovernor`: the capacity-weighted Governor that proposes
     /// through the Timelock (ADR 036, ADR 009 § Sensitive proposals).
     #[sol(rpc)]
     contract DecdnGovernor {
@@ -201,6 +186,9 @@ alloy::sol! {
         function votingDelay() external view returns (uint256);
         function votingPeriod() external view returns (uint256);
         function SENSITIVE_DELAY() external view returns (uint256);
+        function voteCapBps() external view returns (uint256);
+        function ageRampMonths() external view returns (uint256);
+        function setVoteCapBps(uint256 newValue) external;
     }
 
     /// The OpenZeppelin `TimelockController` every proposal executes through.

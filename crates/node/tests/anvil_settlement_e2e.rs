@@ -124,7 +124,7 @@ const DEPLOYER_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 // it would desync alloy's cached nonce ("nonce too low").
 const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
-const RATE_PER_MB: u64 = 10; // µUSDC per MiB (within deliveryFloor/ceiling)
+const RATE_PER_MB: u64 = 10; // µUSDC per MiB
 const MIB: usize = 1024 * 1024;
 
 // The redeem threshold sits below the seller stream's ~15 µUSDC claim so the

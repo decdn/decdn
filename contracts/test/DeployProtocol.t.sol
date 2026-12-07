@@ -98,9 +98,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             multiaddrUpdateCooldown: 0,
             maxMultiaddrSize: 1024,
             currentTermsHash: keccak256("decdn operator terms v1"),
-            feeRouterEpochLength: 7 days,
-            feeRouterWindowEpochs: 13,
-            feeRouterDeliveryFloor: 1,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
         });
@@ -239,10 +236,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     function test_crossContractWiring_peerBindings() public view {
         assertEq(address(d.sweepReceiver.feeRouter()), address(d.router), "sweepReceiver deposits into router");
         assertEq(address(d.sweepReceiver.usdc()), address(cfg.usdc), "sweepReceiver usdc binding");
-        assertEq(address(d.router.operatorRegistry()), address(d.operatorRegistry), "router operatorRegistry binding");
         assertEq(address(d.operatorRegistry.token()), address(d.token), "operatorRegistry token binding");
         assertEq(address(d.governor.operatorRegistry()), address(d.operatorRegistry), "governor operatorRegistry");
-        assertEq(address(d.governor.feeRouter()), address(d.router), "governor feeRouter");
         assertEq(address(d.originAssignment.operatorRegistry()), address(d.operatorRegistry), "origin registry");
         assertEq(
             address(d.sweepReceiver.messageTransmitter()),
@@ -296,11 +291,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(d.operatorRegistry.currentRate(), 1e18, "1 TOKEN per Mbps per epoch");
         assertEq(d.operatorRegistry.currentTermsHash(), cfg.currentTermsHash, "terms hash");
         assertEq(d.operatorRegistry.maxMultiaddrSize(), cfg.maxMultiaddrSize, "max multiaddr size");
-    }
-
-    function test_feeRouter_launchState() public view {
-        assertEq(d.router.deliveryFloor(), cfg.feeRouterDeliveryFloor, "delivery floor at launch");
-        assertEq(d.router.windowEpochs(), cfg.feeRouterWindowEpochs, "window at launch");
     }
 
     /// @notice The deploy wires the recipient the config names.
@@ -406,9 +396,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         _assertNoBackDoors(cfg2, d2);
     }
 
-    // The payment path: `CctpSweepReceiver → FeeRouter → OperatorRegistry →
-    // TOKEN`, the fee recipient, and the Governor's two vote-weight sources.
-    // Each binding is immutable but the recipient, so a mis-wire cannot be
+    // The payment path: `CctpSweepReceiver → FeeRouter → fee recipient`, the
+    // registry's TOKEN, and the Governor's vote-weight source. Each binding is immutable but the recipient, so a mis-wire cannot be
     // fixed after the deploy; `_assertNoBackDoors` re-reads every one. Each
     // test below breaks exactly one pointer (with `vm.mockCall`, the only way
     // to move an immutable) and expects that pointer's `BindingNotWired`.
@@ -429,13 +418,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             abi.encode(address(0xBAD))
         );
         _expectBindingNotWired(address(d.sweepReceiver), address(d.router), address(0xBAD));
-    }
-
-    function test_assertNoBackDoors_revertsWhenRouterCreditsAnotherRegistry() public {
-        vm.mockCall(
-            address(d.router), abi.encodeWithSelector(d.router.operatorRegistry.selector), abi.encode(address(0xBAD))
-        );
-        _expectBindingNotWired(address(d.router), address(d.operatorRegistry), address(0xBAD));
     }
 
     function test_assertNoBackDoors_revertsWhenRouterPaysAnotherRecipient() public {
@@ -466,25 +448,19 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         _expectBindingNotWired(address(d.governor), address(d.operatorRegistry), address(0xBAD));
     }
 
-    function test_assertNoBackDoors_revertsWhenGovernorReadsAnotherRouter() public {
-        vm.mockCall(
-            address(d.governor), abi.encodeWithSelector(d.governor.feeRouter.selector), abi.encode(address(0xBAD))
-        );
-        _expectBindingNotWired(address(d.governor), address(d.router), address(0xBAD));
-    }
-
     /// @notice A real, independently deployed Governor bound to another
-    ///         router: the same check without a mock.
+    ///         registry: the same check without a mock.
     function test_assertNoBackDoors_revertsOnForeignGovernor() public {
         Deployment memory other = _runFullDeploy(_testConfig());
-        DecdnGovernor foreign = new DecdnGovernor(
-            IFeeRouter(address(other.router)), IOperatorRegistry(address(d.operatorRegistry)), d.timelock
-        );
+        DecdnGovernor foreign = new DecdnGovernor(IOperatorRegistry(address(other.operatorRegistry)), d.timelock);
         Deployment memory d2 = d;
         d2.governor = foreign;
         vm.expectRevert(
             abi.encodeWithSelector(
-                BaseProtocolDeploy.BindingNotWired.selector, address(foreign), address(d.router), address(other.router)
+                BaseProtocolDeploy.BindingNotWired.selector,
+                address(foreign),
+                address(d.operatorRegistry),
+                address(other.operatorRegistry)
             )
         );
         this.externalAssertNoBackDoors(cfg, d2);

@@ -1,6 +1,6 @@
 # deCDN Contracts
 
-The on-chain surface of deCDN: the operator registry and its per-epoch capacity burn, per-megabyte USDC settlement, served-bytes-weighted governance, and the content blacklist. Built with [Foundry](https://book.getfoundry.sh). Dual-currency by design: **USDC** for payments, **TOKEN** for participation, burned from each operator's deposit every epoch ([ADR 042](../adr/042-participation-and-capacity-burn.md)). Vote weight comes from served bytes, not from TOKEN balances ([ADR 036](../adr/036-served-bytes-voting-weight.md)).
+The on-chain surface of deCDN: the operator registry and its per-epoch capacity burn, per-megabyte USDC settlement, capacity-weighted governance, and the content blacklist. Built with [Foundry](https://book.getfoundry.sh). Dual-currency by design: **USDC** for payments, **TOKEN** for participation, burned from each operator's deposit every epoch ([ADR 042](../adr/042-participation-and-capacity-burn.md)). Vote weight comes from the capacity an operator pays the burn for, not from TOKEN balances ([ADR 036](../adr/036-capacity-voting-weight.md)).
 
 This is a standalone Foundry project at the repo root, **excluded from the Cargo workspace**. The ADRs in [`../adr/`](../adr/) are the source of truth for every protocol and economic claim; [ADR 016](../adr/016-contract-interactions.md) is the contract-interaction overview and inventory.
 
@@ -12,22 +12,22 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 |----------|---------|-----|
 | `Token` | ERC20 with permit and burn; 1B minted once at genesis, supply only falls | [026](../adr/026-tokenomics.md) |
 | `BetaToken` | The closed beta's TOKEN: moves only from the distributor to listed operators, between them and `OperatorRegistry`, and into burns | [042](../adr/042-participation-and-capacity-burn.md) |
-| `OperatorRegistry` | NodeId registry and operator TOKEN deposits; burns `max(declaredMbps, floor) × k × totalSupply` per participating operator each epoch, and supplies participation and the per-epoch capacity `FeeRouter` and `DecdnGovernor` read | [042](../adr/042-participation-and-capacity-burn.md), [036](../adr/036-served-bytes-voting-weight.md) |
-| `FeeRouter` | `depositSweep` of each sweep: pays the whole fee to the fee recipient and credits weight only from a known pool; `deposit` credits only its caller; the canonical served-bytes accountant for vote weight | [026](../adr/026-tokenomics.md), [036](../adr/036-served-bytes-voting-weight.md) |
-| `CctpSweepReceiver` | Stateless CCTP V2 bridge adapter: receives a sweep and deposits each operator's share into `FeeRouter` | [016](../adr/016-contract-interactions.md#bridge-adapters) |
+| `OperatorRegistry` | NodeId registry and operator TOKEN deposits; burns `max(declaredMbps, floor) × k × totalSupply` per participating operator each epoch, and supplies participation, the per-epoch capacity and the network capacity total that `DecdnGovernor` reads; `poke` settles a lapse | [042](../adr/042-participation-and-capacity-burn.md), [036](../adr/036-capacity-voting-weight.md) |
+| `FeeRouter` | Fee-recipient router: `deposit` pays the whole amount to the fee recipient; `setFeeRecipient` (a sensitive proposal) and pause | [026](../adr/026-tokenomics.md), [016](../adr/016-contract-interactions.md#contract-feerouter) |
+| `CctpSweepReceiver` | Stateless CCTP V2 bridge adapter: receives a sweep, makes one `FeeRouter` deposit, and logs each operator's part with `SweepReceived` | [016](../adr/016-contract-interactions.md#bridge-adapters) |
 | `PaymentPool` | Payment-chain USDC pool with off-chain vouchers and on-chain redemption; pays `operatorBps` at redemption and sweeps the rest over CCTP, up to 32 operators per transfer. Built on the bridge-neutral `PaymentPoolBase` | [003](../adr/003-payments.md) |
 | `OriginAssignment` | Namespace origin sets: a vetted publisher seats and unseats registered nodes as origins for its namespaces | [011](../adr/011-content-takedown.md) |
 | `ManualVettingPolicy` | Genesis vetting policy: a `VETTER_ROLE` holder approves which publishers may seat origins | [011](../adr/011-content-takedown.md#vetting-policies) |
 | `OpenVettingPolicy` | Vetting policy that vets every publisher; for local and test deployments only | [011](../adr/011-content-takedown.md#vetting-policies) |
 | `ContentBlacklist` | Regional notice lists of one-way deny tags, each written only by the body governance registers for that region, plus an append-only mutation ledger nodes follow | [011](../adr/011-content-takedown.md) |
 | `PublisherRegistry` | Permissionless namespace creation and two-step namespace ownership transfer | [002](../adr/002-content-addressing.md) |
-| `DecdnGovernor` | Served-bytes-weighted on-chain governor with a Timelock executor; sensitive proposals need two thirds of votes cast, a 20% quorum and a 7-day delay | [036](../adr/036-served-bytes-voting-weight.md), [009](../adr/009-governance.md) |
+| `DecdnGovernor` | Capacity-weighted on-chain governor with a Timelock executor; sensitive proposals need two thirds of votes cast, a 20% quorum and a 7-day delay | [036](../adr/036-capacity-voting-weight.md), [009](../adr/009-governance.md) |
 | `Ed25519Verifier` | RFC 8032 PureEdDSA verifier (crypto-lib EIP-6565) with strict canonicalization guards | — |
 
 Library:
 
 - `DeclaredMbpsHistoryLib` — per-operator paid-capacity history for
-  `OperatorRegistry`, keyed by epoch and read back for the ADR 036 vote-weight cap.
+  `OperatorRegistry`, keyed by epoch and read back as the ADR 036 vote weight.
 
 ## Layout
 

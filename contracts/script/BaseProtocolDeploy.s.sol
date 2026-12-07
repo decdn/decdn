@@ -135,7 +135,7 @@ abstract contract BaseProtocolDeploy is Script {
         // Governance / Timelock
         uint256 timelockDelay;
         // ADR 009 § Bootstrap-multisig phase. `address(0)` (the default) seats
-        // `DecdnGovernor` as the Timelock's proposer, so served-bytes-weighted DAO
+        // `DecdnGovernor` as the Timelock's proposer, so capacity-weighted DAO
         // voting is live from block one. A non-zero address instead seats THIS
         // multisig as the sole proposer and leaves the Governor without the role, so
         // only the multisig can schedule while the operator set is thin. Either way
@@ -153,10 +153,6 @@ abstract contract BaseProtocolDeploy is Script {
         // (keccak256 of the shipped TERMS.md). Governance-swappable post-deploy
         // via OperatorRegistry.setCurrentTermsHash.
         bytes32 currentTermsHash;
-        // FeeRouter params (ADR 016 § Tunable Economics).
-        uint64 feeRouterEpochLength;
-        uint64 feeRouterWindowEpochs;
-        uint256 feeRouterDeliveryFloor;
         // Governance-chain CCTP V2 contracts the `CctpSweepReceiver` binds.
         IMessageTransmitterV2 cctpMessageTransmitter;
         address cctpTokenMessenger;
@@ -243,8 +239,8 @@ abstract contract BaseProtocolDeploy is Script {
     error EmergencyMultisigNotAContract(address account);
     /// @notice On Ethereum mainnet, `DeployConfig.bootstrapMultisig` is unset. The
     ///         deploy would seat `DecdnGovernor` as proposer at block one, when
-    ///         proposalThreshold and quorum are zero against an empty served-bytes
-    ///         window, so the first operator with any vote weight could pass a
+    ///         proposalThreshold and quorum are zero against an empty capacity
+    ///         sum, so the first operator with any vote weight could pass a
     ///         proposal alone. ADR 009
     ///         § Bootstrap-multisig phase requires the multisig at launch.
     error BootstrapMultisigRequired();
@@ -318,7 +314,7 @@ abstract contract BaseProtocolDeploy is Script {
             if (cfg.emergencyMultisig.code.length == 0) revert EmergencyMultisigNotAContract(cfg.emergencyMultisig);
             // Without a bootstrap multisig the Governor is the Timelock's proposer
             // at genesis, while proposalThreshold and quorum are zero against an
-            // empty served-bytes window. ADR 009 requires the bootstrap phase at
+            // empty capacity sum. ADR 009 requires the bootstrap phase at
             // launch.
             if (cfg.bootstrapMultisig == address(0)) revert BootstrapMultisigRequired();
         }
@@ -347,15 +343,7 @@ abstract contract BaseProtocolDeploy is Script {
         });
         if (cfg.betaToken) BetaToken(address(d.token)).setRegistry(address(d.operatorRegistry));
 
-        d.router = new FeeRouter({
-            usdc_: cfg.usdc,
-            operatorRegistry_: IOperatorRegistry(address(d.operatorRegistry)),
-            feeRecipient_: cfg.feeRecipient,
-            epochLength_: cfg.feeRouterEpochLength,
-            windowEpochs_: cfg.feeRouterWindowEpochs,
-            deliveryFloor_: cfg.feeRouterDeliveryFloor,
-            admin: cfg.deployer
-        });
+        d.router = new FeeRouter({ usdc_: cfg.usdc, feeRecipient_: cfg.feeRecipient, admin: cfg.deployer });
 
         // CctpSweepReceiver (ADR 016 § Bridge adapters): the CCTP V2 adapter
         // every payment-chain PaymentPool sweeps to. Stateless, no roles.
@@ -402,7 +390,7 @@ abstract contract BaseProtocolDeploy is Script {
     // in both modes — so every parameter change carries the standard 48-hour delay
     // either way — and what differs is who can propose one:
     //
-    //   - default (`bootstrapMultisig == 0`) — the Governor, so served-bytes-weighted
+    //   - default (`bootstrapMultisig == 0`) — the Governor, so capacity-weighted
     //     DAO voting is live from block one.
     //   - bootstrap — the bootstrap multisig, and the Governor gets NOTHING. It is
     //     deployed and its vote-weight sources are wired (ADR 009 § Transition: wired
@@ -410,7 +398,7 @@ abstract contract BaseProtocolDeploy is Script {
     //     can reach execution while the operator set is too thin for capacity-weighted
     //     voting to be safe.
     function _deployGovernor(DeployConfig memory cfg, Deployment memory d) internal {
-        d.governor = new DecdnGovernor(d.router, d.operatorRegistry, d.timelock);
+        d.governor = new DecdnGovernor(d.operatorRegistry, d.timelock);
 
         // Validate the bootstrap multisig BEFORE seating it. `_assertNoBackDoors`
         // cannot catch either failure below, because in both cases the address
@@ -563,16 +551,13 @@ abstract contract BaseProtocolDeploy is Script {
         address tl = address(d.timelock);
 
         // The immutable payment path: every CCTP sweep lands through the
-        // receiver into this router, which pays the named fee recipient and
-        // credits votes against this registry. Each pointer is immutable
-        // except the recipient, which only a sensitive proposal moves. Every
-        // payment chain's `PaymentPool.sweepRecipient` names the receiver
-        // (`DeployPaymentPool` checks it).
+        // receiver into this router, which pays the named fee recipient. Each
+        // pointer is immutable except the recipient, which only a sensitive
+        // proposal moves. Every payment chain's `PaymentPool.sweepRecipient`
+        // names the receiver (`DeployPaymentPool` checks it).
         _requireBinding(address(d.sweepReceiver), address(d.router), address(d.sweepReceiver.feeRouter()));
-        _requireBinding(address(d.router), address(d.operatorRegistry), address(d.router.operatorRegistry()));
         _requireBinding(address(d.router), cfg.feeRecipient, d.router.feeRecipient());
         _requireBinding(address(d.governor), address(d.operatorRegistry), address(d.governor.operatorRegistry()));
-        _requireBinding(address(d.governor), address(d.router), address(d.governor.feeRouter()));
         _requireBinding(address(d.operatorRegistry), address(d.token), address(d.operatorRegistry.token()));
         if (cfg.betaToken) {
             _requireBinding(address(d.token), address(d.operatorRegistry), BetaToken(address(d.token)).registry());
