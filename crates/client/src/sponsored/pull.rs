@@ -39,7 +39,7 @@ pub(super) fn run(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| other(&e.into()))?;
+            .map_err(other)?;
         Ok((worker, runtime))
     });
     let (worker, runtime) = match opened {
@@ -88,10 +88,10 @@ struct Found {
 impl Worker {
     fn open(config: SponsoredConfig, tokens: Arc<dyn TokenSource>) -> Result<Self, SponsoredError> {
         let chain = ChainConfig::new(config.governance.clone(), vec![config.pool.clone()])
-            .map_err(|e| other(&e))?;
+            .map_err(other)?;
         let store = RedbBuyerPoolStore::open(&config.data_dir).map_err(|e| match e {
             StoreError::AlreadyOpen { .. } => SponsoredError::Busy,
-            e => other(&e.into()),
+            e => other(e),
         })?;
         Ok(Self {
             config,
@@ -244,7 +244,7 @@ pub(super) fn conclude(
         BundleEnd::Complete => Err(SponsoredError::Entries(report.failures)),
         BundleEnd::Interrupted => Err(SponsoredError::Cancelled),
         BundleEnd::FundingNeeded { needed, .. } => Err(SponsoredError::Funding(needed)),
-        BundleEnd::Stopped(e) => Err(failed(&e)),
+        BundleEnd::Stopped(e) => Err(failed(e)),
     }
 }
 
@@ -257,7 +257,7 @@ async fn unless_cancelled<T>(
     tokio::select! {
         biased;
         () = state.cancel.cancelled() => Err(SponsoredError::Cancelled),
-        result = work => result.map_err(|e| failed(&e)),
+        result = work => result.map_err(failed),
     }
 }
 

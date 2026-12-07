@@ -195,7 +195,7 @@ impl SponsoredClient {
                 let _stopped = stopped;
                 pull::run(config, tokens, queue, &closing, ready);
             })
-            .map_err(|e| other(&e.into()))?;
+            .map_err(other)?;
         opened.await.unwrap_or_else(|_| {
             Err(SponsoredError::Other("the client did not start".to_owned()))
         })?;
@@ -365,7 +365,7 @@ async fn in_time<T>(reads: impl Future<Output = T>) -> anyhow::Result<T> {
 }
 
 /// `err` as the funding it says is needed, or else as [`other`].
-fn failed(err: &anyhow::Error) -> SponsoredError {
+fn failed(err: anyhow::Error) -> SponsoredError {
     match err.downcast_ref::<FundingNeeded>() {
         Some(needed) => SponsoredError::Funding(*needed),
         None => other(err),
@@ -373,8 +373,8 @@ fn failed(err: &anyhow::Error) -> SponsoredError {
 }
 
 /// `err` as a [`SponsoredError::Other`], with secrets redacted.
-fn other(err: &anyhow::Error) -> SponsoredError {
-    SponsoredError::Other(decdn_common::redact::sanitize_err_chain(err))
+fn other(err: impl Into<anyhow::Error>) -> SponsoredError {
+    SponsoredError::Other(decdn_common::redact::sanitize_err_chain(&err.into()))
 }
 
 #[cfg(test)]

@@ -128,13 +128,12 @@ impl Now {
                 .values()
                 .fold(0u64, |sum, blob| sum.saturating_add(of(blob)))
         };
-        let started = sum(|blob| blob.paths);
-        let sized = self.blobs.values().all(|blob| blob.expected > 0);
         let total = self.total.or_else(|| {
-            let started = self
+            let all_started = self
                 .files_total
-                .is_some_and(|files| files > 0 && started >= files);
-            (started && sized).then(|| sum(|blob| blob.expected))
+                .is_some_and(|files| files > 0 && sum(|blob| blob.paths) >= files);
+            let all_sized = self.blobs.values().all(|blob| blob.expected > 0);
+            (all_started && all_sized).then(|| sum(|blob| blob.expected))
         });
         // A pull that succeeded has every file, those on disk before it
         // included, which report no progress.

@@ -33,7 +33,7 @@ pub(super) struct OnChain(pub(super) PaymentPoolChain);
 
 impl GrantCheck for OnChain {
     async fn check(&self, grant: &CapabilityGrant) -> Result<(), SponsoredError> {
-        in_time(self.read(grant)).await.map_err(|e| other(&e))?
+        in_time(self.read(grant)).await.map_err(other)?
     }
 }
 
@@ -69,7 +69,7 @@ impl OnChain {
                 .await?;
             Ok((pool.status, used.spent))
         };
-        let (status, spent) = read().await.map_err(|e| other(&e))?;
+        let (status, spent) = read().await.map_err(other)?;
         cannot_pay(grant, status, spent)
             .map_or(Ok(()), |why| Err(SponsoredError::BadToken(why.to_owned())))
     }
@@ -146,7 +146,7 @@ impl<G: GrantCheck> Keyring<G> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 return Err(other(
-                    &anyhow::Error::new(e).context(format!("read {}", path.display())),
+                    anyhow::Error::new(e).context(format!("read {}", path.display())),
                 ));
             }
         };
@@ -164,6 +164,17 @@ impl<G: GrantCheck> Keyring<G> {
         })
     }
 
+    /// [`parse_token`], and the on-chain check of its grant.
+    async fn checked(
+        &self,
+        token: &str,
+        signer: PrivateKeySigner,
+    ) -> Result<(CapabilityGrant, Credential), SponsoredError> {
+        let (grant, credential) = parse_token(token, signer)?;
+        self.on_chain.check(&grant).await?;
+        Ok((grant, credential))
+    }
+
     /// Write the key file, readable by its owner only.
     fn save(&self) -> Result<(), SponsoredError> {
         let write = || -> anyhow::Result<()> {
@@ -175,7 +186,7 @@ impl<G: GrantCheck> Keyring<G> {
             tmp.persist(&self.path)?;
             Ok(())
         };
-        write().map_err(|e| other(&e.context(format!("write {}", self.path.display()))))
+        write().map_err(|e| other(e.context(format!("write {}", self.path.display()))))
     }
 }
 
@@ -189,7 +200,7 @@ fn parse_token(
     token: &str,
     signer: PrivateKeySigner,
 ) -> Result<(CapabilityGrant, Credential), SponsoredError> {
-    let bad = |why: String| SponsoredError::BadToken(why);
+    let bad = SponsoredError::BadToken;
     let grant = CapabilityGrant::from_token(token.trim()).map_err(|e| bad(e.to_string()))?;
     let address = signer.address();
     if grant.signer != address {
@@ -264,14 +275,7 @@ impl<G: GrantCheck> Credentials for Keyring<G> {
             .token(signer.address())
             .await
             .map_err(|e| SponsoredError::Token(e.to_string()))?;
-        let checked = match parse_token(&token, signer) {
-            Ok((grant, credential)) => self
-                .on_chain
-                .check(&grant)
-                .await
-                .map(|()| (grant, credential)),
-            Err(e) => Err(e),
-        };
+        let checked = self.checked(&token, signer).await;
         if matches!(checked, Err(SponsoredError::BadToken(_))) {
             // A backend that gives each key one token would give this one the
             // same again.

@@ -124,7 +124,7 @@ impl RunStore {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         for dir in staging {
-            remove_dir(&dir).await;
+            remove_staging(&dir).await;
             if self.target.is_some()
                 && let Some(shared) = dir.parent()
             {
@@ -137,7 +137,7 @@ impl RunStore {
 
 /// Remove the staging directory `dir` and all it holds. A failure only leaves
 /// clutter.
-async fn remove_dir(dir: &Path) {
+async fn remove_staging(dir: &Path) {
     match tokio::fs::remove_dir_all(dir).await {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

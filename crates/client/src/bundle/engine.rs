@@ -2833,10 +2833,11 @@ fn manifest_cap_bytes(max_blob_bytes: u64) -> u64 {
 
 /// Per-hash staging file an entry's fetch finalizes to before `fetch_group`
 /// materializes it at the manifest's destination path(s): `<dir>/<hex>`, in
-/// the puller's staging directory `dir` ([`RunStore::staging_dir`], #1497). This is the *plain* final path:
-/// the run's store ([`RunStore`]) exports the blob to `<hex>` once complete.
-/// The store is what survives an interrupted pull — a rerun resumes from it
-/// rather than re-paying for bytes already landed.
+/// the puller's staging directory `dir` ([`RunStore::staging_dir`], #1497).
+/// This is the *plain* final path: the run's store ([`RunStore`]) exports the
+/// blob to `<hex>` once complete. The store is what survives an interrupted
+/// pull — a rerun resumes from it rather than re-paying for bytes already
+/// landed.
 /// Creates the staging directory (idempotent, and only ever called once a
 /// group has real work to do — an all-skipped group never creates one) but
 /// not the file itself; the store's export does that.

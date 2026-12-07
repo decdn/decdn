@@ -387,5 +387,5 @@ fn a_pull_that_stops_says_why() {
 #[test]
 fn funding_is_seen_through_the_context_around_it() {
     let err = anyhow::Error::new(funding()).context("fetch the manifest");
-    assert_eq!(failed(&err), SponsoredError::Funding(funding()));
+    assert_eq!(failed(err), SponsoredError::Funding(funding()));
 }

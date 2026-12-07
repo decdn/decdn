@@ -45,8 +45,8 @@ const fn unfunded() -> SponsoredError {
 /// the credentials the attempts ran under, and the asks.
 async fn run(
     script: Vec<(u64, Result<&'static str, SponsoredError>)>,
-    mut credentials: Scripted,
 ) -> (Result<&'static str, SponsoredError>, Vec<u32>, u32) {
+    let mut credentials = Scripted::default();
     let mut script = script.into_iter();
     let mut ran = Vec::new();
     let result = run_attempts(&mut credentials, async |credential| {
@@ -61,7 +61,7 @@ async fn run(
 
 #[tokio::test]
 async fn a_pull_the_stored_credential_pays_for_asks_for_none() {
-    let (result, ran, asks) = run(vec![(8, Ok("done"))], Scripted::default()).await;
+    let (result, ran, asks) = run(vec![(8, Ok("done"))]).await;
     assert_eq!((result, ran, asks), (Ok("done"), vec![0], 0));
 }
 
@@ -69,11 +69,7 @@ async fn a_pull_the_stored_credential_pays_for_asks_for_none() {
 /// capability may be spent as the pull starts.
 #[tokio::test]
 async fn the_first_spent_capability_asks_with_no_byte_verified() {
-    let (result, ran, asks) = run(
-        vec![(0, Err(spent())), (8, Ok("done"))],
-        Scripted::default(),
-    )
-    .await;
+    let (result, ran, asks) = run(vec![(0, Err(spent())), (8, Ok("done"))]).await;
     assert_eq!((result, ran, asks), (Ok("done"), vec![0, 1], 1));
 }
 
@@ -82,25 +78,18 @@ async fn the_first_spent_capability_asks_with_no_byte_verified() {
 /// earn no second one.
 #[tokio::test]
 async fn a_second_spent_capability_with_no_new_byte_ends_the_pull() {
-    let (result, ran, asks) = run(
-        vec![(8, Err(spent())), (0, Err(spent()))],
-        Scripted::default(),
-    )
-    .await;
+    let (result, ran, asks) = run(vec![(8, Err(spent())), (0, Err(spent()))]).await;
     assert_eq!((result, ran, asks), (Err(spent()), vec![0, 1], 1));
 }
 
 #[tokio::test]
 async fn each_capability_that_verified_bytes_earns_the_next() {
-    let (result, ran, asks) = run(
-        vec![
-            (8, Err(spent())),
-            (8, Err(spent())),
-            (8, Err(spent())),
-            (8, Ok("done")),
-        ],
-        Scripted::default(),
-    )
+    let (result, ran, asks) = run(vec![
+        (8, Err(spent())),
+        (8, Err(spent())),
+        (8, Err(spent())),
+        (8, Ok("done")),
+    ])
     .await;
     assert_eq!((result, ran, asks), (Ok("done"), vec![0, 1, 2, 3], 3));
 }
@@ -108,17 +97,13 @@ async fn each_capability_that_verified_bytes_earns_the_next() {
 /// Only the pool's owner can fund its pool, so no capability helps.
 #[tokio::test]
 async fn an_unfunded_publisher_pool_never_asks() {
-    let (result, ran, asks) = run(vec![(8, Err(unfunded()))], Scripted::default()).await;
+    let (result, ran, asks) = run(vec![(8, Err(unfunded()))]).await;
     assert_eq!((result, ran, asks), (Err(unfunded()), vec![0], 0));
 }
 
 #[tokio::test]
 async fn any_other_end_never_asks() {
-    let (result, _, asks) = run(
-        vec![(8, Err(SponsoredError::Cancelled))],
-        Scripted::default(),
-    )
-    .await;
+    let (result, _, asks) = run(vec![(8, Err(SponsoredError::Cancelled))]).await;
     assert_eq!((result, asks), (Err(SponsoredError::Cancelled), 0));
 }
 

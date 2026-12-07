@@ -22,6 +22,17 @@ UNREAD, BUNDLE = SETTINGS["blobs"]["unread"], SETTINGS["bundle"]
 SHORT, AMPLE = 30, 5_000_000
 
 
+def post(url, body, **headers):
+    """The JSON a server answers the JSON `body` with."""
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json", **headers},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
 class Backend(decdn.TokenSource):
     """Asks `decdn sponsor` for tokens, as an application's backend does. The
     first `short` of them run out early."""
@@ -39,16 +50,8 @@ class Backend(decdn.TokenSource):
     def issue(address, cap):
         sponsor = SETTINGS["sponsor"]
         body = {"signer": address, "spending_cap": cap, "ttl_secs": 86_400}
-        request = urllib.request.Request(
-            f"{sponsor['url']}/v1/capabilities",
-            data=json.dumps(body).encode(),
-            headers={
-                "authorization": f"Bearer {sponsor['token']}",
-                "content-type": "application/json",
-            },
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return json.load(response)["token"]
+        url = f"{sponsor['url']}/v1/capabilities"
+        return post(url, body, authorization=f"Bearer {sponsor['token']}")["token"]
 
 
 class Stuck(Backend):
@@ -228,13 +231,7 @@ async def a_stored_capability_whose_pool_closes_is_asked_for_again():
 
 def rpc(method, *params):
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    request = urllib.request.Request(
-        SETTINGS["network"]["payment_rpc_url"],
-        data=json.dumps(body).encode(),
-        headers={"content-type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        answer = json.load(response)
+    answer = post(SETTINGS["network"]["payment_rpc_url"], body)
     assert "error" not in answer, answer
     return answer["result"]
 

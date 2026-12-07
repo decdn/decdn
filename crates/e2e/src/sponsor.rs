@@ -17,7 +17,7 @@ pub const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456
 /// exits on its own, so a failed assertion never leaves it running.
 #[derive(Debug)]
 pub struct Sponsor {
-    child: Option<Child>,
+    child: Child,
     base: String,
     /// Held until the test ends, so no other process takes the port first.
     _port: PortReservation,
@@ -44,7 +44,7 @@ impl Sponsor {
             .spawn()
             .context("spawn decdn sponsor")?;
         Ok(Self {
-            child: Some(child),
+            child,
             base: format!("http://{}", port.addr()),
             _port: port,
         })
@@ -82,18 +82,16 @@ impl Sponsor {
     ///
     /// The signal cannot be sent, or the wait fails.
     pub async fn terminate(mut self) -> anyhow::Result<ExitStatus> {
-        let mut child = self.child.take().context("the sponsor already exited")?;
-        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id())?);
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id())?);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)?;
-        Ok(tokio::task::spawn_blocking(move || child.wait()).await??)
+        Ok(tokio::task::spawn_blocking(move || self.child.wait()).await??)
     }
 }
 
 impl Drop for Sponsor {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Both do nothing to a process already waited for.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }

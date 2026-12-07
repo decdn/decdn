@@ -50,16 +50,10 @@ fn each_setting_reaches_its_own_chain() {
     let (governance, pool) = (parsed.governance, parsed.pool);
     assert_eq!(governance.rpc_url, "http://127.0.0.1:1");
     assert_eq!(governance.chain_id, 1);
-    assert_eq!(
-        governance.operator_registry,
-        alloy::primitives::Address::repeat_byte(0x11)
-    );
+    assert_eq!(governance.operator_registry, Address::repeat_byte(0x11));
     assert_eq!(pool.rpc_url, "http://127.0.0.1:2");
     assert_eq!(pool.deployment.chain_id, 2);
-    assert_eq!(
-        pool.deployment.payment_pool,
-        alloy::primitives::Address::repeat_byte(0x22)
-    );
+    assert_eq!(pool.deployment.payment_pool, Address::repeat_byte(0x22));
     assert_eq!(parsed.relays.len(), 1);
 }
 
@@ -111,7 +105,7 @@ async fn a_pull_asks_the_application_and_reports_what_it_said() {
     };
     // The address in the checksummed form a backend can compare as text.
     let address = reason.strip_prefix("no token for ").expect(&reason);
-    let parsed = alloy::primitives::Address::parse_checksummed(address, None);
+    let parsed = Address::parse_checksummed(address, None);
     parsed.expect(address);
     assert_eq!(pull.progress().phase, Phase::Done);
     client.shutdown().await;
