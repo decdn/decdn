@@ -58,10 +58,11 @@ use super::key_source::read_key_text;
 /// route fails.
 pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let uri = parse_and_check(args)?;
-    // Every `--unseal` key resolves and parses before any other step, so a
-    // malformed key costs no unlock and no payment.
-    let unseal = key_set(args)?;
     let dest = Destination::of(args, &uri);
+    // The `--unseal` destination and every `--unseal` key are checked before
+    // any other step, so a bad one costs no unlock and no payment.
+    refuse_unseal_into_dir(args, &dest.path)?;
+    let unseal = key_set(args)?;
     if args.output.is_none() && !args.json && !args.dry_run {
         let shown = dest.shown();
         let shown = std::path::absolute(&shown).unwrap_or(shown);
@@ -317,14 +318,16 @@ fn parse_and_check(args: &GetArgs) -> anyhow::Result<DecdnUri> {
 ///
 /// # Errors
 ///
-/// A value does not resolve or parse, or two values are master keys. No error
-/// repeats a key.
+/// A value does not resolve or parse, two values are master keys, or the set
+/// holds neither the master key nor a key for epoch 0, which every sealed
+/// blob's first chunk needs. No error repeats a key.
 fn key_set(args: &GetArgs) -> anyhow::Result<Option<KeySet>> {
     if args.unseal.is_empty() {
         return Ok(None);
     }
     let mut set = KeySet::new();
     let mut master = false;
+    let mut epoch_zero = false;
     for (n, spec) in args.unseal.iter().enumerate() {
         let which = || format!("--unseal value {}", n.saturating_add(1));
         let text = read_key_text(spec).with_context(which)?;
@@ -335,10 +338,35 @@ fn key_set(args: &GetArgs) -> anyhow::Result<Option<KeySet>> {
             set = set.with_master(key);
         } else {
             let key = text.parse::<EpochKey>().map_err(|_| malformed_key(n))?;
+            epoch_zero |= key.epoch() == 0;
             set = set.with_epoch_key(key);
         }
     }
+    anyhow::ensure!(
+        master || epoch_zero,
+        "--unseal needs the master key or a key for epoch 0: every sealed blob starts in \
+         epoch 0, so without one no byte opens"
+    );
     Ok(Some(set))
+}
+
+/// Refuse an `--unseal` run whose destination `dest` is an existing
+/// directory: the plaintext lands at `dest` as one file, and a directory
+/// cannot take its place. Other runs, and `-o -`, pass.
+///
+/// # Errors
+///
+/// When `--unseal` is given and `dest` is an existing directory.
+fn refuse_unseal_into_dir(args: &GetArgs, dest: &Path) -> anyhow::Result<()> {
+    if args.unseal.is_empty() || is_stdout(args) || !dest.is_dir() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "--unseal writes the plaintext as one file, and {} is a directory: pass `-o` with a \
+         file path, such as {}",
+        dest.display(),
+        dest.join("<name>").display()
+    )
 }
 
 /// The error of the `--unseal` value at index `n` that is no key.

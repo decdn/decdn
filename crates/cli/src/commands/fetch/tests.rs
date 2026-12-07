@@ -1272,6 +1272,26 @@ fn persisting_a_staged_output_returns_its_length_for_the_summary() -> anyhow::Re
     Ok(())
 }
 
+/// A persisted staged file has the mode `File::create` gives under the same
+/// umask, not the private 0600 of a temp file.
+#[cfg(unix)]
+#[test]
+fn a_persisted_staged_output_has_the_mode_file_create_gives() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let reference = dir.path().join("reference.bin");
+    std::fs::File::create(&reference)?;
+    let dest = dir.path().join("out.bin");
+    StagedOutput::beside(&dest)?.persist()?;
+
+    let mode = |path: &std::path::Path| -> anyhow::Result<u32> {
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    };
+    assert_eq!(mode(&dest)?, mode(&reference)?);
+    Ok(())
+}
+
 /// A streamed fetch whose writer fails mid-stream returns the writer's error
 /// at once. `copy_verified` fails on the write, `StreamDrive::alongside`
 /// returns that result without waiting for the drive, and `copy_stream`

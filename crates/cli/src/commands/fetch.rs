@@ -657,7 +657,8 @@ async fn fetch_to_output(
 /// A temp file in the directory of a destination file, which an unsealed
 /// fetch or `decdn seal` fills before [`Self::persist`] renames it to the
 /// destination. Dropping it unpersisted removes it, so a failed run leaves
-/// nothing at the destination.
+/// nothing at the destination. On unix the file has the mode `File::create`
+/// gives: 0666 less the process umask.
 pub(crate) struct StagedOutput {
     temp: tempfile::NamedTempFile,
     dest: PathBuf,
@@ -670,8 +671,16 @@ impl StagedOutput {
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let temp = tempfile::Builder::new()
-            .prefix(".decdn-staged-")
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".decdn-staged-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The umask still applies at creation, as it does for
+            // `File::create`.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let temp = builder
             .tempfile_in(dir)
             .with_context(|| format!("create a temp file in {}", dir.display()))?;
         Ok(Self {

@@ -196,12 +196,15 @@ pub struct GetArgs {
     /// Open a sealed blob (`decdn seal`) and write its plaintext. Repeatable.
     /// Each value is an epoch key, `seale1_<epoch>_<key>`, which opens that
     /// one epoch, or the master key, `sealm1_<key>`, which opens every epoch
-    /// (one master key per run). A key is given as its text, as `$NAME` to
-    /// read the environment variable `NAME`, or as `-` to read the first line
-    /// of stdin (one `-` per run). A key given as text shows in process
-    /// listings such as `ps`: prefer `$NAME` or `-`.
+    /// (one master key per run). A key is given as its text, as `env:NAME` to
+    /// read the environment variable `NAME`, or as `-` to read it from stdin
+    /// (a hidden prompt on a terminal, the first line otherwise; one `-` per
+    /// run). A key given as text shows in process listings such as `ps`:
+    /// prefer `env:NAME` or `-`. The keys must open epoch 0, which holds the
+    /// first chunk: the master key or an epoch-0 key.
     ///
-    /// Takes a blob URI, or an entry URI with `-o -`. Each chunk's plaintext
+    /// Takes a blob URI, or an entry URI with `-o -`; `-o` may not name a
+    /// directory. Each chunk's plaintext
     /// is written only after the chunk authenticates; a chunk that fails, or
     /// an epoch with no key, ends the run with an error that names it. With
     /// `-o -`, the chunks before it are already on stdout. A file destination
