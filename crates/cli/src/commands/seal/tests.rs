@@ -1,0 +1,385 @@
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::str::FromStr as _;
+
+use clap::Parser as _;
+use decdn_common::cli::{Cli, Command, DeriveArgs, SealArgs, SealCommand};
+use decdn_seal::{CHUNK_PLAINTEXT, EpochKey, HEADER_LEN, Header, MasterKey};
+
+use super::{derived_key, seal_into, sealed};
+
+const CHUNK: usize = CHUNK_PLAINTEXT;
+
+fn plain(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect()
+}
+
+fn parse(argv: &[&str]) -> Result<SealArgs, clap::Error> {
+    let cli = Cli::try_parse_from(["decdn", "seal"].iter().chain(argv))?;
+    match cli.command {
+        Command::Seal(seal) => Ok(seal),
+        other => panic!("parsed {other:?}"),
+    }
+}
+
+fn derive_args(argv: &[&str]) -> DeriveArgs {
+    match parse(&[&["derive"], argv].concat()).unwrap().command {
+        Some(SealCommand::Derive(derive)) => derive,
+        None => panic!("parsed no derive"),
+    }
+}
+
+/// Seals `data` to `out` under `master` through the command, as a user would.
+async fn seal_file(
+    master: &MasterKey,
+    dir: &Path,
+    data: &[u8],
+    extra: &[&str],
+) -> anyhow::Result<(super::SealReport, std::path::PathBuf)> {
+    let input = dir.join("in.bin");
+    let output = dir.join("out.sealed");
+    std::fs::write(&input, data)?;
+    let key = master.to_string();
+    let (i, o) = (input.to_str().unwrap(), output.to_str().unwrap());
+    let mut argv = vec!["--key", &key, "-i", i, "-o", o];
+    argv.extend_from_slice(extra);
+    let report = sealed(&parse(&argv).unwrap()).await?;
+    Ok((report, output))
+}
+
+/// Every epoch key of `blob` from `master`.
+fn all_epoch_keys(master: &MasterKey, blob: &[u8], epochs: u64) -> Vec<EpochKey> {
+    let header = Header::decode(blob).unwrap();
+    (0..epochs)
+        .map(|epoch| master.epoch_key(&header.content_id, epoch))
+        .collect()
+}
+
+#[tokio::test]
+async fn seal_then_derive_keys_open_the_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(3 * CHUNK + 17);
+    let (report, output) = seal_file(&master, dir.path(), &data, &["--epoch-size", "1"])
+        .await
+        .unwrap();
+    let blob = std::fs::read(&output).unwrap();
+
+    assert_eq!(report.epochs, 4);
+    let key = master.to_string();
+    let keys: Vec<EpochKey> = (0..4)
+        .map(|epoch| {
+            let derived = derived_key(&derive_args(&[
+                "--key",
+                &key,
+                "--blob",
+                output.to_str().unwrap(),
+                "--epoch",
+                &epoch.to_string(),
+            ]))
+            .unwrap();
+            EpochKey::from_str(&derived).unwrap()
+        })
+        .collect();
+    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+}
+
+#[tokio::test]
+async fn seal_with_epoch_size_writes_the_epoch_chunks_the_header_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(5 * CHUNK);
+
+    // 100000 bytes round up to two chunks of 65536.
+    let (report, output) = seal_file(&master, dir.path(), &data, &["--epoch-size", "100000"])
+        .await
+        .unwrap();
+    let blob = std::fs::read(&output).unwrap();
+    assert_eq!(Header::decode(&blob).unwrap().epoch_chunks, 2);
+    assert_eq!(report.epochs, 3);
+    let keys = all_epoch_keys(&master, &blob, 3);
+    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+
+    // No `--epoch-size`: one epoch.
+    let (report, output) = seal_file(&master, dir.path(), &data, &[]).await.unwrap();
+    let blob = std::fs::read(&output).unwrap();
+    assert_eq!(Header::decode(&blob).unwrap().epoch_chunks, 0);
+    assert_eq!(report.epochs, 1);
+}
+
+#[tokio::test]
+async fn epoch_size_zero_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let err = seal_file(&master, dir.path(), b"x", &["--epoch-size", "0"])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("--epoch-size"), "{err:#}");
+}
+
+#[test]
+fn seal_from_stdin_to_stdout_round_trips() {
+    // `-i -` and `-o -` run the same stream code over any reader and writer.
+    let master = MasterKey::generate().unwrap();
+    let data = plain(2 * CHUNK);
+    let mut out = Vec::new();
+
+    let report = seal_into(&master, 0, &mut Cursor::new(data.clone()), &mut out).unwrap();
+
+    let keys = all_epoch_keys(&master, &out, 1);
+    assert_eq!(decdn_seal::open(&keys, &out).unwrap(), data);
+    assert_eq!(report.epochs, 1);
+}
+
+#[tokio::test]
+async fn seal_refuses_the_same_input_and_output_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let file = dir.path().join("data.bin");
+    std::fs::write(&file, b"keep me").unwrap();
+    let key = master.to_string();
+    let path = file.to_str().unwrap();
+
+    // The same path, spelled two ways.
+    let indirect = format!("{}/./data.bin", dir.path().to_str().unwrap());
+    for output in [path, indirect.as_str()] {
+        let args = parse(&["--key", &key, "-i", path, "-o", output]).unwrap();
+        let err = sealed(&args).await.unwrap_err();
+        assert!(format!("{err:#}").contains("same file"), "{err:#}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn stdin_cannot_be_both_the_key_and_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let args = parse(&["--key", "-", "-i", "-", "-o", out.to_str().unwrap()]).unwrap();
+    let err = sealed(&args).await.unwrap_err();
+    assert!(format!("{err:#}").contains("both read stdin"), "{err:#}");
+    assert!(!out.exists());
+}
+
+/// A reader that yields `good` bytes and then fails.
+struct FailingReader {
+    good: Cursor<Vec<u8>>,
+}
+
+impl Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.good.read(buf)? {
+            0 => Err(std::io::Error::other("input broke")),
+            n => Ok(n),
+        }
+    }
+}
+
+#[test]
+fn failed_seal_leaves_no_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.sealed");
+    let master = MasterKey::generate().unwrap();
+    // Three chunks are written before the input fails.
+    let mut input = FailingReader {
+        good: Cursor::new(plain(3 * CHUNK + 5)),
+    };
+
+    let err = super::seal_to_path(&master, 0, &mut input, &dest).unwrap_err();
+
+    assert!(format!("{err:#}").contains("input broke"), "{err:#}");
+    assert!(!dest.exists());
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "no temp file is left"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_seal_keeps_the_file_already_at_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let output = dir.path().join("out.sealed");
+    std::fs::write(&output, b"earlier").unwrap();
+    let key = master.to_string();
+    let args = parse(&[
+        "--key",
+        &key,
+        "-i",
+        dir.path().join("missing").to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    assert!(sealed(&args).await.is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), b"earlier");
+}
+
+#[tokio::test]
+async fn seal_reports_the_ciphertext_blake3_uri() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let (report, output) = seal_file(&master, dir.path(), &plain(CHUNK + 1), &[])
+        .await
+        .unwrap();
+    let blob = std::fs::read(&output).unwrap();
+
+    assert_eq!(
+        report.uri,
+        format!("decdn:{}", blake3::hash(&blob).to_hex())
+    );
+    let header = Header::decode(&blob).unwrap();
+    assert_eq!(report.content_id, header.content_id);
+    let json: serde_json::Value = serde_json::from_str(&report.json()).unwrap();
+    assert_eq!(json["uri"], report.uri);
+    assert_eq!(json["content_id"], header.content_id.to_string());
+    assert_eq!(json["epochs"], 1);
+}
+
+#[test]
+fn derive_from_blob_and_from_content_id_agree() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let blob = decdn_seal::seal(&master, 0, b"hello").unwrap();
+    let path = dir.path().join("b.sealed");
+    // Only the header is read: a file of just the header is enough.
+    std::fs::write(&path, blob.get(..HEADER_LEN).unwrap()).unwrap();
+    let content_id = Header::decode(&blob).unwrap().content_id.to_string();
+    let key = master.to_string();
+
+    let from_blob = derived_key(&derive_args(&[
+        "--key",
+        &key,
+        "--blob",
+        path.to_str().unwrap(),
+        "--epoch",
+        "0",
+    ]))
+    .unwrap();
+    let from_id = derived_key(&derive_args(&[
+        "--key",
+        &key,
+        "--content-id",
+        &content_id,
+        "--epoch",
+        "0",
+    ]))
+    .unwrap();
+
+    assert_eq!(from_blob, from_id);
+    assert!(from_blob.starts_with("seale1_0_"), "{from_blob}");
+}
+
+#[test]
+fn derive_takes_exactly_one_of_blob_and_content_id() {
+    let key = MasterKey::generate().unwrap().to_string();
+    assert!(
+        parse(&[
+            "derive",
+            "--key",
+            &key,
+            "--blob",
+            "a",
+            "--content-id",
+            "b",
+            "--epoch",
+            "0"
+        ])
+        .is_err()
+    );
+    let neither = derive_args(&["--key", &key, "--epoch", "0"]);
+    assert!(derived_key(&neither).is_err());
+    let bad_id = derive_args(&["--key", &key, "--content-id", "zz", "--epoch", "0"]);
+    assert!(format!("{:#}", derived_key(&bad_id).unwrap_err()).contains("32 hex"));
+}
+
+#[tokio::test]
+async fn derive_epoch_n_key_opens_only_epoch_n() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(3 * CHUNK);
+    let (_, output) = seal_file(&master, dir.path(), &data, &["--epoch-size", "1"])
+        .await
+        .unwrap();
+    let blob = std::fs::read(&output).unwrap();
+    let key = master.to_string();
+    let epoch_key = |epoch: &str| {
+        let text = derived_key(&derive_args(&[
+            "--key",
+            &key,
+            "--blob",
+            output.to_str().unwrap(),
+            "--epoch",
+            epoch,
+        ]))
+        .unwrap();
+        EpochKey::from_str(&text).unwrap()
+    };
+
+    let k1 = epoch_key("1");
+    assert_eq!(k1.epoch(), 1);
+    // The key of epoch 1 alone cannot open the blob: epochs 0 and 2 have none.
+    assert!(decdn_seal::open(std::slice::from_ref(&k1), &blob).is_err());
+    // With the other epochs' keys the whole blob opens, so epoch 1's key
+    // opened exactly its chunk.
+    let keys = [epoch_key("0"), k1, epoch_key("2")];
+    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+    // A key derived for epoch 1 under another content id opens nothing here.
+    let other = decdn_seal::seal(&master, 1, &data).unwrap();
+    let foreign = [
+        all_epoch_keys(&master, &other, 3).remove(0),
+        epoch_key("1"),
+        epoch_key("2"),
+    ];
+    assert!(decdn_seal::open(&foreign, &blob).is_err());
+}
+
+#[tokio::test]
+async fn seal_never_prints_the_master_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let master_text = master.to_string();
+    let (report, _) = seal_file(&master, dir.path(), &plain(CHUNK), &[])
+        .await
+        .unwrap();
+    let key_body = master_text.trim_start_matches("sealm1_");
+
+    for text in [report.summary(), report.json(), format!("{report:?}")] {
+        assert!(!text.contains(key_body), "{text}");
+    }
+    // Failures do not echo it either.
+    let args = parse(&[
+        "--key",
+        &master_text,
+        "-i",
+        dir.path().join("missing").to_str().unwrap(),
+        "-o",
+        dir.path().join("o").to_str().unwrap(),
+    ])
+    .unwrap();
+    let err = format!("{:#}", sealed(&args).await.unwrap_err());
+    assert!(!err.contains(key_body), "{err}");
+    let bad = parse(&["--key", "sealm1_notakey", "-i", "a", "-o", "b"]).unwrap();
+    let err = format!("{:#}", sealed(&bad).await.unwrap_err());
+    assert!(!err.contains("notakey"), "{err}");
+}
+
+#[test]
+fn json_needs_a_file_output() {
+    let args = parse(&["--key", "sealm1_x", "-i", "a", "-o", "-", "--json"]).unwrap();
+    let err = super::seal_blocking(&args).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--json needs a file"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn seal_and_derive_do_not_mix_their_flags() {
+    assert!(parse(&["--key", "k", "-i", "a", "-o", "b", "derive", "--key", "k"]).is_err());
+    assert!(parse(&["--key", "k"]).is_err(), "-i and -o are required");
+}

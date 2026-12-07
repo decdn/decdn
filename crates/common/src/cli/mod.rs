@@ -20,6 +20,7 @@ pub mod probe;
 pub mod publish;
 pub mod receipt;
 pub mod run;
+pub mod seal;
 pub mod self_update;
 pub mod setup;
 pub mod sponsor;
@@ -54,6 +55,7 @@ pub use publish::{
 };
 pub use receipt::{ReceiptArgs, ReceiptCommand, ReceiptSettleArgs, ReceiptVerifyArgs};
 pub use run::RunArgs;
+pub use seal::{DeriveArgs, SealArgs, SealCommand};
 pub use self_update::SelfUpdateArgs;
 pub use setup::SetupArgs;
 pub use sponsor::SponsorArgs;
@@ -148,6 +150,10 @@ pub enum Command {
     /// of its folders (`bundle`): offline, config-free work on a directory or
     /// S3 bucket the daemon serves blobs from (ADR 037).
     Origin(OriginArgs),
+    /// Encrypt a file into a sealed blob that `decdn get --unseal` opens, or
+    /// derive the epoch key of one epoch of a sealed blob from its master key
+    /// (`seal derive`).
+    Seal(SealArgs),
     /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
     /// `reclaim`, `assign`).
     Pool(PoolArgs),

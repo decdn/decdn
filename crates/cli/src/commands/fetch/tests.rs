@@ -1189,6 +1189,63 @@ async fn unseal_names_the_epoch_when_its_key_is_missing() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A file sealed by `decdn seal`, served through the stream fixture, opens
+/// under the epoch keys `decdn seal derive` prints, and the plaintext equals
+/// the input.
+#[tokio::test]
+async fn seal_then_get_unseal_round_trips() -> anyhow::Result<()> {
+    use clap::Parser as _;
+    use decdn_common::cli::{Cli, Command, SealCommand};
+
+    let dir = tempfile::tempdir()?;
+    let plain: Vec<u8> = (0..3 * CHUNK + 99)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect();
+    let (input, sealed_path) = (dir.path().join("in.bin"), dir.path().join("in.sealed"));
+    std::fs::write(&input, &plain)?;
+    let master = decdn_seal::MasterKey::generate()?.to_string();
+    let argv = |rest: &[&str]| -> Vec<String> {
+        ["decdn", "seal"]
+            .iter()
+            .chain(rest)
+            .map(ToString::to_string)
+            .collect()
+    };
+    let parsed = |rest: &[&str]| match Cli::try_parse_from(argv(rest)).unwrap().command {
+        Command::Seal(seal) => seal,
+        other => panic!("parsed {other:?}"),
+    };
+    let (i, o) = (input.to_str().unwrap(), sealed_path.to_str().unwrap());
+    crate::commands::seal::sealed(&parsed(&[
+        "--key",
+        &master,
+        "-i",
+        i,
+        "-o",
+        o,
+        "--epoch-size",
+        "65536",
+    ]))
+    .await?;
+    let mut keys = KeySet::new();
+    for epoch in ["0", "1", "2", "3"] {
+        let Some(SealCommand::Derive(derive)) =
+            parsed(&["derive", "--key", &master, "--blob", o, "--epoch", epoch]).command
+        else {
+            panic!("no derive");
+        };
+        let text = crate::commands::seal::derived_key(&derive)?;
+        keys = keys.with_epoch_key(text.parse().unwrap());
+    }
+
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+    stream_fixture(std::fs::read(&sealed_path)?, Some(&keys), None, &mut sink).await?;
+
+    assert_eq!(out.bytes(), plain);
+    Ok(())
+}
+
 /// A persisted staged file reports its length, which `decdn get` prints as
 /// the `fetched N bytes -> path` summary, as a downloaded file's summary.
 #[test]

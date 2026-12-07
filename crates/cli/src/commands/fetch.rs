@@ -655,9 +655,9 @@ async fn fetch_to_output(
 }
 
 /// A temp file in the directory of a destination file, which an unsealed
-/// fetch fills before [`Self::persist`] renames it to the destination.
-/// Dropping it unpersisted removes it, so a failed fetch leaves nothing at
-/// the destination.
+/// fetch or `decdn seal` fills before [`Self::persist`] renames it to the
+/// destination. Dropping it unpersisted removes it, so a failed run leaves
+/// nothing at the destination.
 pub(crate) struct StagedOutput {
     temp: tempfile::NamedTempFile,
     dest: PathBuf,
@@ -671,7 +671,7 @@ impl StagedOutput {
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let temp = tempfile::Builder::new()
-            .prefix(".decdn-unseal-")
+            .prefix(".decdn-staged-")
             .tempfile_in(dir)
             .with_context(|| format!("create a temp file in {}", dir.display()))?;
         Ok(Self {
@@ -680,14 +680,17 @@ impl StagedOutput {
         })
     }
 
-    /// A [`Sink::Staged`] that writes into the temp file.
-    pub(crate) fn sink(&self) -> anyhow::Result<Sink> {
-        let file = self
-            .temp
+    /// A handle that writes into the temp file.
+    pub(crate) fn writer(&self) -> anyhow::Result<std::fs::File> {
+        self.temp
             .as_file()
             .try_clone()
-            .context("open the temp file for writing")?;
-        Ok(Sink::Staged(tokio::fs::File::from_std(file)))
+            .context("open the temp file for writing")
+    }
+
+    /// A [`Sink::Staged`] that writes into the temp file.
+    pub(crate) fn sink(&self) -> anyhow::Result<Sink> {
+        Ok(Sink::Staged(tokio::fs::File::from_std(self.writer()?)))
     }
 
     /// The destination the temp file moves to.
