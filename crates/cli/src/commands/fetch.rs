@@ -645,7 +645,13 @@ async fn fetch_to_output(
     let mut sink = staged.sink()?;
     fetch_on(host, payer, blob, &mut sink, timings).await?;
     drop(sink);
-    staged.persist()
+    let dest = staged.dest().to_path_buf();
+    let plaintext_bytes = staged.persist()?;
+    let idle = DeliveryMeter {
+        state: Arc::new(Mutex::new(SpeedState::default())),
+    };
+    print_fetch_summary(plaintext_bytes, &idle, &dest);
+    Ok(())
 }
 
 /// A temp file in the directory of a destination file, which an unsealed
@@ -684,14 +690,25 @@ impl StagedOutput {
         Ok(Sink::Staged(tokio::fs::File::from_std(file)))
     }
 
-    /// Rename the temp file to the destination, replacing a file there.
-    pub(crate) fn persist(self) -> anyhow::Result<()> {
+    /// The destination the temp file moves to.
+    pub(crate) fn dest(&self) -> &Path {
+        &self.dest
+    }
+
+    /// Sync the temp file to disk, then rename it to the destination,
+    /// replacing a file there. Returns the length of the file.
+    pub(crate) fn persist(self) -> anyhow::Result<u64> {
         let dest = self.dest;
         self.temp
+            .as_file()
+            .sync_all()
+            .context("sync the plaintext to disk")?;
+        let file = self
+            .temp
             .persist(&dest)
-            .map(drop)
             .map_err(|err| anyhow::Error::new(err.error))
-            .with_context(|| format!("move the plaintext to {}", dest.display()))
+            .with_context(|| format!("move the plaintext to {}", dest.display()))?;
+        Ok(file.metadata().context("read the plaintext length")?.len())
     }
 }
 
@@ -1932,10 +1949,7 @@ where
         cb(0, total_bytes);
     }
     loop {
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("read verified stream: {e}"))?;
+        let n = reader.read(&mut buf).await.map_err(|e| read_error(&e))?;
         if n == 0 {
             break;
         }
@@ -1954,6 +1968,26 @@ where
         .await
         .map_err(|e| anyhow::anyhow!("flush verified bytes: {e}"))?;
     Ok(drained)
+}
+
+/// The error of a failed read in [`copy_verified`]. A seal failure of an
+/// unsealed blob reads as an unseal error, with the key to pass when the
+/// failure is a missing or wrong key; any other failure is a stream read error.
+fn read_error(err: &std::io::Error) -> anyhow::Error {
+    use decdn_seal::SealError;
+
+    let seal = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<SealError>());
+    match seal {
+        Some(
+            seal @ (SealError::MissingEpochKey { epoch } | SealError::Authentication { epoch, .. }),
+        ) => anyhow::anyhow!(
+            "unseal: {seal} (pass --unseal with the key for epoch {epoch}, or the master key)"
+        ),
+        Some(seal) => anyhow::anyhow!("unseal: {seal}"),
+        None => anyhow::anyhow!("read verified stream: {err}"),
+    }
 }
 
 /// The scratch dir a stream's fill store lives in for the stream's lifetime:
@@ -2423,17 +2457,22 @@ fn bar_callback(
 /// byte/output line when nothing was delivered on this leg (e.g. a fully
 /// resumed transfer that re-pulled no bytes).
 fn print_fetch_summary(content_bytes: u64, meter: &DeliveryMeter, output: &Path) {
+    println!("{}", fetch_summary_line(content_bytes, meter, output));
+}
+
+/// The line [`print_fetch_summary`] prints.
+fn fetch_summary_line(content_bytes: u64, meter: &DeliveryMeter, output: &Path) -> String {
     match meter.summary() {
         Some((elapsed, moved_bytes)) if elapsed > Duration::ZERO && moved_bytes > 0 => {
             let avg_bps = bytes_as_f64(moved_bytes) / elapsed.as_secs_f64();
-            println!(
+            format!(
                 "fetched {content_bytes} bytes in {} (avg {}) -> {}",
                 indicatif::HumanDuration(elapsed),
                 fmt_rate(avg_bps),
                 output.display()
-            );
+            )
         }
-        _ => println!("fetched {content_bytes} bytes -> {}", output.display()),
+        _ => format!("fetched {content_bytes} bytes -> {}", output.display()),
     }
 }
 

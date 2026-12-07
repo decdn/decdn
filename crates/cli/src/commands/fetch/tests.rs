@@ -941,15 +941,6 @@ impl tokio::io::AsyncWrite for FailAfter {
     }
 }
 
-/// A streamed fetch whose writer fails mid-stream returns the writer's error
-/// at once. `copy_verified` fails on the write, `StreamDrive::alongside`
-/// returns that result without waiting for the drive, and `copy_stream`
-/// returns before it awaits the drive, so the unfinished drive drops. The
-/// read-ahead window is smaller than the blob, so the drive cannot finish on
-/// its own: awaiting it would wait on a live reader that no longer reads. Any
-/// write error takes this path, a gateway `StallLimit` timeout as much as a
-/// broken pipe. This is what frees a gateway pull slot when its response
-/// stops taking bytes (#2838).
 /// A [`Streamer`] over one scripted source that serves a blob from memory.
 type ScriptedStreamer<'a> = Streamer<
     'a,
@@ -1159,8 +1150,15 @@ async fn unseal_stops_on_a_tampered_chunk_with_only_whole_chunks_written() -> an
         .unwrap_err();
 
     let msg = format!("{err:#}");
-    assert!(msg.contains("chunk 2"), "{msg}");
-    assert!(msg.contains("failed authentication"), "{msg}");
+    assert!(
+        msg.starts_with("unseal: chunk 2 (epoch 0) failed authentication"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("pass --unseal with the key for epoch 0, or the master key"),
+        "{msg}"
+    );
+    assert!(!msg.contains("verified stream"), "{msg}");
     assert_eq!(out.bytes(), plain.get(..2 * CHUNK).unwrap_or_default());
     Ok(())
 }
@@ -1182,11 +1180,50 @@ async fn unseal_names_the_epoch_when_its_key_is_missing() -> anyhow::Result<()> 
         .unwrap_err();
 
     let msg = format!("{err:#}");
-    assert!(msg.contains("no key for epoch 2"), "{msg}");
+    assert!(
+        msg.contains("unseal: no key for epoch 2 (pass --unseal with the key for epoch 2"),
+        "{msg}"
+    );
+    assert!(!msg.contains("verified stream"), "{msg}");
     assert_eq!(out.bytes(), plain.get(..2 * CHUNK).unwrap_or_default());
     Ok(())
 }
 
+/// A persisted staged file reports its length, which `decdn get` prints as
+/// the `fetched N bytes -> path` summary, as a downloaded file's summary.
+#[test]
+fn persisting_a_staged_output_returns_its_length_for_the_summary() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let staged = StagedOutput::beside(&dest)?;
+    staged.temp.as_file().write_all(&[7u8; 1234])?;
+
+    assert_eq!(staged.dest(), dest);
+    let len = staged.persist()?;
+
+    assert_eq!(len, 1234);
+    assert_eq!(std::fs::metadata(&dest)?.len(), 1234);
+    let idle = DeliveryMeter {
+        state: Arc::new(Mutex::new(SpeedState::default())),
+    };
+    assert_eq!(
+        fetch_summary_line(len, &idle, &dest),
+        format!("fetched 1234 bytes -> {}", dest.display())
+    );
+    Ok(())
+}
+
+/// A streamed fetch whose writer fails mid-stream returns the writer's error
+/// at once. `copy_verified` fails on the write, `StreamDrive::alongside`
+/// returns that result without waiting for the drive, and `copy_stream`
+/// returns before it awaits the drive, so the unfinished drive drops. The
+/// read-ahead window is smaller than the blob, so the drive cannot finish on
+/// its own: awaiting it would wait on a live reader that no longer reads. Any
+/// write error takes this path, a gateway `StallLimit` timeout as much as a
+/// broken pipe. This is what frees a gateway pull slot when its response
+/// stops taking bytes (#2838).
 #[tokio::test]
 async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_drive()
 -> anyhow::Result<()> {
