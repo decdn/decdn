@@ -157,6 +157,27 @@ contract DecdnGovernorTest is Test {
         assertEq(gov.getVotes(moved, tp), 111_111);
     }
 
+    /// @notice A predecessor's bytes lower the successor's cap but never count
+    ///         toward its served bytes.
+    function test_getVotes_predecessorBytesDoNotCountAsServed() public {
+        vm.warp(BASE + 2);
+        address moved = address(0xB0B2);
+        address other = address(0xCAFE);
+        uint64 e = _endEpoch();
+        registry.setMigratedTo(operator, moved);
+        registry.setParticipatingSince(moved, FULL_RAMP_SINCE);
+        registry.setDeclaredMbpsAtEpoch(moved, e, 1000);
+
+        feeRouter.setBytes(operator, e - 8, 500_000);
+        feeRouter.setBytes(moved, e, 300_000);
+        feeRouter.setBytes(other, e, 100_000_000);
+        feeRouter.setTotalBytes(e - 8, 500_000);
+        feeRouter.setTotalBytes(e, 100_300_000);
+
+        // cap = 100M × 1000 / 9000 ≫ 800k, so served alone sets the weight.
+        assertEq(gov.getVotes(moved, tp), 300_000);
+    }
+
     /// @notice The cap counts every address in a chain of migrations as the
     ///         operator's own.
     function test_getVotes_predecessorChainBytesDoNotRaiseTheCap() public {

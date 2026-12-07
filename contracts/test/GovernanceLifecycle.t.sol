@@ -340,6 +340,41 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertLt(movedVotes, gov.getVotes(voter2, gov.clock() - 1));
     }
 
+    /// @notice After `migrate`, the old address's window bytes count as the
+    ///         new address's own in its share cap, so they never raise that
+    ///         cap (#3118). The new address serves far above the cap, so the
+    ///         cap sets its weight.
+    function test_votes_migratePredecessorBytesDoNotRaiseTheCap() public {
+        uint256 newPk = 0xBEEF;
+        address moved = vm.addr(newPk);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(newPk, operatorRegistry.migrationDigest(voter1, moved));
+        vm.prank(voter1);
+        operatorRegistry.migrate(moved, abi.encodePacked(r, s, v));
+
+        // The run starts paying capacity for `moved` from the next epoch.
+        vm.warp(block.timestamp + EPOCH);
+        for (uint256 i = 0; i < 7; i++) {
+            _selfDeposit(moved, 5_000_000, 5e6);
+            _selfDeposit(voter2, 1_000_000, 1e6);
+            _selfDeposit(proposer, 1_000_000, 1e6);
+            vm.warp(block.timestamp + EPOCH);
+        }
+
+        uint48 snap = gov.clock() - 1;
+        uint64 endEpoch = uint64(snap / EPOCH) - 1;
+        uint256 predecessor = router.bytesInWindow(voter1, endEpoch, WINDOW_EPOCHS);
+        uint256 served = router.bytesInWindow(moved, endEpoch, WINDOW_EPOCHS);
+        uint256 total = router.totalBytesInWindow(endEpoch, WINDOW_EPOCHS);
+        assertGt(predecessor, 0, "the window still holds the old address's bytes");
+
+        uint256 capBps = gov.voteCapBpsAt(snap);
+        uint256 cap = ((total - predecessor - served) * capBps) / (10_000 - capBps);
+        assertLt(cap, served, "the cap binds");
+        uint256 start = uint256(operatorRegistry.participatingSince(moved)) * EPOCH;
+        uint256 ramp = ((snap - start) * 1e18) / (gov.ageRampMonthsAt(snap) * 30 days);
+        assertEq(gov.getVotes(moved, snap), (cap * ramp) / 1e18);
+    }
+
     function test_lifecycle_FeeRouter_setDeliveryFloor_happy() public {
         uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setDeliveryFloor, (uint256(250))));
         assertFalse(gov.isSensitive(id));

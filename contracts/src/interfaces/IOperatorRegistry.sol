@@ -25,9 +25,9 @@ interface IOperatorRegistry {
     function migratedTo(address operator) external view returns (address);
 
     /// @notice The address that migrated its registration to `newAddress`, or
-    ///         zero. A migration target is always fresh, so each address has
-    ///         at most one predecessor, and a chain of `migratedFrom` reads
-    ///         ends.
+    ///         zero. A migration target has never registered, holds no NodeId
+    ///         and never migrated, so each address has at most one
+    ///         predecessor and a chain of `migratedFrom` reads ends.
     function migratedFrom(address newAddress) external view returns (address);
 
     /// @notice True when `operator` participates in `epoch`: it is registered

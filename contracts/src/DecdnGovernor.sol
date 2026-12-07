@@ -263,8 +263,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     }
 
     /// @dev ADR 036 § Formula. Returns `min(Σ_e min(bytesPerEpoch(e),
-    ///      declaredMbpsAtEpoch(e) × epochLength × 125_000), voteCapBps × total
-    ///      / 10_000) × age_ramp / 1e18`.
+    ///      declaredMbpsAtEpoch(e) × epochLength × 125_000), voteCapBps ×
+    ///      others / (10_000 − voteCapBps)) × age_ramp / 1e18`, where `others`
+    ///      is the window total less the operator's own bytes (`_shareCap`).
     function _getVotes(
         address account,
         uint256 timepoint,
@@ -311,9 +312,9 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     ///      of an address that migrated under that address, so the operator's
     ///      own bytes include the window bytes of every address in its
     ///      `migratedFrom` chain. The walk has no bound, but each link costs
-    ///      the operator a fresh address, an acceptance signature and the
-    ///      migrate's burn, and its gas falls on that operator's own vote
-    ///      reads.
+    ///      the operator a fresh address, an acceptance signature and a
+    ///      tenure restart, and its gas falls only on reads of that
+    ///      operator's votes.
     function _shareCap(address account, uint64 endEpoch, uint64 n, uint256 timepoint) internal view returns (uint256) {
         uint256 own = feeRouter.bytesInWindow(account, endEpoch, n);
         address p = operatorRegistry.migratedFrom(account);
