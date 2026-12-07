@@ -1,7 +1,7 @@
 name: Toolchain bump
 
 # Opens a PR for each new stable Rust release, with every pin site moved by
-# `check_toolchain_pin.py --set` (the only tool that writes the pin) and checked by
+# `check_toolchain_pin.py --set` (which moves every pin site at once) and checked by
 # the same script before the commit. Dependabot cannot do this: it does not
 # read the `toolchain:` input of a dtolnay/rust-toolchain step.
 #
@@ -116,9 +116,9 @@ jobs:
           body="Moves every Rust toolchain pin site from ${CURRENT} to ${STABLE}, the version in the stable channel manifest (https://static.rust-lang.org/dist/channel-rust-stable.toml). \`.github/scripts/check_toolchain_pin.py --set ${STABLE}\` wrote the change and its check passed. Release notes: https://github.com/rust-lang/rust/releases/tag/${STABLE}
 
           Opened by \`.github/workflows/toolchain-bump.yml\`. Close this PR unmerged to decline ${STABLE}; the workflow then waits for the next stable release. Keep the title as it is: the workflow reads the target version from it."
-          # A bump PR to this version that a maintainer closed unmerged is a
-          # decline, so it stays closed. The match is on the target version
-          # only, so a later hand bump of main does not bring it back. Each
+          # A closed, unmerged bump PR to this version counts as a decline, so
+          # it stays closed. The match is on the target version only, so a
+          # later hand bump of main does not bring it back. Each
           # `gh` call runs as a plain assignment, so a failed call fails the
           # step. STABLE is X.Y.Z (the compare step checks it), so it is safe
           # inside the jq filter. `--head` matches a fork's branch of the same

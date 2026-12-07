@@ -228,8 +228,8 @@ def snapshot(repo: Path) -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
 
 
-# `--set` is the only tool that writes the pin. Most tests write with it and
-# then ask the reader, so a site the writer misses shows up as drift.
+# `--set` writes every site. Most tests write with it and then ask the
+# reader, so a site the writer misses shows up as drift.
 
 
 def test_set_round_trips_through_the_check(tmp_path):

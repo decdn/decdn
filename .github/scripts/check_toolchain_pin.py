@@ -31,10 +31,10 @@ is refused rather than skipped. Out of scope: a `RUSTUP_TOOLCHAIN` env var,
 which no workflow here sets. The release images copy prebuilt binaries, so
 the Dockerfile names no `rust:` tag.
 
-`--set X.Y.Z` is the only tool that writes the pin: it moves every site the
-reader enumerates, plus the exact prose mentions of the old version in
-PROSE_FILES, and then runs the same check, so a site the writer misses fails
-the run. The check does not read the prose files.
+`--set X.Y.Z` moves every site the reader enumerates, plus the exact prose
+mentions of the old version in PROSE_FILES, and then runs the same check, so
+a site the writer misses fails the run. The check does not read the prose
+files.
 `.github/workflows/toolchain-bump.yml` runs it for each new stable release.
 
 Run: .github/scripts/check-toolchain-pin.sh [--set X.Y.Z]
