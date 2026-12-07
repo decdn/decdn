@@ -33,7 +33,7 @@ def build_repo(
     """A repo with the three kinds of site.
 
     `refs` maps a workflow filename to the action versions it references; the
-    default is two workflows carrying two refs each, like ci.yml/release.yml.
+    default is two workflows, `ci.yml` with two refs and `release.yml` with one.
     """
     if refs is None:
         refs = {"ci.yml": ["1.95.0", "1.95.0"], "release.yml": ["1.95.0"]}
