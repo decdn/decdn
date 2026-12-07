@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::credential::{CredentialSlot, CredentialView, FundingNeeded, QuoteMax, unix_now};
 use crate::fault::{Fault, classify};
+use crate::ledgers::LaneLedgers;
 use crate::recovery::{RecoveryGate, SwapStep, after_step};
 use crate::scheduler::{
     Connecting, connect_future, drain_builds, fold_late_escrow, key_spend, sleep_until_opt,
@@ -58,7 +59,9 @@ use crate::streamer::StreamCandidate;
 /// at the raised deposit, or at the same deposit after a step that settles.
 /// A delegated fetch passes its `credentials`: the step is then the bounded
 /// wait for a swapped credential, and the open ends with a typed
-/// [`crate::FundingNeeded`], as [`crate::acquire`] does.
+/// [`crate::FundingNeeded`], as [`crate::acquire`] does. `ledgers` is the
+/// registry of a run whose fetches share lanes: every voucher the run signed
+/// under the capability's key counts against its cap, at whichever node.
 ///
 /// The stop never interrupts a recovery step: a give-up or a halt takes
 /// effect once the step returns. A lane build still in flight when the stop
@@ -85,6 +88,7 @@ pub async fn first_open<'p, P, F, T, O, Fut>(
     funder: &F,
     gate: &RecoveryGate,
     credentials: Option<&CredentialSlot>,
+    ledgers: Option<&LaneLedgers>,
     open: O,
 ) -> anyhow::Result<(Address, T)>
 where
@@ -101,6 +105,7 @@ where
         funder,
         gate,
         credentials,
+        ledgers,
         &open,
         &mut connecting,
         &ended,
@@ -144,6 +149,7 @@ async fn open_loop<'p, P, F, T, O, Fut>(
     funder: &F,
     gate: &RecoveryGate,
     credentials: Option<&CredentialSlot>,
+    ledgers: Option<&LaneLedgers>,
     open: &O,
     connecting: &mut Option<Connecting<'p, P::Source>>,
     ended: &CancellationToken,
@@ -159,7 +165,7 @@ where
     // The recovery steps that topped up or settled, as this open last saw
     // them ([`RecoveryGate::step`]).
     let mut top_ups_seen = gate.top_ups();
-    let mut delegate = Delegate::new(credentials);
+    let mut delegate = Delegate::new(credentials, ledgers);
     // Sources a transient `open` error holds off, until the instant given.
     let mut held_off: HashMap<Address, Instant> = HashMap::new();
     let mut opening: Option<(Address, Pin<Box<Fut>>)> = None;
@@ -310,18 +316,21 @@ where
     Ok(raised.max(deposit))
 }
 
-/// A first open's delegated credential: the slot, the generation its built
-/// lanes sign under, and whether a node refused the capability itself since.
+/// A first open's delegated credential: the slot, the run's lane registry, the
+/// generation its built lanes sign under, and whether a node refused the
+/// capability itself since.
 struct Delegate<'a> {
     slot: Option<&'a CredentialSlot>,
+    ledgers: Option<&'a LaneLedgers>,
     generation_seen: u64,
     capability_refused: bool,
 }
 
 impl<'a> Delegate<'a> {
-    fn new(slot: Option<&'a CredentialSlot>) -> Self {
+    fn new(slot: Option<&'a CredentialSlot>, ledgers: Option<&'a LaneLedgers>) -> Self {
         Self {
             slot,
+            ledgers,
             generation_seen: slot.map_or(0, CredentialSlot::generation),
             capability_refused: false,
         }
@@ -370,7 +379,7 @@ impl<'a> Delegate<'a> {
         };
         let view = CredentialView::of(
             &slot.current(),
-            key_spend(slot, &sources.built_lanes(), None),
+            key_spend(slot, &sources.built_lanes(), self.ledgers),
             0,
             &QuoteMax::default(),
             unix_now(),
