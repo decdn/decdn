@@ -1,12 +1,14 @@
-//! `decdn seal` and `decdn seal derive`: the publisher side of sealed blobs.
+//! `decdn seal`, `decdn seal key-gen` and `decdn seal derive`: the publisher
+//! side of sealed blobs.
 //!
 //! `decdn seal` streams a plaintext through [`SealWriter`] into a sealed blob
 //! and reports the blob's `decdn:` URI, its content id and its epoch count. A
 //! file output is staged beside its path and renamed once the whole blob is
-//! sealed, so a failed run leaves nothing at the path. `decdn seal derive`
-//! turns the master key into the epoch key of one epoch of one sealed object.
-//! The master key is read from its text, `$NAME` or stdin, and is never
-//! printed.
+//! sealed, so a failed run leaves nothing at the path. `decdn seal key-gen`
+//! prints a fresh master key. `decdn seal derive` turns the master key into
+//! the epoch key of one epoch of one sealed object. A command that takes the
+//! master key reads it from its text, `env:NAME` or stdin, and never prints
+//! it.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -58,9 +60,23 @@ impl SealReport {
 /// run leaves nothing at a file output.
 pub async fn seal_dispatch(args: &SealArgs) -> anyhow::Result<()> {
     match &args.command {
+        Some(SealCommand::KeyGen) => key_gen(),
         Some(SealCommand::Derive(derive_args)) => derive(derive_args),
         None => seal(args).await,
     }
+}
+
+/// `decdn seal key-gen`: print a fresh master key on stdout.
+pub(crate) fn key_gen() -> anyhow::Result<()> {
+    println!("{}", new_master_key()?);
+    Ok(())
+}
+
+/// The `sealm1_` text [`key_gen`] prints: a fresh random master key.
+pub(crate) fn new_master_key() -> anyhow::Result<String> {
+    Ok(MasterKey::generate()
+        .context("draw a master key from the random source")?
+        .to_string())
 }
 
 /// `decdn seal`: seal the input into the output and print the report to
@@ -235,13 +251,14 @@ pub(crate) fn derive(args: &DeriveArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `seale1_` text [`derive()`] prints.
+/// The `seale1_` text [`derive()`] prints. The object comes from `--blob`
+/// when given, and from `--content-id` otherwise; the parser holds exactly
+/// one of them.
 pub(crate) fn derived_key(args: &DeriveArgs) -> anyhow::Result<String> {
-    let content_id = match (&args.blob, &args.content_id) {
-        (Some(blob), None) => header_of(blob)?.content_id,
-        (None, Some(hex)) => ContentId::from_str(hex)
+    let content_id = match &args.blob {
+        Some(blob) => header_of(blob)?.content_id,
+        None => ContentId::from_str(args.content_id.as_deref().unwrap_or_default())
             .map_err(|_| anyhow::anyhow!("--content-id is not 32 hex digits"))?,
-        _ => anyhow::bail!("give the object by --blob or by --content-id"),
     };
     let master = MasterKey::from_str(&read_key_text(&args.key)?)
         .map_err(|_| anyhow::anyhow!("--key is not a master key (`sealm1_...`)"))?;

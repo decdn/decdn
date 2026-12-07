@@ -27,7 +27,7 @@ fn parse(argv: &[&str]) -> Result<SealArgs, clap::Error> {
 fn derive_args(argv: &[&str]) -> DeriveArgs {
     match parse(&[&["derive"], argv].concat()).unwrap().command {
         Some(SealCommand::Derive(derive)) => derive,
-        None => panic!("parsed no derive"),
+        other => panic!("parsed {other:?}, not derive"),
     }
 }
 
@@ -107,6 +107,73 @@ async fn seal_with_epoch_size_writes_the_epoch_chunks_the_header_names() {
     let blob = std::fs::read(&output).unwrap();
     assert_eq!(Header::decode(&blob).unwrap().epoch_chunks, 0);
     assert_eq!(report.epochs, 1);
+}
+
+/// An empty input is one chunk, so one epoch, with or without
+/// `--epoch-size`, and it opens back to nothing.
+#[tokio::test]
+async fn empty_input_reports_one_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    for extra in [&[][..], &["--epoch-size", "1"][..]] {
+        let (report, output) = seal_file(&master, dir.path(), b"", extra).await.unwrap();
+        assert_eq!(report.epochs, 1, "{extra:?}");
+        let blob = std::fs::read(&output).unwrap();
+        let keys = all_epoch_keys(&master, &blob, 1);
+        assert!(decdn_seal::open(&keys, &blob).unwrap().is_empty());
+    }
+}
+
+/// An input that is an exact multiple of the chunk size adds no empty chunk,
+/// so no extra epoch.
+#[tokio::test]
+async fn exact_chunk_multiple_reports_no_extra_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let data = plain(2 * CHUNK);
+    let (report, output) = seal_file(&master, dir.path(), &data, &["--epoch-size", "65536"])
+        .await
+        .unwrap();
+    assert_eq!(report.epochs, 2);
+    let blob = std::fs::read(&output).unwrap();
+    let keys = all_epoch_keys(&master, &blob, 2);
+    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+}
+
+/// An `--epoch-size` of 2^48 bytes is 2^32 chunks, one more than the header's
+/// 32-bit field holds.
+#[tokio::test]
+async fn epoch_size_too_large_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let err = seal_file(
+        &master,
+        dir.path(),
+        b"x",
+        &["--epoch-size", "281474976710656"],
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("too large"), "{err:#}");
+    assert!(!dir.path().join("out.sealed").exists());
+}
+
+/// `seal key-gen` prints a master key, a fresh one each run.
+#[test]
+fn key_gen_prints_a_fresh_master_key() {
+    let one = super::new_master_key().unwrap();
+    let two = super::new_master_key().unwrap();
+    MasterKey::from_str(&one).unwrap();
+    MasterKey::from_str(&two).unwrap();
+    assert_ne!(one, two);
+
+    let args = parse(&["key-gen"]).unwrap();
+    assert!(matches!(args.command, Some(SealCommand::KeyGen)));
+    assert!(
+        parse(&["key-gen", "--key", "k"]).is_err(),
+        "key-gen takes no flags"
+    );
+    assert!(parse(&["--key", "k", "key-gen"]).is_err());
 }
 
 #[tokio::test]
@@ -274,25 +341,32 @@ fn derive_from_blob_and_from_content_id_agree() {
     assert!(from_blob.starts_with("seale1_0_"), "{from_blob}");
 }
 
+/// The parser holds exactly one of `--blob` and `--content-id`: both, or
+/// neither, is a usage error before the command runs.
 #[test]
 fn derive_takes_exactly_one_of_blob_and_content_id() {
     let key = MasterKey::generate().unwrap().to_string();
-    assert!(
-        parse(&[
-            "derive",
-            "--key",
-            &key,
-            "--blob",
-            "a",
-            "--content-id",
-            "b",
-            "--epoch",
-            "0"
-        ])
-        .is_err()
+    let both = parse(&[
+        "derive",
+        "--key",
+        &key,
+        "--blob",
+        "a",
+        "--content-id",
+        "b",
+        "--epoch",
+        "0",
+    ])
+    .unwrap_err();
+    assert_eq!(both.kind(), clap::error::ErrorKind::ArgumentConflict);
+    let neither = parse(&["derive", "--key", &key, "--epoch", "0"]).unwrap_err();
+    assert_eq!(
+        neither.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
     );
-    let neither = derive_args(&["--key", &key, "--epoch", "0"]);
-    assert!(derived_key(&neither).is_err());
+    let usage = neither.to_string();
+    assert!(usage.contains("--blob"), "{usage}");
+    assert!(usage.contains("--content-id"), "{usage}");
     let bad_id = derive_args(&["--key", &key, "--content-id", "zz", "--epoch", "0"]);
     assert!(format!("{:#}", derived_key(&bad_id).unwrap_err()).contains("32 hex"));
 }
