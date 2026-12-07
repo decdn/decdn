@@ -17,7 +17,7 @@ struct Scripted {
 impl Credentials for Scripted {
     type Credential = u32;
 
-    fn stored(&self) -> Option<u32> {
+    async fn stored(&self) -> Option<u32> {
         Some(0)
     }
 

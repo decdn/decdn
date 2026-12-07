@@ -15,12 +15,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use alloy::sol_types::SolCall as _;
 use anyhow::Context;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::ensure_decdn_cli_built;
 use decdn_e2e::node::NodeFixture;
 use decdn_e2e::pool_owner::PoolOwner;
 use decdn_e2e::sponsor::TOKEN;
+use decdn_incentive::payment_pool::PaymentPool;
 
 const MIB: usize = 1024 * 1024;
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
@@ -38,10 +40,18 @@ async fn run() -> anyhow::Result<()> {
     python_bindings(dir.path())?;
 
     let chain = ChainFixture::launch().await?;
-    let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 8 * MIB));
-    let (node, hashes) =
-        NodeFixture::launch_with_blobs(&chain, "US", &[&warm, &small, &large]).await?;
-    let [warm_hash, small_hash, large_hash] = hashes.as_slice() else {
+    let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 32 * MIB));
+    let bundle = serde_json::json!({
+        "version": 1,
+        "entries": [
+            {"path": "a/small.bin", "hash": blake3::hash(&small).to_hex().as_str()},
+            {"path": "large.bin", "hash": blake3::hash(&large).to_hex().as_str()},
+        ],
+    })
+    .to_string();
+    let served = [&warm, &small, &large, bundle.as_bytes()];
+    let (node, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &served).await?;
+    let [warm_hash, small_hash, large_hash, bundle_hash] = hashes.as_slice() else {
         anyhow::bail!("one hash per blob, not {hashes:?}")
     };
     let owner = PoolOwner::open(&chain, &node, warm_hash).await?;
@@ -65,11 +75,20 @@ async fn run() -> anyhow::Result<()> {
         "payment_chain_id": chain.chain_id(),
         "payment_pool": chain.addrs().payment_pool.to_string(),
     });
+    let close_pool = PaymentPool::closePoolCall {
+        poolId: owner.pool_id,
+    };
     let settings = serde_json::json!({
         "scratch": dir.path(),
         "sponsor": {"url": sponsor.base(), "token": TOKEN},
         "network": network,
         "blobs": blobs,
+        "bundle": {"uri": format!("decdn:{}/", bundle_hash.to_hex())},
+        "close_pool": {
+            "from": owner.address.to_string(),
+            "to": chain.addrs().payment_pool.to_string(),
+            "data": alloy::hex::encode_prefixed(close_pool.abi_encode()),
+        },
     });
 
     let output = tokio::process::Command::new("python3")

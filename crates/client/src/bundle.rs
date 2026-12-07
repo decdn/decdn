@@ -863,6 +863,7 @@ pub struct BundlePullerBuilder {
     max_lane_streams: usize,
     max_rate_per_mb: u64,
     max_blob_bytes: u64,
+    run_store: run_store::RunStore,
     interactive: bool,
     give_up_after: Option<Duration>,
     observer: Option<Arc<dyn BundleObserver>>,
@@ -910,6 +911,7 @@ impl BundlePuller {
             max_lane_streams: 4,
             max_rate_per_mb: 0,
             max_blob_bytes: 1 << 40,
+            run_store: run_store::RunStore::default(),
             interactive: false,
             give_up_after: None,
             observer: None,
@@ -1058,6 +1060,14 @@ impl BundlePullerBuilder {
     /// The largest blob one entry fetches (1 TiB by default).
     pub const fn max_blob_bytes(mut self, bytes: u64) -> Self {
         self.max_blob_bytes = bytes;
+        self
+    }
+
+    /// Keep an unfinished pull's bytes apart from those of pulls of other
+    /// targets into the same directory, which otherwise go once one of them
+    /// lands every file. `target` is one path component.
+    pub(crate) fn staging_target(mut self, target: String) -> Self {
+        self.run_store = run_store::RunStore::of_target(target);
         self
     }
 
@@ -1217,7 +1227,7 @@ impl BundlePullerBuilder {
             hints: self.hints,
             evidence: self.evidence,
             rate_samples: std::sync::Mutex::default(),
-            run_store: run_store::RunStore::default(),
+            run_store: self.run_store,
         };
         Ok(BundlePuller { ctx })
     }

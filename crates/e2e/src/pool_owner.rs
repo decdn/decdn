@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use alloy::primitives::{B256, U256};
+use alloy::primitives::{Address, B256, U256};
 use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_incentive::eth_identity;
@@ -33,6 +33,8 @@ const KEYSTORE_PASSWORD: &str = "pool-owner-e2e-password";
 pub struct PoolOwner {
     dir: tempfile::TempDir,
     keystore: PathBuf,
+    /// The owner's address.
+    pub address: Address,
     /// The pool the owner opened.
     pub pool_id: B256,
 }
@@ -78,6 +80,7 @@ impl PoolOwner {
         let owner = Self {
             dir,
             keystore,
+            address: owner,
             pool_id,
         };
         owner.warm_up(chain, node, warm).await?;

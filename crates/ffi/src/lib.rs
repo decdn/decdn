@@ -12,7 +12,7 @@
 //!
 //! A Python application calls `uniffi_set_default_event_loop(loop)` first:
 //! the client calls its [`TokenSource`] from a thread of its own, which has no
-//! event loop.
+//! event loop. See [`SponsoredClient::open`].
 
 use std::fmt::Display;
 use std::str::FromStr;
@@ -84,8 +84,8 @@ fn parse<T: FromStr<Err: Display>>(setting: &str, text: &str) -> Result<T, Clien
 /// Why the client or a pull failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum ClientError {
-    /// The pull was cancelled, or its client shut down. A later pull into the
-    /// same directory resumes.
+    /// The pull was cancelled, or its client shut down. A later pull of the
+    /// same URI into the same directory resumes.
     #[error("the pull was cancelled")]
     Cancelled,
     /// Another client is using the data directory.
@@ -189,7 +189,7 @@ pub trait TokenSource: Send + Sync {
     ///
     /// The client calls it for a key that has paid for nothing yet. It may
     /// call it again for the same address when an earlier call failed. A pull
-    /// waits as long as the call takes.
+    /// waits as long as the call takes, so give the call a time limit.
     async fn token(&self, address: String) -> Result<String, TokenError>;
 }
 
@@ -220,7 +220,7 @@ pub enum Phase {
 
 /// How far a pull is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
-pub struct Progress {
+pub struct PullProgress {
     /// What the pull is doing.
     pub phase: Phase,
     /// The verified bytes of its files.
@@ -255,6 +255,12 @@ pub struct SponsoredClient(sponsored::SponsoredClient);
 impl SponsoredClient {
     /// Open a client, which gets its tokens from `tokens`. Nothing is asked
     /// or downloaded until the first [`Self::pull`].
+    ///
+    /// In Python, call `uniffi_set_default_event_loop` with the running event
+    /// loop first, and keep that loop running while the client is open: a
+    /// token is asked for on it, and a pull that cannot ask waits forever.
+    /// End with `shutdown`, also after an error: an interpreter that exits
+    /// with a client open can crash.
     #[uniffi::constructor]
     pub async fn open(
         config: ClientConfig,
@@ -301,9 +307,9 @@ pub struct SponsoredPull(sponsored::SponsoredPull);
 impl SponsoredPull {
     /// How far the pull is.
     #[must_use]
-    pub fn progress(&self) -> Progress {
+    pub fn progress(&self) -> PullProgress {
         let progress = self.0.progress();
-        Progress {
+        PullProgress {
             phase: match progress.phase {
                 sponsored::Phase::Queued => Phase::Queued,
                 sponsored::Phase::Finding => Phase::Finding,
@@ -319,7 +325,8 @@ impl SponsoredPull {
     }
 
     /// Stop the pull. [`Self::wait`] returns once it has stopped. What it
-    /// downloaded is kept, and a later pull into the same directory resumes.
+    /// downloaded is kept, and a later pull of the same URI into the same
+    /// directory resumes.
     pub fn cancel(&self) {
         self.0.cancel();
     }

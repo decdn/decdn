@@ -23,7 +23,7 @@ use crate::bundle::{
 };
 use crate::credential::{Credential, CredentialSlot};
 use crate::session::{ChainConfig, PullSite};
-use crate::uri::UriTarget;
+use crate::uri::{DecdnUri, UriTarget};
 
 /// Run a client until `closing` fires, then drop all it holds. `ready` gets
 /// whether it opened.
@@ -137,13 +137,7 @@ impl Worker {
             }
         };
         let end = fetch(&mut puller, job, found).await;
-        // An attempt that did not get the manifest keeps none of its bytes,
-        // so the next would verify the same ones.
-        let verified = if found.manifest.is_some() {
-            puller.verified_bytes()
-        } else {
-            0
-        };
+        let verified = puller.verified_bytes();
         puller.finish().await;
         Attempted { verified, end }
     }
@@ -196,6 +190,7 @@ impl Worker {
         )
         .relays(relays.clone())
         .namespace(job.request.uri.namespace)
+        .staging_target(staging_target(&job.request.uri))
         .observer(Arc::new(Observer(Arc::clone(&job.state))))
         .build()
         .await
@@ -264,8 +259,13 @@ struct Asking<'a> {
 impl Credentials for Asking<'_> {
     type Credential = Credential;
 
-    fn stored(&self) -> Option<Credential> {
-        self.keyring.stored()
+    async fn stored(&self) -> Option<Credential> {
+        tokio::select! {
+            biased;
+            // The renewal that follows ends the pull.
+            () = self.state.cancel.cancelled() => None,
+            stored = self.keyring.stored() => stored,
+        }
     }
 
     async fn renew(&mut self) -> Result<Credential, SponsoredError> {
@@ -297,6 +297,17 @@ pub(super) fn check(request: &PullRequest) -> Result<(), SponsoredError> {
             "the file name {name:?} cannot be used: {problem}"
         )))
     })
+}
+
+/// The directory name a pull of `uri` stages under, one per thing a pull can
+/// land: a pull resumes from it, whatever else lands in the same directory.
+pub(super) fn staging_target(uri: &DecdnUri) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&uri.hash);
+    if let UriTarget::BundleEntry(path) = &uri.target {
+        hasher.update(path.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 /// What a pull of a lone blob lands: it, as the one file of a bundle.

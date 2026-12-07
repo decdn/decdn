@@ -10,8 +10,8 @@ pub(super) trait Credentials {
     /// What an attempt pays with.
     type Credential;
 
-    /// The stored credential, while it has time left to pay with.
-    fn stored(&self) -> Option<Self::Credential>;
+    /// The stored credential, while it can pay.
+    async fn stored(&self) -> Option<Self::Credential>;
 
     /// A new credential from the application, for a key that has signed
     /// nothing.
@@ -19,7 +19,7 @@ pub(super) trait Credentials {
 
     /// The stored credential, or a new one when none is stored.
     async fn current(&mut self) -> Result<Self::Credential, SponsoredError> {
-        match self.stored() {
+        match self.stored().await {
             Some(credential) => Ok(credential),
             None => self.renew().await,
         }

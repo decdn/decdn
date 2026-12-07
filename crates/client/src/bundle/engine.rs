@@ -1494,11 +1494,11 @@ pub(super) struct PullCtx<P: Provider + Clone> {
 }
 
 impl<P: Provider + Clone> PullCtx<P> {
-    /// The run's store for `out_root` ([`RunStore::open`]). A store that
+    /// The run's store in `staging_dir` ([`RunStore::open`]). A store that
     /// cannot open logs at `debug` and reads as none: the fetch that follows
     /// surfaces the fault.
-    async fn store_at(&self, out_root: &Path) -> Option<&BlobDir> {
-        self.run_store.open(out_root).await.map_or_else(
+    async fn store_at(&self, staging_dir: &Path) -> Option<&BlobDir> {
+        self.run_store.open(staging_dir).await.map_or_else(
             |e| {
                 tracing::debug!("could not open the download store: {e:#}");
                 None
@@ -1577,7 +1577,7 @@ impl<P: Provider + Clone> PullCtx<P> {
     ///
     /// The store cannot open.
     async fn entry_store(&self, staging: &Path) -> anyhow::Result<BlobDir> {
-        Ok(self.run_store.open(out_root_of(staging)?).await?.clone())
+        Ok(self.run_store.open(staging_dir_of(staging)?).await?.clone())
     }
 
     /// One entry's holders: the pinned node, opened for the blob's proven
@@ -2179,7 +2179,7 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// The staging file is removed once read back — a manifest fetch has
     /// nothing further to resume once its bytes are safely in memory.
     async fn fetch_to_memory(&self, hash: [u8; 32], out_root: &Path) -> anyhow::Result<Vec<u8>> {
-        let staging = staging_path(out_root, hash)?;
+        let staging = staging_path(&self.run_store.staging_dir(out_root), hash)?;
         // The manifest blob fetch is silent (no bar): `progress` is disabled here
         // anyway, and the per-file bars belong to the entries, not the manifest.
         let _slot = FetchSlot::acquire(&self.gate).await?;
@@ -2234,7 +2234,7 @@ impl<P: Provider + Clone> PullCtx<P> {
         let mut disk = resolve_disk_state(entries, &saved, out_root, overwrite).await;
         // The run's outstanding work starts at what the groups that still
         // fetch plan to pay for.
-        let store = self.store_at(out_root).await;
+        let store = self.store_at(&self.run_store.staging_dir(out_root)).await;
         disk.work = planned_work(entries, &landing, overwrite, &disk, store).await;
         let outstanding = disk
             .work
@@ -2475,7 +2475,7 @@ impl<P: Provider + Clone> PullCtx<P> {
 
         // What earlier runs already fetched of this blob: read now, before
         // any drive of this run adds to it.
-        let store = self.store_at(out_root_of(staging)?).await;
+        let store = self.store_at(staging_dir_of(staging)?).await;
         let resumed = resumed_spans(store, hash).await;
 
         // Until the first byte lands, the entry is discovering holders — surfaced so
@@ -2584,7 +2584,7 @@ impl<P: Provider + Clone> PullCtx<P> {
         // up mid-fetch. The staging path derived from `out_root`
         // is only created once a group actually has something to write, never for
         // an all-skipped group.
-        let staging = match staging_path(landing.root(), hash) {
+        let staging = match staging_path(&self.run_store.staging_dir(landing.root()), hash) {
             Ok(p) => p,
             Err(e) => return GroupRun::done(fail_all(slots, &e)),
         };
@@ -2810,17 +2810,16 @@ fn hash_file(path: &Path) -> anyhow::Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// The directory a run pulls into, given one of its staging paths
-/// (`<out_root>/.decdn-partial/<hex>`, [`staging_path`]).
+/// The staging directory ([`RunStore::staging_dir`]) of a path in it
+/// ([`staging_path`]).
 ///
 /// # Errors
 ///
-/// `staging` is not two levels below a directory.
-fn out_root_of(staging: &Path) -> anyhow::Result<&Path> {
+/// `staging` is in no directory.
+fn staging_dir_of(staging: &Path) -> anyhow::Result<&Path> {
     staging
         .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| anyhow!("staging path {} has no output root", staging.display()))
+        .ok_or_else(|| anyhow!("staging path {} is in no directory", staging.display()))
 }
 
 /// The blob cap a manifest fetch runs under, given the run's `max_blob_bytes`:
@@ -2834,17 +2833,16 @@ fn manifest_cap_bytes(max_blob_bytes: u64) -> u64 {
 }
 
 /// Per-hash staging file an entry's fetch finalizes to before `fetch_group`
-/// materializes it at the manifest's destination path(s) —
-/// `<out_root>/.decdn-partial/<hex>` (#1497). This is the *plain* final path:
+/// materializes it at the manifest's destination path(s): `<dir>/<hex>`, in
+/// the puller's staging directory `dir` ([`RunStore::staging_dir`], #1497). This is the *plain* final path:
 /// the run's store ([`RunStore`]) exports the blob to `<hex>` once complete.
 /// The store is what survives an interrupted pull — a rerun resumes from it
 /// rather than re-paying for bytes already landed.
 /// Creates the staging directory (idempotent, and only ever called once a
 /// group has real work to do — an all-skipped group never creates one) but
 /// not the file itself; the store's export does that.
-fn staging_path(out_root: &Path, hash: [u8; 32]) -> anyhow::Result<PathBuf> {
-    let dir = out_root.join(STAGING_DIR);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+fn staging_path(dir: &Path, hash: [u8; 32]) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = blake3::Hash::from_bytes(hash).to_hex().to_string();
     Ok(dir.join(name))
 }

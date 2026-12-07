@@ -10,6 +10,10 @@
 //! fetches again. When every pull settled, each pull's whole staging
 //! directory (`<out_root>/.decdn-partial/`) goes too: what it still holds
 //! belongs to entries no pull selected, which a later pull fetches again.
+//!
+//! A puller with a target ([`RunStore::of_target`]) stages in
+//! `<out_root>/.decdn-partial/<target>/` instead, so pulls of different
+//! targets into one directory keep their own bytes.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,6 +26,9 @@ use crate::ranged_store::{BlobDir, StaleStoreEntry};
 /// The store a bundle puller fetches every entry into. See the module docs.
 #[derive(Debug, Default)]
 pub(super) struct RunStore {
+    /// The directory under [`STAGING_DIR`] this puller stages in, if not that
+    /// one itself.
+    target: Option<String>,
     /// The open store, once a fetch or a read needed it.
     dir: tokio::sync::OnceCell<BlobDir>,
     /// Pulls started.
@@ -36,13 +43,32 @@ pub(super) struct RunStore {
 }
 
 impl RunStore {
-    /// The puller's store for `out_root`, opened (and created) on first use.
+    /// The store of a puller that stages apart from other targets' pulls.
+    /// `target` is one path component.
+    pub(super) fn of_target(target: String) -> Self {
+        Self {
+            target: Some(target),
+            ..Self::default()
+        }
+    }
+
+    /// Where the puller stages what it pulls into `out_root`.
+    pub(super) fn staging_dir(&self, out_root: &Path) -> PathBuf {
+        let dir = out_root.join(STAGING_DIR);
+        match &self.target {
+            Some(target) => dir.join(target),
+            None => dir,
+        }
+    }
+
+    /// The puller's store in `staging_dir` ([`Self::staging_dir`]), opened
+    /// (and created) on first use.
     ///
     /// # Errors
     ///
     /// The store cannot open.
-    pub(super) async fn open(&self, out_root: &Path) -> anyhow::Result<&BlobDir> {
-        let path = out_root.join(STAGING_DIR).join("store");
+    pub(super) async fn open(&self, staging_dir: &Path) -> anyhow::Result<&BlobDir> {
+        let path = staging_dir.join("store");
         self.dir.get_or_try_init(|| BlobDir::open(&path)).await
     }
 
@@ -52,7 +78,7 @@ impl RunStore {
         self.staging
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(out_root.join(STAGING_DIR));
+            .push(self.staging_dir(out_root));
     }
 
     /// Record that a pull settled every entry.
@@ -98,17 +124,29 @@ impl RunStore {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         for dir in staging {
-            match tokio::fs::remove_dir_all(&dir).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        dir = %dir.display(),
-                        "removing the staging directory"
-                    );
-                }
+            remove_dir(&dir).await;
+            if self.target.is_some()
+                && let Some(shared) = dir.parent()
+            {
+                // Fails while another target's pull has left work there.
+                let _ = tokio::fs::remove_dir(shared).await;
             }
+        }
+    }
+}
+
+/// Remove the staging directory `dir` and all it holds. A failure only leaves
+/// clutter.
+async fn remove_dir(dir: &Path) {
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                dir = %dir.display(),
+                "removing the staging directory"
+            );
         }
     }
 }

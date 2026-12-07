@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use alloy::primitives::B256;
 use alloy::signers::local::PrivateKeySigner;
+use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::payment_pool::PaymentPool::Status;
 use decdn_incentive::{CapabilityGrant, Deployment};
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +23,8 @@ const KEY_FILE: &str = "delegate.json";
 
 /// The on-chain half of the token check.
 pub(super) trait GrantCheck {
-    /// Whether the payment pool accepts `grant`'s signature.
+    /// Whether the payment pool pays for `grant`: [`SponsoredError::BadToken`]
+    /// when it does not, and any other error when the chain cannot say.
     async fn check(&self, grant: &CapabilityGrant) -> Result<(), SponsoredError>;
 }
 
@@ -43,13 +46,37 @@ impl GrantCheck for OnChain {
             },
         )
         .await
-        .map(|_pool| ())
         .map_err(|e| match e {
             CapabilityPoolError::Malformed(_) | CapabilityPoolError::NoMatch(_) => {
                 SponsoredError::BadToken(e.to_string())
             }
             CapabilityPoolError::Unread(_) => SponsoredError::Other(e.to_string()),
-        })
+        })?;
+        let read = async || -> anyhow::Result<_> {
+            let rpc = crate::provider::build_read_provider(&self.0.rpc_url)?;
+            let contract = PaymentPool::new(self.0.deployment.payment_pool, rpc);
+            let pool = contract.getPool(grant.pool_id).call().await?;
+            let used = contract
+                .getAuthorization(grant.pool_id, grant.signer)
+                .call()
+                .await?;
+            Ok((pool.status, used.spent))
+        };
+        let (status, spent) = read().await.map_err(|e| other(&e))?;
+        cannot_pay(grant, status, spent)
+            .map_or(Ok(()), |why| Err(SponsoredError::BadToken(why.to_owned())))
+    }
+}
+
+/// Why a pool in `status`, which has paid out `spent` for `grant`'s key,
+/// pays nothing more for it.
+const fn cannot_pay(grant: &CapabilityGrant, status: Status, spent: u64) -> Option<&'static str> {
+    if !matches!(status, Status::Open) {
+        Some("its payment pool is closed or closing")
+    } else if spent >= grant.spending_cap {
+        Some("its spending cap is spent")
+    } else {
+        None
     }
 }
 
@@ -190,11 +217,18 @@ fn parse_token(
 impl<G: GrantCheck> Credentials for Keyring<G> {
     type Credential = Credential;
 
-    fn stored(&self) -> Option<Credential> {
+    async fn stored(&self) -> Option<Credential> {
         let Issued { key, token } = self.file.current.as_ref()?;
         let signer = PrivateKeySigner::from_bytes(key).ok()?;
-        let (_grant, credential) = parse_token(token, signer).ok()?;
-        Some(credential)
+        let (grant, credential) = parse_token(token, signer).ok()?;
+        match self.on_chain.check(&grant).await {
+            Err(SponsoredError::BadToken(why)) => {
+                tracing::info!(why, "the stored capability no longer pays");
+                None
+            }
+            // A chain that cannot be read says nothing about the capability.
+            Ok(()) | Err(_) => Some(credential),
+        }
     }
 
     async fn renew(&mut self) -> Result<Credential, SponsoredError> {
@@ -218,8 +252,21 @@ impl<G: GrantCheck> Credentials for Keyring<G> {
             .token(signer.address())
             .await
             .map_err(|e| SponsoredError::Token(e.to_string()))?;
-        let (grant, credential) = parse_token(&token, signer)?;
-        self.on_chain.check(&grant).await?;
+        let checked = match parse_token(&token, signer) {
+            Ok((grant, credential)) => self
+                .on_chain
+                .check(&grant)
+                .await
+                .map(|()| (grant, credential)),
+            Err(e) => Err(e),
+        };
+        if matches!(checked, Err(SponsoredError::BadToken(_))) {
+            // A backend that gives each key one token would give this one the
+            // same again.
+            self.file.pending = None;
+            self.save()?;
+        }
+        let (grant, credential) = checked?;
         self.file.current = Some(Issued {
             key,
             token: grant.to_token(),

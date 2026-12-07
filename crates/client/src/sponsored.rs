@@ -63,8 +63,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SponsoredError {
-    /// The pull was cancelled, or its client closed. A later pull into the
-    /// same directory resumes.
+    /// The pull was cancelled, or its client closed. A later pull of the same
+    /// URI into the same directory resumes.
     #[error("the pull was cancelled")]
     Cancelled,
     /// Another client has the data directory open.
@@ -208,6 +208,10 @@ impl SponsoredClient {
             request,
             state: Arc::clone(&state),
         });
+        // A job sent while the thread drops its queue can stay in it.
+        if self.closing.is_cancelled() {
+            state.cancel();
+        }
         SponsoredPull { state }
     }
 
@@ -239,7 +243,8 @@ impl SponsoredPull {
     }
 
     /// Stop the pull. [`Self::wait`] returns once it has stopped. What it
-    /// downloaded is kept, and a later pull into the same directory resumes.
+    /// downloaded is kept, and a later pull of the same URI into the same
+    /// directory resumes.
     pub fn cancel(&self) {
         self.state.cancel();
     }

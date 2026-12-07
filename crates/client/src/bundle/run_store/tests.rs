@@ -31,7 +31,7 @@ async fn a_pull_that_settled_every_entry_removes_the_staging_directory() -> anyh
     let out = tempfile::tempdir()?;
     let run = RunStore::default();
     run.pull_started(out.path());
-    run.open(out.path()).await?;
+    run.open(&run.staging_dir(out.path())).await?;
     write_export(out.path())?;
     run.pull_settled();
     run.close().await;
@@ -57,7 +57,7 @@ async fn a_pull_that_left_work_keeps_the_store_and_its_exports() -> anyhow::Resu
     let out = tempfile::tempdir()?;
     let run = RunStore::default();
     run.pull_started(out.path());
-    run.open(out.path()).await?;
+    run.open(&run.staging_dir(out.path())).await?;
     let export = write_export(out.path())?;
     run.close().await;
     assert!(store_path(out.path()).exists());
@@ -70,7 +70,7 @@ async fn a_lost_export_removes_the_store_and_keeps_the_exports() -> anyhow::Resu
     let out = tempfile::tempdir()?;
     let run = RunStore::default();
     run.pull_started(out.path());
-    run.open(out.path()).await?;
+    run.open(&run.staging_dir(out.path())).await?;
     let export = write_export(out.path())?;
     run.note_entry_result(&Err(anyhow::Error::new(StaleStoreEntry)));
     run.close().await;
@@ -85,7 +85,7 @@ async fn store_survives(result: anyhow::Result<()>) -> anyhow::Result<bool> {
     let out = tempfile::tempdir()?;
     let run = RunStore::default();
     run.pull_started(out.path());
-    run.open(out.path()).await?;
+    run.open(&run.staging_dir(out.path())).await?;
     run.note_entry_result(&result);
     run.close().await;
     Ok(store_path(out.path()).exists())
@@ -108,5 +108,30 @@ async fn only_a_lost_export_marks_the_store_for_removal() -> anyhow::Result<()> 
         .context(decdn_bao_range::StoreFault);
     assert!(store_survives(Err(read)).await?);
     assert!(store_survives(Ok(())).await?);
+    Ok(())
+}
+
+/// A pull that settled leaves what another target's pull kept in the same
+/// directory, and the last one to settle leaves nothing.
+#[tokio::test]
+async fn a_settled_pull_keeps_another_targets_store() -> anyhow::Result<()> {
+    let out = tempfile::tempdir()?;
+    let pull = async |target: &str, settled: bool| -> anyhow::Result<PathBuf> {
+        let run = RunStore::of_target(target.to_owned());
+        run.pull_started(out.path());
+        let dir = run.staging_dir(out.path());
+        run.open(&dir).await?;
+        if settled {
+            run.pull_settled();
+        }
+        run.close().await;
+        Ok(dir)
+    };
+    let stopped = pull("a", false).await?;
+    let settled = pull("b", true).await?;
+    assert!(stopped.join("store").exists());
+    assert!(!settled.exists());
+    pull("a", true).await?;
+    assert!(!out.path().join(STAGING_DIR).exists());
     Ok(())
 }

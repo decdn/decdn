@@ -278,6 +278,52 @@ async fn a_token_the_pool_refuses_is_not_stored() {
     assert_eq!(fx.app.asked().len(), 2);
 }
 
+/// A publisher that moves to another pool, or revokes the key that signed,
+/// leaves a capability nodes refuse.
+#[tokio::test]
+async fn a_stored_capability_the_pool_refuses_is_asked_for_again() {
+    let fx = Fixture::new(&[GOOD, GOOD]);
+    fx.open().current().await.unwrap();
+    let refused = SponsoredError::BadToken("closed".to_owned());
+    let err = fx
+        .open_for(0xA1, Some(refused.clone()))
+        .current()
+        .await
+        .unwrap_err();
+    assert_eq!(err, refused);
+    assert_eq!(fx.app.asked().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stored_capability_is_used_while_the_chain_cannot_be_read() {
+    let fx = Fixture::new(&[GOOD]);
+    let first = fx.open().current().await.unwrap();
+    let unread = SponsoredError::Other("no route to host".to_owned());
+    let again = fx.open_for(0xA1, Some(unread)).current().await.unwrap();
+    assert_eq!(again.signer.address(), first.signer.address());
+}
+
+/// A backend that gives each address one token would give a refused one
+/// forever.
+#[tokio::test]
+async fn a_refused_token_is_followed_by_an_ask_for_a_new_key() {
+    let fx = Fixture::new(&[Answer::Text("not a token"), GOOD]);
+    fx.open().current().await.unwrap_err();
+    fx.open().current().await.unwrap();
+    let asked = fx.app.asked();
+    assert_ne!(asked.first(), asked.last());
+}
+
+#[test]
+fn only_an_open_pool_pays_and_up_to_the_cap() {
+    let token = token_for(Address::repeat_byte(0x77), 1_000, unix_now() + DAY);
+    let grant = CapabilityGrant::from_token(&token).unwrap();
+    assert_eq!(cannot_pay(&grant, Status::Open, 999), None);
+    assert!(cannot_pay(&grant, Status::Open, 1_000).is_some());
+    assert!(cannot_pay(&grant, Status::Closing, 0).is_some());
+    assert!(cannot_pay(&grant, Status::Closed, 0).is_some());
+}
+
 /// Backends answer with a trailing newline often enough.
 #[tokio::test]
 async fn a_token_may_have_space_around_it() {

@@ -1672,7 +1672,7 @@ fn hash_file_matches_direct_blake3_of_file_contents() {
 fn staging_path_is_the_plain_hex_final_blob_not_a_partial() {
     let tmp = tempfile::tempdir().expect("tmp");
     let hash = [0xabu8; 32];
-    let p = staging_path(tmp.path(), hash).expect("staging_path");
+    let p = staging_path(&tmp.path().join(STAGING_DIR), hash).expect("staging_path");
     let name = p.file_name().and_then(|n| n.to_str()).expect("name");
     assert!(
         !name.ends_with(".partial"),

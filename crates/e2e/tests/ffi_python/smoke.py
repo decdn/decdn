@@ -15,22 +15,24 @@ import decdn_ffi as decdn
 SETTINGS = json.loads(sys.argv[1])
 SCRATCH = Path(SETTINGS["scratch"])
 SMALL, LARGE = SETTINGS["blobs"]["small"], SETTINGS["blobs"]["large"]
+BUNDLE = SETTINGS["bundle"]
 
-# The node charges 10 micro-USDC a MiB, so the first token runs out about half
-# way through the large blob, and the second does not.
-SHORT, AMPLE = 40, 5_000_000
+# The node charges 10 micro-USDC a MiB, so a short token runs out a few MiB
+# into the large blob, and an ample one does not.
+SHORT, AMPLE = 30, 5_000_000
 
 
 class Backend(decdn.TokenSource):
-    """Asks `decdn sponsor` for tokens, as an application's backend does."""
+    """Asks `decdn sponsor` for tokens, as an application's backend does. The
+    first `short` of them run out early."""
 
-    def __init__(self, first=SHORT):
-        self.first = first
+    def __init__(self, short=0):
+        self.short = short
         self.asked = []
 
     async def token(self, address):
         self.asked.append(address)
-        cap = self.first if len(self.asked) == 1 else AMPLE
+        cap = SHORT if len(self.asked) <= self.short else AMPLE
         return await asyncio.to_thread(self.issue, address, cap)
 
     @staticmethod
@@ -53,7 +55,7 @@ class Stuck(Backend):
     """Never answers its second ask until told to."""
 
     def __init__(self):
-        super().__init__()
+        super().__init__(short=1)
         self.stuck = asyncio.Event()
         self.answer = False
 
@@ -93,15 +95,15 @@ def check_file(path, blob):
 async def a_capability_that_runs_out_is_replaced_mid_pull():
     out = SCRATCH / "rekey" / "out"
     size = Path(LARGE["path"]).stat().st_size
-    backend = Backend()
+    backend = Backend(short=2)
     client = await open_client("rekey", backend)
     pull = client.pull(LARGE["uri"], str(out), "large.bin")
     summary = await pull.wait()
     check_file(out / "large.bin", LARGE)
-    # One capability, and one more for a new key.
-    assert len(backend.asked) == 2, backend.asked
-    assert len(set(backend.asked)) == 2, backend.asked
-    # The second went on from the bytes the first paid for.
+    # Each for a new key, the last one because the second paid for bytes.
+    assert len(backend.asked) == 3, backend.asked
+    assert len(set(backend.asked)) == 3, backend.asked
+    # Each went on from the bytes the one before it paid for.
     assert summary.files == 1, summary
     assert summary.resumed_bytes > 0, summary
     assert summary.downloaded_bytes + summary.resumed_bytes == size, summary
@@ -122,7 +124,7 @@ async def a_capability_that_runs_out_is_replaced_mid_pull():
     await client.shutdown()
 
 
-async def a_cancelled_pull_resumes():
+async def a_pull_cancelled_while_it_waits_for_a_token_resumes():
     out = SCRATCH / "resume" / "out"
     backend = Stuck()
     client = await open_client("resume", backend)
@@ -144,6 +146,70 @@ async def a_cancelled_pull_resumes():
     await client.shutdown()
 
 
+async def a_pull_cancelled_while_it_downloads_resumes():
+    out = SCRATCH / "cancel" / "out"
+    client = await open_client("cancel", Backend())
+    pull = client.pull(LARGE["uri"], str(out), "large.bin")
+    while (progress := pull.progress()).phase != decdn.Phase.DOWNLOADING or not progress.received:
+        assert progress.phase != decdn.Phase.DONE, progress
+        await asyncio.sleep(0.001)
+    pull.cancel()
+    await raises(decdn.ClientError.Cancelled, pull.wait())
+    assert not (out / "large.bin").exists()
+
+    # A pull of something else there leaves what it kept.
+    await client.pull(SMALL["uri"], str(out), "small.bin").wait()
+    summary = await client.pull(LARGE["uri"], str(out), "large.bin").wait()
+    check_file(out / "large.bin", LARGE)
+    assert summary.resumed_bytes > 0, summary
+    assert not (out / ".decdn-partial").exists()
+    await client.shutdown()
+
+
+async def a_bundle_downloads_whole_or_one_file_of_it():
+    out = SCRATCH / "bundle" / "out"
+    client = await open_client("bundle", Backend())
+    summary = await client.pull(BUNDLE["uri"], str(out / "whole")).wait()
+    assert summary.files == 2, summary
+    check_file(out / "whole" / "a" / "small.bin", SMALL)
+    check_file(out / "whole" / "large.bin", LARGE)
+    entry = BUNDLE["uri"] + "a/small.bin"
+    summary = await client.pull(entry, str(out / "one"), "one.bin").wait()
+    assert summary.files == 1, summary
+    check_file(out / "one" / "one.bin", SMALL)
+    await client.shutdown()
+
+
+async def a_stored_capability_whose_pool_closes_is_asked_for_again():
+    close = SETTINGS["close_pool"]
+    rpc("anvil_impersonateAccount", close["from"])
+    closed = rpc("eth_sendTransaction", close)
+    while (receipt := rpc("eth_getTransactionReceipt", closed)) is None:
+        await asyncio.sleep(0.1)
+    assert receipt["status"] == "0x1", receipt
+
+    backend = Backend()
+    client = await open_client("rekey", backend)
+    pull = client.pull(SMALL["uri"], str(SCRATCH / "closed" / "out"))
+    # The sponsor has no other pool to issue from.
+    await raises((decdn.ClientError.Token, decdn.ClientError.BadToken), pull.wait())
+    assert len(backend.asked) == 1, backend.asked
+    await client.shutdown()
+
+
+def rpc(method, *params):
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    request = urllib.request.Request(
+        SETTINGS["network"]["payment_rpc_url"],
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        answer = json.load(response)
+    assert "error" not in answer, answer
+    return answer["result"]
+
+
 async def an_application_that_fails_to_get_a_token_hears_why():
     for name, error in [
         ("declared", decdn.TokenError.Failed("no captcha")),
@@ -160,8 +226,12 @@ async def main():
     # The client asks for tokens from a thread of its own.
     decdn.uniffi_set_default_event_loop(asyncio.get_running_loop())
     await a_capability_that_runs_out_is_replaced_mid_pull()
-    await a_cancelled_pull_resumes()
+    await a_pull_cancelled_while_it_waits_for_a_token_resumes()
+    await a_pull_cancelled_while_it_downloads_resumes()
+    await a_bundle_downloads_whole_or_one_file_of_it()
     await an_application_that_fails_to_get_a_token_hears_why()
+    # Last: no pull is paid for after it.
+    await a_stored_capability_whose_pool_closes_is_asked_for_again()
 
 
 asyncio.run(main())
