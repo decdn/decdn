@@ -39,7 +39,7 @@ use sha3::{Digest, Keccak256};
 /// sync with `Cargo.toml`'s `=` pins; CI's pin-parity guard asserts these match
 /// the version `decdn-incentive` resolves off-chain.
 const ED25519_DALEK_VERSION: &str = "3.0.0";
-const CURVE25519_DALEK_VERSION: &str = "5.0.0";
+const CURVE25519_DALEK_VERSION: &str = "5.1.0";
 
 fn main() {
     let write_mode = match std::env::args().nth(1).as_deref() {
