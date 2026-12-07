@@ -596,10 +596,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (a.since != 0) {
             // The current epoch is paid; tenure restarts with it.
             if (a.since <= epoch) {
-                // The capacity paid for the current epoch stays with `from`,
-                // whose `FeeRouter` counter holds what it credited. The new
-                // address holds none for it, so one epoch's burn buys one
-                // epoch's cap however often the operator moves.
+                // The capacity paid for the current epoch stays in the network
+                // sum, and neither address counts it for weight, so one
+                // epoch's burn buys at most one epoch's weight however often
+                // the operator moves.
                 a.since = uint32(epoch);
                 _recordEffective(newAddress, epoch, 0);
                 _recordEffective(newAddress, epoch + 1, _effectiveMbps(a.mbps, a.floor));

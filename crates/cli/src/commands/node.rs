@@ -285,8 +285,8 @@ fn write_health(w: &mut impl io::Write, resp: &HealthResponse) -> io::Result<()>
     }
     // Always printed (#1030). `false` is the answer to "the node is up and
     // healthy, why is it earning nothing": it is absent from the on-chain
-    // registry, so it accrues no governance weight (its declared capacity caps
-    // credited bytes at zero) and peers route only to nodes in the active set.
+    // registry, so it accrues no governance weight (weight is declared
+    // capacity while participating) and peers route only to nodes in the active set.
     // Nothing on the wire says so — the node simply gets no
     // requests — which is exactly why this line exists.
     writeln!(w, "registry_active={}", resp.registry_active)?;

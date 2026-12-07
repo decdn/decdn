@@ -56,6 +56,9 @@ contract CctpSweepReceiver is ReentrancyGuard {
     /// @notice One operator's share of a sweep landed. `pool` is the burn's
     ///         `messageSender` and `amount` the USDC deposited into
     ///         `FeeRouter` on `operator`'s behalf. Emitted once per entry.
+    ///         The receiver does not check `pool`: any CCTP burn to this
+    ///         contract emits these lines, so a consumer counts only entries
+    ///         whose `(sourceDomain, pool)` is a known `PaymentPool`.
     event SweepReceived(uint32 indexed sourceDomain, address indexed pool, address indexed operator, uint256 amount);
 
     /// @notice A constructor address is zero.
@@ -93,12 +96,13 @@ contract CctpSweepReceiver is ReentrancyGuard {
         feeRouter = feeRouter_;
     }
 
-    /// @notice Receive one attested sweep and deposit each operator's share.
+    /// @notice Receive one attested sweep, deposit all the USDC it minted into
+    ///         `FeeRouter` in one call, and log each operator's part.
     ///         Permissionless.
     /// @dev    `U` is this contract's USDC balance rise across
     ///         `receiveMessage`, so a burn of any other token deposits nothing.
-    ///         `U` splits pro rata to the entry amounts, so a bridge fee comes
-    ///         out of every share alike. A paused `FeeRouter` reverts the whole
+    ///         The logged parts split `U` pro rata to the entry amounts, so a
+    ///         bridge fee comes out of every part alike. A paused `FeeRouter` reverts the whole
     ///         call, and the message stays valid for a later attempt.
     function receiveSweep(bytes calldata message, bytes calldata attestation) external nonReentrant {
         if (message.length < BODY_INDEX + HOOK_DATA_INDEX + MIN_HOOK_DATA_LENGTH) revert MalformedMessage();
