@@ -1666,3 +1666,92 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
     fx.ep.close().await;
     Ok(())
 }
+
+/// A lane built on a run's shared context after a swap to the same key presents
+/// the new capability: the registry's context holds the one the run started on.
+#[tokio::test]
+async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> anyhow::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use crate::SourceProvider as _;
+    use crate::{Cumulative, LaneHandle, LaneLedgers, PoolLedger};
+
+    let fx = LaneFixture::delegated(1).await?;
+    let provider = Address::repeat_byte(5);
+    let held = fx.slot.current();
+    let mut ctx = crate::source::ctx_with(5, alloy::primitives::U256::ZERO);
+    ctx.pool_id = fx.slot.pool_id();
+    ctx.client_signer = Arc::clone(&held.signer);
+    ctx.capability = Some(held.capability.clone());
+    let shared = Arc::new(Mutex::new(ctx));
+    let run = LaneLedgers::new();
+    run.get_or_insert(
+        decdn_incentive::LaneKey {
+            pool_id: fx.slot.pool_id(),
+            signer: held.signer.address(),
+            provider,
+        },
+        || LaneHandle {
+            ledger: Arc::new(PoolLedger::new(Cumulative::default())),
+            ctx: Arc::clone(&shared),
+        },
+    );
+    let raised = decdn_incentive::Capability {
+        spending_cap: 2_000,
+        ..held.capability.capability.clone()
+    }
+    .sign(
+        &*held.signer,
+        &decdn_incentive::operator_registry_domain(1, Address::ZERO),
+    )?;
+    fx.slot.swap(Arc::clone(&held.signer), raised)?;
+
+    let deps = fx.deps(0)?;
+    let sources = super::LaneSources::new(
+        &deps,
+        &fx.discovery,
+        &[],
+        crate::lanes::LanePayer::Delegated(&fx.slot),
+        &fx.voucher_dom,
+        None,
+        Some(&run),
+        None,
+        &fx.recovery,
+    );
+    let candidate = crate::discovery::NodeCandidate {
+        node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
+        eth_address: provider,
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    let targets = crate::targets::ResolvedTargets {
+        candidates: vec![candidate.clone()],
+        coverage_by_node: std::collections::HashMap::new(),
+        samples: vec![(candidate.node_id, 10.0, 7)],
+        answers: Vec::new(),
+        pinned: false,
+        size_hint: None,
+        late: crate::targets::LateSlot::default(),
+        opened: crate::targets::OpenedSlot::default(),
+        pool_hints: std::collections::HashMap::new(),
+    };
+    let holders = sources.holders_from(&targets);
+    let holder = holders
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("the candidate is a holder"))?;
+    let ended = tokio_util::sync::CancellationToken::new();
+    let lane = sources.connect(holder, &ended).await?;
+    anyhow::ensure!(Arc::ptr_eq(&lane.ctx, &shared), "the run's shared context");
+    let cap = lane
+        .ctx
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?
+        .capability
+        .as_ref()
+        .map(|signed| signed.capability.spending_cap);
+    anyhow::ensure!(cap == Some(2_000), "the swapped capability, not {cap:?}");
+    drop(lane);
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}

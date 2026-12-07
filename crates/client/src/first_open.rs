@@ -169,6 +169,9 @@ where
         stop.ensure_running()?;
         let now = Instant::now();
         held_off.retain(|_, until| *until > now);
+        // Before the pick: a swap clears what the sources refused, and nothing
+        // else wakes the loop to pick them again.
+        delegate.follow_swap(sources);
         if connecting.is_none() && opening.is_none() {
             let busy: HashSet<Address> = held_off.keys().copied().collect();
             if let Some(holder) = sources.next_to_start(now, deposit, &busy) {
@@ -181,7 +184,6 @@ where
                 }
             }
         }
-        delegate.follow_swap(sources);
         let attempting = connecting.is_some() || opening.is_some();
         if !attempting
             && discovering.is_none()
@@ -332,8 +334,9 @@ impl<'a> Delegate<'a> {
         }
     }
 
-    /// After a swap, drop the built lanes on the old key. What the sources
-    /// refused under it says nothing about the new one.
+    /// After a swap, drop the built lanes on another key, and renew those on
+    /// the same one. What the sources refused under the old credential says
+    /// nothing about the new one.
     fn follow_swap<P: SourceProvider>(&mut self, sources: &mut SourceSet<'_, P>) {
         let Some(slot) = self.slot else { return };
         if slot.generation() == self.generation_seen {
@@ -341,6 +344,9 @@ impl<'a> Delegate<'a> {
         }
         self.generation_seen = slot.generation();
         sources.drop_lanes(|lane| slot.is_stale(&lane.ctx));
+        for lane in sources.built_lanes() {
+            slot.renew(&lane.ctx);
+        }
         sources.health().clear_unaffordable();
         self.capability_refused = false;
     }

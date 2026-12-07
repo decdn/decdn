@@ -168,13 +168,11 @@ fn delegated_spending_cap_exhausted_gets_the_owner_remedy_hint() {
     );
 }
 
-/// A drained signer registration names the remedy nodes leave, refusing a
-/// registered signer on its registered terms: a capability for a new signer
-/// key (#2338), whether
-/// the fetch ended "funding needed" or on a mid-stream
-/// `SignerCapExhausted`.
+/// A drained signer names the remedy: a fresh capability, for a new signer key
+/// or with larger terms for the same one (#2338), whether the fetch ended
+/// "funding needed" or on a mid-stream `SignerCapExhausted`.
 #[test]
-fn delegated_drained_signer_gets_the_new_key_remedy() {
+fn delegated_drained_signer_gets_the_fresh_capability_remedy() {
     for err in [
         anyhow::Error::new(NoAffordableSource {
             deposit: U256::from(5u32),
@@ -187,14 +185,16 @@ fn delegated_drained_signer_gets_the_new_key_remedy() {
     ] {
         let annotated = format!("{:#}", super::annotate_delegated_exhaustion(err));
         assert!(
-            annotated.contains("funding needed") && annotated.contains("new signer key"),
-            "expected the new-key remedy, got: {annotated}"
+            annotated.contains("funding needed")
+                && annotated.contains("new signer key")
+                && annotated.contains("same key that raises its cap or its expiry"),
+            "expected the fresh-capability remedy, got: {annotated}"
         );
     }
 }
 
 /// The SDK's typed delegated stops render as the CLI's remedies: a capability
-/// that no longer pays names a new signer key, and a pool that cannot pay
+/// that no longer pays names a fresh one, and a pool that cannot pay
 /// under a healthy capability names the owner's top-up.
 #[test]
 fn delegated_typed_funding_stops_render_their_remedies() {
@@ -225,7 +225,8 @@ fn delegated_typed_funding_stops_render_their_remedies() {
     );
     assert!(
         publisher.contains(&format!("ask the owner of pool {pool} to top it up"))
-            && publisher.contains("registered terms are spent"),
+            && publisher.contains("spent its cap elsewhere")
+            && publisher.contains("a higher cap"),
         "{publisher}"
     );
 }

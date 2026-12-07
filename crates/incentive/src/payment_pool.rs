@@ -692,6 +692,26 @@ impl SignerAuthorization {
         }
     }
 
+    /// The terms the chain holds once a capability of `cap` and `expiry` lands:
+    /// registration keeps the larger value of each field, and `spent` stays. An
+    /// unregistered signer stays unregistered, for it admits on its capability
+    /// already.
+    #[must_use]
+    pub fn raised_by(self, cap: u64, expiry: u64) -> Self {
+        match self {
+            Self::Unregistered => Self::Unregistered,
+            Self::Registered {
+                cap: held_cap,
+                expiry: held_expiry,
+                spent,
+            } => Self::Registered {
+                cap: held_cap.max(cap),
+                expiry: held_expiry.max(expiry),
+                spent,
+            },
+        }
+    }
+
     /// Whether the signer can still pay at least `floor_micro` at Unix time `now`.
     /// An unregistered signer always can: it admits on its presented capability.
     /// A registered signer needs a live registration and `cap − spent` headroom

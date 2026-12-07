@@ -7095,12 +7095,14 @@ async fn a_store_read_error_in_the_watchdog_is_our_fault() -> anyhow::Result<()>
 }
 
 /// A provider that builds its one holder's lane from the credential slot's
-/// current key, with one ledger per signer, as a run registry keys its lanes
-/// by `(pool, signer, provider)`.
+/// current key, with one ledger and one context per signer, as a run registry
+/// keys its lanes by `(pool, signer, provider)`.
 struct SlotSources {
     slot: crate::CredentialSlot,
     source: ScriptedSource,
-    ledgers: Mutex<std::collections::HashMap<Address, Arc<PoolLedger>>>,
+    lanes: Arc<Mutex<std::collections::HashMap<Address, crate::LaneHandle>>>,
+    /// The capability caps the lane's context held as each lane was built.
+    builds: Mutex<Vec<u64>>,
 }
 
 const SLOT_PROVIDER: u8 = 0xA1;
@@ -7110,8 +7112,24 @@ impl SlotSources {
         Self {
             slot: slot.clone(),
             source,
-            ledgers: Mutex::new(std::collections::HashMap::new()),
+            lanes: Arc::default(),
+            builds: Mutex::default(),
         }
+    }
+
+    /// Another fetch of the same run: `source`, on this provider's lanes.
+    fn sibling(&self, source: ScriptedSource) -> Self {
+        Self {
+            lanes: Arc::clone(&self.lanes),
+            ..Self::new(&self.slot, source)
+        }
+    }
+
+    /// The cap of the capability the lane on `signer` presents when it opens.
+    fn presented_cap(&self, signer: Address) -> Option<u64> {
+        let lanes = self.lanes.lock().unwrap();
+        let ctx = lanes.get(&signer)?.ctx.lock().unwrap();
+        Some(ctx.capability.as_ref()?.capability.spending_cap)
     }
 
     fn holder() -> crate::Holder {
@@ -7125,11 +7143,11 @@ impl SlotSources {
 
     /// Every ledger built, one per signer.
     fn ledgers(&self) -> Vec<(Address, Arc<PoolLedger>)> {
-        self.ledgers
+        self.lanes
             .lock()
             .unwrap()
             .iter()
-            .map(|(signer, ledger)| (*signer, Arc::clone(ledger)))
+            .map(|(signer, lane)| (*signer, Arc::clone(&lane.ledger)))
             .collect()
     }
 }
@@ -7148,20 +7166,28 @@ impl crate::SourceProvider for SlotSources {
     ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
         let credential = self.slot.current();
         let signer = credential.signer.address();
-        let ledger = Arc::clone(
-            self.ledgers
-                .lock()
-                .unwrap()
-                .entry(signer)
-                .or_insert_with(|| Arc::new(PoolLedger::new(Cumulative::default()))),
-        );
+        self.builds
+            .lock()
+            .unwrap()
+            .push(credential.capability.capability.spending_cap);
         let mut ctx = ctx_with(SLOT_PROVIDER, U256::from(u128::MAX));
+        ctx.pool_id = credential.capability.capability.pool_id;
         ctx.client_signer = credential.signer;
         ctx.capability = Some(credential.capability);
+        let handle = self
+            .lanes
+            .lock()
+            .unwrap()
+            .entry(signer)
+            .or_insert_with(|| crate::LaneHandle {
+                ledger: Arc::new(PoolLedger::new(Cumulative::default())),
+                ctx: Arc::new(Mutex::new(ctx)),
+            })
+            .clone();
         let lane = candidate_ctx(
-            self.source.clone().paying(Arc::clone(&ledger)),
-            ledger,
-            Arc::new(Mutex::new(ctx)),
+            self.source.clone().paying(Arc::clone(&handle.ledger)),
+            handle.ledger,
+            handle.ctx,
             None,
         );
         Box::pin(async move { Ok(lane) })
@@ -7170,7 +7196,17 @@ impl crate::SourceProvider for SlotSources {
 
 /// A capability for a fresh key, capped at `spending_cap`, a day from expiry.
 fn delegate(spending_cap: u64) -> crate::Credential {
-    let signer = alloy::signers::local::PrivateKeySigner::random();
+    delegate_key(
+        alloy::signers::local::PrivateKeySigner::random(),
+        spending_cap,
+    )
+}
+
+/// [`delegate`] for the key `signer`.
+fn delegate_key(
+    signer: alloy::signers::local::PrivateKeySigner,
+    spending_cap: u64,
+) -> crate::Credential {
     let capability = decdn_incentive::Capability {
         signer: signer.address(),
         spending_cap,
@@ -7319,6 +7355,134 @@ async fn a_swap_mid_stream_retires_the_old_lane_paid_and_resumes_under_the_new_k
             "the lane on {signer} paid for what it received"
         );
     }
+    Ok(())
+}
+
+/// A swap to a larger capability for the same key, mid-stream, ends each
+/// stream at a voucher boundary and opens the rest under the new capability,
+/// on the lane it has: one build, one ledger, no byte fetched twice. Two
+/// fetches of a run share the lane and its context, and whichever restarts
+/// first loses nothing of what the other still has to fetch.
+#[tokio::test(start_paused = true)]
+async fn a_swap_to_the_same_key_goes_on_under_the_new_capability() -> anyhow::Result<()> {
+    let (old_cap, new_cap) = (1 << 40, 1 << 41);
+    // The second fetch's source is slower, so the two stop at different times.
+    let (near_data, far_data) = (blob(4 * 1024 * 1024), vec![0x5A; 4 * 1024 * 1024]);
+    let near = ScriptedSource::new(near_data.clone())?.throttled(Duration::from_millis(5));
+    let far = ScriptedSource::new(far_data.clone())?.throttled(Duration::from_millis(11));
+    let (near_store, near_dir) = fresh_store(near.root(), near.total_bytes());
+    let (far_store, far_dir) = fresh_store(far.root(), far.total_bytes());
+    let old = delegate(old_cap);
+    let signer = old.signer.address();
+    let new = delegate_key((*old.signer).clone(), new_cap);
+    let slot = slot_for(&old, Duration::ZERO);
+    let near_lanes = SlotSources::new(&slot, near.clone());
+    let far_lanes = near_lanes.sibling(far.clone());
+
+    let swap = async {
+        while near.delivered_bytes() < 1024 * 1024 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        slot.swap(Arc::clone(&new.signer), new.capability.clone())
+            .unwrap();
+    };
+    let (near_done, far_done, ()) = tokio::join!(
+        acquire_delegated(&near_store, &near_lanes, near.root()),
+        acquire_delegated(&far_store, &far_lanes, far.root()),
+        swap
+    );
+    near_done?;
+    far_done?;
+    near_store.finalize().await?;
+    far_store.finalize().await?;
+    assert_eq!(std::fs::read(near_dir.path().join("b"))?, near_data);
+    assert_eq!(std::fs::read(far_dir.path().join("b"))?, far_data);
+
+    for (name, source, lanes) in [("near", &near, &near_lanes), ("far", &far, &far_lanes)] {
+        let opened = source.opened_ranges();
+        assert!(
+            opened
+                .get(1)
+                .is_some_and(|&(start, _)| start > 0 && start < source.total_bytes()),
+            "{name}: the swap ends the first stream, and a second resumes: {opened:?}"
+        );
+        assert_eq!(
+            source.delivered_bytes(),
+            source.total_bytes(),
+            "{name}: no content byte is delivered twice"
+        );
+        assert_eq!(
+            *lanes.builds.lock().unwrap(),
+            vec![old_cap],
+            "{name}: the lane is kept, not built again"
+        );
+    }
+    assert_eq!(near_lanes.ledgers().len(), 1, "one key, one ledger");
+    assert_eq!(
+        near_lanes.presented_cap(signer),
+        Some(new_cap),
+        "the lane presents the new capability"
+    );
+    Ok(())
+}
+
+/// A worker that a swap retires stays retired, on the same key too, after
+/// another worker of its lane starts and renews the context they share. Its
+/// range still has bytes to re-queue, and a worker that took itself for live
+/// would drop them.
+#[test]
+fn a_retired_worker_stays_retired_once_its_lane_is_renewed() -> anyhow::Result<()> {
+    let old = delegate(1_000);
+    let slot = slot_for(&old, Duration::ZERO);
+    let mut ctx = ctx_with(SLOT_PROVIDER, U256::ZERO);
+    ctx.pool_id = slot.pool_id();
+    ctx.client_signer = Arc::clone(&old.signer);
+    let ctx = Arc::new(Mutex::new(ctx));
+    let lane = candidate_ctx(
+        ScriptedSource::new(blob(1024))?,
+        Arc::new(PoolLedger::new(Cumulative::default())),
+        Arc::clone(&ctx),
+        None,
+    );
+    let first = super::WorkerCredential::start(Some(&slot), &lane);
+    assert!(!first.retired(&lane), "no swap yet");
+
+    let new = delegate_key((*old.signer).clone(), 2_000);
+    slot.swap(Arc::clone(&new.signer), new.capability)?;
+    assert!(first.retired(&lane), "a swap to the same key retires it");
+    let second = super::WorkerCredential::start(Some(&slot), &lane);
+    assert!(!second.retired(&lane), "the next worker is live");
+    assert!(first.retired(&lane), "the first one stays retired");
+    Ok(())
+}
+
+/// A delegate whose cap nodes refuse waits for a swap, and a larger capability
+/// for the same key ends the wait.
+#[tokio::test(start_paused = true)]
+async fn a_swap_to_the_same_key_inside_the_wait_resumes_the_fetch() -> anyhow::Result<()> {
+    let data = blob(1024 * 1024);
+    let source = ScriptedSource::new(data.clone())?.fault_once_after(0, cap_rejection);
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, dir) = fresh_store(root, total);
+    let old = delegate(1 << 40);
+    let new = delegate_key((*old.signer).clone(), 1 << 41);
+    let slot = slot_for(&old, Duration::from_mins(1));
+    let provider = SlotSources::new(&slot, source.clone());
+
+    let swap = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        slot.swap(Arc::clone(&new.signer), new.capability.clone())
+            .unwrap();
+    };
+    let (fetched, ()) = tokio::join!(acquire_delegated(&store, &provider, root), swap);
+    fetched?;
+    store.finalize().await?;
+    assert_eq!(std::fs::read(dir.path().join("b"))?, data);
+    assert_eq!(
+        provider.presented_cap(old.signer.address()),
+        Some(1 << 41),
+        "the lane presents the new capability"
+    );
     Ok(())
 }
 

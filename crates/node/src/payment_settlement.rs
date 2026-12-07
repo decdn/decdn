@@ -30,10 +30,11 @@
 //! - **Redemption (chunk and idle floors + on-shutdown).** On a redeem hint (a
 //!   [`LaneKey`]) emitted by the voucher-accept path, the node reads the lane's
 //!   owed voucher and its cached paid watermark and plans the lane for
-//!   redemption — with no chain read. A signer this node has not yet registered
-//!   attaches a `CapabilityReg` from its held `owner_sig`; on-chain registration
-//!   is idempotent, and the first landed redemption persists `registered_until`
-//!   so later passes attach nothing. A low-frequency
+//!   redemption — with no chain read. A lane whose capability the chain is not
+//!   known to hold attaches a `CapabilityReg` from its held `owner_sig`; on-chain
+//!   registration is idempotent, and the first landed redemption records the
+//!   registered terms so later passes attach nothing until the lane adopts a
+//!   raised capability. A low-frequency
 //!   self-tick sweeps every persisted lane, packs the planned lanes into
 //!   chunks, and submits a chunk — one `redeemMany` — only once the aggregate
 //!   unredeemed value across that chunk's lanes clears a configurable floor,
@@ -254,11 +255,9 @@ const MAX_SPLIT_DEPTH: u32 = 6;
 /// read whenever an operator lowered it.
 const WATERMARK_READ_BATCH_MAX: usize = 512;
 
-/// Current Unix time in seconds, compared against a lane's cached
-/// `registered_until` to skip the on-chain authorization read while the
-/// registration is still live (`registered_until > now`). A broken system clock
-/// (time before the epoch) yields `0`, so any non-zero `registered_until` looks
-/// live and the read is skipped. This is benign: if the capability has actually
+/// Current Unix time in seconds. A broken system clock
+/// (time before the epoch) yields `0`, so any capability with a non-zero expiry
+/// looks live. This is benign: if the capability has actually
 /// expired on-chain, the redemption simply no-ops as transient-empty at the
 /// contract, which stays the authoritative backstop.
 pub(crate) fn unix_now() -> u64 {
@@ -1726,7 +1725,7 @@ async fn redeemer_loop<P: Provider + Clone>(
 }
 
 /// One lane planned for redemption: its pool, its persistence key (so a landed
-/// registration can be written back to `registered_until`), its full claim value
+/// registration can be written back to its record), its full claim value
 /// and its unredeemed value (for the redemption floors), whether the lane is
 /// idle, the highest voucher to submit, and — on the signer's first
 /// redemption — the owner-signed capability to register.
@@ -2035,24 +2034,18 @@ async fn sleep_until_unix(wake: Option<u64>) {
     }
 }
 
-/// Whether a lane's observed registration is still live at `now`. `0`
-/// (unknown/unregistered) and any past expiry are "not registered" — the safe
-/// direction is to re-read rather than skip a possibly-absent registration.
-const fn is_registered(registered_until: u64, now: u64) -> bool {
-    registered_until > now
-}
-
-/// Whether this node has confirmed a lane's signer is registered on-chain,
-/// resolved from the persisted `registered_until` watermark alone — no chain read.
+/// Whether this node has confirmed the chain holds a lane's terms, resolved from
+/// the lane record alone ([`LaneState::terms_registered`]) — no chain read.
 enum RegistrationStatus {
-    /// `registered_until > now`: this node has landed the signer's registration;
-    /// attach no `CapabilityReg`.
+    /// The chain read back at or above the lane's cap and expiry: attach no
+    /// `CapabilityReg`.
     Registered,
-    /// Not yet confirmed registered by this node: attach a `CapabilityReg` built
+    /// Not yet confirmed at the lane's terms, as for a signer this node has not
+    /// registered or a lane that has since adopted a raised capability: attach a `CapabilityReg` built
     /// from the lane's held `owner_sig`. On-chain registration is idempotent (a
     /// duplicate or already-registered signer is a no-op), so this is safe even
     /// when another provider already registered the signer; the first landed
-    /// redemption persists `registered_until` and every later one skips the reg.
+    /// redemption records the registered terms and every later one skips the reg.
     Unregistered,
 }
 
@@ -2094,7 +2087,7 @@ fn rehydrate_paid_watermarks(store: &dyn PoolStateStore, self_address: Address) 
 
 /// Plan one lane for redemption from its already-loaded state and a resolved
 /// registration status. Pure and I/O-free — the caller ([`plan_lanes`]) resolves
-/// the status from the persisted `registered_until` watermark alone, with no chain
+/// the status from the lane record alone, with no chain
 /// read. Returns `Ok(None)` when the lane is not this node's, has no signed
 /// voucher, has nothing unredeemed, or — a node-durability fault that should not
 /// occur — is an unregistered signer whose lane has lost its `owner_sig`.
@@ -2160,7 +2153,7 @@ fn plan_lane(
             // itself — the same durable row as the frontier being redeemed (#1906).
             // On-chain registration is idempotent, so attaching this when the signer
             // is already registered elsewhere is a harmless no-op; the first landed
-            // redemption persists `registered_until` and every later one omits it.
+            // redemption records the registered terms and every later one omits it.
             // `cap` recovers the `u64` spending cap the intake path zero-extended
             // into the lane's `U256`.
             //
@@ -2223,12 +2216,12 @@ fn plan_lane(
 
 /// Plan a set of candidate lanes for redemption. The only on-chain-derived gate
 /// is pool solvency (the event-fed [`PoolProjection`], read below); a lane's
-/// signer-registration status is resolved locally from its persisted
-/// `registered_until` watermark — no `getAuthorization` read. A lane not yet
-/// confirmed registered attaches a `CapabilityReg` from its held `owner_sig`
+/// signer-registration status is resolved locally from its own record
+/// ([`LaneState::terms_registered`]) — no `getAuthorization` read. A lane not yet
+/// confirmed registered at its terms attaches a `CapabilityReg` from its held `owner_sig`
 /// ([`plan_lane`]); on-chain registration is idempotent, so this is safe even for
 /// a signer another provider already registered, and the first landed redemption
-/// persists `registered_until` so later passes skip the reg.
+/// records the registered terms so later passes skip the reg.
 ///
 /// A lane with value owed whose capability expires within
 /// [`REDEEM_LANDING_SLACK_SECS`] of `now` is skipped and metered: the contract
@@ -2262,10 +2255,11 @@ fn plan_lanes(
         if st.provider != self_address {
             continue;
         }
-        // Registered iff this node has already landed the signer's registration
-        // (persisted `registered_until` still live); otherwise attach a
-        // `CapabilityReg` from the held `owner_sig` ([`plan_lane`]).
-        let reg_status = if is_registered(st.registered_until, now) {
+        // Registered iff the chain holds at least the lane's own terms;
+        // otherwise attach a `CapabilityReg` from the held `owner_sig`
+        // ([`plan_lane`]). Comparing terms lands a capability the lane adopted
+        // after its signer registered, whatever lands in between.
+        let reg_status = if st.terms_registered() {
             RegistrationStatus::Registered
         } else {
             RegistrationStatus::Unregistered
@@ -2670,13 +2664,13 @@ fn is_redemption_failure(outcome: &TxOutcome) -> bool {
 
 /// Record a landed `redeemMany` chunk: count its vouchers, less the
 /// `rejected` ones its `ClaimsRejected` named, into `pool_redemptions`, then
-/// persist `registered_until` for every lane whose `CapabilityReg` rode in the
+/// record the registered terms of every lane whose `CapabilityReg` rode in the
 /// chunk, so the next sweep does not register it again.
 ///
-/// The persisted value is the expiry the chain registered, read back with one
-/// batched `getAuthorizations`, not the attached `CapabilityReg`'s expiry.
+/// The recorded values are the cap and expiry the chain registered, read back
+/// with one batched `getAuthorizations`, not the attached `CapabilityReg`'s.
 /// On-chain registration keeps the larger value of each field, so the chain's
-/// expiry is at least the attached one and can be later when another capability
+/// are at least the attached ones and can be larger when another capability
 /// for the signer landed too. A failed or short read persists nothing for
 /// the unread lanes; the next sweep attaches their `CapabilityReg` again (a
 /// no-op on-chain) and re-reads.
@@ -2699,7 +2693,7 @@ async fn record_landed_chunk<P: Provider + Clone>(
         let signers = chunk.iter().map(|key| key.signer).collect();
         let builder = contract.getAuthorizations(pool_ids, signers);
         match timed(None, "post-redeem getAuthorizations", builder.call()).await {
-            Ok(auths) => persist_registered_expiries(store, chunk, &auths),
+            Ok(auths) => record_registered_terms(store, chunk, &auths),
             Err(err) => {
                 warn!(
                     error = %sanitize_err_chain(&err),
@@ -2712,11 +2706,11 @@ async fn record_landed_chunk<P: Provider + Clone>(
     }
 }
 
-/// Persist each lane's registered expiry as its `registered_until`. `auths` is
+/// Record each lane's registered cap and expiry. `auths` is
 /// the `getAuthorizations` result for `keys`, in the same order; a short result
 /// is a positionally sound prefix and the unread tail is skipped. A signer the
 /// chain still reports unregistered persists nothing.
-fn persist_registered_expiries(
+fn record_registered_terms(
     store: &Arc<dyn PoolStateStore>,
     keys: &[LaneKey],
     auths: &[PaymentPool::Authorization],
@@ -2729,14 +2723,14 @@ fn persist_registered_expiries(
         );
     }
     for (key, auth) in keys.iter().zip(auths) {
-        let SignerAuthorization::Registered { expiry, .. } =
+        let SignerAuthorization::Registered { cap, expiry, .. } =
             SignerAuthorization::from_onchain(auth)
         else {
             continue;
         };
-        if let Err(err) = store.set_registered_until(*key, expiry) {
+        if let Err(err) = store.set_registered(*key, cap, expiry) {
             warn!(error = %err, pool_id = %key.pool_id, signer = %key.signer,
-                "failed to persist registered_until after a landed registration");
+                "failed to record the registered terms after a landed registration");
         }
     }
 }

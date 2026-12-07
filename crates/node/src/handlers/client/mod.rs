@@ -1586,9 +1586,8 @@ impl ClientHandler {
     /// that deployment's EIP-712 domain.
     ///
     /// The check is authoritative here, not deferred: the on-chain
-    /// `PaymentPool.redeemMany` reverts the WHOLE batch on a capability signed by
-    /// neither the owner nor an issuer, which would strand every other lane's
-    /// redemption in an indefinite-retry tick. So a grant whose signature does
+    /// `PaymentPool.redeemMany` skips a capability signed by neither the owner
+    /// nor an issuer, so the lane's vouchers would never redeem. So a grant whose signature does
     /// not verify is DROPPED — never persisted, never lane-registered.
     ///
     /// Capability signatures are ECDSA only, as on-chain. The verification
@@ -1752,15 +1751,40 @@ impl ClientHandler {
     /// lands on disk in the periodic lane flush's fsynced commit, not a
     /// per-request fsync on the intake path.
     ///
+    /// A lane this node already tracks takes the grant's terms when they lower
+    /// neither of its own ([`LaneState::adopt_capability`]), so the redeemer
+    /// lands them. It does NOT reset the accepted-voucher watermark (#527).
+    ///
     /// Best-effort: a store that refuses the lane logs and counts on the
-    /// `store_failed` reason of `decdn_capability_intake_dropped_total`, and the
-    /// request refuses as an unknown lane. Registration is idempotent: a
-    /// re-observed grant for an already-tracked lane does NOT reset the
-    /// accepted-voucher watermark (#527).
-    fn register_grant(&self, deployment: Deployment, lane: LaneState) {
-        let (pool_id, signer) = (lane.pool_id, lane.signer);
-        if let Err(e) = self.register_lane(deployment, lane) {
-            tracing::warn!(%pool_id, %signer, error = %e, "lane registration failed; the request refuses as an unknown lane and the client retries");
+    /// `store_failed` reason of `decdn_capability_intake_dropped_total`. The
+    /// request then refuses as an unknown lane, or runs on the terms the lane
+    /// already holds.
+    async fn register_grant(&self, deployment: Deployment, grant: LaneState) {
+        let (pool_id, signer) = (grant.pool_id, grant.signer);
+        let id = LaneId {
+            deployment,
+            key: grant.key(),
+        };
+        let tracked = self.lanes.get(&id).map(|e| Arc::clone(e.value()));
+        let registered = match tracked {
+            Some(lane) => {
+                let mut lane = lane.lock().await;
+                let mut next = lane.state.clone();
+                if !next.adopt_capability(&grant) {
+                    return;
+                }
+                // Recorded under the lane's lock, as a voucher is, and before
+                // the live lane changes: it never holds terms the store refused.
+                let recorded = self.record_lane(deployment, &next);
+                if recorded.is_ok() {
+                    lane.state = next;
+                }
+                recorded
+            }
+            None => self.register_lane(deployment, grant),
+        };
+        if let Err(e) = registered {
+            tracing::warn!(%pool_id, %signer, error = %e, "recording a capability's lane failed; the request runs on the lane's earlier terms, or refuses as an unknown lane and the client retries");
             self.metrics
                 .capability_intake_dropped(crate::metrics::CapabilityIntakeDropReason::StoreFailed);
         }

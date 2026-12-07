@@ -382,6 +382,11 @@ where
     // from zero is rejected as a regression) — from the run registry when
     // `ledgers` is `Some`, else a fresh pair.
     let (ledger, ctx) = lane_ledger(ledgers, lane, ctx);
+    // The registry's context holds the capability the run first built the lane
+    // with, which a swap to the same key has replaced.
+    if let LanePayer::Delegated(slot) = payer {
+        slot.renew(&ctx);
+    }
     if let Some(evidence) = deps.evidence {
         evidence.attach(
             (&deps.chain.governance, deps.pool.deployment),

@@ -936,7 +936,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     };
     // The redeem's on-chain confirmation (`getWatermark` above) is observable
     // via `eth_call` immediately after the block is mined, but the redeemer's
-    // `store.set_registered_until` (crates/node/src/payment_settlement.rs:1232)
+    // `store.set_registered` (crates/node/src/payment_settlement.rs)
     // runs in the same task after `TxOutcome::Landed`. Poll the store so the
     // assertion does not race that buffered write (#1826).
     let lane_after_first = poll_until(Duration::from_secs(10), || {
@@ -1107,7 +1107,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         "Authorization must not change across the second, already-registered sweep"
     );
     // Poll for the same reason as `lane_after_first`: the second redeem's
-    // `store.set_registered_until` (if any) and the receipt `paid` update race
+    // `store.set_registered` (if any) and the receipt `paid` update race
     // the `getWatermark` poll above.
     let _lane_after_second = poll_until(Duration::from_secs(10), || {
         let store = Arc::clone(&store);
@@ -1149,7 +1149,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     )
     .await?;
     // `CapCountLayer` is fed by `submit_chunk`'s `info!(cap_count)` which runs
-    // after `store.set_registered_until` in the same task, so poll for its
+    // after `store.set_registered` in the same task, so poll for its
     // capture to avoid racing the log layer's `on_event` delivery.
     let cap_count_first = poll_until(Duration::from_secs(10), || {
         let captured = Arc::clone(&cap_count_log);

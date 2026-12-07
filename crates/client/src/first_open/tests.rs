@@ -491,6 +491,101 @@ async fn a_delegated_first_open_ends_with_a_typed_funding_needed() -> anyhow::Re
     Ok(())
 }
 
+/// A provider that builds its one lane from the credential slot's current
+/// credential.
+struct SlotLane(crate::CredentialSlot);
+
+impl crate::SourceProvider for SlotLane {
+    type Source = ScriptedSource;
+
+    fn discover(&self, _hash: [u8; 32]) -> crate::SourceFuture<'_, Vec<crate::Holder>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        holder: &'a crate::Holder,
+        _ended: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::SourceFuture<'a, StreamCandidate<ScriptedSource>> {
+        assert_eq!(holder.provider, A);
+        let credential = self.0.current();
+        let built = lane(0xA1);
+        {
+            let mut ctx = built.ctx.lock().unwrap();
+            ctx.pool_id = credential.capability.capability.pool_id;
+            ctx.client_signer = credential.signer;
+            ctx.capability = Some(credential.capability);
+        }
+        Box::pin(async move { Ok(built) })
+    }
+}
+
+/// A first open whose capability nodes refuse waits for a swap, and goes on
+/// under the new capability as soon as it comes: on the lane it has for the
+/// same key, and on a new lane for a new one.
+#[tokio::test(start_paused = true)]
+async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
+    for same_key in [false, true] {
+        let slot = delegate_slot(1_000).with_swap_wait(Duration::from_mins(1));
+        let sources = SlotLane(slot.clone());
+        let holder = crate::Holder {
+            provider: A,
+            coverage: None,
+            rank: 0.0,
+            discovered_holder: true,
+        };
+        let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), vec![holder]);
+        let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
+        let stop = policy(None);
+        let started = tokio::time::Instant::now();
+        let open = first_open(
+            &mut set,
+            &stop,
+            &funder,
+            &gate,
+            Some(&slot),
+            |lane| async move {
+                let ctx = lane.ctx.lock().unwrap();
+                let cap = ctx.capability.as_ref().unwrap().capability.spending_cap;
+                if cap < 2_000 {
+                    return Err(anyhow::Error::new(UpstreamVoucherRejected {
+                        reason: VoucherRejectReason::SpendingCapExhausted,
+                        bundle: None,
+                        proof_generation: None,
+                    }));
+                }
+                Ok(cap)
+            },
+        );
+        let swap = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let signer = if same_key {
+                slot.current().signer
+            } else {
+                Arc::new(alloy::signers::local::PrivateKeySigner::random())
+            };
+            let raised = decdn_incentive::Capability {
+                signer: signer.address(),
+                spending_cap: 2_000,
+                ..slot.current().capability.capability
+            }
+            .sign(
+                &*signer,
+                &decdn_incentive::operator_registry_domain(1, Address::ZERO),
+            )
+            .unwrap();
+            slot.swap(signer, raised).unwrap();
+        };
+        let (opened, ()) = tokio::join!(open, swap);
+        assert_eq!(opened?, (A, 2_000), "same key: {same_key}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "same key: {same_key}: the swap ends the wait at once"
+        );
+    }
+    Ok(())
+}
+
 /// Static lanes whose builds each take `delay`, then end with `fail` when it
 /// is set: a build still in flight when the open stops. Each build records
 /// whether its open had ended as it started and as it finished, in `ends`.

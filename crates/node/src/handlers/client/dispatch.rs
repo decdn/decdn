@@ -1120,7 +1120,8 @@ pub(super) fn range_out_of_bounds(byte_offset: u64, byte_len: u64, total_bytes: 
     decdn_bao_range::align_range_clamped(byte_offset, byte_len, total_bytes).is_err()
 }
 
-/// The admit-gate verdict on a signer's on-chain authorization (ADR 003
+/// The admit-gate verdict on a signer's on-chain authorization, raised by the
+/// capability this node lands for it (ADR 003
 /// §Capability delegation). `None` from the view means the read faulted with no
 /// earlier registered read of the signer, which is a chain problem and refuses as
 /// [`ServeRejectReason::PoolUnconfirmed`]. A registration at or past its expiry
