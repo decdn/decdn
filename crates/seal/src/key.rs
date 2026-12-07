@@ -120,6 +120,12 @@ impl EpochKey {
     pub(crate) const fn as_bytes(&self) -> &[u8; KEY_LEN] {
         &self.key
     }
+
+    /// The key of `epoch` from its raw bytes, as a grant carries them.
+    #[cfg(feature = "grant")]
+    pub(crate) const fn from_raw(epoch: u64, key: [u8; KEY_LEN]) -> Self {
+        Self { epoch, key }
+    }
 }
 
 impl Drop for EpochKey {

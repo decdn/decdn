@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use decdn_seal::{CHUNK_PLAINTEXT, EpochKey, HEADER_LEN, Header, MasterKey, SealError, TAG_LEN};
+use decdn_seal::{
+    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GrantRequest, HEADER_LEN, Header, KeyServer,
+    MasterKey, RecipientKey, RecipientSecret, SealError, SigningKey, TAG_LEN, VerifyingKey,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 use super::{EpochKeys, KeySet, UnsealReader};
@@ -379,4 +382,79 @@ async fn a_failed_reader_keeps_failing() {
     assert!(reader.read(&mut buf).await.is_err());
     let again = reader.read(&mut buf).await.unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::InvalidData);
+}
+
+/// Entitles the listed epochs to every participant.
+struct Epochs(Vec<u64>);
+
+impl Entitlement for Epochs {
+    fn allows(&self, _: &RecipientKey, _: &ContentId, epoch: u64) -> bool {
+        self.0.contains(&epoch)
+    }
+}
+
+/// Asks a key server for a grant per epoch and opens it as the participant.
+struct GrantedKeys {
+    server: KeyServer<Epochs>,
+    server_key: VerifyingKey,
+    me: RecipientSecret,
+    asked: Arc<Mutex<Vec<u64>>>,
+}
+
+impl EpochKeys for GrantedKeys {
+    fn key(
+        &self,
+        header: Header,
+        epoch: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>> {
+        self.asked.lock().unwrap().push(epoch);
+        let request = GrantRequest {
+            participant: self.me.public(),
+            content_id: header.content_id,
+            epoch,
+        };
+        let key = self
+            .server
+            .grant(&request)
+            .and_then(|grant| grant.open(&self.me, &self.server_key, &header.content_id))
+            .map_err(|_| SealError::MissingEpochKey { epoch });
+        Box::pin(std::future::ready(key))
+    }
+}
+
+#[tokio::test]
+async fn content_spanning_an_epoch_boundary_unseals_with_grants_for_both_epochs() {
+    let master = MasterKey::generate().unwrap();
+    // Two chunks per epoch over four chunks: epochs 0, 0, 1, 1.
+    let plain = plaintext(3 * CHUNK_PLAINTEXT + 10);
+    let blob = sealed(&master, 2, &plain);
+    let signer = SigningKey::from_bytes(&[9; 32]);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let keys = |entitled: Vec<u64>| GrantedKeys {
+        server: KeyServer::new(master.clone(), signer.clone(), Epochs(entitled)),
+        server_key: signer.verifying_key(),
+        me: RecipientSecret::from_bytes([1; 32]),
+        asked: Arc::clone(&asked),
+    };
+
+    let mut out = Vec::new();
+    UnsealReader::new(
+        io::Cursor::new(blob.clone()),
+        len_of(&blob),
+        keys(vec![0, 1]),
+    )
+    .read_to_end(&mut out)
+    .await
+    .unwrap();
+    assert_eq!(out, plain);
+    assert_eq!(*asked.lock().unwrap(), [0, 1]);
+
+    // Entitled to epoch 0 only: epoch 0 unseals, the read stops at the boundary.
+    let reader = UnsealReader::new(io::Cursor::new(blob.clone()), len_of(&blob), keys(vec![0]));
+    let (delivered, err) = read_until_error(reader).await;
+    assert_eq!(delivered, plain[..2 * CHUNK_PLAINTEXT]);
+    assert!(matches!(
+        seal_error(&err),
+        SealError::MissingEpochKey { epoch: 1 }
+    ));
 }

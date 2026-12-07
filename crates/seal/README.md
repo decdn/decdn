@@ -8,6 +8,12 @@ The sealed-blob format: a 26-byte header followed by 64 KiB chunks of ChaCha20-P
 ciphertext. A publisher's master key and a per-object content id derive one key per epoch
 (a run of chunks), so a holder of an epoch key opens exactly one epoch of one object.
 
+The `grant` feature adds the publisher's key server for rotating-epoch content: given a
+participant's X25519 key, a content id and an epoch that the application's entitlement
+allows, it answers with the epoch key HPKE-wrapped to that participant and signed with
+Ed25519. A participant keeps every epoch it was granted, so the epoch length is the
+revocation window.
+
 A leaf crate: no other `decdn-*` crate, no async runtime, no networking.
 
 ## License

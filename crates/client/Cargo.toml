@@ -91,6 +91,8 @@ decdn-bao-range = { workspace = true, features = ["test-util"] }
 # brings `test_rpc::ScriptedRpc`, which the `buyer_pool` and funding tests use
 # to park a receipt wait.
 decdn-incentive = { workspace = true, features = ["redb", "test-util"] }
+# An `UnsealReader` test fetches each epoch key from a `KeyServer` grant.
+decdn-seal = { workspace = true, features = ["grant"] }
 tracing-subscriber = { workspace = true }
 # Public-API stability snapshot (#1150). Only exercised by the `public_api` test
 # target below, which is gated behind `public-api-test`.

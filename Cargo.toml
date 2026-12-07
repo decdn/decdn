@@ -142,6 +142,10 @@ sha2 = "0.11"
 chacha20poly1305 = "0.11"
 hkdf = "0.13"
 getrandom = "0.4"
+# `decdn-seal`'s `grant` feature wraps an epoch key to a participant with HPKE
+# (RFC 9180) base mode, DHKEM(X25519, HKDF-SHA256) and ChaCha20-Poly1305. Pure
+# Rust on the RustCrypto crates above; only the X25519 suite is built.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 
 # Self-update plumbing (#2537): compare the running version with the release
 # tag, unpack the release archive, and swap the running executable in place

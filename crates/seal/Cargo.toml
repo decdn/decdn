@@ -11,8 +11,15 @@ readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# The class-2 key server: `KeyServer` answers an entitled participant with an
+# epoch key HPKE-wrapped to that participant and signed by the server.
+grant = ["dep:ed25519-dalek", "dep:hpke"]
+
 [dependencies]
 base64 = { workspace = true }
+ed25519-dalek = { workspace = true, optional = true }
+hpke = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true }
 getrandom = { workspace = true }
 hkdf = { workspace = true }
