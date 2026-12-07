@@ -10,6 +10,7 @@ contract MockOperatorRegistry is IOperatorRegistry {
 
     mapping(address => bool) public registeredOf;
     mapping(address => address) public migratedTo;
+    mapping(address => address) public migratedFrom;
     /// @dev Participation in every epoch, unless an epoch-specific value is set.
     mapping(address => bool) public participatingOf;
     mapping(address => mapping(uint64 => bool)) public epochSet;
@@ -37,6 +38,7 @@ contract MockOperatorRegistry is IOperatorRegistry {
 
     function setMigratedTo(address from, address to) external {
         migratedTo[from] = to;
+        migratedFrom[to] = from;
     }
 
     function setParticipatingAt(address operator, uint64 epoch, bool participating) external {

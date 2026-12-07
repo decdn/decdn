@@ -131,6 +131,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         declare or migrate again.
     mapping(address operator => address newAddress) public migratedTo;
 
+    /// @notice The address that migrated its registration to `newAddress`, or
+    ///         zero. A migration target is always fresh, so each address has
+    ///         at most one predecessor, and the chain of `migratedFrom` reads
+    ///         ends.
+    mapping(address newAddress => address predecessor) public migratedFrom;
+
     /// @notice The epoch the operator's current NodeId was bound.
     mapping(address operator => uint64) public nodeIdBoundEpoch;
 
@@ -592,6 +598,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         _accounts[newAddress] = a;
         delete _accounts[from];
         migratedTo[from] = newAddress;
+        migratedFrom[newAddress] = from;
 
         bytes32 nodeId = oldInfo.nodeId;
         NodeInfo storage info = _nodes[newAddress];

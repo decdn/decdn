@@ -24,6 +24,12 @@ interface IOperatorRegistry {
     ///         chain of `migratedTo` reads ends.
     function migratedTo(address operator) external view returns (address);
 
+    /// @notice The address that migrated its registration to `newAddress`, or
+    ///         zero. A migration target is always fresh, so each address has
+    ///         at most one predecessor, and a chain of `migratedFrom` reads
+    ///         ends.
+    function migratedFrom(address newAddress) external view returns (address);
+
     /// @notice True when `operator` participates in `epoch`: it is registered
     ///         and its deposit covers that epoch's burn. Answers for the
     ///         operator's current run of participation; epochs before it read

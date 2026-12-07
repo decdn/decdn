@@ -307,9 +307,20 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     /// @dev Per-operator share cap (ADR 036), read at the proposal snapshot.
     ///      The cap is sized from the OTHER operators' bytes, so an operator's
     ///      own bytes never raise its own cap: at the cap its weight is
-    ///      exactly `capBps` of (others + cap).
+    ///      exactly `capBps` of (others + cap). `FeeRouter` keeps the bytes
+    ///      of an address that migrated under that address, so the operator's
+    ///      own bytes include the window bytes of every address in its
+    ///      `migratedFrom` chain. The walk has no bound, but each link costs
+    ///      the operator a fresh address, an acceptance signature and the
+    ///      migrate's burn, and its gas falls on that operator's own vote
+    ///      reads.
     function _shareCap(address account, uint64 endEpoch, uint64 n, uint256 timepoint) internal view returns (uint256) {
         uint256 own = feeRouter.bytesInWindow(account, endEpoch, n);
+        address p = operatorRegistry.migratedFrom(account);
+        while (p != address(0)) {
+            own += feeRouter.bytesInWindow(p, endEpoch, n);
+            p = operatorRegistry.migratedFrom(p);
+        }
         uint256 total = feeRouter.totalBytesInWindow(endEpoch, n);
         uint256 others = total > own ? total - own : 0;
         uint256 capBps = voteCapBpsAt(timepoint.toUint48());

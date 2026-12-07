@@ -30,7 +30,9 @@ vote_weight(op, t) = min(
     voteCapBps × others_bytes_window(op, t) / (10_000 − voteCapBps)
 ) × age_ramp(op, t)
 
-others_bytes_window(op, t) = total_bytes_window(t) − Σ_{e = endEpoch(t)-N+1 .. endEpoch(t)} FeeRouter.bytesPerEpoch[op][e]
+others_bytes_window(op, t) = total_bytes_window(t) − Σ_{a ∈ chain(op)} Σ_{e = endEpoch(t)-N+1 .. endEpoch(t)} FeeRouter.bytesPerEpoch[a][e]
+
+chain(op) = op and every address reached by repeated OperatorRegistry.migratedFrom reads from op
 
 capped_served_window(op, t) = Σ_{e = endEpoch(t)-N+1 .. endEpoch(t)} min(
     FeeRouter.bytesPerEpoch[op][e],
@@ -70,7 +72,7 @@ Each epoch's counted bytes are capped at what the operator's paid capacity for t
   - *Start.* A run starts in the epoch after a join: `registerNode` with a deposit that covers one epoch, a `fund` that a registered operator with no run sends to its own deposit, or `rejoin()` ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). `participatingSince(op)` returns its first epoch. The ramp starts at the first second of that epoch, `participatingSince(op) × epochLength`.
   - *Top-up.* A `fund` during a run changes nothing about tenure.
   - *End.* A lapse, `deregisterNode`, or a `reclaimNodeId` against the operator's registered NodeId ends the run. `participatingSince` then returns 0, and `age_ramp` is 0. A lapse is sticky: the next run starts only after the operator's own `fund` or `rejoin()`, and its ramp starts again from zero ([ADR 042 § Lapse](042-participation-and-capacity-burn.md#lapse)).
-  - *Migration.* `migrate` carries the run to the new address, but tenure restarts in the current epoch ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)).
+  - *Migration.* `migrate` carries the run to the new address, but tenure restarts in the current epoch ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)). `FeeRouter` keeps the bytes of the old address under the old address, and they stay in the window total. They do not count toward the new address's served bytes. The share cap counts them as the new address's own bytes, so they never raise its cap. `OperatorRegistry.migratedFrom` links each migration target to its predecessor, and the cap walks the whole chain. Each link costs the operator a fresh address, an acceptance signature and the migrate burn. The gas of the walk falls on that operator's own vote reads.
   - *Effect on past snapshots.* The Governor reads the live `participatingSince`, not a checkpoint. When a run ends, the operator's `age_ramp` is 0 at every earlier snapshot. A new run gives `age_ramp` 0 for every timepoint before its start. The served-bytes term stays immutable after the snapshot. The `age_ramp` factor can only fall, and only when the operator's run ends.
   - *Why tenure needs continuous participation.* Each epoch of a run burns TOKEN. To age an address over the whole ramp, an operator pays the burn for at least its floor every epoch of the ramp. Pre-aging many addresses costs that burn for each of them.
 - **Per-operator cap is computed against the bytes-weighted total at the same timepoint**, not against any historical or capacity-derived total. The cap clamp applies pre-multiplication by `age_ramp`.
@@ -103,7 +105,11 @@ function _getVotes(address op, uint256 timepoint, bytes memory) override returns
         served += min(feeRouter.bytesPerEpoch(op, e), epochCap);
     }
     uint256 total  = feeRouter.totalBytesInWindow(endEpoch, windowEpochs);
-    uint256 others = total - feeRouter.bytesInWindow(op, endEpoch, windowEpochs);
+    uint256 own    = feeRouter.bytesInWindow(op, endEpoch, windowEpochs);
+    for (address p = operatorRegistry.migratedFrom(op); p != address(0); p = operatorRegistry.migratedFrom(p)) {
+        own += feeRouter.bytesInWindow(p, endEpoch, windowEpochs);
+    }
+    uint256 others = total - own;
     uint256 cap    = (others * voteCapBps) / (10_000 - voteCapBps);
     uint256 capped = served < cap ? served : cap;
     uint256 start  = operatorRegistry.participatingSince(op) * EPOCH_LENGTH; // 0 ⇒ ramp 0

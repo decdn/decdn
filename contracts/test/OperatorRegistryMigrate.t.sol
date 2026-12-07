@@ -280,6 +280,22 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(registry.declaredMbpsAtEpoch(third, cur + 1), 250, "the run carries its capacity forward");
     }
 
+    function test_migrate_recordsPredecessorChain() public {
+        assertEq(registry.migratedFrom(to), address(0));
+        _migrate();
+        assertEq(registry.migratedFrom(to), from, "the target records its predecessor");
+        assertEq(registry.migratedFrom(from), address(0), "the first address has no predecessor");
+
+        uint256 thirdPk = 0xF00D;
+        address third = vm.addr(thirdPk);
+        bytes memory sig = _accept(thirdPk, to, third);
+        vm.prank(to);
+        registry.migrate(third, sig);
+
+        assertEq(registry.migratedFrom(third), to, "a second move links to the first target");
+        assertEq(registry.migratedFrom(to), from, "the earlier link stays");
+    }
+
     /// The move uses up the NodeId's registration nonce, so the ownership
     /// signature the old address registered with opens nothing afterwards.
     function test_migrate_bumpsRegistrationNonce() public {

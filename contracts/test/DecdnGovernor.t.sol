@@ -133,6 +133,56 @@ contract DecdnGovernorTest is Test {
         assertEq(gov.getVotes(operator, tp), 55_555);
     }
 
+    /// @notice `FeeRouter` keeps a migrated address's bytes under that
+    ///         address, and they stay in the window total. The cap counts them
+    ///         as the successor's own, so they never raise the successor's cap
+    ///         (#3118).
+    function test_getVotes_predecessorBytesDoNotRaiseTheCap() public {
+        vm.warp(BASE + 2);
+        address moved = address(0xB0B2);
+        address other = address(0xCAFE);
+        uint64 e = _endEpoch();
+        registry.setMigratedTo(operator, moved);
+        registry.setParticipatingSince(moved, FULL_RAMP_SINCE);
+        registry.setDeclaredMbpsAtEpoch(moved, e, 1000);
+
+        feeRouter.setBytes(operator, e - 8, 500_000); // served before the move
+        feeRouter.setBytes(moved, e, 300_000);
+        feeRouter.setBytes(other, e, 1_000_000);
+        feeRouter.setTotalBytes(e - 8, 500_000);
+        feeRouter.setTotalBytes(e, 1_300_000);
+
+        // own = 500k + 300k; others = 1M; cap = 1M × 1000 / 9000 = 111_111.
+        // Counting the predecessor's bytes as others would allow 166_666.
+        assertEq(gov.getVotes(moved, tp), 111_111);
+    }
+
+    /// @notice The cap counts every address in a chain of migrations as the
+    ///         operator's own.
+    function test_getVotes_predecessorChainBytesDoNotRaiseTheCap() public {
+        vm.warp(BASE + 2);
+        address second = address(0xB0B2);
+        address third = address(0xB0B3);
+        address other = address(0xCAFE);
+        uint64 e = _endEpoch();
+        registry.setMigratedTo(operator, second);
+        registry.setMigratedTo(second, third);
+        registry.setParticipatingSince(third, FULL_RAMP_SINCE);
+        registry.setDeclaredMbpsAtEpoch(third, e, 1000);
+
+        feeRouter.setBytes(operator, e - 10, 400_000);
+        feeRouter.setBytes(second, e - 5, 400_000);
+        feeRouter.setBytes(third, e, 300_000);
+        feeRouter.setBytes(other, e, 1_000_000);
+        feeRouter.setTotalBytes(e - 10, 400_000);
+        feeRouter.setTotalBytes(e - 5, 400_000);
+        feeRouter.setTotalBytes(e, 1_300_000);
+
+        // own = 1.1M; others = 1M; cap = 111_111. One hop alone would allow
+        // 155_555.
+        assertEq(gov.getVotes(third, tp), 111_111);
+    }
+
     function test_getVotes_uncappedWhenBelowCap() public {
         vm.warp(BASE + 2);
         registry.setParticipatingSince(operator, FULL_RAMP_SINCE);
