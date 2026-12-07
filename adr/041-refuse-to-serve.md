@@ -55,7 +55,7 @@ the client with the same `NotFound`; they differ only in a local metric.
 
 ### The buy ceiling
 
-Let `sell` be the node's advertised `rate_per_mb`, `operator_bps` the
+Let `sell` be the node's configured `payment.rate_per_mb`, `operator_bps` the
 operator share from the fee split, and `heat` the frequency estimate for the
 hash. The profit-guarantee price amortizes a buy across expected re-serves:
 
@@ -134,7 +134,8 @@ governance concern.
 
 ### Signals
 
-- **Sell rate.** The node's advertised `rate_per_mb`, which it signs verbatim
+- **Sell rate.** The node's configured `payment.rate_per_mb`. The node signs it
+  verbatim to every peer outside `payment.free_peers`
   ([ADR 005](005-protocol.md#adr-005-wire-protocol)).
 - **Operator share.** The operator basis points are the payment-chain
   pool's immutable `operatorBps`. The node reads the value at startup.
