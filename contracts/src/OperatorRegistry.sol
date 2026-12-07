@@ -78,6 +78,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @dev Domain tag of the `migrate` acceptance message.
     bytes32 internal constant MIGRATE_TAG = keccak256("decdn.OperatorRegistry.migrate");
 
+    /// @notice Domain tag of the NodeId ownership message the Ed25519 key
+    ///         signs (`registerNode`, `bindNodeId`, `reclaimNodeId`).
+    bytes32 public constant NODE_ID_OWNERSHIP_TAG = keccak256("decdn.OperatorRegistry.nodeIdOwnership");
+
     /// @inheritdoc IOperatorRegistry
     function epochLength() external pure override returns (uint64) {
         return EPOCH_LENGTH;
@@ -409,12 +413,14 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         `max(mbps, floor)` from the next epoch. During a run the
     ///         declaration also lowers the operator's floor to the live
     ///         `minDeclaredMbps` when that is lower. An address that migrated
-    ///         away cannot declare.
-    function declareMbps(uint256 mbps) external nonReentrant whenNotPaused burnsCharges {
+    ///         away cannot declare. A pause blocks only a raise: the burn runs
+    ///         during a pause, so an operator can always cut what it pays.
+    function declareMbps(uint256 mbps) external nonReentrant burnsCharges {
         if (mbps > MAX_DECLARED_MBPS) revert DeclaredMbpsTooHigh(mbps, MAX_DECLARED_MBPS);
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         Account memory a = _settle(msg.sender);
         uint256 old = a.mbps;
+        if (mbps > old) _requireNotPaused();
         uint256 oldD = _effectiveMbps(a.mbps, a.floor);
         a.mbps = uint32(mbps);
         if (a.since != 0) {
@@ -561,7 +567,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         }
         delete nodeIdToAddress[nodeId];
         delete addressToNodeId[currentHolder];
-        registrationNonce[nodeId] += 1;
 
         emit NodeIdReclaimed(nodeId, currentHolder);
     }
@@ -1048,10 +1053,19 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (currentBinding != bytes32(0) && currentBinding != nodeId) revert AddressAlreadyBound(currentBinding);
     }
 
-    function _verifyEd25519OwnershipSignature(bytes32 nodeId, bytes calldata sig) internal view returns (uint64 nonce) {
+    /// @dev Verify the NodeId key's signature over
+    ///      `keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this),
+    ///      nodeId, msg.sender, block.chainid, registrationNonce[nodeId]))`,
+    ///      then consume the nonce. A signature therefore names one registry,
+    ///      one wallet and one use: no other deployment, call or later call
+    ///      accepts it.
+    function _verifyEd25519OwnershipSignature(bytes32 nodeId, bytes calldata sig) internal returns (uint64 nonce) {
         nonce = registrationNonce[nodeId];
-        bytes32 messageHash = keccak256(abi.encodePacked(nodeId, msg.sender, block.chainid, nonce));
+        bytes32 messageHash = keccak256(
+            abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this), nodeId, msg.sender, block.chainid, nonce)
+        );
         if (!ed25519Verifier.verify(nodeId, messageHash, sig)) revert InvalidEd25519Signature();
+        registrationNonce[nodeId] = nonce + 1;
     }
 
     function _addToRegisteredSet(address operator) internal {

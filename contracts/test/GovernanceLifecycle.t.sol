@@ -45,7 +45,7 @@ contract LifecycleUSDC is ERC20 {
 ///         way for every setter, so this file checks it once end to end
 ///         (`setMinDeclaredMbps`) and otherwise only for bounds the target's
 ///         own suite does not pin. Sensitive proposals (`setFeeRecipient`,
-///         Governor targets other than `setVoteCapBps`) run through the same
+///         every Governor target) run through the same
 ///         helper, which waits for each proposal's own Timelock eta.
 ///
 /// @dev    Seeding strategy for proposal-threshold (0.1%) + quorum: three test
@@ -434,7 +434,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         // Cap launches at the 1000 bps ceiling; a strict decrease to 500 succeeds.
         assertEq(gov.voteCapBps(), 1000);
         uint256 id = _runLifecycle(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (uint256(500))));
-        assertFalse(gov.isSensitive(id));
+        assertTrue(gov.isSensitive(id));
         assertEq(gov.voteCapBps(), 500);
     }
 

@@ -97,7 +97,7 @@ struct Mutation {             // kind and at share one storage slot
 
 The constructor takes one `admin`, which receives `DEFAULT_ADMIN_ROLE` and `GOVERNANCE_ROLE`. `GOVERNANCE_ROLE` administers `FOUNDATION_ROLE`, which the deploy grants. The contract holds no funds, makes no external calls and has no pause. It has no emergency role.
 
-`noticeDigest` is the body's digest of the notice it acts on. It binds the entry to a notice document for audit. It says nothing about the content. The document stays off-chain.
+`noticeDigest` is the body's digest of the notice it acts on. It is non-zero; `addTag` reverts `ZeroNoticeDigest` on zero. It binds the entry to a notice document for audit. It says nothing about the content. The document stays off-chain.
 
 ### Regional bodies
 
@@ -163,7 +163,7 @@ A policy is free to add its own surface, for example a publisher-initiated on-ch
 
 The foundation installs one policy at genesis and swaps it at any time with `setVettingPolicy`. Each is a small contract behind the seam above:
 
-- **ManualVettingPolicy**: the genesis default. A `VETTER_ROLE` holder approves publishers. `VETTER_ROLE`'s admin is `FOUNDATION_ROLE`, so the foundation decides who vets (an operator wallet, the signing key of a publisher sign-up service, a multisig, a Safe, or the Governor) and moves that authority by reassigning the role, with no contract swap. The role confers only vetting, and the foundation revokes or re-points it at any time, so it is not a standing back door. A vetter approves a publisher in one of two ways:
+- **ManualVettingPolicy**: the genesis default. A `VETTER_ROLE` holder approves publishers. `VETTER_ROLE`'s admin is `FOUNDATION_ROLE`, so the foundation decides who vets (an operator wallet, the signing key of a publisher sign-up service, a multisig, a Safe, or the Timelock, which calls `setVetted` through an ordinary DAO proposal) and moves that authority by reassigning the role, with no contract swap. The role confers only vetting, and the foundation revokes or re-points it at any time, so it is not a standing back door. A vetter approves a publisher in one of two ways:
   - **Signed approval.** The vetter signs an EIP-712 `Vetting(publisher, nonce)` message off-chain and gives it to the publisher. The publisher submits it with `claimVetting(publisher, signature)` and pays the gas. The contract accepts the signature only if its signer holds `VETTER_ROLE` when the claim lands and `nonce` equals the publisher's current `nonces` value. Only an EOA vetter can sign. A signature has no expiry. While the signer does not hold `VETTER_ROLE`, its unclaimed signatures fail. A new grant of the role to the same key makes them valid again. To void them permanently, governance rotates the role to a new key.
   - **Direct call.** The vetter calls `setVetted(publisher, bool)` and pays the gas. This is also the only way to un-vet. An un-vet increments the publisher's nonce, so a signature issued before the un-vet cannot vet the publisher again.
 

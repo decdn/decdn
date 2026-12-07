@@ -28,7 +28,12 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 /// @notice Abstract deploy primitive for the v3 contract surface. Performs the
 ///         seven-phase deploy described in ADR 016 § Deployment Order and
 ///         Initialization Dependencies + § Post-Deployment Initialization, then
-///         asserts the deployer EOA holds no role on any target. Inherited by
+///         asserts the deployer EOA holds no `DEFAULT_ADMIN_ROLE` or
+///         `GOVERNANCE_ROLE` on any target, and no `FOUNDATION_ROLE` unless it
+///         is the foundation. On Ethereum
+///         mainnet the deployer also cannot be the emergency multisig, the
+///         foundation or the initial vetter; testnet and e2e deploys seat it in
+///         those roles on purpose. Inherited by
 ///         `DeployProtocol.s.sol` (the env-var production script) and
 ///         `DeployProtocol.t.sol` (the in-process role-topology test) so both
 ///         share one source of truth.
@@ -252,6 +257,9 @@ abstract contract BaseProtocolDeploy is Script {
     /// @notice On Ethereum mainnet, `DeployConfig.foundation` holds no code, so it
     ///         cannot be the legal representative's multisig.
     error FoundationNotAContract(address account);
+    /// @notice On Ethereum mainnet, `DeployConfig.initialVetter` is the deployer
+    ///         EOA, so the deploy key would keep `VETTER_ROLE`.
+    error InitialVetterIsDeployer(address account);
     /// @notice On Ethereum mainnet, `DeployConfig.bootstrapMultisig` is unset. The
     ///         deploy would seat `DecdnGovernor` as proposer at block one, when
     ///         proposalThreshold and quorum are zero against an empty capacity
@@ -333,6 +341,9 @@ abstract contract BaseProtocolDeploy is Script {
             // no Timelock delay, so it must be a real multisig too.
             if (cfg.foundation == cfg.deployer) revert FoundationIsDeployer(cfg.deployer);
             if (cfg.foundation.code.length == 0) revert FoundationNotAContract(cfg.foundation);
+            // The vetter seats publishers. The deploy key holds no role after
+            // the deploy, and that includes this one.
+            if (cfg.initialVetter == cfg.deployer) revert InitialVetterIsDeployer(cfg.deployer);
             // Without a bootstrap multisig the Governor is the Timelock's proposer
             // at genesis, while proposalThreshold and quorum are zero against an
             // empty capacity sum. ADR 009 requires the bootstrap phase at
@@ -588,7 +599,8 @@ abstract contract BaseProtocolDeploy is Script {
         // receiver into this router, which pays the named fee recipient. Each
         // pointer is immutable except the recipient, which only a sensitive
         // proposal moves. Every payment chain's `PaymentPool.sweepRecipient`
-        // names the receiver (`DeployPaymentPool` checks it).
+        // names the receiver (`DeployPaymentPool` checks it against this
+        // deploy's manifest, `GOV_MANIFEST`).
         _requireBinding(address(d.sweepReceiver), address(d.router), address(d.sweepReceiver.feeRouter()));
         _requireBinding(address(d.router), cfg.feeRecipient, d.router.feeRecipient());
         _requireBinding(address(d.governor), address(d.operatorRegistry), address(d.governor.operatorRegistry()));

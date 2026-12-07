@@ -7,7 +7,8 @@
 //!
 //! - [`ownership_message_digest`] reproduces
 //!   `OperatorRegistry._verifyEd25519OwnershipSignature`'s message hash
-//!   `keccak256(abi.encodePacked(nodeId, msg.sender, block.chainid, registrationNonce))`.
+//!   `keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this), nodeId,
+//!   msg.sender, block.chainid, registrationNonce))`.
 //!   The operator signs this 32-byte digest with the iroh node key; the
 //!   contract's `Ed25519Verifier` treats the digest as the ed25519 message.
 //!   A drift here makes `registerNode` revert `InvalidEd25519Signature`.
@@ -22,22 +23,30 @@
 
 use alloy::primitives::{Address, B256, U256, keccak256};
 
-/// On-chain ownership-proof digest signed by the iroh node key during
-/// `registerNode` (ADR 019 § Step 2.3).
+/// The string whose keccak256 is `OperatorRegistry.NODE_ID_OWNERSHIP_TAG`.
+pub const NODE_ID_OWNERSHIP_TAG_PREIMAGE: &str = "decdn.OperatorRegistry.nodeIdOwnership";
+
+/// On-chain ownership-proof digest signed by the iroh node key for
+/// `registerNode`, `bindNodeId` and `reclaimNodeId` (ADR 003 § Signed
+/// message).
 ///
 /// Byte-matches `OperatorRegistry._verifyEd25519OwnershipSignature`:
-/// `keccak256(abi.encodePacked(nodeId, operator, chainId, nonce))` over the
-/// 92-byte preimage `nodeId(32) ‖ operator(20) ‖ chainId(uint256, 32B BE) ‖
-/// nonce(uint64, 8B BE)`. `nonce` is `registrationNonce[nodeId]` read from
-/// the contract (0 for a never-registered nodeId).
+/// `keccak256(abi.encodePacked(tag, registry, nodeId, operator, chainId,
+/// nonce))` over the 144-byte preimage `tag(32) ‖ registry(20) ‖ nodeId(32)
+/// ‖ operator(20) ‖ chainId(uint256, 32B BE) ‖ nonce(uint64, 8B BE)`.
+/// `registry` is the `OperatorRegistry` address and `nonce` is
+/// `registrationNonce[nodeId]` read from it (0 for a never-used nodeId).
 #[must_use]
 pub fn ownership_message_digest(
+    registry: Address,
     node_id: B256,
     operator: Address,
     chain_id: u64,
     registration_nonce: u64,
 ) -> B256 {
-    let mut preimage = Vec::with_capacity(92);
+    let mut preimage = Vec::with_capacity(144);
+    preimage.extend_from_slice(keccak256(NODE_ID_OWNERSHIP_TAG_PREIMAGE).as_slice()); // bytes32 → 32
+    preimage.extend_from_slice(registry.as_slice()); // address → 20
     preimage.extend_from_slice(node_id.as_slice()); // bytes32 → 32
     preimage.extend_from_slice(operator.as_slice()); // address → 20
     preimage.extend_from_slice(&U256::from(chain_id).to_be_bytes::<32>()); // uint256 → 32 BE

@@ -282,8 +282,13 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
 
     // ed25519 ownership signature (iroh node key) over the contract's
     // ownership digest.
-    let digest =
-        node_register::ownership_message_digest(node_id, operator, chain_id, registration_nonce);
+    let digest = node_register::ownership_message_digest(
+        registry_addr,
+        node_id,
+        operator,
+        chain_id,
+        registration_nonce,
+    );
     let ed25519_sig = node_secret.sign(digest.as_slice()).to_bytes().to_vec();
 
     let packed_multiaddrs = node_register::pack_multiaddrs(multiaddrs)?;

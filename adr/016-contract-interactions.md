@@ -565,7 +565,7 @@ New top-level contracts integrate with the launch-time set via standard `AccessC
 
 [§ Tunable Economics](#tunable-economics) lists every governance-controlled parameter with its contract bounds. [ADR 009 § Governable Parameters with Safety Bounds](009-governance.md#governable-parameters-with-safety-bounds) gives the rationale for each bound, and [ADR 042 § Parameters](042-participation-and-capacity-burn.md#parameters) covers the burn. `PaymentPool` parameters (`disputeWindow`, `operatorBps`, `minDeposit`) are immutables with no governance bound.
 
-Sensitive proposals carry a higher bar. A proposal that calls `setFeeRecipient`, targets the Timelock, targets the Governor (except `setVoteCapBps`), or calls `grantRole`, `revokeRole` or `renounceRole` for any role needs two thirds of the votes cast, votes for of at least 20% of the network capacity total, and a Timelock delay of at least 7 days ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
+Sensitive proposals carry a higher bar. A proposal that calls `setFeeRecipient`, targets the Timelock, targets the Governor, or calls `grantRole`, `revokeRole` or `renounceRole` for any role needs two thirds of the votes cast, votes for of at least 20% of the network capacity total, and a Timelock delay of at least 7 days ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)).
 
 #### Emergency Multisig (Production)
 

@@ -26,9 +26,11 @@ import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 ///
 ///         Sensitive proposals (ADR 009 § Sensitive proposals) are classified
 ///         at `propose` from their calls. A proposal is sensitive when any
-///         call targets the Timelock, targets this Governor (except
-///         `setVoteCapBps`), calls `setFeeRecipient`, or calls `grantRole`,
-///         `revokeRole` or `renounceRole` on any target. It passes only
+///         call targets the Timelock, targets this Governor, calls
+///         `setFeeRecipient`, or calls `grantRole`, `revokeRole` or
+///         `renounceRole` on any target. A lower `voteCapBps` lowers every
+///         capped vote but not the quorum, so a cut is sensitive: only voters
+///         who can still pass a sensitive proposal can make one. It passes only
 ///         with `for ≥ 2/3 × (for + against + abstain)` and `for ≥ 20%` of the
 ///         network capacity sum, and the Timelock holds it for at least
 ///         7 days. `relay` reverts and the Governor has no timelock setter, so
@@ -315,8 +317,8 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     /// @notice Lower the per-operator vote cap in bps. Must be called through
     ///         the timelock. The cap is decrease-only, down to the 1% floor.
     ///         The new value is checkpointed at `clock()`; in-flight proposals
-    ///         whose snapshot is earlier read the prior value. The one call to
-    ///         this Governor that leaves a proposal ordinary.
+    ///         whose snapshot is earlier read the prior value. A proposal that
+    ///         calls it is sensitive, like every call to this Governor.
     function setVoteCapBps(uint256 newValue) external onlyGovernance {
         if (newValue < VOTE_CAP_BPS_FLOOR) {
             revert ParamOutOfBounds({ value: newValue, floor: VOTE_CAP_BPS_FLOOR, ceiling: VOTE_CAP_BPS_CEILING });
@@ -490,7 +492,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
                 if gt(mload(data), 3) { selector := mload(add(data, 32)) }
             }
             if (target == address(_timelock)) return true;
-            if (target == address(this) && selector != this.setVoteCapBps.selector) return true;
+            if (target == address(this)) return true;
             if (selector == SET_FEE_RECIPIENT) return true;
             if (
                 selector == IAccessControl.grantRole.selector || selector == IAccessControl.revokeRole.selector

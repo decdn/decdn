@@ -941,7 +941,8 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(registry.participatingSince(op), 0);
         assertEq(registry.floorMbps(op), 0);
         assertEq(registry.getRegisteredNodeCount(), 0);
-        assertEq(registry.registrationNonce(_nodeId(op)), 1);
+        // One for the registration signature, one for the deregister.
+        assertEq(registry.registrationNonce(_nodeId(op)), 2);
 
         _warpEpochs(4);
         assertEq(registry.projectedDeposit(op), 800e18, "no charge after leaving");
@@ -1415,6 +1416,26 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         _declare(fresh, 200);
     }
 
+    /// @notice #3124: the burn runs during a pause, so an operator can still
+    ///         cut its capacity; only a raise waits for the unpause.
+    function test_pause_allowsCapacityCutOnly() public {
+        address op = _onboard("op", 0, 1000e18);
+        _declare(op, 500);
+        _warpEpochs(1);
+        assertEq(registry.effectiveMbps(op), 500);
+
+        vm.prank(admin);
+        registry.pause();
+
+        vm.prank(op);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        registry.declareMbps(600);
+
+        _declare(op, 200);
+        _warpEpochs(1);
+        assertEq(registry.effectiveMbps(op), 200, "the cut lands at the next epoch");
+    }
+
     function test_pause_revertsWithoutRole() public {
         address op = _newOp("op");
         _expectMissingRole(op, registry.PAUSER_ROLE());
@@ -1620,7 +1641,9 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.bindNodeId(rotated, hex"01");
         assertEq(registry.nodeIdBoundEpoch(op), e0 + 2);
         assertEq(registry.nodeIdToAddress(_nodeId(op)), address(0));
-        assertEq(registry.registrationNonce(_nodeId(op)), 1);
+        // One for the registration signature, one for the release.
+        assertEq(registry.registrationNonce(_nodeId(op)), 2);
+        assertEq(registry.registrationNonce(rotated), 1, "the bind consumes the new id's nonce");
         assertEq(registry.getNodeByAddress(op).nodeId, rotated);
 
         // Rebinding the same NodeId keeps the epoch.
@@ -1684,7 +1707,8 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(_deposit(holder), 900e18);
         assertEq(registry.nodeIdToAddress(nodeId), address(0));
         assertEq(registry.addressToNodeId(holder), bytes32(0));
-        assertEq(registry.registrationNonce(nodeId), 1);
+        // The holder's registration and the reclaim each consume one.
+        assertEq(registry.registrationNonce(nodeId), 2);
         assertEq(registry.getNodeByAddress(holder).nodeId, bytes32(0));
 
         // The claimant registers it and restamps the bind epoch.
@@ -2019,9 +2043,10 @@ contract OperatorRegistryInvariantTest is Test {
 ///         corrupt or replayed signature is refused.
 /// @dev    The signature comes from `test/ed25519-vectors` (ed25519-dalek)
 ///         over the `registerNode` ownership digest
-///         `keccak256(nodeId ‖ operator ‖ chainId ‖ registrationNonce)`.
-///         The operator is Foundry's default account #0; `setUp` asserts the
-///         key, address and chain id match the vector.
+///         `keccak256(tag ‖ registry ‖ nodeId ‖ operator ‖ chainId ‖
+///         registrationNonce)`. The operator is Foundry's default account #0;
+///         `setUp` asserts the key, address and chain id match the vector and
+///         deploys the registry at `REG_REGISTRY`.
 contract OperatorRegistryRealVerifierTest is Test {
     Token internal token;
     Ed25519Verifier internal verifier;
@@ -2040,12 +2065,13 @@ contract OperatorRegistryRealVerifierTest is Test {
     bytes32 internal constant REG_NODE_ID = 0xd04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737;
     address internal constant REG_OPERATOR = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
     uint256 internal constant REG_OP_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+    address internal constant REG_REGISTRY = 0x00000000000000000000000000000000000dec0d;
     uint256 internal constant REG_CHAIN_ID = 31_337;
     // Real ed25519 signature over the digest above; never hand-edit.
     // Regenerate with `cargo run -- --write` (see README) — a tweaked value
     // fails verify_strict, so registerNode would revert InvalidEd25519Signature.
     bytes internal constant REG_ED25519_SIG =
-        hex"2d1b1805fe880782cc1b60bc49f7d1e27445870c01e1de195980970a65f4e0c7fa9ea30347bb876c4b1ce64174fd8d6a2b90520d7ed4dea12d805d401ea5e405";
+        hex"61b24afc4be90ab80327703073769673c851aed89519271ba09f92db991f28c122b14de6ac6d8c639a6c8d52a5555e9df5ff5bab516d63667589317a3c5d9b0c";
 
     // ===================================================================
     // END AUTO-GENERATED
@@ -2061,7 +2087,14 @@ contract OperatorRegistryRealVerifierTest is Test {
         vm.warp(1_800_000_000);
         token = new Token(admin);
         verifier = new Ed25519Verifier();
-        registry = new OperatorRegistry(token, verifier, admin, 1e9, REG_TERMS_HASH);
+        // The registry address feeds the ownership digest, so it sits at the
+        // address the vector was signed for.
+        deployCodeTo(
+            "OperatorRegistry.sol:OperatorRegistry",
+            abi.encode(token, verifier, admin, uint256(1e9), REG_TERMS_HASH),
+            REG_REGISTRY
+        );
+        registry = OperatorRegistry(REG_REGISTRY);
 
         vm.prank(admin);
         token.transfer(REG_OPERATOR, 10_000e18);
@@ -2095,17 +2128,37 @@ contract OperatorRegistryRealVerifierTest is Test {
         assertEq(registry.getNodeByAddress(REG_OPERATOR).regionHint, "eu-west");
     }
 
-    /// @notice `deregisterNode` advances the NodeId's registration nonce, so
-    ///         the signature over nonce 0 no longer verifies.
+    /// @notice `registerNode` consumes the nonce and `deregisterNode` advances
+    ///         it again, so the signature over nonce 0 no longer verifies.
     function test_registerNode_replayAfterNonceBump_reverts() public {
         _fundAndRegister();
+        assertEq(registry.registrationNonce(REG_NODE_ID), 1, "register consumes the nonce");
         vm.prank(REG_OPERATOR);
         registry.deregisterNode();
-        assertEq(registry.registrationNonce(REG_NODE_ID), 1);
+        assertEq(registry.registrationNonce(REG_NODE_ID), 2);
 
         vm.prank(REG_OPERATOR);
         vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
         registry.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, REG_ED25519_SIG);
+    }
+
+    /// @notice #3124: a registration signature cannot then reclaim the NodeId
+    ///         from the wallet it named, because `registerNode` consumed its
+    ///         nonce.
+    function test_reclaimNodeId_registrationSignatureReplay_reverts() public {
+        _fundAndRegister();
+        vm.prank(REG_OPERATOR);
+        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
+        registry.reclaimNodeId(REG_NODE_ID, REG_ED25519_SIG);
+    }
+
+    /// @notice #3124: the digest names the registry, so the same signature
+    ///         fails on any other deployment on the same chain.
+    function test_registerNode_otherDeployment_reverts() public {
+        OperatorRegistry other = new OperatorRegistry(token, verifier, admin, 1e9, REG_TERMS_HASH);
+        vm.prank(REG_OPERATOR);
+        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
+        other.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, REG_ED25519_SIG);
     }
 
     function _fundAndRegister() internal {

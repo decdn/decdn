@@ -636,6 +636,7 @@ async fn build_plan<P: Provider + Clone>(
     // digest. The operator address is inside the preimage, so the proof cannot
     // be replayed by another submitter.
     let digest = node_register::ownership_message_digest(
+        registry_addr,
         new_node_id,
         operator,
         chain_id,

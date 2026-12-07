@@ -129,6 +129,12 @@ contract ContentBlacklistTest is Test {
         blacklist.addTag(REGION_US, bytes32(0), NOTICE);
     }
 
+    function test_addTag_zeroNoticeDigest_reverts() public {
+        vm.prank(usBody);
+        vm.expectRevert(ContentBlacklist.ZeroNoticeDigest.selector);
+        blacklist.addTag(REGION_US, TAG_A, bytes32(0));
+    }
+
     /// @notice Re-adding a listed tag emits `TagAdded` with the new notice and
     ///         appends no ledger record.
     function test_addTag_reAdd_emitsWithoutLedgerRecord() public {

@@ -76,9 +76,9 @@ excludes `contracts/` anyway).
    non-canonical-`y` guard.
 4. **1 `registerNode` ownership vector** — a real ed25519 signature over the
    `OperatorRegistry.registerNode` digest
-   `keccak256(nodeId ‖ operator ‖ chainId ‖ registrationNonce)`, with the public
-   key as the NodeId. The operator is Foundry's default account #0 and `chainId`
-   is pinned to
-   the Foundry default `31337`; the consuming test asserts both so any drift
-   fails loudly. Lets `OperatorRegistry.t.sol` register a node through the
+   `keccak256(tag ‖ registry ‖ nodeId ‖ operator ‖ chainId ‖ registrationNonce)`,
+   with the public key as the NodeId. The operator is Foundry's default account
+   #0, `chainId` is pinned to the Foundry default `31337`, and the registry sits
+   at `REG_REGISTRY`, where the consuming test deploys it; the test asserts the
+   key and chain id so any drift fails loudly. Lets `OperatorRegistry.t.sol` register a node through the
    production verifier instead of a mock.

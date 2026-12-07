@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::network::{EthereumWallet, TransactionBuilder};
-use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
@@ -634,18 +634,17 @@ async fn run_e2e() -> anyhow::Result<()> {
     // Acceptance).
     let terms_hash = registry.currentTermsHash().call().await?;
     let bind_domain = operator_registry_domain(CHAIN_ID, operator_registry);
-    // Ed25519 ownership proof: iroh key over
-    // keccak256(nodeId ‖ ethAddr ‖ chainid ‖ registrationNonce=0) — PureEdDSA,
-    // verified by the production Ed25519Verifier (dalek verify_strict parity).
-    let mut msg = Vec::with_capacity(92);
-    msg.extend_from_slice(node_id.as_slice()); // bytes32
-    msg.extend_from_slice(node_addr.as_slice()); // address (20)
-    msg.extend_from_slice(&U256::from(CHAIN_ID).to_be_bytes::<32>()); // uint256
-    msg.extend_from_slice(&0u64.to_be_bytes()); // uint64 nonce
-    let ed_sig = node_iroh_sk
-        .sign(keccak256(&msg).as_slice())
-        .to_bytes()
-        .to_vec();
+    // Ed25519 ownership proof: iroh key over the production ownership digest
+    // at registrationNonce 0 — PureEdDSA, verified by the production
+    // Ed25519Verifier (dalek verify_strict parity).
+    let digest = decdn_incentive::node_register::ownership_message_digest(
+        operator_registry,
+        node_id,
+        node_addr,
+        CHAIN_ID,
+        0,
+    );
+    let ed_sig = node_iroh_sk.sign(digest.as_slice()).to_bytes().to_vec();
 
     registry
         .registerNode(

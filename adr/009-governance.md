@@ -89,11 +89,11 @@ Any TOKEN holder that also operates a node votes like any other operator. This p
 A proposal is sensitive when it changes who is paid the service fee or who may act on the protocol. `DecdnGovernor.propose` classifies each proposal from its calls and emits `SensitiveProposal(proposalId)` for a sensitive one. `isSensitive(proposalId)` returns the class. A proposal is sensitive when any of its calls:
 
 - targets the `TimelockController`;
-- targets `DecdnGovernor`, except `setVoteCapBps`;
+- targets `DecdnGovernor`;
 - calls `setFeeRecipient(address)` on any target;
 - calls `grantRole`, `revokeRole` or `renounceRole` on any target, for every role.
 
-A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call. It is not in this list. A cut to the vote cap stays ordinary, because the cap only decreases and can only spread votes. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
+A regional-body call on `ContentBlacklist` is a `FOUNDATION_ROLE` call. It is not in this list. A cut to the vote cap is sensitive. A lower cap lowers every capped vote, but the quorum stays a share of the network capacity. At the 1% floor, ten equal operators that all vote for cast about 9% of that capacity, short of the 20% sensitive quorum. A cut can therefore stop all sensitive proposals, and the cap never rises again. Only voters who can pass a sensitive proposal can make the cut. All other parameter changes, `scaleK` and `setMinDeclaredMbps` included, are ordinary.
 
 A sensitive proposal passes only when:
 
