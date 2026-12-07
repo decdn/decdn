@@ -115,7 +115,8 @@ pub trait PoolStateStore: Send + Sync {
     /// value. Touches ONLY those fields, never the replay-critical `last_*` tuple,
     /// so the seller redeemer can record a fresh registration without racing a
     /// concurrent voucher advance into a lost update. A no-op for a lane with no
-    /// record. Buffered like `record`; durability is the next `flush`'s job.
+    /// record. The expiry is buffered like `record`; a store need not persist the
+    /// cap.
     ///
     /// # Errors
     /// Returns a [`StoreError`] if the backing store is unwritable.

@@ -313,6 +313,45 @@ fn set_registered_survives_restart_and_resists_regression() -> anyhow::Result<()
     Ok(())
 }
 
+/// A lane that takes a raised capability keeps its cap, expiry and signature
+/// together across a restart, and the redeemer still has it to land: the chain
+/// holds the one before it.
+#[test]
+fn a_raised_capability_survives_restart_whole() -> anyhow::Result<()> {
+    let dir = data_dir()?;
+    let mut lane = make_state(POOL_ID, &PrivateKeySigner::random());
+    lane.expiry = 1_800_000_000;
+    lane.owner_sig = Some([0xA1; 65]);
+    {
+        let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
+        store.record(&lane)?;
+        store.set_registered(lane.key(), lane.cap.saturating_to(), lane.expiry)?;
+        let landed = store.get(lane.key())?;
+        anyhow::ensure!(landed.is_some_and(|lane| lane.terms_registered()));
+
+        let mut raised = lane.clone();
+        raised.cap = lane.cap.saturating_mul(U256::from(2));
+        raised.expiry = 1_900_000_000;
+        raised.owner_sig = Some([0xB2; 65]);
+        anyhow::ensure!(lane.adopt_capability(&raised), "the lane takes the raise");
+        store.record(&lane)?;
+        store.flush()?;
+    }
+    let store = PersistentPoolStateStore::open(dir.path(), DEPLOYMENT)?;
+    let found = store
+        .get(lane.key())?
+        .ok_or_else(|| anyhow::anyhow!("lane not found after reopen"))?;
+    anyhow::ensure!(
+        (found.cap, found.expiry, found.owner_sig) == (lane.cap, lane.expiry, Some([0xB2; 65])),
+        "cap {}, expiry {}, signature {:?}",
+        found.cap,
+        found.expiry,
+        found.owner_sig
+    );
+    anyhow::ensure!(!found.terms_registered(), "the raise is still to land");
+    Ok(())
+}
+
 /// `set_paid_cumulative` writes must survive a `flush` → reopen round trip, and
 /// once persisted a later voucher-path `record` carrying `paid_cumulative: 0`
 /// (the shape the serve path produces, since the live lane never learns the

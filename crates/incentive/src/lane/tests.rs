@@ -44,7 +44,7 @@ fn a_lane_adopts_a_capability_that_lowers_neither_term() {
         (200, 200, 2, true),
         (200, 100, 2, true),
         (100, 200, 2, true),
-        // The same terms under a fresh signature: the fresh one is live.
+        // The same terms under another signature.
         (100, 100, 2, true),
         (100, 100, 1, false),
         (99, 200, 2, false),

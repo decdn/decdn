@@ -40,7 +40,7 @@ The EIP-712 domain separators, typed data hashes, and voucher formats are the sa
 | Function | Verification |
 | --- | --- |
 | `redeem` — voucher signature | `ECDSA.tryRecover(voucherDigest, r, vs) == signer` (EOA only) |
-| `redeem` — capability signature (first redemption per signer) | `ECDSA.tryRecover(capabilityDigest, r, vs)` is `pool.owner` or an issuer within its `issuerValidUntil` (EOA only) |
+| `redeem` — capability signature (when it raises a registered term) | `ECDSA.tryRecover(capabilityDigest, r, vs)` is `pool.owner` or an issuer within its `issuerValidUntil` (EOA only) |
 
 `signer` is the capability-authorized voucher key; `pool.owner` or one of its issuers is the key that signs the capability ([ADR 003 § Capability delegation](003-payments.md#capability-delegation)). A pool has no single pinned `voucherSigner` — it authorizes many capped signers off-chain, registered lazily on first redemption.
 

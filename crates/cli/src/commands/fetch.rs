@@ -1753,9 +1753,10 @@ pub(crate) fn annotate_delegated_exhaustion(err: anyhow::Error) -> anyhow::Error
     if let Some(&decdn_client::FundingNeeded::PublisherPool { pool }) = err.downcast_ref() {
         return err.context(format!(
             "ask the owner of pool {pool} to top it up: the capability still covers the fetch, \
-             and a delegated client cannot top up a pool it does not own. A node refuses a \
-             signer key that spent its cap elsewhere the same way; the owner then issues a \
-             capability with a higher cap, or one for a new signer key"
+             and a delegated client cannot top up a pool it does not own. If the signer key \
+             spent its cap elsewhere, nodes refuse it the same way: the owner then issues a \
+             capability for a new signer key, or one for the same key with a higher cap and no \
+             earlier expiry"
         ));
     }
     if funding_rejection

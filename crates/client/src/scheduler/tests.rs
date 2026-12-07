@@ -7103,6 +7103,8 @@ struct SlotSources {
     lanes: Arc<Mutex<std::collections::HashMap<Address, crate::LaneHandle>>>,
     /// The capability caps the lane's context held as each lane was built.
     builds: Mutex<Vec<u64>>,
+    /// The streams a lane may take beyond its own.
+    extras: usize,
 }
 
 const SLOT_PROVIDER: u8 = 0xA1;
@@ -7114,7 +7116,14 @@ impl SlotSources {
             source,
             lanes: Arc::default(),
             builds: Mutex::default(),
+            extras: 0,
         }
+    }
+
+    /// Lanes that take up to `extras` streams beyond their own.
+    const fn with_extras(mut self, extras: usize) -> Self {
+        self.extras = extras;
+        self
     }
 
     /// Another fetch of the same run: `source`, on this provider's lanes.
@@ -7184,12 +7193,15 @@ impl crate::SourceProvider for SlotSources {
                 ctx: Arc::new(Mutex::new(ctx)),
             })
             .clone();
-        let lane = candidate_ctx(
+        let mut lane = candidate_ctx(
             self.source.clone().paying(Arc::clone(&handle.ledger)),
             handle.ledger,
             handle.ctx,
             None,
         );
+        if self.extras > 0 {
+            lane.widen = Some(counting_widen(self.extras).0);
+        }
         Box::pin(async move { Ok(lane) })
     }
 }
@@ -7249,6 +7261,17 @@ async fn acquire_delegated_in_run(
     root: [u8; 32],
     run: Option<&crate::RunDemand>,
 ) -> anyhow::Result<()> {
+    acquire_delegated_ranges(store, provider, root, run, &[(0, store.total_bytes())]).await
+}
+
+/// [`acquire_delegated_in_run`] for `ranges` of the blob alone.
+async fn acquire_delegated_ranges(
+    store: &ClientRangedStore,
+    provider: &SlotSources,
+    root: [u8; 32],
+    run: Option<&crate::RunDemand>,
+    ranges: &[(u64, u64)],
+) -> anyhow::Result<()> {
     let total = store.total_bytes();
     let mut set = SourceSet::new(provider, root, Arc::default(), vec![SlotSources::holder()]);
     let stop = StopPolicy::new(false, Some(Duration::from_hours(1)), Arc::default());
@@ -7258,7 +7281,7 @@ async fn acquire_delegated_in_run(
             store,
             hash: root,
             total_bytes: ProvenSize::assume_for_tests(total),
-            ranges: &[(0, total)],
+            ranges,
         },
         &mut set,
         &AcquireEnv {
@@ -7453,6 +7476,155 @@ fn a_retired_worker_stays_retired_once_its_lane_is_renewed() -> anyhow::Result<(
     let second = super::WorkerCredential::start(Some(&slot), &lane);
     assert!(!second.retired(&lane), "the next worker is live");
     assert!(first.retired(&lane), "the first one stays retired");
+    Ok(())
+}
+
+/// A swap ends every stream of a lane, its extra ones included, and each gives
+/// back what it did not receive: every range lands whole, no byte twice.
+#[tokio::test(start_paused = true)]
+async fn a_swap_to_the_same_key_loses_nothing_on_an_extra_stream() -> anyhow::Result<()> {
+    let source = ScriptedSource::new(blob(16 * MIB as usize))?.throttled(Duration::from_millis(60));
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let old = delegate(1 << 40);
+    let new = delegate_key((*old.signer).clone(), 1 << 41);
+    let slot = slot_for(&old, Duration::ZERO);
+    let provider = SlotSources::new(&slot, source.clone()).with_extras(2);
+    let runs: Vec<(u64, u64)> = (0..6).map(|i| (i * 2 * MIB, MIB)).collect();
+
+    let swap = async {
+        // The lane's own stream and both extra ones have opened, and each has
+        // received part of its range.
+        while source.opened_ranges().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(source.opened_ranges().len(), 3, "no range is done yet");
+        slot.swap(Arc::clone(&new.signer), new.capability.clone())
+            .unwrap();
+    };
+    let (fetched, ()) = tokio::join!(
+        acquire_delegated_ranges(&store, &provider, root, None, &runs),
+        swap
+    );
+    fetched?;
+    let present = ranges_content_len(&store.present_ranges().await?, total);
+    assert_eq!(present, 6 * MIB, "every range landed");
+    assert_eq!(
+        source.delivered_bytes(),
+        6 * MIB,
+        "no content byte is delivered twice"
+    );
+    Ok(())
+}
+
+/// Fetch `source`'s blob, its first open's fault held past a swap to the same
+/// key or to a new one, with `wait` for a further swap at the exhausted set.
+/// The fetch's result, and how long past the fault it ended.
+async fn fault_after_a_swap(
+    source: ScriptedSource,
+    same_key: bool,
+    wait: Duration,
+) -> anyhow::Result<(anyhow::Result<Vec<u8>>, Duration)> {
+    let (release, gate) = tokio::sync::watch::channel(false);
+    let source = source.holding_fault(0, gate);
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, dir) = fresh_store(root, total);
+    let old = delegate(1 << 40);
+    let new = if same_key {
+        delegate_key((*old.signer).clone(), 1 << 41)
+    } else {
+        delegate(1 << 41)
+    };
+    let slot = slot_for(&old, wait);
+    let provider = SlotSources::new(&slot, source);
+    let swap = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        slot.swap(Arc::clone(&new.signer), new.capability.clone())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.send_replace(true);
+        tokio::time::Instant::now()
+    };
+    let (fetched, faulted_at) = tokio::join!(acquire_delegated(&store, &provider, root), swap);
+    let took = faulted_at.elapsed();
+    let data = match fetched {
+        Ok(()) => {
+            store.finalize().await?;
+            Ok(std::fs::read(dir.path().join("b"))?)
+        }
+        Err(err) => Err(err),
+    };
+    Ok((data, took))
+}
+
+/// A refusal of the old credential can arrive after the swap that replaced it:
+/// the open was in flight, or the stream live. It says nothing about the new
+/// credential, so the node is asked again at once and the fetch completes.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_the_old_credential_after_a_swap_is_not_charged() -> anyhow::Result<()> {
+    let unfunded = || anyhow::Error::new(UpstreamRefused::mid_stream(StreamError::Unfunded));
+    let data = blob(1024 * 1024);
+    for same_key in [true, false] {
+        let source = || ScriptedSource::new(data.clone());
+        for (name, source) in [
+            ("open, cap", source()?.refusing_open(0, cap_rejection)),
+            ("open, funding", source()?.refusing_open(0, unfunded)),
+            (
+                "stream, cap",
+                source()?.fault_once_after(512 * 1024, cap_rejection),
+            ),
+            (
+                "stream, funding",
+                source()?.fault_once_after(512 * 1024, unfunded),
+            ),
+        ] {
+            let (fetched, took) =
+                fault_after_a_swap(source, same_key, Duration::from_mins(1)).await?;
+            let fetched =
+                fetched.map_err(|e| anyhow::anyhow!("{name}, same key {same_key}: {e:#}"))?;
+            assert_eq!(fetched, data, "{name}, same key {same_key}");
+            assert!(
+                took < Duration::from_secs(1),
+                "{name}, same key {same_key}: the node was held off for {took:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A fault that is not about the funding is the node's own, whenever it
+/// arrives: the node cools.
+#[tokio::test(start_paused = true)]
+async fn another_fault_after_a_swap_still_cools_the_node() -> anyhow::Result<()> {
+    let data = blob(1024 * 1024);
+    let source = ScriptedSource::new(data.clone())?
+        .refusing_open(0, || anyhow::anyhow!("the connection was lost"));
+    let (fetched, took) = fault_after_a_swap(source, true, Duration::ZERO).await?;
+    assert_eq!(fetched?, data);
+    assert!(
+        took >= crate::health::COOL_BASE / 2,
+        "the node was asked again after {took:?}"
+    );
+    Ok(())
+}
+
+/// A node that refuses the new credential too is charged for it: the fetch
+/// asks it once under each and ends needing a new capability.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_the_new_credential_is_charged() -> anyhow::Result<()> {
+    let source = ScriptedSource::new(blob(1024 * 1024))?.refusing_opens_from(0, cap_rejection);
+    let (fetched, _) = fault_after_a_swap(source.clone(), true, Duration::ZERO).await?;
+    let err = fetched.err().ok_or_else(|| anyhow::anyhow!("must stop"))?;
+    assert_matches!(
+        err.downcast_ref::<crate::FundingNeeded>(),
+        Some(crate::FundingNeeded::NewCapability {
+            cause: crate::CapabilityCause::Refused,
+            ..
+        }),
+        "{err:#}"
+    );
+    assert_eq!(source.opened_ranges().len(), 2, "one open per credential");
     Ok(())
 }
 

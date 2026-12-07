@@ -4,9 +4,8 @@
 //! the on-chain half of the paid-delivery loop that the off-chain voucher layer
 //! ([`decdn_incentive`]) and the `cdn/client/v1` handler leave open. A pool is
 //! owner-owned and owner-closed: the node NEVER closes, disputes, or settles a
-//! pool. Its only settlement primitive is redemption — `redeem` for a single
-//! lane, `redeemMany` for a batch — plus register-once of each signer's
-//! capability on that signer's first redemption.
+//! pool. Its only settlement primitive is `redeemMany`, which also registers a
+//! lane's capability or raises the signer's registered terms.
 //!
 //! The node reads every `PaymentPool` quantity by `eth_call`; it reads no event
 //! log (ADR 003 § Tracking owed vs. paid).
@@ -1727,8 +1726,8 @@ async fn redeemer_loop<P: Provider + Clone>(
 /// One lane planned for redemption: its pool, its persistence key (so a landed
 /// registration can be written back to its record), its full claim value
 /// and its unredeemed value (for the redemption floors), whether the lane is
-/// idle, the highest voucher to submit, and — on the signer's first
-/// redemption — the owner-signed capability to register.
+/// idle, the highest voucher to submit, and — while the chain is not known to
+/// hold the lane's terms — the owner-signed capability to register.
 struct PlannedLane {
     pool_id: PoolId,
     key: LaneKey,
@@ -1788,9 +1787,10 @@ fn sum_recoverable_deposit(plans: &[PlannedLane], pool_view: &PoolProjection) ->
 
 /// Group planned lanes into one `PoolBatch` per distinct pool, in first-seen
 /// order, so the contract amortizes each pool's status read and `totalRedeemed`
-/// write across its lanes. A lane's capability registration (present only on a
-/// signer's first redemption) rides in its pool's batch; each `(pool, signer)`
-/// lane is distinct, so no capability is ever duplicated within a batch.
+/// write across its lanes. A lane's capability registration (present while the
+/// chain is not known to hold the lane's terms) rides in its pool's batch; each
+/// `(pool, signer)` lane is distinct, so no capability is ever duplicated within
+/// a batch.
 fn group_by_pool(lanes: &[PlannedLane]) -> Vec<PaymentPool::PoolBatch> {
     let mut order: Vec<PoolId> = Vec::new();
     let mut by_pool: HashMap<PoolId, PaymentPool::PoolBatch> = HashMap::new();
@@ -2041,9 +2041,9 @@ enum RegistrationStatus {
     /// `CapabilityReg`.
     Registered,
     /// Not yet confirmed at the lane's terms, as for a signer this node has not
-    /// registered or a lane that has since adopted a raised capability: attach a `CapabilityReg` built
-    /// from the lane's held `owner_sig`. On-chain registration is idempotent (a
-    /// duplicate or already-registered signer is a no-op), so this is safe even
+    /// registered or a lane that has since adopted a raised capability: attach a
+    /// `CapabilityReg` built from the lane's held `owner_sig`. On-chain, a
+    /// capability that raises no registered term is a no-op, so this is safe even
     /// when another provider already registered the signer; the first landed
     /// redemption records the registered terms and every later one skips the reg.
     Unregistered,
@@ -2090,7 +2090,8 @@ fn rehydrate_paid_watermarks(store: &dyn PoolStateStore, self_address: Address) 
 /// the status from the lane record alone, with no chain
 /// read. Returns `Ok(None)` when the lane is not this node's, has no signed
 /// voucher, has nothing unredeemed, or — a node-durability fault that should not
-/// occur — is an unregistered signer whose lane has lost its `owner_sig`.
+/// occur — is a lane whose terms are not confirmed registered and that has lost
+/// its `owner_sig`.
 fn plan_lane(
     st: &LaneState,
     paid: &PaidWatermarks,
@@ -2151,9 +2152,10 @@ fn plan_lane(
             };
             // Every field of the registration payload comes off the lane record
             // itself — the same durable row as the frontier being redeemed (#1906).
-            // On-chain registration is idempotent, so attaching this when the signer
-            // is already registered elsewhere is a harmless no-op; the first landed
-            // redemption records the registered terms and every later one omits it.
+            // A capability that raises no registered term is a no-op on-chain, so
+            // attaching this when the signer is already registered elsewhere is
+            // harmless; the first landed redemption records the registered terms and
+            // every later one omits it.
             // `cap` recovers the `u64` spending cap the intake path zero-extended
             // into the lane's `U256`.
             //

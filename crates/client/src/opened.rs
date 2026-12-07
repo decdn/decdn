@@ -18,6 +18,7 @@ use std::time::Duration;
 use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::{Address, B256};
 use anyhow::Context as _;
+use decdn_incentive::SignedCapability;
 use decdn_protocol::client::{StreamResponse, StreamResponseExt};
 use decdn_protocol::{CHUNK_BYTES, Coverage, PoolAccount};
 use iroh::EndpointAddr;
@@ -67,6 +68,9 @@ pub struct OpenedStream {
     /// The key the request bound: the lane signer every voucher on the
     /// stream must sign under.
     pub(crate) signer: Address,
+    /// The capability the request presented: the one the node judges the
+    /// stream's first voucher by.
+    pub(crate) capability: Option<SignedCapability>,
     /// The connection's path RTT as the answer arrived, read by a discovery
     /// open; `None` for a pull's open, which does not read it.
     pub(crate) rtt: Option<PathRtt>,
@@ -159,12 +163,13 @@ impl OpenedStream {
     }
 
     /// Whether `ctx` can pay this stream: the request named `ctx`'s pool on
-    /// `ctx`'s `PaymentPool` contract and bound `ctx`'s signer, and the node
-    /// holds the stream for that lane alone.
+    /// `ctx`'s `PaymentPool` contract, bound `ctx`'s signer and presented
+    /// `ctx`'s capability, and the node holds the stream for that lane alone.
     #[must_use]
     pub fn paid_by(&self, ctx: &PoolContext) -> bool {
         self.pool_id == ctx.pool_id
             && self.signer == ctx.client_signer.address()
+            && self.capability == ctx.capability
             && crate::payment_pool(&ctx.voucher_domain).is_ok_and(|pool| pool == self.payment_pool)
     }
 
@@ -230,12 +235,14 @@ impl OpenedStream {
     ) -> anyhow::Result<(UpstreamPullHeader, UpstreamPull)> {
         anyhow::ensure!(
             self.paid_by(ctx),
-            "the stream was opened for pool {} and signer {}, not the lane's pool {} and \
-             signer {}",
+            "the stream was opened for pool {}, signer {} and capability {:?}, not the lane's \
+             pool {}, signer {} and capability {:?}",
             self.pool_id,
             self.signer,
+            self.capability.as_ref().map(|c| &c.capability),
             ctx.pool_id,
-            ctx.client_signer.address()
+            ctx.client_signer.address(),
+            ctx.capability.as_ref().map(|c| &c.capability)
         );
         let Self {
             conn,
@@ -421,6 +428,7 @@ pub(crate) async fn open_answer(
         payment_pool,
         pool_id: args.ctx.pool_id,
         signer: args.ctx.client_signer.address(),
+        capability: args.ctx.capability.clone(),
         rtt,
         answered_at,
     })

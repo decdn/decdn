@@ -383,7 +383,7 @@ where
     // `ledgers` is `Some`, else a fresh pair.
     let (ledger, ctx) = lane_ledger(ledgers, lane, ctx);
     // The registry's context holds the capability the run first built the lane
-    // with, which a swap to the same key has replaced.
+    // with, which a swap to the same key may have replaced.
     if let LanePayer::Delegated(slot) = payer {
         slot.renew(&ctx);
     }

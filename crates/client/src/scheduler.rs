@@ -2403,6 +2403,19 @@ where
                     );
                 }
             }
+            // A node refused the funding of a credential a swap has replaced.
+            // That says nothing about the new one, so the node is not charged:
+            // the loop top retires the worker.
+            Some(UnitOutcome::Faulted(Some(err)))
+                if credential.retired(&lane)
+                    && crate::fault::classify(&err) == Fault::Unaffordable =>
+            {
+                tracing::debug!(
+                    %provider,
+                    error = %decdn_common::redact::sanitize_err_chain(&err),
+                    "a node refused a credential that a swap has replaced"
+                );
+            }
             // Stalled/faulted: re-queue the missing bytes, as for a cancel, and
             // end the worker.
             Some(UnitOutcome::Faulted(err)) => {
@@ -2482,10 +2495,11 @@ where
 /// when the worker started.
 ///
 /// A worker retires on any later swap, one to the same key included. It judges
-/// by its own generation, not by the lane's context: the lane's streams, and a
-/// sibling entry's, share that context, so a worker that has started under the
-/// new credential renews it for all of them. A worker whose verdict could turn
-/// back that way would clear a range it has not finished.
+/// a swap by its own generation, not by the capability in the lane's context:
+/// the lane's streams, and a sibling entry's, share that context, so a worker
+/// that has started under the new credential renews it for all of them. A worker
+/// whose verdict could turn back that way would clear a range it has not
+/// finished.
 #[derive(Clone, Copy)]
 struct WorkerCredential<'a> {
     slot: Option<&'a CredentialSlot>,
@@ -2504,8 +2518,8 @@ impl<'a> WorkerCredential<'a> {
         Self { slot, generation }
     }
 
-    /// Whether the slot has taken a swap since the worker started, or never
-    /// held `lane`'s key and pool. Once `true`, it stays `true`.
+    /// Whether the slot has taken a swap since the worker started, or already
+    /// held another key or pool than `lane`'s then. Once `true`, it stays `true`.
     fn retired<S>(self, lane: &StreamCandidate<S>) -> bool {
         self.slot
             .is_some_and(|slot| slot.generation() != self.generation || slot.is_stale(&lane.ctx))

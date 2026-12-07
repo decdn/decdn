@@ -536,9 +536,9 @@ where
     /// and another is tried until one answers, a fault only the user can fix
     /// ends it, and `stop` gives up. A lane whose node discovery opened adopts
     /// that stream ([`PeerSource`]'s `adopt`) when the stream asked for the
-    /// first leg's span and the lane pays from the stream's pool under its key,
-    /// so the answer costs no second round trip; any other lane opens its own.
-    /// Every stream no lane adopted is cancelled once the
+    /// first leg's span and the lane pays from the stream's pool under its key
+    /// and capability, so the answer costs no second round trip; any other
+    /// lane opens its own. Every stream no lane adopted is cancelled once the
     /// claim ends.
     ///
     /// Otherwise every open stream is cancelled, and the size proven before
@@ -554,10 +554,10 @@ where
     /// every lane it starts building in the same pass. The parked lane's
     /// first leg adopts the pull within two seconds of the answer: the leg the
     /// open pulled, or the start of it, narrowed to the leg's own range. Any
-    /// other first leg closes the pull before it opens its own, so the node
-    /// never holds the floor it reserved for the pull beside the leg's. A lane
-    /// that opens nothing closes it when it drops. Every other lane the open
-    /// built drops, and with it any
+    /// other first leg, and any after the lane's capability changes, closes the
+    /// pull before it opens its own, so the node never holds the floor it
+    /// reserved for the pull beside the leg's. A lane that opens nothing closes
+    /// it when it drops. Every other lane the open built drops, and with it any
     /// stream permit it held. Returns the size and every holder known, those
     /// the open's discovery found included.
     ///
@@ -680,7 +680,7 @@ where
     /// pull is that leg, and when the stream answered. `None`, with the stream
     /// cancelled, when `source` cannot adopt it: the stream asked for another
     /// span than the first leg's ([`discovery_span`]), or the lane pays from
-    /// another pool or under another key than the stream's.
+    /// another pool, or under another key or capability, than the stream's.
     fn adopt_first_leg(
         &self,
         source: &PeerSource<'a>,

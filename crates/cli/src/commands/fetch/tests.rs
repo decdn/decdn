@@ -226,7 +226,7 @@ fn delegated_typed_funding_stops_render_their_remedies() {
     assert!(
         publisher.contains(&format!("ask the owner of pool {pool} to top it up"))
             && publisher.contains("spent its cap elsewhere")
-            && publisher.contains("a higher cap"),
+            && publisher.contains("a higher cap and no earlier expiry"),
         "{publisher}"
     );
 }

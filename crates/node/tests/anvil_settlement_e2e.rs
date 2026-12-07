@@ -918,8 +918,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     // lane must have attached a `CapabilityReg` (the signer registers
     // on-chain) and persisted the observed expiry to `registered_until`; a
     // second sweep on the identical lane must then skip the `getAuthorizations`
-    // read entirely (registration is already known) while still advancing the
-    // paid watermark.
+    // read entirely (the registered cap and expiry are already known) while still
+    // advancing the paid watermark.
     // ------------------------------------------------------------
     let auth_after_first = pool_read
         .getAuthorization(pool_id, client_addr)
@@ -1002,8 +1002,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     //
     // No `capability` is attached this time — the lane already registered on its
     // first delivery, so a second sweep must resolve the redemption purely from
-    // the persisted `registered_until` watermark rather than a fresh capability
-    // grant.
+    // the registered terms it read back rather than a fresh capability grant.
     let second_ctx = PoolContext {
         prior_bytes_delivered: lane_after_first.owed_bytes(),
         prior_amount: lane_after_first.owed(),
@@ -1180,9 +1179,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     .ok_or_else(|| anyhow::anyhow!("no captured cap_count log line for redeem tx {tx_second}"))?;
     anyhow::ensure!(
         cap_count_second == 0,
-        "second sweep must attach NO CapabilityReg — registration is already known from the \
-         persisted registered_until watermark, so the batched-read skip must fire: \
-         cap_count={cap_count_second}"
+        "second sweep must attach NO CapabilityReg — the registered terms are already known, \
+         so the batched-read skip must fire: cap_count={cap_count_second}"
     );
 
     // The settlement ledger (#2598): one row per landed `redeemMany`, in chain

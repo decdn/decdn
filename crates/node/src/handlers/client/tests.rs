@@ -1094,8 +1094,8 @@ impl crate::pool_view::PoolView for IssuerPoolView {
 }
 
 /// Capability intake accepts a grant signed by an issuer the pool view
-/// confirms, through a revoked issuer's deadline, and drops it past that
-/// deadline or when the issuer read faults.
+/// confirms, and drops one from a revoked issuer whose deadline is past or too
+/// near to land it, or when the issuer read faults.
 #[tokio::test]
 async fn intake_accepts_a_live_issuer_capability() {
     let owner = Address::repeat_byte(0x0A);
@@ -1117,10 +1117,16 @@ async fn intake_accepts_a_live_issuer_capability() {
         owner_signature: grant.signature.as_bytes().to_vec(),
     };
     let now = crate::coarse_clock::CoarseClock::new().unix_seconds();
+    let margin = {
+        let view = Arc::new(FixedPoolView { owner });
+        let (handler, _dir) = handler_with_pool_view(&Arc::new(Metrics::new()), view).await;
+        handler.capability_expiry_margin_secs
+    };
 
     for (valid_until, accepted) in [
         (Some(u64::MAX), true),
-        (Some(now + 3_600), true),
+        (Some(now + margin + 3_600), true),
+        (Some(now + margin / 2), false),
         (Some(now.saturating_sub(3_600)), false),
         (Some(0), false),
         (None, false),
@@ -1403,6 +1409,14 @@ async fn a_capability_the_lane_takes_raises_a_dead_registration() {
     let cases = [
         case("no lane", None, (2 * CAP, 48), true, true),
         case("a held lane", Some((CAP, 24)), (2 * CAP, 48), true, true),
+        // The lane already holds it, and no redemption has landed it yet.
+        case(
+            "held, not landed",
+            Some((2 * CAP, 48)),
+            (2 * CAP, 48),
+            true,
+            true,
+        ),
         case("the same again", Some((CAP, 24)), (CAP, 24), true, false),
         case("no lane, spent cap", None, (CAP, 24), true, false),
         case("smaller", Some((CAP, 24)), (CAP / 2, 24), true, false),

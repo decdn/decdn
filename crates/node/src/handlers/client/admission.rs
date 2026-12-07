@@ -2,9 +2,8 @@
 //! § Open-time refusal classes).
 //!
 //! The funding gates read the pool, the signer's registration and the lane:
-//! pool status, signer authorization, the funder deny, capability intake, the
-//! lane, a closing pool, an expiring capability, and
-//! the pool deposit gate. Each runs once per stream, at one point: when the
+//! pool status, signer authorization, capability intake, the lane, a closing
+//! pool, an expiring capability, and the pool deposit gate. Each runs once per stream, at one point: when the
 //! payer's first proof is on the stream
 //! ([`ClientHandler::admit_on_first_proof`]).
 //!
@@ -168,8 +167,7 @@ impl ClientHandler {
     /// `lane_key` on the accepted pool `deployment` (ADR 003 § Pool solvency,
     /// § Capability delegation): the pool status, capability verification,
     /// the signer's authorization for a requester that holds a lane or a
-    /// verified grant, the funder deny, a closing pool, then the
-    /// grant's lane registration, the lane, and the expiry margin of the lane
+    /// verified grant, a closing pool, then the grant's lane registration, the lane, and the expiry margin of the lane
     /// or, with no lane, of the grant. A refused request registers no lane and
     /// raises no lane's terms.
     /// Returns what they read, or the refusal.
@@ -225,14 +223,21 @@ impl ClientHandler {
         let expiring_grant = grant
             .as_ref()
             .is_some_and(|grant| self.inside_expiry_margin(grant.expiry));
-        if let (Some(offered), Some(lane)) = (&grant, &held_lane)
-            && !lane
-                .lock()
-                .await
-                .state
-                .accepts_terms(offered.cap, offered.expiry)
-        {
-            grant = None;
+        if let (Some(offered), Some(lane)) = (&grant, &held_lane) {
+            let lane = lane.lock().await;
+            let held = &lane.state;
+            if !held.accepts_terms(offered.cap, offered.expiry) {
+                tracing::debug!(
+                    %pool_id,
+                    signer = %offered.signer,
+                    held_cap = %held.cap,
+                    held_expiry = held.expiry,
+                    offered_cap = %offered.cap,
+                    offered_expiry = offered.expiry,
+                    "a capability lowers the cap or expiry its lane holds; the lane keeps its own"
+                );
+                grant = None;
+            }
         }
         if expiring_grant {
             grant = None;

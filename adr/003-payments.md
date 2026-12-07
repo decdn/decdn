@@ -291,7 +291,7 @@ The contract enforces the per-signer cap, but the cap gives **isolation, not sol
 
 **Capability validity is an admission gate.** A stream carries a capability that delegates spend to the stream's voucher signer. The node admits only when the capability's signature recovers to the confirmed on-chain owner or to an issuer that the node confirms with `getIssuers`, and the capability is unexpired. The contract registers the signer at redemption time, not at admission.
 
-**Admission confirms the signer's registration.** A node reads the signer's on-chain `{cap, expiry, spent}` at admission. The read is one call on the connection-open path, cached briefly, so a repeat fetch does no on-chain read.
+**Admission confirms the signer's registration.** A node reads the signer's on-chain `{cap, expiry, spent}` at admission. The read is one call at the payer's first proof, cached briefly, so a repeat fetch does no on-chain read.
 
 - **Unregistered signer.** It has spent nothing on-chain. It admits on its presented capability.
 - **Registered signer.** The node refuses `Unfunded` when the registration has expired, or when `cap − spent` cannot cover a serve floor. A presented capability that the lane takes raises each term for this check, because the node's next redemption lands it. A signer that has spent its cap at other nodes is refused here, not served for vouchers the node can never redeem. A signer's `cap` is shared across every provider ([Deposit Economics](#deposit-economics)).
@@ -381,7 +381,7 @@ See [ADR 005 — Payment lanes and concurrent streams](005-protocol.md#payment-l
 
 **Redemption is the settlement primitive.** A node redeems its vouchers on-chain whenever it chooses, while the pool is `Open` or in the grace window. Redemption pays `msg.sender` and is final — it needs no dispute window, because a voucher is a signed, cumulative, monotone claim by a capped signer and a node redeems only its own lane. `redeemMany(batches[])` is the only entry point — one `{poolId, capabilities[], vouchers[]}` group per pool, and a single lane is a one-pool batch of one. Per voucher:
 
-1. **Register the signer once.** On the first redemption for `(poolId, signer)`, verify the owner's signature on `capability` and store `authorized[poolId][signer] = {cap, expiry, spent: 0}`. A capability with a zero `cap`, or an `expiry` at or before the redemption block, can pay nothing and is not recorded, so it cannot take the signer's registration ahead of a live capability. Every later redemption for that signer omits `capability` and rides the stored registration; a node reads `authorized[...]` by `eth_call` to confirm a signer and its cap without ever holding the capability. The owner-signature check happens once per signer, not per voucher.
+1. **Register the signer, or raise its terms.** For each attached capability, the contract compares the `cap` and the `expiry` with `authorized[poolId][signer]`. A capability that raises neither term is a no-op, and the contract does not check its signature. Otherwise the contract verifies that the owner or an issuer signed it, and keeps the larger value of each term. `spent` does not change. A capability with a zero `cap`, or an `expiry` at or before the redemption block, can pay nothing and is not recorded. A redemption with no capability uses the stored registration. A node reads `authorized[...]` by `eth_call` to confirm a signer and its terms.
 2. **Check expiry.** Reject if `block.timestamp >= authorized[poolId][signer].expiry`. This is the only time bound that gates settlement, and it is safe because the node holds `expiry` in advance and stops serving before it (see [Revocation](#revocation)).
 3. **Bind the payee, then resolve the claim.** The voucher entry carries no payee field. The contract rebuilds the EIP-712 hash with `msg.sender` as the `provider`, so a voucher signed for another node recovers the wrong signer and is rejected as `InvalidVoucherSignature`. It then resolves the chain: split `chainMeter` into `chunkPrice` and `chainIndex`, require its reserved 23 bytes to be zero, apply `keccak256` to `preimage` exactly `chainIndex` times, and require the result to equal `chainRoot`, rejecting the voucher as `BadPreimage` otherwise. `chainIndex` needs no range check — it is extracted as a `uint8`, so it cannot exceed `MAX_CHAIN_LENGTH` (255) by construction. The claim is `claimed = cumulative + chainIndex × chunkPrice` over `claimedBytes = bytesDelivered + chainIndex × CHUNK_BYTES`. There is no branch and no optional field here: a sealed voucher (`chainRoot = 0`) at `chainIndex = 0` with a zero preimage satisfies the same check with zeros and resolves to exactly `cumulative`, and a real-root voucher at index 0 does the same with the root as its own preimage. Redemption is cumulative — the voucher carries no nonce.
 4. **Compute the payable amount.** With `w = watermark[poolId][signer][provider]`: `desired = claimed − w.amount` (the still-unpaid portion this voucher and preimage authorize), `capRoom = cap − spent`, and `remaining = deposit − totalRedeemed`. Then `paid = min(desired, capRoom, remaining)`. The pool applies no byte clamp ([Pool price and bytes](#pool-price-and-bytes)), so bytes proved by preimage carry the same per-byte price obligation as bytes proved by signature.
@@ -907,7 +907,7 @@ constructor() {
 
 The domain separator binds every capability and voucher to a specific contract deployment on a specific chain. A signature made for one chain cannot be replayed on another, and one made for one `PaymentPool` deployment cannot be replayed against a redeployed contract at a different address. The voucher and capability domain binds the payment chain id and the pool address. The `OperatorRegistry` domain binds the governance chain. A node signs vouchers under the payment-chain domain and `operator_sig` under the `OperatorRegistry` domain ([ADR 005 § Signer binding](005-protocol.md#signer-binding)).
 
-**Capability type** (signed by the owner or an issuer, verified once per signer on first redemption):
+**Capability type** (signed by the owner or an issuer, verified when it raises a registered term):
 
 ```solidity
 bytes32 constant CAPABILITY_TYPEHASH = keccak256(
@@ -915,7 +915,7 @@ bytes32 constant CAPABILITY_TYPEHASH = keccak256(
 );
 ```
 
-The capability names no provider — it is node-agnostic, valid at every node. Redemption recovers its signer, checks it against `pool.owner` and the pool's issuers, and stores `{cap: spendingCap, expiry, spent: 0}` in `authorized[poolId][signer]`.
+The capability names no provider — it is node-agnostic, valid at every node. Redemption recovers its signer, checks it against `pool.owner` and the pool's issuers, and keeps the larger `cap` and `expiry` in `authorized[poolId][signer]`.
 
 **Voucher type** (signer-signed, node-addressed):
 
@@ -946,7 +946,7 @@ bytes32 capabilityDigest = keccak256(abi.encodePacked(
 
 **Verification:** The **capability** is verified by ECDSA only: `ECDSA.tryRecover(digest, r, vs)` over the EIP-2098 compact pair, which rejects a high-`s` signature. The recovered key must be `pool.owner` or an issuer with `block.timestamp <= issuerValidUntil[poolId][key]`. There is no ERC-1271 path. A capability stays valid after nodes serve against it, whatever code the owner later attaches to its address. A node verifies a capability by recovery plus one cached `getIssuers` read, with no `eth_call` into owner code. A smart-account owner delegates signing with `setIssuer` ([Capability delegation](#capability-delegation)).
 
-The check rejects a capability from a key that is neither the owner nor a key the owner ever named (`issuerValidUntil == 0`) as `InvalidCapabilitySignature`. A revoked issuer past its deadline is different: its capability registers nothing and is not reported, like a capability whose `expiry` has passed. So a node that misses an issuer's deadline loses only that lane. A node accepts an issuer's capability only while the issuer is valid, and it has until the issuer's deadline to land the registration, as it has until `expiry` for any capability.
+The check rejects a capability from a key that is neither the owner nor a key the owner ever named (`issuerValidUntil == 0`) as `InvalidCapabilitySignature`. A revoked issuer past its deadline is different: its capability registers nothing and is not reported, like a capability whose `expiry` has passed. So a node that misses an issuer's deadline loses only that lane. A node accepts an issuer's capability only while the issuer's deadline is outside the expiry margin. So the node has time to land the registration before the deadline, as it has before `expiry` for any capability.
 
 The registration is a static struct of five words, 160 calldata bytes. Every first-time signer pays for one inside `redeemMany`, so its width is part of the node's redemption floors.
 

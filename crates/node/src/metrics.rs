@@ -181,7 +181,8 @@ pub enum CapabilityIntakeDropReason {
     /// signature outside the contract's verifiable set.
     InvalidSignature,
     /// The owner signature verifies, but the node's lane store refuses to
-    /// record the lane, so no lane registers. The other drop the node logs at
+    /// record the lane: a new one does not register, and a held one keeps its
+    /// earlier terms. The other drop the node logs at
     /// `warn`. A rising value points at the node's lane store, not the client.
     StoreFailed,
 }
@@ -1714,9 +1715,9 @@ pub struct DecdnMetrics {
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_capability_expired: Counter,
     /// `decdn_capability_intake_dropped_total{reason}`: owner-signed
-    /// capabilities that intake dropped or failed to register as a lane. The
-    /// client then hears an unknown-lane refusal, the same as an ordinary miss,
-    /// so this counter is the operator's only aggregate view of intake drops.
+    /// capabilities that intake dropped or failed to register as a lane. A
+    /// client with no lane then hears an unknown-lane refusal, the same as an
+    /// ordinary miss, so this counter is the operator's only aggregate view of intake drops.
     /// See [`CapabilityIntakeDropReason`] for each value. Every child exports at
     /// zero from startup.
     ///

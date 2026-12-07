@@ -111,10 +111,9 @@ struct SlotInner {
 /// new credential.
 ///
 /// The new capability names the same signer key or a new one. A capability for
-/// the same key lowers neither the cap nor the expiry of the one before it, and
-/// what the key has spent counts against its cap: nodes keep a key's lane on
-/// the larger terms. A capability that a node cannot take in place of the one
-/// it holds is refused once those terms run out.
+/// the same key must lower neither the cap nor the expiry of the one before it:
+/// a node that holds the earlier one keeps it otherwise, and refuses the key
+/// once its terms run out. What the key has spent counts against the new cap.
 #[derive(Clone, Debug)]
 pub struct CredentialSlot {
     inner: Arc<SlotInner>,
@@ -330,10 +329,13 @@ impl std::fmt::Display for CapabilityCause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FundingNeeded {
-    /// The capability no longer pays, and no swap came within the slot's
-    /// wait. The pool owner issues a new capability, for the same signer key
-    /// with larger terms or for a new one.
-    #[error("funding needed: the capability for pool {pool} {cause}, and no new credential came")]
+    /// The capability no longer pays, and no swap that nodes accept came within
+    /// the slot's wait. The pool owner issues a new capability, for the same
+    /// signer key with larger terms or for a new one.
+    #[error(
+        "funding needed: the capability for pool {pool} {cause}, and no new credential that \
+         nodes accept came"
+    )]
     NewCapability {
         /// The pool the capability draws from.
         pool: B256,
@@ -343,7 +345,8 @@ pub enum FundingNeeded {
     /// The capability still covers the work, but nodes refuse the funding
     /// `Unfunded`. Only the pool owner can fix it: by a top-up, or, when other
     /// clients of the signer key have spent its cap (a node refuses that the
-    /// same way), by a new capability.
+    /// same way), by a new capability: one for a new key, or one for the same
+    /// key with a higher cap and no earlier expiry.
     #[error(
         "funding needed: the capability covers the work, but the nodes refuse the funding of \
          pool {pool}; its owner must top it up"

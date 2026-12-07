@@ -1579,7 +1579,7 @@ impl ClientHandler {
     /// the lane it authorizes, or `None` when the grant drops. The caller
     /// registers the lane ([`Self::register_grant`]) once the request passes its
     /// funding gates, so the voucher path serves it and the redeemer can
-    /// register the signer on its first on-chain redemption. `signer` is the
+    /// land it with the lane's next redemption. `signer` is the
     /// request's bound Ethereum address; `deployment` is the routed pool
     /// deployment with [`StreamRequest::pool_id`]; `pool_owner` is
     /// `getPool.owner` from the cached pool-view. The capability verifies against
@@ -1587,7 +1587,8 @@ impl ClientHandler {
     ///
     /// The check is authoritative here, not deferred: the on-chain
     /// `PaymentPool.redeemMany` skips a capability signed by neither the owner
-    /// nor an issuer, so the lane's vouchers would never redeem. So a grant whose signature does
+    /// nor an issuer, so a voucher would redeem only under terms already
+    /// registered for the signer, or not at all. So a grant whose signature does
     /// not verify is DROPPED — never persisted, never lane-registered.
     ///
     /// Capability signatures are ECDSA only, as on-chain. The verification
@@ -1697,14 +1698,11 @@ impl ClientHandler {
         //
         // The verified owner signature rides the lane record itself, alongside
         // the `cap`/`expiry` it authorizes: it is the `ownerSig` the redeemer
-        // submits as a `CapabilityReg` on the signer's first on-chain redemption.
-        // Stored in the canonical 65-byte form (`as_bytes`, v = 27 + parity),
-        // never the raw wire bytes: `from_raw` also accepts the raw-parity
-        // (0/1) and EIP-155 recovery-byte forms, but on-chain `ecrecover`
-        // returns `address(0)` for v ∉ {27, 28}, so a raw form forwarded
-        // verbatim would make every `redeemMany` the lane joins revert (at
-        // the gas estimate, or mined). Recovery above already proved the
-        // owner, so the grant is normalized, not refused.
+        // submits as a `CapabilityReg` with the lane's next redemption. Stored
+        // in the canonical 65-byte form (`as_bytes`, v = 27 + parity), never the
+        // raw wire bytes: `from_raw` also accepts the raw-parity (0/1) and
+        // EIP-155 recovery-byte forms, so this gives one signature one stored
+        // form.
         // Kept ON the lane — not in a side table — so it is written in the same
         // durable transaction as the voucher frontier and can never be lost while
         // the frontier survives (#1906).
@@ -1725,10 +1723,12 @@ impl ClientHandler {
         Some(lane)
     }
 
-    /// Whether `key` may sign capabilities for `pool_id` now: the pool view's
-    /// `issuerValidUntil` read is at or after the node's clock. A key never
-    /// set, a revoked key past its deadline, a read fault, or no pool view all
-    /// answer `false`, so the grant drops rather than sink a later batch.
+    /// Whether `key` may sign capabilities for `pool_id` and this node has time
+    /// to land one: the pool view's `issuerValidUntil` read is outside the
+    /// expiry margin ([`Self::inside_expiry_margin`]). A key never set, a
+    /// revoked key whose deadline is past or inside the margin, a read fault,
+    /// or no pool view all answer `false`, so the grant drops rather than back
+    /// a lane that cannot redeem.
     ///
     /// A revoked issuer's capability stays registrable on-chain until its
     /// deadline, and the contract skips one registered later without
@@ -1738,10 +1738,9 @@ impl ClientHandler {
         let Some(view) = self.pool_view(deployment) else {
             return false;
         };
-        let now = self.coarse_clock.unix_seconds();
         view.issuer_valid_until(pool_id, key)
             .await
-            .is_some_and(|valid_until| now <= valid_until)
+            .is_some_and(|valid_until| !self.inside_expiry_margin(valid_until))
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the

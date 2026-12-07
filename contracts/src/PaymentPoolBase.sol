@@ -67,9 +67,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // EIP-712 typing (ADR 003 § EIP-712 Voucher Signature)
     // -----------------------------------------------------------------
 
-    /// @dev Signed by the pool owner or one of its issuers, verified once per
-    ///      signer on first redemption. Names
-    ///      no provider: a capability is valid at every node.
+    /// @dev Signed by the pool owner or one of its issuers, verified when it
+    ///      raises a registered term. Names no provider: a capability is valid
+    ///      at every node.
     bytes32 public constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
 
@@ -155,8 +155,8 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
 
     mapping(bytes32 poolId => Pool) internal pools;
 
-    /// @notice Per-signer authorization, set once on the signer's first
-    ///         redemption.
+    /// @notice Per-signer authorization: the larger value of each term over
+    ///         every capability landed for the signer.
     mapping(bytes32 poolId => mapping(address signer => Authorization)) public authorized;
 
     /// @notice Per-`(pool, signer, provider)` redemption lane.

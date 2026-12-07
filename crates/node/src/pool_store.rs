@@ -1091,10 +1091,10 @@ impl PoolStateStore for PersistentPoolStateStore {
                     next.registered_until = next.registered_until.max(existing.registered_until);
                     next.registered_cap = next.registered_cap.max(existing.registered_cap);
                     // Never let a record that omits the owner-signed material drop
-                    // a grant the lane already holds: like `registered_until`,
-                    // `owner_sig` is trusted-writer state set once and kept, and
-                    // losing it would strand the redeemer for a lane whose frontier
-                    // still advances (#1906).
+                    // a grant the lane already holds: `owner_sig` is trusted-writer
+                    // state that a record may replace but never clear, and losing
+                    // it would strand the redeemer for a lane whose frontier still
+                    // advances (#1906).
                     if next.owner_sig.is_none() {
                         next.owner_sig = existing.owner_sig;
                     }

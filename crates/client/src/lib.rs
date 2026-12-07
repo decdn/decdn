@@ -106,10 +106,10 @@
 //!   "funding needed".
 //! - **Delegated credentials.** A delegate that pays under someone else's
 //!   pool hands the face a [`CredentialSlot`] and watches its
-//!   [`FundingEvent`]s. Swap a new key and capability into the slot when the
-//!   capability runs low: the fetch retires the old lanes at a voucher
-//!   boundary and goes on under the new key. Without a swap, a delegated
-//!   fetch ends with a typed [`FundingNeeded`].
+//!   [`FundingEvent`]s. Swap a new capability into the slot when the old one
+//!   runs low, for the same key or a new one: the fetch ends its streams at a
+//!   voucher boundary and resumes under the new credential. Without a swap, a
+//!   delegated fetch ends with a typed [`FundingNeeded`].
 //! - **Which holders to use.** Discovery gives candidates; ordering and
 //!   admission ([`discovery::admit_sources`]) are the caller's choice.
 //!

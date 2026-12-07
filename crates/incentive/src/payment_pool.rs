@@ -106,8 +106,8 @@ mod sol_types {
                 uint64 totalRedeemed;
             }
 
-            /// Per-`(pool, signer)` authorization, set once on first
-            /// redemption for that signer from the owner-signed capability.
+            /// Per-`(pool, signer)` authorization, raised field by field by
+            /// each capability that lands for the signer.
             /// Field order is part of the `getAuthorization` ABI tuple.
             struct Authorization {
                 uint64 cap;
@@ -343,7 +343,7 @@ mod sol_types {
             /// a single lane is a one-pool batch of one. Each voucher pays
             /// the increment over its lane watermark, bounded by the
             /// signer's remaining cap and the pool's remaining deposit; a
-            /// transient-empty voucher (already-registered signer, expired
+            /// transient-empty voucher (unregistered signer, expired
             /// capability, stale cumulative, or a drained lane/cap) is
             /// skipped rather than reverting. A claim that is caller error (a
             /// closed pool's group, a bad capability owner signature, a bad

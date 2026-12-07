@@ -58,11 +58,11 @@ pub struct LaneKey {
 /// [`Self::hydrate`] rather than a struct literal (#751).
 ///
 /// The remaining fields stay `pub` deliberately: `pool_id`/`signer`/`provider`
-/// are immutable identity set once; `cap`, `expiry`, and `registered_until`
-/// are set from the registered capability by trusted node-side writers. They
-/// are not replay-critical (they don't gate the amount/bytes monotonicity the
-/// #527 guard protects), so they don't need the private treatment the
-/// `last_*` fields do.
+/// are immutable identity set once; `cap` and `expiry` come from the capability
+/// the lane holds, `registered_cap` and `registered_until` from the chain, and
+/// trusted node-side writers set all four. They are not replay-critical (they
+/// don't gate the amount/bytes monotonicity the #527 guard protects), so they
+/// don't need the private treatment the `last_*` fields do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneState {
     /// The pool these vouchers draw from (on-chain `PaymentPool` deposit id).
@@ -98,12 +98,13 @@ pub struct LaneState {
     pub registered_cap: u64,
     /// The owner's EIP-712 signature over the presented `Capability` (`r‖s‖v`,
     /// exactly 65 bytes), which the seller redeemer submits as the `ownerSig` of
-    /// a `PaymentPool.redeemMany` `CapabilityReg` to register the signer on its
-    /// first on-chain redemption (ADR 003 §Capability delegation). `None` until
-    /// the seller intake path verifies a grant against the pool owner and sets
-    /// it. Kept ON the lane record — not a side table — so it is written in the
-    /// same durable transaction as the voucher frontier it backs and can never
-    /// be durable-out-of-step with it. Set by trusted node-side writers (the
+    /// a `PaymentPool.redeemMany` `CapabilityReg` to register the signer or raise
+    /// its terms (ADR 003 §Capability delegation). `None` until the seller intake
+    /// path verifies a grant against the pool owner and sets it. A raised
+    /// capability replaces it ([`Self::adopt_capability`]). Kept ON the lane
+    /// record — not a side table — so it is written in the same durable
+    /// transaction as the voucher frontier it backs and can never be
+    /// durable-out-of-step with it. Set by trusted node-side writers (the
     /// intake path and the on-disk decoder) like `cap`/`expiry`/`registered_until`,
     /// not replay-critical, so it is `pub` rather than a private `last_*` field.
     pub owner_sig: Option<[u8; 65]>,
