@@ -1094,8 +1094,8 @@ impl crate::pool_view::PoolView for IssuerPoolView {
 }
 
 /// Capability intake accepts a grant signed by an issuer the pool view
-/// confirms, and drops one from a revoked issuer whose deadline is past or too
-/// near to land it, or when the issuer read faults.
+/// confirms active, and drops one from a revoked issuer, whatever its deadline,
+/// or when the issuer read faults.
 #[tokio::test]
 async fn intake_accepts_a_live_issuer_capability() {
     let owner = Address::repeat_byte(0x0A);
@@ -1117,16 +1117,11 @@ async fn intake_accepts_a_live_issuer_capability() {
         owner_signature: grant.signature.as_bytes().to_vec(),
     };
     let now = crate::coarse_clock::CoarseClock::new().unix_seconds();
-    let margin = {
-        let view = Arc::new(FixedPoolView { owner });
-        let (handler, _dir) = handler_with_pool_view(&Arc::new(Metrics::new()), view).await;
-        handler.capability_expiry_margin_secs
-    };
 
     for (valid_until, accepted) in [
         (Some(u64::MAX), true),
-        (Some(now + margin + 3_600), true),
-        (Some(now + margin / 2), false),
+        (Some(u64::MAX - 1), false),
+        (Some(now + 30 * 86_400), false),
         (Some(now.saturating_sub(3_600)), false),
         (Some(0), false),
         (None, false),

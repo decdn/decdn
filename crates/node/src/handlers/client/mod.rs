@@ -1723,24 +1723,18 @@ impl ClientHandler {
         Some(lane)
     }
 
-    /// Whether `key` may sign capabilities for `pool_id` and this node has time
-    /// to land one: the pool view's `issuerValidUntil` read is outside the
-    /// expiry margin ([`Self::inside_expiry_margin`]). A key never set, a
-    /// revoked key whose deadline is past or inside the margin, a read fault,
-    /// or no pool view all answer `false`, so the grant drops rather than back
-    /// a lane that cannot redeem.
+    /// Whether `key` is an active issuer of `pool_id`: the pool view's
+    /// `issuerValidUntil` read is `u64::MAX`. A key never set, a revoked key, a
+    /// read fault, or no pool view all answer `false`, and the grant drops.
     ///
-    /// A revoked issuer's capability stays registrable on-chain until its
-    /// deadline, and the contract skips one registered later without
-    /// reverting, so a lane accepted here costs at most its own value if the
-    /// node misses that deadline.
+    /// The deadline a revocation sets is for capabilities nodes took before
+    /// it: a lane that already holds one still lands it with its next
+    /// redemption.
     async fn is_issuer(&self, deployment: Deployment, pool_id: B256, key: Address) -> bool {
         let Some(view) = self.pool_view(deployment) else {
             return false;
         };
-        view.issuer_valid_until(pool_id, key)
-            .await
-            .is_some_and(|valid_until| !self.inside_expiry_margin(valid_until))
+        view.issuer_valid_until(pool_id, key).await == Some(u64::MAX)
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the
