@@ -71,6 +71,14 @@ mod key;
 mod open;
 mod seal;
 
+// The cipher and the hash hold key bytes, and each wipes them on drop only
+// under its own `zeroize` feature. The build fails without either feature.
+const _: () = {
+    const fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wipes_on_drop::<chacha20poly1305::ChaCha20Poly1305>();
+    wipes_on_drop::<sha2::Sha256>();
+};
+
 pub use error::SealError;
 pub use format::{CHUNK_PLAINTEXT, HEADER_LEN, Header, Layout, TAG_LEN};
 #[cfg(feature = "grant")]

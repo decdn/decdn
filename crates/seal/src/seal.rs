@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 
 use crate::error::SealError;
 use crate::format::{CHUNK_PLAINTEXT, Header, Layout, chunk_nonce};
@@ -83,7 +83,7 @@ impl<W: Write> SealWriter<W> {
         if self.key.epoch() != epoch {
             self.key = self.master.epoch_key(&self.header.content_id, epoch);
         }
-        let cipher = ChaCha20Poly1305::new(&Key::from(*self.key.as_bytes()));
+        let cipher = ChaCha20Poly1305::new(self.key.as_bytes().into());
         let nonce = Nonce::from(chunk_nonce(self.chunk, is_final));
         let sealed = cipher
             .encrypt(

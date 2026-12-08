@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, Read};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 
 use crate::error::SealError;
 use crate::format::{CHUNK_PLAINTEXT, HEADER_LEN, Header, Layout, TAG_LEN, chunk_nonce};
@@ -86,7 +86,7 @@ impl Opener {
             return Err(failure);
         }
         let is_final = index + 1 == self.layout.chunks;
-        let cipher = ChaCha20Poly1305::new(&Key::from(*key.as_bytes()));
+        let cipher = ChaCha20Poly1305::new(key.as_bytes().into());
         let nonce = Nonce::from(chunk_nonce(index, is_final));
         cipher
             .decrypt(
