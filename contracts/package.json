@@ -6,13 +6,12 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "solhint": "6.2.1"
+    "solhint": "6.2.5"
   },
   "scripts": {
     "lint": "solhint 'src/**/*.sol' 'testnet/**/*.sol' 'script/**/*.sol'"
   },
   "overrides": {
-    "glob": "^14.0.6",
-    "minimatch": "^11.0.8"
+    "glob": "^14.0.6"
   }
 }

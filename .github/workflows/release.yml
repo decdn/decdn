@@ -146,7 +146,7 @@ jobs:
       # Pinned by SHA on the action's default branch, so the `toolchain` input
       # names the version. check_toolchain_pin.py reads that input as this
       # step's version and holds it to rust-toolchain.toml.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
 
@@ -178,7 +178,7 @@ jobs:
       # artifact, so the job that holds `contents: write` runs no git-cliff.
       # This job already has the full history `--latest` needs.
       - name: Install git-cliff
-        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: git-cliff@2.14.2
           fallback: none
@@ -239,7 +239,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
@@ -260,9 +260,9 @@ jobs:
       # fails the step for a version the manifest lacks, rather than handing it
       # to cargo-binstall, which installs it unchecked.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: cargo-nextest@0.9.149
+          tool: cargo-nextest@0.9.152
           fallback: none
 
       - name: Pre-release verification
@@ -491,7 +491,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.target }}
@@ -502,7 +502,7 @@ jobs:
 
       - name: Install cross
         if: matrix.cross
-        uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cross@0.2.5
           fallback: none
