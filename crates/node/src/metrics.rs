@@ -173,8 +173,8 @@ pub enum CapabilityIntakeDropReason {
     /// recovery byte. A client-side signing bug.
     MalformedSignature,
     /// The signature recovers to neither the pool owner nor an issuer the node
-    /// could confirm: a key the owner never named, a revoked issuer past its
-    /// deadline, or an issuer read that faulted. One of the two drops the node
+    /// could confirm active: a key the owner never named, a revoked issuer, or
+    /// an issuer read that faulted. One of the two drops the node
     /// logs at `warn`.
     WrongOwner,
     /// The owner signature recovers to no address, for example a high-`s`
