@@ -197,9 +197,9 @@ impl NodeFixture {
     /// as a value fixed at startup — so repricing a running node means
     /// rewriting the config and bouncing the process ([`Self::restart`]).
     ///
-    /// The node signs a rate clamped into the on-chain `[floor, ceiling]` band per
-    /// response (`handlers::client::wire::clamped_rate`), so a caller that needs a
-    /// raised rate asserts on the `rate_per_mb` inside the captured
+    /// The node signs `payment.rate_per_mb` verbatim into each `StreamResponse`
+    /// (a peer in `payment.free_peers` is quoted zero), so a caller that needs to
+    /// confirm a reprice asserts on the `rate_per_mb` inside the captured
     /// `StreamResponse` — the signed bytes that become evidence.
     pub async fn set_rate_per_mb(&self, rate: u64) -> anyhow::Result<()> {
         let config = std::fs::read_to_string(&self.config_path).context("read node config")?;
@@ -224,9 +224,10 @@ impl NodeFixture {
     /// Restart-required for the same reason as [`Self::set_rate_per_mb`]: the
     /// buyer-leg config is read once at runtime bring-up, so a running node only
     /// picks up a new deposit by rewriting the config and bouncing the process
-    /// ([`Self::restart`]). Must be `> 0` — the resolver rejects `0` at load
-    /// (`openPool` reverts `ZeroAmount`), so a caller passing `0` would fail the
-    /// restart's health wait rather than silently disabling the leg.
+    /// ([`Self::restart`]). Must be `> 0` — the resolver rejects `0` at load,
+    /// because `openPool` reverts `ZeroAmount` on a zero deposit, so a caller
+    /// passing `0` would fail the restart's health wait rather than silently
+    /// disabling the leg.
     pub async fn set_buyer_working_deposit(&self, micro_usdc: u64) -> anyhow::Result<()> {
         let config = std::fs::read_to_string(&self.config_path).context("read node config")?;
         let rewritten = rewrite_int(
