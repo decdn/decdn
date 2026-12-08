@@ -153,6 +153,12 @@ pub enum Command {
     /// Encrypt a file into a sealed blob that `decdn get --unseal` opens, make
     /// a master key (`seal key-gen`), derive the key of one epoch from it
     /// (`seal derive`), or decrypt a sealed blob on disk (`seal open`).
+    ///
+    /// The master key stays with the publisher. The sealed blob is ordinary
+    /// content: publish it with `decdn origin index` and hand a participant
+    /// the epoch keys (`seal derive`) for the epochs they may read. `decdn get
+    /// --unseal` and `seal open` open a blob from its start, so a participant
+    /// who may read epoch N needs the keys of epochs 0 to N.
     Seal(SealArgs),
     /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
     /// `reclaim`, `assign`).

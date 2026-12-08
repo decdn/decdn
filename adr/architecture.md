@@ -259,7 +259,7 @@ An operator without the keys cannot read sealed bytes. It still sees the hash, t
 
 Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has many epochs and a key server. A key server can only withhold a key that it has not granted. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the smallest part of an object that a publisher can withhold. The publisher does not re-encrypt old content.
 
-The epoch keys are symmetric, so a holder of a key can also encrypt with it. The hash of the blob shows that the bytes are the bytes of the publisher.
+The epoch keys are symmetric, so a holder of a key can also encrypt with it. A reader gets the hash of the blob from the publisher. That hash shows that the bytes are the bytes of the publisher.
 
 The `decdn` CLI has five commands for sealed content. `decdn seal key-gen` makes a master key. `decdn seal` encrypts a file into a sealed blob. `decdn seal derive` gives the epoch key of one epoch of one object. `decdn get --unseal` fetches a sealed blob and writes its plaintext. `decdn seal open` decrypts a sealed blob that is already on disk, such as one fetched through a gateway.
 

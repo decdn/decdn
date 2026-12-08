@@ -205,8 +205,9 @@ jobs:
           shared-key: doctest
           # Restore-only except on `main`; only `main` writes it (see clippy job).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # decdn-seal/grant: no shipped binary builds the key server, so its
-      # doctests run only when the feature is named.
+      # decdn-seal/grant: no shipped binary builds the key server. A decdn-client
+      # dev-dependency turns the feature on too; naming it keeps the grant
+      # doctests running without that edge.
       - run: cargo test --doc --workspace --features decdn-seal/grant
 
   # NOTE: there is intentionally no separate "MSRV check" job. The workspace
@@ -313,6 +314,8 @@ jobs:
               # *.snap would have rust=false and skip the `public-api` job that
               # validates it — letting a stale/incorrect baseline merge.
               - '**/*.snap'
+              # The known-answer vectors crates/seal's tests include.
+              - 'crates/seal/testdata/**'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -483,8 +486,9 @@ jobs:
       # skips (`proptests.rs`, `test_support.rs`, `tests_support.rs`), so the
       # report measures production code only. Keep the two lists in sync.
       #
-      # --features decdn-seal/grant: no shipped binary builds the key server, so
-      # its tests run only when the feature is named.
+      # --features decdn-seal/grant: no shipped binary builds the key server. A
+      # decdn-client dev-dependency turns the feature on too; naming it keeps the
+      # grant tests running without that edge.
       - name: Run tests (with coverage instrumentation)
         run: cargo llvm-cov nextest --workspace --features decdn-seal/grant --cobertura --output-path cobertura.xml --no-tests=pass --no-clean --ignore-filename-regex '(^|/)(proptests|tests?_support)\.rs$'
 

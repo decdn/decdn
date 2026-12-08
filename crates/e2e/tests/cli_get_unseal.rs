@@ -12,8 +12,11 @@
 //!   2. `-o <file>` with a wrong key fails, writes no plaintext, and keeps the
 //!      sealed blob, which it names.
 //!   3. The same command with the right key writes the plaintext, pays
-//!      nothing, and leaves only the output file.
-//!   4. A blob that is not sealed is refused by its size.
+//!      nothing, leaves only the output file, and keeps the receipt of the run
+//!      that paid.
+//!   4. `--unseal` over a file that a plain `get` fetched opens it in place and
+//!      pays nothing.
+//!   5. A blob that is not sealed is refused by its size.
 //!
 //! Gated behind the `anvil-e2e` feature (off by default). Requires `anvil` +
 //! `forge` on `PATH` and a prior build of both `decdn` and `decdn-node`:
@@ -56,7 +59,7 @@ const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 /// The plaintext bytes of one sealed chunk, and here of one epoch.
 const CHUNK: usize = 64 * 1024;
 
-/// The environment variable the key flags read, so no key is in an argv.
+/// The environment variable the `env:` key flags read.
 const KEY_VAR: &str = "SEAL_TEST_KEY";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -170,7 +173,9 @@ async fn run() -> anyhow::Result<()> {
     let out_dir = home.join("new").join("dir");
     let out = out_dir.join("out.bin");
     let kept = out_dir.join("out.bin.decdn-sealed");
+    let receipt = home.join("receipt.json");
     let mut get: Vec<&str> = vec!["get", &uri, "-o", path(&out)?, "--unseal", &env_key];
+    get.extend(["--receipt", path(&receipt)?]);
     get.extend(&coords);
     let wrong = stdout_line(&decdn(home, "", &["seal", "key-gen"]).await?)?;
     let before = billed_bytes(home, holder.operator_addr())?;
@@ -188,6 +193,7 @@ async fn run() -> anyhow::Result<()> {
     anyhow::ensure!(!out.exists(), "no plaintext is at the output");
     let after = billed_bytes(home, holder.operator_addr())?;
     anyhow::ensure!(after > before, "the download is paid for");
+    let paid_receipt = std::fs::read(&receipt).context("read the receipt")?;
 
     // ---- The same file, with the key that opens it. ----
     let output = decdn(home, &master, &get).await?;
@@ -209,6 +215,32 @@ async fn run() -> anyhow::Result<()> {
     anyhow::ensure!(
         paid == after,
         "opening the kept blob pays nothing: billed {after} bytes before it, {paid} after"
+    );
+    anyhow::ensure!(
+        std::fs::read(&receipt).context("read the kept receipt")? == paid_receipt,
+        "the receipt of the run that paid stays"
+    );
+
+    // ---- A plain fetch, then `--unseal` over its file. ----
+    let fetched = home.join("fetched.bin");
+    let mut plain_get: Vec<&str> = vec!["get", &uri, "-o", path(&fetched)?];
+    plain_get.extend(&coords);
+    stdout_line(&decdn(home, "", &plain_get).await?)?;
+    anyhow::ensure!(
+        std::fs::read(&fetched).context("read the fetched blob")? == blob,
+        "a plain get writes the sealed blob"
+    );
+    let before = billed_bytes(home, holder.operator_addr())?;
+    plain_get.extend(["--unseal", &env_key]);
+    stdout_line(&decdn(home, &master, &plain_get).await?)?;
+    anyhow::ensure!(
+        std::fs::read(&fetched).context("read the opened file")? == plain,
+        "the sealed blob opens in place"
+    );
+    let after = billed_bytes(home, holder.operator_addr())?;
+    anyhow::ensure!(
+        before == after,
+        "opening a fetched blob pays nothing: billed {before} bytes before it, {after} after"
     );
 
     // ---- A blob that is not sealed. ----

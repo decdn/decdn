@@ -271,7 +271,8 @@ fn open_reader_fails_on_tamper_truncation_or_a_missing_key_and_stays_failed() {
     let mut reader = OpenReader::new(tampered.as_slice(), len, master.clone().into());
     let err = read_all(&mut reader, 4096).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert!(reader.read(&mut [0u8; 8]).is_err());
+    let again = reader.read(&mut [0u8; 8]).unwrap_err();
+    assert!(again.to_string().contains("an earlier read"), "{again}");
 
     // A source shorter than the stated length ends early.
     let cut = &sealed[..sealed.len() - 10];
@@ -291,12 +292,10 @@ fn open_reader_fails_on_tamper_truncation_or_a_missing_key_and_stays_failed() {
         SealError::MissingEpochKey { epoch: 2, .. }
     ));
 
-    // A length no sealed blob has is refused before the source is read.
-    let err = read_all(
-        OpenReader::new(sealed.as_slice(), len - 1, set(&keys)),
-        4096,
-    )
-    .unwrap_err();
+    // A length no sealed blob has is refused before the source is read: the
+    // empty source would end early.
+    let short = HEADER_LEN as u64 - 1;
+    let err = read_all(OpenReader::new(io::empty(), short, set(&keys)), 4096).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 

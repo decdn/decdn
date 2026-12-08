@@ -37,6 +37,7 @@ use self::api::Sponsor;
 use self::keeper::KeeperConfig;
 use self::money::MicroUsdc;
 use self::pool::{ChainPool, PoolChain as _};
+use super::interrupt::stop_signal;
 use super::local_http::{load_or_create_token, private_dir};
 use super::pool::{ensure_owned, load_buyer_signer, parse_pool_id, resolve_verified_chain};
 
@@ -151,31 +152,5 @@ async fn serve(sponsor: &Arc<Sponsor>, listener: &TcpListener) -> anyhow::Result
                 tracing::debug!(error = %e, "sponsor connection ended");
             }
         });
-    }
-}
-
-/// Resolve on Ctrl-C or SIGTERM, the signal a container runtime stops with.
-/// A handler that fails to register waits forever instead of resolving, so
-/// only an actual signal stops the server.
-async fn stop_signal() {
-    let ctrl_c = async {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        () = ctrl_c => {}
-        () = term => {}
     }
 }

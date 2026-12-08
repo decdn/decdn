@@ -11,20 +11,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Subcommand};
 
-/// `decdn seal`: encrypt a file into a sealed blob, make a master key
-/// (`seal key-gen`), derive an epoch key from a master key (`seal derive`),
-/// or decrypt a sealed blob on disk (`seal open`).
-///
-/// The master key stays with the publisher. The sealed blob is ordinary
-/// content: publish it with `decdn origin index` and hand a participant the
-/// epoch keys (`seal derive`) for the epochs they may read. `decdn get
-/// --unseal` and `seal open` open a blob from its start, so a participant who
-/// may read epoch N needs the keys of epochs 0 to N.
-///
-/// A key flag takes the key as its text, as `env:NAME` to read the
-/// environment variable `NAME`, or as `-` to read it from stdin (a hidden
-/// prompt on a terminal, the first line otherwise). A key given as text shows
-/// in process listings such as `ps`: prefer `env:NAME` or `-`.
+/// `decdn seal`. Its help is the doc of [`super::Command::Seal`].
 #[derive(Args, Clone, Debug)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct SealArgs {
@@ -75,10 +62,10 @@ pub enum SealCommand {
     KeyGen,
     /// Print the epoch key of one sealed object and epoch,
     /// `seale1_<content id>_<epoch>_<key>`. The key reads that epoch of that
-    /// object and nothing else.
+    /// object and nothing else. A blob opens from its start, so a participant
+    /// who may read epoch N needs the keys of epochs 0 to N.
     Derive(DeriveArgs),
-    /// Decrypt a sealed blob already on disk into its plaintext, the way
-    /// `decdn get --unseal` decrypts one as it downloads. Every chunk is
+    /// Decrypt a sealed blob already on disk into its plaintext. Every chunk is
     /// authenticated before its plaintext is written.
     Open(OpenArgs),
 }

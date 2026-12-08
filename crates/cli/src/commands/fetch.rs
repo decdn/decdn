@@ -81,7 +81,8 @@ use super::activity::ActivityRecorder;
 use super::buyer_store::{DataDirSource, chain_adoption_for_buy, open_client_store_for_buy};
 use super::chain_ctx;
 use super::fetch_timings::{FetchTimings, Mark};
-use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
+use super::interrupt::{Interrupt, Interrupted, name_held_escrows, stop_signal};
+use super::seal::{UnsealError, UnsealFault};
 use super::tab_progress::TabProgress;
 use decdn_client::ordered_writes::OrderedWrites;
 
@@ -632,8 +633,14 @@ async fn fetch_target(
 ///
 /// With `--unseal`, a file fetch first downloads the sealed blob to
 /// [`sealed_path`], resuming like any file download, then opens it into the
-/// file and removes it. A sealed blob that does not open stays, and a run that
-/// finds it there opens it without a fetch.
+/// file and removes it. A sealed blob that does not open stays. A run that finds
+/// the sealed blob there, or at the output itself where a run without
+/// `--unseal` put it, opens it without a fetch.
+///
+/// # Errors
+///
+/// The fetch or the open fails, or a file that may hold the blob cannot be
+/// read. [`Interrupted`] when a signal stops the open.
 async fn fetch_to_output(
     host: &FetchHost,
     payer: &Payer,
@@ -646,10 +653,11 @@ async fn fetch_to_output(
     };
     let sealed = sealed_path(&blob.output)?;
     let dest = std::mem::replace(&mut blob.output, sealed.clone());
-    if !holds_blob(&sealed, blob.hash).await {
+    let held = held_blob(&sealed, &dest, blob.hash).await?;
+    if held.is_none() {
         fetch_on(host, payer, &blob, &mut Sink::Output, timings).await?;
     }
-    open_download(&sealed, keys, &dest).await
+    open_download(held.unwrap_or(&sealed), keys, &dest, stop_signal()).await
 }
 
 /// Where an unsealed download to the file `dest` keeps the sealed blob until it
@@ -663,30 +671,81 @@ fn sealed_path(dest: &Path) -> anyhow::Result<PathBuf> {
     Ok(dest.with_file_name(name))
 }
 
-/// Whether `path` is a file that holds the blob `hash`. A file that cannot be
-/// read does not.
-async fn holds_blob(path: &Path, hash: [u8; 32]) -> bool {
-    if !path.is_file() {
-        return false;
+/// The file that already holds the blob `hash`: `sealed`, or else `dest`.
+///
+/// # Errors
+///
+/// As [`holds_blob`].
+async fn held_blob<'a>(
+    sealed: &'a Path,
+    dest: &'a Path,
+    hash: [u8; 32],
+) -> anyhow::Result<Option<&'a Path>> {
+    for path in [sealed, dest] {
+        if holds_blob(path, hash).await? {
+            return Ok(Some(path));
+        }
     }
-    let path = path.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || super::seal::hash_file(&path)).await;
-    matches!(found, Ok(Ok(found)) if *found.as_bytes() == hash)
+    Ok(None)
 }
 
-/// Open the downloaded sealed blob `sealed` with `keys` into the file `dest`,
-/// remove it and print the summary line. A blob that does not open stays.
-async fn open_download(sealed: &Path, keys: KeySet, dest: &Path) -> anyhow::Result<()> {
-    let opened = super::seal::open_to_file(sealed, keys, dest, "--unseal")
+/// Whether `path` is a file that holds the blob `hash`.
+///
+/// # Errors
+///
+/// `path` is there and cannot be read: to take it for another blob would pay
+/// for this one again.
+async fn holds_blob(path: &Path, hash: [u8; 32]) -> anyhow::Result<bool> {
+    let unreadable = || {
+        format!(
+            "check whether {} holds the blob; make it readable, or remove it to fetch the blob",
+            path.display()
+        )
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).with_context(unreadable),
+    }
+    let file = path.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || super::seal::hash_file(&file))
         .await
-        .with_context(|| {
-            format!(
-                "the sealed blob is kept at {}; run the command again with keys that open it, \
-                 and nothing is fetched again",
-                sealed.display()
-            )
-        })?;
-    if let Err(err) = tokio::fs::remove_file(sealed).await {
+        .context("the hash task failed")?
+        .with_context(unreadable)?;
+    Ok(*found.as_bytes() == hash)
+}
+
+/// Open the sealed blob `sealed` with `keys` into the file `dest`, remove it
+/// and print the summary line. A blob that does not open stays. `sealed` may be
+/// `dest`, which the plaintext then replaces. `stop`, which a signal resolves,
+/// ends the open and removes the plaintext's temp file.
+///
+/// # Errors
+///
+/// The blob does not open or `dest` cannot be written; the error says what
+/// another run needs. [`Interrupted`] when `stop` resolves.
+async fn open_download(
+    sealed: &Path,
+    keys: KeySet,
+    dest: &Path,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let opened = tokio::select! {
+        biased;
+        () = stop => return Err(Interrupted.into()),
+        opened = super::seal::open_to_file(sealed, keys, dest, "--unseal") => opened,
+    };
+    let opened = opened.map_err(|err| {
+        let kept = kept_blob_advice(&err, sealed);
+        err.context(kept)
+    })?;
+    // No await follows the rename to `dest`: a Ctrl-C there would report a
+    // finished run as one to run again, and that run would pay for the blob
+    // again.
+    if sealed != dest
+        && let Err(err) = std::fs::remove_file(sealed)
+    {
         eprintln!(
             "warning: could not remove the sealed blob {}: {err}",
             sealed.display()
@@ -696,14 +755,60 @@ async fn open_download(sealed: &Path, keys: KeySet, dest: &Path) -> anyhow::Resu
     Ok(())
 }
 
+/// What to do about the open of `sealed` that failed with `err`. Only a blob
+/// that a key may open asks for another key.
+fn kept_blob_advice(err: &anyhow::Error, sealed: &Path) -> String {
+    let sealed = sealed.display();
+    match err.downcast_ref::<UnsealError>().map(UnsealError::fault) {
+        Some(UnsealFault::NotSealed) => format!(
+            "the blob is not a sealed blob, so no key opens it; its own bytes are at {sealed}"
+        ),
+        Some(UnsealFault::DoesNotOpen) => format!(
+            "the sealed blob is kept at {sealed}; run the command again with keys that open it, \
+             and nothing is fetched again"
+        ),
+        None => format!(
+            "the sealed blob is kept at {sealed}; fix this and run the command again, and \
+             nothing is fetched again"
+        ),
+    }
+}
+
+/// The file a staged output for `dest` replaces, with its metadata: `dest`, or
+/// the file that a symlink at `dest` names. No metadata when there is none yet.
+///
+/// # Errors
+///
+/// `dest` is something else than a regular file, such as a directory or a
+/// device, which a rename would replace rather than write to; or it cannot be
+/// read.
+pub(crate) fn replaced_file(dest: &Path) -> anyhow::Result<(PathBuf, Option<std::fs::Metadata>)> {
+    let unreadable = || format!("look up the output {}", dest.display());
+    match std::fs::metadata(dest) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.is_file(),
+                "the output {} is not a regular file; name a file, or `-o -` for stdout",
+                dest.display()
+            );
+            Ok((dest.canonicalize().with_context(unreadable)?, Some(meta)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((dest.to_path_buf(), None)),
+        Err(err) => Err(err).with_context(unreadable),
+    }
+}
+
 /// A temp file in the directory of a destination file, which `decdn get
 /// --unseal`, `decdn seal` and `decdn seal open` fill before [`Self::persist`]
 /// renames it to the destination. Dropping it unpersisted removes it, so a
-/// failed run leaves the destination as it was. On unix only its owner can read
-/// it until then, and the destination has the mode `File::create` gives: 0666
-/// less the process umask.
+/// failed run leaves the destination as it was.
+///
+/// On unix only its owner can read it while it fills. The destination keeps
+/// the mode of a file already there, and has 0666 less the process umask
+/// otherwise, as `File::create` gives.
 pub(crate) struct StagedOutput {
     temp: tempfile::NamedTempFile,
+    /// The file to replace: see [`replaced_file`].
     dest: PathBuf,
     /// The mode the destination gets.
     #[cfg(unix)]
@@ -712,35 +817,35 @@ pub(crate) struct StagedOutput {
 
 impl StagedOutput {
     /// A fresh temp file in the directory of `dest`.
+    ///
+    /// # Errors
+    ///
+    /// As [`replaced_file`], or the directory takes no file.
     pub(crate) fn beside(dest: &Path) -> anyhow::Result<Self> {
+        let (dest, replaced) = replaced_file(dest)?;
         let dir = dest
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".decdn-staged-");
+        let no_temp = || format!("create a temp file in {}", dir.display());
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // The umask applies at creation, as it does for `File::create`, so
-            // the new file's mode is the one the destination gets.
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
-        }
-        let temp = builder
-            .tempfile_in(dir)
-            .with_context(|| format!("create a temp file in {}", dir.display()))?;
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt as _;
-            let file = temp.as_file();
-            let mode = file.metadata().context("read the temp file's mode")?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .context("set the temp file's mode")?;
-            mode.permissions()
+        let mode = match &replaced {
+            Some(meta) => {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777)
+            }
+            None => new_file_mode(dir).with_context(no_temp)?,
         };
+        #[cfg(not(unix))]
+        drop(replaced);
+        // `tempfile` creates it 0600, so no one else ever opens it.
+        let temp = tempfile::Builder::new()
+            .prefix(".decdn-staged-")
+            .tempfile_in(dir)
+            .with_context(no_temp)?;
         Ok(Self {
             temp,
-            dest: dest.to_path_buf(),
+            dest,
             #[cfg(unix)]
             mode,
         })
@@ -774,6 +879,19 @@ impl StagedOutput {
             .with_context(|| format!("move the output to {}", dest.display()))?;
         Ok(file.metadata().context("read the output's length")?.len())
     }
+}
+
+/// The mode `File::create` gives a new file in `dir`, 0666 less the process
+/// umask, read from an empty temp file: a process cannot read its umask without
+/// setting it.
+#[cfg(unix)]
+fn new_file_mode(dir: &Path) -> std::io::Result<std::fs::Permissions> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let probe = tempfile::Builder::new()
+        .prefix(".decdn-mode-")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)?;
+    Ok(probe.as_file().metadata()?.permissions())
 }
 
 /// Fetch the bundle manifest `uri` names into memory, at most

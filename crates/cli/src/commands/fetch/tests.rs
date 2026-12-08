@@ -8,6 +8,7 @@ use decdn_common::config::DEFAULT_CHAIN_ID;
 use decdn_incentive::eth_identity;
 use decdn_incentive::operator_registry_domain;
 use std::assert_matches;
+use std::future::pending;
 
 fn common() -> cli::ClientFetchArgs {
     cli::ClientFetchArgs {
@@ -1104,13 +1105,15 @@ async fn a_sealed_download_opens_into_its_file_and_stays_when_it_does_not() -> a
     let (plain, blob, master) = sealed_blob(200_000, 0);
     let hash = *blake3::hash(&blob).as_bytes();
     std::fs::write(&dest, b"earlier")?;
-    assert!(!holds_blob(&sealed, hash).await, "no file");
+    assert_eq!(held_blob(&sealed, &dest, hash).await?, None, "no file");
     std::fs::write(&sealed, &blob)?;
-    assert!(holds_blob(&sealed, hash).await);
-    assert!(!holds_blob(&sealed, [0; 32]).await, "another blob");
+    assert_eq!(held_blob(&sealed, &dest, hash).await?, Some(&*sealed));
+    assert_eq!(held_blob(&sealed, &dest, [0; 32]).await?, None, "another");
 
     let other = KeySet::new().with_master(decdn_seal::MasterKey::generate()?);
-    let err = open_download(&sealed, other, &dest).await.unwrap_err();
+    let err = open_download(&sealed, other, &dest, pending())
+        .await
+        .unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains(&sealed.display().to_string()), "{msg}");
     assert!(
@@ -1120,12 +1123,155 @@ async fn a_sealed_download_opens_into_its_file_and_stays_when_it_does_not() -> a
     assert_eq!(std::fs::read(&dest)?, b"earlier");
     assert_eq!(std::fs::read(&sealed)?, blob);
 
-    open_download(&sealed, KeySet::new().with_master(master), &dest).await?;
+    let keys = KeySet::new().with_master(master);
+    open_download(&sealed, keys, &dest, pending()).await?;
     assert_eq!(std::fs::read(&dest)?, plain);
     let left: Vec<_> = std::fs::read_dir(dir.path())?
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left, ["out.bin"]);
+    Ok(())
+}
+
+/// The poll that puts the plaintext at its destination is the poll that ends
+/// the open: a Ctrl-C between the two would report a finished run as one to
+/// run again, and that run pays for the blob again.
+#[tokio::test]
+async fn an_open_that_lands_its_file_ends_in_the_same_poll() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    std::fs::write(&sealed, &blob)?;
+    let keys = KeySet::new().with_master(master);
+    let mut open = Box::pin(open_download(&sealed, keys, &dest, pending()));
+
+    std::future::poll_fn(|cx| {
+        let polled = open.as_mut().poll(cx);
+        assert!(
+            polled.is_ready() || !dest.exists(),
+            "the open still runs with its file in place"
+        );
+        polled
+    })
+    .await?;
+
+    assert_eq!(std::fs::read(&dest)?, plain);
+    Ok(())
+}
+
+/// A sealed blob that a run without `--unseal` left at the destination opens
+/// in place, so adding `--unseal` pays for nothing.
+#[tokio::test]
+async fn a_sealed_blob_at_the_destination_opens_in_place() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    let hash = *blake3::hash(&blob).as_bytes();
+    std::fs::write(&dest, &blob)?;
+
+    let held = held_blob(&sealed, &dest, hash).await?;
+    assert_eq!(held, Some(&*dest));
+    let keys = KeySet::new().with_master(master);
+    open_download(&dest, keys, &dest, pending()).await?;
+
+    assert_eq!(std::fs::read(&dest)?, plain);
+    Ok(())
+}
+
+/// A file that cannot be read may hold the blob, so the run stops rather than
+/// pay for it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_sealed_blob_is_an_error() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    // A symlink loop fails every lookup, for root too.
+    std::os::unix::fs::symlink(&sealed, &sealed)?;
+
+    let err = held_blob(&sealed, &dest, [0; 32]).await.unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    Ok(())
+}
+
+/// A signal during the open removes the plaintext's temp file and keeps the
+/// sealed blob.
+#[tokio::test]
+async fn a_stopped_open_of_a_download_leaves_no_plaintext() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    let (_, blob, master) = sealed_blob(600_000, 0);
+    std::fs::write(&sealed, &blob)?;
+    let files = || -> Vec<_> {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    // The signal arrives once the temp file exists.
+    let stop = std::future::poll_fn(|cx| {
+        if files().len() > 1 {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    });
+
+    let keys = KeySet::new().with_master(master);
+    let err = open_download(&sealed, keys, &dest, stop).await.unwrap_err();
+
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    assert_eq!(files(), ["out.bin.decdn-sealed"]);
+    Ok(())
+}
+
+/// A blob that is no sealed blob opens with no key, so its error says where
+/// its bytes are instead of asking for another key.
+#[tokio::test]
+async fn a_download_that_is_not_sealed_is_not_blamed_on_the_keys() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    std::fs::write(&sealed, vec![7u8; 1000])?;
+    let keys = KeySet::new().with_master(decdn_seal::MasterKey::generate()?);
+
+    let err = open_download(&sealed, keys, &dest, pending())
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("not a sealed blob"), "{msg}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    assert!(!msg.contains("with keys that open it"), "{msg}");
+    assert!(sealed.exists(), "the paid bytes stay");
+    Ok(())
+}
+
+/// An open that fails on the disk keeps the sealed blob and asks for no key.
+#[tokio::test]
+async fn a_failed_write_of_the_plaintext_is_not_blamed_on_the_keys() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, blob, master) = sealed_blob(1000, 0);
+    let sealed = dir.path().join("in.sealed");
+    std::fs::write(&sealed, &blob)?;
+    let dest = dir.path().join("missing").join("out.bin");
+
+    let keys = KeySet::new().with_master(master);
+    let err = open_download(&sealed, keys, &dest, pending())
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    assert!(msg.contains("nothing is fetched again"), "{msg}");
+    assert!(!msg.contains("with keys that open it"), "{msg}");
     Ok(())
 }
 
@@ -1299,6 +1445,64 @@ fn a_persisted_staged_output_has_the_mode_file_create_gives() -> anyhow::Result<
     assert_eq!(mode(staged.temp.path())?, 0o600);
     staged.persist()?;
     assert_eq!(mode(&dest)?, mode(&reference)?);
+    Ok(())
+}
+
+/// A staged file that replaces a file takes that file's mode, so a private
+/// output stays private.
+#[cfg(unix)]
+#[test]
+fn a_persisted_staged_output_keeps_the_mode_of_the_file_it_replaces() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    std::fs::write(&dest, b"private")?;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))?;
+
+    StagedOutput::beside(&dest)?.persist()?;
+
+    assert_eq!(
+        std::fs::metadata(&dest)?.permissions().mode() & 0o777,
+        0o600
+    );
+    Ok(())
+}
+
+/// A symlink to a file stays a symlink: the file it names is replaced.
+#[cfg(unix)]
+#[test]
+fn a_staged_output_writes_through_a_symlink() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("target.bin");
+    let link = dir.path().join("link.bin");
+    std::fs::write(&target, b"earlier")?;
+    std::os::unix::fs::symlink(&target, &link)?;
+
+    let staged = StagedOutput::beside(&link)?;
+    staged.writer()?.write_all(b"new")?;
+    staged.persist()?;
+
+    assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+    assert_eq!(std::fs::read(&target)?, b"new");
+    Ok(())
+}
+
+/// A destination that a rename would destroy rather than write to is refused
+/// before any work: a directory, or a device such as `/dev/null`.
+#[cfg(unix)]
+#[test]
+fn a_staged_output_refuses_what_is_not_a_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for dest in [dir.path(), Path::new("/dev/null")] {
+        let Err(err) = StagedOutput::beside(dest) else {
+            panic!("{} is not refused", dest.display());
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is not a regular file"), "{msg}");
+    }
     Ok(())
 }
 

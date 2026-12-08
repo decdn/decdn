@@ -8,7 +8,8 @@ The sealed-blob format: a 26-byte header followed by 64 KiB chunks of ChaCha20-P
 ciphertext. A publisher's master key and a per-object content id derive one key per epoch
 (a run of chunks, not a span of time), so a holder of an epoch key reads exactly one epoch
 of one object. The cipher is symmetric, so a key holder can also encrypt: the blob's BLAKE3
-hash is what shows that the bytes are the publisher's.
+hash, when the reader got it from the publisher, is what shows that the bytes are the
+publisher's.
 
 The `grant` feature adds the publisher's key server: given a participant's X-Wing key, a
 content id and an epoch that the application's entitlement allows, it answers with the epoch

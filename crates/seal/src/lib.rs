@@ -22,7 +22,8 @@
 //! is symmetric: a holder of an epoch key can encrypt under it, and a holder of
 //! the epoch 0 key can write a whole blob under its object's content id. A
 //! reader that must know the bytes are the publisher's checks the blob's BLAKE3
-//! hash, as every deCDN download does.
+//! hash against one it got from the publisher: a key holder can hand out the hash
+//! of a blob it forged.
 //!
 //! The `grant` feature adds the publisher's key server: it answers an entitled
 //! participant with an epoch key wrapped to that participant (HPKE with the

@@ -111,7 +111,7 @@ impl FromStr for MasterKey {
 ///
 /// The cipher is symmetric, so a holder can also encrypt under the key. A
 /// reader that needs to know the bytes are the publisher's checks the blob's
-/// BLAKE3 hash.
+/// BLAKE3 hash against one it got from the publisher.
 #[derive(Clone)]
 pub struct EpochKey {
     content_id: ContentId,

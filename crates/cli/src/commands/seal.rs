@@ -101,12 +101,38 @@ pub(crate) async fn seal(args: &SealArgs) -> anyhow::Result<()> {
 }
 
 /// The work of [`seal`]: seals the input into the output and returns the
-/// report. It runs on a blocking thread, since it reads and writes files.
+/// report.
+///
+/// # Errors
+///
+/// As [`seal_dispatch`]. [`Interrupted`] when a signal stops a run to a file,
+/// which removes its temp file first.
 pub(crate) async fn sealed(args: &SealArgs) -> anyhow::Result<SealReport> {
-    let args = args.clone();
-    tokio::task::spawn_blocking(move || seal_blocking(&args))
-        .await
-        .context("the seal task failed")?
+    let job = SealJob::check(args)?;
+    let Some(dest) = job.dest.clone() else {
+        return on_thread(move || job.run(&mut io::BufWriter::new(io::stdout().lock()))).await;
+    };
+    // The signal handlers are in place before the temp file is: the biased
+    // `select!` polls them first.
+    tokio::select! {
+        biased;
+        () = stop_signal() => Err(Interrupted.into()),
+        report = seal_to_path(move |out| job.run(out), &dest) => report,
+    }
+}
+
+/// Run `work` on a thread of its own, since it reads and writes files. Unlike a
+/// blocking task, the thread does not hold up the end of the process when the
+/// future is dropped, though its read of stdin may never return.
+async fn on_thread<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("seal".to_owned())
+        .spawn(move || done.send(work()).ok())
+        .context("start the seal thread")?;
+    result.await.context("the seal thread failed")?
 }
 
 /// Whether `path` names stdin or stdout (`-`).
@@ -114,43 +140,60 @@ fn is_stdio(path: &Path) -> bool {
     path == Path::new("-")
 }
 
-/// [`sealed`] on the calling thread.
-fn seal_blocking(args: &SealArgs) -> anyhow::Result<SealReport> {
-    let (Some(key), Some(input), Some(output)) = (&args.key, &args.input, &args.output) else {
-        anyhow::bail!("--key, -i and -o are required");
-    };
-    anyhow::ensure!(
-        !(args.json && is_stdio(output)),
-        "--json needs a file for -o: stdout carries the sealed blob"
-    );
-    anyhow::ensure!(
-        !(key == "-" && is_stdio(input)),
-        "--key - and -i - both read stdin; give one of them another source"
-    );
-    let epoch_chunks = epoch_chunks(args.epoch_size)?;
-    let master = MasterKey::from_str(&read_key_text(key)?)
-        .map_err(|_| anyhow::anyhow!("--key is not a master key (`sealm1_...`)"))?;
-    if !is_stdio(input) && !is_stdio(output) {
+/// A checked `decdn seal` run.
+struct SealJob {
+    master: MasterKey,
+    epoch_chunks: u32,
+    /// The plaintext: a file, or `-` for stdin.
+    input: PathBuf,
+    /// The file to write, or `None` for stdout.
+    dest: Option<PathBuf>,
+}
+
+impl SealJob {
+    /// The run `args` ask for. It reads the key, from stdin when `args` say so.
+    fn check(args: &SealArgs) -> anyhow::Result<Self> {
+        let (Some(key), Some(input), Some(output)) = (&args.key, &args.input, &args.output) else {
+            anyhow::bail!("--key, -i and -o are required");
+        };
         anyhow::ensure!(
-            !same_file(input, output)?,
-            "the input and the output are the same file: {}",
-            input.display()
+            !(args.json && is_stdio(output)),
+            "--json needs a file for -o: stdout carries the sealed blob"
         );
+        anyhow::ensure!(
+            !(key == "-" && is_stdio(input)),
+            "--key - and -i - both read stdin; give one of them another source"
+        );
+        let epoch_chunks = epoch_chunks(args.epoch_size)?;
+        let master = MasterKey::from_str(&read_key_text(key)?)
+            .map_err(|_| anyhow::anyhow!("--key is not a master key (`sealm1_...`)"))?;
+        if !is_stdio(input) && !is_stdio(output) {
+            anyhow::ensure!(
+                !same_file(input, output)?,
+                "the input and the output are the same file: {}",
+                input.display()
+            );
+        }
+
+        Ok(Self {
+            master,
+            epoch_chunks,
+            input: input.clone(),
+            dest: (!is_stdio(output)).then(|| output.clone()),
+        })
     }
 
-    let mut source: Box<dyn Read> = if is_stdio(input) {
-        Box::new(io::stdin().lock())
-    } else {
-        Box::new(
-            std::fs::File::open(input)
-                .with_context(|| format!("open the input {}", input.display()))?,
-        )
-    };
-    if is_stdio(output) {
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        seal_into(&master, epoch_chunks, source.as_mut(), &mut out)
-    } else {
-        seal_to_path(&master, epoch_chunks, source.as_mut(), output)
+    /// Seal the input into `out`.
+    fn run(&self, out: &mut dyn Write) -> anyhow::Result<SealReport> {
+        let mut source: Box<dyn Read> = if is_stdio(&self.input) {
+            Box::new(io::stdin().lock())
+        } else {
+            Box::new(
+                std::fs::File::open(&self.input)
+                    .with_context(|| format!("open the input {}", self.input.display()))?,
+            )
+        };
+        seal_into(&self.master, self.epoch_chunks, source.as_mut(), out)
     }
 }
 
@@ -236,18 +279,15 @@ fn seal_into(
     })
 }
 
-/// Seals `input` into a temp file beside `dest` and renames it to `dest` once
-/// the whole blob is sealed. A failure leaves `dest` as it was.
-fn seal_to_path(
-    master: &MasterKey,
-    epoch_chunks: u32,
-    input: &mut dyn Read,
+/// Runs `seal` over a temp file beside `dest` and renames it to `dest` once the
+/// whole blob is sealed. A failed or dropped run leaves `dest` as it was.
+async fn seal_to_path(
+    seal: impl FnOnce(&mut dyn Write) -> anyhow::Result<SealReport> + Send + 'static,
     dest: &Path,
 ) -> anyhow::Result<SealReport> {
     let staged = StagedOutput::beside(dest)?;
     let mut file = staged.writer()?;
-    let report = seal_into(master, epoch_chunks, input, &mut file)?;
-    drop(file);
+    let report = on_thread(move || seal(&mut file)).await?;
     staged.persist()?;
     Ok(report)
 }
@@ -277,8 +317,8 @@ pub(crate) fn derived_key(args: &DeriveArgs) -> anyhow::Result<String> {
 ///
 /// With `--hash`, the input is hashed first and a mismatch fails the run
 /// before any byte is opened. The blob's file length is its ciphertext
-/// length, which fixes every chunk, so a truncated blob fails at its last
-/// chunk rather than ending early.
+/// length, which fixes every chunk, so a truncated blob fails rather than
+/// ending early.
 ///
 /// # Errors
 ///
@@ -331,7 +371,9 @@ async fn open_until(args: &OpenArgs, stop: impl Future<Output = ()>) -> anyhow::
             }
         }
     };
-    opened.await.context("open the sealed blob")
+    opened
+        .await
+        .with_context(|| format!("open the sealed blob {}", input.display()))
 }
 
 /// Open the sealed blob at `sealed` with `keys`, the values of the flag `flag`,
@@ -381,19 +423,58 @@ async fn copy_plaintext(
     out.flush().await.context("write the plaintext")
 }
 
-/// The error of a read of an [`UnsealReader`] that failed because the blob does
-/// not open, or `None` for any other failure. A missing or wrong key names the
-/// key to pass in the flag `flag`.
+/// Why a blob did not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsealFault {
+    /// The bytes are no sealed blob, so no key opens them.
+    NotSealed,
+    /// A key is missing or wrong, or the blob is damaged.
+    DoesNotOpen,
+}
+
+/// The error of a blob that does not open.
+#[derive(Debug)]
+pub(crate) struct UnsealError {
+    fault: UnsealFault,
+    message: String,
+}
+
+impl UnsealError {
+    /// Why the blob did not open.
+    pub(crate) const fn fault(&self) -> UnsealFault {
+        self.fault
+    }
+}
+
+impl std::fmt::Display for UnsealError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unseal: {}", self.message)
+    }
+}
+
+impl std::error::Error for UnsealError {}
+
+/// The [`UnsealError`] of a read of an [`UnsealReader`] that failed because the
+/// blob does not open, or `None` for any other failure. A missing key, or a
+/// chunk that does not authenticate, names the key to pass in the flag `flag`.
 pub(crate) fn unseal_error(err: &io::Error, flag: &str) -> Option<anyhow::Error> {
     let seal = err.get_ref()?.downcast_ref::<SealError>()?;
-    Some(match seal {
-        SealError::MissingEpochKey { epoch, .. } | SealError::Authentication { epoch, .. } => {
-            anyhow::anyhow!(
-                "unseal: {seal} (pass {flag} with the key for epoch {epoch}, or the master key)"
-            )
-        }
-        _ => anyhow::anyhow!("unseal: {seal}"),
-    })
+    let (fault, message) = match seal {
+        SealError::MissingEpochKey { epoch, .. } => (
+            UnsealFault::DoesNotOpen,
+            format!("{seal} (pass {flag} with the key for epoch {epoch}, or the master key)"),
+        ),
+        SealError::Authentication { epoch, .. } => (
+            UnsealFault::DoesNotOpen,
+            format!(
+                "{seal} (pass {flag} with the key for epoch {epoch}, or the master key; if that \
+                 key is right, the blob is damaged or cut short)"
+            ),
+        ),
+        SealError::BadHeader | SealError::BadLength => (UnsealFault::NotSealed, seal.to_string()),
+        _ => (UnsealFault::DoesNotOpen, seal.to_string()),
+    };
+    Some(UnsealError { fault, message }.into())
 }
 
 /// The BLAKE3 hash `text` names, as `decdn:<hex>` or 64 hex digits.

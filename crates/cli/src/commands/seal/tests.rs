@@ -250,8 +250,8 @@ impl Read for FailingReader {
     }
 }
 
-#[test]
-fn failed_seal_leaves_no_output_file() {
+#[tokio::test]
+async fn failed_seal_leaves_no_output_file() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("out.sealed");
     let master = MasterKey::generate().unwrap();
@@ -260,7 +260,8 @@ fn failed_seal_leaves_no_output_file() {
         good: Cursor::new(plain(3 * CHUNK + 5)),
     };
 
-    let err = super::seal_to_path(&master, 0, &mut input, &dest).unwrap_err();
+    let seal = move |out: &mut dyn std::io::Write| seal_into(&master, 0, &mut input, out);
+    let err = super::seal_to_path(seal, &dest).await.unwrap_err();
 
     assert!(format!("{err:#}").contains("input broke"), "{err:#}");
     assert!(!dest.exists());
@@ -449,10 +450,10 @@ async fn seal_never_prints_the_master_key() {
     assert!(!err.contains("notakey"), "{err}");
 }
 
-#[test]
-fn json_needs_a_file_output() {
+#[tokio::test]
+async fn json_needs_a_file_output() {
     let args = parse(&["--key", "sealm1_x", "-i", "a", "-o", "-", "--json"]).unwrap();
-    let err = super::seal_blocking(&args).unwrap_err();
+    let err = sealed(&args).await.unwrap_err();
     assert!(
         format!("{err:#}").contains("--json needs a file"),
         "{err:#}"
@@ -570,6 +571,37 @@ async fn a_stopped_open_leaves_no_plaintext() {
     assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
     assert!(!staged(), "the temp file is removed");
     assert_eq!(std::fs::read(&output).unwrap(), b"earlier");
+}
+
+/// A truncated blob under the right key is not only a key problem, and the
+/// error names the file.
+#[tokio::test]
+async fn a_truncated_blob_is_called_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let (_, blob) = seal_file(&master, dir.path(), &plain(3 * CHUNK), &[])
+        .await
+        .unwrap();
+    let mut bytes = std::fs::read(&blob).unwrap();
+    bytes.truncate(2 * CHUNK);
+    std::fs::write(&blob, &bytes).unwrap();
+
+    let err = open_file(&blob, dir.path(), &[master.to_string()], &[])
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("damaged or cut short"), "{msg}");
+    assert!(msg.contains(blob.to_str().unwrap()), "{msg}");
+}
+
+/// A path without a directory resolves against the current one.
+#[test]
+fn a_bare_name_resolves_in_the_current_directory() {
+    let name = "decdn-no-such-file";
+    let resolved = super::resolve(Path::new(name)).unwrap();
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert_eq!(resolved, here.join(name));
 }
 
 #[tokio::test]

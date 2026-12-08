@@ -398,6 +398,10 @@ async fn malformed_key_fails_before_any_fetch() {
         let msg = format!("{err:#}");
         assert!(msg.contains("--unseal"), "{key}: {msg}");
         assert!(!msg.contains("no-such-config"), "{key}: {msg}");
+        // A mistyped key is still a secret.
+        for secret in ["not-a-key", "x_abc"] {
+            assert!(!msg.contains(secret), "{key}: {msg}");
+        }
     }
     assert!(!out.exists());
 }
@@ -449,9 +453,25 @@ async fn unseal_into_a_directory_fails_before_any_fetch() {
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 
     // Without `--unseal`, and to stdout, the check passes.
-    super::refuse_unseal_into_dir(&get_args(&[&uri, "-o", dir]), tmp.path()).unwrap();
+    super::check_unseal_dest(&get_args(&[&uri, "-o", dir]), tmp.path()).unwrap();
     let stdout = get_args(&[&uri, "-o", "-", "--unseal", &key]);
-    super::refuse_unseal_into_dir(&stdout, std::path::Path::new("-")).unwrap();
+    super::check_unseal_dest(&stdout, std::path::Path::new("-")).unwrap();
+}
+
+/// An `--unseal` run to a device ends before any fetch: the plaintext would
+/// take the device's place.
+#[cfg(unix)]
+#[tokio::test]
+async fn unseal_to_a_device_fails_before_any_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_config = tmp.path().join("no-such-config.toml");
+    let key = decdn_seal::MasterKey::generate().unwrap().to_string();
+    let uri = format!("decdn:{HEX}");
+    let args = get_args(&[&uri, "-o", "/dev/null", "--unseal", &key]);
+    let err = super::get(&args, Some(&missing_config)).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("is not a regular file"), "{msg}");
+    assert!(!msg.contains("no-such-config"), "{msg}");
 }
 
 /// A dangling symlink at the bundle's directory blocks it too: the pull could

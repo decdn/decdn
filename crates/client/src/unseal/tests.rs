@@ -387,6 +387,7 @@ async fn a_failed_reader_keeps_failing() {
     assert!(reader.read(&mut buf).await.is_err());
     let again = reader.read(&mut buf).await.unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::InvalidData);
+    assert!(again.to_string().contains("already failed"), "{again}");
 }
 
 /// Entitles the listed epochs to every participant.
@@ -497,4 +498,7 @@ async fn a_failed_key_lookup_keeps_its_own_error_kind() {
     let err = reader.read(&mut [0u8; 16]).await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     assert_eq!(err.to_string(), "key server timed out");
+    // A later read does not poll the finished lookup again.
+    let again = reader.read(&mut [0u8; 16]).await.unwrap_err();
+    assert!(again.to_string().contains("already failed"), "{again}");
 }

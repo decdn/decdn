@@ -60,7 +60,7 @@ pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<(
     let dest = Destination::of(args, &uri);
     // The `--unseal` destination and every `--unseal` key are checked before
     // any other step, so a bad one costs no unlock and no payment.
-    refuse_unseal_into_dir(args, &dest.path)?;
+    check_unseal_dest(args, &dest.path)?;
     let unseal = key_set(args)?;
     if args.output.is_none() && !args.json && !args.dry_run {
         let shown = dest.shown();
@@ -321,23 +321,25 @@ fn key_set(args: &GetArgs) -> anyhow::Result<Option<KeySet>> {
     key_source::key_set("--unseal", &args.unseal).map(Some)
 }
 
-/// Refuse an `--unseal` run whose destination `dest` is an existing
-/// directory: the plaintext lands at `dest` as one file, and a directory
-/// cannot take its place. Other runs, and `-o -`, pass.
+/// Refuse an `--unseal` run whose destination `dest` cannot take the plaintext
+/// as one file: a directory, a device, or anything else that is not a regular
+/// file. Other runs, and `-o -`, pass.
 ///
 /// # Errors
 ///
-/// When `--unseal` is given and `dest` is an existing directory.
-fn refuse_unseal_into_dir(args: &GetArgs, dest: &Path) -> anyhow::Result<()> {
-    if args.unseal.is_empty() || is_stdout(args) || !dest.is_dir() {
+/// When `--unseal` is given and `dest` is there and is not a regular file.
+fn check_unseal_dest(args: &GetArgs, dest: &Path) -> anyhow::Result<()> {
+    if args.unseal.is_empty() || is_stdout(args) {
         return Ok(());
     }
-    anyhow::bail!(
+    anyhow::ensure!(
+        !dest.is_dir(),
         "--unseal writes the plaintext as one file, and {} is a directory: pass `-o` with a \
          file path, such as {}",
         dest.display(),
         dest.join("<name>").display()
-    )
+    );
+    super::fetch::replaced_file(dest).map(drop)
 }
 
 /// The bundle-only flags `args` sets, by name.

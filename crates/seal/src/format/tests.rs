@@ -78,6 +78,8 @@ fn layout_rejects_sizes_no_plaintext_yields() {
         26 + 65536 + 16 + 1,
         26 + 15,
         26 + 65552 * 2 + 3,
+        // An empty chunk after a full one: a second encoding of one chunk.
+        26 + 65552 + 16,
     ] {
         assert!(
             matches!(Layout::from_ciphertext_len(size), Err(SealError::BadLength)),

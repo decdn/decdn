@@ -153,11 +153,13 @@ pub(crate) async fn finish_get(
         .await
         .filter(|r| !r.lanes.is_empty());
     let path = args.receipt.as_deref();
+    let keep = keeps_earlier(args, uri);
     let summary = receipt.as_ref().map(PullReceipt::summary);
     let result = if args.json || args.output.as_deref() == Some(Path::new("-")) {
         finish_with(
             receipt.as_ref(),
             path,
+            keep,
             result,
             &mut std::io::stderr().lock(),
         )
@@ -165,6 +167,7 @@ pub(crate) async fn finish_get(
         finish_with(
             receipt.as_ref(),
             path,
+            keep,
             result,
             &mut std::io::stdout().lock(),
         )
@@ -172,12 +175,27 @@ pub(crate) async fn finish_get(
     (result, summary)
 }
 
+/// Whether the file at `--receipt` stays when the run of `args` pays nothing.
+/// An `--unseal` run to a file can open a sealed blob that an earlier run paid
+/// for, and that run's receipt, which names the blob, is the only evidence of
+/// the payment.
+fn keeps_earlier(args: &GetArgs, uri: &DecdnUri) -> bool {
+    !args.unseal.is_empty()
+        && args.output.as_deref() != Some(Path::new("-"))
+        && args
+            .receipt
+            .as_deref()
+            .and_then(|path| load(path).ok())
+            .is_some_and(|earlier| earlier.content.hash == B256::from(uri.hash))
+}
+
 /// Print `receipt`'s block to `out` and write it to `path`.
 ///
 /// A run that paid nothing has no receipt and prints no block. With `path`,
 /// a run that succeeded says on stderr that no receipt was written, and
 /// removes a file an earlier run left at `path`, so that a script that
-/// verifies `path` next does not verify the earlier run; a run that failed
+/// verifies `path` next does not verify the earlier run, unless `keep_earlier`
+/// ([`keeps_earlier`]); a run that failed
 /// leaves the file alone, since no script goes on to verify it. A run that
 /// failed after paying still has a receipt for what it paid, marked
 /// incomplete.
@@ -191,11 +209,18 @@ pub(crate) async fn finish_get(
 pub(crate) fn finish_with(
     receipt: Option<&PullReceipt>,
     path: Option<&Path>,
+    keep_earlier: bool,
     result: anyhow::Result<()>,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     let Some(receipt) = receipt else {
-        if let Some(path) = path.filter(|_| result.is_ok()) {
+        if let Some(path) = path.filter(|_| result.is_ok() && keep_earlier) {
+            eprintln!(
+                "no receipt: this run paid nothing; {} is the receipt of the run that paid for \
+                 the blob",
+                path.display()
+            );
+        } else if let Some(path) = path.filter(|_| result.is_ok()) {
             let removed = path.is_file() && std::fs::remove_file(path).is_ok();
             eprintln!(
                 "no receipt: this run paid nothing, so {} was not written{}",

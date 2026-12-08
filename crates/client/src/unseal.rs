@@ -72,8 +72,8 @@ enum State {
 /// An [`AsyncRead`] of a sealed blob's plaintext over a reader of its
 /// ciphertext.
 ///
-/// The first read checks `ciphertext_len` is a sealed size, then takes the
-/// header and checks `ciphertext_len` against it. The reader then fills one
+/// The first read checks that `ciphertext_len` is a sealed size, then takes and
+/// parses the header. The reader then fills one
 /// ciphertext chunk, opens it under its epoch's key and hands its plaintext
 /// out before it reads the next chunk, so it reads at most one chunk ahead of
 /// its consumer. It reads exactly `ciphertext_len` bytes and never polls the

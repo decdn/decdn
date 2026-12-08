@@ -274,6 +274,8 @@ def test_cli_closure_ignores_dev_only_routes():
         "aws-lc-rs",
         "aws-lc-sys",
         "jsonrpsee-server",
+        "hpke",
+        "ml-dsa",
     ],
 )
 def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):
