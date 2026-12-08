@@ -837,7 +837,7 @@ impl StagedOutput {
             None => new_file_mode(dir).with_context(no_temp)?,
         };
         #[cfg(not(unix))]
-        drop(replaced);
+        let _ = replaced;
         // `tempfile` creates it 0600, so no one else ever opens it.
         let temp = tempfile::Builder::new()
             .prefix(".decdn-staged-")
