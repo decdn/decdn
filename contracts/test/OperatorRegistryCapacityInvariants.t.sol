@@ -2,6 +2,10 @@
 pragma solidity 0.8.28;
 
 import { Test } from "forge-std/Test.sol";
+import { console2 } from "forge-std/console2.sol";
+import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
+
+import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { Token } from "../src/Token.sol";
@@ -10,8 +14,8 @@ import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 /// @notice Drives one `OperatorRegistry` through random sequences of
 ///         self-funds, third-party funds, withdrawals, declarations,
-///         rejoins, re-registrations, NodeId rotations, deregistrations,
-///         migrations, pokes, `k` and floor steps, and time. Each operator is
+///         rejoins, re-registrations, NodeId rotations and reclaims,
+///         deregistrations, migrations, pokes, `k` and floor steps, and time. Each operator is
 ///         a lineage: the addresses it moves through by `migrate`, newest
 ///         last.
 /// @dev    After every action the handler reads the uncapped weight
@@ -45,10 +49,26 @@ contract RegistryCapacityHandler is Test {
     mapping(address operator => mapping(uint64 epoch => uint256)) public ghostDeclared;
     mapping(address operator => mapping(uint64 epoch => bool)) internal _declaredSeen;
 
+    /// TOKEN each lineage sent into the registry: the setUp fund, every
+    /// fund to one of its addresses, and the `migrate` pre-fund.
+    mapping(uint256 lineage => uint256) public ghostIn;
+    /// TOKEN each lineage withdrew from the registry.
+    mapping(uint256 lineage => uint256) public ghostOut;
+    /// Set when a third-party fund started a run on an address that held
+    /// none.
+    bool public ghostThirdPartyStartedRun;
+
+    /// The epoch of the last `k` step and `k` at its start, as the
+    /// registry keeps them.
+    uint64 internal _kEpoch;
+    uint256 internal _kAtEpochStart;
+
     /// Successful calls per action, to show the campaign reaches each path.
     uint256 public migrations;
     uint256 public rejoins;
     uint256 public reregistrations;
+    uint256 public reclaims;
+    uint256 public kSteps;
 
     modifier observed() {
         _;
@@ -62,6 +82,7 @@ contract RegistryCapacityHandler is Test {
         for (uint256 i = 0; i < pks.length; i++) {
             _lineages.push();
             _lineages[i].push(vm.addr(pks[i]));
+            ghostIn[i] = 1000e18;
         }
         _observe();
     }
@@ -103,8 +124,9 @@ contract RegistryCapacityHandler is Test {
     /// @notice A fund the operator sends to its own deposit, which may start
     ///         a run.
     function fundSelf(uint256 seed, uint256 amount) external observed {
-        (, address op) = _head(seed);
+        (uint256 i, address op) = _head(seed);
         amount = bound(amount, 1, 3000e18);
+        ghostIn[i] += amount;
         token.transfer(op, amount);
         vm.startPrank(op);
         token.approve(address(registry), amount);
@@ -115,21 +137,36 @@ contract RegistryCapacityHandler is Test {
     /// @notice A fund from a third party, which never starts a run. It may
     ///         target a retired address, which reverts.
     function fundOther(uint256 seed, uint256 amount) external observed {
-        address[] storage l = _lineages[seed % _lineages.length];
+        uint256 i = seed % _lineages.length;
+        address[] storage l = _lineages[i];
         address op = l[uint256(keccak256(abi.encode(seed))) % l.length];
         amount = bound(amount, 1, 3000e18);
         token.approve(address(registry), amount);
-        if (registry.migratedTo(op) != address(0)) vm.expectPartialRevert(OperatorRegistry.AddressMigrated.selector);
+        bool retired = registry.migratedTo(op) != address(0);
+        bool noRun = registry.floorMbps(op) == 0;
+        if (retired) vm.expectPartialRevert(OperatorRegistry.AddressMigrated.selector);
         registry.fund(op, amount);
+        if (retired) return;
+        ghostIn[i] += amount;
+        if (noRun && (registry.floorMbps(op) != 0 || registry.participatingSince(op) != 0)) {
+            ghostThirdPartyStartedRun = true;
+        }
     }
 
     /// @notice A withdrawal from the settled deposit, which may leave it
-    ///         short of the next epoch, so the run lapses.
+    ///         short of the next epoch, so the run lapses. With an empty
+    ///         deposit it asks for one unit, which reverts.
     function withdraw(uint256 seed, uint256 amount) external observed {
-        (, address op) = _head(seed);
+        (uint256 i, address op) = _head(seed);
         uint256 dep = registry.projectedDeposit(op);
-        if (dep == 0) return;
+        if (dep == 0) {
+            vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.InsufficientDeposit.selector, 1, 0));
+            vm.prank(op);
+            registry.withdraw(1, address(this));
+            return;
+        }
         amount = bound(amount, 1, dep);
+        ghostOut[i] += amount;
         vm.prank(op);
         registry.withdraw(amount, address(this));
     }
@@ -166,12 +203,18 @@ contract RegistryCapacityHandler is Test {
     }
 
     /// @notice Register a deregistered lineage head again under the NodeId it
-    ///         still holds, which may start a run. One time in three it first
-    ///         rotates to a fresh NodeId with `bindNodeId`.
+    ///         still holds, which may start a run. One time in three, or when
+    ///         a reclaim took its NodeId, it first binds a fresh NodeId with
+    ///         `bindNodeId`. A registered head reverts.
     function reregister(uint256 seed) external observed {
         (, address op) = _head(seed);
-        if (registry.isRegistered(op)) return;
         bytes32 nodeId = registry.addressToNodeId(op);
+        if (registry.isRegistered(op)) {
+            vm.expectRevert(OperatorRegistry.NodeAlreadyRegistered.selector);
+            vm.prank(op);
+            registry.registerNode(nodeId, hex"", "", TERMS_HASH, hex"01");
+            return;
+        }
         if (nodeId == bytes32(0) || uint256(keccak256(abi.encode(seed))) % 3 == 0) {
             nodeId = keccak256(abi.encode(op, ++_nodeNonce));
             vm.prank(op);
@@ -193,6 +236,7 @@ contract RegistryCapacityHandler is Test {
         bool active = registry.isRegistered(from);
         if (active && uint256(keccak256(abi.encode(preFund))) % 2 == 0) {
             preFund = bound(preFund, 1, 3000e18);
+            ghostIn[i] += preFund;
             token.approve(address(registry), preFund);
             registry.fund(to, preFund);
         }
@@ -204,6 +248,19 @@ contract RegistryCapacityHandler is Test {
             _lineages[i].push(to);
             migrations++;
         }
+    }
+
+    /// @notice Take back the NodeId the head of lineage `targetSeed` holds,
+    ///         as the head of lineage `seed`, which may be the same address.
+    ///         The holder leaves the registry and its run ends.
+    function reclaim(uint256 seed, uint256 targetSeed) external observed {
+        (, address op) = _head(seed);
+        (, address holder) = _head(targetSeed);
+        bytes32 nodeId = registry.addressToNodeId(holder);
+        if (nodeId == bytes32(0)) return;
+        vm.prank(op);
+        registry.reclaimNodeId(nodeId, hex"01");
+        reclaims++;
     }
 
     /// @notice Settle a subset of every address the handler knows, picked by
@@ -226,15 +283,26 @@ contract RegistryCapacityHandler is Test {
         registry.poke(all);
     }
 
-    /// @notice A `k` step. Steps in one epoch share its 50%-120% band, so a
-    ///         step past it reverts.
+    /// @notice A `k` step. Steps in one epoch share the 50%-120% band of
+    ///         `k` at the epoch's first step, so a step past it reverts.
     function scaleK(uint256 bps) external observed {
         bps = bound(bps, 5000, 12_000);
-        vm.prank(admin);
-        try registry.scaleK(bps, _epoch()) { }
-        catch (bytes memory err) {
-            assertEq(bytes4(err), OperatorRegistry.KStepOutOfBounds.selector);
+        uint64 cur = _epoch();
+        if (_kEpoch != cur) {
+            _kEpoch = cur;
+            _kAtEpochStart = registry.k();
         }
+        uint256 base = _kAtEpochStart;
+        uint256 scaled = registry.k() * bps;
+        uint256 newK = scaled / 10_000;
+        bool out = newK == 0 || scaled < base * 5000 || scaled > base * 12_000;
+        if (out) {
+            vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.KStepOutOfBounds.selector, newK, base));
+        } else {
+            kSteps++;
+        }
+        vm.prank(admin);
+        registry.scaleK(bps, cur);
     }
 
     function setMinDeclaredMbps(uint256 newMin) external observed {
@@ -304,24 +372,32 @@ contract RegistryCapacityHandler is Test {
 /// @notice The network capacity sum equals the capacity of every stored run;
 ///         it covers every participating operator's weight for the current
 ///         and the last elapsed epoch; a sum or capacity read for an epoch
-///         never changes; the registry holds exactly the stored deposits; and
+///         never changes; the registry holds exactly the stored deposits;
 ///         one epoch's burn buys at most one epoch's weight, however often an
-///         operator moves by `migrate`.
+///         operator moves by `migrate`; every lineage burned at least the
+///         weight it was seen to hold; only the operator starts its run; an
+///         unregistered address holds no run; and the governor gives weight
+///         only to an operator that participated in the last elapsed epoch.
 /// forge-config: default.invariant.fail-on-revert = true
 contract OperatorRegistryCapacityInvariantTest is Test {
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant K = 1e9;
+    /// @dev Mirrors `DecdnGovernor.BITS_PER_MBIT` (internal).
+    uint256 internal constant BITS_PER_MBIT = 1_000_000;
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
 
     Token internal token;
     OperatorRegistry internal registry;
     RegistryCapacityHandler internal handler;
+    DecdnGovernor internal governor;
     address internal admin = address(0xA11CE);
 
     function setUp() public {
         vm.warp(1_800_000_000);
         token = new Token(admin);
         registry = new OperatorRegistry(token, new MockEd25519Verifier(), admin, K, TERMS_HASH);
+        address[] memory none = new address[](0);
+        governor = new DecdnGovernor(registry, new TimelockController(0, none, none, address(this)));
 
         uint256[] memory pks = new uint256[](3);
         for (uint256 i = 0; i < pks.length; i++) {
@@ -446,5 +522,73 @@ contract OperatorRegistryCapacityInvariantTest is Test {
                 assertLe(sum, top, "a migrate chain held weight twice for one epoch");
             }
         }
+    }
+
+    /// @notice Charges burn what the weight costs: for each lineage, the
+    ///         TOKEN it sent in, less what it withdrew and what it still holds,
+    ///         covers the weight seen for each observed epoch at that epoch's
+    ///         rate.
+    function invariant_weightIsPaidFor() public view {
+        uint64[] memory es = handler.epochs();
+        uint256 n = handler.lineageCount();
+        for (uint256 i = 0; i < n; i++) {
+            address[] memory l = handler.lineage(i);
+            uint256 held;
+            uint256 cost;
+            for (uint256 j = 0; j < l.length; j++) {
+                held += registry.projectedDeposit(l[j]);
+                for (uint256 e = 0; e < es.length; e++) {
+                    uint256 rate = registry.cumulativeRate(es[e]) - registry.cumulativeRate(es[e] - 1);
+                    cost += handler.ghostWeight(l[j], es[e]) * rate;
+                }
+            }
+            assertGe(handler.ghostIn(i) - handler.ghostOut(i) - held, cost, "a lineage held weight it did not pay for");
+        }
+    }
+
+    function invariant_noThirdPartyRunStart() public view {
+        assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
+    }
+
+    /// @notice Leaving the registry, by deregistration, reclaim or
+    ///         migration, ends the run.
+    function invariant_unregisteredHoldsNoRun() public view {
+        uint256 n = handler.lineageCount();
+        for (uint256 i = 0; i < n; i++) {
+            address[] memory l = handler.lineage(i);
+            for (uint256 j = 0; j < l.length; j++) {
+                if (!registry.isRegistered(l[j])) {
+                    assertEq(registry.floorMbps(l[j]), 0, "an unregistered address runs");
+                }
+            }
+        }
+    }
+
+    /// @notice The governor's weight never exceeds the capacity the operator
+    ///         paid for in the last elapsed epoch, and is 0 when it did not
+    ///         participate there.
+    function invariant_governorWeightNeedsParticipation() public view {
+        uint64 last = _epoch() - 1;
+        uint256 n = handler.lineageCount();
+        for (uint256 i = 0; i < n; i++) {
+            address[] memory l = handler.lineage(i);
+            for (uint256 j = 0; j < l.length; j++) {
+                assertLe(
+                    governor.getVotes(l[j], block.timestamp),
+                    handler.weight(l[j], last) * BITS_PER_MBIT,
+                    "the governor weighs capacity the operator did not pay for"
+                );
+            }
+        }
+    }
+
+    /// @notice Log how far the campaign reached, for `-vv` runs. A short
+    ///         run that misses a path is normal, so nothing is asserted.
+    function afterInvariant() public view {
+        console2.log("migrations", handler.migrations());
+        console2.log("rejoins", handler.rejoins());
+        console2.log("reregistrations", handler.reregistrations());
+        console2.log("reclaims", handler.reclaims());
+        console2.log("kSteps", handler.kSteps());
     }
 }
