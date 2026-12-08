@@ -32,6 +32,7 @@ GRAPH: dict[str, list[str]] = {
     "decdn-protocol": [],
     "decdn-config-types": [],
     "decdn-bao-range": [],
+    "decdn-seal": [],
     "decdn-common": ["decdn-config-types", "decdn-protocol"],
     "decdn-reputation": ["decdn-protocol"],
     "decdn-incentive": ["decdn-common", "decdn-protocol"],
@@ -41,6 +42,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-common",
         "decdn-incentive",
         "decdn-protocol",
+        "decdn-seal",
     ],
     "decdn-node": [
         "decdn-bao-range",
@@ -59,6 +61,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-config-types",
         "decdn-incentive",
         "decdn-protocol",
+        "decdn-seal",
     ],
     "decdn-e2e": [
         "decdn-bao-range",
@@ -271,6 +274,8 @@ def test_cli_closure_ignores_dev_only_routes():
         "aws-lc-rs",
         "aws-lc-sys",
         "jsonrpsee-server",
+        "hpke",
+        "ml-dsa",
     ],
 )
 def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):

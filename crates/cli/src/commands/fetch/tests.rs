@@ -8,6 +8,7 @@ use decdn_common::config::DEFAULT_CHAIN_ID;
 use decdn_incentive::eth_identity;
 use decdn_incentive::operator_registry_domain;
 use std::assert_matches;
+use std::future::pending;
 
 fn common() -> cli::ClientFetchArgs {
     cli::ClientFetchArgs {
@@ -942,38 +943,37 @@ impl tokio::io::AsyncWrite for FailAfter {
     }
 }
 
-/// A streamed fetch whose writer fails mid-stream returns the writer's error
-/// at once. `copy_verified` fails on the write, `StreamDrive::alongside`
-/// returns that result without waiting for the drive, and `copy_stream`
-/// returns before it awaits the drive, so the unfinished drive drops. The
-/// read-ahead window is smaller than the blob, so the drive cannot finish on
-/// its own: awaiting it would wait on a live reader that no longer reads. Any
-/// write error takes this path, a gateway `StallLimit` timeout as much as a
-/// broken pipe. This is what frees a gateway pull slot when its response
-/// stops taking bytes (#2838).
-#[tokio::test]
-async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_drive()
--> anyhow::Result<()> {
+/// A [`Streamer`] over one scripted source that serves a blob from memory.
+type ScriptedStreamer<'a> = Streamer<
+    'a,
+    decdn_client::StaticSources<decdn_client::ScriptedSource>,
+    decdn_client::FakeFunder,
+    ScratchStores<'a>,
+>;
+
+/// The stream fixture: a [`Streamer`] that serves `data` from one scripted
+/// source paying into the returned ledger, filling a scratch store under
+/// `scratch`, with the blob's root hash and length.
+fn scripted_streamer(
+    scratch: &Path,
+    data: Vec<u8>,
+) -> anyhow::Result<(
+    ScriptedStreamer<'_>,
+    [u8; 32],
+    u64,
+    Arc<decdn_client::PoolLedger>,
+)> {
     use bao_tree::io::outboard::PreOrderMemOutboard;
-    use decdn_bao_range::{CHUNK_GROUP_BYTES, IROH_BLOCK_SIZE};
+    use decdn_bao_range::IROH_BLOCK_SIZE;
     use decdn_client::{
-        Cumulative, FakeFunder, PULL_WINDOW_FLOOR, PoolLedger, Recovery, ScriptedSource,
-        StaticSources, StreamCandidate,
+        Cumulative, FakeFunder, PoolLedger, Recovery, ScriptedSource, StaticSources,
+        StreamCandidate,
     };
 
-    let scratch = tempfile::tempdir()?;
-    // Four read-ahead windows of whole chunk groups: the drive cannot reach
-    // the end of the blob while the reader stands still.
-    let len =
-        usize::try_from((4 * PULL_WINDOW_FLOOR).div_ceil(CHUNK_GROUP_BYTES) * CHUNK_GROUP_BYTES)?;
-    let data: Vec<u8> = (0..len)
-        .map(|i| u8::try_from(i % 251).unwrap_or_default())
-        .collect();
     let root = *PreOrderMemOutboard::create(&data, IROH_BLOCK_SIZE)
         .root
         .as_bytes();
-    let total = u64::try_from(len)?;
-
+    let total = u64::try_from(data.len())?;
     let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
     let source = ScriptedSource::new(data)?.paying(Arc::clone(&ledger));
     let lane_ctx = PoolContext {
@@ -987,7 +987,549 @@ async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_driv
     let holders = sources.holders();
     let funder = FakeFunder::new(Recovery::ToppedUp(U256::from(u128::MAX)));
     let streamer =
-        Streamer::with_stores(sources, funder, ScratchStores::new(scratch.path())).holders(holders);
+        Streamer::with_stores(sources, funder, ScratchStores::new(scratch)).holders(holders);
+    Ok((streamer, root, total, ledger))
+}
+
+/// Streams the blob `data` through [`copy_stream`] into `sink`, opening it
+/// with `unseal` when set, and reporting progress to `also`.
+async fn stream_fixture(
+    data: Vec<u8>,
+    unseal: Option<&KeySet>,
+    also: Option<&ProgressCallback>,
+    sink: &mut Sink,
+) -> anyhow::Result<u64> {
+    let scratch = tempfile::tempdir()?;
+    let (streamer, root, total, _) = scripted_streamer(scratch.path(), data)?;
+    let stop = StopPolicy::new(false, None, Arc::new(ProgressClock::new()));
+    let timings = FetchTimings::start();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        copy_stream(
+            streamer,
+            (root, ProvenSize::assume_for_tests(total), None, stop),
+            &PullConfig::new(),
+            (&timings, also),
+            sink,
+            unseal,
+        ),
+    )
+    .await?
+}
+
+/// A writer that keeps every byte in a shared buffer.
+#[derive(Clone, Default)]
+struct Collected(Arc<Mutex<Vec<u8>>>);
+
+impl Collected {
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl tokio::io::AsyncWrite for Collected {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Plaintext of `len` bytes, and its sealed blob under a fresh master key
+/// with `epoch_chunks` chunks per epoch.
+fn sealed_blob(len: usize, epoch_chunks: u32) -> (Vec<u8>, Vec<u8>, decdn_seal::MasterKey) {
+    let plain: Vec<u8> = (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect();
+    let master = decdn_seal::MasterKey::generate().unwrap();
+    let blob = decdn_seal::seal(&master, epoch_chunks, &plain).unwrap();
+    (plain, blob, master)
+}
+
+/// The key of `epoch` of the sealed `blob`.
+fn epoch_key(master: &decdn_seal::MasterKey, blob: &[u8], epoch: u64) -> decdn_seal::EpochKey {
+    let header = decdn_seal::Header::decode(blob).unwrap();
+    master.epoch_key(&header.content_id, epoch)
+}
+
+const CHUNK: usize = decdn_seal::CHUNK_PLAINTEXT;
+
+/// `-o -` with `--unseal` writes the plaintext, not the ciphertext, and its
+/// progress counts plaintext bytes up to the plaintext length. The stream
+/// still lands the whole ciphertext blob.
+#[tokio::test]
+async fn stdout_stream_with_unseal_writes_the_plaintext() -> anyhow::Result<()> {
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    let keys = KeySet::new().with_epoch_key(epoch_key(&master, &blob, 0));
+    let blob_len = u64::try_from(blob.len())?;
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+    let last = Arc::new(Mutex::new((0, 0)));
+    let seen = Arc::clone(&last);
+    let also = move |received: u64, expected: u64| *seen.lock().unwrap() = (received, expected);
+
+    let landed = stream_fixture(blob, Some(&keys), Some(&also), &mut sink).await?;
+
+    assert_eq!(out.bytes(), plain, "the sink holds the plaintext");
+    assert_eq!(landed, blob_len, "the whole ciphertext blob landed");
+    assert_eq!(*last.lock().unwrap(), (200_000, 200_000));
+    Ok(())
+}
+
+/// A downloaded sealed blob opens into its destination and is removed. With
+/// the wrong keys it stays, the error names it, and the destination keeps what
+/// it held; a later run with the right keys finds it and opens it.
+#[tokio::test]
+async fn a_sealed_download_opens_into_its_file_and_stays_when_it_does_not() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    assert_eq!(sealed, dir.path().join("out.bin.decdn-sealed"));
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    let hash = *blake3::hash(&blob).as_bytes();
+    std::fs::write(&dest, b"earlier")?;
+    assert_eq!(held_blob(&sealed, &dest, hash).await?, None, "no file");
+    std::fs::write(&sealed, &blob)?;
+    assert_eq!(held_blob(&sealed, &dest, hash).await?, Some(&*sealed));
+    assert_eq!(held_blob(&sealed, &dest, [0; 32]).await?, None, "another");
+
+    let other = KeySet::new().with_master(decdn_seal::MasterKey::generate()?);
+    let err = open_download(&sealed, other, &dest, pending())
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    assert!(
+        msg.contains("pass --unseal with the key for epoch 0"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&dest)?, b"earlier");
+    assert_eq!(std::fs::read(&sealed)?, blob);
+
+    let keys = KeySet::new().with_master(master);
+    open_download(&sealed, keys, &dest, pending()).await?;
+    assert_eq!(std::fs::read(&dest)?, plain);
+    let left: Vec<_> = std::fs::read_dir(dir.path())?
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["out.bin"]);
+    Ok(())
+}
+
+/// The poll that puts the plaintext at its destination is the poll that ends
+/// the open: a Ctrl-C between the two would report a finished run as one to
+/// run again, and that run pays for the blob again.
+#[tokio::test]
+async fn an_open_that_lands_its_file_ends_in_the_same_poll() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    std::fs::write(&sealed, &blob)?;
+    let keys = KeySet::new().with_master(master);
+    let mut open = Box::pin(open_download(&sealed, keys, &dest, pending()));
+
+    std::future::poll_fn(|cx| {
+        let polled = open.as_mut().poll(cx);
+        assert!(
+            polled.is_ready() || !dest.exists(),
+            "the open still runs with its file in place"
+        );
+        polled
+    })
+    .await?;
+
+    assert_eq!(std::fs::read(&dest)?, plain);
+    Ok(())
+}
+
+/// A sealed blob that a run without `--unseal` left at the destination opens
+/// in place, so adding `--unseal` pays for nothing.
+#[tokio::test]
+async fn a_sealed_blob_at_the_destination_opens_in_place() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    let (plain, blob, master) = sealed_blob(200_000, 0);
+    let hash = *blake3::hash(&blob).as_bytes();
+    std::fs::write(&dest, &blob)?;
+
+    let held = held_blob(&sealed, &dest, hash).await?;
+    assert_eq!(held, Some(&*dest));
+    let keys = KeySet::new().with_master(master);
+    open_download(&dest, keys, &dest, pending()).await?;
+
+    assert_eq!(std::fs::read(&dest)?, plain);
+    Ok(())
+}
+
+/// A file that cannot be read may hold the blob, so the run stops rather than
+/// pay for it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_sealed_blob_is_an_error() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    // A symlink loop fails every lookup, for root too.
+    std::os::unix::fs::symlink(&sealed, &sealed)?;
+
+    let err = held_blob(&sealed, &dest, [0; 32]).await.unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    Ok(())
+}
+
+/// A signal during the open removes the plaintext's temp file and keeps the
+/// sealed blob.
+#[tokio::test]
+async fn a_stopped_open_of_a_download_leaves_no_plaintext() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    let (_, blob, master) = sealed_blob(600_000, 0);
+    std::fs::write(&sealed, &blob)?;
+    let files = || -> Vec<_> {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    // The signal arrives once the temp file exists.
+    let stop = std::future::poll_fn(|cx| {
+        if files().len() > 1 {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    });
+
+    let keys = KeySet::new().with_master(master);
+    let err = open_download(&sealed, keys, &dest, stop).await.unwrap_err();
+
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    assert_eq!(files(), ["out.bin.decdn-sealed"]);
+    Ok(())
+}
+
+/// A blob that is no sealed blob opens with no key, so its error says where
+/// its bytes are instead of asking for another key.
+#[tokio::test]
+async fn a_download_that_is_not_sealed_is_not_blamed_on_the_keys() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let sealed = sealed_path(&dest)?;
+    std::fs::write(&sealed, vec![7u8; 1000])?;
+    let keys = KeySet::new().with_master(decdn_seal::MasterKey::generate()?);
+
+    let err = open_download(&sealed, keys, &dest, pending())
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("not a sealed blob"), "{msg}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    assert!(!msg.contains("with keys that open it"), "{msg}");
+    assert!(sealed.exists(), "the paid bytes stay");
+    Ok(())
+}
+
+/// An open that fails on the disk keeps the sealed blob and asks for no key.
+#[tokio::test]
+async fn a_failed_write_of_the_plaintext_is_not_blamed_on_the_keys() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, blob, master) = sealed_blob(1000, 0);
+    let sealed = dir.path().join("in.sealed");
+    std::fs::write(&sealed, &blob)?;
+    let dest = dir.path().join("missing").join("out.bin");
+
+    let keys = KeySet::new().with_master(master);
+    let err = open_download(&sealed, keys, &dest, pending())
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    assert!(msg.contains("nothing is fetched again"), "{msg}");
+    assert!(!msg.contains("with keys that open it"), "{msg}");
+    Ok(())
+}
+
+/// `--unseal` refuses a blob whose size no sealed blob has, before its bytes
+/// are fetched.
+#[test]
+fn a_size_no_sealed_blob_has_is_refused() {
+    let (_, blob, _) = sealed_blob(200_000, 0);
+    ensure_sealed_size(u64::try_from(blob.len()).unwrap()).unwrap();
+    let header = u64::try_from(decdn_seal::HEADER_LEN).unwrap();
+    for size in [0, header, header + 1] {
+        let err = ensure_sealed_size(size).unwrap_err().to_string();
+        assert!(err.contains("drop --unseal"), "{err}");
+    }
+}
+
+/// A chunk that fails authentication after earlier chunks went out ends the
+/// stream with an error that names it, and the sink holds exactly the whole
+/// chunks before it.
+#[tokio::test]
+async fn unseal_stops_on_a_tampered_chunk_with_only_whole_chunks_written() -> anyhow::Result<()> {
+    let (plain, mut blob, master) = sealed_blob(200_000, 0);
+    // A byte inside chunk 2. The blob's hash covers the tampered bytes, so
+    // the stream verifies them and only the seal catches the change.
+    let at = decdn_seal::HEADER_LEN + 2 * (CHUNK + decdn_seal::TAG_LEN) + 9;
+    let byte = blob
+        .get_mut(at)
+        .ok_or_else(|| anyhow::anyhow!("short blob"))?;
+    *byte ^= 0x01;
+    let keys = KeySet::new().with_master(master);
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+
+    let err = stream_fixture(blob, Some(&keys), None, &mut sink)
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(
+        msg.starts_with("unseal: chunk 2 (epoch 0) failed authentication"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("pass --unseal with the key for epoch 0, or the master key"),
+        "{msg}"
+    );
+    assert!(!msg.contains("verified stream"), "{msg}");
+    assert_eq!(out.bytes(), plain.get(..2 * CHUNK).unwrap_or_default());
+    Ok(())
+}
+
+/// A run without the key of a later epoch delivers the epochs it holds keys
+/// for, then fails naming the missing epoch, with no byte of it written.
+#[tokio::test]
+async fn unseal_names_the_epoch_when_its_key_is_missing() -> anyhow::Result<()> {
+    // One chunk per epoch: epochs 0, 1, 2 and 3.
+    let (plain, blob, master) = sealed_blob(200_000, 1);
+    let keys = KeySet::new()
+        .with_epoch_key(epoch_key(&master, &blob, 0))
+        .with_epoch_key(epoch_key(&master, &blob, 1));
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+
+    let err = stream_fixture(blob, Some(&keys), None, &mut sink)
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unseal: no key for epoch 2 of object "),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("(pass --unseal with the key for epoch 2, or the master key)"),
+        "{msg}"
+    );
+    assert!(!msg.contains("verified stream"), "{msg}");
+    assert_eq!(out.bytes(), plain.get(..2 * CHUNK).unwrap_or_default());
+    Ok(())
+}
+
+/// A file sealed by `decdn seal`, served through the stream fixture, opens
+/// under the epoch keys `decdn seal derive` prints, and the plaintext equals
+/// the input.
+#[tokio::test]
+async fn seal_then_get_unseal_round_trips() -> anyhow::Result<()> {
+    use clap::Parser as _;
+    use decdn_common::cli::{Cli, Command, SealCommand};
+
+    let dir = tempfile::tempdir()?;
+    let plain: Vec<u8> = (0..3 * CHUNK + 99)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect();
+    let (input, sealed_path) = (dir.path().join("in.bin"), dir.path().join("in.sealed"));
+    std::fs::write(&input, &plain)?;
+    let master = decdn_seal::MasterKey::generate()?.to_string();
+    let argv = |rest: &[&str]| -> Vec<String> {
+        ["decdn", "seal"]
+            .iter()
+            .chain(rest)
+            .map(ToString::to_string)
+            .collect()
+    };
+    let parsed = |rest: &[&str]| match Cli::try_parse_from(argv(rest)).unwrap().command {
+        Command::Seal(seal) => seal,
+        other => panic!("parsed {other:?}"),
+    };
+    let (i, o) = (input.to_str().unwrap(), sealed_path.to_str().unwrap());
+    crate::commands::seal::sealed(&parsed(&[
+        "--key",
+        &master,
+        "-i",
+        i,
+        "-o",
+        o,
+        "--epoch-size",
+        "65536",
+    ]))
+    .await?;
+    let mut keys = KeySet::new();
+    for epoch in ["0", "1", "2", "3"] {
+        let Some(SealCommand::Derive(derive)) =
+            parsed(&["derive", "--key", &master, "--blob", o, "--epoch", epoch]).command
+        else {
+            panic!("no derive");
+        };
+        let text = crate::commands::seal::derived_key(&derive)?;
+        keys = keys.with_epoch_key(text.parse().unwrap());
+    }
+
+    let out = Collected::default();
+    let mut sink = Sink::Writer(Box::new(out.clone()));
+    stream_fixture(std::fs::read(&sealed_path)?, Some(&keys), None, &mut sink).await?;
+
+    assert_eq!(out.bytes(), plain);
+    Ok(())
+}
+
+/// A persisted staged file reports its length, which `decdn get --unseal`
+/// prints.
+#[test]
+fn persisting_a_staged_output_returns_its_length() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    let staged = StagedOutput::beside(&dest)?;
+    staged.writer()?.write_all(&[7u8; 1234])?;
+
+    assert_eq!(staged.persist()?, 1234);
+    assert_eq!(std::fs::metadata(&dest)?.len(), 1234);
+    Ok(())
+}
+
+/// A persisted staged file has the mode `File::create` gives under the same
+/// umask. Until then only its owner can read it.
+#[cfg(unix)]
+#[test]
+fn a_persisted_staged_output_has_the_mode_file_create_gives() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let reference = dir.path().join("reference.bin");
+    std::fs::File::create(&reference)?;
+    let dest = dir.path().join("out.bin");
+    let staged = StagedOutput::beside(&dest)?;
+
+    let mode = |path: &std::path::Path| -> anyhow::Result<u32> {
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    };
+    assert_eq!(mode(staged.temp.path())?, 0o600);
+    staged.persist()?;
+    assert_eq!(mode(&dest)?, mode(&reference)?);
+    Ok(())
+}
+
+/// A staged file that replaces a file takes that file's mode, so a private
+/// output stays private.
+#[cfg(unix)]
+#[test]
+fn a_persisted_staged_output_keeps_the_mode_of_the_file_it_replaces() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("out.bin");
+    std::fs::write(&dest, b"private")?;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))?;
+
+    StagedOutput::beside(&dest)?.persist()?;
+
+    assert_eq!(
+        std::fs::metadata(&dest)?.permissions().mode() & 0o777,
+        0o600
+    );
+    Ok(())
+}
+
+/// A symlink to a file stays a symlink: the file it names is replaced.
+#[cfg(unix)]
+#[test]
+fn a_staged_output_writes_through_a_symlink() -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("target.bin");
+    let link = dir.path().join("link.bin");
+    std::fs::write(&target, b"earlier")?;
+    std::os::unix::fs::symlink(&target, &link)?;
+
+    let staged = StagedOutput::beside(&link)?;
+    staged.writer()?.write_all(b"new")?;
+    staged.persist()?;
+
+    assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+    assert_eq!(std::fs::read(&target)?, b"new");
+    Ok(())
+}
+
+/// A destination that a rename would destroy rather than write to is refused
+/// before any work: a directory, or a device such as `/dev/null`.
+#[cfg(unix)]
+#[test]
+fn a_staged_output_refuses_what_is_not_a_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for dest in [dir.path(), Path::new("/dev/null")] {
+        let Err(err) = StagedOutput::beside(dest) else {
+            panic!("{} is not refused", dest.display());
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is not a regular file"), "{msg}");
+    }
+    Ok(())
+}
+
+/// A streamed fetch whose writer fails mid-stream returns the writer's error
+/// at once. `copy_verified` fails on the write, `StreamDrive::alongside`
+/// returns that result without waiting for the drive, and `copy_stream`
+/// returns before it awaits the drive, so the unfinished drive drops. The
+/// read-ahead window is smaller than the blob, so the drive cannot finish on
+/// its own: awaiting it would wait on a live reader that no longer reads. Any
+/// write error takes this path, a gateway `StallLimit` timeout as much as a
+/// broken pipe. This is what frees a gateway pull slot when its response
+/// stops taking bytes (#2838).
+#[tokio::test]
+async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_drive()
+-> anyhow::Result<()> {
+    use decdn_bao_range::CHUNK_GROUP_BYTES;
+    use decdn_client::PULL_WINDOW_FLOOR;
+
+    let scratch = tempfile::tempdir()?;
+    // Four read-ahead windows of whole chunk groups: the drive cannot reach
+    // the end of the blob while the reader stands still.
+    let len =
+        usize::try_from((4 * PULL_WINDOW_FLOOR).div_ceil(CHUNK_GROUP_BYTES) * CHUNK_GROUP_BYTES)?;
+    let data: Vec<u8> = (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap_or_default())
+        .collect();
+    let (streamer, root, total, ledger) = scripted_streamer(scratch.path(), data)?;
 
     let pull_config = PullConfig::new().with_read_ahead_bytes(PULL_WINDOW_FLOOR);
     let stop = StopPolicy::new(false, None, Arc::new(ProgressClock::new()));
@@ -1004,6 +1546,7 @@ async fn a_streamed_fetch_whose_writer_fails_returns_without_waiting_on_the_driv
             &pull_config,
             (&timings, None),
             &mut sink,
+            None,
         ),
     )
     .await;

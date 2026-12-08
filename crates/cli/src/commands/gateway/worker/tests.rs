@@ -217,6 +217,7 @@ fn try_send(
         blob: BlobFetch {
             estimate: false,
             progress: None,
+            unseal: None,
             hash: [kind; 32],
             namespace: None,
             output: PathBuf::from("-"),

@@ -2015,6 +2015,7 @@ impl Gateway {
             blob: BlobFetch {
                 estimate: false,
                 progress: None,
+                unseal: None,
                 hash: uri.hash,
                 output: PathBuf::from("-"),
                 namespace: uri.namespace,
@@ -2602,6 +2603,7 @@ impl Gateway {
             blob: BlobFetch {
                 estimate: false,
                 progress: None,
+                unseal: None,
                 hash,
                 output: PathBuf::from("-"),
                 namespace,

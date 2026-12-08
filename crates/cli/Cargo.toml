@@ -96,6 +96,9 @@ decdn-client = { workspace = true }
 # encoder and the `.meta` layout shared with the cache reader; it depends only
 # on `bao-tree`, and is already in this binary's tree via `decdn-client`.
 decdn-bao-range = { workspace = true }
+# `decdn get --unseal` parses the `seale1_` and `sealm1_` key text. The `seal`
+# leaf crate is already in this binary's tree via `decdn-client`.
+decdn-seal = { workspace = true }
 # `decdn gateway` caches what it pulls in a `CacheEngine` and serves repeat
 # requests from it. The store-only build links iroh-blobs and no AWS SDK.
 decdn-cache = { workspace = true }

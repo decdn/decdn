@@ -72,7 +72,8 @@ pub struct GetArgs {
     /// nodes redeem. The path is checked before the pull pays anything, and
     /// may not name the blob's destination or a bundle entry's. A run that
     /// succeeds without paying writes no receipt and removes a file an earlier
-    /// run left at the path; a failed run and a `--dry-run` leave it alone.
+    /// run left at the path; a failed run and a `--dry-run` leave it alone, and
+    /// so does an `--unseal` run that opens the blob the file is a receipt for.
     #[arg(long, value_name = "PATH")]
     pub receipt: Option<PathBuf>,
 
@@ -192,6 +193,31 @@ pub struct GetArgs {
     /// A blob URI takes it only with `--dry-run`.
     #[arg(long)]
     pub json: bool,
+
+    /// Open a sealed blob (`decdn seal`) and write its plaintext. Repeatable.
+    /// Each value is an epoch key, `seale1_<content id>_<epoch>_<key>`, which
+    /// opens that one epoch of that object, or the master key,
+    /// `sealm1_<key>`, which opens every epoch (one master key per run). A key is given as its text, as `env:NAME` to
+    /// read the environment variable `NAME`, or as `-` to read it from stdin
+    /// (a hidden prompt on a terminal, the first line otherwise; one `-` per
+    /// run). A key given as text shows in process listings such as `ps`:
+    /// prefer `env:NAME` or `-`. The blob opens from its start, so the keys
+    /// must include the master key or the key of epoch 0.
+    ///
+    /// Takes a blob URI, or an entry URI with `-o -`; `-o` may not name a
+    /// directory or a device. Each chunk's plaintext is written only after the chunk
+    /// authenticates; a chunk that fails, or an epoch with no key, ends the
+    /// run with an error that names it.
+    ///
+    /// With `-o -`, the blob opens as it streams, so the chunks before a
+    /// failure are already on stdout. A file needs the key of every epoch:
+    /// the sealed blob downloads to `<FILE>.decdn-sealed`, and resumes like
+    /// any download, then opens into the file and is removed. If it does not
+    /// open, it stays, and a run with the right keys opens it without
+    /// fetching it again. Both files are on disk until the blob is open. A
+    /// sealed blob already at `<FILE>` opens in place, with no fetch.
+    #[arg(long, value_name = "KEY", action = clap::ArgAction::Append, conflicts_with = "dry_run")]
+    pub unseal: Vec<String>,
 
     /// Retrieval flags: peer discovery, chain and payment-pool coordinates,
     /// the source cap and the give-up limit.

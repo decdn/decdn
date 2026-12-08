@@ -14,6 +14,10 @@
 //!
 //! The URI's `ns` is the namespace hint of either route.
 //!
+//! With `--unseal`, the blob route opens a sealed blob (`decdn-seal`) and
+//! writes its plaintext: as it streams to stdout, or once the sealed blob is
+//! downloaded for a file. The keys resolve and parse before any other step.
+//!
 //! Every route that paid ends with the run's pull receipt (`receipt`): the
 //! block names what landed, the nodes that served it and what they were paid,
 //! and `--receipt` writes the signed evidence to a file.
@@ -38,10 +42,12 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use decdn_client::receipt::ReceiptEvidence;
+use decdn_client::unseal::KeySet;
 use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::cli::GetArgs;
 
 use super::activity::ActivityRecorder;
+use super::key_source;
 
 /// Run `decdn get`: parse the URI and run the route its target names.
 ///
@@ -52,6 +58,10 @@ use super::activity::ActivityRecorder;
 pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let uri = parse_and_check(args)?;
     let dest = Destination::of(args, &uri);
+    // The `--unseal` destination and every `--unseal` key are checked before
+    // any other step, so a bad one costs no unlock and no payment.
+    check_unseal_dest(args, &dest.path)?;
+    let unseal = key_set(args)?;
     if args.output.is_none() && !args.json && !args.dry_run {
         let shown = dest.shown();
         let shown = std::path::absolute(&shown).unwrap_or(shown);
@@ -84,6 +94,7 @@ pub async fn get(args: &GetArgs, config_path: Option<&Path>) -> anyhow::Result<(
             config_path,
             &evidence,
             activity.as_ref(),
+            unseal,
         )
         .await
     } else {
@@ -240,13 +251,18 @@ fn is_stdout(args: &GetArgs) -> bool {
 /// The URI `args` names, once its flags are checked against its target. Rejects
 /// a flag that does not apply: a bundle flag other than `--dry-run` on a blob
 /// URI, and `--json` there without `--dry-run`; any bundle flag on an entry
-/// URI to stdout; an entry filter on an entry URI; and `-o -` on a whole
-/// bundle.
+/// URI to stdout; an entry filter on an entry URI; `-o -` on a whole bundle;
+/// and `--unseal` on anything but a blob URI or an entry URI to stdout.
 fn parse_and_check(args: &GetArgs) -> anyhow::Result<DecdnUri> {
     let uri: DecdnUri = args
         .uri
         .parse()
         .with_context(|| format!("parse URI {:?}", args.uri))?;
+    anyhow::ensure!(
+        args.unseal.is_empty() || streams_one_blob(args, &uri),
+        "--unseal takes a blob URI (`decdn:<hash>`) or one bundle entry with `-o -` \
+         (`decdn:<hash>/<path> -o -`)"
+    );
     match &uri.target {
         UriTarget::Blob => {
             let given: Vec<_> = bundle_flags_given(args)
@@ -290,6 +306,40 @@ fn parse_and_check(args: &GetArgs) -> anyhow::Result<DecdnUri> {
          a whole bundle writes to a directory"
     );
     Ok(uri)
+}
+
+/// The keys `--unseal` names, or `None` without the flag; see
+/// [`key_source::key_set`].
+///
+/// # Errors
+///
+/// As [`key_source::key_set`].
+fn key_set(args: &GetArgs) -> anyhow::Result<Option<KeySet>> {
+    if args.unseal.is_empty() {
+        return Ok(None);
+    }
+    key_source::key_set("--unseal", &args.unseal).map(Some)
+}
+
+/// Refuse an `--unseal` run whose destination `dest` cannot take the plaintext
+/// as one file: a directory, a device, or anything else that is not a regular
+/// file. Other runs, and `-o -`, pass.
+///
+/// # Errors
+///
+/// When `--unseal` is given and `dest` is there and is not a regular file.
+fn check_unseal_dest(args: &GetArgs, dest: &Path) -> anyhow::Result<()> {
+    if args.unseal.is_empty() || is_stdout(args) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !dest.is_dir(),
+        "--unseal writes the plaintext as one file, and {} is a directory: pass `-o` with a \
+         file path, such as {}",
+        dest.display(),
+        dest.join("<name>").display()
+    );
+    super::fetch::replaced_file(dest).map(drop)
 }
 
 /// The bundle-only flags `args` sets, by name.

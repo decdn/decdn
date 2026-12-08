@@ -241,15 +241,57 @@ fn a_run_that_paid_nothing_writes_no_receipt_and_removes_a_stale_one() {
     let path = dir.path().join("r.json");
     std::fs::write(&path, "an earlier run's receipt").unwrap();
     let mut out = Vec::new();
-    finish_with(None, Some(&path), Ok(()), &mut out).unwrap();
+    finish_with(None, Some(&path), false, Ok(()), &mut out).unwrap();
     assert!(out.is_empty(), "no block");
     assert!(!path.exists(), "the stale receipt is removed");
     // The pull's own error passes through unchanged, and a failed run leaves
     // the file alone.
     std::fs::write(&path, "an earlier run's receipt").unwrap();
-    let err = finish_with(None, Some(&path), Err(anyhow::anyhow!("boom")), &mut out).unwrap_err();
+    let err = finish_with(
+        None,
+        Some(&path),
+        false,
+        Err(anyhow::anyhow!("boom")),
+        &mut out,
+    )
+    .unwrap_err();
     assert_eq!(err.to_string(), "boom");
     assert!(path.exists(), "a failed run removes nothing");
+}
+
+/// The run that opens a sealed blob an earlier run paid for keeps that run's
+/// receipt; a receipt for another blob, and any other run, keeps the rule that
+/// a run that paid nothing removes it.
+#[test]
+fn an_unsealed_run_that_paid_nothing_keeps_the_receipt_of_its_blob() {
+    use clap::Parser as _;
+    use decdn_common::cli::{Cli, Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.json");
+    let receipt = bundle_receipt(31_337);
+    save(&path, &receipt).unwrap();
+    let keeps = |hash: B256, extra: &[&str]| {
+        let uri = format!("decdn:{}", alloy::hex::encode(hash));
+        let argv = ["decdn", "get", &uri, "--receipt", path.to_str().unwrap()];
+        let Command::Get(get) = Cli::try_parse_from(argv.iter().chain(extra))
+            .unwrap()
+            .command
+        else {
+            panic!("no get");
+        };
+        keeps_earlier(&get, &uri.parse().unwrap())
+    };
+    let blob = receipt.content.hash;
+    assert!(keeps(blob, &["-o", "f", "--unseal", "env:K"]));
+    assert!(!keeps(blob, &["-o", "f"]), "no --unseal");
+    assert!(!keeps(blob, &["-o", "-", "--unseal", "env:K"]), "a stream");
+    let other = B256::repeat_byte(0x77);
+    assert!(!keeps(other, &["-o", "f", "--unseal", "env:K"]), "another");
+
+    let mut out = Vec::new();
+    finish_with(None, Some(&path), true, Ok(()), &mut out).unwrap();
+    assert_eq!(load(&path).unwrap(), receipt);
 }
 
 #[test]
@@ -273,6 +315,7 @@ fn a_failed_pull_still_writes_its_receipt_and_keeps_its_error() {
     let err = finish_with(
         Some(&receipt),
         Some(&path),
+        false,
         Err(anyhow::anyhow!("pull failed")),
         &mut out,
     )
@@ -292,7 +335,7 @@ fn a_receipt_that_cannot_be_written_fails_a_good_pull_and_not_a_failed_one() {
     let path = dir.path().join("missing").join("r.json");
     let receipt = bundle_receipt(31_337);
     let mut out = Vec::new();
-    let err = finish_with(Some(&receipt), Some(&path), Ok(()), &mut out).unwrap_err();
+    let err = finish_with(Some(&receipt), Some(&path), false, Ok(()), &mut out).unwrap_err();
     assert!(format!("{err:#}").contains("temp file"), "{err:#}");
     assert!(
         String::from_utf8(out)
@@ -302,6 +345,7 @@ fn a_receipt_that_cannot_be_written_fails_a_good_pull_and_not_a_failed_one() {
     let err = finish_with(
         Some(&receipt),
         Some(&path),
+        false,
         Err(anyhow::anyhow!("pull failed")),
         &mut Vec::new(),
     )

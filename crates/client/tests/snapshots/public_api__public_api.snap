@@ -734,6 +734,27 @@ pub const fn decdn_client::streamer::Streamer<'_, P, F, O>::max_blob_bytes(self,
 pub fn decdn_client::streamer::Streamer<'_, P, F, O>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
 impl<P, F, O> core::fmt::Debug for decdn_client::streamer::Streamer<'_, P, F, O>
 pub fn decdn_client::streamer::Streamer<'_, P, F, O>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub mod decdn_client::unseal
+pub use decdn_client::unseal::ContentId
+pub use decdn_client::unseal::EpochKey
+pub use decdn_client::unseal::Header
+pub use decdn_client::unseal::KeySet
+pub use decdn_client::unseal::MasterKey
+pub use decdn_client::unseal::SealError
+pub struct decdn_client::unseal::UnsealReader<R, K>
+impl<R, K> decdn_client::unseal::UnsealReader<R, K> where R: tokio::io::async_read::AsyncRead + core::marker::Unpin, K: decdn_client::unseal::EpochKeys
+pub fn decdn_client::unseal::UnsealReader<R, K>::new(R, u64, K) -> Self
+impl<R, K> decdn_client::unseal::UnsealReader<R, K>
+pub fn decdn_client::unseal::UnsealReader<R, K>::plaintext_len(&self) -> core::option::Option<u64>
+impl<R, K> core::fmt::Debug for decdn_client::unseal::UnsealReader<R, K>
+pub fn decdn_client::unseal::UnsealReader<R, K>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<R, K> tokio::io::async_read::AsyncRead for decdn_client::unseal::UnsealReader<R, K> where R: tokio::io::async_read::AsyncRead + core::marker::Unpin, K: decdn_client::unseal::EpochKeys
+pub fn decdn_client::unseal::UnsealReader<R, K>::poll_read(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>, &mut tokio::io::read_buf::ReadBuf<'_>) -> core::task::poll::Poll<core::io::error::Result<()>>
+impl<R: core::marker::Unpin, K> core::marker::Unpin for decdn_client::unseal::UnsealReader<R, K>
+pub trait decdn_client::unseal::EpochKeys: core::marker::Send
+pub fn decdn_client::unseal::EpochKeys::key(&self, decdn_seal::format::Header, u64) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<decdn_seal::key::EpochKey, decdn_seal::error::SealError>> + core::marker::Send + 'static)>>
+impl decdn_client::unseal::EpochKeys for decdn_seal::key::KeySet
+pub fn decdn_seal::key::KeySet::key(&self, decdn_seal::format::Header, u64) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<decdn_seal::key::EpochKey, decdn_seal::error::SealError>> + core::marker::Send + 'static)>>
 pub mod decdn_client::uri
 #[non_exhaustive] pub enum decdn_client::uri::UriError
 pub decdn_client::uri::UriError::Authority

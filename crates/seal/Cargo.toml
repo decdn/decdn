@@ -1,0 +1,54 @@
+[package]
+name = "decdn-seal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sealed-blob format for deCDN: chunked ChaCha20-Poly1305 under per-epoch keys derived from a master key and a per-object content id"
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+# The class-2 key server: `KeyServer` answers an entitled participant with an
+# epoch key HPKE-wrapped (X-Wing) to that participant and signed by the server
+# with Ed25519 and ML-DSA-44.
+grant = ["dep:ed25519-dalek", "dep:hpke", "dep:ml-dsa", "dep:rand"]
+# Gates the slow `public_api` snapshot test out of the default
+# `cargo nextest --workspace` (coverage) run. CI's dedicated `public-api` job
+# opts in with `--features public-api-test`.
+public-api-test = []
+
+[dependencies]
+base64 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ed25519-dalek = { workspace = true, optional = true }
+getrandom = { workspace = true }
+hkdf = { workspace = true }
+hpke = { workspace = true, optional = true }
+ml-dsa = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+# `zeroize` wipes the hash buffers, which hold the master key while HKDF runs.
+sha2 = { workspace = true, features = ["zeroize"] }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Public-API stability snapshot. Only exercised by the `public_api` test target
+# below, which is gated behind `public-api-test`.
+public-api = { workspace = true }
+rustdoc-json = { workspace = true }
+insta = { workspace = true }
+
+# The public-API snapshot test shells out to rustdoc and is slow, so it is
+# compiled and run only when `public-api-test` is enabled (see CONTRIBUTING.md
+# § Public API snapshot).
+[[test]]
+name = "public_api"
+path = "tests/public_api.rs"
+required-features = ["public-api-test"]
+
+[lints]
+workspace = true

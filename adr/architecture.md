@@ -249,13 +249,27 @@ The system relies on several infrastructure-level assumptions beyond the cryptog
 
 Origin-backed nodes hold the canonical bytes and are pulled only on cache miss; whether an operator is *recognized* as origin is governed on-chain via `OriginAssignment`, where a vetter that governance appoints approves the publisher wallet and the vetted publisher seats its own operators (see [ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority) and [ADR 002 § Publisher Identity and Namespaces](002-content-addressing.md#publisher-identity-and-namespaces)). Configuring an origin backend locally without DAO authorization simply means the operator's bytes are served as cache. Supported backends — any S3-compatible object store (AWS S3, Cloudflare R2, Backblaze B2, self-hosted MinIO), an NFS mount, or local disk — and how a node maps a hash to its stored object are purely operational: the protocol only requires that a node deliver the correct bytes for a given hash.
 
+## Sealed Content
+
+A publisher can seal content before it publishes it. A sealed blob is an ordinary blob. Its hash is the BLAKE3 hash of the ciphertext. Nodes cache, serve, and verify it like any other blob, and clients pay for it in the same way ([ADR 005](005-protocol.md#adr-005-wire-protocol)).
+
+The network does not enforce access control. Access control belongs to the holder of the keys: the publisher, or the publisher's key server. The `decdn-seal` crate defines the format. An epoch is a fixed run of the chunks of one object. It is not a period of time. A master key derives one key for each epoch of each object. A key server hands an epoch key only to a participant it entitles.
+
+An operator without the keys cannot read sealed bytes. It still sees the hash, the size, the content id, the epoch size, the request timing, and who asks. Takedown applies to a sealed blob as it applies to any other blob, because takedown acts on the hash ([ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment)).
+
+Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has many epochs and a key server. A key server can only withhold a key that it has not granted. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the smallest part of an object that a publisher can withhold. The publisher does not re-encrypt old content.
+
+The epoch keys are symmetric, so a holder of a key can also encrypt with it. A reader gets the hash of the blob from the publisher. That hash shows that the bytes are the bytes of the publisher.
+
+The `decdn` CLI has five commands for sealed content. `decdn seal key-gen` makes a master key. `decdn seal` encrypts a file into a sealed blob. `decdn seal derive` gives the epoch key of one epoch of one object. `decdn get --unseal` fetches a sealed blob and writes its plaintext. `decdn seal open` decrypts a sealed blob that is already on disk, such as one fetched through a gateway.
+
 ## Observability
 
 The daemon serves an OpenMetrics `/metrics` endpoint (loopback, default `:9090`) and a loopback JSON-RPC admin surface (default `:9191`, see [Local Admin HTTP Surface](appendix-local-admin-http.md#appendix-local-admin-http-surface)). ADRs and this overview refer to metrics by informal short names — the stream counters (`streams_active`, `streams_completed`, `streams_failed`), and the payment counters (`vouchers_received`, `channels_open`). These names are vocabulary, not exported series: the canonical `decdn_`-prefixed registry in [Observability and Metrics](appendix-observability.md#appendix-observability-and-metrics) maps each to its exported form (e.g. `channels_open` → `decdn_lanes_open`), marks which series are shipped vs planned, and pins the naming convention, the mandatory-vs-recommended split, and the alert thresholds.
 
 ## Non-Goals
 
-- **DRM / content protection** — blobs are served public-by-default; confidentiality is an app-layer concern.
+- **DRM / content protection** — blobs are served public-by-default; confidentiality is an app-layer concern. A publisher seals content with keys it holds; see [Sealed Content](#sealed-content).
 - **Transcoding / adaptive formats** — content-addressed bytes are delivered verbatim; transforming them would break the hash.
 - **Search, discovery, recommendation** — an external/additive layer, not the core protocol.
 - **Mobile or web clients** — the reference client is a native binary; other surfaces are downstream.

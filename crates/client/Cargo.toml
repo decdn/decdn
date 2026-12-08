@@ -36,6 +36,8 @@ decdn-common = { workspace = true }
 # Bao verified-range helpers (alignment / encoded-size) shared with the serve
 # side, plus the store contract a paid pull fills (#915, ADR 038).
 decdn-bao-range = { workspace = true }
+# The sealed-blob format `unseal::UnsealReader` opens chunk by chunk.
+decdn-seal = { workspace = true }
 # `tokio_fsm` is what exposes `io::fsm::ResponseDecoder`, the INCREMENTAL
 # decoder the streaming/resumable fetch drives (#1120). Requested explicitly
 # rather than relied on from workspace feature unification.
@@ -89,6 +91,8 @@ decdn-bao-range = { workspace = true, features = ["test-util"] }
 # brings `test_rpc::ScriptedRpc`, which the `buyer_pool` and funding tests use
 # to park a receipt wait.
 decdn-incentive = { workspace = true, features = ["redb", "test-util"] }
+# An `UnsealReader` test fetches each epoch key from a `KeyServer` grant.
+decdn-seal = { workspace = true, features = ["grant"] }
 tracing-subscriber = { workspace = true }
 # Public-API stability snapshot (#1150). Only exercised by the `public_api` test
 # target below, which is gated behind `public-api-test`.

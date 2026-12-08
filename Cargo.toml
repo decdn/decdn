@@ -12,6 +12,7 @@ members = [
     "crates/protocol",
     "crates/config-types",
     "crates/bao-range",
+    "crates/seal",
     "crates/cache",
     "crates/incentive",
     "crates/reputation",
@@ -61,6 +62,7 @@ categories = ["network-programming", "web-programming"]
 decdn-protocol = { path = "crates/protocol", version = "0.3.1" }
 decdn-config-types = { path = "crates/config-types", version = "0.3.1" }
 decdn-bao-range = { path = "crates/bao-range", version = "0.3.1" }
+decdn-seal = { path = "crates/seal", version = "0.3.1" }
 # Store-only by default: a member that needs `S3Origin` turns on `s3`.
 decdn-cache = { path = "crates/cache", version = "0.3.1", default-features = false }
 decdn-incentive = { path = "crates/incentive", version = "0.3.1" }
@@ -135,6 +137,18 @@ minisign-verify = "0.3"
 # `SHA256SUMS` manifest. Already in every crate's tree through ed25519-dalek
 # and k256.
 sha2 = "0.11"
+# `decdn-seal`: sealed blobs are chunked ChaCha20-Poly1305 under per-epoch keys
+# that HKDF-SHA256 derives from a master key and a per-object content id.
+# `zeroize` wipes the cipher's copy of the key on drop; it is off by default.
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+hkdf = "0.13"
+getrandom = "0.4"
+# `decdn-seal`'s `grant` feature wraps an epoch key to a participant with HPKE
+# (RFC 9180) base mode, the X-Wing hybrid KEM (X25519 + ML-KEM-768),
+# HKDF-SHA256 and ChaCha20-Poly1305, and signs each grant with both Ed25519 and
+# ML-DSA-44 (FIPS 204). Pure Rust on the RustCrypto crates.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
 
 # Self-update plumbing (#2537): compare the running version with the release
 # tag, unpack the release archive, and swap the running executable in place

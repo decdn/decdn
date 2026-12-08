@@ -293,6 +293,187 @@ fn a_file_at_the_bundles_directory_is_refused() {
     super::refuse_file_at_bundle_dir(&bundle, &tmp.path().join("absent")).unwrap();
 }
 
+/// `--unseal` repeats, and each value is an epoch key or the master key.
+#[test]
+fn unseal_flag_is_repeatable_and_parses_both_key_kinds() {
+    let master = decdn_seal::MasterKey::generate().unwrap();
+    let epoch = master
+        .epoch_key(&decdn_seal::ContentId([7; 16]), 2)
+        .to_string();
+    let uri = format!("decdn:{HEX}");
+    let args = get_args(&[
+        &uri,
+        "-o",
+        "-",
+        "--unseal",
+        &epoch,
+        "--unseal",
+        &master.to_string(),
+    ]);
+    assert_eq!(args.unseal.len(), 2);
+    let set = super::key_set(&args).unwrap().unwrap();
+    let shown = format!("{set:?}");
+    assert!(shown.contains("epoch: 2"), "{shown}");
+    assert!(shown.contains("master: true"), "{shown}");
+
+    assert!(super::key_set(&get_args(&[&uri])).unwrap().is_none());
+
+    let two_masters = get_args(&[
+        &uri,
+        "--unseal",
+        &master.to_string(),
+        "--unseal",
+        &master.to_string(),
+    ]);
+    let err = format!("{:#}", super::key_set(&two_masters).unwrap_err());
+    assert!(err.contains("one master key"), "{err}");
+}
+
+/// `--unseal` takes a blob URI, and an entry URI only to stdout; a whole
+/// bundle or an entry into a directory is refused, naming both targets.
+#[test]
+fn unseal_rejected_on_bundle_uri() {
+    let key = decdn_seal::MasterKey::generate().unwrap().to_string();
+    for argv in [
+        vec![format!("decdn:{HEX}/"), "-o".into(), "dir".into()],
+        vec![format!("decdn:{HEX}/a.bin"), "-o".into(), "dir".into()],
+    ] {
+        let mut argv = argv;
+        argv.extend(["--unseal".to_owned(), key.clone()]);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let err = err_of(&argv);
+        assert!(err.contains("--unseal"), "{err}");
+        assert!(err.contains("`decdn:<hash>`"), "{err}");
+        assert!(err.contains("`-o -`"), "{err}");
+    }
+    let blob = format!("decdn:{HEX}");
+    let entry = format!("decdn:{HEX}/a.bin");
+    parse_and_check(&get_args(&[&blob, "-o", "x", "--unseal", &key])).unwrap();
+    parse_and_check(&get_args(&[&entry, "-o", "-", "--unseal", &key])).unwrap();
+}
+
+/// An unsealed run to a file resumes its download, so a stop names the
+/// directory to run it again from; to stdout it keeps nothing to resume.
+#[test]
+fn an_unsealed_run_to_a_file_names_its_resume_dir() {
+    let uri = format!("decdn:{HEX}");
+    let file = get_args(&[&uri, "-o", "out.bin", "--unseal", "env:K"]);
+    assert_eq!(
+        super::resume_dir(&file),
+        Some(std::env::current_dir().unwrap())
+    );
+    let stdout = get_args(&[&uri, "-o", "-", "--unseal", "env:K"]);
+    assert_eq!(super::resume_dir(&stdout), None);
+}
+
+/// `--unseal` and `--dry-run` do not go together: a dry run writes no
+/// plaintext, so clap refuses the pair and names both flags.
+#[test]
+fn unseal_rejected_with_dry_run() {
+    let key = decdn_seal::MasterKey::generate().unwrap().to_string();
+    let uri = format!("decdn:{HEX}");
+    let parsed = Cli::try_parse_from(["decdn", "get", &uri, "--dry-run", "--unseal", &key]);
+    let err = parsed.unwrap_err().to_string();
+    assert!(err.contains("--unseal"), "{err}");
+    assert!(err.contains("--dry-run"), "{err}");
+}
+
+/// A malformed key ends the run before any config, key or network step, and
+/// writes nothing.
+#[tokio::test]
+async fn malformed_key_fails_before_any_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out.bin");
+    let uri = format!("decdn:{HEX}");
+    let out_arg = out.to_str().unwrap();
+    let missing_config = tmp.path().join("no-such-config.toml");
+    for key in [
+        "sealm1_not-a-key",
+        "seale1_x_abc",
+        "env:DECDN_TEST_UNSET_UNSEAL_KEY",
+        "$DECDN_TEST_UNSET_UNSEAL_KEY",
+    ] {
+        let args = get_args(&[&uri, "-o", out_arg, "--unseal", key]);
+        let err = super::get(&args, Some(&missing_config)).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--unseal"), "{key}: {msg}");
+        assert!(!msg.contains("no-such-config"), "{key}: {msg}");
+        // A mistyped key is still a secret.
+        for secret in ["not-a-key", "x_abc"] {
+            assert!(!msg.contains(secret), "{key}: {msg}");
+        }
+    }
+    assert!(!out.exists());
+}
+
+/// Keys that cannot open epoch 0, where every sealed blob starts, end the
+/// run before any fetch, with an error that names epoch 0.
+#[tokio::test]
+async fn keys_without_epoch_zero_fail_before_any_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out.bin");
+    let missing_config = tmp.path().join("no-such-config.toml");
+    let master = decdn_seal::MasterKey::generate().unwrap();
+    let id = decdn_seal::ContentId([7; 16]);
+    let (one, two) = (
+        master.epoch_key(&id, 1).to_string(),
+        master.epoch_key(&id, 2).to_string(),
+    );
+    let uri = format!("decdn:{HEX}");
+    let out_arg = out.to_str().unwrap();
+    let args = get_args(&[&uri, "-o", out_arg, "--unseal", &one, "--unseal", &two]);
+    let err = super::get(&args, Some(&missing_config)).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("epoch 0"), "{msg}");
+    assert!(!msg.contains("no-such-config"), "{msg}");
+    assert!(!out.exists());
+
+    let zero = master.epoch_key(&id, 0).to_string();
+    let with_zero = get_args(&[&uri, "--unseal", &zero, "--unseal", &two]);
+    assert!(super::key_set(&with_zero).unwrap().is_some());
+    let with_master = get_args(&[&uri, "--unseal", &master.to_string()]);
+    assert!(super::key_set(&with_master).unwrap().is_some());
+}
+
+/// An `--unseal` run into an existing directory ends before any fetch; the
+/// error names the directory and asks for a file path.
+#[tokio::test]
+async fn unseal_into_a_directory_fails_before_any_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_config = tmp.path().join("no-such-config.toml");
+    let key = decdn_seal::MasterKey::generate().unwrap().to_string();
+    let uri = format!("decdn:{HEX}");
+    let dir = tmp.path().to_str().unwrap();
+    let args = get_args(&[&uri, "-o", dir, "--unseal", &key]);
+    let err = super::get(&args, Some(&missing_config)).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("is a directory"), "{msg}");
+    assert!(msg.contains(dir), "{msg}");
+    assert!(!msg.contains("no-such-config"), "{msg}");
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    // Without `--unseal`, and to stdout, the check passes.
+    super::check_unseal_dest(&get_args(&[&uri, "-o", dir]), tmp.path()).unwrap();
+    let stdout = get_args(&[&uri, "-o", "-", "--unseal", &key]);
+    super::check_unseal_dest(&stdout, std::path::Path::new("-")).unwrap();
+}
+
+/// An `--unseal` run to a device ends before any fetch: the plaintext would
+/// take the device's place.
+#[cfg(unix)]
+#[tokio::test]
+async fn unseal_to_a_device_fails_before_any_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_config = tmp.path().join("no-such-config.toml");
+    let key = decdn_seal::MasterKey::generate().unwrap().to_string();
+    let uri = format!("decdn:{HEX}");
+    let args = get_args(&[&uri, "-o", "/dev/null", "--unseal", &key]);
+    let err = super::get(&args, Some(&missing_config)).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("is not a regular file"), "{msg}");
+    assert!(!msg.contains("no-such-config"), "{msg}");
+}
+
 /// A dangling symlink at the bundle's directory blocks it too: the pull could
 /// not create the directory there either.
 #[cfg(unix)]

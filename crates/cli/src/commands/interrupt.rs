@@ -272,6 +272,34 @@ pub const INTERRUPTED_EXIT: u8 = 130;
 /// `EX_TEMPFAIL`, since a rerun resumes it.
 pub const GAVE_UP_EXIT: u8 = 75;
 
+/// Resolve on the first Ctrl-C, or SIGTERM on unix. From its first poll on, the
+/// signal no longer ends the process by itself, so the caller must return soon
+/// after. SIGHUP keeps its default action, so `nohup` still works.
+pub(crate) async fn stop_signal() {
+    let interrupt = async {
+        // With no handler installed, the signal keeps its default action.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                term.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+}
+
 /// A handle that resolves on the first Ctrl-C. Dropping it hands Ctrl-C back
 /// to an immediate exit. The immediate exit first names every `openPool` and
 /// `topUp` in the command's [`UnconfirmedEscrows`], pending or untracked: it
