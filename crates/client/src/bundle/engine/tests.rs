@@ -1000,6 +1000,82 @@ async fn a_pull_after_a_carried_replacement_starts_on_the_new_pool() {
     );
 }
 
+/// Run `fetch` under [`halt_on_cancel`] on `stop`, cancelled after 5 s. Returns
+/// how it ended, and how long after the cancel.
+async fn cancelled_after_5s(
+    stop: &StopPolicy,
+    fetch: impl Future<Output = anyhow::Result<()>>,
+) -> (Option<anyhow::Result<()>>, std::time::Duration) {
+    let cancel = CancellationToken::new();
+    let fired = async {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        cancel.cancel();
+        tokio::time::Instant::now()
+    };
+    let (ended, fired) = tokio::join!(halt_on_cancel(&cancel, stop, fetch), fired);
+    (ended, fired.elapsed())
+}
+
+/// A cancelled blob fetch is halted and awaited, not dropped: it closes its
+/// store before the caller can resume from it.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_blob_fetch_closes_its_store() {
+    let stop = StopPolicy::new(true, None, Arc::default());
+    let closed = std::cell::Cell::new(false);
+    let fetch = async {
+        let halted = stop.halted().await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        closed.set(true);
+        Err(anyhow::Error::new(halted))
+    };
+    let (ended, _) = cancelled_after_5s(&stop, fetch).await;
+    assert!(ended.is_none(), "a cancelled fetch is interrupted");
+    assert!(closed.get(), "the fetch ran to its end");
+}
+
+/// A blob that lands while its cancel waits for it has landed.
+#[tokio::test(start_paused = true)]
+async fn a_blob_that_lands_after_its_cancel_is_complete() {
+    let stop = StopPolicy::new(true, None, Arc::default());
+    let fetch = async {
+        stop.halted().await;
+        Ok(())
+    };
+    let (ended, _) = cancelled_after_5s(&stop, fetch).await;
+    assert_matches!(ended, Some(Ok(())));
+}
+
+/// A fetch that does not end on its halt is dropped once the drain bound is
+/// over, so a cancel always ends.
+#[tokio::test(start_paused = true)]
+async fn a_blob_fetch_that_ignores_its_halt_is_dropped() {
+    let stop = StopPolicy::new(true, None, Arc::default());
+    let (ended, took) = cancelled_after_5s(&stop, std::future::pending()).await;
+    assert!(ended.is_none(), "a cancelled fetch is interrupted");
+    assert!(took >= GROUP_DRAIN && took < GROUP_DRAIN * 2, "{took:?}");
+}
+
+/// A fetch nothing cancels ends with its own result, and halts nothing.
+#[tokio::test(start_paused = true)]
+async fn a_blob_fetch_ends_with_its_own_error() {
+    let stop = StopPolicy::new(true, None, Arc::default());
+    let ended = halt_on_cancel(&CancellationToken::new(), &stop, async { Err(give_up()) }).await;
+    let err = ended.and_then(Result::err).expect("the fetch failed");
+    assert!(err.downcast_ref::<crate::GaveUp>().is_some(), "{err:#}");
+    assert!(!stop.is_halted());
+}
+
+/// A blob fetch runs again against a pool a recovery step opened, once on
+/// each payment pool: a second replacement ends that pool's attempts.
+#[test]
+fn a_blob_fetch_runs_once_more_against_a_replaced_pool() {
+    let (first, second) = (replacement(0x01, 0x02), replacement(0x02, 0x03));
+    let replaced = anyhow::Error::new(first).context("the fetch stopped");
+    assert_eq!(blob_rerun(&replaced, None), Some(first));
+    assert_eq!(blob_rerun(&anyhow::Error::new(second), Some(first)), None);
+    assert_eq!(blob_rerun(&give_up(), None), None);
+}
+
 /// #2517: a group the pull never settled counts each of its entries as not
 /// run, so the counts add up to the entry count.
 #[test]
