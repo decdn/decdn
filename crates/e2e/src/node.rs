@@ -191,29 +191,27 @@ impl NodeFixture {
     }
 
     /// Rewrite `payment.rate_per_mb` in the daemon's config and restart the daemon
-    /// so the new rate takes effect, returning the newly-configured rate.
+    /// so the new rate takes effect.
     ///
     /// `payment.rate_per_mb` is restart-required — the client handler reads it
     /// as a value fixed at startup — so repricing a running node means
     /// rewriting the config and bouncing the process ([`Self::restart`]).
     ///
-    /// The returned value is the configured rate this call wrote. The rate the node
-    /// signs is clamped into the on-chain `[floor, ceiling]` band per response
-    /// (`handlers::client::wire::clamped_rate`), so a caller that needs a raised
-    /// rate asserts on the `rate_per_mb` inside the captured `StreamResponse` —
-    /// the signed bytes that become evidence.
-    pub async fn set_rate_per_mb(&self, rate: u64) -> anyhow::Result<u64> {
+    /// The node signs a rate clamped into the on-chain `[floor, ceiling]` band per
+    /// response (`handlers::client::wire::clamped_rate`), so a caller that needs a
+    /// raised rate asserts on the `rate_per_mb` inside the captured
+    /// `StreamResponse` — the signed bytes that become evidence.
+    pub async fn set_rate_per_mb(&self, rate: u64) -> anyhow::Result<()> {
         let config = std::fs::read_to_string(&self.config_path).context("read node config")?;
         let rewritten = rewrite_int(&config, "payment", "rate_per_mb", rate)?;
         std::fs::write(&self.config_path, rewritten).context("write node config")?;
 
         self.restart().await.context("restart after reprice")?;
-        Ok(rate)
+        Ok(())
     }
 
     /// Rewrite `blockchain.buyer_working_deposit_micro_usdc` in the daemon's
-    /// config and restart the daemon so the new deposit takes effect, returning
-    /// the newly-configured value.
+    /// config and restart the daemon so the new deposit takes effect.
     ///
     /// This is the amount the node's node-to-node cache-miss buyer leg escrows
     /// when it opens its upstream pool, and the target every funding recovery
@@ -229,7 +227,7 @@ impl NodeFixture {
     /// ([`Self::restart`]). Must be `> 0` — the resolver rejects `0` at load
     /// (`openPool` reverts `ZeroAmount`), so a caller passing `0` would fail the
     /// restart's health wait rather than silently disabling the leg.
-    pub async fn set_buyer_working_deposit(&self, micro_usdc: u64) -> anyhow::Result<u64> {
+    pub async fn set_buyer_working_deposit(&self, micro_usdc: u64) -> anyhow::Result<()> {
         let config = std::fs::read_to_string(&self.config_path).context("read node config")?;
         let rewritten = rewrite_int(
             &config,
@@ -242,7 +240,7 @@ impl NodeFixture {
         self.restart()
             .await
             .context("restart after buyer-deposit rewrite")?;
-        Ok(micro_usdc)
+        Ok(())
     }
 
     /// Rewrite the `[blockchain]` refundable-floor knob
