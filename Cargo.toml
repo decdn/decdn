@@ -341,7 +341,7 @@ alloy-json-rpc = "2"
 # the default workspace run. The `public-api` minor (0.52 → rustdoc-types 0.59,
 # format 59) must parse the rustdoc-JSON our stable toolchain emits (format 61).
 # It does not check `format_version`; the passing snapshot is the only check.
-public-api = "0.52"
+public-api = "0.53"
 rustdoc-json = "0.9"
 insta = "1"
 # Operation-level S3 mocks for the S3 origin tests (#437). The `mock!`
