@@ -1,0 +1,154 @@
+name: Toolchain bump
+
+# Opens a PR for each new stable Rust release, with every pin site moved by
+# `check_toolchain_pin.py --set` (which moves every pin site at once) and checked by
+# the same script before the commit. Dependabot cannot do this: it does not
+# read the `toolchain:` input of a dtolnay/rust-toolchain step.
+#
+# The source of truth is the stable channel manifest that rustup itself reads,
+# https://static.rust-lang.org/dist/channel-rust-stable.toml.
+#
+# A PR that the default GITHUB_TOKEN opens starts no `pull_request` workflow,
+# so the bump would sit with no CI. The push and the PR use the
+# TOOLCHAIN_BUMP_TOKEN repository secret instead: a fine-grained token with
+# Contents, Pull requests and Workflows write on this repository. A bump edits
+# files under .github/workflows/, and GitHub rejects such a push from a token
+# without Workflows write. The job fails, and
+# names the secret, when it is absent.
+
+on:
+  schedule:
+    # Weekly, Mondays at 07:00 UTC. A stable release lands on a Thursday.
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toolchain-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Open the Rust toolchain bump PR
+    # A fork has no secret and no reason to open PRs against itself.
+    if: github.repository == 'decdn/decdn'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require TOOLCHAIN_BUMP_TOKEN
+        env:
+          TOKEN: ${{ secrets.TOOLCHAIN_BUMP_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The TOOLCHAIN_BUMP_TOKEN repository secret is not set. A PR opened with the default GITHUB_TOKEN starts no CI, so this workflow needs a fine-grained token with Contents, Pull requests and Workflows write on ${GITHUB_REPOSITORY} (a bump edits files under .github/workflows/). Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The bump always starts from main, whatever ref a manual run names.
+          ref: main
+          persist-credentials: false
+
+      - name: Compare the pin with the latest stable release
+        id: compare
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            https://static.rust-lang.org/dist/channel-rust-stable.toml \
+            -o "$RUNNER_TEMP/channel-rust-stable.toml"
+          python3 -I - "$RUNNER_TEMP/channel-rust-stable.toml" rust-toolchain.toml <<'PY' >> "$GITHUB_OUTPUT"
+          import re, sys, tomllib
+
+          def semver(text):
+              m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:\s|$)", text)
+              if not m:
+                  sys.exit(f"error: {text!r} does not start with an X.Y.Z version")
+              return tuple(int(p) for p in m.groups())
+
+          with open(sys.argv[1], "rb") as f:
+              stable = semver(tomllib.load(f)["pkg"]["rust"]["version"])
+          with open(sys.argv[2], "rb") as f:
+              current = semver(tomllib.load(f)["toolchain"]["channel"])
+          fmt = lambda v: ".".join(map(str, v))
+          print(f"current={fmt(current)}")
+          print(f"stable={fmt(stable)}")
+          print(f"newer={'true' if stable > current else 'false'}")
+          PY
+          cat "$GITHUB_OUTPUT"
+
+      - name: Close a bump PR that main has overtaken
+        # With no newer stable release, an open bump PR targets at most the
+        # stable version, and main already pins that or later (a hand bump).
+        if: steps.compare.outputs.newer == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.TOOLCHAIN_BUMP_TOKEN }}
+          CURRENT: ${{ steps.compare.outputs.current }}
+        run: |
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head chore/toolchain-bump \
+            --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          if [ -n "$open" ]; then
+            gh pr close "$open" --repo "$GITHUB_REPOSITORY" \
+              --comment "main already pins Rust ${CURRENT}, at or past this PR's target."
+          fi
+
+      - name: Move every pin site
+        if: steps.compare.outputs.newer == 'true'
+        env:
+          STABLE: ${{ steps.compare.outputs.stable }}
+        run: python3 .github/scripts/check_toolchain_pin.py --set "$STABLE"
+
+      - name: Push the branch and open the PR
+        if: steps.compare.outputs.newer == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TOOLCHAIN_BUMP_TOKEN }}
+          CURRENT: ${{ steps.compare.outputs.current }}
+          STABLE: ${{ steps.compare.outputs.stable }}
+        run: |
+          # One fixed branch holds at most one bump PR. An open PR that already
+          # targets this version is left as it is, so commits a maintainer adds
+          # to it (lint fixes for the new release) stay. An open PR for an older
+          # version is rebuilt from main and retitled.
+          branch="chore/toolchain-bump"
+          title="chore(toolchain): bump rust from ${CURRENT} to ${STABLE}"
+          body="Moves every Rust toolchain pin site from ${CURRENT} to ${STABLE}, the version in the stable channel manifest (https://static.rust-lang.org/dist/channel-rust-stable.toml). \`.github/scripts/check_toolchain_pin.py --set ${STABLE}\` wrote the change and its check passed. Release notes: https://github.com/rust-lang/rust/releases/tag/${STABLE}
+
+          Opened by \`.github/workflows/toolchain-bump.yml\`. Close this PR unmerged to decline ${STABLE}; the workflow then waits for the next stable release. Keep the title as it is: the workflow reads the target version from it."
+          # A closed, unmerged bump PR to this version counts as a decline, so
+          # it stays closed. The match is on the target version only, so a
+          # later hand bump of main does not bring it back. Each
+          # `gh` call runs as a plain assignment, so a failed call fails the
+          # step. STABLE is X.Y.Z (the compare step checks it), so it is safe
+          # inside the jq filter. `--head` matches a fork's branch of the same
+          # name too, so both queries drop cross-repository PRs.
+          closed=$(gh pr list --repo "$GITHUB_REPOSITORY" --state closed --head "$branch" \
+            --limit 100 --json title,mergedAt,isCrossRepository \
+            --jq "[.[] | select((.isCrossRepository | not) and .mergedAt == null and (.title | endswith(\" to ${STABLE}\")))] | length")
+          if [ "$closed" != "0" ]; then
+            echo "a bump PR to ${STABLE} was closed unmerged; not reopening it"
+            exit 0
+          fi
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head "$branch" \
+            --json number,title,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0] // empty | "\(.number) \(.title)"')
+          open_number=""
+          if [ -n "$open" ]; then
+            open_number=${open%% *}
+            if [[ "$open" == *" to ${STABLE}" ]]; then
+              echo "the open bump PR #${open_number} already targets ${STABLE}; its branch is left as it is"
+              exit 0
+            fi
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898828+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "$title"
+          # The token goes in the push URL, never in .git/config.
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          if [ -n "$open_number" ]; then
+            gh pr edit "$open_number" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body "$body"
+          fi

@@ -3,7 +3,7 @@
 # identical to resolver 2's; the only difference is that
 # `resolver.incompatible-rust-versions` defaults to `fallback` instead of
 # `allow`, so cargo prefers dependency versions whose declared `rust-version`
-# is <= ours. Paired with `rust-version = "1.99.1"` below, that stops a future
+# is <= ours. Paired with the `rust-version` below, that stops a future
 # `cargo update` from silently pulling a dependency that raised its MSRV past
 # the pinned toolchain. `cargo update --dry-run --verbose` names any version it holds back.
 resolver = "3"

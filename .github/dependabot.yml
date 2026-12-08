@@ -72,8 +72,9 @@ updates:
           - "github/codeql-action*"
     # Every dtolnay/rust-toolchain step is pinned by commit SHA and names the
     # Rust version in its `toolchain:` input, which Dependabot does not read, so
-    # this ecosystem never moves the toolchain. A Rust bump is a hand edit, and
-    # .github/scripts/check-toolchain-pin.sh holds it red until
+    # this ecosystem never moves the toolchain. The `toolchain-bump` workflow
+    # moves the Rust version (`check_toolchain_pin.py --set`), and
+    # .github/scripts/check-toolchain-pin.sh holds a bump red until
     # rust-toolchain.toml, Cargo.toml's rust-version and every `toolchain:`
     # input move together. This ecosystem can still move the dtolnay SHA to a
     # newer `master` commit; the `toolchain:` input, not the ref, sets the

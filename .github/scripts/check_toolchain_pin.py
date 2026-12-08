@@ -13,9 +13,8 @@ and none derivable from another:
 
 Without this check nothing compares them. The workflows pin
 `dtolnay/rust-toolchain` by commit SHA and name the version in its
-`toolchain:` input, which Dependabot does not read, so a toolchain bump is a
-hand edit of every site, and this check turns that PR red until all of them
-move in the same change.
+`toolchain:` input, which Dependabot does not read. `--set` moves every site,
+and this check turns a PR red until all of them agree.
 
 All sites must carry the identical `X.Y.Z` string. A two-part `rust-version`
 ("X.Y") satisfies cargo but is not the string the other sites carry, and
@@ -32,11 +31,18 @@ is refused rather than skipped. Out of scope: a `RUSTUP_TOOLCHAIN` env var,
 which no workflow here sets. The release images copy prebuilt binaries, so
 the Dockerfile names no `rust:` tag.
 
-Run: .github/scripts/check-toolchain-pin.sh
+`--set X.Y.Z` moves every site the reader enumerates, plus the exact prose
+mentions of the old version in PROSE_FILES, and then runs the same check, so
+a site the writer misses fails the run. The check does not read the prose
+files.
+`.github/workflows/toolchain-bump.yml` runs it for each new stable release.
+
+Run: .github/scripts/check-toolchain-pin.sh [--set X.Y.Z]
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
@@ -63,25 +69,41 @@ def indent_of(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
-def action_sites(path: Path, label: str) -> list[tuple[str, str]]:
-    """Every `dtolnay/rust-toolchain` step in one file, as (label:line, version).
+def live_lines(text: str) -> list[str]:
+    """The lines of a workflow file with YAML comments stripped.
 
-    The version is the `with: toolchain:` input when the step has one — that
-    is what the action installs — and the `@ref` otherwise.
+    The reader and the writer both index steps by these lines, so they see the
+    same steps. The indices match `text.splitlines(keepends=True)`.
     """
-    lines = [COMMENT.sub("", raw) for raw in path.read_text().splitlines()]
-    sites: list[tuple[str, str]] = []
+    return [COMMENT.sub("", line) for line in text.splitlines()]
+
+
+def write_if_changed(path: Path, before: str, after: str) -> None:
+    if after != before:
+        path.write_text(after)
+
+
+def action_steps(lines: list[str]) -> list[tuple[int, int | None, str]]:
+    """Every `dtolnay/rust-toolchain` step in comment-stripped lines.
+
+    Each is (uses line, toolchain-input line or None, version), 0-based. The
+    version is the `with: toolchain:` input when the step has one — that is
+    what the action installs — and the `@ref` otherwise.
+    """
+    steps: list[tuple[int, int | None, str]] = []
     for i, line in enumerate(lines):
         m = ACTION_REF.search(line)
         if not m:
             continue
         version = m.group(1)
+        input_line: int | None = None
         # `uses:` sits at the step's key indent (`- uses:` puts it two past the
         # dash). Sibling keys share that indent; the next step's dash or an
         # outer key sits at less. A `with:` sibling's inputs sit deeper.
         key_indent = line.index("uses:")
         in_with = False
-        for follow in lines[i + 1 :]:
+        for j in range(i + 1, len(lines)):
+            follow = lines[j]
             if not follow.strip():
                 continue
             ind = indent_of(follow)
@@ -94,9 +116,32 @@ def action_sites(path: Path, label: str) -> list[tuple[str, str]]:
                 t = TOOLCHAIN_INPUT.match(follow)
                 if t:
                     version = t.group(1).strip()
+                    input_line = j
                     break
-        sites.append((f"{label}:{i + 1}", version))
-    return sites
+        steps.append((i, input_line, version))
+    return steps
+
+
+def action_sites(path: Path, label: str) -> list[tuple[str, str]]:
+    """Every `dtolnay/rust-toolchain` step in one file, as (label:line, version)."""
+    return [
+        (f"{label}:{i + 1}", version)
+        for i, _, version in action_steps(live_lines(path.read_text()))
+    ]
+
+
+def site_files(repo_root: Path) -> list[Path]:
+    """Every file that can hold a `dtolnay/rust-toolchain` step."""
+    # Both spellings: GitHub Actions reads `.yml` and `.yaml` alike, so a file
+    # added under the other extension must not escape the scan. Composite
+    # actions under .github/actions/ run steps too.
+    github = repo_root / ".github"
+    return sorted(
+        list((github / "workflows").glob("*.yml"))
+        + list((github / "workflows").glob("*.yaml"))
+        + list(github.glob("actions/*/action.yml"))
+        + list(github.glob("actions/*/action.yaml"))
+    )
 
 
 def collect_sites(repo_root: Path) -> tuple[list[tuple[str, str]], list[str]]:
@@ -118,16 +163,7 @@ def collect_sites(repo_root: Path) -> tuple[list[tuple[str, str]], list[str]]:
     else:
         sites.append(("Cargo.toml", str(rust_version)))
 
-    # Both spellings: GitHub Actions reads `.yml` and `.yaml` alike, so a file
-    # added under the other extension must not escape the scan. Composite
-    # actions under .github/actions/ run steps too.
-    github = repo_root / ".github"
-    files = sorted(
-        list((github / "workflows").glob("*.yml"))
-        + list((github / "workflows").glob("*.yaml"))
-        + list(github.glob("actions/*/action.yml"))
-        + list(github.glob("actions/*/action.yaml"))
-    )
+    files = site_files(repo_root)
     refs = 0
     for path in files:
         found = action_sites(path, str(path.relative_to(repo_root)))
@@ -176,7 +212,94 @@ def check(repo_root: Path) -> list[str]:
     return errors
 
 
-def main() -> int:
+# Docs that name the pinned version in prose. `--set` rewrites each exact
+# mention of the old version in them.
+PROSE_FILES = ("CONTRIBUTING.md", "CLAUDE.md")
+TOML_HEADER = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+
+
+def set_toml_key(path: Path, section: str, key: str, new: str) -> None:
+    """Rewrite the quoted value of `key` under `[section]`, if it is there.
+
+    A key this line reader cannot find (missing, an inline table, a dotted key)
+    is left as it is: the check that follows names it.
+    """
+    value = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)([\"'])[^\"']*\2")
+    lines = path.read_text().splitlines(keepends=True)
+    current = None
+    for n, line in enumerate(lines):
+        header = TOML_HEADER.match(line)
+        if header:
+            current = header.group(1).strip()
+        elif current == section and value.match(line):
+            lines[n] = value.sub(lambda m: f"{m.group(1)}{m.group(2)}{new}{m.group(2)}", line)
+            path.write_text("".join(lines))
+            return
+
+
+def set_pin(repo_root: Path, new: str) -> tuple[list[str], list[str]]:
+    """Write `new` to every site `collect_sites` reads, and to PROSE_FILES.
+
+    Returns (errors, warnings); on an error nothing is written. The writer
+    walks the same workflow files and steps as the reader. A step's
+    `with: toolchain:` input is rewritten when it has one, and its `@ref`
+    otherwise. In a step, a value that is not `X.Y.Z` is left as it is, and
+    the check that runs next names it: an expression, which this writer cannot
+    resolve; a ref that names the action's code (a SHA or a branch); a
+    floating input such as `stable`. In the TOML files `set_toml_key` replaces
+    whatever quoted value it finds, `stable` included; a key it cannot find is
+    left for the check to name. In PROSE_FILES each exact
+    occurrence of the old channel becomes `new`; when the old channel is not
+    `X.Y.Z` there is nothing exact to find, and a warning says so.
+    """
+    if not SEMVER.fullmatch(new):
+        return [f"--set {new!r} is not an exact X.Y.Z version"], []
+
+    toolchain_file = repo_root / "rust-toolchain.toml"
+    old = tomllib.loads(toolchain_file.read_text()).get("toolchain", {}).get("channel")
+    set_toml_key(toolchain_file, "toolchain", "channel", new)
+    set_toml_key(repo_root / "Cargo.toml", "workspace.package", "rust-version", new)
+
+    for path in site_files(repo_root):
+        original = path.read_text()
+        raw = original.splitlines(keepends=True)
+        for uses_line, input_line, version in action_steps(live_lines(original)):
+            if not SEMVER.fullmatch(version):
+                continue
+            if input_line is not None:
+                target, pattern = input_line, r"(\btoolchain:\s*['\"]?)" + re.escape(version)
+            else:
+                target, pattern = uses_line, r"(dtolnay/rust-toolchain@)" + re.escape(version)
+            raw[target] = re.sub(pattern, lambda m: m.group(1) + new, raw[target], count=1)
+        write_if_changed(path, original, "".join(raw))
+
+    if not (isinstance(old, str) and SEMVER.fullmatch(old)):
+        return [], [
+            f"rust-toolchain.toml channel {old!r} is not X.Y.Z, so no prose mention of it "
+            f"was updated in {', '.join(PROSE_FILES)}"
+        ]
+    # Bounded so that `1.99.1` does not match inside `1.99.10` or `21.99.1`.
+    exact = re.compile(rf"(?<![\w.]){re.escape(old)}(?!\w|\.\d)")
+    for name in PROSE_FILES:
+        path = repo_root / name
+        if not path.exists():
+            continue
+        text = path.read_text()
+        write_if_changed(path, text, exact.sub(new, text))
+    return [], []
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check that every Rust toolchain pin site agrees; with --set, move them first."
+    )
+    parser.add_argument(
+        "--set",
+        metavar="X.Y.Z",
+        dest="new_version",
+        help="write X.Y.Z to every pin site (and PROSE_FILES), then run the check",
+    )
+    args = parser.parse_args(argv)
     repo_root = Path(
         subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -185,6 +308,14 @@ def main() -> int:
             text=True,
         ).stdout.strip()
     )
+    if args.new_version is not None:
+        errors, warnings = set_pin(repo_root, args.new_version)
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        if errors:
+            for e in errors:
+                print(f"error: {e}", file=sys.stderr)
+            return 1
     errors = check(repo_root)
     if errors:
         print("error: the Rust toolchain pin is inconsistent:\n", file=sys.stderr)

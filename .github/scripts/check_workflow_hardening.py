@@ -93,6 +93,7 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     },
     ".github/workflows/sdk-contract.yml": {},
     ".github/workflows/security.yml": {},
+    ".github/workflows/toolchain-bump.yml": {},
 }
 INSTALL_ACTION = "taiki-e/install-action"
 PINNED_TOOL = re.compile(r"^[A-Za-z0-9_.-]+@\d+\.\d+\.\d+$")
