@@ -20,12 +20,14 @@ import { MintableUSDC } from "./mocks/MintableUSDC.sol";
 /// @dev    After every action the handler compares each tracked
 ///         authorization, lane and pool status with the value it saw last,
 ///         and sets a ghost flag when one moved backward. Each redemption
-///         also checks what its own claims may and may not change, and each
-///         payout checks who received what. The handler keeps its own copy of
-///         each issuer's window and of the pause, so no prediction reads the
-///         answer it checks. A call the handler expects to succeed is made
-///         bare, so a revert fails the campaign; a call it expects to fail
-///         names the error.
+///         predicts every voucher's exact payment and checks what its own
+///         claims may and may not change, and each payout checks who received
+///         what. The handler keeps its own copy of each issuer's window and of
+///         the pause, so the key and pause predictions never read the answer
+///         they check; the status and deadline predictions read the pool
+///         record before the call. A call the handler expects to succeed is
+///         made bare, so a revert fails the campaign; a call it expects to
+///         fail names the error.
 contract PaymentPoolHandler is Test {
     bytes32 internal constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
@@ -37,16 +39,14 @@ contract PaymentPoolHandler is Test {
     /// @dev Most pools the handler opens, so the per-action monotonicity scan
     ///      stays cheap.
     uint256 internal constant MAX_POOLS = 12;
-    /// @dev The pool's `disputeWindow`, `operatorBps` and pauser, as the test
-    ///      deploys it.
-    uint64 internal constant DISPUTE_WINDOW = 48 hours;
-    uint256 internal constant OPERATOR_BPS = 6000;
-    address internal constant PAUSER = address(0xDEAD);
     /// @dev Where `MockTokenMessengerV2.lastMessage` holds the hook data: the
     ///      148-byte header, then the burn body's 228-byte fixed part.
     uint256 internal constant HOOK_OFFSET = 148 + 228;
 
     PaymentPool internal pool;
+    /// @dev `pool.pauser()`, read once: a view call between `expectRevert`
+    ///      and the call it targets would take the expectation.
+    address internal immutable _pauser;
     MintableUSDC internal usdc;
     MockTokenMessengerV2 internal messenger;
 
@@ -59,14 +59,23 @@ contract PaymentPoolHandler is Test {
 
     /// Each issuer's `validUntil`, as `setIssuer` and `revokeIssuer` set it.
     mapping(bytes32 poolId => mapping(address issuer => uint64)) internal _issuerUntil;
-    /// Whether the last successful pause call was `pause`.
+    /// Whether the last `pause` or `unpause` call that succeeded was `pause`.
+    /// The pause holds only while this is set and the sunset has not passed.
     bool internal _paused;
 
     /// Set when a lane's bytes advance differs from its paid share, exceeds
     /// the bytes its voucher claims, or happens with no payment.
     bool public ghostLaneBytesMismatch;
-    /// Set when a lane is paid more than its voucher asks.
+    /// Set when a lane is paid more than its voucher claims. The exact
+    /// prediction in `ghostPayMismatch` implies this bound; this flag names
+    /// the over-claim case on its own.
     bool public ghostOverpaid;
+    /// Set when a voucher's payment differs from the handler's prediction:
+    /// `min(claimed − watermark, cap − spent, unspent deposit)` in group order,
+    /// or 0 for a voucher the pool must not pay.
+    bool public ghostPayMismatch;
+    /// Set when `redeemMany` reverted while the pause held.
+    bool public ghostPausedRedeemReverted;
     /// Set when a voucher signed by the wrong key moved its lane.
     bool public ghostWrongKeyPaid;
     /// Set when a voucher whose chain does not walk to its signed root moved
@@ -94,6 +103,7 @@ contract PaymentPoolHandler is Test {
     uint256 public pausedRedeems;
     uint256 public sweeps;
     uint256 public reclaims;
+    uint256 public expiredPauseCalls;
 
     mapping(bytes32 poolId => mapping(address signer => PaymentPoolBase.Authorization)) internal _lastAuth;
     mapping(bytes32 poolId => mapping(address signer => mapping(address provider => PaymentPoolBase.Lane))) internal
@@ -121,12 +131,15 @@ contract PaymentPoolHandler is Test {
         bool keyValid;
         uint64 signedCap;
         uint64 signedExpiry;
+        /// The pool's unspent deposit before the call.
+        uint64 poolLeft;
         PaymentPoolBase.Lane laneBefore;
         PaymentPoolBase.Authorization authBefore;
     }
 
     constructor(PaymentPool pool_, MintableUSDC usdc_, MockTokenMessengerV2 messenger_) {
         pool = pool_;
+        _pauser = pool_.pauser();
         usdc = usdc_;
         messenger = messenger_;
         for (uint256 i = 0; i < 3; i++) {
@@ -214,7 +227,7 @@ contract PaymentPoolHandler is Test {
         if (!active) vm.expectRevert(PaymentPoolBase.IssuerNotActive.selector);
         vm.prank(owner);
         pool.revokeIssuer(poolId, issuer);
-        if (active) _issuerUntil[poolId][issuer] = uint64(block.timestamp) + DISPUTE_WINDOW;
+        if (active) _issuerUntil[poolId][issuer] = uint64(block.timestamp) + pool.disputeWindow();
     }
 
     /// @notice One `redeemMany` call from one provider: one pool group, or
@@ -238,12 +251,35 @@ contract PaymentPoolHandler is Test {
             redeemedBefore[g] = pool.getPool(batches[g].poolId).totalRedeemed;
         }
 
+        uint256 returned;
+        bool paused = _isPaused();
         vm.prank(provider);
-        uint256 returned = pool.redeemMany(batches);
+        if (paused) {
+            // `redeemMany` has no pause gate; a revert here is the finding,
+            // so it is recorded rather than left to `fail-on-revert`.
+            try pool.redeemMany(batches) returns (uint256 r) {
+                returned = r;
+            } catch {
+                ghostPausedRedeemReverted = true;
+                return;
+            }
+        } else {
+            returned = pool.redeemMany(batches);
+        }
 
         uint256 paid;
+        bytes32 group;
+        uint256 left;
         for (uint256 i = 0; i < rs.length; i++) {
-            paid += _account(rs[i]);
+            // Each group is one pool; its vouchers draw on one unspent
+            // deposit, in order.
+            if (i == 0 || rs[i].poolId != group) {
+                group = rs[i].poolId;
+                left = rs[i].poolLeft;
+            }
+            uint256 lanePaid = _account(rs[i], left);
+            paid += lanePaid;
+            left = lanePaid > left ? 0 : left - lanePaid;
         }
         for (uint256 g = 0; g < batches.length; g++) {
             bool moved = pool.getPool(batches[g].poolId).totalRedeemed != redeemedBefore[g];
@@ -253,11 +289,12 @@ contract PaymentPoolHandler is Test {
 
         if (returned != 0) paidRedemptions++;
         if (batches.length == 2) multiPoolBatches++;
-        if (_isPaused()) pausedRedeems++;
+        if (paused) pausedRedeems++;
     }
 
-    /// @dev The provider receives `operatorBps` of what its lanes were paid,
-    ///      and `pending` accrues the rest.
+    /// @dev `redeemMany` returns exactly what the lanes were paid; the
+    ///      provider receives `operatorBps` of it, and `pending` accrues the
+    ///      rest.
     function _checkRedeemPayout(
         address provider,
         uint256 paid,
@@ -265,7 +302,7 @@ contract PaymentPoolHandler is Test {
         uint256 usdcBefore,
         uint256 pendingBefore
     ) internal {
-        uint256 share = paid * OPERATOR_BPS / 10_000;
+        uint256 share = paid * pool.operatorBps() / 10_000;
         if (
             returned != paid || usdc.balanceOf(provider) != usdcBefore + share
                 || pool.pending(provider) != pendingBefore + (paid - share)
@@ -334,13 +371,16 @@ contract PaymentPoolHandler is Test {
         r.signer = vm.addr(signerPk);
         r.provider = provider;
         r.redeemable = redeemable;
+        PaymentPoolBase.Pool memory p = pool.getPool(poolId);
+        r.poolLeft = p.deposit - p.totalRedeemed;
         r.laneBefore = pool.getWatermark(poolId, r.signer, provider);
         r.authBefore = pool.getAuthorization(poolId, r.signer);
     }
 
     /// @notice Sweep a non-empty subset of the operators, picked by the bits
-    ///         of `mask`. The bridge payload must carry each swept operator's
-    ///         pending share as it stood before the sweep, in batch order.
+    ///         of `mask`. The bridge payload must carry the pending share of
+    ///         each swept operator that has a pending share, as it stood
+    ///         before the sweep, in batch order.
     function sweep(uint256 mask) external checked {
         mask = bound(mask, 1, 2 ** _providers.length - 1);
         address[] memory ops = new address[](_providers.length);
@@ -411,16 +451,20 @@ contract PaymentPoolHandler is Test {
         pool.reclaim(poolId);
     }
 
-    /// @notice The pauser pauses inflows, one call in three, so most of a
+    /// @notice The pauser pauses inflows on one call in three, so most of a
     ///         campaign runs unpaused and pools still open. It reverts while
     ///         paused, and for good once the pause window has passed.
     function pause(uint256 seed) external checked {
-        if (seed % 3 != 0) return;
+        if (_sub(seed, 0) % 3 != 0) return;
         // forge-lint: disable-next-line(block-timestamp)
         bool expired = block.timestamp > pool.pauseDeadline();
-        if (expired) vm.expectRevert(SunsettingPausable.PauseExpired.selector);
-        else if (_isPaused()) vm.expectRevert(Pausable.EnforcedPause.selector);
-        vm.prank(PAUSER);
+        if (expired) {
+            vm.expectRevert(SunsettingPausable.PauseExpired.selector);
+            expiredPauseCalls++;
+        } else if (_isPaused()) {
+            vm.expectRevert(Pausable.EnforcedPause.selector);
+        }
+        vm.prank(_pauser);
         pool.pause();
         if (!expired) _paused = true;
     }
@@ -430,7 +474,7 @@ contract PaymentPoolHandler is Test {
     function unpause() external checked {
         bool live = _isPaused();
         if (!live) vm.expectRevert(Pausable.ExpectedPause.selector);
-        vm.prank(PAUSER);
+        vm.prank(_pauser);
         pool.unpause();
         if (live) _paused = false;
     }
@@ -442,6 +486,17 @@ contract PaymentPoolHandler is Test {
     function warp(uint256 secs) external checked {
         uint256 step = _sub(secs, 0) % 4 == 0 ? bound(secs, 3 days, 40 days) : bound(secs, 1 minutes, 3 days);
         vm.warp(block.timestamp + step);
+    }
+
+    /// @notice On one call in sixteen, jump past the pause sunset, which no
+    ///         run of short and long steps reaches. From then on the pause
+    ///         reads false whatever the last call set, and `pause` reverts.
+    function warpPastSunset(uint256 seed) external checked {
+        if (_sub(seed, 0) % 16 != 0) return;
+        uint256 deadline = pool.pauseDeadline();
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp > deadline) return;
+        vm.warp(deadline + 1 + bound(seed, 0, 30 days));
     }
 
     // -----------------------------------------------------------------
@@ -515,6 +570,10 @@ contract PaymentPoolHandler is Test {
     ///      one in sixteen is signed by the wrong key, and one in sixteen
     ///      carries a chain that does not walk to its signed root. Records the
     ///      claim the voucher resolves to in `r`.
+    ///      A bad chain claims more than its signer paid for: the signature
+    ///      covers `chainRoot` and `chunkPrice` but not `chainIndex` or the
+    ///      preimage, so a raised index or a swapped preimage would claim
+    ///      extra chunks if the pool skipped the walk.
     function _voucher(Redeem memory r, uint256 seed) internal view returns (PaymentPoolBase.LaneVoucher memory v) {
         uint256 amountSeed = _sub(seed, 10);
         uint256 bytesSeed = _sub(seed, 11);
@@ -546,8 +605,6 @@ contract PaymentPoolHandler is Test {
         r.wrongKey = _sub(chainSeed, 2) % 16 == 0;
         (v.r, v.vs) = _signCompact(r.wrongKey ? r.signerPk + 1 : r.signerPk, structHash);
 
-        // The signature covers the root and `chunkPrice` but not the index or
-        // the preimage, so either can over-claim if the walk goes unchecked.
         r.badChain = _sub(chainSeed, 3) % 16 == 0;
         if (r.badChain) {
             if (chainIndex != 0 && _sub(chainSeed, 4) % 2 == 0) {
@@ -619,23 +676,26 @@ contract PaymentPoolHandler is Test {
     // -----------------------------------------------------------------
 
     /// @dev Check one voucher's effect against what its claim allows, and
-    ///      return what its lane was paid:
+    ///      return what its lane was paid. `left` is the pool's unspent
+    ///      deposit less what earlier vouchers of the group were paid.
     ///      - its terms are exactly the larger of each field over the terms
     ///        before and a capability that can pay, from a key that may sign
     ///        for the pool now, landing in a redeemed group; else unchanged;
+    ///      - the lane is paid exactly `_predictPay`;
     ///      - a lane moves only in a redeemed group, before the terms expire;
     ///      - a wrong-key voucher or a bad chain moves nothing;
-    ///      - the lane is paid at most the voucher's ask;
+    ///      - the lane is paid at most the voucher's claim;
     ///      - the bytes advance is the paid share, `bytesDelta × paid /
     ///        desired` against the pre-call watermark, never more than the
     ///        bytes claimed, and zero without a payment.
-    function _account(Redeem memory r) internal returns (uint256 paid) {
+    function _account(Redeem memory r, uint256 left) internal returns (uint256 paid) {
         PaymentPoolBase.Authorization memory a = pool.getAuthorization(r.poolId, r.signer);
-        _checkTerms(r, a);
+        PaymentPoolBase.Authorization memory want = _checkTerms(r, a);
 
         PaymentPoolBase.Lane memory before = r.laneBefore;
         PaymentPoolBase.Lane memory after_ = pool.getWatermark(r.poolId, r.signer, r.provider);
         if (after_.amount < before.amount || after_.bytesDelivered < before.bytesDelivered) return 0;
+        if (after_.amount - before.amount != _predictPay(r, want, left)) ghostPayMismatch = true;
         uint256 bytesAdvance = after_.bytesDelivered - before.bytesDelivered;
         if (after_.amount == before.amount) {
             if (bytesAdvance != 0) ghostLaneBytesMismatch = true;
@@ -657,12 +717,34 @@ contract PaymentPoolHandler is Test {
         }
     }
 
-    /// @dev The terms a redemption leaves for `r.signer`: unchanged unless a
-    ///      capability lands that can pay (a group the pool redeems, a key
-    ///      valid now, a nonzero cap, an expiry still ahead), which raises
-    ///      each field to the larger value.
-    function _checkTerms(Redeem memory r, PaymentPoolBase.Authorization memory a) internal {
-        PaymentPoolBase.Authorization memory want = r.authBefore;
+    /// @dev What `r`'s voucher pays, from the terms `want` it redeems under
+    ///      and `left` of the pool's deposit: 0 for a wrong key, a bad chain, a
+    ///      group the pool does not redeem, missing or expired terms, or a
+    ///      claim at or below the watermark; else the least of the claim above
+    ///      the watermark, the cap left, and `left`.
+    function _predictPay(Redeem memory r, PaymentPoolBase.Authorization memory want, uint256 left)
+        internal
+        view
+        returns (uint256)
+    {
+        if (r.wrongKey || r.badChain || !r.redeemable) return 0;
+        if (want.cap == 0 && want.expiry == 0) return 0;
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp >= want.expiry) return 0;
+        if (r.claimed <= r.laneBefore.amount) return 0;
+        return Math.min(r.claimed - r.laneBefore.amount, Math.min(want.cap - r.authBefore.spent, left));
+    }
+
+    /// @dev The terms a redemption leaves for `r.signer`, which it returns:
+    ///      unchanged unless a capability lands that can pay (a group the pool
+    ///      redeems, a key valid now, a nonzero cap, an expiry still ahead),
+    ///      which raises each field to the larger value. Flags any difference
+    ///      from `a`, the terms the pool holds.
+    function _checkTerms(Redeem memory r, PaymentPoolBase.Authorization memory a)
+        internal
+        returns (PaymentPoolBase.Authorization memory want)
+    {
+        want = r.authBefore;
         // forge-lint: disable-next-line(block-timestamp)
         if (r.redeemable && r.capSent && r.keyValid && r.signedCap != 0 && r.signedExpiry > block.timestamp) {
             if (r.signedCap > want.cap) want.cap = r.signedCap;
@@ -702,14 +784,15 @@ contract PaymentPoolHandler is Test {
 ///         the unswept protocol share accrued under every operator; each
 ///         pool's redeemed total is what its signers spent and its lanes were
 ///         paid; no pool pays out more than its deposit and no signer more
-///         than its cap; only the owner or a valid issuer sets terms, and only
-///         the signer's own key moves a lane, never past its claim; capability
-///         terms, lane watermarks and pool status only move forward; and a
-///         lane's bytes advance only by the share its payment covers;
-///         a capability sets exactly the terms it entitles; nothing pays from
-///         a closed pool, a pool past its grace window, or expired terms; a
-///         chain that does not walk to its root never pays; and every payout
-///         reaches the right account in the right amount.
+///         than its cap; a capability from the owner or a valid issuer sets
+///         exactly the terms it entitles; only the signer's own key moves a
+///         lane, and each voucher pays exactly what its claim, terms and the
+///         deposit allow; capability terms, lane watermarks and pool status
+///         only move forward; a lane's bytes advance only by the share its
+///         payment covers; nothing pays from a closed pool, a pool past its
+///         grace window, or expired terms; a chain that does not walk to its
+///         root never pays; a pause never blocks a redemption; and every
+///         payout reaches the right account in the right amount.
 /// forge-config: default.invariant.fail-on-revert = true
 contract PaymentPoolInvariantTest is Test {
     uint32 internal constant SRC_DOMAIN = 3;
@@ -741,7 +824,26 @@ contract PaymentPoolInvariantTest is Test {
         targetContract(address(handler));
     }
 
+    /// @dev Forge runs one campaign per `invariant_*` function, so every
+    ///      invariant asserts every handler flag: a flag set in any campaign
+    ///      fails it.
+    function _assertGhosts() internal view {
+        assertFalse(handler.ghostLaneBytesMismatch(), "a lane's bytes advance is not its paid share");
+        assertFalse(handler.ghostOverpaid(), "a lane was paid past its voucher");
+        assertFalse(handler.ghostPayMismatch(), "a voucher paid other than its predicted amount");
+        assertFalse(handler.ghostPausedRedeemReverted(), "a redemption reverted while paused");
+        assertFalse(handler.ghostWrongKeyPaid(), "a wrong-key voucher moved its lane");
+        assertFalse(handler.ghostBadChainPaid(), "a chain that does not walk to its root paid");
+        assertFalse(handler.ghostTermsMismatch(), "a signer's terms differ from what its capability entitles");
+        assertFalse(handler.ghostPaidWhenClosed(), "a closed pool, a pool past its grace window, or expired terms paid");
+        assertFalse(handler.ghostRecipientMismatch(), "a payout reached the wrong account or amount");
+        assertFalse(handler.ghostAuthShrank(), "a cap or expiry decreased");
+        assertFalse(handler.ghostLaneRegressed(), "a lane watermark decreased");
+        assertFalse(handler.ghostStatusBadMove(), "a pool status skipped or reversed");
+    }
+
     function invariant_balanceEqualsLiveDepositsAndPending() public view {
+        _assertGhosts();
         bytes32[] memory ids = handler.poolIds();
         uint256 owed;
         for (uint256 i = 0; i < ids.length; i++) {
@@ -756,6 +858,7 @@ contract PaymentPoolInvariantTest is Test {
     }
 
     function invariant_redeemedWithinDeposit() public view {
+        _assertGhosts();
         bytes32[] memory ids = handler.poolIds();
         for (uint256 i = 0; i < ids.length; i++) {
             PaymentPoolBase.Pool memory p = pool.getPool(ids[i]);
@@ -766,6 +869,7 @@ contract PaymentPoolInvariantTest is Test {
     /// @notice Every redeemed unit is one signer's spend and one lane's
     ///         payment.
     function invariant_redeemedEqualsSpentAndLanePaid() public view {
+        _assertGhosts();
         bytes32[] memory ids = handler.poolIds();
         address[] memory s = handler.signers();
         address[] memory ops = handler.providers();
@@ -785,6 +889,7 @@ contract PaymentPoolInvariantTest is Test {
     }
 
     function invariant_spentWithinCap() public view {
+        _assertGhosts();
         bytes32[] memory ids = handler.poolIds();
         address[] memory s = handler.signers();
         for (uint256 i = 0; i < ids.length; i++) {
@@ -797,39 +902,58 @@ contract PaymentPoolInvariantTest is Test {
 
     function invariant_capAndExpiryNeverDecrease() public view {
         assertFalse(handler.ghostAuthShrank(), "a cap or expiry decreased");
+        _assertGhosts();
     }
 
     function invariant_laneWatermarkNeverDecreases() public view {
         assertFalse(handler.ghostLaneRegressed(), "a lane watermark decreased");
+        _assertGhosts();
     }
 
     function invariant_laneBytesAdvanceIsPaidShare() public view {
         assertFalse(handler.ghostLaneBytesMismatch(), "a lane's bytes advance is not its paid share");
+        _assertGhosts();
     }
 
     function invariant_onlyAuthorizedClaimsPay() public view {
         assertFalse(handler.ghostWrongKeyPaid(), "a wrong-key voucher moved its lane");
         assertFalse(handler.ghostOverpaid(), "a lane was paid past its voucher");
+        _assertGhosts();
+    }
+
+    function invariant_payoutExact() public view {
+        assertFalse(handler.ghostPayMismatch(), "a voucher paid other than its predicted amount");
+        _assertGhosts();
+    }
+
+    function invariant_pausedRedeemSucceeds() public view {
+        assertFalse(handler.ghostPausedRedeemReverted(), "a redemption reverted while paused");
+        _assertGhosts();
     }
 
     function invariant_statusMovesOnlyForward() public view {
         assertFalse(handler.ghostStatusBadMove(), "a pool status skipped or reversed");
+        _assertGhosts();
     }
 
     function invariant_termsExact() public view {
         assertFalse(handler.ghostTermsMismatch(), "a signer's terms differ from what its capability entitles");
+        _assertGhosts();
     }
 
     function invariant_noPayAfterCloseOrExpiry() public view {
-        assertFalse(handler.ghostPaidWhenClosed(), "a closed pool or expired terms paid");
+        assertFalse(handler.ghostPaidWhenClosed(), "a closed pool, a pool past its grace window, or expired terms paid");
+        _assertGhosts();
     }
 
     function invariant_badChainNeverPays() public view {
         assertFalse(handler.ghostBadChainPaid(), "a chain that does not walk to its root paid");
+        _assertGhosts();
     }
 
     function invariant_recipientsExact() public view {
         assertFalse(handler.ghostRecipientMismatch(), "a payout reached the wrong account or amount");
+        _assertGhosts();
     }
 
     /// @notice Log how far the campaign reached, for `-vv` runs. A short
@@ -840,5 +964,6 @@ contract PaymentPoolInvariantTest is Test {
         console2.log("pausedRedeems", handler.pausedRedeems());
         console2.log("sweeps", handler.sweeps());
         console2.log("reclaims", handler.reclaims());
+        console2.log("expiredPauseCalls", handler.expiredPauseCalls());
     }
 }
