@@ -109,3 +109,65 @@ fn two_seals_of_one_plaintext_under_one_master_differ() {
     );
     assert_ne!(a, b);
 }
+
+/// A sink that fails one write, the second, and takes every other.
+#[derive(Default)]
+struct FailsOnce {
+    writes: usize,
+    bytes: Vec<u8>,
+}
+
+impl Write for FailsOnce {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        if self.writes == 2 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A failed write latches: no later write, flush or finish succeeds, though
+/// the sink takes bytes again.
+#[test]
+fn a_failed_write_fails_every_later_step() {
+    let master = MasterKey::generate().unwrap();
+    let mut writer = SealWriter::new(FailsOnce::default(), &master, 0).unwrap();
+    let err = writer.write_all(&data(CHUNK_PLAINTEXT + 1)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    let landed = writer.inner.bytes.len();
+
+    assert!(writer.write_all(b"more").is_err());
+    assert!(writer.flush().is_err());
+    assert_eq!(writer.inner.bytes.len(), landed);
+    assert!(writer.finish().is_err());
+}
+
+/// Sealed blobs match the ones an independent implementation writes.
+#[test]
+fn blobs_match_the_known_answers() {
+    use crate::test_support::{vector, vector_content_id, vector_master};
+    use sha2::{Digest as _, Sha256};
+
+    let sealed = |epoch_chunks, plaintext: &[u8]| {
+        let (master, id) = (vector_master(), vector_content_id());
+        let mut writer =
+            SealWriter::with_content_id(Vec::new(), &master, epoch_chunks, id).unwrap();
+        writer.write_all(plaintext).unwrap();
+        writer.finish().unwrap()
+    };
+    let plaintext: Vec<u8> = (0..4 * CHUNK_PLAINTEXT + 5)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+
+    let blob = sealed(2, &plaintext);
+    assert_eq!(blob[..crate::HEADER_LEN], vector("blob_header"));
+    assert_eq!(Sha256::digest(&blob).as_slice(), vector("blob_sha256"));
+    assert_eq!(sealed(0, b""), vector("empty_blob"));
+    assert_eq!(open(&vector_master().into(), &blob).unwrap(), plaintext);
+}

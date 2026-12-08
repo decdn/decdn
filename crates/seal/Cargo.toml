@@ -15,7 +15,7 @@ categories.workspace = true
 # The class-2 key server: `KeyServer` answers an entitled participant with an
 # epoch key HPKE-wrapped (X-Wing) to that participant and signed by the server
 # with Ed25519 and ML-DSA-44.
-grant = ["dep:ed25519-dalek", "dep:hpke", "dep:ml-dsa"]
+grant = ["dep:ed25519-dalek", "dep:hpke", "dep:ml-dsa", "dep:rand"]
 # Gates the slow `public_api` snapshot test out of the default
 # `cargo nextest --workspace` (coverage) run. CI's dedicated `public-api` job
 # opts in with `--features public-api-test`.
@@ -29,6 +29,7 @@ getrandom = { workspace = true }
 hkdf = { workspace = true }
 hpke = { workspace = true, optional = true }
 ml-dsa = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 # `zeroize` wipes the hash buffers, which hold the master key while HKDF runs.
 sha2 = { workspace = true, features = ["zeroize"] }
 thiserror = { workspace = true }

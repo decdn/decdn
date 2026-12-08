@@ -32,9 +32,9 @@ pub fn seal(master: &MasterKey, epoch_chunks: u32, plaintext: &[u8]) -> Result<V
 /// flag is right for a plaintext that is an exact multiple of the chunk size.
 /// It buffers at most one chunk of plaintext.
 ///
-/// A writer that returns an error holds an unknown part of the blob in
-/// `inner`. Discard the writer and its output after any error, and start a
-/// new blob with a new writer.
+/// A write that fails leaves an unknown part of the blob in `inner`, so every
+/// later write, flush and finish fails too. Discard the output and start a new
+/// blob with a new writer.
 pub struct SealWriter<W: Write> {
     inner: W,
     master: MasterKey,
@@ -43,6 +43,7 @@ pub struct SealWriter<W: Write> {
     key: EpochKey,
     pending: Vec<u8>,
     chunk: u64,
+    failed: bool,
 }
 
 impl<W: Write> SealWriter<W> {
@@ -53,10 +54,21 @@ impl<W: Write> SealWriter<W> {
     /// # Errors
     ///
     /// Returns [`SealError::Io`] when the random source or `inner` fails.
-    pub fn new(mut inner: W, master: &MasterKey, epoch_chunks: u32) -> Result<Self, SealError> {
+    pub fn new(inner: W, master: &MasterKey, epoch_chunks: u32) -> Result<Self, SealError> {
+        Self::with_content_id(inner, master, epoch_chunks, ContentId::generate()?)
+    }
+
+    /// [`new`](Self::new) under a given content id. Private: two blobs under one
+    /// content id and master key reuse nonces.
+    fn with_content_id(
+        mut inner: W,
+        master: &MasterKey,
+        epoch_chunks: u32,
+        content_id: ContentId,
+    ) -> Result<Self, SealError> {
         let header = Header {
             epoch_chunks,
-            content_id: ContentId::generate()?,
+            content_id,
         };
         let header_bytes = header.encode();
         inner.write_all(&header_bytes)?;
@@ -68,6 +80,7 @@ impl<W: Write> SealWriter<W> {
             header_bytes,
             pending: Vec::with_capacity(CHUNK_PLAINTEXT),
             chunk: 0,
+            failed: false,
         })
     }
 
@@ -100,15 +113,30 @@ impl<W: Write> SealWriter<W> {
         Ok(())
     }
 
+    /// Runs `step`, unless an earlier one failed, and latches its failure.
+    fn latched<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self) -> Result<T, SealError>,
+    ) -> Result<T, SealError> {
+        if self.failed {
+            return Err(io::Error::other("an earlier write of the sealed blob failed").into());
+        }
+        let result = step(self);
+        self.failed = result.is_err();
+        result
+    }
+
     /// Encrypts the held last chunk as the final chunk and returns the inner
     /// writer. An empty plaintext yields one empty final chunk.
     ///
     /// # Errors
     ///
-    /// Returns [`SealError::Io`] when writing fails.
+    /// Returns [`SealError::Io`] when writing fails, or an earlier write failed.
     pub fn finish(mut self) -> Result<W, SealError> {
-        self.emit(true)?;
-        self.inner.flush()?;
+        self.latched(|writer| {
+            writer.emit(true)?;
+            Ok(writer.inner.flush()?)
+        })?;
         Ok(self.inner)
     }
 }
@@ -124,28 +152,26 @@ impl<W: Write> std::fmt::Debug for SealWriter<W> {
 
 impl<W: Write> Write for SealWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut rest = buf;
-        while !rest.is_empty() {
-            // A full held chunk is not the last once more input arrives.
-            if self.pending.len() == CHUNK_PLAINTEXT {
-                self.emit(false).map_err(into_io)?;
+        self.latched(|writer| {
+            let mut rest = buf;
+            while !rest.is_empty() {
+                // A full held chunk is not the last once more input arrives.
+                if writer.pending.len() == CHUNK_PLAINTEXT {
+                    writer.emit(false)?;
+                }
+                let room = CHUNK_PLAINTEXT - writer.pending.len();
+                let (head, tail) = rest.split_at(rest.len().min(room));
+                writer.pending.extend_from_slice(head);
+                rest = tail;
             }
-            let (head, tail) = rest.split_at(rest.len().min(CHUNK_PLAINTEXT - self.pending.len()));
-            self.pending.extend_from_slice(head);
-            rest = tail;
-        }
-        Ok(buf.len())
+            Ok(buf.len())
+        })
+        .map_err(io::Error::from)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-fn into_io(error: SealError) -> io::Error {
-    match error {
-        SealError::Io(error) => error,
-        other => io::Error::other(other),
+        self.latched(|writer| Ok(writer.inner.flush()?))
+            .map_err(io::Error::from)
     }
 }
 

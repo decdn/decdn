@@ -7,21 +7,27 @@
 //!
 //! | Area | Types |
 //! |---|---|
-//! | Keys | [`MasterKey`] (publisher-held), [`EpochKey`] (opens one epoch of one object), [`ContentId`] |
+//! | Keys | [`MasterKey`] (publisher-held), [`EpochKey`] (opens one epoch of one object), [`KeySet`] (the keys a reader holds), [`ContentId`] |
+//! | Sealing and opening | [`seal()`] and [`SealWriter`]; [`open()`], [`OpenReader`], [`ChunkCursor`] (no I/O) and [`Opener`] (one chunk) |
 //! | Layout | [`Header`], [`Layout`], and the size constants |
 //! | Errors | [`SealError`] |
-//! | Grants (feature `grant`) | `KeyServer`, `ServerKey`, `ServerVerifyingKey`, `Entitlement`, `GrantRequest`, `Grant`, `GrantSignature`, `RecipientKey`, `RecipientSecret`, `GrantError` |
+//! | Grants (feature `grant`) | `KeyServer`, `ServerKey`, `ServerVerifyingKey`, `Entitlement`, `EntitlementError`, `GrantRequest`, `Grant`, `GrantSignature`, `RecipientKey`, `RecipientSecret`, `GrantError` |
 //!
 //! The master key and a random per-object [`ContentId`] derive each epoch key,
 //! so every epoch key is unique to its object. That uniqueness makes the
 //! chunk-index nonce safe. This crate depends on no other `decdn-*` crate and
 //! on no async runtime or network stack.
 //!
-//! The `grant` feature adds the publisher's key server for rotating-epoch
-//! content: it answers an entitled participant with an epoch key wrapped to
-//! that participant (HPKE with the X-Wing hybrid KEM, X25519 + ML-KEM-768) and
-//! signed by the server (Ed25519 and ML-DSA-44, both required). `KeyServer`
-//! shows a grant end to end.
+//! An epoch is a fixed run of one blob's chunks, not a span of time. The cipher
+//! is symmetric: a holder of an epoch key can encrypt under it, and a holder of
+//! the epoch 0 key can write a whole blob under its object's content id. A
+//! reader that must know the bytes are the publisher's checks the blob's BLAKE3
+//! hash, as every deCDN download does.
+//!
+//! The `grant` feature adds the publisher's key server: it answers an entitled
+//! participant with an epoch key wrapped to that participant (HPKE with the
+//! X-Wing hybrid KEM, X25519 + ML-KEM-768) and signed by the server (Ed25519
+//! and ML-DSA-44, both required). `KeyServer` shows a grant end to end.
 //!
 //! # Sealing and opening
 //!
@@ -70,6 +76,9 @@ mod grant;
 mod key;
 mod open;
 mod seal;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod test_support;
 
 // The cipher and the hash hold key bytes, and each wipes them on drop only
 // under its own `zeroize` feature. The build fails without either feature.
@@ -83,10 +92,10 @@ pub use error::SealError;
 pub use format::{CHUNK_PLAINTEXT, HEADER_LEN, Header, Layout, TAG_LEN};
 #[cfg(feature = "grant")]
 pub use grant::{
-    Entitlement, GRANT_LEN, GRANT_REQUEST_LEN, GRANT_SIGNATURE_LEN, Grant, GrantError,
-    GrantRequest, GrantSignature, KeyServer, RECIPIENT_KEY_LEN, RecipientKey, RecipientSecret,
-    SERVER_KEY_LEN, ServerKey, ServerVerifyingKey,
+    Entitlement, EntitlementError, GRANT_LEN, GRANT_REQUEST_LEN, GRANT_SIGNATURE_LEN, Grant,
+    GrantError, GrantRequest, GrantSignature, KeyServer, RECIPIENT_KEY_LEN, RecipientKey,
+    RecipientSecret, SERVER_KEY_LEN, ServerKey, ServerVerifyingKey, WRAPPED_KEY_LEN,
 };
 pub use key::{ContentId, EpochKey, KeySet, MasterKey};
-pub use open::{OpenReader, Opener, open};
+pub use open::{ChunkCursor, OpenReader, Opener, open};
 pub use seal::{SealWriter, seal};

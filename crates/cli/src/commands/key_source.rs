@@ -36,7 +36,8 @@ const ENV_PREFIX: &str = "env:";
 ///
 /// `spec` is in none of the three forms, the variable is unset, empty or not
 /// UTF-8, stdin cannot be read or holds no key, or an earlier key of the run
-/// came from stdin. No error repeats `spec`, which may be a mistyped key.
+/// came from stdin. An error repeats only the `NAME` of `env:NAME`, and not
+/// when it looks like a key.
 pub(crate) fn read_key_text(spec: &str) -> anyhow::Result<String> {
     resolve(spec, |name| std::env::var_os(name), stdin_key, &STDIN_TAKEN)
 }
@@ -58,7 +59,8 @@ pub(crate) fn key_set(flag: &str, specs: &[String]) -> anyhow::Result<KeySet> {
         let which = || format!("{flag} value {}", n.saturating_add(1));
         let malformed = || {
             anyhow::anyhow!(
-                "{}: malformed key; expected `seale1_<epoch>_<key>` or `sealm1_<key>`",
+                "{}: malformed key; expected `seale1_<content id>_<epoch>_<key>` or \
+                 `sealm1_<key>`",
                 which()
             )
         };
@@ -76,8 +78,8 @@ pub(crate) fn key_set(flag: &str, specs: &[String]) -> anyhow::Result<KeySet> {
     }
     anyhow::ensure!(
         master || epoch_zero,
-        "{flag} needs the master key or a key for epoch 0: every sealed blob starts in \
-         epoch 0, so without one no byte opens"
+        "{flag} needs the master key or a key for epoch 0: a sealed blob opens from its \
+         start, which is in epoch 0"
     );
     Ok(set)
 }
@@ -120,6 +122,10 @@ fn resolve(
     }
     if let Some(name) = spec.strip_prefix(ENV_PREFIX) {
         anyhow::ensure!(!name.is_empty(), "`env:` names no environment variable");
+        anyhow::ensure!(
+            !name.starts_with("seal"),
+            "`env:` takes the name of an environment variable, not a key"
+        );
         let value = env(name)
             .ok_or_else(|| anyhow::anyhow!("environment variable {name} is not set"))?
             .into_string()

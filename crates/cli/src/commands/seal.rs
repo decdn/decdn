@@ -4,7 +4,7 @@
 //! `decdn seal` streams a plaintext through [`SealWriter`] into a sealed blob
 //! and reports the blob's `decdn:` URI, its content id and its epoch count. A
 //! file output is staged beside its path and renamed once the whole blob is
-//! sealed, so a failed run leaves nothing at the path. `decdn seal key-gen`
+//! sealed, so a failed run leaves the path as it was. `decdn seal key-gen`
 //! prints a fresh master key. `decdn seal derive` turns the master key into
 //! the epoch key of one epoch of one sealed object. `decdn seal open` streams
 //! a sealed blob held as a file through [`UnsealReader`], the reader
@@ -12,17 +12,21 @@
 //! master key reads it from its text, `env:NAME` or stdin, and never prints
 //! it.
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
 use anyhow::Context as _;
-use decdn_client::unseal::UnsealReader;
+use decdn_client::unseal::{KeySet, UnsealReader};
 use decdn_common::cli::{DeriveArgs, OpenArgs, SealArgs, SealCommand};
-use decdn_seal::{CHUNK_PLAINTEXT, ContentId, HEADER_LEN, Header, Layout, MasterKey, SealWriter};
+use decdn_seal::{
+    CHUNK_PLAINTEXT, ContentId, HEADER_LEN, Header, Layout, MasterKey, SealError, SealWriter,
+};
 use tokio::io::AsyncWriteExt as _;
 
 use super::fetch::StagedOutput;
+use super::interrupt::{Interrupted, stop_signal};
 use super::key_source::{self, read_key_text};
 
 /// What a finished `decdn seal` reports.
@@ -60,8 +64,8 @@ impl SealReport {
 ///
 /// # Errors
 ///
-/// The key, the input or the output is unusable, or sealing fails; a failed
-/// run leaves nothing at a file output.
+/// The key, the input or the output is unusable, or sealing or opening fails;
+/// a failed run leaves a file output as it was.
 pub async fn seal_dispatch(args: &SealArgs) -> anyhow::Result<()> {
     match &args.command {
         Some(SealCommand::KeyGen) => key_gen(),
@@ -233,7 +237,7 @@ fn seal_into(
 }
 
 /// Seals `input` into a temp file beside `dest` and renames it to `dest` once
-/// the whole blob is sealed. A failure leaves nothing at `dest`.
+/// the whole blob is sealed. A failure leaves `dest` as it was.
 fn seal_to_path(
     master: &MasterKey,
     epoch_chunks: u32,
@@ -243,7 +247,6 @@ fn seal_to_path(
     let staged = StagedOutput::beside(dest)?;
     let mut file = staged.writer()?;
     let report = seal_into(master, epoch_chunks, input, &mut file)?;
-    file.sync_all().context("sync the sealed blob to disk")?;
     drop(file);
     staged.persist()?;
     Ok(report)
@@ -281,8 +284,15 @@ pub(crate) fn derived_key(args: &DeriveArgs) -> anyhow::Result<String> {
 ///
 /// A key, the hash, the input or the output is unusable, the hash does not
 /// match, the blob is malformed, a chunk fails authentication, or an epoch
-/// has no key. A failed run leaves nothing at a file output.
+/// has no key. A failed run leaves a file output as it was. [`Interrupted`]
+/// when a signal stops a run to a file, which removes its temp file first.
 pub(crate) async fn open(args: &OpenArgs) -> anyhow::Result<()> {
+    open_until(args, stop_signal()).await
+}
+
+/// [`open`], stopped when `stop` resolves in place of a signal. `stop` is
+/// polled only while the plaintext fills a file.
+async fn open_until(args: &OpenArgs, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
     let keys = key_source::key_set("--key", &args.key)?;
     let expected = args.hash.as_deref().map(parse_hash).transpose()?;
     let input = &args.input;
@@ -310,32 +320,80 @@ pub(crate) async fn open(args: &OpenArgs) -> anyhow::Result<()> {
             expected.to_hex()
         );
     }
-    let file = tokio::fs::File::open(input)
+    let opened = async {
+        if is_stdio(&args.output) {
+            copy_plaintext(input, keys, &mut tokio::io::stdout(), "--key").await
+        } else {
+            tokio::select! {
+                biased;
+                () = stop => Err(Interrupted.into()),
+                opened = open_to_file(input, keys, &args.output, "--key") => opened.map(drop),
+            }
+        }
+    };
+    opened.await.context("open the sealed blob")
+}
+
+/// Open the sealed blob at `sealed` with `keys`, the values of the flag `flag`,
+/// into the file `dest`. Returns the plaintext length. The plaintext fills a
+/// temp file beside `dest`, which takes its place once every chunk opens, so a
+/// failed or dropped run leaves `dest` as it was.
+///
+/// # Errors
+///
+/// `sealed` or `dest` is unusable, or the blob does not open
+/// ([`unseal_error`]).
+pub(crate) async fn open_to_file(
+    sealed: &Path,
+    keys: KeySet,
+    dest: &Path,
+    flag: &str,
+) -> anyhow::Result<u64> {
+    let staged = StagedOutput::beside(dest)?;
+    let mut out = tokio::fs::File::from_std(staged.writer()?);
+    copy_plaintext(sealed, keys, &mut out, flag).await?;
+    drop(out);
+    staged.persist()
+}
+
+/// Write the plaintext of the sealed blob at `sealed` to `out`, opened with
+/// `keys`, the values of the flag `flag`.
+async fn copy_plaintext(
+    sealed: &Path,
+    keys: KeySet,
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
+    flag: &str,
+) -> anyhow::Result<()> {
+    let file = tokio::fs::File::open(sealed)
         .await
-        .with_context(|| format!("open the input {}", input.display()))?;
+        .with_context(|| format!("open the input {}", sealed.display()))?;
     let len = file
         .metadata()
         .await
-        .with_context(|| format!("read the length of {}", input.display()))?
+        .with_context(|| format!("read the length of {}", sealed.display()))?
         .len();
-    let mut plain = UnsealReader::new(file, len, keys);
-    if is_stdio(&args.output) {
-        let mut out = tokio::io::stdout();
-        tokio::io::copy(&mut plain, &mut out)
-            .await
-            .context("open the sealed blob")?;
-        out.flush().await.context("flush stdout")?;
-        return Ok(());
-    }
-    let staged = StagedOutput::beside(&args.output)?;
-    let mut out = tokio::fs::File::from_std(staged.writer()?);
-    tokio::io::copy(&mut plain, &mut out)
+    tokio::io::copy(&mut UnsealReader::new(file, len, keys), out)
         .await
-        .context("open the sealed blob")?;
-    out.flush().await.context("write the plaintext")?;
-    drop(out);
-    staged.persist()?;
-    Ok(())
+        .map_err(|err| {
+            unseal_error(&err, flag)
+                .unwrap_or_else(|| anyhow::Error::new(err).context("copy the plaintext"))
+        })?;
+    out.flush().await.context("write the plaintext")
+}
+
+/// The error of a read of an [`UnsealReader`] that failed because the blob does
+/// not open, or `None` for any other failure. A missing or wrong key names the
+/// key to pass in the flag `flag`.
+pub(crate) fn unseal_error(err: &io::Error, flag: &str) -> Option<anyhow::Error> {
+    let seal = err.get_ref()?.downcast_ref::<SealError>()?;
+    Some(match seal {
+        SealError::MissingEpochKey { epoch, .. } | SealError::Authentication { epoch, .. } => {
+            anyhow::anyhow!(
+                "unseal: {seal} (pass {flag} with the key for epoch {epoch}, or the master key)"
+            )
+        }
+        _ => anyhow::anyhow!("unseal: {seal}"),
+    })
 }
 
 /// The BLAKE3 hash `text` names, as `decdn:<hex>` or 64 hex digits.
@@ -346,7 +404,7 @@ fn parse_hash(text: &str) -> anyhow::Result<blake3::Hash> {
 }
 
 /// The BLAKE3 hash of the file at `path`.
-fn hash_file(path: &Path) -> anyhow::Result<blake3::Hash> {
+pub(crate) fn hash_file(path: &Path) -> anyhow::Result<blake3::Hash> {
     let file =
         std::fs::File::open(path).with_context(|| format!("open the input {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
@@ -363,7 +421,7 @@ fn header_of(path: &Path) -> anyhow::Result<Header> {
     std::fs::File::open(path)
         .with_context(|| format!("open the blob {}", path.display()))?
         .read_exact(&mut bytes)
-        .with_context(|| format!("{} is shorter than a sealed header", path.display()))?;
+        .with_context(|| format!("read the sealed header of {}", path.display()))?;
     Header::decode(&bytes).with_context(|| format!("{} is not a sealed blob", path.display()))
 }
 

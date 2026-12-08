@@ -1,4 +1,4 @@
-//! Epoch grants: an entitlement-driven key server for rotating-epoch content.
+//! Epoch grants: an entitlement-driven key server for sealed blobs.
 //!
 //! A participant asks the publisher's [`KeyServer`] for the key of one epoch of
 //! one object, naming its [`RecipientKey`]. The server asks its
@@ -9,7 +9,7 @@
 //! both signatures and unwraps the key with [`Grant::open`], then opens the
 //! epoch with the ordinary [`Opener`](crate::Opener).
 //!
-//! Every primitive pairs a classical half with a post-quantum half, and a
+//! Each public-key step pairs a classical half with a post-quantum half, and a
 //! grant needs both: an attacker has to break X25519 and ML-KEM to read a
 //! recorded grant, and Ed25519 and ML-DSA to forge one.
 //!
@@ -17,6 +17,7 @@
 //! module holds no transport and no storage.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use ed25519_dalek::Signer as _;
 use hkdf::Hkdf;
@@ -26,6 +27,8 @@ use hpke::kem::XWing;
 use hpke::{Deserializable as _, Kem as _, OpModeR, OpModeS, Serializable as _};
 use ml_dsa::MlDsa44;
 use ml_dsa::signature::{Keypair as _, Verifier as _};
+use rand::SeedableRng as _;
+use rand::rngs::StdRng;
 use sha2::Sha256;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -55,9 +58,9 @@ pub const SERVER_KEY_LEN: usize = ED25519_PUBLIC_LEN + ML_DSA_PUBLIC_LEN;
 pub const GRANT_SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA_SIGNATURE_LEN;
 /// The length of a content id in a request.
 const CONTENT_ID_LEN: usize = 16;
-/// The length of a wrapped key: the HPKE encapsulated key, then the sealed
-/// 32-byte epoch key and its 16-byte tag.
-const WRAPPED_KEY_LEN: usize = ENCAPPED_LEN + 32 + 16;
+/// The length of a [`Grant`]'s wrapped key: the HPKE encapsulated key, then the
+/// sealed 32-byte epoch key and its 16-byte tag.
+pub const WRAPPED_KEY_LEN: usize = ENCAPPED_LEN + 32 + 16;
 /// The length of an encoded [`Grant`]: the epoch, the wrapped key, then the
 /// signature.
 pub const GRANT_LEN: usize = 8 + WRAPPED_KEY_LEN + GRANT_SIGNATURE_LEN;
@@ -124,6 +127,12 @@ impl RecipientKey {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.to_bytes().to_vec()
+    }
+}
+
+impl Hash for RecipientKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_bytes().hash(state);
     }
 }
 
@@ -366,12 +375,29 @@ impl GrantSignature {
     }
 }
 
+/// The error an [`Entitlement`] fails with when it cannot decide, such as a
+/// database error.
+pub type EntitlementError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Decides whether a participant may hold the key of one epoch of one object.
 /// The application implements it over its own records: subscriptions,
 /// payments, an allow list.
 pub trait Entitlement {
     /// Whether `participant` may hold the key of `epoch` of `content_id`.
-    fn allows(&self, participant: &RecipientKey, content_id: &ContentId, epoch: u64) -> bool;
+    ///
+    /// A request is not authenticated: anyone can name any participant. Only
+    /// that participant's secret opens the grant.
+    ///
+    /// # Errors
+    ///
+    /// An [`EntitlementError`] when it cannot decide. The request then fails
+    /// with [`GrantError::Entitlement`], apart from a refusal.
+    fn allows(
+        &self,
+        participant: &RecipientKey,
+        content_id: &ContentId,
+        epoch: u64,
+    ) -> Result<bool, EntitlementError>;
 }
 
 /// A participant's request for the key of one epoch of one object.
@@ -396,7 +422,7 @@ pub struct Grant {
     /// The HPKE encapsulated key (1120 bytes) followed by the sealed epoch key
     /// (32 bytes plus a 16-byte tag). The HPKE AAD is the content id followed
     /// by the epoch (u64 LE).
-    pub wrapped_key: Vec<u8>,
+    pub wrapped_key: [u8; WRAPPED_KEY_LEN],
     /// The server's Ed25519 and ML-DSA-44 signatures, each over
     /// `"decdn-seal grant signature"`, the content id, the epoch (u64 LE) and
     /// `wrapped_key`.
@@ -441,7 +467,7 @@ impl Grant {
         .map_err(|_| GrantError::Unwrap)?;
         let key = <[u8; 32]>::try_from(opened.as_slice()).map_err(|_| GrantError::Unwrap);
         opened.zeroize();
-        Ok(EpochKey::from_raw(self.epoch, key?))
+        Ok(EpochKey::from_raw(*content_id, self.epoch, key?))
     }
 
     /// The grant from its [`GRANT_LEN`] bytes: the epoch (u64 LE), the
@@ -463,7 +489,7 @@ impl Grant {
             .ok_or(GrantError::BadGrant)?;
         Ok(Self {
             epoch: u64::from_le_bytes(*epoch),
-            wrapped_key: wrapped_key.to_vec(),
+            wrapped_key: wrapped_key.try_into().map_err(|_| GrantError::BadGrant)?,
             signature: GrantSignature::from_bytes(signature)?,
         })
     }
@@ -522,10 +548,17 @@ impl GrantRequest {
 
 /// A failure to issue or open a grant.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GrantError {
     /// The entitlement refuses the participant this epoch of this object.
     #[error("participant is not entitled to this epoch")]
     NotEntitled,
+    /// The entitlement cannot decide.
+    #[error("entitlement check failed")]
+    Entitlement(#[source] EntitlementError),
+    /// The operating system's random source failed.
+    #[error("random source failed")]
+    Random(#[source] std::io::Error),
     /// The participant's key is not a valid X-Wing public key, or HPKE cannot
     /// wrap a key to it.
     #[error("participant key cannot receive a grant")]
@@ -548,7 +581,7 @@ pub enum GrantError {
     BadRequest,
 }
 
-/// The publisher's key server for rotating-epoch content.
+/// The publisher's key server.
 ///
 /// It answers a [`GrantRequest`] that its [`Entitlement`] allows with a
 /// [`Grant`]: the epoch key, derived from the master key, wrapped to the
@@ -556,10 +589,12 @@ pub enum GrantError {
 /// so a server restarted with the same master key issues grants for the same
 /// epoch keys.
 ///
-/// Revocation works one epoch at a time. A participant who holds an epoch key
-/// keeps that epoch: refusing it later withholds the following epochs only. The
-/// epoch length (`epoch_chunks` at seal time) is therefore the revocation
-/// window.
+/// An epoch is a fixed run of one object's chunks, not a span of time, and a
+/// participant can ask for every epoch its entitlement allows at once. A
+/// participant who holds an epoch key keeps that epoch: refusing it later
+/// withholds only the epochs whose keys it does not hold. The epoch length
+/// (`epoch_chunks` at seal time) is the smallest part of an object the server
+/// can withhold.
 ///
 /// # Example
 ///
@@ -569,8 +604,8 @@ pub enum GrantError {
 ///
 /// ```
 /// use decdn_seal::{
-///     ContentId, Entitlement, Grant, GrantRequest, KeyServer, KeySet, MasterKey, RecipientKey,
-///     RecipientSecret, ServerKey,
+///     ContentId, Entitlement, EntitlementError, Grant, GrantRequest, KeyServer, KeySet, MasterKey,
+///     RecipientKey, RecipientSecret, ServerKey,
 /// };
 ///
 /// /// Every participant may read every epoch: a stand-in for a subscription
@@ -578,8 +613,13 @@ pub enum GrantError {
 /// struct Everyone;
 ///
 /// impl Entitlement for Everyone {
-///     fn allows(&self, _: &RecipientKey, _: &ContentId, _: u64) -> bool {
-///         true
+///     fn allows(
+///         &self,
+///         _: &RecipientKey,
+///         _: &ContentId,
+///         _: u64,
+///     ) -> Result<bool, EntitlementError> {
+///         Ok(true)
 ///     }
 /// }
 ///
@@ -630,33 +670,39 @@ impl<E: Entitlement> KeyServer<E> {
     ///
     /// # Errors
     ///
-    /// - [`GrantError::NotEntitled`] when the entitlement refuses the request.
+    /// - [`GrantError::NotEntitled`] when the entitlement refuses the request,
+    ///   and [`GrantError::Entitlement`] when it cannot decide.
+    /// - [`GrantError::Random`] when the operating system's random source fails.
     /// - [`GrantError::BadRecipient`] when HPKE cannot wrap a key to the
     ///   participant key.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the operating system's random source fails while drawing
-    /// the HPKE encapsulation randomness.
     pub fn grant(&self, req: &GrantRequest) -> Result<Grant, GrantError> {
-        if !self
+        let allowed = self
             .entitlement
             .allows(&req.participant, &req.content_id, req.epoch)
-        {
+            .map_err(GrantError::Entitlement)?;
+        if !allowed {
             return Err(GrantError::NotEntitled);
         }
         let key = self.master.epoch_key(&req.content_id, req.epoch);
-        let (encapped, sealed) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
-            &OpModeS::Base,
-            &req.participant.0,
-            HPKE_INFO,
-            key.as_bytes(),
-            &binding(&req.content_id, req.epoch),
-        )
-        .map_err(|_| GrantError::BadRecipient)?;
-        let mut wrapped_key = Vec::with_capacity(ENCAPPED_LEN + sealed.len());
-        wrapped_key.extend_from_slice(&encapped.to_bytes());
-        wrapped_key.extend_from_slice(&sealed);
+        // HPKE draws from an infallible generator, so the one fallible read of
+        // the operating system's random source is the generator's seed.
+        let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+        getrandom::fill(seed.as_mut_slice())
+            .map_err(|err| GrantError::Random(std::io::Error::other(err)))?;
+        let (encapped, sealed) =
+            hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, Kem>(
+                &OpModeS::Base,
+                &req.participant.0,
+                HPKE_INFO,
+                key.as_bytes(),
+                &binding(&req.content_id, req.epoch),
+                &mut StdRng::from_seed(*seed),
+            )
+            .map_err(|_| GrantError::BadRecipient)?;
+        let wrapped_key: [u8; WRAPPED_KEY_LEN] = [encapped.to_bytes().as_slice(), &sealed]
+            .concat()
+            .try_into()
+            .map_err(|_| GrantError::BadRecipient)?;
         let signature = self
             .signer
             .sign(&signed_message(&req.content_id, req.epoch, &wrapped_key));

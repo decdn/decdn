@@ -150,9 +150,9 @@ pub enum Command {
     /// of its folders (`bundle`): offline, config-free work on a directory or
     /// S3 bucket the daemon serves blobs from (ADR 037).
     Origin(OriginArgs),
-    /// Encrypt a file into a sealed blob that `decdn get --unseal` opens, or
-    /// derive the epoch key of one epoch of a sealed blob from its master key
-    /// (`seal derive`).
+    /// Encrypt a file into a sealed blob that `decdn get --unseal` opens, make
+    /// a master key (`seal key-gen`), derive the key of one epoch from it
+    /// (`seal derive`), or decrypt a sealed blob on disk (`seal open`).
     Seal(SealArgs),
     /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
     /// `reclaim`, `assign`).

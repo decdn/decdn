@@ -3,15 +3,17 @@ source: crates/seal/tests/public_api.rs
 expression: public_api.to_string()
 ---
 pub mod decdn_seal
-pub enum decdn_seal::GrantError
+#[non_exhaustive] pub enum decdn_seal::GrantError
 pub decdn_seal::GrantError::BadGrant
 pub decdn_seal::GrantError::BadRecipient
 pub decdn_seal::GrantError::BadRequest
 pub decdn_seal::GrantError::BadServerKey
 pub decdn_seal::GrantError::BadSignature
+pub decdn_seal::GrantError::Entitlement(decdn_seal::EntitlementError)
 pub decdn_seal::GrantError::NotEntitled
+pub decdn_seal::GrantError::Random(core::io::error::Error)
 pub decdn_seal::GrantError::Unwrap
-pub enum decdn_seal::SealError
+#[non_exhaustive] pub enum decdn_seal::SealError
 pub decdn_seal::SealError::Authentication
 pub decdn_seal::SealError::Authentication::chunk: u64
 pub decdn_seal::SealError::Authentication::epoch: u64
@@ -20,8 +22,19 @@ pub decdn_seal::SealError::BadKey
 pub decdn_seal::SealError::BadLength
 pub decdn_seal::SealError::Io(core::io::error::Error)
 pub decdn_seal::SealError::MissingEpochKey
+pub decdn_seal::SealError::MissingEpochKey::content_id: decdn_seal::ContentId
 pub decdn_seal::SealError::MissingEpochKey::epoch: u64
-pub decdn_seal::SealError::Truncated
+impl core::convert::From<decdn_seal::SealError> for core::io::error::Error
+pub fn core::io::error::Error::from(decdn_seal::SealError) -> Self
+pub struct decdn_seal::ChunkCursor
+impl decdn_seal::ChunkCursor
+pub const fn decdn_seal::ChunkCursor::header(&self) -> decdn_seal::Header
+pub const fn decdn_seal::ChunkCursor::layout(&self) -> decdn_seal::Layout
+pub fn decdn_seal::ChunkCursor::new(&[u8], u64) -> core::result::Result<Self, decdn_seal::SealError>
+pub fn decdn_seal::ChunkCursor::next_len(&self) -> core::option::Option<usize>
+pub fn decdn_seal::ChunkCursor::open_next(&mut self, &[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_seal::SealError>
+pub fn decdn_seal::ChunkCursor::set_key(&mut self, decdn_seal::EpochKey)
+pub fn decdn_seal::ChunkCursor::wanted_epoch(&self) -> core::option::Option<u64>
 pub struct decdn_seal::ContentId(pub [u8; 16])
 impl decdn_seal::ContentId
 pub fn decdn_seal::ContentId::generate() -> core::result::Result<Self, decdn_seal::SealError>
@@ -32,6 +45,7 @@ pub type decdn_seal::ContentId::Err = decdn_seal::SealError
 pub fn decdn_seal::ContentId::from_str(&str) -> core::result::Result<Self, decdn_seal::SealError>
 pub struct decdn_seal::EpochKey
 impl decdn_seal::EpochKey
+pub const fn decdn_seal::EpochKey::content_id(&self) -> decdn_seal::ContentId
 pub const fn decdn_seal::EpochKey::epoch(&self) -> u64
 impl core::fmt::Debug for decdn_seal::EpochKey
 pub fn decdn_seal::EpochKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -47,7 +61,7 @@ pub fn decdn_seal::EpochKey::from_str(&str) -> core::result::Result<Self, decdn_
 pub struct decdn_seal::Grant
 pub decdn_seal::Grant::epoch: u64
 pub decdn_seal::Grant::signature: decdn_seal::GrantSignature
-pub decdn_seal::Grant::wrapped_key: alloc::vec::Vec<u8>
+pub decdn_seal::Grant::wrapped_key: [u8; 1168]
 impl decdn_seal::Grant
 pub fn decdn_seal::Grant::from_bytes(&[u8]) -> core::result::Result<Self, decdn_seal::GrantError>
 pub fn decdn_seal::Grant::open(&self, &decdn_seal::RecipientSecret, &decdn_seal::ServerVerifyingKey, &decdn_seal::ContentId) -> core::result::Result<decdn_seal::EpochKey, decdn_seal::GrantError>
@@ -130,6 +144,8 @@ pub fn decdn_seal::RecipientKey::from_bytes(&[u8]) -> core::result::Result<Self,
 pub fn decdn_seal::RecipientKey::to_bytes(&self) -> alloc::vec::Vec<u8>
 impl core::fmt::Debug for decdn_seal::RecipientKey
 pub fn decdn_seal::RecipientKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for decdn_seal::RecipientKey
+pub fn decdn_seal::RecipientKey::hash<H: core::hash::Hasher>(&self, &mut H)
 pub struct decdn_seal::RecipientSecret(_)
 impl decdn_seal::RecipientSecret
 pub fn decdn_seal::RecipientSecret::from_bytes(&[u8; 32]) -> Self
@@ -173,7 +189,9 @@ pub const decdn_seal::HEADER_LEN: usize
 pub const decdn_seal::RECIPIENT_KEY_LEN: usize
 pub const decdn_seal::SERVER_KEY_LEN: usize
 pub const decdn_seal::TAG_LEN: usize
+pub const decdn_seal::WRAPPED_KEY_LEN: usize
 pub trait decdn_seal::Entitlement
-pub fn decdn_seal::Entitlement::allows(&self, &decdn_seal::RecipientKey, &decdn_seal::ContentId, u64) -> bool
+pub fn decdn_seal::Entitlement::allows(&self, &decdn_seal::RecipientKey, &decdn_seal::ContentId, u64) -> core::result::Result<bool, decdn_seal::EntitlementError>
 pub fn decdn_seal::open(&decdn_seal::KeySet, &[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_seal::SealError>
 pub fn decdn_seal::seal(&decdn_seal::MasterKey, u32, &[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_seal::SealError>
+pub type decdn_seal::EntitlementError = alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>

@@ -392,6 +392,7 @@ subcommand, `run`; **`decdn`** is every command a human types. Run
 | `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up`, `close`, `reclaim`, `assign` |
 | `sponsor` | Sign capabilities on a pool you own over HTTP, for your backend to hand to its users ([docs](docs/sponsor.md)) |
 | `publish {…}` | Publisher control plane: `namespace create`; seat and unseat authorized origins with `assign` and `revoke` |
+| `seal`, `seal {key-gen,derive,open}` | Encrypt a file into a sealed blob, whose keys the publisher holds; make a master key, derive the key of one epoch, or decrypt a sealed blob on disk. `get --unseal` fetches and opens one ([overview](adr/architecture.md#sealed-content)) |
 | `origin {import}` | Write local content into a local filesystem origin store, offline and config-free |
 | `self-update` | Replace this binary with the latest release whose `SHA256SUMS.minisig` the embedded key verifies; `--check` only reports |
 
@@ -432,6 +433,7 @@ crates/
   protocol/     — wire format and ALPN message definitions (leaf crate)
   config-types/ — config-vocabulary value types shared by cache + common (leaf crate)
   bao-range/    — bao verified-range helpers and the origin-store layout (leaf crate, ADR 038)
+  seal/         — sealed-blob format: encrypted blobs under per-epoch keys (leaf crate)
   cache/        — cache engine wrapping iroh-blobs + origin pull-through
   client/       — `cdn/client/v1` paid-pull requester and buyer-side pool open, shared by node and cli
   incentive/    — payment pools, operator deposits, vouchers (alloy for Ethereum)

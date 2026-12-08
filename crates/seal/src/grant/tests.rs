@@ -1,16 +1,21 @@
 use crate::{
-    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GRANT_LEN, GRANT_REQUEST_LEN,
-    GRANT_SIGNATURE_LEN, Grant, GrantError, GrantRequest, GrantSignature, HEADER_LEN, Header,
-    KeyServer, MasterKey, Opener, RECIPIENT_KEY_LEN, RecipientKey, RecipientSecret, SERVER_KEY_LEN,
-    SealError, ServerKey, ServerVerifyingKey,
+    CHUNK_PLAINTEXT, ContentId, Entitlement, EntitlementError, EpochKey, GRANT_LEN,
+    GRANT_REQUEST_LEN, GRANT_SIGNATURE_LEN, Grant, GrantError, GrantRequest, GrantSignature,
+    HEADER_LEN, Header, KeyServer, MasterKey, Opener, RECIPIENT_KEY_LEN, RecipientKey,
+    RecipientSecret, SERVER_KEY_LEN, SealError, ServerKey, ServerVerifyingKey,
 };
 
 /// Allows the listed participants every epoch of every object.
 struct Allow(Vec<RecipientKey>);
 
 impl Entitlement for Allow {
-    fn allows(&self, participant: &RecipientKey, _: &ContentId, _: u64) -> bool {
-        self.0.contains(participant)
+    fn allows(
+        &self,
+        participant: &RecipientKey,
+        _: &ContentId,
+        _: u64,
+    ) -> Result<bool, EntitlementError> {
+        Ok(self.0.contains(participant))
     }
 }
 
@@ -90,7 +95,7 @@ fn entitled_participant_gets_a_key_that_opens_epoch_n_content() {
     assert_eq!(grant.epoch, 1);
     let key = grant.open(&alice(), &server_key(), &content_id).unwrap();
 
-    assert_eq!(key.epoch(), 1);
+    assert_eq!((key.content_id(), key.epoch()), (content_id, 1));
     assert_eq!(
         open_epoch(&sealed, 1, &key).unwrap(),
         sealed.plain[CHUNK_PLAINTEXT..2 * CHUNK_PLAINTEXT]
@@ -143,7 +148,11 @@ fn epoch_n_plus_1_key_cannot_open_epoch_n_content() {
     // Relabelled as epoch 1: its bytes still do not open epoch 1.
     let relabelled: EpochKey = next
         .to_string()
-        .replacen("seale1_2_", "seale1_1_", 1)
+        .replacen(
+            &format!("seale1_{content_id}_2_"),
+            &format!("seale1_{content_id}_1_"),
+            1,
+        )
         .parse()
         .unwrap();
     assert!(matches!(
@@ -348,4 +357,63 @@ fn grants_and_requests_round_trip_through_bytes() {
         decoded.open(&alice(), &server_key(), &sealed.header.content_id),
         Err(GrantError::BadSignature)
     ));
+}
+
+/// An entitlement whose records cannot be read.
+struct Unavailable;
+
+impl Entitlement for Unavailable {
+    fn allows(&self, _: &RecipientKey, _: &ContentId, _: u64) -> Result<bool, EntitlementError> {
+        Err("database is down".into())
+    }
+}
+
+/// An entitlement that cannot decide is an error apart from a refusal, with
+/// its cause.
+#[test]
+fn an_entitlement_that_fails_is_not_a_refusal() {
+    use std::error::Error as _;
+
+    let server = KeyServer::new(MasterKey::generate().unwrap(), signer(), Unavailable);
+    let err = server
+        .grant(&request(&alice(), ContentId([7; 16]), 0))
+        .unwrap_err();
+    assert!(matches!(err, GrantError::Entitlement(_)), "{err:?}");
+    assert_eq!(err.source().unwrap().to_string(), "database is down");
+}
+
+/// A participant key works as a map key, so an entitlement can look it up.
+#[test]
+fn a_recipient_key_is_a_map_key() {
+    let set: std::collections::HashSet<RecipientKey> = [alice().public()].into();
+    let decoded = RecipientKey::from_bytes(&alice().public().to_bytes()).unwrap();
+    assert!(set.contains(&decoded));
+    assert!(!set.contains(&bob().public()));
+}
+
+/// The keys of a seed match the ones an independent implementation derives,
+/// and a grant it writes opens to the epoch key it wrapped.
+#[test]
+fn grants_match_the_known_answers() {
+    use crate::test_support::{vector, vector_array, vector_content_id, vector_master};
+    use sha2::{Digest as _, Sha256};
+
+    let server = ServerKey::from_seed(&vector_array("server_seed")).verifying_key();
+    assert_eq!(
+        Sha256::digest(server.to_bytes()).as_slice(),
+        vector("server_key_sha256")
+    );
+    let me = RecipientSecret::from_bytes(&vector_array("recipient_secret"));
+    assert_eq!(
+        Sha256::digest(me.public().to_bytes()).as_slice(),
+        vector("recipient_key_sha256")
+    );
+
+    let id = vector_content_id();
+    let grant = Grant::from_bytes(&vector("grant_7")).unwrap();
+    let key = grant.open(&me, &server, &id).unwrap();
+    assert_eq!(
+        key.to_string(),
+        vector_master().epoch_key(&id, 7).to_string()
+    );
 }

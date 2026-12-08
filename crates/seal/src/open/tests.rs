@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CHUNK_PLAINTEXT, HEADER_LEN, Header, MasterKey, TAG_LEN, seal};
+use crate::{CHUNK_PLAINTEXT, ContentId, HEADER_LEN, Header, MasterKey, TAG_LEN, seal};
 
 const FULL: usize = CHUNK_PLAINTEXT + TAG_LEN;
 
@@ -190,11 +190,11 @@ fn missing_epoch_key_reports_the_epoch() {
     ];
     assert!(matches!(
         open(&set(&keys), &sealed),
-        Err(SealError::MissingEpochKey { epoch: 1 })
+        Err(SealError::MissingEpochKey { epoch: 1, .. })
     ));
     assert!(matches!(
         open(&KeySet::new(), &sealed),
-        Err(SealError::MissingEpochKey { epoch: 0 })
+        Err(SealError::MissingEpochKey { epoch: 0, .. })
     ));
 }
 
@@ -286,13 +286,98 @@ fn open_reader_fails_on_tamper_truncation_or_a_missing_key_and_stays_failed() {
     .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     let inner = err.into_inner().unwrap().downcast::<SealError>().unwrap();
-    assert!(matches!(*inner, SealError::MissingEpochKey { epoch: 2 }));
+    assert!(matches!(
+        *inner,
+        SealError::MissingEpochKey { epoch: 2, .. }
+    ));
 
-    // A length no sealed blob has is refused at the header.
+    // A length no sealed blob has is refused before the source is read.
     let err = read_all(
         OpenReader::new(sealed.as_slice(), len - 1, set(&keys)),
         4096,
     )
     .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+/// A key of another object neither shadows the master key nor opens a chunk,
+/// so keys of several objects can sit in one set.
+#[test]
+fn a_key_of_another_object_never_shadows_the_right_one() {
+    let master = MasterKey::generate().unwrap();
+    let plaintext = data(CHUNK_PLAINTEXT + 1);
+    let sealed = seal(&master, 1, &plaintext).unwrap();
+    let id = Header::decode(&sealed).unwrap().content_id;
+    let foreign = || {
+        MasterKey::generate()
+            .unwrap()
+            .epoch_key(&ContentId([7; 16]), 0)
+    };
+
+    let with_master = KeySet::new()
+        .with_epoch_key(foreign())
+        .with_master(master.clone());
+    assert_eq!(open(&with_master, &sealed).unwrap(), plaintext);
+
+    let with_keys: KeySet = [
+        foreign(),
+        master.epoch_key(&id, 0),
+        master.epoch_key(&id, 1),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(open(&with_keys, &sealed).unwrap(), plaintext);
+
+    let only_foreign: KeySet = [foreign()].into_iter().collect();
+    let err = open(&only_foreign, &sealed).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("no key for epoch 0 of object {id}")
+    );
+
+    // The right bytes under another object's id do not open a chunk.
+    let relabelled: EpochKey = master
+        .epoch_key(&id, 0)
+        .to_string()
+        .replace(&id.to_string(), &ContentId([7; 16]).to_string())
+        .parse()
+        .unwrap();
+    let header = Header::decode(&sealed).unwrap();
+    let opener = Opener::new(&header, sealed.len() as u64).unwrap();
+    assert!(matches!(
+        opener.open_chunk(0, &relabelled, &sealed[chunk_range(0)]),
+        Err(SealError::Authentication { chunk: 0, epoch: 0 })
+    ));
+}
+
+/// The cursor asks for each epoch's key once, at its first chunk, and stays in
+/// place when a chunk does not open.
+#[test]
+fn a_cursor_names_the_key_it_needs_and_stays_put_on_failure() {
+    let (_, sealed, keys) = sealed_three(2);
+    let mut cursor = ChunkCursor::new(&sealed, sealed.len() as u64).unwrap();
+    assert_eq!(cursor.header(), Header::decode(&sealed).unwrap());
+    assert_eq!(cursor.layout().chunks, 3);
+    let plaintext = data(2 * CHUNK_PLAINTEXT + 100);
+
+    assert_eq!(cursor.wanted_epoch(), Some(0));
+    assert!(matches!(
+        cursor.open_next(&sealed[chunk_range(0)]),
+        Err(SealError::MissingEpochKey { epoch: 0, .. })
+    ));
+    cursor.set_key(keys[0].clone());
+    assert_eq!(cursor.wanted_epoch(), None);
+    assert!(cursor.open_next(&sealed[chunk_range(1)]).is_err());
+
+    let mut out = Vec::new();
+    for (index, wanted) in [(0, None), (1, None), (2, Some(1))] {
+        assert_eq!(cursor.wanted_epoch(), wanted, "chunk {index}");
+        if wanted.is_some() {
+            cursor.set_key(keys[1].clone());
+        }
+        assert_eq!(cursor.next_len(), Some(chunk_range(index).len()));
+        out.extend(cursor.open_next(&sealed[chunk_range(index)]).unwrap());
+    }
+    assert_eq!(out, plaintext);
+    assert_eq!((cursor.next_len(), cursor.wanted_epoch()), (None, None));
 }

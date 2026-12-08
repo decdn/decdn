@@ -67,7 +67,7 @@ impl Opener {
     /// - [`SealError::BadLength`] when `index` is past the last chunk or `chunk`
     ///   is not exactly [`chunk_ciphertext_len`](Self::chunk_ciphertext_len) bytes.
     /// - [`SealError::Authentication`] when `key` is not the key of the chunk's
-    ///   epoch or the tag fails.
+    ///   object and epoch, or the tag fails.
     pub fn open_chunk(
         &self,
         index: u64,
@@ -82,7 +82,7 @@ impl Opener {
             chunk: index,
             epoch,
         };
-        if key.epoch() != epoch {
+        if key.epoch() != epoch || key.content_id() != self.header.content_id {
             return Err(failure);
         }
         let is_final = index + 1 == self.layout.chunks;
@@ -100,6 +100,102 @@ impl Opener {
     }
 }
 
+/// Opens a sealed blob's chunks in order, with no I/O of its own: the caller
+/// reads each chunk's ciphertext and supplies each epoch's key. [`OpenReader`]
+/// drives one over a blocking reader.
+///
+/// Feed it until [`next_len`](Self::next_len) is `None`:
+///
+/// 1. read the [`HEADER_LEN`] header bytes and build it with [`new`](Self::new);
+/// 2. when [`wanted_epoch`](Self::wanted_epoch) names an epoch, give its key to
+///    [`set_key`](Self::set_key);
+/// 3. read `next_len` bytes and pass them to [`open_next`](Self::open_next).
+#[derive(Debug, Clone)]
+pub struct ChunkCursor {
+    opener: Opener,
+    key: Option<EpochKey>,
+    next: u64,
+}
+
+impl ChunkCursor {
+    /// A cursor at the first chunk of a blob of `ciphertext_len` bytes (header
+    /// included) that starts with the bytes `header`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::BadHeader`] or [`SealError::BadLength`] when the
+    /// header or the length is malformed.
+    pub fn new(header: &[u8], ciphertext_len: u64) -> Result<Self, SealError> {
+        Ok(Self {
+            opener: Opener::new(&Header::decode(header)?, ciphertext_len)?,
+            key: None,
+            next: 0,
+        })
+    }
+
+    /// The blob's header.
+    #[must_use]
+    pub const fn header(&self) -> Header {
+        self.opener.header
+    }
+
+    /// The blob's plaintext length and chunk count.
+    #[must_use]
+    pub const fn layout(&self) -> Layout {
+        self.opener.layout
+    }
+
+    /// The ciphertext length of the next chunk, or `None` when every chunk is
+    /// open.
+    #[must_use]
+    pub fn next_len(&self) -> Option<usize> {
+        (self.next < self.opener.layout.chunks).then(|| self.opener.chunk_ciphertext_len(self.next))
+    }
+
+    /// The epoch of the next chunk, when the cursor does not hold its key.
+    #[must_use]
+    pub fn wanted_epoch(&self) -> Option<u64> {
+        self.next_len()?;
+        let epoch = self.opener.header.epoch_of(self.next);
+        self.key
+            .as_ref()
+            .is_none_or(|key| key.epoch() != epoch)
+            .then_some(epoch)
+    }
+
+    /// Gives the cursor the key of the next chunk's epoch.
+    pub fn set_key(&mut self, key: EpochKey) {
+        self.key = Some(key);
+    }
+
+    /// Opens the next chunk from its ciphertext and moves past it.
+    ///
+    /// # Errors
+    ///
+    /// - [`SealError::MissingEpochKey`] when the cursor holds no key.
+    /// - As [`Opener::open_chunk`] otherwise. The cursor does not move.
+    pub fn open_next(&mut self, chunk: &[u8]) -> Result<Vec<u8>, SealError> {
+        let Some(key) = &self.key else {
+            return Err(SealError::MissingEpochKey {
+                content_id: self.opener.header.content_id,
+                epoch: self.opener.header.epoch_of(self.next),
+            });
+        };
+        let plaintext = self.opener.open_chunk(self.next, key, chunk)?;
+        self.next += 1;
+        Ok(plaintext)
+    }
+
+    /// Takes the key of the next chunk's epoch from `keys`, unless the cursor
+    /// holds it.
+    fn key_from(&mut self, keys: &KeySet) -> Result<(), SealError> {
+        if let Some(epoch) = self.wanted_epoch() {
+            self.key = Some(keys.epoch_key(&self.opener.header.content_id, epoch)?);
+        }
+        Ok(())
+    }
+}
+
 /// Opens a whole sealed blob held in memory with the keys in `keys`. For a
 /// blob too large to hold, [`OpenReader`] opens it as a stream.
 ///
@@ -108,26 +204,20 @@ impl Opener {
 /// - [`SealError::BadHeader`] or [`SealError::BadLength`] when the header or the
 ///   blob size is malformed.
 /// - [`SealError::MissingEpochKey`] when a chunk's epoch has no key in `keys`.
-/// - [`SealError::Authentication`] when any chunk fails to open, which includes
-///   a blob cut short or extended.
+/// - [`SealError::Authentication`] when any chunk fails to open.
+///
+/// A blob cut short or extended is [`SealError::BadLength`] or
+/// [`SealError::Authentication`].
 pub fn open(keys: &KeySet, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
-    let header = Header::decode(sealed)?;
     let len = u64::try_from(sealed.len()).map_err(|_| SealError::BadLength)?;
-    let opener = Opener::new(&header, len)?;
-    let layout = opener.layout();
-    let mut out = Vec::with_capacity(usize::try_from(layout.plaintext_len).unwrap_or(0));
-    let mut offset = HEADER_LEN;
-    let mut key: Option<EpochKey> = None;
-    for index in 0..layout.chunks {
-        let epoch = header.epoch_of(index);
-        let key = match key.take() {
-            Some(held) if held.epoch() == epoch => key.insert(held),
-            _ => key.insert(keys.epoch_key(&header.content_id, epoch)?),
-        };
-        let end = offset + opener.chunk_ciphertext_len(index);
-        let chunk = sealed.get(offset..end).ok_or(SealError::Truncated)?;
-        out.extend_from_slice(&opener.open_chunk(index, key, chunk)?);
-        offset = end;
+    let mut cursor = ChunkCursor::new(sealed, len)?;
+    let mut out = Vec::with_capacity(usize::try_from(cursor.layout().plaintext_len).unwrap_or(0));
+    let mut rest = sealed.get(HEADER_LEN..).ok_or(SealError::BadHeader)?;
+    while let Some(len) = cursor.next_len() {
+        cursor.key_from(keys)?;
+        let (chunk, tail) = rest.split_at_checked(len).ok_or(SealError::BadLength)?;
+        out.extend_from_slice(&cursor.open_next(chunk)?);
+        rest = tail;
     }
     Ok(out)
 }
@@ -150,9 +240,7 @@ pub struct OpenReader<R> {
     source: R,
     keys: KeySet,
     ciphertext_len: u64,
-    opener: Option<Opener>,
-    key: Option<EpochKey>,
-    next_chunk: u64,
+    cursor: Option<ChunkCursor>,
     chunk: Vec<u8>,
     plaintext: Vec<u8>,
     drained: usize,
@@ -167,9 +255,7 @@ impl<R: Read> OpenReader<R> {
             source,
             keys,
             ciphertext_len,
-            opener: None,
-            key: None,
-            next_chunk: 0,
+            cursor: None,
             chunk: Vec::new(),
             plaintext: Vec::new(),
             drained: 0,
@@ -180,51 +266,32 @@ impl<R: Read> OpenReader<R> {
     /// The blob's plaintext length, once the first read has taken the header.
     #[must_use]
     pub fn plaintext_len(&self) -> Option<u64> {
-        self.opener
+        self.cursor
             .as_ref()
-            .map(|opener| opener.layout().plaintext_len)
-    }
-
-    /// Reads and checks the header, then builds the opener.
-    fn read_header(&mut self) -> io::Result<()> {
-        let mut bytes = [0u8; HEADER_LEN];
-        self.source.read_exact(&mut bytes)?;
-        let header = Header::decode(&bytes).map_err(invalid_data)?;
-        self.opener = Some(Opener::new(&header, self.ciphertext_len).map_err(invalid_data)?);
-        Ok(())
+            .map(|cursor| cursor.layout().plaintext_len)
     }
 
     /// Reads and opens the next chunk into the plaintext buffer, or returns
     /// `false` when every chunk is delivered.
     fn next_plaintext(&mut self) -> io::Result<bool> {
-        if self.opener.is_none() {
-            self.read_header()?;
-        }
-        let Some(opener) = &self.opener else {
+        let cursor = match &mut self.cursor {
+            Some(cursor) => cursor,
+            none => {
+                // A length no sealed blob has fails before the source is read.
+                Layout::from_ciphertext_len(self.ciphertext_len)?;
+                let mut header = [0u8; HEADER_LEN];
+                self.source.read_exact(&mut header)?;
+                none.insert(ChunkCursor::new(&header, self.ciphertext_len)?)
+            }
+        };
+        let Some(len) = cursor.next_len() else {
             return Ok(false);
         };
-        let index = self.next_chunk;
-        if index >= opener.layout().chunks {
-            return Ok(false);
-        }
-        let epoch = opener.header.epoch_of(index);
-        if self.key.as_ref().is_none_or(|key| key.epoch() != epoch) {
-            let key = self
-                .keys
-                .epoch_key(&opener.header.content_id, epoch)
-                .map_err(invalid_data)?;
-            self.key = Some(key);
-        }
-        self.chunk.resize(opener.chunk_ciphertext_len(index), 0);
+        cursor.key_from(&self.keys)?;
+        self.chunk.resize(len, 0);
         self.source.read_exact(&mut self.chunk)?;
-        let Some(key) = &self.key else {
-            return Ok(false);
-        };
-        self.plaintext = opener
-            .open_chunk(index, key, &self.chunk)
-            .map_err(invalid_data)?;
+        self.plaintext = cursor.open_next(&self.chunk)?;
         self.drained = 0;
-        self.next_chunk = index.saturating_add(1);
         Ok(true)
     }
 
@@ -268,15 +335,9 @@ impl<R> fmt::Debug for OpenReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenReader")
             .field("ciphertext_len", &self.ciphertext_len)
-            .field("next_chunk", &self.next_chunk)
             .field("keys", &self.keys)
             .finish_non_exhaustive()
     }
-}
-
-/// `err` as an [`io::Error`] of kind [`io::ErrorKind::InvalidData`].
-fn invalid_data(err: SealError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
 }
 
 #[cfg(test)]

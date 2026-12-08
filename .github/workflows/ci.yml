@@ -205,7 +205,9 @@ jobs:
           shared-key: doctest
           # Restore-only except on `main`; only `main` writes it (see clippy job).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --doc --workspace
+      # decdn-seal/grant: no shipped binary builds the key server, so its
+      # doctests run only when the feature is named.
+      - run: cargo test --doc --workspace --features decdn-seal/grant
 
   # NOTE: there is intentionally no separate "MSRV check" job. The workspace
   # MSRV (`rust-version`) equals the toolchain pinned in
@@ -480,8 +482,11 @@ jobs:
       # other unit-test module names that `.github/codeql/codeql-config.yml`
       # skips (`proptests.rs`, `test_support.rs`, `tests_support.rs`), so the
       # report measures production code only. Keep the two lists in sync.
+      #
+      # --features decdn-seal/grant: no shipped binary builds the key server, so
+      # its tests run only when the feature is named.
       - name: Run tests (with coverage instrumentation)
-        run: cargo llvm-cov nextest --workspace --cobertura --output-path cobertura.xml --no-tests=pass --no-clean --ignore-filename-regex '(^|/)(proptests|tests?_support)\.rs$'
+        run: cargo llvm-cov nextest --workspace --features decdn-seal/grant --cobertura --output-path cobertura.xml --no-tests=pass --no-clean --ignore-filename-regex '(^|/)(proptests|tests?_support)\.rs$'
 
       # Disk headroom after the profraw merge, logged even when the tests fail,
       # so an ENOSPC regression shows up as a number rather than a guess.

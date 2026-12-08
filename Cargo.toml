@@ -147,7 +147,7 @@ getrandom = "0.4"
 # (RFC 9180) base mode, the X-Wing hybrid KEM (X25519 + ML-KEM-768),
 # HKDF-SHA256 and ChaCha20-Poly1305, and signs each grant with both Ed25519 and
 # ML-DSA-44 (FIPS 204). Pure Rust on the RustCrypto crates.
-hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha"] }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "mlkem", "chacha"] }
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
 
 # Self-update plumbing (#2537): compare the running version with the release

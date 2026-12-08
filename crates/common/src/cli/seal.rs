@@ -17,7 +17,9 @@ use clap::{ArgGroup, Args, Subcommand};
 ///
 /// The master key stays with the publisher. The sealed blob is ordinary
 /// content: publish it with `decdn origin index` and hand a participant the
-/// epoch keys (`seal derive`) for the epochs they may read.
+/// epoch keys (`seal derive`) for the epochs they may read. `decdn get
+/// --unseal` and `seal open` open a blob from its start, so a participant who
+/// may read epoch N needs the keys of epochs 0 to N.
 ///
 /// A key flag takes the key as its text, as `env:NAME` to read the
 /// environment variable `NAME`, or as `-` to read it from stdin (a hidden
@@ -40,15 +42,17 @@ pub struct SealArgs {
 
     /// The sealed blob to write: a file, or `-` for stdout. A file is written
     /// atomically (a temp file in the same directory, renamed once the whole
-    /// blob is sealed), so a failed run leaves nothing at the path. It may not
+    /// blob is sealed), so a failed run leaves the path as it was. It may not
     /// be the input file. With `-o -`, a failed run leaves the bytes it
     /// already wrote on stdout.
     #[arg(short = 'o', long, value_name = "FILE", required = true)]
     pub output: Option<PathBuf>,
 
-    /// The size of one epoch in bytes, rounded up to a multiple of 65536. Each
-    /// epoch has its own key, so a participant given one epoch key reads that
-    /// epoch's bytes and no others. Without it, the whole blob is one epoch.
+    /// The size of one epoch in bytes, rounded up to a multiple of 65536. An
+    /// epoch is a run of the blob's bytes with its own key. A participant reads
+    /// from the start of the blob up to the first epoch they hold no key for,
+    /// and needs every epoch's key to open the blob into a file. Without it,
+    /// the whole blob is one epoch.
     #[arg(long, value_name = "BYTES")]
     pub epoch_size: Option<u64>,
 
@@ -69,8 +73,9 @@ pub enum SealCommand {
     /// Print a fresh random master key, `sealm1_<key>`, on stdout. Keep it
     /// secret: it opens every epoch of every object sealed under it.
     KeyGen,
-    /// Print the epoch key of one sealed object and epoch, `seale1_<epoch>_<key>`.
-    /// The key opens that epoch of that object and nothing else.
+    /// Print the epoch key of one sealed object and epoch,
+    /// `seale1_<content id>_<epoch>_<key>`. The key reads that epoch of that
+    /// object and nothing else.
     Derive(DeriveArgs),
     /// Decrypt a sealed blob already on disk into its plaintext, the way
     /// `decdn get --unseal` decrypts one as it downloads. Every chunk is
@@ -82,11 +87,13 @@ pub enum SealCommand {
 #[derive(Args, Clone, Debug)]
 pub struct OpenArgs {
     /// A key that opens the blob: the master key, `sealm1_<key>`, or an epoch
-    /// key, `seale1_<epoch>_<key>`. Repeat it to give the key of each epoch to
-    /// open. Each value is the key's text, `env:NAME` to read the environment
-    /// variable `NAME`, or `-` to read it from stdin. The keys must include
-    /// the master key or the key of epoch 0. A run stops at the first epoch
-    /// it holds no key for.
+    /// key, `seale1_<content id>_<epoch>_<key>`. Repeat it to give the key of
+    /// each epoch. Each value is the key's text, `env:NAME` to read the
+    /// environment variable `NAME`, or `-` to read it from stdin. A key given
+    /// as text shows in process listings such as `ps`: prefer `env:NAME` or
+    /// `-`. The blob opens from its start, so the keys must include the master
+    /// key or the key of epoch 0, and a run stops at the first epoch it holds
+    /// no key for: a file output needs the key of every epoch.
     #[arg(long, value_name = "KEY", required = true)]
     pub key: Vec<String>,
 
@@ -97,7 +104,7 @@ pub struct OpenArgs {
 
     /// The plaintext to write: a file, or `-` for stdout. A file is written
     /// atomically (a temp file in the same directory, renamed once the whole
-    /// blob is open), so a failed run leaves nothing at the path. It may not
+    /// blob is open), so a failed run leaves the path as it was. It may not
     /// be the input file. With `-o -`, a failed run leaves the plaintext of
     /// the chunks it already opened on stdout.
     #[arg(short = 'o', long, value_name = "FILE")]
@@ -105,8 +112,9 @@ pub struct OpenArgs {
 
     /// The blob's expected BLAKE3 hash, as `decdn:<hex>` or 64 hex digits.
     /// The input is hashed before any byte is opened, and a mismatch fails
-    /// the run. Without it, only the chunk tags vouch for the bytes, and any
-    /// holder of an epoch's key can forge that epoch.
+    /// the run. Without it, only the chunk tags vouch for the bytes: anyone
+    /// who holds the key of epoch 0 can forge the whole blob, and anyone who
+    /// holds a later epoch's key can forge that epoch or end the blob in it.
     #[arg(long, value_name = "HASH")]
     pub hash: Option<String>,
 }

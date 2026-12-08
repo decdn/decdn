@@ -6,8 +6,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use decdn_seal::{
-    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GrantRequest, HEADER_LEN, Header, KeyServer,
-    MasterKey, RecipientKey, RecipientSecret, SealError, ServerKey, ServerVerifyingKey, TAG_LEN,
+    CHUNK_PLAINTEXT, ContentId, Entitlement, EntitlementError, EpochKey, GrantRequest, HEADER_LEN,
+    Header, KeyServer, MasterKey, RecipientKey, RecipientSecret, SealError, ServerKey,
+    ServerVerifyingKey, TAG_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
@@ -230,7 +231,7 @@ async fn missing_key_for_a_later_epoch_errors_after_earlier_epochs_are_delivered
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(matches!(
         seal_error(&err),
-        SealError::MissingEpochKey { epoch: 2 }
+        SealError::MissingEpochKey { epoch: 2, .. }
     ));
 }
 
@@ -308,14 +309,18 @@ struct LateKeys(Mutex<Option<tokio::sync::oneshot::Receiver<EpochKey>>>);
 impl EpochKeys for LateKeys {
     fn key(
         &self,
-        _header: Header,
+        header: Header,
         epoch: u64,
     ) -> Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>> {
         let rx = self.0.lock().unwrap().take();
+        let missing = move || SealError::MissingEpochKey {
+            content_id: header.content_id,
+            epoch,
+        };
         Box::pin(async move {
             match rx {
-                Some(rx) => rx.await.map_err(|_| SealError::MissingEpochKey { epoch }),
-                None => Err(SealError::MissingEpochKey { epoch }),
+                Some(rx) => rx.await.map_err(|_| missing()),
+                None => Err(missing()),
             }
         })
     }
@@ -388,8 +393,13 @@ async fn a_failed_reader_keeps_failing() {
 struct Epochs(Vec<u64>);
 
 impl Entitlement for Epochs {
-    fn allows(&self, _: &RecipientKey, _: &ContentId, epoch: u64) -> bool {
-        self.0.contains(&epoch)
+    fn allows(
+        &self,
+        _: &RecipientKey,
+        _: &ContentId,
+        epoch: u64,
+    ) -> Result<bool, EntitlementError> {
+        Ok(self.0.contains(&epoch))
     }
 }
 
@@ -417,7 +427,10 @@ impl EpochKeys for GrantedKeys {
             .server
             .grant(&request)
             .and_then(|grant| grant.open(&self.me, &self.server_key, &header.content_id))
-            .map_err(|_| SealError::MissingEpochKey { epoch });
+            .map_err(|_| SealError::MissingEpochKey {
+                content_id: header.content_id,
+                epoch,
+            });
         Box::pin(std::future::ready(key))
     }
 }
@@ -455,6 +468,33 @@ async fn content_spanning_an_epoch_boundary_unseals_with_grants_for_both_epochs(
     assert_eq!(delivered, plain[..2 * CHUNK_PLAINTEXT]);
     assert!(matches!(
         seal_error(&err),
-        SealError::MissingEpochKey { epoch: 1 }
+        SealError::MissingEpochKey { epoch: 1, .. }
     ));
+}
+
+/// A key source whose lookup fails.
+struct UnreachableKeys;
+
+impl EpochKeys for UnreachableKeys {
+    fn key(
+        &self,
+        _: Header,
+        _: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>> {
+        let err = io::Error::new(io::ErrorKind::TimedOut, "key server timed out");
+        Box::pin(std::future::ready(Err(err.into())))
+    }
+}
+
+/// A key lookup that fails is its own I/O error, so a caller can tell a key
+/// server that timed out from a blob that does not open.
+#[tokio::test]
+async fn a_failed_key_lookup_keeps_its_own_error_kind() {
+    let master = MasterKey::generate().unwrap();
+    let blob = sealed(&master, 0, &plaintext(10));
+    let len = len_of(&blob);
+    let mut reader = UnsealReader::new(io::Cursor::new(blob), len, UnreachableKeys);
+    let err = reader.read(&mut [0u8; 16]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(err.to_string(), "key server timed out");
 }

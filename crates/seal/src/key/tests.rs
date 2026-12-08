@@ -11,8 +11,9 @@ fn master_and_epoch_key_text_round_trip() {
     let id = ContentId::generate().unwrap();
     let epoch_key = master.epoch_key(&id, 7);
     let text = epoch_key.to_string();
-    assert!(text.starts_with("seale1_7_"));
+    assert!(text.starts_with(&format!("seale1_{id}_7_")));
     let parsed: EpochKey = text.parse().unwrap();
+    assert_eq!(parsed.content_id(), id);
     assert_eq!(parsed.epoch(), 7);
     assert_eq!(parsed.to_string(), text);
     assert_eq!(parsed.as_bytes(), epoch_key.as_bytes());
@@ -39,15 +40,16 @@ fn key_text_rejects_wrong_prefix_length_and_epoch() {
     assert!(format!("sealm1_{body}A").parse::<MasterKey>().is_err());
     assert!("sealm1_".parse::<MasterKey>().is_err());
     // Bad epoch: missing, empty, signed, non-numeric, out of range.
-    assert!(format!("seale1_{body}").parse::<EpochKey>().is_err());
-    assert!(format!("seale1__{body}").parse::<EpochKey>().is_err());
-    assert!(format!("seale1_+3_{body}").parse::<EpochKey>().is_err());
-    assert!(format!("seale1_x_{body}").parse::<EpochKey>().is_err());
-    assert!(
-        format!("seale1_18446744073709551616_{body}")
-            .parse::<EpochKey>()
-            .is_err()
-    );
+    for epoch in ["", "_", "+3_", "x_", "18446744073709551616_"] {
+        let text = format!("seale1_{id}_{epoch}{body}");
+        assert!(text.parse::<EpochKey>().is_err(), "epoch {epoch:?}");
+    }
+    assert!(format!("seale1_{id}_3_{body}").parse::<EpochKey>().is_ok());
+    // Bad content id: missing, short, not hex.
+    for id in ["", "ab_", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_"] {
+        let text = format!("seale1_{id}3_{body}");
+        assert!(text.parse::<EpochKey>().is_err(), "content id {id:?}");
+    }
     // Not base64url.
     assert!(
         format!("sealm1_{}", "!".repeat(43))
@@ -68,13 +70,16 @@ fn key_debug_hides_bytes() {
     let body = master.to_string();
     let body = body.strip_prefix("sealm1_").unwrap();
     let epoch_text = epoch_key.to_string();
-    let epoch_body = epoch_text.strip_prefix("seale1_1_").unwrap();
+    let epoch_body = epoch_text.strip_prefix(&format!("seale1_{id}_1_")).unwrap();
     for shown in [format!("{master:?}"), format!("{epoch_key:?}")] {
         assert!(!shown.contains(body), "{shown}");
         assert!(!shown.contains(epoch_body), "{shown}");
     }
     assert_eq!(format!("{master:?}"), "MasterKey(..)");
-    assert_eq!(format!("{epoch_key:?}"), "EpochKey { epoch: 1, key: .. }");
+    assert_eq!(
+        format!("{epoch_key:?}"),
+        format!("EpochKey {{ content_id: {id}, epoch: 1, key: .. }}")
+    );
 }
 
 #[test]
@@ -82,12 +87,12 @@ fn epoch_text_rejects_leading_zeros_but_accepts_zero() {
     let master = MasterKey::generate().unwrap();
     let id = ContentId::generate().unwrap();
     let zero = master.epoch_key(&id, 0).to_string();
-    assert!(zero.starts_with("seale1_0_"));
     assert_eq!(zero.parse::<EpochKey>().unwrap().epoch(), 0);
-    let body = zero.strip_prefix("seale1_0_").unwrap();
-    assert!(format!("seale1_00_{body}").parse::<EpochKey>().is_err());
-    assert!(format!("seale1_01_{body}").parse::<EpochKey>().is_err());
-    assert!(format!("seale1_10_{body}").parse::<EpochKey>().is_ok());
+    let body = zero.strip_prefix(&format!("seale1_{id}_0_")).unwrap();
+    for (epoch, ok) in [("00", false), ("01", false), ("10", true)] {
+        let parsed = format!("seale1_{id}_{epoch}_{body}").parse::<EpochKey>();
+        assert_eq!(parsed.is_ok(), ok, "epoch {epoch}");
+    }
 }
 
 #[test]
@@ -117,4 +122,15 @@ fn content_id_hex_round_trips_and_rejects_bad_text() {
         ContentId::generate().unwrap(),
         ContentId::generate().unwrap()
     );
+}
+
+/// Epoch keys match the ones an independent implementation derives.
+#[test]
+fn epoch_keys_match_the_known_answers() {
+    use crate::test_support::{vector, vector_content_id, vector_master};
+
+    for (epoch, name) in [(0, "epoch_key_0"), (7, "epoch_key_7")] {
+        let key = vector_master().epoch_key(&vector_content_id(), epoch);
+        assert_eq!(key.as_bytes().as_slice(), vector(name), "{name}");
+    }
 }

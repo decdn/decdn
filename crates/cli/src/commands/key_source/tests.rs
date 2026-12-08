@@ -85,3 +85,17 @@ fn other_text_is_an_error_that_does_not_echo_it() {
     assert!(!err.contains("hunter2"), "{err}");
     assert!(err.contains("env:NAME"), "{err}");
 }
+
+/// A key typed after `env:` is not a variable name, and the error does not
+/// repeat it.
+#[test]
+fn a_key_after_env_is_an_error_that_does_not_echo_it() {
+    let taken = AtomicBool::new(false);
+    for spec in ["env:sealm1_hunter2", "env:seale1_00_0_hunter2"] {
+        let err = resolve(spec, no_env, no_stdin, &taken)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(err.contains("not a key"), "{err}");
+    }
+}

@@ -6,7 +6,8 @@ use clap::Parser as _;
 use decdn_common::cli::{Cli, Command, DeriveArgs, OpenArgs, SealArgs, SealCommand};
 use decdn_seal::{CHUNK_PLAINTEXT, EpochKey, HEADER_LEN, Header, MasterKey};
 
-use super::{derived_key, open, seal_into, sealed};
+use super::{derived_key, open, open_until, seal_into, sealed};
+use crate::commands::interrupt::Interrupted;
 
 const CHUNK: usize = CHUNK_PLAINTEXT;
 
@@ -343,7 +344,8 @@ fn derive_from_blob_and_from_content_id_agree() {
     .unwrap();
 
     assert_eq!(from_blob, from_id);
-    assert!(from_blob.starts_with("seale1_0_"), "{from_blob}");
+    let prefix = format!("seale1_{content_id}_0_");
+    assert!(from_blob.starts_with(&prefix), "{from_blob}");
 }
 
 /// The parser holds exactly one of `--blob` and `--content-id`: both, or
@@ -528,11 +530,46 @@ async fn open_without_a_later_epoch_key_leaves_no_output() {
     let err = open_file(&blob, dir.path(), &[first], &[])
         .await
         .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("open the sealed blob"),
-        "{err:#}"
-    );
+    let msg = format!("{err:#}");
+    assert!(msg.contains("open the sealed blob"), "{msg}");
+    assert!(msg.contains("pass --key with the key for epoch 1"), "{msg}");
     assert!(!dir.path().join("plain.bin").exists());
+}
+
+/// A signal that stops `seal open` while the plaintext fills its temp file
+/// removes the temp file and leaves the output as it was.
+#[tokio::test]
+async fn a_stopped_open_leaves_no_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate().unwrap();
+    let (_, blob) = seal_file(&master, dir.path(), &plain(8 * CHUNK), &[])
+        .await
+        .unwrap();
+    let output = dir.path().join("plain.bin");
+    std::fs::write(&output, b"earlier").unwrap();
+    let staged = || {
+        std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_string_lossy().starts_with(".decdn-staged-")
+        })
+    };
+    let key = master.to_string();
+    let (i, o) = (blob.to_str().unwrap(), output.to_str().unwrap());
+    let args = open_args(&["--key", &key, "-i", i, "-o", o]);
+
+    // The signal arrives once the temp file exists.
+    let stop = std::future::poll_fn(|cx| {
+        if staged() {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    });
+    let err = open_until(&args, stop).await.unwrap_err();
+
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    assert!(!staged(), "the temp file is removed");
+    assert_eq!(std::fs::read(&output).unwrap(), b"earlier");
 }
 
 #[tokio::test]

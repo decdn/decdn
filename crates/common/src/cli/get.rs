@@ -194,23 +194,26 @@ pub struct GetArgs {
     pub json: bool,
 
     /// Open a sealed blob (`decdn seal`) and write its plaintext. Repeatable.
-    /// Each value is an epoch key, `seale1_<epoch>_<key>`, which opens that
-    /// one epoch, or the master key, `sealm1_<key>`, which opens every epoch
-    /// (one master key per run). A key is given as its text, as `env:NAME` to
+    /// Each value is an epoch key, `seale1_<content id>_<epoch>_<key>`, which
+    /// opens that one epoch of that object, or the master key,
+    /// `sealm1_<key>`, which opens every epoch (one master key per run). A key is given as its text, as `env:NAME` to
     /// read the environment variable `NAME`, or as `-` to read it from stdin
     /// (a hidden prompt on a terminal, the first line otherwise; one `-` per
     /// run). A key given as text shows in process listings such as `ps`:
-    /// prefer `env:NAME` or `-`. The keys must open epoch 0, which holds the
-    /// first chunk: the master key or an epoch-0 key.
+    /// prefer `env:NAME` or `-`. The blob opens from its start, so the keys
+    /// must include the master key or the key of epoch 0.
     ///
     /// Takes a blob URI, or an entry URI with `-o -`; `-o` may not name a
-    /// directory. Each chunk's plaintext
-    /// is written only after the chunk authenticates; a chunk that fails, or
-    /// an epoch with no key, ends the run with an error that names it. With
-    /// `-o -`, the chunks before it are already on stdout. A file destination
-    /// fills a temp file in the same directory and renames it into place once
-    /// every chunk opens. It keeps no resume state: a run that stops starts
-    /// again from the first byte.
+    /// directory. Each chunk's plaintext is written only after the chunk
+    /// authenticates; a chunk that fails, or an epoch with no key, ends the
+    /// run with an error that names it.
+    ///
+    /// With `-o -`, the blob opens as it streams, so the chunks before a
+    /// failure are already on stdout. A file needs the key of every epoch:
+    /// the sealed blob downloads to `<FILE>.decdn-sealed`, and resumes like
+    /// any download, then opens into the file and is removed. If it does not
+    /// open, it stays, and a run with the right keys opens it without
+    /// fetching it again. Both files are on disk until the blob is open.
     #[arg(long, value_name = "KEY", action = clap::ArgAction::Append, conflicts_with = "dry_run")]
     pub unseal: Vec<String>,
 

@@ -14,9 +14,9 @@
 //!
 //! The URI's `ns` is the namespace hint of either route.
 //!
-//! With `--unseal`, the blob route opens a sealed blob (`decdn-seal`) as it
-//! streams and writes its plaintext. The keys resolve and parse before any
-//! other step.
+//! With `--unseal`, the blob route opens a sealed blob (`decdn-seal`) and
+//! writes its plaintext: as it streams to stdout, or once the sealed blob is
+//! downloaded for a file. The keys resolve and parse before any other step.
 //!
 //! Every route that paid ends with the run's pull receipt (`receipt`): the
 //! block names what landed, the nodes that served it and what they were paid,
@@ -126,13 +126,10 @@ fn with_resume_hint<T>(args: &GetArgs, result: anyhow::Result<T>) -> anyhow::Res
 /// The directory a stopped run must run again from to resume: the current
 /// directory, which a default destination or a relative `-o` resolves against.
 /// `None` for an absolute `-o`, whose resume state a re-run from any directory
-/// finds, for `-o -` and `--unseal`, which keep none, and when the current
-/// directory cannot be read.
+/// finds, for `-o -`, which keeps none, and when the current directory cannot
+/// be read.
 fn resume_dir(args: &GetArgs) -> Option<PathBuf> {
-    if args.output.as_deref().is_some_and(Path::is_absolute)
-        || is_stdout(args)
-        || !args.unseal.is_empty()
-    {
+    if args.output.as_deref().is_some_and(Path::is_absolute) || is_stdout(args) {
         return None;
     }
     std::env::current_dir().ok()

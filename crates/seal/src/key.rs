@@ -69,7 +69,11 @@ impl MasterKey {
         Hkdf::<Sha256>::new(Some(&content_id.0), &self.0)
             .expand(&info, &mut key)
             .expect("32 bytes is within the HKDF-SHA256 output limit");
-        EpochKey { epoch, key }
+        EpochKey {
+            content_id: *content_id,
+            epoch,
+            key,
+        }
     }
 }
 
@@ -100,17 +104,28 @@ impl FromStr for MasterKey {
     }
 }
 
-/// The key of one epoch of one sealed object. It opens that epoch and nothing
-/// else. Its text form is `seale1_<epoch>_<key>`: the epoch number is part of
-/// the text, so a set of keys is self-describing. The bytes are zeroed on drop
-/// and `Debug` shows the epoch only.
+/// The key of one epoch of one sealed object. It reads that epoch and nothing
+/// else. Its text form is `seale1_<content id>_<epoch>_<key>`: the object and
+/// the epoch are part of the text, so keys of several objects can sit in one
+/// [`KeySet`]. The bytes are zeroed on drop and `Debug` omits them.
+///
+/// The cipher is symmetric, so a holder can also encrypt under the key. A
+/// reader that needs to know the bytes are the publisher's checks the blob's
+/// BLAKE3 hash.
 #[derive(Clone)]
 pub struct EpochKey {
+    content_id: ContentId,
     epoch: u64,
     key: [u8; KEY_LEN],
 }
 
 impl EpochKey {
+    /// The object this key belongs to.
+    #[must_use]
+    pub const fn content_id(&self) -> ContentId {
+        self.content_id
+    }
+
     /// The epoch this key opens.
     #[must_use]
     pub const fn epoch(&self) -> u64 {
@@ -122,10 +137,15 @@ impl EpochKey {
         &self.key
     }
 
-    /// The key of `epoch` from its raw bytes, as a grant carries them.
+    /// The key of `epoch` of the object `content_id` from its raw bytes, as a
+    /// grant carries them.
     #[cfg(feature = "grant")]
-    pub(crate) const fn from_raw(epoch: u64, key: [u8; KEY_LEN]) -> Self {
-        Self { epoch, key }
+    pub(crate) const fn from_raw(content_id: ContentId, epoch: u64, key: [u8; KEY_LEN]) -> Self {
+        Self {
+            content_id,
+            epoch,
+            key,
+        }
     }
 }
 
@@ -137,13 +157,23 @@ impl Drop for EpochKey {
 
 impl fmt::Debug for EpochKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "EpochKey {{ epoch: {}, key: .. }}", self.epoch)
+        write!(
+            f,
+            "EpochKey {{ content_id: {}, epoch: {}, key: .. }}",
+            self.content_id, self.epoch
+        )
     }
 }
 
 impl fmt::Display for EpochKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{EPOCH_PREFIX}{}_{}", self.epoch, encode_key(&self.key))
+        write!(
+            f,
+            "{EPOCH_PREFIX}{}_{}_{}",
+            self.content_id,
+            self.epoch,
+            encode_key(&self.key)
+        )
     }
 }
 
@@ -152,6 +182,8 @@ impl FromStr for EpochKey {
 
     fn from_str(text: &str) -> Result<Self, SealError> {
         let rest = text.strip_prefix(EPOCH_PREFIX).ok_or(SealError::BadKey)?;
+        let (content_id, rest) = rest.split_once('_').ok_or(SealError::BadKey)?;
+        let content_id = content_id.parse().map_err(|_| SealError::BadKey)?;
         // The base64url alphabet contains `_`, so split at the first one: the
         // epoch is decimal digits and holds none.
         let (epoch, body) = rest.split_once('_').ok_or(SealError::BadKey)?;
@@ -164,6 +196,7 @@ impl FromStr for EpochKey {
         }
         let epoch = epoch.parse::<u64>().map_err(|_| SealError::BadKey)?;
         Ok(Self {
+            content_id,
             epoch,
             key: decode_key(body)?,
         })
@@ -208,10 +241,11 @@ impl FromStr for ContentId {
     }
 }
 
-/// The keys a reader holds for sealed blobs: epoch keys, a master key, or
-/// both. A held key for the epoch wins; otherwise the master key derives it
-/// from the blob's content id; otherwise the epoch has no key. `Debug` shows
-/// the epochs held and whether a master key is set, never a key.
+/// The keys a reader holds for sealed blobs: epoch keys of any number of
+/// objects, a master key, or both. A held key for the object and epoch wins;
+/// otherwise the master key derives it; otherwise the epoch has no key.
+/// `Debug` shows the objects and epochs held and whether a master key is set,
+/// never a key.
 #[derive(Clone, Default)]
 pub struct KeySet {
     epoch_keys: Vec<EpochKey>,
@@ -225,7 +259,7 @@ impl KeySet {
         Self::default()
     }
 
-    /// Adds `key`, which opens its own epoch.
+    /// Adds `key`, which opens its own epoch of its own object.
     #[must_use]
     pub fn with_epoch_key(mut self, key: EpochKey) -> Self {
         self.epoch_keys.push(key);
@@ -244,15 +278,22 @@ impl KeySet {
     /// # Errors
     ///
     /// Returns [`SealError::MissingEpochKey`] when the set holds no key for
-    /// `epoch` and no master key.
+    /// `epoch` of `content_id` and no master key.
     pub fn epoch_key(&self, content_id: &ContentId, epoch: u64) -> Result<EpochKey, SealError> {
-        if let Some(key) = self.epoch_keys.iter().find(|key| key.epoch() == epoch) {
+        let held = self
+            .epoch_keys
+            .iter()
+            .find(|key| key.content_id == *content_id && key.epoch == epoch);
+        if let Some(key) = held {
             return Ok(key.clone());
         }
         self.master
             .as_ref()
             .map(|master| master.epoch_key(content_id, epoch))
-            .ok_or(SealError::MissingEpochKey { epoch })
+            .ok_or(SealError::MissingEpochKey {
+                content_id: *content_id,
+                epoch,
+            })
     }
 }
 

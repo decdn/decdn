@@ -1092,41 +1092,54 @@ async fn stdout_stream_with_unseal_writes_the_plaintext() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A file destination with `--unseal` fills a temp file beside it and renames
-/// it into place only once every chunk opens. A failed run leaves no file at
-/// the destination and no temp file or resume store beside it.
+/// A downloaded sealed blob opens into its destination and is removed. With
+/// the wrong keys it stays, the error names it, and the destination keeps what
+/// it held; a later run with the right keys finds it and opens it.
 #[tokio::test]
-async fn file_output_with_unseal_writes_the_plaintext_atomically() -> anyhow::Result<()> {
+async fn a_sealed_download_opens_into_its_file_and_stays_when_it_does_not() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let dest = dir.path().join("out.bin");
-    let listing = || -> Vec<std::ffi::OsString> {
-        std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect()
-    };
-
+    let sealed = sealed_path(&dest)?;
+    assert_eq!(sealed, dir.path().join("out.bin.decdn-sealed"));
     let (plain, blob, master) = sealed_blob(200_000, 0);
-    let keys = KeySet::new().with_master(master);
-    let staged = StagedOutput::beside(&dest)?;
-    let mut sink = staged.sink()?;
-    stream_fixture(blob.clone(), Some(&keys), None, &mut sink).await?;
-    drop(sink);
-    assert!(!dest.exists(), "the destination appears only on persist");
-    staged.persist()?;
-    assert_eq!(std::fs::read(&dest)?, plain);
-    assert_eq!(listing(), vec![std::ffi::OsString::from("out.bin")]);
+    let hash = *blake3::hash(&blob).as_bytes();
+    std::fs::write(&dest, b"earlier")?;
+    assert!(!holds_blob(&sealed, hash).await, "no file");
+    std::fs::write(&sealed, &blob)?;
+    assert!(holds_blob(&sealed, hash).await);
+    assert!(!holds_blob(&sealed, [0; 32]).await, "another blob");
 
-    std::fs::remove_file(&dest)?;
     let other = KeySet::new().with_master(decdn_seal::MasterKey::generate()?);
-    let staged = StagedOutput::beside(&dest)?;
-    let mut sink = staged.sink()?;
-    let failed = stream_fixture(blob, Some(&other), None, &mut sink).await;
-    drop(sink);
-    drop(staged);
-    assert!(failed.is_err(), "a wrong key fails the stream");
-    assert!(listing().is_empty(), "nothing is left: {:?}", listing());
+    let err = open_download(&sealed, other, &dest).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&sealed.display().to_string()), "{msg}");
+    assert!(
+        msg.contains("pass --unseal with the key for epoch 0"),
+        "{msg}"
+    );
+    assert_eq!(std::fs::read(&dest)?, b"earlier");
+    assert_eq!(std::fs::read(&sealed)?, blob);
+
+    open_download(&sealed, KeySet::new().with_master(master), &dest).await?;
+    assert_eq!(std::fs::read(&dest)?, plain);
+    let left: Vec<_> = std::fs::read_dir(dir.path())?
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["out.bin"]);
     Ok(())
+}
+
+/// `--unseal` refuses a blob whose size no sealed blob has, before its bytes
+/// are fetched.
+#[test]
+fn a_size_no_sealed_blob_has_is_refused() {
+    let (_, blob, _) = sealed_blob(200_000, 0);
+    ensure_sealed_size(u64::try_from(blob.len()).unwrap()).unwrap();
+    let header = u64::try_from(decdn_seal::HEADER_LEN).unwrap();
+    for size in [0, header, header + 1] {
+        let err = ensure_sealed_size(size).unwrap_err().to_string();
+        assert!(err.contains("drop --unseal"), "{err}");
+    }
 }
 
 /// A chunk that fails authentication after earlier chunks went out ends the
@@ -1182,7 +1195,11 @@ async fn unseal_names_the_epoch_when_its_key_is_missing() -> anyhow::Result<()> 
 
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("unseal: no key for epoch 2 (pass --unseal with the key for epoch 2"),
+        msg.contains("unseal: no key for epoch 2 of object "),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("(pass --unseal with the key for epoch 2, or the master key)"),
         "{msg}"
     );
     assert!(!msg.contains("verified stream"), "{msg}");
@@ -1247,34 +1264,24 @@ async fn seal_then_get_unseal_round_trips() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A persisted staged file reports its length, which `decdn get` prints as
-/// the `fetched N bytes -> path` summary, as a downloaded file's summary.
+/// A persisted staged file reports its length, which `decdn get --unseal`
+/// prints.
 #[test]
-fn persisting_a_staged_output_returns_its_length_for_the_summary() -> anyhow::Result<()> {
+fn persisting_a_staged_output_returns_its_length() -> anyhow::Result<()> {
     use std::io::Write as _;
 
     let dir = tempfile::tempdir()?;
     let dest = dir.path().join("out.bin");
     let staged = StagedOutput::beside(&dest)?;
-    staged.temp.as_file().write_all(&[7u8; 1234])?;
+    staged.writer()?.write_all(&[7u8; 1234])?;
 
-    assert_eq!(staged.dest(), dest);
-    let len = staged.persist()?;
-
-    assert_eq!(len, 1234);
+    assert_eq!(staged.persist()?, 1234);
     assert_eq!(std::fs::metadata(&dest)?.len(), 1234);
-    let idle = DeliveryMeter {
-        state: Arc::new(Mutex::new(SpeedState::default())),
-    };
-    assert_eq!(
-        fetch_summary_line(len, &idle, &dest),
-        format!("fetched 1234 bytes -> {}", dest.display())
-    );
     Ok(())
 }
 
 /// A persisted staged file has the mode `File::create` gives under the same
-/// umask, not the private 0600 of a temp file.
+/// umask. Until then only its owner can read it.
 #[cfg(unix)]
 #[test]
 fn a_persisted_staged_output_has_the_mode_file_create_gives() -> anyhow::Result<()> {
@@ -1284,11 +1291,13 @@ fn a_persisted_staged_output_has_the_mode_file_create_gives() -> anyhow::Result<
     let reference = dir.path().join("reference.bin");
     std::fs::File::create(&reference)?;
     let dest = dir.path().join("out.bin");
-    StagedOutput::beside(&dest)?.persist()?;
+    let staged = StagedOutput::beside(&dest)?;
 
     let mode = |path: &std::path::Path| -> anyhow::Result<u32> {
         Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
     };
+    assert_eq!(mode(staged.temp.path())?, 0o600);
+    staged.persist()?;
     assert_eq!(mode(&dest)?, mode(&reference)?);
     Ok(())
 }

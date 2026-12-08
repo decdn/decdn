@@ -6,14 +6,16 @@ Part of [deCDN](https://github.com/decdn/decdn) — a decentralized CDN where no
 
 The sealed-blob format: a 26-byte header followed by 64 KiB chunks of ChaCha20-Poly1305
 ciphertext. A publisher's master key and a per-object content id derive one key per epoch
-(a run of chunks), so a holder of an epoch key opens exactly one epoch of one object.
+(a run of chunks, not a span of time), so a holder of an epoch key reads exactly one epoch
+of one object. The cipher is symmetric, so a key holder can also encrypt: the blob's BLAKE3
+hash is what shows that the bytes are the publisher's.
 
-The `grant` feature adds the publisher's key server for rotating-epoch content: given a
-participant's X-Wing key, a content id and an epoch that the application's entitlement
-allows, it answers with the epoch key HPKE-wrapped to that participant and signed with
-both Ed25519 and ML-DSA-44. Each step pairs a classical and a post-quantum primitive
-(X-Wing is X25519 + ML-KEM-768), and a grant needs both halves. A participant keeps every epoch it was granted, so the epoch length is the
-revocation window.
+The `grant` feature adds the publisher's key server: given a participant's X-Wing key, a
+content id and an epoch that the application's entitlement allows, it answers with the epoch
+key HPKE-wrapped to that participant and signed with both Ed25519 and ML-DSA-44. Each
+public-key step pairs a classical and a post-quantum primitive (X-Wing is X25519 +
+ML-KEM-768), and a grant needs both halves. A participant keeps every epoch key it was
+granted: the server can withhold only the epochs it has not granted yet.
 
 A leaf crate: no other `decdn-*` crate, no async runtime, no networking.
 
@@ -40,6 +42,12 @@ assert_eq!(plaintext, b"hello");
 
 `decdn_seal::seal` and `decdn_seal::open` do the same on whole buffers. The
 crate docs walk through a key-server grant under the `grant` feature.
+
+## Test vectors
+
+[`testdata/vectors.txt`](https://github.com/decdn/decdn/blob/main/crates/seal/testdata/vectors.txt)
+holds known answers for both formats. `testdata/vectors.py` computes them with no code of
+this crate.
 
 ## License
 

@@ -352,14 +352,18 @@ fn unseal_rejected_on_bundle_uri() {
     parse_and_check(&get_args(&[&entry, "-o", "-", "--unseal", &key])).unwrap();
 }
 
-/// An unsealed run keeps no resume state, so a stop names no directory to
-/// run it again from.
+/// An unsealed run to a file resumes its download, so a stop names the
+/// directory to run it again from; to stdout it keeps nothing to resume.
 #[test]
-fn an_unsealed_run_names_no_resume_dir() {
+fn an_unsealed_run_to_a_file_names_its_resume_dir() {
     let uri = format!("decdn:{HEX}");
-    assert!(super::resume_dir(&get_args(&[&uri, "-o", "out.bin"])).is_some());
-    let args = get_args(&[&uri, "-o", "out.bin", "--unseal", "env:K"]);
-    assert!(super::resume_dir(&args).is_none());
+    let file = get_args(&[&uri, "-o", "out.bin", "--unseal", "env:K"]);
+    assert_eq!(
+        super::resume_dir(&file),
+        Some(std::env::current_dir().unwrap())
+    );
+    let stdout = get_args(&[&uri, "-o", "-", "--unseal", "env:K"]);
+    assert_eq!(super::resume_dir(&stdout), None);
 }
 
 /// `--unseal` and `--dry-run` do not go together: a dry run writes no

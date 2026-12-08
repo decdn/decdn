@@ -612,10 +612,10 @@ async fn fetch_target(
         unseal: unseal.cloned(),
     };
     match &uri.target {
-        UriTarget::Blob => fetch_to_output(host, payer, &blob(uri.hash), timings).await,
+        UriTarget::Blob => fetch_to_output(host, payer, blob(uri.hash), timings).await,
         UriTarget::BundleEntry(path) => {
             let hash = fetch_entry_hash(host, payer, args, uri, path).await?;
-            fetch_to_output(host, payer, &blob(hash), timings)
+            fetch_to_output(host, payer, blob(hash), timings)
                 .await
                 .with_context(|| {
                     format!(
@@ -628,40 +628,86 @@ async fn fetch_target(
     }
 }
 
-/// Fetch `blob` to its `--output`: stdout for `-`, else the file. An unsealed
-/// fetch to a file streams its plaintext into a [`StagedOutput`] beside the
-/// file and renames it into place once the stream ends cleanly; it keeps no
-/// resume state.
+/// Fetch `blob` to its `--output`: stdout for `-`, else the file.
+///
+/// With `--unseal`, a file fetch first downloads the sealed blob to
+/// [`sealed_path`], resuming like any file download, then opens it into the
+/// file and removes it. A sealed blob that does not open stays, and a run that
+/// finds it there opens it without a fetch.
 async fn fetch_to_output(
     host: &FetchHost,
     payer: &Payer,
-    blob: &BlobFetch,
+    mut blob: BlobFetch,
     timings: &FetchTimings,
 ) -> anyhow::Result<()> {
-    if blob.unseal.is_none() || wants_stdout(&blob.output) {
-        return fetch_on(host, payer, blob, &mut Sink::Output, timings).await;
-    }
-    let staged = StagedOutput::beside(&blob.output)?;
-    let mut sink = staged.sink()?;
-    fetch_on(host, payer, blob, &mut sink, timings).await?;
-    drop(sink);
-    let dest = staged.dest().to_path_buf();
-    let plaintext_bytes = staged.persist()?;
-    let idle = DeliveryMeter {
-        state: Arc::new(Mutex::new(SpeedState::default())),
+    let keys = match &blob.unseal {
+        Some(keys) if !wants_stdout(&blob.output) => keys.clone(),
+        _ => return fetch_on(host, payer, &blob, &mut Sink::Output, timings).await,
     };
-    print_fetch_summary(plaintext_bytes, &idle, &dest);
+    let sealed = sealed_path(&blob.output)?;
+    let dest = std::mem::replace(&mut blob.output, sealed.clone());
+    if !holds_blob(&sealed, blob.hash).await {
+        fetch_on(host, payer, &blob, &mut Sink::Output, timings).await?;
+    }
+    open_download(&sealed, keys, &dest).await
+}
+
+/// Where an unsealed download to the file `dest` keeps the sealed blob until it
+/// opens: `<dest>.decdn-sealed`, beside `dest`.
+fn sealed_path(dest: &Path) -> anyhow::Result<PathBuf> {
+    let mut name = dest
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} names no file", dest.display()))?
+        .to_os_string();
+    name.push(".decdn-sealed");
+    Ok(dest.with_file_name(name))
+}
+
+/// Whether `path` is a file that holds the blob `hash`. A file that cannot be
+/// read does not.
+async fn holds_blob(path: &Path, hash: [u8; 32]) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let path = path.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || super::seal::hash_file(&path)).await;
+    matches!(found, Ok(Ok(found)) if *found.as_bytes() == hash)
+}
+
+/// Open the downloaded sealed blob `sealed` with `keys` into the file `dest`,
+/// remove it and print the summary line. A blob that does not open stays.
+async fn open_download(sealed: &Path, keys: KeySet, dest: &Path) -> anyhow::Result<()> {
+    let opened = super::seal::open_to_file(sealed, keys, dest, "--unseal")
+        .await
+        .with_context(|| {
+            format!(
+                "the sealed blob is kept at {}; run the command again with keys that open it, \
+                 and nothing is fetched again",
+                sealed.display()
+            )
+        })?;
+    if let Err(err) = tokio::fs::remove_file(sealed).await {
+        eprintln!(
+            "warning: could not remove the sealed blob {}: {err}",
+            sealed.display()
+        );
+    }
+    println!("opened {opened} bytes -> {}", dest.display());
     Ok(())
 }
 
-/// A temp file in the directory of a destination file, which an unsealed
-/// fetch or `decdn seal` fills before [`Self::persist`] renames it to the
-/// destination. Dropping it unpersisted removes it, so a failed run leaves
-/// nothing at the destination. On unix the file has the mode `File::create`
-/// gives: 0666 less the process umask.
+/// A temp file in the directory of a destination file, which `decdn get
+/// --unseal`, `decdn seal` and `decdn seal open` fill before [`Self::persist`]
+/// renames it to the destination. Dropping it unpersisted removes it, so a
+/// failed run leaves the destination as it was. On unix only its owner can read
+/// it until then, and the destination has the mode `File::create` gives: 0666
+/// less the process umask.
 pub(crate) struct StagedOutput {
     temp: tempfile::NamedTempFile,
     dest: PathBuf,
+    /// The mode the destination gets.
+    #[cfg(unix)]
+    mode: std::fs::Permissions,
 }
 
 impl StagedOutput {
@@ -676,16 +722,27 @@ impl StagedOutput {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            // The umask still applies at creation, as it does for
-            // `File::create`.
+            // The umask applies at creation, as it does for `File::create`, so
+            // the new file's mode is the one the destination gets.
             builder.permissions(std::fs::Permissions::from_mode(0o666));
         }
         let temp = builder
             .tempfile_in(dir)
             .with_context(|| format!("create a temp file in {}", dir.display()))?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = temp.as_file();
+            let mode = file.metadata().context("read the temp file's mode")?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .context("set the temp file's mode")?;
+            mode.permissions()
+        };
         Ok(Self {
             temp,
             dest: dest.to_path_buf(),
+            #[cfg(unix)]
+            mode,
         })
     }
 
@@ -697,16 +754,6 @@ impl StagedOutput {
             .context("open the temp file for writing")
     }
 
-    /// A [`Sink::Staged`] that writes into the temp file.
-    pub(crate) fn sink(&self) -> anyhow::Result<Sink> {
-        Ok(Sink::Staged(tokio::fs::File::from_std(self.writer()?)))
-    }
-
-    /// The destination the temp file moves to.
-    pub(crate) fn dest(&self) -> &Path {
-        &self.dest
-    }
-
     /// Sync the temp file to disk, then rename it to the destination,
     /// replacing a file there. Returns the length of the file.
     pub(crate) fn persist(self) -> anyhow::Result<u64> {
@@ -714,13 +761,18 @@ impl StagedOutput {
         self.temp
             .as_file()
             .sync_all()
-            .context("sync the plaintext to disk")?;
+            .context("sync the output to disk")?;
+        #[cfg(unix)]
+        self.temp
+            .as_file()
+            .set_permissions(self.mode)
+            .context("set the output's mode")?;
         let file = self
             .temp
             .persist(&dest)
             .map_err(|err| anyhow::Error::new(err.error))
-            .with_context(|| format!("move the plaintext to {}", dest.display()))?;
-        Ok(file.metadata().context("read the plaintext length")?.len())
+            .with_context(|| format!("move the output to {}", dest.display()))?;
+        Ok(file.metadata().context("read the output's length")?.len())
     }
 }
 
@@ -865,9 +917,11 @@ pub(crate) struct BlobFetch {
     /// Where the fetch also reports its verified content bytes, beside its
     /// own bar: set for the blob a `decdn get` run records for the dashboard.
     pub(crate) progress: Option<Arc<ProgressCallback>>,
-    /// The keys that open the blob as a sealed one (`--unseal`): the fetch
-    /// streams, and the sink takes the plaintext. `None` writes the blob's
-    /// own bytes. Never set with `range`.
+    /// The keys that open the blob as a sealed one (`--unseal`). A blob whose
+    /// size no sealed blob has fails before its bytes are fetched. A streamed
+    /// fetch writes the plaintext; a download to a file writes the sealed blob,
+    /// which the caller opens. `None` writes the blob's own bytes. Never set
+    /// with `range`.
     pub(crate) unseal: Option<KeySet>,
 }
 
@@ -893,18 +947,15 @@ pub(crate) enum Sink {
     /// gateway hands one per HTTP response, and `decdn get` hands one to read
     /// an entry URI's manifest.
     Writer(Box<dyn tokio::io::AsyncWrite + Send + Unpin>),
-    /// The temp file of a [`StagedOutput`], filled in order as `-o -` fills
-    /// stdout. An unsealed fetch to a file writes its plaintext here.
-    Staged(tokio::fs::File),
 }
 
 impl Sink {
-    /// Whether the fetch streams in order (stdout, a writer or a staged file)
-    /// rather than downloading to a file.
+    /// Whether the fetch streams in order (stdout or a writer) rather than
+    /// downloading to a file.
     fn streams(&self, output: &Path) -> bool {
         match self {
             Self::Output => wants_stdout(output),
-            Self::Writer(_) | Self::Staged(_) => true,
+            Self::Writer(_) => true,
         }
     }
 }
@@ -1451,8 +1502,8 @@ pub(crate) async fn fetch_on(
         "a size lookup takes no byte window"
     );
     anyhow::ensure!(
-        args.unseal.is_none() || (streams && args.range.is_none()),
-        "an unsealed blob streams whole"
+        args.unseal.is_none() || args.range.is_none(),
+        "a sealed blob is fetched whole"
     );
     // The holders to start from: the explicit `--node-id`, or auto-discovery.
     // A malformed `--node-id` ends the fetch here, before the keystore prompts
@@ -1667,9 +1718,10 @@ pub(crate) async fn fetch_on(
         if first {
             timings.set_holders_start(holders.len());
         }
-        // Set once the pass writes to a stream: a stream cannot run again
-        // on another pool, because the bytes it wrote cannot be taken back.
-        let streamed = std::cell::Cell::new(false);
+        // Set once no pass on another pool follows this one: the pass writes
+        // to a stream, whose bytes cannot be taken back, or the blob itself is
+        // the fault.
+        let last_pass = std::cell::Cell::new(false);
         // A fetch dropped by Ctrl-C queues every lane's vouchers for recording too.
         let on_drop = SettleOnDrop::new(|| sources.persist_watermarks_detached());
         let result = async {
@@ -1701,8 +1753,14 @@ pub(crate) async fn fetch_on(
             if args.size_only {
                 return Ok(());
             }
+            if args.unseal.is_some()
+                && let Err(err) = ensure_sealed_size(total_bytes.get())
+            {
+                last_pass.set(true);
+                return Err(err);
+            }
             let landed = if streams {
-                streamed.set(true);
+                last_pass.set(true);
                 stream_out(
                     &deps,
                     &sources,
@@ -1753,7 +1811,7 @@ pub(crate) async fn fetch_on(
         }
         let result = result.map_err(|err| annotate(err, &sources.fault_context()));
         match next_pass(result, &mut replaced, streams) {
-            Some(Err(err)) if !streamed.get() => match passes.next() {
+            Some(Err(err)) if !last_pass.get() => match passes.next() {
                 // The nodes routed to another pool, and those that refused
                 // this one and named another, are paid in that pool's pass.
                 // A file pass resumes from the store beside the output.
@@ -1775,6 +1833,17 @@ pub(crate) async fn fetch_on(
         }
         first = false;
     }
+}
+
+/// Refuse a blob of `size` bytes that `--unseal` cannot open: the size of a
+/// sealed blob follows from its plaintext's length, and no length gives `size`.
+fn ensure_sealed_size(size: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        Layout::from_ciphertext_len(size).is_ok(),
+        "unseal: the blob is {size} bytes, which no sealed blob is; drop --unseal to fetch its \
+         own bytes"
+    );
+    Ok(())
 }
 
 /// The cap on bytes a fetch holds for its blob: `--max-blob-mb` (`0` for no
@@ -1984,23 +2053,11 @@ where
 }
 
 /// The error of a failed read in [`copy_verified`]. A seal failure of an
-/// unsealed blob reads as an unseal error, with the key to pass when the
-/// failure is a missing or wrong key; any other failure is a stream read error.
+/// unsealed blob reads as an unseal error ([`super::seal::unseal_error`]); any
+/// other failure is a stream read error.
 fn read_error(err: &std::io::Error) -> anyhow::Error {
-    use decdn_seal::SealError;
-
-    let seal = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<SealError>());
-    match seal {
-        Some(
-            seal @ (SealError::MissingEpochKey { epoch } | SealError::Authentication { epoch, .. }),
-        ) => anyhow::anyhow!(
-            "unseal: {seal} (pass --unseal with the key for epoch {epoch}, or the master key)"
-        ),
-        Some(seal) => anyhow::anyhow!("unseal: {seal}"),
-        None => anyhow::anyhow!("read verified stream: {err}"),
-    }
+    super::seal::unseal_error(err, "--unseal")
+        .unwrap_or_else(|| anyhow::anyhow!("read verified stream: {err}"))
 }
 
 /// The scratch dir a stream's fill store lives in for the stream's lifetime:
@@ -2151,9 +2208,8 @@ where
     };
 
     // The bar draws on stderr, so it shows only when stderr is a terminal and
-    // the bytes go to stdout or a staged file; stdout carries the verified
-    // bytes either way.
-    let bar = (matches!(sink, Sink::Output | Sink::Staged(_))
+    // the bytes go to stdout, which carries nothing but the verified bytes.
+    let bar = (matches!(sink, Sink::Output)
         && std::io::IsTerminal::is_terminal(&std::io::stderr()))
     .then(delivery_progress);
     // `copy_verified` reports after each write, so the first report with a
@@ -2176,7 +2232,6 @@ where
     let mut stdout;
     let out: &mut (dyn tokio::io::AsyncWrite + Send + Unpin) = match sink {
         Sink::Writer(writer) => writer.as_mut(),
-        Sink::Staged(file) => file,
         Sink::Output => {
             stdout = tokio::io::stdout();
             &mut stdout

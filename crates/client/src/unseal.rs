@@ -19,7 +19,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use decdn_seal::{HEADER_LEN, Layout, Opener};
+use decdn_seal::{ChunkCursor, HEADER_LEN, Layout};
 use tokio::io::{AsyncRead, ReadBuf};
 
 /// The `decdn-seal` key and header types this module's API takes and returns:
@@ -37,7 +37,7 @@ pub trait EpochKeys: Send {
     ///
     /// The future owns everything it needs, so the reader holds it while it
     /// waits. It resolves to [`SealError::MissingEpochKey`] when the source has
-    /// no key for that epoch.
+    /// no key for that epoch, and to [`SealError::Io`] when asking for it fails.
     fn key(
         &self,
         header: Header,
@@ -83,7 +83,8 @@ enum State {
 /// A malformed header or size, a missing key, or a chunk that fails
 /// authentication is an [`io::Error`] of kind [`io::ErrorKind::InvalidData`]
 /// that wraps the [`SealError`]. A source that ends before the last chunk is
-/// [`io::ErrorKind::UnexpectedEof`]. After an error every read fails.
+/// [`io::ErrorKind::UnexpectedEof`]. A key source's [`SealError::Io`] is its
+/// own [`io::Error`]. After an error every read fails.
 pub struct UnsealReader<R, K> {
     source: R,
     keys: K,
@@ -94,10 +95,8 @@ pub struct UnsealReader<R, K> {
     filled: usize,
     plaintext: Vec<u8>,
     drained: usize,
-    header: Option<Header>,
-    opener: Option<Opener>,
-    key: Option<EpochKey>,
-    next_chunk: u64,
+    /// Set once the header is read.
+    cursor: Option<ChunkCursor>,
 }
 
 impl<R, K> UnsealReader<R, K>
@@ -117,10 +116,7 @@ where
             filled: 0,
             plaintext: Vec::new(),
             drained: 0,
-            header: None,
-            opener: None,
-            key: None,
-            next_chunk: 0,
+            cursor: None,
         }
     }
 }
@@ -128,15 +124,10 @@ where
 impl<R, K> UnsealReader<R, K> {
     /// The blob's plaintext length, once the header is read.
     pub fn plaintext_len(&self) -> Option<u64> {
-        self.opener
+        self.cursor
             .as_ref()
-            .map(|opener| opener.layout().plaintext_len)
+            .map(|cursor| cursor.layout().plaintext_len)
     }
-}
-
-/// An [`io::ErrorKind::InvalidData`] error wrapping `err`.
-fn invalid(err: SealError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, err)
 }
 
 impl<R, K> UnsealReader<R, K>
@@ -172,22 +163,16 @@ where
     /// The state that follows a drained chunk: done, the next chunk, or the
     /// key of the next chunk's epoch.
     fn next_state(&mut self) -> io::Result<State> {
-        let (Some(header), Some(opener)) = (self.header, self.opener.as_ref()) else {
-            return Err(invalid(SealError::BadHeader));
-        };
-        if self.next_chunk >= opener.layout().chunks {
+        let cursor = self.cursor.as_ref().ok_or(SealError::BadHeader)?;
+        let Some(len) = cursor.next_len() else {
             return Ok(State::Done);
-        }
-        self.ciphertext.clear();
-        self.ciphertext
-            .resize(opener.chunk_ciphertext_len(self.next_chunk), 0);
+        };
+        self.ciphertext.resize(len, 0);
         self.filled = 0;
-        let epoch = header.epoch_of(self.next_chunk);
-        if self.key.as_ref().is_some_and(|key| key.epoch() == epoch) {
-            return Ok(State::ReadingChunk);
-        }
-        self.key = None;
-        Ok(State::AwaitingKey(self.keys.key(header, epoch)))
+        Ok(match cursor.wanted_epoch() {
+            Some(epoch) => State::AwaitingKey(self.keys.key(cursor.header(), epoch)),
+            None => State::ReadingChunk,
+        })
     }
 
     /// Advances until plaintext is ready to hand out, the blob ends, the
@@ -207,30 +192,30 @@ where
                 }
                 State::ReadingHeader => {
                     // A size no sealed blob has fails before the source is read.
-                    Layout::from_ciphertext_len(self.ciphertext_len).map_err(invalid)?;
+                    Layout::from_ciphertext_len(self.ciphertext_len).map_err(io::Error::from)?;
                     std::task::ready!(self.poll_fill(cx))?;
-                    let header = Header::decode(&self.ciphertext).map_err(invalid)?;
-                    let opener = Opener::new(&header, self.ciphertext_len).map_err(invalid)?;
-                    self.header = Some(header);
-                    self.opener = Some(opener);
+                    let cursor = ChunkCursor::new(&self.ciphertext, self.ciphertext_len)
+                        .map_err(io::Error::from)?;
+                    self.cursor = Some(cursor);
                     self.state = self.next_state()?;
                 }
                 State::AwaitingKey(pending) => {
-                    let key = std::task::ready!(pending.as_mut().poll(cx)).map_err(invalid)?;
-                    self.key = Some(key);
+                    let key =
+                        std::task::ready!(pending.as_mut().poll(cx)).map_err(io::Error::from)?;
+                    if let Some(cursor) = &mut self.cursor {
+                        cursor.set_key(key);
+                    }
                     self.state = State::ReadingChunk;
                 }
                 State::ReadingChunk => {
                     std::task::ready!(self.poll_fill(cx))?;
-                    let (Some(opener), Some(key)) = (self.opener.as_ref(), self.key.as_ref())
-                    else {
-                        return Poll::Ready(Err(invalid(SealError::BadHeader)));
-                    };
-                    self.plaintext = opener
-                        .open_chunk(self.next_chunk, key, &self.ciphertext)
-                        .map_err(invalid)?;
+                    self.plaintext = self
+                        .cursor
+                        .as_mut()
+                        .ok_or(SealError::BadHeader)
+                        .and_then(|cursor| cursor.open_next(&self.ciphertext))
+                        .map_err(io::Error::from)?;
                     self.drained = 0;
-                    self.next_chunk += 1;
                     self.state = State::Draining;
                 }
             }
@@ -277,7 +262,6 @@ impl<R, K> fmt::Debug for UnsealReader<R, K> {
         f.debug_struct("UnsealReader")
             .field("ciphertext_len", &self.ciphertext_len)
             .field("plaintext_len", &self.plaintext_len())
-            .field("next_chunk", &self.next_chunk)
             .finish_non_exhaustive()
     }
 }

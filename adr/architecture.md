@@ -253,9 +253,13 @@ Origin-backed nodes hold the canonical bytes and are pulled only on cache miss; 
 
 A publisher can seal content before it publishes it. A sealed blob is an ordinary blob. Its hash is the BLAKE3 hash of the ciphertext. Nodes cache, serve, and verify it like any other blob, and clients pay for it in the same way ([ADR 005](005-protocol.md#adr-005-wire-protocol)).
 
-The network does not enforce access control. Access control belongs to the holder of the keys: the publisher, or the publisher's key service. The `decdn-seal` crate defines the format. A master key derives one key for each epoch of each object. A key service hands an epoch key only to a participant it entitles. The content blacklist applies to public content, which operators and vetters can see. Operators host sealed bytes that they cannot read. Operators still see the hash, the size, the request timing, and who asks.
+The network does not enforce access control. Access control belongs to the holder of the keys: the publisher, or the publisher's key server. The `decdn-seal` crate defines the format. An epoch is a fixed run of the chunks of one object. It is not a period of time. A master key derives one key for each epoch of each object. A key server hands an epoch key only to a participant it entitles.
 
-Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has rotating epochs and a key server. Revocation is forward-only. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the revocation window. The publisher does not re-encrypt old content.
+An operator without the keys cannot read sealed bytes. It still sees the hash, the size, the content id, the epoch size, the request timing, and who asks. Takedown applies to a sealed blob as it applies to any other blob, because takedown acts on the hash ([ADR 011](011-content-takedown.md#adr-011-content-takedown-and-origin-assignment)).
+
+Content has three classes. Class 0 is public. Class 1 is private and has one epoch. Class 2 is licensed and has many epochs and a key server. A key server can only withhold a key that it has not granted. A participant that holds an epoch key keeps that epoch. The epoch length is therefore the smallest part of an object that a publisher can withhold. The publisher does not re-encrypt old content.
+
+The epoch keys are symmetric, so a holder of a key can also encrypt with it. The hash of the blob shows that the bytes are the bytes of the publisher.
 
 The `decdn` CLI has five commands for sealed content. `decdn seal key-gen` makes a master key. `decdn seal` encrypts a file into a sealed blob. `decdn seal derive` gives the epoch key of one epoch of one object. `decdn get --unseal` fetches a sealed blob and writes its plaintext. `decdn seal open` decrypts a sealed blob that is already on disk, such as one fetched through a gateway.
 
