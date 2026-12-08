@@ -1,4 +1,5 @@
-//! Master keys, epoch keys and content ids, with their text forms.
+//! Master keys, epoch keys and content ids, with their text forms, and the
+//! [`KeySet`] a reader opens blobs with.
 
 use std::fmt;
 use std::str::FromStr;
@@ -204,6 +205,78 @@ impl FromStr for ContentId {
             *byte = u8::from_str_radix(pair, 16).map_err(|_| SealError::BadHeader)?;
         }
         Ok(Self(bytes))
+    }
+}
+
+/// The keys a reader holds for sealed blobs: epoch keys, a master key, or
+/// both. A held key for the epoch wins; otherwise the master key derives it
+/// from the blob's content id; otherwise the epoch has no key. `Debug` shows
+/// the epochs held and whether a master key is set, never a key.
+#[derive(Clone, Default)]
+pub struct KeySet {
+    epoch_keys: Vec<EpochKey>,
+    master: Option<MasterKey>,
+}
+
+impl KeySet {
+    /// An empty set, which holds no key for any epoch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds `key`, which opens its own epoch.
+    #[must_use]
+    pub fn with_epoch_key(mut self, key: EpochKey) -> Self {
+        self.epoch_keys.push(key);
+        self
+    }
+
+    /// Sets the master key, which derives the key of every epoch.
+    #[must_use]
+    pub fn with_master(mut self, master: MasterKey) -> Self {
+        self.master = Some(master);
+        self
+    }
+
+    /// The key of `epoch` of the object named by `content_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::MissingEpochKey`] when the set holds no key for
+    /// `epoch` and no master key.
+    pub fn epoch_key(&self, content_id: &ContentId, epoch: u64) -> Result<EpochKey, SealError> {
+        if let Some(key) = self.epoch_keys.iter().find(|key| key.epoch() == epoch) {
+            return Ok(key.clone());
+        }
+        self.master
+            .as_ref()
+            .map(|master| master.epoch_key(content_id, epoch))
+            .ok_or(SealError::MissingEpochKey { epoch })
+    }
+}
+
+impl From<MasterKey> for KeySet {
+    fn from(master: MasterKey) -> Self {
+        Self::new().with_master(master)
+    }
+}
+
+impl FromIterator<EpochKey> for KeySet {
+    fn from_iter<I: IntoIterator<Item = EpochKey>>(keys: I) -> Self {
+        Self {
+            epoch_keys: keys.into_iter().collect(),
+            master: None,
+        }
+    }
+}
+
+impl fmt::Debug for KeySet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeySet")
+            .field("epoch_keys", &self.epoch_keys)
+            .field("master", &self.master.is_some())
+            .finish()
     }
 }
 

@@ -10,7 +10,8 @@
 //!
 //! [`EpochKeys`] supplies the key of each epoch the first time the reader
 //! reaches it. [`KeySet`] is the in-memory source: held epoch keys, a master
-//! key, or both.
+//! key, or both. `decdn-seal`'s `OpenReader` is the blocking counterpart of
+//! [`UnsealReader`].
 
 use std::fmt;
 use std::future::Future;
@@ -25,7 +26,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 /// a [`KeySet`] holds [`EpochKey`]s and a [`MasterKey`], an [`EpochKeys`]
 /// source answers for a [`Header`] (whose [`ContentId`] names the object), and
 /// a failed open is a [`SealError`].
-pub use decdn_seal::{ContentId, EpochKey, Header, MasterKey, SealError};
+pub use decdn_seal::{ContentId, EpochKey, Header, KeySet, MasterKey, SealError};
 
 /// The in-flight answer of an [`EpochKeys`] source.
 type EpochKeyFuture = Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>>;
@@ -44,58 +45,11 @@ pub trait EpochKeys: Send {
     ) -> Pin<Box<dyn Future<Output = Result<EpochKey, SealError>> + Send + 'static>>;
 }
 
-/// Epoch keys held in memory. A held key for the epoch wins; otherwise the
-/// master key derives it; otherwise the epoch has no key.
-#[derive(Clone, Default)]
-pub struct KeySet {
-    epoch_keys: Vec<EpochKey>,
-    master: Option<MasterKey>,
-}
-
-impl KeySet {
-    /// An empty set, which holds no key for any epoch.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds `key`, which opens its own epoch.
-    #[must_use]
-    pub fn with_epoch_key(mut self, key: EpochKey) -> Self {
-        self.epoch_keys.push(key);
-        self
-    }
-
-    /// Sets the master key, which derives the key of every epoch.
-    #[must_use]
-    pub fn with_master(mut self, master: MasterKey) -> Self {
-        self.master = Some(master);
-        self
-    }
-
-    fn resolve(&self, header: &Header, epoch: u64) -> Result<EpochKey, SealError> {
-        if let Some(key) = self.epoch_keys.iter().find(|key| key.epoch() == epoch) {
-            return Ok(key.clone());
-        }
-        self.master
-            .as_ref()
-            .map(|master| master.epoch_key(&header.content_id, epoch))
-            .ok_or(SealError::MissingEpochKey { epoch })
-    }
-}
-
 impl EpochKeys for KeySet {
     fn key(&self, header: Header, epoch: u64) -> EpochKeyFuture {
-        Box::pin(std::future::ready(self.resolve(&header, epoch)))
-    }
-}
-
-impl fmt::Debug for KeySet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeySet")
-            .field("epoch_keys", &self.epoch_keys)
-            .field("master", &self.master.is_some())
-            .finish()
+        Box::pin(std::future::ready(
+            self.epoch_key(&header.content_id, epoch),
+        ))
     }
 }
 

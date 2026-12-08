@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CHUNK_PLAINTEXT, EpochKey, Header, Layout, MasterKey, open};
+use crate::{CHUNK_PLAINTEXT, Header, KeySet, Layout, MasterKey, open};
 
 fn data(len: usize) -> Vec<u8> {
     (0..len)
@@ -7,7 +7,7 @@ fn data(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn keys(master: &MasterKey, sealed: &[u8], epochs: u64) -> Vec<EpochKey> {
+fn keys(master: &MasterKey, sealed: &[u8], epochs: u64) -> KeySet {
     let header = Header::decode(sealed).unwrap();
     (0..epochs)
         .map(|epoch| master.epoch_key(&header.content_id, epoch))

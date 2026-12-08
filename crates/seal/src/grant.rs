@@ -53,6 +53,17 @@ const ML_DSA_SIGNATURE_LEN: usize = 2420;
 pub const SERVER_KEY_LEN: usize = ED25519_PUBLIC_LEN + ML_DSA_PUBLIC_LEN;
 /// The length of a [`GrantSignature`]: Ed25519 then ML-DSA-44.
 pub const GRANT_SIGNATURE_LEN: usize = ED25519_SIGNATURE_LEN + ML_DSA_SIGNATURE_LEN;
+/// The length of a content id in a request.
+const CONTENT_ID_LEN: usize = 16;
+/// The length of a wrapped key: the HPKE encapsulated key, then the sealed
+/// 32-byte epoch key and its 16-byte tag.
+const WRAPPED_KEY_LEN: usize = ENCAPPED_LEN + 32 + 16;
+/// The length of an encoded [`Grant`]: the epoch, the wrapped key, then the
+/// signature.
+pub const GRANT_LEN: usize = 8 + WRAPPED_KEY_LEN + GRANT_SIGNATURE_LEN;
+/// The length of an encoded [`GrantRequest`]: the participant's key, the
+/// content id, then the epoch.
+pub const GRANT_REQUEST_LEN: usize = RECIPIENT_KEY_LEN + CONTENT_ID_LEN + 8;
 
 /// The HPKE `info` of every grant.
 const HPKE_INFO: &[u8] = b"decdn-seal grant";
@@ -432,6 +443,81 @@ impl Grant {
         opened.zeroize();
         Ok(EpochKey::from_raw(self.epoch, key?))
     }
+
+    /// The grant from its [`GRANT_LEN`] bytes: the epoch (u64 LE), the
+    /// wrapped key (1168 bytes), then the signature ([`GRANT_SIGNATURE_LEN`]
+    /// bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::BadGrant`] when `bytes` has the wrong length, and
+    /// [`GrantError::BadSignature`] when the signature is malformed. A
+    /// well-formed grant can still fail [`open`](Self::open).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GrantError> {
+        if bytes.len() != GRANT_LEN {
+            return Err(GrantError::BadGrant);
+        }
+        let (epoch, rest) = bytes.split_first_chunk::<8>().ok_or(GrantError::BadGrant)?;
+        let (wrapped_key, signature) = rest
+            .split_at_checked(WRAPPED_KEY_LEN)
+            .ok_or(GrantError::BadGrant)?;
+        Ok(Self {
+            epoch: u64::from_le_bytes(*epoch),
+            wrapped_key: wrapped_key.to_vec(),
+            signature: GrantSignature::from_bytes(signature)?,
+        })
+    }
+
+    /// The grant's [`GRANT_LEN`] bytes, as [`from_bytes`](Self::from_bytes)
+    /// reads them.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(GRANT_LEN);
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.wrapped_key);
+        out.extend_from_slice(&self.signature.to_bytes());
+        out
+    }
+}
+
+impl GrantRequest {
+    /// The request from its [`GRANT_REQUEST_LEN`] bytes: the participant's
+    /// key ([`RECIPIENT_KEY_LEN`] bytes), the content id (16 bytes), then the
+    /// epoch (u64 LE).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::BadRequest`] when `bytes` has the wrong length,
+    /// and [`GrantError::BadRecipient`] when the participant's key is
+    /// malformed.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GrantError> {
+        if bytes.len() != GRANT_REQUEST_LEN {
+            return Err(GrantError::BadRequest);
+        }
+        let (participant, rest) = bytes
+            .split_at_checked(RECIPIENT_KEY_LEN)
+            .ok_or(GrantError::BadRequest)?;
+        let (content_id, epoch) = rest
+            .split_first_chunk::<CONTENT_ID_LEN>()
+            .ok_or(GrantError::BadRequest)?;
+        let epoch = <[u8; 8]>::try_from(epoch).map_err(|_| GrantError::BadRequest)?;
+        Ok(Self {
+            participant: RecipientKey::from_bytes(participant)?,
+            content_id: ContentId(*content_id),
+            epoch: u64::from_le_bytes(epoch),
+        })
+    }
+
+    /// The request's [`GRANT_REQUEST_LEN`] bytes, as
+    /// [`from_bytes`](Self::from_bytes) reads them.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(GRANT_REQUEST_LEN);
+        out.extend_from_slice(&self.participant.to_bytes());
+        out.extend_from_slice(&self.content_id.0);
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out
+    }
 }
 
 /// A failure to issue or open a grant.
@@ -454,6 +540,12 @@ pub enum GrantError {
     /// secret.
     #[error("grant does not unwrap for this participant")]
     Unwrap,
+    /// The bytes do not encode a grant.
+    #[error("malformed grant")]
+    BadGrant,
+    /// The bytes do not encode a grant request.
+    #[error("malformed grant request")]
+    BadRequest,
 }
 
 /// The publisher's key server for rotating-epoch content.
@@ -468,6 +560,54 @@ pub enum GrantError {
 /// keeps that epoch: refusing it later withholds the following epochs only. The
 /// epoch length (`epoch_chunks` at seal time) is therefore the revocation
 /// window.
+///
+/// # Example
+///
+/// The participant sends a [`GrantRequest`], the server answers with a
+/// [`Grant`], and the participant opens it into an epoch key. Both messages
+/// cross the wire as their fixed-length bytes.
+///
+/// ```
+/// use decdn_seal::{
+///     ContentId, Entitlement, Grant, GrantRequest, KeyServer, KeySet, MasterKey, RecipientKey,
+///     RecipientSecret, ServerKey,
+/// };
+///
+/// /// Every participant may read every epoch: a stand-in for a subscription
+/// /// check.
+/// struct Everyone;
+///
+/// impl Entitlement for Everyone {
+///     fn allows(&self, _: &RecipientKey, _: &ContentId, _: u64) -> bool {
+///         true
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let master = MasterKey::generate()?;
+/// let blob = decdn_seal::seal(&master, 0, b"licensed bytes")?;
+/// let content_id = decdn_seal::Header::decode(&blob)?.content_id;
+///
+/// // The publisher runs the server and publishes its verifying key.
+/// let signer = ServerKey::generate()?;
+/// let server_public = signer.verifying_key();
+/// let server = KeyServer::new(master, signer, Everyone);
+///
+/// // The participant asks for epoch 0.
+/// let me = RecipientSecret::generate()?;
+/// let request = GrantRequest { participant: me.public(), content_id, epoch: 0 };
+/// let request_bytes = request.to_bytes();
+///
+/// // The server answers.
+/// let grant_bytes = server.grant(&GrantRequest::from_bytes(&request_bytes)?)?.to_bytes();
+///
+/// // The participant checks both signatures, unwraps the key and opens the blob.
+/// let key = Grant::from_bytes(&grant_bytes)?.open(&me, &server_public, &content_id)?;
+/// let plaintext = decdn_seal::open(&KeySet::new().with_epoch_key(key), &blob)?;
+/// assert_eq!(plaintext, b"licensed bytes");
+/// # Ok(())
+/// # }
+/// ```
 pub struct KeyServer<E: Entitlement> {
     master: MasterKey,
     signer: ServerKey,

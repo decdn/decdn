@@ -1,8 +1,8 @@
 use crate::{
-    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GRANT_SIGNATURE_LEN, GrantError,
-    GrantRequest, GrantSignature, HEADER_LEN, Header, KeyServer, MasterKey, Opener,
-    RECIPIENT_KEY_LEN, RecipientKey, RecipientSecret, SERVER_KEY_LEN, SealError, ServerKey,
-    ServerVerifyingKey,
+    CHUNK_PLAINTEXT, ContentId, Entitlement, EpochKey, GRANT_LEN, GRANT_REQUEST_LEN,
+    GRANT_SIGNATURE_LEN, Grant, GrantError, GrantRequest, GrantSignature, HEADER_LEN, Header,
+    KeyServer, MasterKey, Opener, RECIPIENT_KEY_LEN, RecipientKey, RecipientSecret, SERVER_KEY_LEN,
+    SealError, ServerKey, ServerVerifyingKey,
 };
 
 /// Allows the listed participants every epoch of every object.
@@ -305,6 +305,47 @@ fn public_bytes_round_trip() {
     assert_eq!(GrantSignature::from_bytes(&bytes).unwrap(), grant.signature);
     assert!(matches!(
         GrantSignature::from_bytes(&bytes[1..]),
+        Err(GrantError::BadSignature)
+    ));
+}
+
+#[test]
+fn grants_and_requests_round_trip_through_bytes() {
+    let sealed = sealed();
+    let req = request(&alice(), sealed.header.content_id, 2);
+    let bytes = req.to_bytes();
+    assert_eq!(bytes.len(), GRANT_REQUEST_LEN);
+    let decoded = GrantRequest::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.participant, alice().public());
+    assert_eq!(decoded.content_id, sealed.header.content_id);
+    assert_eq!(decoded.epoch, 2);
+    assert!(matches!(
+        GrantRequest::from_bytes(&bytes[1..]),
+        Err(GrantError::BadRequest)
+    ));
+
+    let grant = server(&sealed.master).grant(&decoded).unwrap();
+    let bytes = grant.to_bytes();
+    assert_eq!(bytes.len(), GRANT_LEN);
+    let decoded = Grant::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded.to_bytes(), bytes);
+    let key = decoded
+        .open(&alice(), &server_key(), &sealed.header.content_id)
+        .unwrap();
+    assert_eq!(
+        open_epoch(&sealed, 2, &key).unwrap(),
+        sealed.plain[2 * CHUNK_PLAINTEXT..]
+    );
+    for bad in [&bytes[1..], &[bytes.as_slice(), &[0]].concat()] {
+        assert!(matches!(Grant::from_bytes(bad), Err(GrantError::BadGrant)));
+    }
+
+    // A flipped epoch decodes but no longer verifies.
+    let mut flipped = bytes;
+    flipped[0] ^= 1;
+    let decoded = Grant::from_bytes(&flipped).unwrap();
+    assert!(matches!(
+        decoded.open(&alice(), &server_key(), &sealed.header.content_id),
         Err(GrantError::BadSignature)
     ));
 }

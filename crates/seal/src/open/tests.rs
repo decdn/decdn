@@ -20,6 +20,10 @@ fn sealed_three(epoch_chunks: u32) -> (MasterKey, Vec<u8>, Vec<EpochKey>) {
     (master, sealed, keys)
 }
 
+fn set(keys: &[EpochKey]) -> KeySet {
+    keys.iter().cloned().collect()
+}
+
 fn chunk_range(index: usize) -> std::ops::Range<usize> {
     let start = HEADER_LEN + index * FULL;
     let len = if index == 2 { 100 + TAG_LEN } else { FULL };
@@ -71,6 +75,7 @@ fn open_chunk_opens_chunks_one_at_a_time() {
 #[test]
 fn flipping_a_byte_fails() {
     let (_, sealed, keys) = sealed_three(0);
+    let keys = set(&keys);
     assert!(open(&keys, &sealed).is_ok());
     let mut positions: Vec<usize> = (0..HEADER_LEN).collect();
     for index in 0..3 {
@@ -96,6 +101,7 @@ fn flipping_a_byte_fails() {
 #[test]
 fn truncating_at_a_chunk_boundary_fails() {
     let (_, sealed, keys) = sealed_three(0);
+    let keys = set(&keys);
     for cut in [HEADER_LEN, HEADER_LEN + FULL, HEADER_LEN + 2 * FULL] {
         assert!(
             open(&keys, &sealed[..cut]).is_err(),
@@ -108,6 +114,7 @@ fn truncating_at_a_chunk_boundary_fails() {
 #[test]
 fn dropping_the_final_chunk_fails() {
     let (_, sealed, keys) = sealed_three(0);
+    let keys = set(&keys);
     let without_last = &sealed[..chunk_range(2).start];
     assert!(open(&keys, without_last).is_err());
     // Dropping a middle chunk fails as well.
@@ -119,6 +126,7 @@ fn dropping_the_final_chunk_fails() {
 #[test]
 fn appending_bytes_fails() {
     let (_, sealed, keys) = sealed_three(0);
+    let keys = set(&keys);
     for extra in [1, TAG_LEN, FULL] {
         let mut longer = sealed.clone();
         longer.extend(std::iter::repeat_n(0u8, extra));
@@ -132,6 +140,7 @@ fn appending_bytes_fails() {
 #[test]
 fn reordering_two_chunks_fails() {
     let (_, sealed, keys) = sealed_three(0);
+    let keys = set(&keys);
     let mut swapped = sealed[..HEADER_LEN].to_vec();
     swapped.extend_from_slice(&sealed[chunk_range(1)]);
     swapped.extend_from_slice(&sealed[chunk_range(0)]);
@@ -155,7 +164,7 @@ fn wrong_epoch_key_fails_on_that_epochs_first_chunk() {
         master.epoch_key(&header.content_id, 2),
     ];
     assert!(matches!(
-        open(&keys, &sealed),
+        open(&set(&keys), &sealed),
         Err(SealError::Authentication { chunk: 2, epoch: 1 })
     ));
 
@@ -180,11 +189,110 @@ fn missing_epoch_key_reports_the_epoch() {
         master.epoch_key(&header.content_id, 2),
     ];
     assert!(matches!(
-        open(&keys, &sealed),
+        open(&set(&keys), &sealed),
         Err(SealError::MissingEpochKey { epoch: 1 })
     ));
     assert!(matches!(
-        open(&[], &sealed),
+        open(&KeySet::new(), &sealed),
         Err(SealError::MissingEpochKey { epoch: 0 })
     ));
+}
+
+#[test]
+fn the_master_key_opens_every_epoch_and_a_held_key_wins() {
+    let master = MasterKey::generate().unwrap();
+    let plaintext = data(4 * CHUNK_PLAINTEXT + 1);
+    let sealed = seal(&master, 2, &plaintext).unwrap();
+    assert_eq!(open(&master.clone().into(), &sealed).unwrap(), plaintext);
+
+    // A held key for epoch 1 wins over the master key: a wrong one fails there.
+    let header = Header::decode(&sealed).unwrap();
+    let wrong = MasterKey::generate()
+        .unwrap()
+        .epoch_key(&header.content_id, 1);
+    let keys = KeySet::new().with_master(master).with_epoch_key(wrong);
+    assert!(matches!(
+        open(&keys, &sealed),
+        Err(SealError::Authentication { chunk: 2, epoch: 1 })
+    ));
+    let shown = format!("{keys:?}");
+    assert!(shown.contains("master: true"), "{shown}");
+    assert!(
+        !shown.contains("sealm1_") && !shown.contains("seale1_"),
+        "{shown}"
+    );
+}
+
+/// Reads `reader` to the end `step` bytes at a time.
+fn read_all(mut reader: impl Read, step: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; step];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[test]
+fn open_reader_matches_open_at_any_read_size() {
+    let master = MasterKey::generate().unwrap();
+    for len in [0, 1, CHUNK_PLAINTEXT, 3 * CHUNK_PLAINTEXT + 7] {
+        let plaintext = data(len);
+        let sealed = seal(&master, 1, &plaintext).unwrap();
+        for step in [1, 4096, CHUNK_PLAINTEXT + 1] {
+            let mut reader = OpenReader::new(
+                sealed.as_slice(),
+                sealed.len() as u64,
+                master.clone().into(),
+            );
+            assert_eq!(reader.plaintext_len(), None);
+            let mut first = [0u8; 1];
+            let n = reader.read(&mut first).unwrap();
+            assert_eq!(reader.plaintext_len(), Some(len as u64), "len {len}");
+            let mut got = first[..n].to_vec();
+            got.extend(read_all(&mut reader, step).unwrap());
+            assert_eq!(got, plaintext, "len {len} step {step}");
+        }
+    }
+}
+
+#[test]
+fn open_reader_fails_on_tamper_truncation_or_a_missing_key_and_stays_failed() {
+    let (master, sealed, keys) = sealed_three(1);
+    let len = sealed.len() as u64;
+
+    // A flipped byte in the last chunk: the first two chunks' plaintext comes
+    // out, then the read fails, and every later read fails too.
+    let mut tampered = sealed.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    let mut reader = OpenReader::new(tampered.as_slice(), len, master.clone().into());
+    let err = read_all(&mut reader, 4096).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(reader.read(&mut [0u8; 8]).is_err());
+
+    // A source shorter than the stated length ends early.
+    let cut = &sealed[..sealed.len() - 10];
+    let err = read_all(OpenReader::new(cut, len, master.into()), 4096).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    // Without the key of epoch 2, the third chunk does not open.
+    let err = read_all(
+        OpenReader::new(sealed.as_slice(), len, set(&keys[..2])),
+        4096,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    let inner = err.into_inner().unwrap().downcast::<SealError>().unwrap();
+    assert!(matches!(*inner, SealError::MissingEpochKey { epoch: 2 }));
+
+    // A length no sealed blob has is refused at the header.
+    let err = read_all(
+        OpenReader::new(sealed.as_slice(), len - 1, set(&keys)),
+        4096,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }

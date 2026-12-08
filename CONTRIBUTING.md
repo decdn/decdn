@@ -195,10 +195,10 @@ is not a test module, so a production file never drops out of the analysis.
 
 ### Public API snapshot
 
-`decdn-protocol` and `decdn-client` each carry a [`public_api`](https://crates.io/crates/public_api) +
+`decdn-protocol`, `decdn-client` and `decdn-seal` each carry a [`public_api`](https://crates.io/crates/public_api) +
 [`insta`](https://crates.io/crates/insta) snapshot test that guards the exported surface
-against unintended changes: the wire types and ALPN definitions ([issue #304]), and the
-client SDK ([issue #1150]). Each is
+against unintended changes: the wire types and ALPN definitions ([issue #304]), the
+client SDK ([issue #1150]), and the sealed-blob library with its `grant` feature. Each is
 feature-gated and **not** part of `cargo nextest run --workspace`. The dedicated `public-api`
 CI job runs it and **blocks the PR** on any diff.
 
@@ -206,6 +206,7 @@ CI job runs it and **blocks the PR** on any diff.
 # Run (and update) the snapshot. Required when you intentionally change the public API:
 INSTA_UPDATE=always cargo nextest run -p decdn-protocol --features public-api-test
 INSTA_UPDATE=always cargo nextest run -p decdn-client --features public-api-test
+INSTA_UPDATE=always cargo nextest run -p decdn-seal --features public-api-test
 # or, to review interactively:
 cargo insta review
 ```

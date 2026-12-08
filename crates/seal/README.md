@@ -17,6 +17,30 @@ revocation window.
 
 A leaf crate: no other `decdn-*` crate, no async runtime, no networking.
 
+## Example
+
+```rust
+use std::io::{Read as _, Write as _};
+
+use decdn_seal::{KeySet, MasterKey, OpenReader, SealWriter};
+
+let master = MasterKey::generate()?;
+
+// Seal a stream. `0` puts the whole blob in one epoch.
+let mut writer = SealWriter::new(Vec::new(), &master, 0)?;
+writer.write_all(b"hello")?;
+let blob = writer.finish()?;
+
+// Open it as a stream. A participant holds epoch keys instead of the master key.
+let mut plaintext = Vec::new();
+OpenReader::new(blob.as_slice(), blob.len() as u64, KeySet::from(master))
+    .read_to_end(&mut plaintext)?;
+assert_eq!(plaintext, b"hello");
+```
+
+`decdn_seal::seal` and `decdn_seal::open` do the same on whole buffers. The
+crate docs walk through a key-server grant under the `grant` feature.
+
 ## License
 
 Licensed under either of [Apache-2.0](https://github.com/decdn/decdn/blob/main/LICENSE-APACHE)

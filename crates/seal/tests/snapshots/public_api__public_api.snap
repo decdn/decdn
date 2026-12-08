@@ -1,0 +1,179 @@
+---
+source: crates/seal/tests/public_api.rs
+expression: public_api.to_string()
+---
+pub mod decdn_seal
+pub enum decdn_seal::GrantError
+pub decdn_seal::GrantError::BadGrant
+pub decdn_seal::GrantError::BadRecipient
+pub decdn_seal::GrantError::BadRequest
+pub decdn_seal::GrantError::BadServerKey
+pub decdn_seal::GrantError::BadSignature
+pub decdn_seal::GrantError::NotEntitled
+pub decdn_seal::GrantError::Unwrap
+pub enum decdn_seal::SealError
+pub decdn_seal::SealError::Authentication
+pub decdn_seal::SealError::Authentication::chunk: u64
+pub decdn_seal::SealError::Authentication::epoch: u64
+pub decdn_seal::SealError::BadHeader
+pub decdn_seal::SealError::BadKey
+pub decdn_seal::SealError::BadLength
+pub decdn_seal::SealError::Io(core::io::error::Error)
+pub decdn_seal::SealError::MissingEpochKey
+pub decdn_seal::SealError::MissingEpochKey::epoch: u64
+pub decdn_seal::SealError::Truncated
+pub struct decdn_seal::ContentId(pub [u8; 16])
+impl decdn_seal::ContentId
+pub fn decdn_seal::ContentId::generate() -> core::result::Result<Self, decdn_seal::SealError>
+impl core::fmt::Display for decdn_seal::ContentId
+pub fn decdn_seal::ContentId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::str::traits::FromStr for decdn_seal::ContentId
+pub type decdn_seal::ContentId::Err = decdn_seal::SealError
+pub fn decdn_seal::ContentId::from_str(&str) -> core::result::Result<Self, decdn_seal::SealError>
+pub struct decdn_seal::EpochKey
+impl decdn_seal::EpochKey
+pub const fn decdn_seal::EpochKey::epoch(&self) -> u64
+impl core::fmt::Debug for decdn_seal::EpochKey
+pub fn decdn_seal::EpochKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for decdn_seal::EpochKey
+pub fn decdn_seal::EpochKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::iter::traits::collect::FromIterator<decdn_seal::EpochKey> for decdn_seal::KeySet
+pub fn decdn_seal::KeySet::from_iter<I: core::iter::traits::collect::IntoIterator<Item = decdn_seal::EpochKey>>(I) -> Self
+impl core::ops::drop::Drop for decdn_seal::EpochKey
+pub fn decdn_seal::EpochKey::drop(&mut self)
+impl core::str::traits::FromStr for decdn_seal::EpochKey
+pub type decdn_seal::EpochKey::Err = decdn_seal::SealError
+pub fn decdn_seal::EpochKey::from_str(&str) -> core::result::Result<Self, decdn_seal::SealError>
+pub struct decdn_seal::Grant
+pub decdn_seal::Grant::epoch: u64
+pub decdn_seal::Grant::signature: decdn_seal::GrantSignature
+pub decdn_seal::Grant::wrapped_key: alloc::vec::Vec<u8>
+impl decdn_seal::Grant
+pub fn decdn_seal::Grant::from_bytes(&[u8]) -> core::result::Result<Self, decdn_seal::GrantError>
+pub fn decdn_seal::Grant::open(&self, &decdn_seal::RecipientSecret, &decdn_seal::ServerVerifyingKey, &decdn_seal::ContentId) -> core::result::Result<decdn_seal::EpochKey, decdn_seal::GrantError>
+pub fn decdn_seal::Grant::to_bytes(&self) -> alloc::vec::Vec<u8>
+pub struct decdn_seal::GrantRequest
+pub decdn_seal::GrantRequest::content_id: decdn_seal::ContentId
+pub decdn_seal::GrantRequest::epoch: u64
+pub decdn_seal::GrantRequest::participant: decdn_seal::RecipientKey
+impl decdn_seal::GrantRequest
+pub fn decdn_seal::GrantRequest::from_bytes(&[u8]) -> core::result::Result<Self, decdn_seal::GrantError>
+pub fn decdn_seal::GrantRequest::to_bytes(&self) -> alloc::vec::Vec<u8>
+pub struct decdn_seal::GrantSignature
+impl decdn_seal::GrantSignature
+pub fn decdn_seal::GrantSignature::from_bytes(&[u8]) -> core::result::Result<Self, decdn_seal::GrantError>
+pub fn decdn_seal::GrantSignature::to_bytes(&self) -> alloc::vec::Vec<u8>
+pub struct decdn_seal::Header
+pub decdn_seal::Header::content_id: decdn_seal::ContentId
+pub decdn_seal::Header::epoch_chunks: u32
+impl decdn_seal::Header
+pub fn decdn_seal::Header::decode(&[u8]) -> core::result::Result<Self, decdn_seal::SealError>
+pub const fn decdn_seal::Header::encode(&self) -> [u8; 26]
+pub fn decdn_seal::Header::epoch_of(&self, u64) -> u64
+pub struct decdn_seal::KeyServer<E: decdn_seal::Entitlement>
+impl<E: decdn_seal::Entitlement> decdn_seal::KeyServer<E>
+pub fn decdn_seal::KeyServer<E>::grant(&self, &decdn_seal::GrantRequest) -> core::result::Result<decdn_seal::Grant, decdn_seal::GrantError>
+pub const fn decdn_seal::KeyServer<E>::new(decdn_seal::MasterKey, decdn_seal::ServerKey, E) -> Self
+impl<E: decdn_seal::Entitlement> core::fmt::Debug for decdn_seal::KeyServer<E>
+pub fn decdn_seal::KeyServer<E>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_seal::KeySet
+impl decdn_seal::KeySet
+pub fn decdn_seal::KeySet::epoch_key(&self, &decdn_seal::ContentId, u64) -> core::result::Result<decdn_seal::EpochKey, decdn_seal::SealError>
+pub fn decdn_seal::KeySet::new() -> Self
+pub fn decdn_seal::KeySet::with_epoch_key(self, decdn_seal::EpochKey) -> Self
+pub fn decdn_seal::KeySet::with_master(self, decdn_seal::MasterKey) -> Self
+impl core::convert::From<decdn_seal::MasterKey> for decdn_seal::KeySet
+pub fn decdn_seal::KeySet::from(decdn_seal::MasterKey) -> Self
+impl core::fmt::Debug for decdn_seal::KeySet
+pub fn decdn_seal::KeySet::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::iter::traits::collect::FromIterator<decdn_seal::EpochKey> for decdn_seal::KeySet
+pub fn decdn_seal::KeySet::from_iter<I: core::iter::traits::collect::IntoIterator<Item = decdn_seal::EpochKey>>(I) -> Self
+pub struct decdn_seal::Layout
+pub decdn_seal::Layout::chunks: u64
+pub decdn_seal::Layout::plaintext_len: u64
+impl decdn_seal::Layout
+pub const fn decdn_seal::Layout::ciphertext_len(&self) -> u64
+pub fn decdn_seal::Layout::from_ciphertext_len(u64) -> core::result::Result<Self, decdn_seal::SealError>
+pub fn decdn_seal::Layout::from_plaintext_len(u64) -> Self
+pub struct decdn_seal::MasterKey(_)
+impl decdn_seal::MasterKey
+pub fn decdn_seal::MasterKey::epoch_key(&self, &decdn_seal::ContentId, u64) -> decdn_seal::EpochKey
+pub fn decdn_seal::MasterKey::generate() -> core::result::Result<Self, decdn_seal::SealError>
+impl core::convert::From<decdn_seal::MasterKey> for decdn_seal::KeySet
+pub fn decdn_seal::KeySet::from(decdn_seal::MasterKey) -> Self
+impl core::fmt::Debug for decdn_seal::MasterKey
+pub fn decdn_seal::MasterKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for decdn_seal::MasterKey
+pub fn decdn_seal::MasterKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for decdn_seal::MasterKey
+pub fn decdn_seal::MasterKey::drop(&mut self)
+impl core::str::traits::FromStr for decdn_seal::MasterKey
+pub type decdn_seal::MasterKey::Err = decdn_seal::SealError
+pub fn decdn_seal::MasterKey::from_str(&str) -> core::result::Result<Self, decdn_seal::SealError>
+pub struct decdn_seal::OpenReader<R>
+impl<R: alloc::io::read::Read> decdn_seal::OpenReader<R>
+pub const fn decdn_seal::OpenReader<R>::new(R, u64, decdn_seal::KeySet) -> Self
+pub fn decdn_seal::OpenReader<R>::plaintext_len(&self) -> core::option::Option<u64>
+impl<R: alloc::io::read::Read> alloc::io::read::Read for decdn_seal::OpenReader<R>
+pub fn decdn_seal::OpenReader<R>::read(&mut self, &mut [u8]) -> core::io::error::Result<usize>
+impl<R> core::fmt::Debug for decdn_seal::OpenReader<R>
+pub fn decdn_seal::OpenReader<R>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_seal::Opener
+impl decdn_seal::Opener
+pub fn decdn_seal::Opener::chunk_ciphertext_len(&self, u64) -> usize
+pub const fn decdn_seal::Opener::layout(&self) -> decdn_seal::Layout
+pub fn decdn_seal::Opener::new(&decdn_seal::Header, u64) -> core::result::Result<Self, decdn_seal::SealError>
+pub fn decdn_seal::Opener::open_chunk(&self, u64, &decdn_seal::EpochKey, &[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_seal::SealError>
+pub struct decdn_seal::RecipientKey(_)
+impl decdn_seal::RecipientKey
+pub fn decdn_seal::RecipientKey::from_bytes(&[u8]) -> core::result::Result<Self, decdn_seal::GrantError>
+pub fn decdn_seal::RecipientKey::to_bytes(&self) -> alloc::vec::Vec<u8>
+impl core::fmt::Debug for decdn_seal::RecipientKey
+pub fn decdn_seal::RecipientKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_seal::RecipientSecret(_)
+impl decdn_seal::RecipientSecret
+pub fn decdn_seal::RecipientSecret::from_bytes(&[u8; 32]) -> Self
+pub fn decdn_seal::RecipientSecret::generate() -> core::result::Result<Self, decdn_seal::SealError>
+pub fn decdn_seal::RecipientSecret::public(&self) -> decdn_seal::RecipientKey
+pub fn decdn_seal::RecipientSecret::to_bytes(&self) -> zeroize::Zeroizing<[u8; 32]>
+impl core::fmt::Debug for decdn_seal::RecipientSecret
+pub fn decdn_seal::RecipientSecret::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_seal::SealWriter<W: core::io::write::Write>
+impl<W: core::io::write::Write> decdn_seal::SealWriter<W>
+pub const fn decdn_seal::SealWriter<W>::content_id(&self) -> decdn_seal::ContentId
+pub fn decdn_seal::SealWriter<W>::finish(self) -> core::result::Result<W, decdn_seal::SealError>
+pub fn decdn_seal::SealWriter<W>::new(W, &decdn_seal::MasterKey, u32) -> core::result::Result<Self, decdn_seal::SealError>
+impl<W: core::io::write::Write> core::fmt::Debug for decdn_seal::SealWriter<W>
+pub fn decdn_seal::SealWriter<W>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<W: core::io::write::Write> core::io::write::Write for decdn_seal::SealWriter<W>
+pub fn decdn_seal::SealWriter<W>::flush(&mut self) -> core::io::error::Result<()>
+pub fn decdn_seal::SealWriter<W>::write(&mut self, &[u8]) -> core::io::error::Result<usize>
+pub struct decdn_seal::ServerKey
+impl decdn_seal::ServerKey
+pub fn decdn_seal::ServerKey::from_seed(&[u8; 32]) -> Self
+pub fn decdn_seal::ServerKey::generate() -> core::result::Result<Self, decdn_seal::SealError>
+pub fn decdn_seal::ServerKey::to_seed(&self) -> zeroize::Zeroizing<[u8; 32]>
+pub fn decdn_seal::ServerKey::verifying_key(&self) -> decdn_seal::ServerVerifyingKey
+impl core::fmt::Debug for decdn_seal::ServerKey
+pub fn decdn_seal::ServerKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct decdn_seal::ServerVerifyingKey
+impl decdn_seal::ServerVerifyingKey
+pub fn decdn_seal::ServerVerifyingKey::from_bytes(&[u8]) -> core::result::Result<Self, decdn_seal::GrantError>
+pub fn decdn_seal::ServerVerifyingKey::to_bytes(&self) -> alloc::vec::Vec<u8>
+impl core::cmp::Eq for decdn_seal::ServerVerifyingKey
+impl core::cmp::PartialEq for decdn_seal::ServerVerifyingKey
+pub fn decdn_seal::ServerVerifyingKey::eq(&self, &Self) -> bool
+impl core::fmt::Debug for decdn_seal::ServerVerifyingKey
+pub fn decdn_seal::ServerVerifyingKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub const decdn_seal::CHUNK_PLAINTEXT: usize
+pub const decdn_seal::GRANT_LEN: usize
+pub const decdn_seal::GRANT_REQUEST_LEN: usize
+pub const decdn_seal::GRANT_SIGNATURE_LEN: usize
+pub const decdn_seal::HEADER_LEN: usize
+pub const decdn_seal::RECIPIENT_KEY_LEN: usize
+pub const decdn_seal::SERVER_KEY_LEN: usize
+pub const decdn_seal::TAG_LEN: usize
+pub trait decdn_seal::Entitlement
+pub fn decdn_seal::Entitlement::allows(&self, &decdn_seal::RecipientKey, &decdn_seal::ContentId, u64) -> bool
+pub fn decdn_seal::open(&decdn_seal::KeySet, &[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_seal::SealError>
+pub fn decdn_seal::seal(&decdn_seal::MasterKey, u32, &[u8]) -> core::result::Result<alloc::vec::Vec<u8>, decdn_seal::SealError>

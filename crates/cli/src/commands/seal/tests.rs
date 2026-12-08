@@ -49,6 +49,11 @@ async fn seal_file(
     Ok((report, output))
 }
 
+/// Opens `blob` in memory with exactly the epoch keys `keys`.
+fn open_with(keys: &[EpochKey], blob: &[u8]) -> Result<Vec<u8>, decdn_seal::SealError> {
+    decdn_seal::open(&keys.iter().cloned().collect(), blob)
+}
+
 /// Every epoch key of `blob` from `master`.
 fn all_epoch_keys(master: &MasterKey, blob: &[u8], epochs: u64) -> Vec<EpochKey> {
     let header = Header::decode(blob).unwrap();
@@ -83,7 +88,7 @@ async fn seal_then_derive_keys_open_the_blob() {
             EpochKey::from_str(&derived).unwrap()
         })
         .collect();
-    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+    assert_eq!(open_with(&keys, &blob).unwrap(), data);
 }
 
 #[tokio::test]
@@ -100,7 +105,7 @@ async fn seal_with_epoch_size_writes_the_epoch_chunks_the_header_names() {
     assert_eq!(Header::decode(&blob).unwrap().epoch_chunks, 2);
     assert_eq!(report.epochs, 3);
     let keys = all_epoch_keys(&master, &blob, 3);
-    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+    assert_eq!(open_with(&keys, &blob).unwrap(), data);
 
     // No `--epoch-size`: one epoch.
     let (report, output) = seal_file(&master, dir.path(), &data, &[]).await.unwrap();
@@ -120,7 +125,7 @@ async fn empty_input_reports_one_epoch() {
         assert_eq!(report.epochs, 1, "{extra:?}");
         let blob = std::fs::read(&output).unwrap();
         let keys = all_epoch_keys(&master, &blob, 1);
-        assert!(decdn_seal::open(&keys, &blob).unwrap().is_empty());
+        assert!(open_with(&keys, &blob).unwrap().is_empty());
     }
 }
 
@@ -137,7 +142,7 @@ async fn exact_chunk_multiple_reports_no_extra_epoch() {
     assert_eq!(report.epochs, 2);
     let blob = std::fs::read(&output).unwrap();
     let keys = all_epoch_keys(&master, &blob, 2);
-    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+    assert_eq!(open_with(&keys, &blob).unwrap(), data);
 }
 
 /// An `--epoch-size` of 2^48 bytes is 2^32 chunks, one more than the header's
@@ -196,7 +201,7 @@ fn seal_from_stdin_to_stdout_round_trips() {
     let report = seal_into(&master, 0, &mut Cursor::new(data.clone()), &mut out).unwrap();
 
     let keys = all_epoch_keys(&master, &out, 1);
-    assert_eq!(decdn_seal::open(&keys, &out).unwrap(), data);
+    assert_eq!(open_with(&keys, &out).unwrap(), data);
     assert_eq!(report.epochs, 1);
 }
 
@@ -397,11 +402,11 @@ async fn derive_epoch_n_key_opens_only_epoch_n() {
     let k1 = epoch_key("1");
     assert_eq!(k1.epoch(), 1);
     // The key of epoch 1 alone cannot open the blob: epochs 0 and 2 have none.
-    assert!(decdn_seal::open(std::slice::from_ref(&k1), &blob).is_err());
+    assert!(open_with(std::slice::from_ref(&k1), &blob).is_err());
     // With the other epochs' keys the whole blob opens, so epoch 1's key
     // opened exactly its chunk.
     let keys = [epoch_key("0"), k1, epoch_key("2")];
-    assert_eq!(decdn_seal::open(&keys, &blob).unwrap(), data);
+    assert_eq!(open_with(&keys, &blob).unwrap(), data);
     // A key derived for epoch 1 under another content id opens nothing here.
     let other = decdn_seal::seal(&master, 1, &data).unwrap();
     let foreign = [
@@ -409,7 +414,7 @@ async fn derive_epoch_n_key_opens_only_epoch_n() {
         epoch_key("1"),
         epoch_key("2"),
     ];
-    assert!(decdn_seal::open(&foreign, &blob).is_err());
+    assert!(open_with(&foreign, &blob).is_err());
 }
 
 #[tokio::test]
