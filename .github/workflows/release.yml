@@ -363,7 +363,7 @@ jobs:
       # this job's read-only token.
       - name: cargo semver-checks
         if: ${{ steps.baseline.outputs.has_baseline == 'true' && steps.baseline.outputs.breaking == 'false' }}
-        uses: obi1kenobi/cargo-semver-checks-action@6b69fcf40e9b5fb17adeb57e4b6ecd020649a239 # v2.9
+        uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
         with:
           feature-group: default-features
           baseline-rev: ${{ steps.baseline.outputs.rev }}
