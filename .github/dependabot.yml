@@ -70,6 +70,11 @@ updates:
       codeql-action:
         patterns:
           - "github/codeql-action*"
+      # One PR for every other action, across all the directories above. A major
+      # bump stays in its own PR, so a breaking one cannot block the rest.
+      github-actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     # Every dtolnay/rust-toolchain step is pinned by commit SHA and names the
     # Rust version in its `toolchain:` input, which Dependabot does not read, so
     # this ecosystem never moves the toolchain. The `toolchain-bump` workflow
