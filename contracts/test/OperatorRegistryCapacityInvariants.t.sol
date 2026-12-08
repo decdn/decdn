@@ -13,18 +13,20 @@ import { Token } from "../src/Token.sol";
 import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 /// @notice Drives one `OperatorRegistry` through random sequences of
-///         self-funds, third-party funds, withdrawals, declarations,
-///         rejoins, re-registrations, NodeId rotations and reclaims,
-///         deregistrations, migrations, pokes, `k` and floor steps, and time. Each operator is
+///         self-funds, third-party funds, withdrawals, declarations, rejoins,
+///         re-registrations, NodeId rotations and reclaims, deregistrations,
+///         migrations, pokes, `k` and floor steps, and time. Each operator is
 ///         a lineage: the addresses it moves through by `migrate`, newest
 ///         last.
 /// @dev    After every action the handler reads the uncapped weight
 ///         (`weight`) each address holds for the current and the last fully
 ///         elapsed epoch, and keeps the largest it saw per address and epoch.
-///         It also records the network sum and each address's capacity for
-///         those epochs the first time it reads them. A call the handler
-///         expects to succeed is made bare, so a revert fails the campaign; a
-///         call it expects to fail names the error.
+///         No action moves time more than two epochs, so these reads cover
+///         every epoch. It also records the network sum and each address's
+///         capacity for those epochs the first time it reads them, and tallies
+///         the TOKEN sent in for each lineage and the TOKEN it withdraws. A call
+///         the handler expects to succeed is made bare, so a revert fails the
+///         campaign; a call it expects to fail names the error.
 contract RegistryCapacityHandler is Test {
     uint64 internal constant EPOCH = 7 days;
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
@@ -40,6 +42,9 @@ contract RegistryCapacityHandler is Test {
 
     /// The epochs the handler read weights for, in order.
     uint64[] internal _epochs;
+    /// The current epoch at the last observation, once `_observedOnce`.
+    uint64 internal _lastObserved;
+    bool internal _observedOnce;
     mapping(uint64 epoch => bool) internal _seen;
     /// The largest weight an address was seen to hold for an epoch.
     mapping(address operator => mapping(uint64 epoch => uint256)) public ghostWeight;
@@ -49,8 +54,9 @@ contract RegistryCapacityHandler is Test {
     mapping(address operator => mapping(uint64 epoch => uint256)) public ghostDeclared;
     mapping(address operator => mapping(uint64 epoch => bool)) internal _declaredSeen;
 
-    /// TOKEN each lineage sent into the registry: the setUp fund, every
-    /// fund to one of its addresses, and the `migrate` pre-fund.
+    /// TOKEN sent into the registry for each lineage: its setUp fund, every
+    /// fund to one of its addresses from itself or a third party, and every
+    /// `migrate` pre-fund of its new address.
     mapping(uint256 lineage => uint256) public ghostIn;
     /// TOKEN each lineage withdrew from the registry.
     mapping(uint256 lineage => uint256) public ghostOut;
@@ -58,8 +64,9 @@ contract RegistryCapacityHandler is Test {
     /// none.
     bool public ghostThirdPartyStartedRun;
 
-    /// The epoch of the last `k` step and `k` at its start, as the
-    /// registry keeps them.
+    /// The epoch of the handler's last `k` step call, and `k` at that
+    /// epoch's first call. A reverted step leaves `k` unchanged, so this is
+    /// the base the registry checks the step against.
     uint64 internal _kEpoch;
     uint256 internal _kAtEpochStart;
 
@@ -202,10 +209,10 @@ contract RegistryCapacityHandler is Test {
         registry.deregisterNode();
     }
 
-    /// @notice Register a deregistered lineage head again under the NodeId it
-    ///         still holds, which may start a run. One time in three, or when
-    ///         a reclaim took its NodeId, it first binds a fresh NodeId with
-    ///         `bindNodeId`. A registered head reverts.
+    /// @notice Register an unregistered lineage head again, which may start a
+    ///         run. It registers under the NodeId it holds; when a reclaim took
+    ///         that NodeId, or one time in three, it first binds a fresh one
+    ///         with `bindNodeId`. A registered head reverts.
     function reregister(uint256 seed) external observed {
         (, address op) = _head(seed);
         bytes32 nodeId = registry.addressToNodeId(op);
@@ -252,7 +259,8 @@ contract RegistryCapacityHandler is Test {
 
     /// @notice Take back the NodeId the head of lineage `targetSeed` holds,
     ///         as the head of lineage `seed`, which may be the same address.
-    ///         The holder leaves the registry and its run ends.
+    ///         A registered holder leaves the registry and its run ends; an
+    ///         unregistered holder only loses its NodeId.
     function reclaim(uint256 seed, uint256 targetSeed) external observed {
         (, address op) = _head(seed);
         (, address holder) = _head(targetSeed);
@@ -340,13 +348,18 @@ contract RegistryCapacityHandler is Test {
     // -----------------------------------------------------------------
 
     /// @dev Read each address's weight for the current and the last fully
-    ///      elapsed epoch, and record each sum and capacity read for the
-    ///      first time. Every write lands at the next epoch, except the 0
-    ///      `migrate` writes for its fresh target at the current one, which
-    ///      lands before the handler first reads the target; so both values
-    ///      are final when read.
+    ///      elapsed epoch, and record each sum and capacity read for the first
+    ///      time. The last observation read the two epochs up to its own, so
+    ///      every epoch is read once time moves at most two epochs between
+    ///      observations, which this asserts. Every write lands at the next
+    ///      epoch, except the 0 `migrate` writes for its fresh target at the
+    ///      current one, which lands before the handler first reads the
+    ///      target; so both values are final when read.
     function _observe() internal {
         uint64 cur = _epoch();
+        if (_observedOnce) assertLe(cur - _lastObserved, 2, "a warp skipped an epoch the cost check needs");
+        _observedOnce = true;
+        _lastObserved = cur;
         for (uint64 e = cur - 1; e <= cur; e++) {
             if (!_seen[e]) {
                 _seen[e] = true;
@@ -374,16 +387,21 @@ contract RegistryCapacityHandler is Test {
 ///         and the last elapsed epoch; a sum or capacity read for an epoch
 ///         never changes; the registry holds exactly the stored deposits;
 ///         one epoch's burn buys at most one epoch's weight, however often an
-///         operator moves by `migrate`; every lineage burned at least the
-///         weight it was seen to hold; only the operator starts its run; an
-///         unregistered address holds no run; and the governor gives weight
-///         only to an operator that participated in the last elapsed epoch.
+///         operator moves by `migrate`; every lineage burned exactly the
+///         cost of the weight it was seen to hold; a third-party fund never starts a run;
+///         an unregistered address holds no run; and the governor gives each
+///         operator exactly its capped, tenure-ramped weight from the last
+///         elapsed epoch.
 /// forge-config: default.invariant.fail-on-revert = true
 contract OperatorRegistryCapacityInvariantTest is Test {
     uint64 internal constant EPOCH = 7 days;
     uint256 internal constant K = 1e9;
-    /// @dev Mirrors `DecdnGovernor.BITS_PER_MBIT` (internal).
+    /// @dev Mirror `DecdnGovernor`'s internal `BITS_PER_MBIT`,
+    ///      `SECONDS_PER_MONTH` and `RAMP_SCALE`.
     uint256 internal constant BITS_PER_MBIT = 1_000_000;
+    uint256 internal constant SECONDS_PER_MONTH = 30 days;
+    uint256 internal constant RAMP_SCALE = 1e18;
+    uint256 internal constant BPS = 10_000;
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
 
     Token internal token;
@@ -430,10 +448,18 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         return uint64(block.timestamp / EPOCH);
     }
 
+    /// @dev Forge runs one campaign per `invariant_*` function, so every
+    ///      invariant asserts every handler flag: a flag set in any campaign
+    ///      fails it.
+    function _assertGhosts() internal view {
+        assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
+    }
+
     /// @notice Every capacity-sum write lands at the next epoch, so the sum
     ///         read there equals the capacity of every stored run, lapsed or
     ///         not.
     function invariant_totalEqualsStoredRuns() public view {
+        _assertGhosts();
         uint256 sum;
         uint256 n = handler.lineageCount();
         for (uint256 i = 0; i < n; i++) {
@@ -450,6 +476,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///         and the last elapsed epoch, the participating addresses'
     ///         capacity sums to at most `totalDeclaredMbpsAtEpoch`.
     function invariant_participatingWeightWithinTotal() public view {
+        _assertGhosts();
         uint64 cur = _epoch();
         for (uint64 e = cur - 1; e <= cur; e++) {
             uint256 sum;
@@ -468,6 +495,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///         address's capacity for an epoch the handler read stay what it
     ///         first read.
     function invariant_readEpochsNeverChange() public view {
+        _assertGhosts();
         uint64[] memory es = handler.epochs();
         uint256 n = handler.lineageCount();
         for (uint256 e = 0; e < es.length; e++) {
@@ -490,6 +518,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     /// @notice Charges burn in the call that settles them, so the registry
     ///         holds exactly the stored deposits.
     function invariant_balanceEqualsDeposits() public view {
+        _assertGhosts();
         uint256 sum;
         uint256 n = handler.lineageCount();
         for (uint256 i = 0; i < n; i++) {
@@ -507,6 +536,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     ///         seen to hold weight for it, so the weights seen sum to no more
     ///         than the largest of them.
     function invariant_migrateChainWeightWithinOne() public view {
+        _assertGhosts();
         uint64[] memory es = handler.epochs();
         uint256 n = handler.lineageCount();
         for (uint256 e = 0; e < es.length; e++) {
@@ -524,11 +554,12 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         }
     }
 
-    /// @notice Charges burn what the weight costs: for each lineage, the
-    ///         TOKEN it sent in, less what it withdrew and what it still holds,
-    ///         covers the weight seen for each observed epoch at that epoch's
-    ///         rate.
+    /// @notice Charges burn exactly what the weight costs: for each lineage,
+    ///         the TOKEN sent in for it, less what it withdrew and what it
+    ///         still holds, equals the cost of the weight seen for each
+    ///         observed epoch at that epoch's rate.
     function invariant_weightIsPaidFor() public view {
+        _assertGhosts();
         uint64[] memory es = handler.epochs();
         uint256 n = handler.lineageCount();
         for (uint256 i = 0; i < n; i++) {
@@ -542,17 +573,24 @@ contract OperatorRegistryCapacityInvariantTest is Test {
                     cost += handler.ghostWeight(l[j], es[e]) * rate;
                 }
             }
-            assertGe(handler.ghostIn(i) - handler.ghostOut(i) - held, cost, "a lineage held weight it did not pay for");
+            assertEq(
+                handler.ghostIn(i) - handler.ghostOut(i) - held,
+                cost,
+                "a lineage's burn differs from the cost of the weight it held"
+            );
         }
     }
 
     function invariant_noThirdPartyRunStart() public view {
+        _assertGhosts();
         assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
     }
 
-    /// @notice Leaving the registry, by deregistration, reclaim or
-    ///         migration, ends the run.
+    /// @notice An unregistered address holds no run: deregistration and a
+    ///         reclaim end the run, and a migration moves it to the new
+    ///         address.
     function invariant_unregisteredHoldsNoRun() public view {
+        _assertGhosts();
         uint256 n = handler.lineageCount();
         for (uint256 i = 0; i < n; i++) {
             address[] memory l = handler.lineage(i);
@@ -564,22 +602,45 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         }
     }
 
-    /// @notice The governor's weight never exceeds the capacity the operator
-    ///         paid for in the last elapsed epoch, and is 0 when it did not
-    ///         participate there.
-    function invariant_governorWeightNeedsParticipation() public view {
-        uint64 last = _epoch() - 1;
+    /// @notice The governor's weight is exactly the capacity the operator
+    ///         paid for in the last elapsed epoch, capped at its share of the
+    ///         others' capacity and scaled by its tenure ramp, and 0 when it
+    ///         did not participate there.
+    function invariant_governorWeightExact() public view {
+        _assertGhosts();
         uint256 n = handler.lineageCount();
         for (uint256 i = 0; i < n; i++) {
             address[] memory l = handler.lineage(i);
             for (uint256 j = 0; j < l.length; j++) {
-                assertLe(
+                assertEq(
                     governor.getVotes(l[j], block.timestamp),
-                    handler.weight(l[j], last) * BITS_PER_MBIT,
-                    "the governor weighs capacity the operator did not pay for"
+                    _expectedVotes(l[j]),
+                    "the governor's weight differs from the capped, ramped capacity paid for"
                 );
             }
         }
+    }
+
+    /// @dev ADR 036 § Formula, rebuilt from registry reads: for `e` the last
+    ///      elapsed epoch, `min(own, others × capBps / (10_000 − capBps))`
+    ///      in bit/s, times the tenure ramp from the run's first second over
+    ///      `ageRampMonths`; 0 unless `op` participates in `e`.
+    function _expectedVotes(address op) internal view returns (uint256) {
+        uint64 last = _epoch() - 1;
+        if (!registry.isParticipating(op, last)) return 0;
+        uint256 own = registry.declaredMbpsAtEpoch(op, last) * BITS_PER_MBIT;
+        uint256 total = registry.totalDeclaredMbpsAtEpoch(last) * BITS_PER_MBIT;
+        uint256 others = total > own ? total - own : 0;
+        uint256 capBps = governor.voteCapBps();
+        uint256 cap = others * capBps / (BPS - capBps);
+        uint256 capped = own < cap ? own : cap;
+        uint256 start = uint256(registry.participatingSince(op)) * EPOCH;
+        // forge-lint: disable-next-line(block-timestamp)
+        if (start == 0 || block.timestamp <= start) return 0;
+        uint256 elapsed = block.timestamp - start;
+        uint256 horizon = governor.ageRampMonths() * SECONDS_PER_MONTH;
+        uint256 ramp = elapsed >= horizon ? RAMP_SCALE : elapsed * RAMP_SCALE / horizon;
+        return capped * ramp / RAMP_SCALE;
     }
 
     /// @notice Log how far the campaign reached, for `-vv` runs. A short
