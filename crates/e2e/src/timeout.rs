@@ -48,10 +48,11 @@
 //!   standard tier. Today those are: the
 //!   `g_node_04` removal-reversal journey (60s evict + 30s notice + 180s
 //!   removal convergence), the `g_node_07` Ethereum leg (four sequential CLI
-//!   invocations, a daemon restart and a new registration), and both
+//!   invocations, a daemon restart and a new registration), both
 //!   `node_pull_pool_redeploy` journeys (60s bootstrap, log, and store waits
-//!   around two 60s redemption waits), and the `gateway_sdk` and
-//!   `gateway_sdk_python` contract runs (90s warm-up and 60s token waits, then a
+//!   around two 60s redemption waits), the `ffi_python` journey (a 90s warm-up,
+//!   then a Python program with 60s for each of its parts), and the
+//!   `gateway_sdk` and `gateway_sdk_python` contract runs (90s warm-up and 60s token waits, then a
 //!   vitest or pytest run).
 //!
 //! When you add a journey, pick a tier by the rule above. Do not copy `STANDARD`

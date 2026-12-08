@@ -1,0 +1,186 @@
+//! A Python application that downloads through the generated `decdn-ffi`
+//! bindings: the whole of what an application embeds, from the foreign
+//! language down to the chain. The application is `ffi_python/smoke.py`, which
+//! says what each part proves.
+//!
+//! ```bash
+//! cargo build -p decdn-node -p decdn-cli
+//! cargo build -p decdn-ffi --features bindgen
+//! cargo nextest run -p decdn-e2e --features anvil-e2e -E 'binary(ffi_python)'
+//! ```
+
+#![cfg(all(unix, feature = "anvil-e2e"))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use alloy::primitives::U256;
+use alloy::signers::local::PrivateKeySigner;
+use alloy::sol_types::SolCall as _;
+use anyhow::Context;
+use decdn_e2e::chain::ChainFixture;
+use decdn_e2e::cli::{ensure_decdn_cli_built, profile_dir};
+use decdn_e2e::node::NodeFixture;
+use decdn_e2e::pool_owner::{CAP_MICRO_USDC, PoolOwner};
+use decdn_incentive::payment_pool::PaymentPool;
+
+const MIB: usize = 1024 * 1024;
+const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::HEAVY;
+
+/// The node charges 10 micro-USDC a MiB, so a capability with this cap runs out
+/// about 3 MiB into the large blob.
+const SHORT_CAP_MICRO_USDC: u64 = 30;
+/// What the self-funded key holds, and what it deposits of it.
+const OWN_MICRO_USDC: u64 = 5_000_000;
+const OWN_DEPOSIT_MICRO_USDC: u64 = 2_000_000;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_application_downloads_and_pays() -> anyhow::Result<()> {
+    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run()))
+        .await
+        .context("the Python bindings e2e exceeded the overall timeout")?
+}
+
+async fn run() -> anyhow::Result<()> {
+    ensure_decdn_cli_built()?;
+    let dir = tempfile::tempdir()?;
+    python_bindings(dir.path())?;
+
+    let chain = ChainFixture::launch().await?;
+    let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 32 * MIB));
+    let unread = blob(4, MIB);
+    let bundle = serde_json::json!({
+        "version": 1,
+        "entries": [
+            {"path": "a/small.bin", "hash": blake3::hash(&small).to_hex().as_str()},
+            {"path": "large.bin", "hash": blake3::hash(&large).to_hex().as_str()},
+        ],
+    })
+    .to_string();
+    let served = [&warm, &small, &large, &unread, bundle.as_bytes()];
+    let (node, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &served).await?;
+    let [warm_hash, small_hash, large_hash, unread_hash, bundle_hash] = hashes.as_slice() else {
+        anyhow::bail!("one hash per blob, not {hashes:?}")
+    };
+    let owner = PoolOwner::open(&chain, &node, warm_hash).await?;
+
+    let mut blobs = serde_json::Map::new();
+    for (name, hash, bytes) in [
+        ("small", small_hash, &small),
+        ("large", large_hash, &large),
+        ("unread", unread_hash, &unread),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes)?;
+        let uri = format!("decdn:{}", hash.to_hex());
+        blobs.insert(
+            name.to_owned(),
+            serde_json::json!({"uri": uri, "path": path}),
+        );
+    }
+
+    // Each key with the capabilities its publisher issues it: one that runs out
+    // early, and one that does not.
+    let mut keys = serde_json::Map::new();
+    for name in ["main", "raised", "replaced", "waiting"] {
+        let key = PrivateKeySigner::random();
+        let signer = key.address().to_string();
+        let short = owner.assign(&chain, &signer, SHORT_CAP_MICRO_USDC).await?;
+        let ample = owner.assign(&chain, &signer, CAP_MICRO_USDC).await?;
+        keys.insert(
+            name.to_owned(),
+            serde_json::json!({"key": key.to_bytes(), "short": short, "ample": ample}),
+        );
+    }
+    let own = PrivateKeySigner::random();
+    chain.fund_eth(own.address(), 1).await?;
+    chain
+        .mint_usdc(own.address(), U256::from(OWN_MICRO_USDC))
+        .await?;
+    keys.insert("own".to_owned(), serde_json::json!({"key": own.to_bytes()}));
+
+    let close_pool = PaymentPool::closePoolCall {
+        poolId: owner.pool_id,
+    };
+    let settings = serde_json::json!({
+        "scratch": dir.path(),
+        "network": {
+            "governance_rpc_url": chain.rpc_url(),
+            "governance_chain_id": chain.chain_id(),
+            "operator_registry": chain.addrs().operator_registry.to_string(),
+            "payment_rpc_url": chain.rpc_url(),
+            "payment_chain_id": chain.chain_id(),
+            "payment_pool": chain.addrs().payment_pool.to_string(),
+            "deposit": OWN_DEPOSIT_MICRO_USDC,
+        },
+        "keys": keys,
+        "blobs": blobs,
+        "bundle": {"uri": format!("decdn:{}/", bundle_hash.to_hex())},
+        "close_pool": {
+            "from": owner.address.to_string(),
+            "to": chain.addrs().payment_pool.to_string(),
+            "data": alloy::hex::encode_prefixed(close_pool.abi_encode()),
+        },
+    });
+
+    // Its output is this test's, so a hang shows how far it got.
+    let status = tokio::process::Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ffi_python/smoke.py"))
+        .arg(settings.to_string())
+        .env("PYTHONPATH", dir.path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("HOME", dir.path())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .context("run python3")?;
+    anyhow::ensure!(status.success(), "smoke.py failed: {status}");
+    assert_eq!(
+        chain.usdc_balance(own.address()).await?,
+        U256::from(OWN_MICRO_USDC - OWN_DEPOSIT_MICRO_USDC),
+        "the self-funded key deposited what it was told to"
+    );
+    Ok(())
+}
+
+/// `len` bytes that differ by `seed` and repeat nowhere a chunk could.
+fn blob(seed: u64, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    blake3::Hasher::new()
+        .update(&seed.to_le_bytes())
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
+/// Generate the Python bindings of the built `decdn-ffi` into `dir`, with the
+/// library beside them, where they load it from.
+fn python_bindings(dir: &Path) -> anyhow::Result<()> {
+    let library = format!("libdecdn_ffi{}", std::env::consts::DLL_SUFFIX);
+    let (bindgen, built) = (built("uniffi-bindgen")?, built(&library)?);
+    let output = std::process::Command::new(bindgen)
+        .args(["generate", "--language", "python", "--no-format"])
+        .arg("--out-dir")
+        .arg(dir)
+        .arg(&built)
+        .output()
+        .context("run uniffi-bindgen")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "uniffi-bindgen failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::os::unix::fs::symlink(&built, dir.join(library)).context("link the library")
+}
+
+/// `file` in the directory cargo leaves built binaries and libraries in.
+fn built(file: &str) -> anyhow::Result<PathBuf> {
+    let path = profile_dir()?.join(file);
+    anyhow::ensure!(
+        path.exists(),
+        "{} not found; run `cargo build -p decdn-ffi --features bindgen` first",
+        path.display()
+    );
+    Ok(path)
+}

@@ -1,7 +1,7 @@
 """Regression tests for the crate dependency-direction checker.
 
 Cargo enforces acyclicity and nothing more. The direction the crates depend on
-each other — three leaves, `cli`/`e2e` as sinks, a CLI that links no blob
+each other — five leaves, `cli`/`ffi`/`e2e` as sinks, a CLI that links no blob
 store — is a design decision only this check holds, and a bug here degrades to
 a quiet false pass. The tests hand it `cargo metadata`-shaped JSON and
 `cargo tree`-shaped text built by hand, so they need no toolchain.
@@ -63,6 +63,7 @@ GRAPH: dict[str, list[str]] = {
         "decdn-protocol",
         "decdn-seal",
     ],
+    "decdn-ffi": ["decdn-client", "decdn-common", "decdn-incentive"],
     "decdn-e2e": [
         "decdn-bao-range",
         "decdn-cache",
@@ -186,6 +187,7 @@ def test_leaf_gaining_an_external_looking_internal_edge_is_an_error():
     [
         ("decdn-node", "decdn-cli"),
         ("decdn-node", "decdn-e2e"),
+        ("decdn-node", "decdn-ffi"),
     ],
 )
 def test_nothing_may_depend_on_a_sink(dependant, sink):
@@ -233,12 +235,21 @@ def test_client_sdk_may_link_the_blob_store():
     assert run(external_edges=ext) == []
 
 
+def test_bindings_only_leak_does_not_blame_the_sdk():
+    ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
+    ext["decdn-ffi"] = ["aws-sdk-s3"]
+    errors = run(external_edges=ext)
+    assert len(errors) == 1, errors
+    assert errors[0].startswith("decdn-ffi links aws-sdk-s3"), errors[0]
+
+
 def test_client_sdk_is_guarded_without_the_cli():
     """A third party links the SDK without the CLI, so its closure is walked on its own."""
     graph = {k: list(v) for k, v in GRAPH.items()}
     graph["decdn-cli"].remove("decdn-client")
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-client"] = ["aws-sdk-s3"]
+    graph["decdn-ffi"].remove("decdn-client")
     errors = [e for e in run(graph=graph, external_edges=ext) if " links " in e]
     assert len(errors) == 1, errors
     assert errors[0].startswith("decdn-client links aws-sdk-s3"), errors[0]
@@ -282,9 +293,10 @@ def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-incentive"] = ["origin-sdk"]
     errors = run(external_edges=ext, external=external)
-    assert len(errors) == 2, errors
+    assert len(errors) == 3, errors
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-cli" in errors[0], errors[0]
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-client" in errors[1], errors[1]
+    assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-ffi" in errors[2], errors[2]
 
 
 def test_ring_reached_through_rustls_is_an_error():
@@ -293,8 +305,8 @@ def test_ring_reached_through_rustls_is_an_error():
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-common"].append("rustls")
     errors = run(external_edges=ext, external=external)
-    # One for each of the CLI and the SDK.
-    assert len(errors) == 2, errors
+    # One for each of the CLI, the SDK and the bindings.
+    assert len(errors) == 3, errors
     assert "ring ← rustls ← decdn-common ← decdn-client" in "\n".join(errors)
 
 

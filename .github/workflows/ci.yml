@@ -316,6 +316,8 @@ jobs:
               - '**/*.snap'
               # The known-answer vectors crates/seal's tests include.
               - 'crates/seal/testdata/**'
+              # The Python programs a crate's tests run.
+              - 'crates/**/*.py'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -702,6 +704,11 @@ jobs:
       # journeys run.
       - name: Build daemon + CLI for cross-layer fixtures
         run: cargo build -p decdn-node -p decdn-cli
+      # The Python journey loads this library, and generates its bindings with
+      # the binary built beside it. A build of its own: one `cargo build` with
+      # the others would unify their features.
+      - name: Build app bindings for the Python journey
+        run: cargo build -p decdn-ffi --features bindgen
       # Cross-layer journeys (G-NODE-04 blacklist compliance #1031, the
       # CLI journeys and the rest of `crates/e2e/tests`).
       # --test-threads 2: each journey runs its own anvil + forge deploy +

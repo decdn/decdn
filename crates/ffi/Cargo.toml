@@ -1,0 +1,45 @@
+[package]
+name = "decdn-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "UniFFI bindings for the deCDN client SDK"
+publish = false
+
+[lib]
+# `cdylib` is what Kotlin, Swift and Python load, and what `uniffi-bindgen`
+# reads the bindings out of. `lib` is what this crate's own tests link.
+crate-type = ["lib", "cdylib"]
+
+[features]
+# The `uniffi-bindgen` binary, at the version of UniFFI the library is built
+# with: bindings from another version do not load.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+decdn-client = { workspace = true }
+decdn-common = { workspace = true }
+# `redb` is the payment store `decdn get` uses.
+decdn-incentive = { workspace = true, features = ["redb"] }
+alloy = { workspace = true }
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+iroh = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uniffi = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

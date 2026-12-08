@@ -1,0 +1,141 @@
+//! One download as its handle and the client's worker both see it.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use decdn_client::bundle::{BundleObserver, FileObserver};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::{GetError, Progress};
+
+/// A download's shared state.
+#[derive(Debug)]
+pub(crate) struct State {
+    /// Fired by the handle, or by the client as it shuts down.
+    pub(crate) cancel: CancellationToken,
+    now: watch::Sender<Now>,
+}
+
+/// Where a download stands.
+#[derive(Debug, Default)]
+struct Now {
+    /// The worker took it from the queue.
+    started: bool,
+    total: Option<u64>,
+    /// The verified bytes of each blob, by the first path it lands at. A
+    /// second pass over a blob reports its whole position again.
+    received: HashMap<String, u64>,
+    result: Option<Result<(), GetError>>,
+}
+
+impl State {
+    pub(crate) fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            now: watch::Sender::new(Now::default()),
+        }
+    }
+
+    /// Start the download, unless it ended while it was queued.
+    pub(crate) fn begin(&self) -> bool {
+        self.now.send_if_modified(|now| {
+            let waiting = now.result.is_none();
+            now.started |= waiting;
+            waiting
+        })
+    }
+
+    /// Cancel the download. A queued one ends now, and a running one once it
+    /// has stopped.
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+        self.now.send_if_modified(|now| {
+            let queued = !now.started && now.result.is_none();
+            if queued {
+                now.result = Some(Err(GetError::Cancelled));
+            }
+            queued
+        });
+    }
+
+    /// End the download with `result`, unless it has ended.
+    pub(crate) fn end(&self, result: Result<(), GetError>) {
+        self.now.send_if_modified(|now| {
+            let running = now.result.is_none();
+            if running {
+                now.result = Some(result);
+            }
+            running
+        });
+    }
+
+    /// The result, once the download ends.
+    pub(crate) async fn ended(&self) -> Result<(), GetError> {
+        let mut now = self.now.subscribe();
+        match now.wait_for(|now| now.result.is_some()).await {
+            Ok(now) => now.result.clone().unwrap_or(Err(GetError::Cancelled)),
+            // Never: the sender lives in `self`.
+            Err(_) => Err(GetError::Cancelled),
+        }
+    }
+
+    /// `received` bytes of the blob at `path` are verified.
+    pub(crate) fn delivered(&self, path: &str, received: u64) {
+        self.now.send_modify(|now| {
+            now.received.insert(path.to_owned(), received);
+        });
+    }
+
+    /// The download is `total` bytes, as far as they are known.
+    pub(crate) fn plan(&self, total: Option<u64>) {
+        self.now.send_modify(|now| now.total = total);
+    }
+
+    pub(crate) fn progress(&self) -> Progress {
+        let now = self.now.borrow();
+        let received = now
+            .received
+            .values()
+            .fold(0u64, |sum, received| sum.saturating_add(*received));
+        // A download that succeeded has every byte, those of files that were
+        // in place before it included, which report nothing.
+        let complete = matches!(now.result, Some(Ok(())));
+        Progress {
+            received: match now.total {
+                Some(total) if complete => total,
+                Some(total) => received.min(total),
+                None => received,
+            },
+            total: now.total,
+        }
+    }
+}
+
+/// Reports a bundle's progress to its download.
+pub(crate) struct Observer(pub(crate) Arc<State>);
+
+impl BundleObserver for Observer {
+    fn run_started(&self, total: Option<u64>) {
+        self.0.plan(total);
+    }
+
+    fn file_started(&self, paths: &[String], _total: u64) -> Arc<dyn FileObserver> {
+        Arc::new(BlobObserver {
+            state: Arc::clone(&self.0),
+            path: paths.first().cloned().unwrap_or_default(),
+        })
+    }
+}
+
+/// Reports one blob of a bundle.
+struct BlobObserver {
+    state: Arc<State>,
+    path: String,
+}
+
+impl FileObserver for BlobObserver {
+    fn delivered(&self, received: u64, _expected: u64) {
+        self.state.delivered(&self.path, received);
+    }
+}
