@@ -102,7 +102,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     uint32 public immutable disputeWindow;
 
     /// @notice Share of each redemption paid to the redeemer in the same
-    ///         transaction, in bps (6000 in the reference deployment).
+    ///         transaction, in bps (9000 in the reference deployment).
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable operatorBps;
 
