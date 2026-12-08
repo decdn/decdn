@@ -24,8 +24,8 @@ import { MintableUSDC } from "./mocks/MintableUSDC.sol";
 ///         claims may and may not change, and each payout checks who received
 ///         what. The handler keeps its own copy of each issuer's window and of
 ///         the pause, so the key and pause predictions never read the answer
-///         they check; the status and deadline predictions read the pool
-///         record before the call. A call the handler expects to succeed is
+///         they check; the status, deadline and payment predictions read the
+///         pool record, lane and terms before the call. A call the handler expects to succeed is
 ///         made bare, so a revert fails the campaign; a call it expects to
 ///         fail names the error.
 contract PaymentPoolHandler is Test {
@@ -156,6 +156,11 @@ contract PaymentPoolHandler is Test {
     modifier checked() {
         _;
         _checkMonotone();
+    }
+
+    /// @notice Whether the pause holds now, by the handler's own model.
+    function isPaused() external view returns (bool) {
+        return _isPaused();
     }
 
     function poolIds() external view returns (bytes32[] memory) {
@@ -488,8 +493,8 @@ contract PaymentPoolHandler is Test {
         vm.warp(block.timestamp + step);
     }
 
-    /// @notice On one call in sixteen, jump past the pause sunset, which no
-    ///         run of short and long steps reaches. From then on the pause
+    /// @notice On one call in sixteen, jump past the pause sunset, which a
+    ///         run of short and long steps rarely reaches. From then on the pause
     ///         reads false whatever the last call set, and `pause` reverts.
     function warpPastSunset(uint256 seed) external checked {
         if (_sub(seed, 0) % 16 != 0) return;
@@ -570,7 +575,7 @@ contract PaymentPoolHandler is Test {
     ///      one in sixteen is signed by the wrong key, and one in sixteen
     ///      carries a chain that does not walk to its signed root. Records the
     ///      claim the voucher resolves to in `r`.
-    ///      A bad chain claims more than its signer paid for: the signature
+    ///      A bad chain claims chunks its signer never signed for: the signature
     ///      covers `chainRoot` and `chunkPrice` but not `chainIndex` or the
     ///      preimage, so a raised index or a swapped preimage would claim
     ///      extra chunks if the pool skipped the walk.
@@ -840,6 +845,7 @@ contract PaymentPoolInvariantTest is Test {
         assertFalse(handler.ghostAuthShrank(), "a cap or expiry decreased");
         assertFalse(handler.ghostLaneRegressed(), "a lane watermark decreased");
         assertFalse(handler.ghostStatusBadMove(), "a pool status skipped or reversed");
+        assertEq(pool.paused(), handler.isPaused(), "the pause differs from its sunset model");
     }
 
     function invariant_balanceEqualsLiveDepositsAndPending() public view {

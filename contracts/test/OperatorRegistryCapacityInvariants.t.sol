@@ -19,11 +19,12 @@ import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 ///         a lineage: the addresses it moves through by `migrate`, newest
 ///         last.
 /// @dev    After every action the handler reads the uncapped weight
-///         (`weight`) each address holds for every epoch from the last one it
-///         read through the current one, and keeps the largest it saw per
-///         address and epoch. It also records the network sum and each
-///         address's capacity for those epochs the first time it reads them,
-///         and tallies the TOKEN each lineage sends in and withdraws. A call
+///         (`weight`) each address holds for the current and the last fully
+///         elapsed epoch, and keeps the largest it saw per address and epoch.
+///         No action moves time more than two epochs, so these reads cover
+///         every epoch. It also records the network sum and each address's
+///         capacity for those epochs the first time it reads them, and tallies
+///         the TOKEN sent in for each lineage and the TOKEN it withdraws. A call
 ///         the handler expects to succeed is made bare, so a revert fails the
 ///         campaign; a call it expects to fail names the error.
 contract RegistryCapacityHandler is Test {
@@ -41,8 +42,9 @@ contract RegistryCapacityHandler is Test {
 
     /// The epochs the handler read weights for, in order.
     uint64[] internal _epochs;
-    /// The current epoch at the last observation.
+    /// The current epoch at the last observation, once `_observedOnce`.
     uint64 internal _lastObserved;
+    bool internal _observedOnce;
     mapping(uint64 epoch => bool) internal _seen;
     /// The largest weight an address was seen to hold for an epoch.
     mapping(address operator => mapping(uint64 epoch => uint256)) public ghostWeight;
@@ -207,7 +209,7 @@ contract RegistryCapacityHandler is Test {
         registry.deregisterNode();
     }
 
-    /// @notice Register a deregistered lineage head again, which may start a
+    /// @notice Register an unregistered lineage head again, which may start a
     ///         run. It registers under the NodeId it holds; when a reclaim took
     ///         that NodeId, or one time in three, it first binds a fresh one
     ///         with `bindNodeId`. A registered head reverts.
@@ -345,18 +347,20 @@ contract RegistryCapacityHandler is Test {
     // Ghost bookkeeping
     // -----------------------------------------------------------------
 
-    /// @dev Read each address's weight for every epoch from the last fully
-    ///      elapsed one, or the epoch of the last observation when a warp
-    ///      skipped past it, through the current one, and record each sum and
-    ///      capacity read for the first time. Every write lands at the next
+    /// @dev Read each address's weight for the current and the last fully
+    ///      elapsed epoch, and record each sum and capacity read for the first
+    ///      time. The last observation read the two epochs up to its own, so
+    ///      every epoch is read once time moves at most two epochs between
+    ///      observations, which this asserts. Every write lands at the next
     ///      epoch, except the 0 `migrate` writes for its fresh target at the
     ///      current one, which lands before the handler first reads the
     ///      target; so both values are final when read.
     function _observe() internal {
         uint64 cur = _epoch();
-        uint64 from = _lastObserved != 0 && _lastObserved < cur - 1 ? _lastObserved : cur - 1;
+        if (_observedOnce) assertLe(cur - _lastObserved, 2, "a warp skipped an epoch the cost check needs");
+        _observedOnce = true;
         _lastObserved = cur;
-        for (uint64 e = from; e <= cur; e++) {
+        for (uint64 e = cur - 1; e <= cur; e++) {
             if (!_seen[e]) {
                 _seen[e] = true;
                 _epochs.push(e);
@@ -383,8 +387,8 @@ contract RegistryCapacityHandler is Test {
 ///         and the last elapsed epoch; a sum or capacity read for an epoch
 ///         never changes; the registry holds exactly the stored deposits;
 ///         one epoch's burn buys at most one epoch's weight, however often an
-///         operator moves by `migrate`; every lineage burned at least the
-///         weight it was seen to hold; a third-party fund never starts a run;
+///         operator moves by `migrate`; every lineage burned exactly the
+///         cost of the weight it was seen to hold; a third-party fund never starts a run;
 ///         an unregistered address holds no run; and the governor gives each
 ///         operator exactly its capped, tenure-ramped weight from the last
 ///         elapsed epoch.
@@ -550,10 +554,10 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         }
     }
 
-    /// @notice Charges burn what the weight costs: for each lineage, the
-    ///         TOKEN it sent in, less what it withdrew and what it still holds,
-    ///         covers the weight seen for each observed epoch at that epoch's
-    ///         rate.
+    /// @notice Charges burn exactly what the weight costs: for each lineage,
+    ///         the TOKEN sent in for it, less what it withdrew and what it
+    ///         still holds, equals the cost of the weight seen for each
+    ///         observed epoch at that epoch's rate.
     function invariant_weightIsPaidFor() public view {
         _assertGhosts();
         uint64[] memory es = handler.epochs();
@@ -569,7 +573,11 @@ contract OperatorRegistryCapacityInvariantTest is Test {
                     cost += handler.ghostWeight(l[j], es[e]) * rate;
                 }
             }
-            assertEq(handler.ghostIn(i) - handler.ghostOut(i) - held, cost, "a lineage held weight it did not pay for");
+            assertEq(
+                handler.ghostIn(i) - handler.ghostOut(i) - held,
+                cost,
+                "a lineage's burn differs from the cost of the weight it held"
+            );
         }
     }
 
