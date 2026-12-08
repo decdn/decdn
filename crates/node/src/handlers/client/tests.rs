@@ -807,7 +807,7 @@ async fn intake(
         .verify_capability(deployment, pool_id, signer, pool_owner, capability)
         .await
     {
-        handler.register_grant(deployment, lane);
+        handler.register_grant(deployment, lane).await;
     }
 }
 
@@ -1094,8 +1094,8 @@ impl crate::pool_view::PoolView for IssuerPoolView {
 }
 
 /// Capability intake accepts a grant signed by an issuer the pool view
-/// confirms, through a revoked issuer's deadline, and drops it past that
-/// deadline or when the issuer read faults.
+/// confirms, and drops one from a revoked issuer whose deadline is past or too
+/// near to land it, or when the issuer read faults.
 #[tokio::test]
 async fn intake_accepts_a_live_issuer_capability() {
     let owner = Address::repeat_byte(0x0A);
@@ -1117,10 +1117,16 @@ async fn intake_accepts_a_live_issuer_capability() {
         owner_signature: grant.signature.as_bytes().to_vec(),
     };
     let now = crate::coarse_clock::CoarseClock::new().unix_seconds();
+    let margin = {
+        let view = Arc::new(FixedPoolView { owner });
+        let (handler, _dir) = handler_with_pool_view(&Arc::new(Metrics::new()), view).await;
+        handler.capability_expiry_margin_secs
+    };
 
     for (valid_until, accepted) in [
         (Some(u64::MAX), true),
-        (Some(now + 3_600), true),
+        (Some(now + margin + 3_600), true),
+        (Some(now + margin / 2), false),
         (Some(now.saturating_sub(3_600)), false),
         (Some(0), false),
         (None, false),
@@ -1344,6 +1350,234 @@ async fn only_a_proven_requester_reads_its_signer() {
         view.signer_reads.load(Ordering::SeqCst),
         1,
         "a verified capability reads its signer"
+    );
+}
+
+/// A [`FixedPoolView`] whose signers are all registered on fixed terms.
+#[derive(Debug)]
+struct RegisteredSignerView {
+    owner: Address,
+    cap: u64,
+    expiry: u64,
+    spent: u64,
+}
+
+#[async_trait::async_trait]
+impl crate::pool_view::PoolView for RegisteredSignerView {
+    async fn status(&self, pool_id: B256) -> Option<crate::pool_view::PoolStatus> {
+        FixedPoolView { owner: self.owner }.status(pool_id).await
+    }
+
+    async fn signer_authorization(
+        &self,
+        _pool_id: B256,
+        _signer: Address,
+    ) -> Option<decdn_incentive::payment_pool::SignerAuthorization> {
+        Some(
+            decdn_incentive::payment_pool::SignerAuthorization::Registered {
+                cap: self.cap,
+                expiry: self.expiry,
+                spent: self.spent,
+            },
+        )
+    }
+}
+
+/// A signer whose registration is spent or expired is served on a capability
+/// the node can land: one its lane takes whole. The lane then holds that
+/// capability, in memory and in the store. A refused request changes no lane.
+#[allow(clippy::too_many_lines, reason = "one table of cases and its loop")]
+#[tokio::test]
+async fn a_capability_the_lane_takes_raises_a_dead_registration() {
+    const CAP: u64 = 1_000_000;
+    /// What the node holds of the first capability, if it holds a lane at all,
+    /// and what the request presents, each as a cap and hours to expiry.
+    struct Case {
+        name: &'static str,
+        held: Option<(u64, u64)>,
+        presented: (u64, u64),
+        by_owner: bool,
+        admitted: bool,
+    }
+    let case = |name, held, presented, by_owner, admitted| Case {
+        name,
+        held,
+        presented,
+        by_owner,
+        admitted,
+    };
+    let cases = [
+        case("no lane", None, (2 * CAP, 48), true, true),
+        case("a held lane", Some((CAP, 24)), (2 * CAP, 48), true, true),
+        // The lane already holds it, and no redemption has landed it yet.
+        case(
+            "held, not landed",
+            Some((2 * CAP, 48)),
+            (2 * CAP, 48),
+            true,
+            true,
+        ),
+        case("the same again", Some((CAP, 24)), (CAP, 24), true, false),
+        case("no lane, spent cap", None, (CAP, 24), true, false),
+        case("smaller", Some((CAP, 24)), (CAP / 2, 24), true, false),
+        case("crossed", Some((CAP, 24)), (2 * CAP, 23), true, false),
+        case("expiring", Some((CAP, 24)), (2 * CAP, 0), true, false),
+        case("no owner", Some((CAP, 24)), (2 * CAP, 48), false, false),
+    ];
+    for Case {
+        name,
+        held,
+        presented,
+        by_owner,
+        admitted,
+    } in cases
+    {
+        let metrics = Arc::new(Metrics::new());
+        let owner = PrivateKeySigner::random();
+        let now = crate::payment_settlement::unix_now();
+        // Every micro-USDC of the first capability is spent at other nodes.
+        let view = Arc::new(RegisteredSignerView {
+            owner: owner.address(),
+            cap: CAP,
+            expiry: now + 24 * 3_600,
+            spent: CAP,
+        });
+        let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
+        let pool_id = B256::repeat_byte(0x7b);
+        let signer = Address::repeat_byte(0x14);
+        let wire = |(spending_cap, hours): (u64, u64), key: &PrivateKeySigner| {
+            let expiry = now + hours * 3_600;
+            let grant = Capability {
+                signer,
+                spending_cap,
+                pool_id,
+                expiry,
+            }
+            .sign(key, &TEST_DEPLOYMENT.voucher_domain())
+            .expect("sign capability");
+            decdn_protocol::client::WireCapability {
+                spending_cap,
+                expiry,
+                owner_signature: grant.signature.as_bytes().to_vec(),
+            }
+        };
+        if let Some(held) = held {
+            let held = wire(held, &owner);
+            intake(
+                &handler,
+                TEST_DEPLOYMENT,
+                pool_id,
+                signer,
+                owner.address(),
+                &held,
+            )
+            .await;
+        }
+        let key = tid(LaneKey {
+            pool_id,
+            signer,
+            provider: handler.eth_signer.address(),
+        });
+        let store = handler
+            .pool_route(TEST_DEPLOYMENT)
+            .map(|route| Arc::clone(&route.store))
+            .expect("route");
+        let terms = |lane: &LaneState| (lane.cap, lane.expiry, lane.owner_sig);
+        let stored = || store.get(key.key).expect("read lane").as_ref().map(terms);
+        let before = stored();
+
+        let key_used = if by_owner {
+            owner.clone()
+        } else {
+            PrivateKeySigner::random()
+        };
+        let offered = wire(presented, &key_used);
+        let offered_terms = (
+            U256::from(offered.spending_cap),
+            offered.expiry,
+            <[u8; 65]>::try_from(offered.owner_signature.as_slice()).ok(),
+        );
+        let outcome = funding_gates_with_capability(&handler, pool_id, signer, offered).await;
+        let after = stored();
+        let lane = handler.lanes.get(&key).map(|e| Arc::clone(e.value()));
+        let live = match lane {
+            Some(lane) => Some(terms(&lane.lock().await.state)),
+            None => None,
+        };
+        assert_eq!(live, after, "{name}: memory and store agree");
+        if admitted {
+            assert!(outcome.is_ok(), "{name}: admitted, got {:?}", outcome.err());
+            assert_eq!(after, Some(offered_terms), "{name}: the lane takes it");
+        } else {
+            assert_eq!(
+                outcome.err(),
+                Some(ServeRejectReason::SignerCapExhausted),
+                "{name}"
+            );
+            assert_eq!(after, before, "{name}: a refusal changes no lane");
+        }
+    }
+}
+
+/// A capability with a later expiry serves a lane whose own capability is
+/// inside the expiry margin, and on a registration that has expired.
+#[tokio::test]
+async fn a_later_expiry_serves_a_lane_whose_capability_ran_out() {
+    let metrics = Arc::new(Metrics::new());
+    let owner = PrivateKeySigner::random();
+    let now = crate::payment_settlement::unix_now();
+    let view = Arc::new(RegisteredSignerView {
+        owner: owner.address(),
+        cap: 1_000_000,
+        expiry: now,
+        spent: 0,
+    });
+    let (handler, _dir) = handler_with_pool_view(&metrics, view).await;
+    let pool_id = B256::repeat_byte(0x7c);
+    let signer = Address::repeat_byte(0x15);
+    let mut lane = LaneState::hydrate(
+        pool_id,
+        signer,
+        handler.eth_signer.address(),
+        U256::from(1_000_000u64),
+        now,
+        U256::from(500u64),
+        U256::from(1_000u64),
+        Some([9u8; 65]),
+        decdn_incentive::LaneChain::NONE,
+    );
+    lane.owner_sig = Some([8u8; 65]);
+    handler
+        .register_lane(TEST_DEPLOYMENT, lane)
+        .expect("register lane");
+    let expiry = now + 86_400;
+    let grant = Capability {
+        signer,
+        spending_cap: 1_000_000,
+        pool_id,
+        expiry,
+    }
+    .sign(&owner, &TEST_DEPLOYMENT.voucher_domain())
+    .expect("sign capability");
+    let funding = funding_gates_with_capability(
+        &handler,
+        pool_id,
+        signer,
+        decdn_protocol::client::WireCapability {
+            spending_cap: 1_000_000,
+            expiry,
+            owner_signature: grant.signature.as_bytes().to_vec(),
+        },
+    )
+    .await
+    .expect("a later expiry is admitted");
+    let lane = funding.known_lane.expect("the request's lane");
+    let state = lane.lock().await.state.clone();
+    assert_eq!(state.expiry, expiry);
+    assert_eq!(
+        (state.last_amount(), state.last_bytes_delivered()),
+        (U256::from(500u64), U256::from(1_000u64)),
+        "the voucher watermark stays (#527)"
     );
 }
 

@@ -475,6 +475,27 @@ fn signer_authorization_covers_a_floor_within_headroom_and_expiry() {
     assert!(SignerAuthorization::Unregistered.covers(U256::MAX, u64::MAX));
 }
 
+/// A landed capability raises each registered field it is larger in, and
+/// leaves `spent`. An unregistered signer admits on its capability already.
+#[test]
+fn signer_authorization_is_raised_field_by_field() {
+    use super::SignerAuthorization;
+    let registered = |cap, expiry| SignerAuthorization::Registered {
+        cap,
+        expiry,
+        spent: 40,
+    };
+    let auth = registered(40, 100);
+    assert_eq!(auth.raised_by(90, 200), registered(90, 200));
+    assert_eq!(auth.raised_by(90, 50), registered(90, 100));
+    assert_eq!(auth.raised_by(10, 200), registered(40, 200));
+    assert_eq!(auth.raised_by(10, 50), auth);
+    assert_eq!(
+        SignerAuthorization::Unregistered.raised_by(90, 200),
+        SignerAuthorization::Unregistered
+    );
+}
+
 /// Pins the sweep and deposit events to `contracts/src/PaymentPoolBase.sol`,
 /// `FeeRouter.sol` and `CctpSweepReceiver.sol`, so a drift fails here instead
 /// of matching no logs.

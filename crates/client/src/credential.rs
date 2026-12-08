@@ -3,10 +3,11 @@
 //!
 //! A delegated client pays from a pool it does not own, under a capability the
 //! pool owner signed for its voucher key. It cannot top the pool up. When the
-//! capability runs low, the application gets a new one from the owner and
-//! pushes it into the fetch's [`CredentialSlot`]. The fetch then retires every
-//! lane on the old key at a voucher boundary and opens new lanes under the new
-//! key, from the delivered frontier. Nothing is fetched or paid twice.
+//! capability runs low, the application gets a new one from the owner, for the
+//! same key or a new one, and pushes it into the fetch's [`CredentialSlot`].
+//! The fetch then ends every stream on the old capability at a voucher boundary
+//! and goes on under the new one, from the delivered frontier. Nothing is
+//! fetched or paid twice.
 //!
 //! The fetch computes the signal itself, with no chain read: the capability's
 //! headroom against every voucher signed under its key (earlier fetches'
@@ -74,6 +75,13 @@ impl Credential {
         }
         Ok(Self { signer, capability })
     }
+
+    /// Whether a lane on `ctx` can pay under this credential: the same key, on
+    /// the pool the capability draws from.
+    fn fits(&self, ctx: &PoolContext) -> bool {
+        ctx.client_signer.address() == self.signer.address()
+            && ctx.pool_id == self.capability.capability.pool_id
+    }
 }
 
 /// The current credential and how many swaps produced it.
@@ -98,10 +106,14 @@ struct SlotInner {
 ///
 /// A source provider reads [`Self::current`] when it builds a lane, and puts
 /// its key and capability in the lane's [`PoolContext`]. After a
-/// [`Self::swap`], the fetch ends every live lane on the old key at its next
-/// voucher boundary, paid for what it received, and opens new lanes under the
-/// new credential. Nodes refuse a registered signer on its registered terms,
-/// so a new capability names a new signer key.
+/// [`Self::swap`], the fetch ends every live stream at its next
+/// voucher boundary, paid for what it received, and opens new ones under the
+/// new credential.
+///
+/// The new capability names the same signer key or a new one. A capability for
+/// the same key must lower neither the cap nor the expiry of the one before it:
+/// a node that holds the earlier one keeps it otherwise, and refuses the key
+/// once its terms run out. What the key has spent counts against the new cap.
 #[derive(Clone, Debug)]
 pub struct CredentialSlot {
     inner: Arc<SlotInner>,
@@ -170,7 +182,8 @@ impl CredentialSlot {
     }
 
     /// Put `capability` for `signer` in the slot. Every fetch that holds the
-    /// slot retires its lanes on the old key and goes on under this one.
+    /// slot ends its streams on the old credential and goes on under this one:
+    /// on the same lanes for the same key, and on new lanes for a new one.
     ///
     /// # Errors
     ///
@@ -249,11 +262,22 @@ impl CredentialSlot {
         let _ = rx.wait_for(|current| current.generation > generation).await;
     }
 
-    /// Whether `ctx` signs under a key other than the current credential's.
+    /// Whether `ctx` cannot sign under the current credential: it is on another
+    /// key, or on another pool.
     pub(crate) fn is_stale(&self, ctx: &std::sync::Mutex<PoolContext>) -> bool {
-        let current = self.inner.current.borrow().credential.signer.address();
-        ctx.lock()
-            .map_or(true, |ctx| ctx.client_signer.address() != current)
+        let current = self.current();
+        ctx.lock().map_or(true, |ctx| !current.fits(&ctx))
+    }
+
+    /// Put the current capability in `ctx`, when `ctx` is on its key and pool,
+    /// so the lane's next open presents it. The lane keeps its voucher totals.
+    pub(crate) fn renew(&self, ctx: &std::sync::Mutex<PoolContext>) {
+        let current = self.current();
+        if let Ok(mut ctx) = ctx.lock()
+            && current.fits(&ctx)
+        {
+            ctx.capability = Some(current.capability);
+        }
     }
 }
 
@@ -305,9 +329,13 @@ impl std::fmt::Display for CapabilityCause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FundingNeeded {
-    /// The capability no longer pays, and no swap came within the slot's
-    /// wait. The pool owner issues a new capability for a new signer key.
-    #[error("funding needed: the capability for pool {pool} {cause}, and no new credential came")]
+    /// The capability no longer pays, and no swap that nodes accept came within
+    /// the slot's wait. The pool owner issues a new capability, for the same
+    /// signer key with larger terms or for a new one.
+    #[error(
+        "funding needed: the capability for pool {pool} {cause}, and no new credential that \
+         nodes accept came"
+    )]
     NewCapability {
         /// The pool the capability draws from.
         pool: B256,
@@ -315,9 +343,10 @@ pub enum FundingNeeded {
         cause: CapabilityCause,
     },
     /// The capability still covers the work, but nodes refuse the funding
-    /// `Unfunded`. Only the pool owner can fix it: by a top-up, or, when the
-    /// signer's registered on-chain terms are spent (a node refuses those the
-    /// same way), by a capability for a new signer key.
+    /// `Unfunded`. Only the pool owner can fix it: by a top-up, or, when other
+    /// clients of the signer key have spent its cap (a node refuses that the
+    /// same way), by a new capability: one for a new key, or one for the same
+    /// key with a higher cap and no earlier expiry.
     #[error(
         "funding needed: the capability covers the work, but the nodes refuse the funding of \
          pool {pool}; its owner must top it up"

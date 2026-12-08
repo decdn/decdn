@@ -1205,6 +1205,88 @@ async fn the_first_claim_adopts_the_winners_stream_with_no_second_open() -> anyh
     Ok(())
 }
 
+/// Swap into `fx`'s slot a capability of twice the cap, for the key it holds.
+fn double_cap(fx: &LaneFixture) -> anyhow::Result<u64> {
+    let held = fx.slot.current();
+    let mut raised = held.capability.capability;
+    raised.spending_cap = raised.spending_cap.saturating_mul(2);
+    let cap = raised.spending_cap;
+    let raised = raised.sign(
+        &alloy::signers::local::PrivateKeySigner::random(),
+        &decdn_incentive::operator_registry_domain(1, Address::ZERO),
+    )?;
+    fx.slot.swap(held.signer, raised)?;
+    Ok(cap)
+}
+
+/// The spending cap each request to `node` presented, in order.
+fn presented_caps(node: &crate::opened::fake_node::FakeNode) -> Vec<Option<u64>> {
+    node.seen
+        .requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(_, ext)| ext.capability.as_ref().map(|c| c.spending_cap))
+        .collect()
+}
+
+/// A stream opened before the credential was swapped for a larger one on the
+/// same key is never paid: its node would judge it by the old capability. A
+/// swap before the first claim cancels discovery's stream, and a swap after it
+/// closes the parked pull. Either way the next open presents the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_opened_before_a_swap_is_not_adopted_after_it() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode, Seen};
+    use crate::{BlobSource as _, SourceProvider as _};
+
+    for (before_claim, after_claim) in [(false, false), (true, false), (false, true)] {
+        let fx = LaneFixture::delegated(1).await?;
+        let deps = fx.deps(0)?;
+        let sources = fx.sources(&deps);
+        let blob = served_blob();
+        let hash = *blake3::hash(&blob).as_bytes();
+        let total = u64::try_from(blob.len())?;
+        let node = FakeNode::spawn(Answer::Serve { blob, rate: 5 }, fx.stream_dom.clone()).await?;
+        let leg = super::FirstLeg::Whole;
+        let targets = discover_on(&sources, &fx, &[&node], hash, leg).await?;
+        let old = fx.slot.current().capability.capability.spending_cap;
+        let mut want = vec![Some(old)];
+        if before_claim {
+            want.push(Some(double_cap(&fx)?));
+        }
+        let holders = sources.holders_from(&targets);
+        let health = std::sync::Arc::new(crate::PeerHealth::default());
+        sources
+            .first_claim(hash, holders, leg, &health, &minute_stop())
+            .await?;
+        if after_claim {
+            want.push(Some(double_cap(&fx)?));
+        }
+        // The fetch's worker starts the parked lane: it renews it, then opens.
+        let lane = sources
+            .built(node.operator_address())
+            .ok_or_else(|| anyhow::anyhow!("the lane is parked"))?;
+        fx.slot.renew(&lane.ctx);
+        let range = decdn_bao_range::align_range(0, 0, total)?;
+        let pull = lane.source.open(hash, range).await?;
+        anyhow::ensure!(
+            presented_caps(&node) == want,
+            "swap before the claim {before_claim}, after it {after_claim}: {:?}, want {want:?}",
+            presented_caps(&node)
+        );
+        if before_claim {
+            eventually("the old stream's reset", || {
+                Seen::count(&node.seen.resets) == 1
+            })
+            .await?;
+        }
+        drop(pull);
+        drop(sources);
+        fx.ep.close().await;
+    }
+    Ok(())
+}
+
 /// The two serving nodes, the one whose lane the first claim parked (the
 /// winner) first. Whichever answered first, or the nearer of two that
 /// answered together, wins; its quote plays no part.
@@ -1750,6 +1832,95 @@ async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Res
             }),
         "{err:#}"
     );
+    drop(sources);
+    fx.ep.close().await;
+    Ok(())
+}
+
+/// A lane built on a run's shared context after a swap to the same key presents
+/// the new capability: the registry's context holds the one the run started on.
+#[tokio::test]
+async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> anyhow::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use crate::SourceProvider as _;
+    use crate::{Cumulative, LaneHandle, LaneLedgers, PoolLedger};
+
+    let fx = LaneFixture::delegated(1).await?;
+    let provider = Address::repeat_byte(5);
+    let held = fx.slot.current();
+    let mut ctx = crate::source::ctx_with(5, alloy::primitives::U256::ZERO);
+    ctx.pool_id = fx.slot.pool_id();
+    ctx.client_signer = Arc::clone(&held.signer);
+    ctx.capability = Some(held.capability.clone());
+    let shared = Arc::new(Mutex::new(ctx));
+    let run = LaneLedgers::new();
+    run.get_or_insert(
+        decdn_incentive::LaneKey {
+            pool_id: fx.slot.pool_id(),
+            signer: held.signer.address(),
+            provider,
+        },
+        || LaneHandle {
+            ledger: Arc::new(PoolLedger::new(Cumulative::default())),
+            ctx: Arc::clone(&shared),
+        },
+    );
+    let raised = decdn_incentive::Capability {
+        spending_cap: 2_000,
+        ..held.capability.capability.clone()
+    }
+    .sign(
+        &*held.signer,
+        &decdn_incentive::operator_registry_domain(1, Address::ZERO),
+    )?;
+    fx.slot.swap(Arc::clone(&held.signer), raised)?;
+
+    let deps = fx.deps(0)?;
+    let sources = super::LaneSources::new(
+        &deps,
+        &fx.discovery,
+        &[],
+        crate::lanes::LanePayer::Delegated(&fx.slot),
+        &fx.voucher_dom,
+        None,
+        Some(&run),
+        None,
+        &fx.recovery,
+    );
+    let candidate = crate::discovery::NodeCandidate {
+        node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
+        eth_address: provider,
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    let targets = crate::targets::ResolvedTargets {
+        candidates: vec![candidate.clone()],
+        coverage_by_node: std::collections::HashMap::new(),
+        samples: vec![(candidate.node_id, 10.0, 7)],
+        answers: Vec::new(),
+        pinned: false,
+        size_hint: None,
+        late: crate::targets::LateSlot::default(),
+        opened: crate::targets::OpenedSlot::default(),
+        pool_hints: std::collections::HashMap::new(),
+    };
+    let holders = sources.holders_from(&targets);
+    let holder = holders
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("the candidate is a holder"))?;
+    let ended = tokio_util::sync::CancellationToken::new();
+    let lane = sources.connect(holder, &ended).await?;
+    anyhow::ensure!(Arc::ptr_eq(&lane.ctx, &shared), "the run's shared context");
+    let cap = lane
+        .ctx
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?
+        .capability
+        .as_ref()
+        .map(|signed| signed.capability.spending_cap);
+    anyhow::ensure!(cap == Some(2_000), "the swapped capability, not {cap:?}");
+    drop(lane);
     drop(sources);
     fx.ep.close().await;
     Ok(())

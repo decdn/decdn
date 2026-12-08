@@ -1728,8 +1728,8 @@ pub(crate) fn print_reclaim_notes(replacements: &[PoolReplaced]) {
 /// [`decdn_client::FundingNeeded::NewCapability`] stop, any other
 /// [`NoAffordableSource`] stop, or a funding voucher rejection
 /// (`SpendingCapExhausted`, `CapabilityExpired`, `PoolExhausted`,
-/// `SignerCapExhausted`) names a fresh capability for a new signer key,
-/// because nodes refuse a registered signer on its registered terms. A terminal `Underpaid`
+/// `SignerCapExhausted`) names a fresh capability, for a new signer
+/// key or with larger terms for the same one. A terminal `Underpaid`
 /// (the resync budget ran out) gets its own next step. Any other error passes
 /// through verbatim (a stall, a transport fault, a "no node will serve this",
 /// or a `NotFound` already annotated by [`annotate_cache_miss`]).
@@ -1753,9 +1753,10 @@ pub(crate) fn annotate_delegated_exhaustion(err: anyhow::Error) -> anyhow::Error
     if let Some(&decdn_client::FundingNeeded::PublisherPool { pool }) = err.downcast_ref() {
         return err.context(format!(
             "ask the owner of pool {pool} to top it up: the capability still covers the fetch, \
-             and a delegated client cannot top up a pool it does not own. A node refuses a \
-             signer whose registered terms are spent the same way, whatever capability it \
-             presents, so the owner then issues a capability for a new signer key"
+             and a delegated client cannot top up a pool it does not own. If the signer key \
+             spent its cap elsewhere, nodes refuse it the same way: the owner then issues a \
+             capability for a new signer key, or one for the same key with a higher cap and no \
+             earlier expiry"
         ));
     }
     if funding_rejection
@@ -1764,9 +1765,9 @@ pub(crate) fn annotate_delegated_exhaustion(err: anyhow::Error) -> anyhow::Error
     {
         err.context(
             "funding needed: no provider serves this capability at its current funding. Ask \
-             the pool owner to top up the pool or issue a fresh capability; nodes refuse a \
-             registered signer on its registered terms, so the fresh capability must name a \
-             new signer key (a delegated client cannot top up a pool it does not own)",
+             the pool owner to top up the pool or issue a fresh capability: one for a new signer \
+             key, or one for the same key that raises its cap or its expiry and lowers neither \
+             (a delegated client cannot top up a pool it does not own)",
         )
     } else if underpaid {
         err.context(

@@ -135,6 +135,14 @@ pub trait BlobSource: Send + Sync {
     fn narrow(&self, _reader: &mut Self::Reader, _range: &AlignedRange) -> bool {
         false
     }
+
+    /// Whether `reader`, opened ahead of its drive, still pays as a fresh open
+    /// would. `false` when the lane's capability has changed since: the peer
+    /// judges the stream by the capability its open presented, so the caller
+    /// closes it and opens another.
+    fn is_current(&self, _reader: &Self::Reader) -> bool {
+        true
+    }
 }
 
 /// The current pool no longer accepts funds, and the funding recovery step
@@ -591,6 +599,10 @@ impl BlobSource for PeerSource<'_> {
         reader.narrow(range.wire_len());
         true
     }
+
+    fn is_current(&self, reader: &Self::Reader) -> bool {
+        self.ctx.lock().is_ok_and(|ctx| reader.presented(&ctx))
+    }
 }
 
 /// How long a primed pull may wait for its adopting open. A pull opened ahead of
@@ -734,7 +746,8 @@ impl<S: BlobSource> PrimedSource<S> {
     }
 
     /// Take the parked pull if it answers an open of `range` of `hash`. A stale
-    /// parked pull is dropped here whatever the open asks for; a fresh one for
+    /// parked pull, or one the source no longer calls current
+    /// ([`BlobSource::is_current`]), is dropped here whatever the open asks for; a fresh one for
     /// another range stays parked, unless it was parked for the next open
     /// alone ([`prime_next`](Self::prime_next)), which drops it.
     fn take(
@@ -744,7 +757,7 @@ impl<S: BlobSource> PrimedSource<S> {
     ) -> Option<(UpstreamPullHeader, S::Reader)> {
         let mut slot = self.slot();
         let parked = slot.take()?;
-        if parked.at.elapsed() > PRIMED_MAX_IDLE {
+        if parked.at.elapsed() > PRIMED_MAX_IDLE || !self.inner.is_current(&parked.reader) {
             tracing::debug!("a primed pull went stale before its open and is closed");
             return None;
         }
@@ -807,6 +820,10 @@ impl<S: BlobSource> BlobSource for PrimedSource<S> {
 
     fn narrow(&self, reader: &mut Self::Reader, range: &AlignedRange) -> bool {
         self.inner.narrow(reader, range)
+    }
+
+    fn is_current(&self, reader: &Self::Reader) -> bool {
+        self.inner.is_current(reader)
     }
 }
 

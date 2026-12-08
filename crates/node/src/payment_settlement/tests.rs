@@ -1848,9 +1848,9 @@ fn mocked_getauthorizations_pool(
     PaymentPool::new(Address::ZERO, provider)
 }
 
-/// A landed chunk counts every lane into `pool_redemptions` and persists
-/// `registered_until` for the lane whose `CapabilityReg` rode in it (#2154).
-/// The persisted value is the chain's registered expiry, not the attached
+/// A landed chunk counts every lane into `pool_redemptions` and records the
+/// registered terms of the lane whose `CapabilityReg` rode in it (#2154).
+/// They are the chain's registered cap and expiry, not the attached
 /// `CapabilityReg`'s: another provider may have registered a different
 /// capability for the signer first (#2265). A failed receipt wait whose
 /// receipt a by-hash fetch found takes this path too.
@@ -1885,6 +1885,7 @@ async fn landed_chunk_counts_redemptions_and_persists_registration() -> Result<(
         persisted.registered_until, chain_expiry,
         "the chain's registered expiry, not the attached CapabilityReg's"
     );
+    assert_eq!(persisted.registered_cap, 40, "the chain's registered cap");
     let untouched = store
         .get(registered.key())?
         .ok_or_else(|| anyhow::anyhow!("the second lane's row exists"))?;
@@ -2463,12 +2464,13 @@ fn test_recorder() -> SettlementRecorder {
 }
 
 /// Persist one lane that provider `[20; 20]` holds. The lane is registered
-/// (`registered_until = u64::MAX`), so its plan carries no `CapabilityReg`
+/// (at terms above its own), so its plan carries no `CapabilityReg`
 /// and needs no `owner_sig`. Returns the provider address and what the lane
 /// is owed.
 fn seed_one_owed_lane(store: &dyn PoolStateStore) -> Result<(Address, U256)> {
     let mut st = signed_lane_state(1, 10, 20, None);
     st.registered_until = u64::MAX;
+    st.registered_cap = u64::MAX;
     store.record(&st)?;
     Ok((Address::from([20u8; 20]), st.owed()))
 }
@@ -2764,6 +2766,7 @@ fn record_lanes(
     for signer in signers {
         let mut st = expiring_lane(signer, expiry);
         st.registered_until = u64::MAX;
+        st.registered_cap = u64::MAX;
         total += st.owed();
         store.record(&st)?;
         first.get_or_insert(st.key());
@@ -2974,6 +2977,7 @@ fn owed_lane(signer: u8, owed: u64) -> LaneState {
         decdn_incentive::LaneChain::NONE,
     );
     st.registered_until = u64::MAX;
+    st.registered_cap = u64::MAX;
     st
 }
 
@@ -4514,11 +4518,59 @@ fn plan_lanes_drops_an_expired_lane_with_nothing_owed_silently() {
     );
 }
 
+/// The planner attaches the lane's capability until the chain holds its terms.
+/// A lane that adopts a raised capability attaches it again, and a redemption
+/// of the earlier capability that lands after the raise does not stop that.
 #[test]
-fn is_registered_treats_zero_and_past_as_unregistered() {
-    assert!(!super::is_registered(0, 1000), "0 = unknown");
-    assert!(!super::is_registered(999, 1000), "expired");
-    assert!(super::is_registered(1001, 1000), "live");
+fn plan_lanes_lands_a_capability_raised_after_its_signer_registered() -> Result<()> {
+    use decdn_incentive::MemoryPoolStateStore;
+
+    let me = Address::from([20u8; 20]);
+    let store = MemoryPoolStateStore::new();
+    let first = signed_lane_state(1, 10, 20, Some(sig_with_v(27)));
+    let (first_cap, first_expiry) = (first.cap.saturating_to::<u64>(), first.expiry);
+    store.record(&first)?;
+    let attached = || -> Result<Option<(u64, u64)>> {
+        let plans = plan_lanes(
+            &PaidWatermarks::default(),
+            me,
+            store.load_all()?,
+            &Arc::new(Metrics::new()),
+            &PoolProjection::new(),
+            1_000,
+        );
+        let [plan] = plans.as_slice() else {
+            anyhow::bail!("the lane plans");
+        };
+        Ok(plan
+            .register
+            .as_ref()
+            .map(|reg| (reg.spendingCap, reg.expiry)))
+    };
+    assert_eq!(attached()?, Some((first_cap, first_expiry)));
+    store.set_registered(first.key(), first_cap, first_expiry)?;
+    assert_eq!(attached()?, None, "the chain holds the lane's terms");
+
+    for (cap, expiry) in [
+        (first_cap * 2, first_expiry),
+        (first_cap * 2, first_expiry + 60),
+    ] {
+        let mut grant = first.clone();
+        (grant.cap, grant.expiry) = (U256::from(cap), expiry);
+        grant.owner_sig = Some(sig_with_v(28));
+        let mut raised = store
+            .get(first.key())?
+            .ok_or_else(|| anyhow::anyhow!("the lane's row exists"))?;
+        anyhow::ensure!(raised.adopt_capability(&grant), "the raise is adopted");
+        store.record(&raised)?;
+        assert_eq!(attached()?, Some((cap, expiry)), "a raise is attached");
+        // A sweep planned before the raise lands now, and reads the old terms.
+        store.set_registered(first.key(), first_cap, first_expiry)?;
+        assert_eq!(attached()?, Some((cap, expiry)), "the raise is still due");
+        store.set_registered(first.key(), cap, expiry)?;
+        assert_eq!(attached()?, None, "the chain holds the raise");
+    }
+    Ok(())
 }
 
 /// A lane with a signed voucher and non-zero owed amount, ready for

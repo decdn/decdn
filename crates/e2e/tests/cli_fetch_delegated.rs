@@ -611,6 +611,8 @@ fn delegate_fetch_argv(
     ]
 }
 
+/// The fixture node's rate, in micro-USDC per MiB.
+const PRICE_PER_MIB_MICRO_USDC: u64 = 10;
 /// The narrow capability A's cap in micro-USDC: four one-MiB voucher intervals
 /// at the fixture node's rate of 10 per MiB. Enough to admit a stream, far below
 /// what the 16 MiB blob costs.
@@ -618,12 +620,68 @@ const NARROW_CAP_MICRO_USDC: u64 = 40;
 /// The presented capability B's cap: 5 USDC, far above the blob's cost.
 const PRESENTED_CAP_MICRO_USDC: u64 = 5_000_000;
 
+/// How the delegate comes to be registered with the narrow capability A.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NarrowCapability {
+    /// The owner lands it, and the node never sees it.
+    LandedByOwner,
+    /// The delegate spends it at the node, whose redemptions land it and leave
+    /// less of its cap than one chunk costs.
+    SpentAtTheNode,
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn presented_capability_raises_a_narrower_registration() -> anyhow::Result<()> {
-    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_raise()))
-        .await
-        .context("capability-raise e2e exceeded the overall timeout")??;
+    tokio::time::timeout(
+        OVERALL_TIMEOUT,
+        Box::pin(run_raise(NarrowCapability::LandedByOwner)),
+    )
+    .await
+    .context("capability-raise e2e exceeded the overall timeout")??;
     Ok(())
+}
+
+/// A larger capability for the same key renews a delegate whose first one is
+/// spent, at the node that holds the first one (#3148).
+#[tokio::test(flavor = "multi_thread")]
+async fn larger_capability_renews_a_delegate_that_spent_its_first() -> anyhow::Result<()> {
+    tokio::time::timeout(
+        OVERALL_TIMEOUT,
+        Box::pin(run_raise(NarrowCapability::SpentAtTheNode)),
+    )
+    .await
+    .context("capability-renewal e2e exceeded the overall timeout")??;
+    Ok(())
+}
+
+/// Run `decdn get` until it ends "funding needed", retrying the ends a node
+/// still catching up with the chain gives.
+async fn run_fetch_until_funding_needed(
+    home: &std::path::Path,
+    args: &[String],
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let output = tokio::process::Command::from(decdn_command(home, KEYSTORE_PASSWORD)?)
+            .arg("get")
+            .args(args)
+            .output()
+            .await
+            .context("spawn decdn get")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::ensure!(
+            !output.status.success(),
+            "the fetch finished under a capability that covers a quarter of it"
+        );
+        if stderr.contains("funding needed") {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "decdn get never ended \"funding needed\"; last stderr:\n{stderr}"
+        );
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
 }
 
 /// The largest amount the node is owed on any lane of `pool_id`, in
@@ -662,9 +720,9 @@ fn new_keystore(role: &str) -> anyhow::Result<(tempfile::TempDir, std::path::Pat
 }
 
 /// On-chain registration keeps the larger value of each field per
-/// `(pool, signer)` (ADR 003 §Capability delegation). The owner lands a narrow
-/// capability A for the delegate itself, then signs a capability B for the same
-/// delegate with a far larger cap and a later expiry. The delegate presents B to
+/// `(pool, signer)` (ADR 003 §Capability delegation). The delegate is registered
+/// with a narrow capability A, as `narrow` says, and the owner signs a capability
+/// B for it with a far larger cap and a later expiry. The delegate presents B to
 /// a node. The node serves the whole blob under B, its redemption lands B and
 /// raises the registration, and every payment the node accepted redeems
 /// on-chain but for a tail below the redeem threshold (#2839).
@@ -673,7 +731,7 @@ fn new_keystore(role: &str) -> anyhow::Result<(tempfile::TempDir, std::path::Pat
     reason = "one sequential end-to-end journey; each step depends on the previous step's \
               pool / registration / delivery state"
 )]
-async fn run_raise() -> anyhow::Result<()> {
+async fn run_raise(narrow: NarrowCapability) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
@@ -747,35 +805,64 @@ async fn run_raise() -> anyhow::Result<()> {
         "capability B must carry a higher cap and a later expiry than A"
     );
 
-    // Register the delegate with capability A. `redeemMany` is permissionless and
-    // a batch with a capability and no vouchers only registers, so the admin key
-    // stands in for the owner landing the narrow capability ahead of the node.
-    let pool_contract = PaymentPool::new(payment_pool, chain.admin());
-    let receipt = pool_contract
-        .redeemMany(vec![PaymentPool::PoolBatch {
-            poolId: pool_id,
-            capabilities: vec![{
-                let compact = alloy::primitives::Signature::from_raw(&grant_a.owner_signature)
-                    .context("parse capability A's owner signature")?
-                    .as_erc2098();
-                let (r, vs) = compact.split_at(32);
-                PaymentPool::CapabilityReg {
-                    signer: delegate_addr,
-                    spendingCap: grant_a.spending_cap,
-                    expiry: grant_a.expiry,
-                    r: B256::from_slice(r),
-                    vs: B256::from_slice(vs),
-                }
-            }],
-            vouchers: vec![],
-        }])
-        .send()
-        .await
-        .context("send redeemMany registering capability A")?
-        .get_receipt()
-        .await
-        .context("redeemMany receipt")?;
-    decdn_e2e::ensure_mined(&receipt, "redeemMany registering capability A")?;
+    let out = delegate_dir.path().join("blob.bin");
+    let fetch_args = |token: &str| {
+        delegate_fetch_argv(
+            &chain,
+            &node,
+            &blob_hash,
+            token,
+            delegate_dir.path(),
+            &delegate_keystore,
+            &out,
+        )
+    };
+
+    if narrow == NarrowCapability::SpentAtTheNode {
+        // The delegate runs capability A dry, and the node redeems it: what is
+        // left of the cap on-chain cannot pay for one more chunk.
+        run_fetch_until_funding_needed(delegate_dir.path(), &fetch_args(&token_a)).await?;
+        anyhow::ensure!(!out.exists(), "capability A covers a quarter of the blob");
+        poll(Duration::from_secs(90), || async {
+            let auth =
+                e2e_assert::read_authorization(chain.admin(), payment_pool, pool_id, delegate_addr)
+                    .await?;
+            let left = auth.cap.saturating_sub(auth.spent);
+            Ok((auth.cap == grant_a.spending_cap && left < PRICE_PER_MIB_MICRO_USDC).then_some(()))
+        })
+        .await?
+        .context("the node's redemptions must spend capability A's cap on-chain")?;
+    } else {
+        // Register the delegate with capability A. `redeemMany` is permissionless and
+        // a batch with a capability and no vouchers only registers, so the admin key
+        // stands in for the owner landing the narrow capability ahead of the node.
+        let pool_contract = PaymentPool::new(payment_pool, chain.admin());
+        let receipt = pool_contract
+            .redeemMany(vec![PaymentPool::PoolBatch {
+                poolId: pool_id,
+                capabilities: vec![{
+                    let compact = alloy::primitives::Signature::from_raw(&grant_a.owner_signature)
+                        .context("parse capability A's owner signature")?
+                        .as_erc2098();
+                    let (r, vs) = compact.split_at(32);
+                    PaymentPool::CapabilityReg {
+                        signer: delegate_addr,
+                        spendingCap: grant_a.spending_cap,
+                        expiry: grant_a.expiry,
+                        r: B256::from_slice(r),
+                        vs: B256::from_slice(vs),
+                    }
+                }],
+                vouchers: vec![],
+            }])
+            .send()
+            .await
+            .context("send redeemMany registering capability A")?
+            .get_receipt()
+            .await
+            .context("redeemMany receipt")?;
+        decdn_e2e::ensure_mined(&receipt, "redeemMany registering capability A")?;
+    }
     let registered =
         e2e_assert::read_authorization(chain.admin(), payment_pool, pool_id, delegate_addr).await?;
     anyhow::ensure!(
@@ -784,17 +871,7 @@ async fn run_raise() -> anyhow::Result<()> {
     );
 
     // The delegate fetches the whole blob presenting capability B.
-    let out = delegate_dir.path().join("blob.bin");
-    let fetch_args = delegate_fetch_argv(
-        &chain,
-        &node,
-        &blob_hash,
-        &token_b,
-        delegate_dir.path(),
-        &delegate_keystore,
-        &out,
-    );
-    run_fetch_until_ready(delegate_dir.path(), &fetch_args).await?;
+    run_fetch_until_ready(delegate_dir.path(), &fetch_args(&token_b)).await?;
     let got = std::fs::read(&out).context("read the fetch output under capability B")?;
     anyhow::ensure!(
         got == blob,
@@ -810,6 +887,11 @@ async fn run_raise() -> anyhow::Result<()> {
         "the node accepted {accepted} µUSDC under capability B, no more than capability A's cap \
          of {} µUSDC, so the raise below would pass vacuously",
         registered.cap
+    );
+    // The fetch under B went on from the bytes A paid for.
+    anyhow::ensure!(
+        accepted < 16 * PRICE_PER_MIB_MICRO_USDC + grant_a.spending_cap,
+        "the node accepted {accepted} µUSDC for a 16 MiB blob, so bytes were paid for twice"
     );
     // The chain must pay what the node accepted, up to the unredeemed tail the
     // redeemer holds back: it submits a chunk only once its unredeemed value

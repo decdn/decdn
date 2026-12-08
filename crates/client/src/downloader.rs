@@ -213,10 +213,10 @@ impl<P, F> Downloader<P, F> {
     }
 
     /// Pay as a delegate under `slot`'s credential. The provider builds each
-    /// lane from [`CredentialSlot::current`]. After a swap, the lanes on the
-    /// old key end at a voucher boundary and new lanes resume under the new
-    /// key; at the exhausted candidate set the fetch waits for a swap instead
-    /// of topping up, and ends with a [`crate::FundingNeeded`].
+    /// lane from [`CredentialSlot::current`]. After a swap, the fetch ends its
+    /// streams at a voucher boundary and resumes under the new credential; at
+    /// the exhausted candidate set it waits for a swap instead of topping up,
+    /// and ends with a [`crate::FundingNeeded`].
     #[must_use]
     pub fn credentials(mut self, slot: CredentialSlot) -> Self {
         self.parts.credentials = Some(slot);

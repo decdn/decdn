@@ -168,26 +168,31 @@ where
     let mut delegate = Delegate::new(credentials, ledgers);
     // Sources a transient `open` error holds off, until the instant given.
     let mut held_off: HashMap<Address, Instant> = HashMap::new();
-    let mut opening: Option<(Address, Pin<Box<Fut>>)> = None;
+    // The open in flight: its source, and the credential generation it started
+    // under.
+    let mut opening: Option<(Address, u64, Pin<Box<Fut>>)> = None;
+    let attempt = |provider, generation, lane| Some((provider, generation, Box::pin(open(lane))));
     let mut discovering: Option<SourceFuture<'p, Vec<Holder>>> = None;
     loop {
         // A halt starts nothing more, so no lane build starts after it.
         stop.ensure_running()?;
         let now = Instant::now();
         held_off.retain(|_, until| *until > now);
+        // Before the pick: a swap clears what the sources refused, and nothing
+        // else wakes the loop to pick them again.
+        delegate.follow_swap(sources);
         if connecting.is_none() && opening.is_none() {
             let busy: HashSet<Address> = held_off.keys().copied().collect();
             if let Some(holder) = sources.next_to_start(now, deposit, &busy) {
                 match sources.cached_lane(holder.provider) {
                     Some(lane) => {
                         deposit = deposit.max(lane_deposit(&lane));
-                        opening = Some((holder.provider, Box::pin(open(lane))));
+                        opening = attempt(holder.provider, delegate.generation_seen, lane);
                     }
                     None => *connecting = Some(connect_future(sources.provider(), holder, ended)),
                 }
             }
         }
-        delegate.follow_swap(sources);
         let attempting = connecting.is_some() || opening.is_some();
         if !attempting
             && discovering.is_none()
@@ -222,20 +227,17 @@ where
                 match sources.lane_built(provider, built, Instant::now()) {
                     Ok(lane) => {
                         deposit = deposit.max(lane_deposit(&lane));
-                        opening = Some((provider, Box::pin(open(lane))));
+                        opening = attempt(provider, delegate.generation_seen, lane);
                     }
                     // A build fault is chain-side and retries with backoff,
                     // unless it may have escrowed USDC no record credits: a
                     // retry escrows again.
-                    Err(err) => {
-                        if let Fault::Fatal(_) = classify(&err) {
-                            return Err(err);
-                        }
-                    }
+                    Err(err) if matches!(classify(&err), Fault::Fatal(_)) => return Err(err),
+                    Err(_) => {}
                 }
             }
-            answer = poll_some(opening.as_mut().map(|(_, fut)| fut)), if opening.is_some() => {
-                let Some((provider, _)) = opening.take() else {
+            answer = poll_some(opening.as_mut().map(|(_, _, fut)| fut)), if opening.is_some() => {
+                let Some((provider, generation, _)) = opening.take() else {
                     continue;
                 };
                 match answer {
@@ -243,6 +245,8 @@ where
                         sources.record_progress(provider);
                         return Ok((provider, answer));
                     }
+                    // The source is asked again under the new credential.
+                    Err(err) if delegate.refused_before_swap(generation, &err) => {}
                     Err(err) => {
                         let at = Instant::now();
                         delegate.saw(&err);
@@ -341,8 +345,26 @@ impl<'a> Delegate<'a> {
         }
     }
 
-    /// After a swap, drop the built lanes on the old key. What the sources
-    /// refused under it says nothing about the new one.
+    /// Whether `err`, the end of an open that started at `generation`, is a
+    /// node refusing the funding of a credential a swap has since replaced. It
+    /// says nothing about the new credential.
+    fn refused_before_swap(&self, generation: u64, err: &anyhow::Error) -> bool {
+        let refused = self
+            .slot
+            .is_some_and(|slot| slot.generation() != generation)
+            && classify(err) == Fault::Unaffordable;
+        if refused {
+            tracing::debug!(
+                error = %decdn_common::redact::sanitize_err_chain(err),
+                "a node refused a credential that a swap has replaced"
+            );
+        }
+        refused
+    }
+
+    /// After a swap, drop the built lanes on another key, and renew those on
+    /// the same one. What the sources refused under the old credential says
+    /// nothing about the new one.
     fn follow_swap<P: SourceProvider>(&mut self, sources: &mut SourceSet<'_, P>) {
         let Some(slot) = self.slot else { return };
         if slot.generation() == self.generation_seen {
@@ -350,6 +372,9 @@ impl<'a> Delegate<'a> {
         }
         self.generation_seen = slot.generation();
         sources.drop_lanes(|lane| slot.is_stale(&lane.ctx));
+        for lane in sources.built_lanes() {
+            slot.renew(&lane.ctx);
+        }
         sources.health().clear_unaffordable();
         self.capability_refused = false;
     }

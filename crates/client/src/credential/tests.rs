@@ -46,6 +46,40 @@ fn quoted(rate: u64) -> QuoteMax {
 const NOW: u64 = 1_000_000;
 const FAR: u64 = NOW + 10 * NODE_EXPIRY_MARGIN_SECS;
 
+/// A swap leaves a lane on the same key and pool in place, to present the new
+/// capability from its next open. A lane on another key or pool is stale, and
+/// keeps the capability it has.
+#[test]
+fn a_swap_renews_the_lanes_on_its_key_and_pool() {
+    let held = credential(1_000, FAR);
+    let slot = CredentialSlot::new(Arc::clone(&held.signer), held.capability.clone()).unwrap();
+    let lane = |signer: &Arc<PrivateKeySigner>, pool_id| {
+        let mut ctx = crate::source::ctx_with(0xA1, U256::ZERO);
+        ctx.client_signer = Arc::clone(signer);
+        ctx.pool_id = pool_id;
+        ctx.capability = Some(held.capability.clone());
+        std::sync::Mutex::new(ctx)
+    };
+    let pool = slot.pool_id();
+    let same = lane(&held.signer, pool);
+    let other_key = lane(&Arc::new(PrivateKeySigner::random()), pool);
+    let other_pool = lane(&held.signer, B256::repeat_byte(0x22));
+    let raised = capability(&held.signer, 2_000, FAR + 1);
+    slot.swap(Arc::clone(&held.signer), raised).unwrap();
+
+    for (ctx, stale, cap) in [
+        (&same, false, 2_000),
+        (&other_key, true, 1_000),
+        (&other_pool, true, 1_000),
+    ] {
+        assert_eq!(slot.is_stale(ctx), stale);
+        slot.renew(ctx);
+        let ctx = ctx.lock().unwrap();
+        let presented = ctx.capability.as_ref().unwrap();
+        assert_eq!(presented.capability.spending_cap, cap);
+    }
+}
+
 /// The signal fires when the headroom falls below the remaining work plus
 /// ONE credit window, and not before.
 #[test]

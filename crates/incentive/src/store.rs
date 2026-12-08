@@ -108,18 +108,20 @@ pub trait PoolStateStore: Send + Sync {
         Ok(())
     }
 
-    /// Raise this lane's observed on-chain registration expiry
-    /// (`LaneState::registered_until`) to `registered_until`, monotonically — a
-    /// lower or equal value is a no-op, and `0` (unknown) never lowers a known
-    /// value. Touches ONLY that field, never the replay-critical `last_*` tuple,
+    /// Raise this lane's observed on-chain registration
+    /// (`LaneState::registered_cap` and `LaneState::registered_until`) to `cap`
+    /// and `expiry`, each monotonically: a lower or equal value is a no-op, and
+    /// `0` (unknown) never lowers a known
+    /// value. Touches ONLY those fields, never the replay-critical `last_*` tuple,
     /// so the seller redeemer can record a fresh registration without racing a
     /// concurrent voucher advance into a lost update. A no-op for a lane with no
-    /// record. Buffered like `record`; durability is the next `flush`'s job.
+    /// record. The expiry is buffered like `record`; a store need not persist the
+    /// cap.
     ///
     /// # Errors
     /// Returns a [`StoreError`] if the backing store is unwritable.
-    fn set_registered_until(&self, key: LaneKey, registered_until: u64) -> Result<(), StoreError> {
-        let _ = (key, registered_until);
+    fn set_registered(&self, key: LaneKey, cap: u64, expiry: u64) -> Result<(), StoreError> {
+        let _ = (key, cap, expiry);
         Ok(())
     }
 
@@ -287,6 +289,7 @@ impl PoolStateStore for MemoryPoolStateStore {
         let mut next = state.clone();
         if let Some(existing) = guard.get(&next.key()) {
             next.registered_until = next.registered_until.max(existing.registered_until);
+            next.registered_cap = next.registered_cap.max(existing.registered_cap);
             // The voucher-record path carries `paid_cumulative` from the live
             // in-memory lane, which never learns the redeemed watermark (that
             // rides the `PoolRedeemed` watcher). Preserve the persisted value so a
@@ -298,13 +301,14 @@ impl PoolStateStore for MemoryPoolStateStore {
         Ok(())
     }
 
-    fn set_registered_until(&self, key: LaneKey, registered_until: u64) -> Result<(), StoreError> {
+    fn set_registered(&self, key: LaneKey, cap: u64, expiry: u64) -> Result<(), StoreError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|err| StoreError::Backend(format!("memory store mutex poisoned: {err}")))?;
         if let Some(state) = guard.get_mut(&key) {
-            state.registered_until = state.registered_until.max(registered_until);
+            state.registered_until = state.registered_until.max(expiry);
+            state.registered_cap = state.registered_cap.max(cap);
         }
         Ok(())
     }

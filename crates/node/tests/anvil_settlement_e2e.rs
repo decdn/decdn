@@ -918,8 +918,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     // lane must have attached a `CapabilityReg` (the signer registers
     // on-chain) and persisted the observed expiry to `registered_until`; a
     // second sweep on the identical lane must then skip the `getAuthorizations`
-    // read entirely (registration is already known) while still advancing the
-    // paid watermark.
+    // read entirely (the registered cap and expiry are already known) while still
+    // advancing the paid watermark.
     // ------------------------------------------------------------
     let auth_after_first = pool_read
         .getAuthorization(pool_id, client_addr)
@@ -936,7 +936,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     };
     // The redeem's on-chain confirmation (`getWatermark` above) is observable
     // via `eth_call` immediately after the block is mined, but the redeemer's
-    // `store.set_registered_until` (crates/node/src/payment_settlement.rs:1232)
+    // `store.set_registered` (crates/node/src/payment_settlement.rs)
     // runs in the same task after `TxOutcome::Landed`. Poll the store so the
     // assertion does not race that buffered write (#1826).
     let lane_after_first = poll_until(Duration::from_secs(10), || {
@@ -1002,8 +1002,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     //
     // No `capability` is attached this time — the lane already registered on its
     // first delivery, so a second sweep must resolve the redemption purely from
-    // the persisted `registered_until` watermark rather than a fresh capability
-    // grant.
+    // the registered terms it read back rather than a fresh capability grant.
     let second_ctx = PoolContext {
         prior_bytes_delivered: lane_after_first.owed_bytes(),
         prior_amount: lane_after_first.owed(),
@@ -1107,7 +1106,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         "Authorization must not change across the second, already-registered sweep"
     );
     // Poll for the same reason as `lane_after_first`: the second redeem's
-    // `store.set_registered_until` (if any) and the receipt `paid` update race
+    // `store.set_registered` (if any) and the receipt `paid` update race
     // the `getWatermark` poll above.
     let _lane_after_second = poll_until(Duration::from_secs(10), || {
         let store = Arc::clone(&store);
@@ -1149,7 +1148,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     )
     .await?;
     // `CapCountLayer` is fed by `submit_chunk`'s `info!(cap_count)` which runs
-    // after `store.set_registered_until` in the same task, so poll for its
+    // after `store.set_registered` in the same task, so poll for its
     // capture to avoid racing the log layer's `on_event` delivery.
     let cap_count_first = poll_until(Duration::from_secs(10), || {
         let captured = Arc::clone(&cap_count_log);
@@ -1180,9 +1179,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     .ok_or_else(|| anyhow::anyhow!("no captured cap_count log line for redeem tx {tx_second}"))?;
     anyhow::ensure!(
         cap_count_second == 0,
-        "second sweep must attach NO CapabilityReg — registration is already known from the \
-         persisted registered_until watermark, so the batched-read skip must fire: \
-         cap_count={cap_count_second}"
+        "second sweep must attach NO CapabilityReg — the registered terms are already known, \
+         so the batched-read skip must fire: cap_count={cap_count_second}"
     );
 
     // The settlement ledger (#2598): one row per landed `redeemMany`, in chain

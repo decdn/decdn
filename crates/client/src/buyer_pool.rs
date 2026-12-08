@@ -320,11 +320,10 @@ pub fn issue_self_capability(
 ///
 /// The cap is [`SELF_CAPABILITY_CAP`], not the deposit. The lane key is the
 /// owner key or derives from it, so the pool deposit is the real spending
-/// bound. A cap at the deposit would freeze the on-chain cap at the opening
-/// deposit (`_registerCapability` is idempotent past the first redemption) and
-/// reject spend past a later `topUp`. It is not `U256::MAX` either: the pool's
-/// `spendingCap` is a `uint64`, so a wider cap hashes to a word the contract
-/// cannot reconstruct and every redemption on the lane reverts.
+/// bound. A cap at the deposit would need a raised capability at every upstream
+/// after each `topUp`. It is not `U256::MAX` either: the pool's `spendingCap` is
+/// a `uint64`, so a wider cap hashes to a word the contract cannot reconstruct,
+/// and no voucher on the lane redeems.
 ///
 /// The provider pin is mandatory: a voucher signed with `provider ==
 /// Address::ZERO` fails at signing, so a context left at
