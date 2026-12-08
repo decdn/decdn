@@ -1125,6 +1125,8 @@ const DEFAULT_CONFIG: &str = r#"# deCDN node configuration
 
 [security]
 # max_concurrent_handlers = 256             # cap on working connections, and on idle warm ones; 0 disables both
+# deny_regions = ["KP", "UA-43", "UA-40"]   # countries ("KP") and subdivisions ("UA-43" Crimea, "UA-40" Sevastopol) to refuse with `Declined`; needs geoip_database; default empty
+# geoip_database = "/var/lib/decdn/city.mmdb"     # MaxMind-format database you supply (subdivision entries need subdivision codes, e.g. GeoLite2-City); re-read on SIGHUP
 
 [load_shed]
 # policy = "resource-pressure"              # "resource-pressure" (default) or "always-admit"

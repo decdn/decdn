@@ -18,10 +18,14 @@ contract ManualVettingPolicyTest is Test {
 
     bytes32 internal constant GOVERNANCE_ROLE = keccak256("GOVERNANCE_ROLE");
     bytes32 internal constant VETTER_ROLE = keccak256("VETTER_ROLE");
+    bytes32 internal constant FOUNDATION_ROLE = keccak256("FOUNDATION_ROLE");
+    address internal foundation = address(0xF0F0);
 
     function setUp() public {
         vetter = vm.addr(vetterKey);
         policy = new ManualVettingPolicy(admin, vetter);
+        vm.prank(admin);
+        policy.grantRole(FOUNDATION_ROLE, foundation);
     }
 
     function _vettingSig(uint256 key, address who, uint256 nonce) internal view returns (bytes memory) {
@@ -98,7 +102,7 @@ contract ManualVettingPolicyTest is Test {
     /// Revoking the signer's VETTER_ROLE voids its unclaimed signatures.
     function test_claimVetting_rejectsSignerWithRevokedRole() public {
         bytes memory sig = _vettingSig(vetterKey, publisher, 0);
-        vm.prank(admin);
+        vm.prank(foundation);
         policy.revokeRole(VETTER_ROLE, vetter);
         vm.expectRevert(ManualVettingPolicy.InvalidVettingSignature.selector);
         policy.claimVetting(publisher, sig);
@@ -132,19 +136,26 @@ contract ManualVettingPolicyTest is Test {
         policy.setVetted(publisher, true);
     }
 
-    /// GOVERNANCE_ROLE decides WHO may vet: it grants VETTER_ROLE to a new
+    /// FOUNDATION_ROLE decides WHO may vet: it grants VETTER_ROLE to a new
     /// address, that address can then vet, and a revoke removes the power. This
     /// is the "move who does the vetting without swapping the contract" lever.
-    function test_governanceGrantsAndRevokesVetter() public {
+    /// GOVERNANCE_ROLE alone cannot grant it.
+    function test_foundationGrantsAndRevokesVetter() public {
         address newVetter = address(0xC0FFEE);
 
         vm.prank(admin);
+        vm.expectRevert(
+            abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, admin, FOUNDATION_ROLE)
+        );
+        policy.grantRole(VETTER_ROLE, newVetter);
+
+        vm.prank(foundation);
         policy.grantRole(VETTER_ROLE, newVetter);
         vm.prank(newVetter);
         policy.setVetted(publisher, true);
         assertTrue(policy.isVetted(publisher));
 
-        vm.prank(admin);
+        vm.prank(foundation);
         policy.revokeRole(VETTER_ROLE, newVetter);
         vm.prank(newVetter);
         vm.expectRevert(
@@ -153,10 +164,11 @@ contract ManualVettingPolicyTest is Test {
         policy.setVetted(stranger, true);
     }
 
-    /// VETTER_ROLE's admin is GOVERNANCE_ROLE, not the default admin — so
-    /// governance (the Timelock post-handoff) manages the vetter set.
-    function test_vetterRoleAdminIsGovernance() public view {
-        assertEq(policy.getRoleAdmin(VETTER_ROLE), GOVERNANCE_ROLE);
+    /// VETTER_ROLE's admin is FOUNDATION_ROLE, not the default admin — so
+    /// the foundation manages the vetter set.
+    function test_vetterRoleAdminIsFoundation() public view {
+        assertEq(policy.getRoleAdmin(VETTER_ROLE), FOUNDATION_ROLE);
+        assertEq(policy.getRoleAdmin(FOUNDATION_ROLE), GOVERNANCE_ROLE);
     }
 
     function test_constructor_seedsInitialVetter() public view {
@@ -168,8 +180,10 @@ contract ManualVettingPolicyTest is Test {
     function test_constructor_zeroInitialVetter_leavesRoleUnfilled() public {
         ManualVettingPolicy p = new ManualVettingPolicy(admin, address(0));
         assertFalse(p.hasRole(VETTER_ROLE, admin));
-        // Governance can still seat a vetter afterwards.
+        // The foundation can still seat a vetter afterwards.
         vm.prank(admin);
+        p.grantRole(FOUNDATION_ROLE, foundation);
+        vm.prank(foundation);
         p.grantRole(VETTER_ROLE, vetter);
         assertTrue(p.hasRole(VETTER_ROLE, vetter));
     }

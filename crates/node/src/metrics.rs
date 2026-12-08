@@ -93,6 +93,7 @@ pub const INBOUND_FAILURE_REASONS: &[&str] = &[
     "decdn_serve_stream_rejected_pool_closing_total",
     "decdn_serve_stream_rejected_pool_unconfirmed_total",
     "decdn_serve_stream_rejected_range_not_satisfiable_total",
+    "decdn_serve_stream_rejected_region_denied_total",
     "decdn_serve_stream_rejected_signer_cap_exhausted_total",
     "decdn_serve_stream_rejected_stream_cap_full_total",
     "decdn_serve_stream_rejected_timestamp_skew_total",
@@ -172,15 +173,16 @@ pub enum CapabilityIntakeDropReason {
     /// recovery byte. A client-side signing bug.
     MalformedSignature,
     /// The signature recovers to neither the pool owner nor an issuer the node
-    /// could confirm: a key the owner never named, a revoked issuer past its
-    /// deadline, or an issuer read that faulted. One of the two drops the node
+    /// could confirm active: a key the owner never named, a revoked issuer, or
+    /// an issuer read that faulted. One of the two drops the node
     /// logs at `warn`.
     WrongOwner,
     /// The owner signature recovers to no address, for example a high-`s`
     /// signature outside the contract's verifiable set.
     InvalidSignature,
     /// The owner signature verifies, but the node's lane store refuses to
-    /// record the lane, so no lane registers. The other drop the node logs at
+    /// record the lane: a new one does not register, and a held one keeps its
+    /// earlier terms. The other drop the node logs at
     /// `warn`. A rising value points at the node's lane store, not the client.
     StoreFailed,
 }
@@ -1713,9 +1715,9 @@ pub struct DecdnMetrics {
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_capability_expired: Counter,
     /// `decdn_capability_intake_dropped_total{reason}`: owner-signed
-    /// capabilities that intake dropped or failed to register as a lane. The
-    /// client then hears an unknown-lane refusal, the same as an ordinary miss,
-    /// so this counter is the operator's only aggregate view of intake drops.
+    /// capabilities that intake dropped or failed to register as a lane. A
+    /// client with no lane then hears an unknown-lane refusal, the same as an
+    /// ordinary miss, so this counter is the operator's only aggregate view of intake drops.
     /// See [`CapabilityIntakeDropReason`] for each value. Every child exports at
     /// zero from startup.
     ///
@@ -1783,6 +1785,12 @@ pub struct DecdnMetrics {
     /// discharged. Visible name:
     /// `decdn_serve_stream_rejected_hash_denied_total`.
     pub serve_stream_rejected_hash_denied: Counter,
+    /// Delivery refused because the client's direct IP maps to a country or
+    /// subdivision on this operator's `security.deny_regions` list. Signed as
+    /// `Declined`.
+    /// A relayed client shows no address and is not counted here. Visible
+    /// name: `decdn_serve_stream_rejected_region_denied_total`.
+    pub serve_stream_rejected_region_denied: Counter,
     /// Delivery refused because the blob is on the *governance* blacklist (ADR
     /// 011 §On Blacklist Event). Also signed as `Declined` — identically
     /// to the local list, which is the ADR's requirement — so this counter is
@@ -3001,6 +3009,10 @@ recorders! {
     /// Record a `serve_stream` delivery refused because the blob is on the
     /// operator's local denylist (ADR 011 §Local Denylist).
     serve_stream_rejected_hash_denied => serve_stream_rejected_hash_denied.inc();
+
+    /// Record a `serve_stream` delivery refused because the client's region is
+    /// on the operator's `security.deny_regions` list.
+    serve_stream_rejected_region_denied => serve_stream_rejected_region_denied.inc();
 
     /// Record a `serve_stream` delivery refused because the blob is on the
     /// governance blacklist (ADR 011 §On Blacklist Event).

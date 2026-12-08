@@ -407,7 +407,7 @@ const MULTI_POOL_MIN_REMAINING_MICRO_USDC: u64 = 500;
 // A single-invocation recovery top-up extends a fetch past its
 // opening deposit: `cli/src/commands/fetch.rs::open_or_reuse_pool` signs the
 // self-capability with `spending_cap = SELF_CAPABILITY_CAP` (`u64::MAX`), so the on-chain cap
-// `PaymentPool._registerCapability` fixes at first redemption never binds. The
+// `PaymentPool._registerCapability` records never binds. The
 // pool deposit — not the capability cap — is the real spending bound, and
 // `redeem` pays `min(desired, cap-spent, remaining)` against whatever the
 // deposit is at redemption time, including a `topUp` that lands mid-stream.

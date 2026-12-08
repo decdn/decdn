@@ -11,7 +11,7 @@ Origin assignment is the related problem: which operators may act as origins for
 
 This ADR specifies:
 
-1. Global removal: the publisher withdraws its content through origin attestations, and the emergency authority and governance back it up.
+1. Global removal: the publisher withdraws its content through origin attestations, and the emergency authority and the foundation back it up.
 2. Regional notice lists: per-jurisdiction lists of one-way tags that the nodes of that jurisdiction follow.
 3. The local denylist: operator-initiated removal on one node.
 4. The positive authority for origin assignment (`OriginAssignment`) with a swappable vetting policy.
@@ -21,7 +21,7 @@ This ADR specifies:
 Content takedown has three layers. Each layer acts on its own.
 
 - **Global removal is a publisher action.** A node serves a hash only while it holds a live origin attestation for it ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). A publisher withdraws a hash from the whole network when its seated origins stop attesting it, or when it unseats its origins. The emergency authority backs this with `OriginAssignment.suspendNamespace` ([§ Namespace suspension](#namespace-suspension)). Governance backs it with `removeOrigin` and with un-vetting through the installed policy.
-- **Regional removal uses notice lists.** `ContentBlacklist` holds one list per region. Each list holds one-way tags of content hashes. Only the body that governance registers for a region writes that region's list. A node follows the list of its own region and of any extra regions its operator configures ([§ Regional notice lists](#regional-notice-lists)).
+- **Regional removal uses notice lists.** `ContentBlacklist` holds one list per region. Each list holds one-way tags of content hashes. Only the body that the foundation registers for a region writes that region's list. A node follows the list of its own region and of any extra regions its operator configures ([§ Regional notice lists](#regional-notice-lists)).
 - **Local removal uses the denylist.** Each operator refuses hashes on its own node through `[content] denied_hashes`, with no chain action ([§ Local Denylist](#local-denylist)).
 
 `OriginAssignment` is the positive authority over origins. A swappable vetting policy decides which publisher wallets may seat origins. A vetted publisher then picks its own origins from the registered operator set ([§ Origin Assignment Authority](#origin-assignment-authority)). An origin registers in `OperatorRegistry` with no deposit ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
@@ -58,7 +58,7 @@ interface IContentBlacklist {
     function addTag(bytes32 region, bytes32 tag, bytes32 noticeDigest) external;
     function removeTag(bytes32 region, bytes32 tag) external;
 
-    // Regional bodies. GOVERNANCE_ROLE only, through a sensitive proposal.
+    // Regional bodies. FOUNDATION_ROLE only.
     // One body per region, one region per body. Deregistration leaves the
     // region's tags listed.
     function registerRegionalBody(bytes32 region, address body) external;
@@ -95,21 +95,21 @@ struct Mutation {             // kind and at share one storage slot
 }
 ```
 
-The constructor takes one `admin`, which receives `DEFAULT_ADMIN_ROLE` and `GOVERNANCE_ROLE`. The contract holds no funds, makes no external calls and has no pause. It has no emergency role.
+The constructor takes one `admin`, which receives `DEFAULT_ADMIN_ROLE` and `GOVERNANCE_ROLE`. `GOVERNANCE_ROLE` administers `FOUNDATION_ROLE`, which the deploy grants. The contract holds no funds, makes no external calls and has no pause. It has no emergency role.
 
-`noticeDigest` is the body's digest of the notice it acts on. It binds the entry to a notice document for audit. It says nothing about the content. The document stays off-chain.
+`noticeDigest` is the body's digest of the notice it acts on. It is non-zero; `addTag` reverts `ZeroNoticeDigest` on zero. It binds the entry to a notice document for audit. It says nothing about the content. The document stays off-chain.
 
 ### Regional bodies
 
-A regional body is an address, for example a multisig or a governance contract. Governance registers it for one region with `registerRegionalBody(region, body)`. A proposal that calls `registerRegionalBody` or `deregisterRegionalBody` is sensitive ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals)). Registration binds the body to exactly one region, and that binding is the authority: `addTag` and `removeTag` require the caller to be the body registered for the region in the call. The rule holds in both directions. A region has at most one body, and a body writes at most one region.
+A regional body is an address, for example a multisig or a governance contract. The foundation registers it for one region with `registerRegionalBody(region, body)`. The foundation acts directly, with no vote and no timelock delay ([ADR 009 § Foundation](009-governance.md#foundation)). Registration binds the body to exactly one region, and that binding is the authority: `addTag` and `removeTag` require the caller to be the body registered for the region in the call. The rule holds in both directions. A region has at most one body, and a body writes at most one region.
 
-`deregisterRegionalBody(region)` unbinds the body. The region's tags stay listed. The next body that governance registers for the region inherits them and can edit them.
+`deregisterRegionalBody(region)` unbinds the body. The region's tags stay listed. The next body that the foundation registers for the region inherits them and can edit them.
 
-**At launch:** no regional bodies are registered, and every list is empty. The contract surface supports regional bodies from the start, so governance adds them by vote with no redeploy. A body is expected to be a multisig whose signers have legal presence in its jurisdiction.
+**At launch:** no regional bodies are registered, and every list is empty. The contract surface supports regional bodies from the start, so the foundation adds them with no redeploy. A body is expected to be a multisig whose signers have legal presence in its jurisdiction.
 
 ### Removing a wrongful entry
 
-The body that listed a tag removes it with `removeTag`. The removal appends a `TAG_REMOVE` record, and each node drops the tag at its next poll. Governance reaches a regional entry only through the body: it deregisters the body and registers a new one, which then removes the tag. No separate dispute process sits on top of the lists.
+The body that listed a tag removes it with `removeTag`. The removal appends a `TAG_REMOVE` record, and each node drops the tag at its next poll. The foundation reaches a regional entry only through the body: it deregisters the body and registers a new one, which then removes the tag. No separate dispute process sits on top of the lists.
 
 ## Hash evasion
 
@@ -137,14 +137,14 @@ The publisher and namespace primitives are defined in [ADR 002 § Publisher Iden
 
 Origin authorization answers two different questions, and each one gets its own plane:
 
-1. **May this wallet seat origins at all?** A swappable **vetting policy** decides this. `OriginAssignment` holds one governance-settable `IVettingPolicy` address and asks it `isVetted(publisher)`. It depends on nothing more. How a wallet becomes vetted (a manual approval, a timelocked governance grant, an on-chain attestation, or no gate) lives entirely inside the installed policy.
+1. **May this wallet seat origins at all?** A swappable **vetting policy** decides this. `OriginAssignment` holds one foundation-settable `IVettingPolicy` address and asks it `isVetted(publisher)`. It depends on nothing more. How a wallet becomes vetted (a manual approval, a timelocked governance grant, an on-chain attestation, or no gate) lives entirely inside the installed policy.
 2. **Does this publisher want operator B serving its namespace?** This is the publisher's own question. The publisher asks it constantly. Each answer is a single-operator delta. Each delta takes effect in the transaction that carries it.
 
 The **cold plane** is publisher vetting, delegated to the policy. `addOrigin` seats an origin only when `vettingPolicy.isVetted(msg.sender)` is true. A concrete policy is always installed, never the zero address, so the check is unconditional and fails closed. "Deny everyone" is a policy whose `isVetted` returns false. Governance changes the vetting procedure by installing a different policy with `setVettingPolicy`, never by changing `OriginAssignment`.
 
-The **hot plane** is origin seating. A vetted publisher calls `addOrigin(namespaceId, operator)` for a namespace it owns. The contract validates that operator alone (registered in `OperatorRegistry`, not already seated, within `maxOriginsPerNamespace`) and seats it immediately. `removeOrigin` unseats one operator the same way. Validation covers only the operator being added, so a transient failure on a live origin never blocks the seating of a redundant one.
+The **hot plane** is origin seating. A vetted publisher calls `addOrigin(namespaceId, operator)` for a namespace it owns. The contract validates that operator alone (registered in `OperatorRegistry`, not already seated, within `MAX_ORIGINS_PER_NAMESPACE`) and seats it immediately. `removeOrigin` unseats one operator the same way. Validation covers only the operator being added, so a transient failure on a live origin never blocks the seating of a redundant one.
 
-This split preserves one guarantee. The network, through the policy that governance installs, decides who may seat origins. The publisher only chooses among registered operators, and only for its own namespaces. Seating checks registration only, because an origin registers with no deposit and never participates ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
+This split preserves one guarantee. The network, through the policy that the foundation installs, decides who may seat origins. The publisher only chooses among registered operators, and only for its own namespaces. Seating checks registration only, because an origin registers with no deposit and never participates ([ADR 042 § Origins](042-participation-and-capacity-burn.md#origins)).
 
 ### The vetting seam
 
@@ -161,15 +161,15 @@ A policy is free to add its own surface, for example a publisher-initiated on-ch
 
 ### Vetting policies
 
-Governance installs one policy at genesis and swaps it at any time with `setVettingPolicy`. Each is a small contract behind the seam above:
+The foundation installs one policy at genesis and swaps it at any time with `setVettingPolicy`. Each is a small contract behind the seam above:
 
-- **ManualVettingPolicy**: the genesis default. A `VETTER_ROLE` holder approves publishers. `VETTER_ROLE`'s admin is `GOVERNANCE_ROLE`, so governance decides who vets (an operator wallet, the signing key of a publisher sign-up service, a multisig, a Safe, or the Governor) and moves that authority by reassigning the role, with no contract swap. The role confers only vetting, and governance revokes or re-points it at any time, so it is not a standing back door. A vetter approves a publisher in one of two ways:
+- **ManualVettingPolicy**: the genesis default. A `VETTER_ROLE` holder approves publishers. `VETTER_ROLE`'s admin is `FOUNDATION_ROLE`, so the foundation decides who vets (an operator wallet, the signing key of a publisher sign-up service, a multisig, a Safe, or the Timelock, which calls `setVetted` through an ordinary DAO proposal) and moves that authority by reassigning the role, with no contract swap. The role confers only vetting, and the foundation revokes or re-points it at any time, so it is not a standing back door. A vetter approves a publisher in one of two ways:
   - **Signed approval.** The vetter signs an EIP-712 `Vetting(publisher, nonce)` message off-chain and gives it to the publisher. The publisher submits it with `claimVetting(publisher, signature)` and pays the gas. The contract accepts the signature only if its signer holds `VETTER_ROLE` when the claim lands and `nonce` equals the publisher's current `nonces` value. Only an EOA vetter can sign. A signature has no expiry. While the signer does not hold `VETTER_ROLE`, its unclaimed signatures fail. A new grant of the role to the same key makes them valid again. To void them permanently, governance rotates the role to a new key.
   - **Direct call.** The vetter calls `setVetted(publisher, bool)` and pays the gas. This is also the only way to un-vet. An un-vet increments the publisher's nonce, so a signature issued before the un-vet cannot vet the publisher again.
 
   How a vetter decides to approve (an email sign-up, an identity check, a governance proposal) stays off-chain. The contract records only that a vetter approved the wallet. A change of procedure needs no contract change. A policy swap voids all unclaimed signatures, because each policy is its own EIP-712 domain.
 - **OpenVettingPolicy**: vets every publisher. For local and test deployments only. It is never installed on a production network.
-- Future policies fit the same seam without a change to `OriginAssignment`, for example a policy with a publisher-initiated on-chain application and an enforced notice window. Each is a governance `setVettingPolicy` call.
+- Future policies fit the same seam without a change to `OriginAssignment`, for example a policy with a publisher-initiated on-chain application and an enforced notice window. Each is a foundation `setVettingPolicy` call.
 
 ### Contract: OriginAssignment
 
@@ -183,7 +183,7 @@ interface IOriginAssignment {
 
     // Install a different vetting policy, changing the vetting procedure without
     // changing this contract. Rejects address(0): a policy is always present, so
-    // addOrigin needs no zero branch and fails closed. GOVERNANCE_ROLE only.
+    // addOrigin needs no zero branch and fails closed. FOUNDATION_ROLE only.
     function setVettingPolicy(IVettingPolicy newPolicy) external;
 
     // ---- Hot plane: origin seating (publisher self-serve, instant) ----
@@ -192,7 +192,7 @@ interface IOriginAssignment {
     // immediately. Reverts if msg.sender does not own the namespace, is not
     // vetted (per the installed policy), or if the operator is not registered
     // in OperatorRegistry (OperatorNotRegistered), is already seated, or would
-    // exceed maxOriginsPerNamespace.
+    // exceed MAX_ORIGINS_PER_NAMESPACE.
     // Validation covers ONLY the operator being added: operators already in the
     // set are never re-checked, so a transient failure on a live origin cannot
     // block seating a new one.
@@ -200,21 +200,26 @@ interface IOriginAssignment {
 
     // Removal paths:
     //  - Publisher may unseat a single operator from its own namespace at any time.
-    //  - Governance may unseat an operator from any namespace.
+    //  - The foundation may unseat an operator from any namespace.
     // Reverts if `operator` is not a member of the active set for `namespaceId`
     // (typo protection: unseating a non-member is always a programming error).
     // Removal may drop the active set to zero; the namespace then enters the
     // unassigned state until the publisher seats another origin.
     function removeOrigin(uint256 namespaceId, address operator) external;
 
-    // Permissionless storage cleanup for operators that have left the
-    // registry. Reverts OperatorStillRegistered while
+    // Permissionless. Reverts OperatorStillRegistered while
     // OperatorRegistry.isRegistered(operator) is true, so a caller cannot grief
     // by naming a registered operator. The contract performs the lookup itself
-    // rather than trusting the caller. Storage hygiene, not security: consumers
-    // already skip an unregistered operator at routing time, so cleanup latency
-    // does not affect delivery. It keeps the on-chain set from accumulating dead
-    // entries against maxOriginsPerNamespace.
+    // rather than trusting the caller.
+    // The call follows OperatorRegistry.migratedTo from operator to the end of
+    // the chain. When that address is registered and not seated, the seat
+    // moves to it and the call emits OriginMigrated. Consumers route to the
+    // new address only after this move.
+    // Otherwise the call removes the seat and emits InactiveOriginPruned. That
+    // removal is storage hygiene, not security: consumers already skip an
+    // unregistered operator at routing time, so its latency does not affect
+    // delivery. It keeps the on-chain set from accumulating dead entries
+    // against MAX_ORIGINS_PER_NAMESPACE.
     function pruneInactiveOrigin(uint256 namespaceId, address operator) external;
 
     // ---- Suspension: emergency authority, bounded (see § Namespace suspension) ----
@@ -223,17 +228,16 @@ interface IOriginAssignment {
     // Reverts on a zero noticeDigest, and if the emergency authority already
     // suspended this namespace once.
     function suspendNamespace(uint256 namespaceId, bytes32 noticeDigest) external;
-    // GOVERNANCE_ROLE or EMERGENCY_ROLE. Ends a live suspension. Reverts if
+    // FOUNDATION_ROLE or EMERGENCY_ROLE. Ends a live suspension. Reverts if
     // the namespace is not suspended. A lift leaves emergencySuspensionUsed set.
     function liftSuspension(uint256 namespaceId) external;
     function isSuspended(uint256 namespaceId) external view returns (bool);
     function suspendedUntil(uint256 namespaceId) external view returns (uint64);
     function emergencySuspensionUsed(uint256 namespaceId) external view returns (bool);
 
-    // Governable parameter with safety bounds (see ADR 009). Emits its own
-    // update event: MaxOriginsPerNamespaceUpdated. Vetting-related parameters, if
-    // any, live on the installed policy, not here.
-    function setMaxOriginsPerNamespace(uint256 cap) external;
+    // The per-namespace origin cap is the constant MAX_ORIGINS_PER_NAMESPACE (10).
+    // Vetting-related parameters, if any, live on the installed policy, not here.
+    function MAX_ORIGINS_PER_NAMESPACE() external view returns (uint256);
 
     // Views. For namespaceId == 0 these return empty / false: namespace 0
     // has no authorized origins. While a namespace is suspended these return
@@ -255,6 +259,8 @@ interface IOriginAssignment {
     event OriginAdded(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event OriginRemoved(uint256 indexed namespaceId, address indexed operator, address indexed by);
     event InactiveOriginPruned(uint256 indexed namespaceId, address indexed operator, address indexed pruner);
+    // to is the registered end of from's migratedTo chain.
+    event OriginMigrated(uint256 indexed namespaceId, address indexed from, address indexed to, address pruner);
     event NamespaceSuspended(uint256 indexed namespaceId, uint64 until, bytes32 noticeDigest, address indexed by);
     event NamespaceSuspensionLifted(uint256 indexed namespaceId, address indexed by);
 }
@@ -266,12 +272,13 @@ interface IOriginAssignment {
 
 - **Vetting lifecycle**: internal to the installed policy. Request expiry, cancellation, timelock bounds and the entry conditions for a request are all defined by the policy, not by `OriginAssignment`. The manual policy has no request at all. A timelocked policy holds a pending request until it is granted or cancelled, with no expiry timer.
 - **Swapping the policy**: takes effect for future seating only. A wallet vetted under the old policy may not be vetted under the new one, so its next `addOrigin` reverts `PublisherNotVetted`. Origins it already seated stay (the same bounded-work reasoning as un-vetting below).
-- **Un-vetting a publisher with live origins**: the seated origins stay. The policy marking a wallet un-vetted stops new `addOrigin` calls immediately. Governance then removes the live origins one at a time with `removeOrigin`. Eviction from every namespace in one call is unbounded in the publisher's namespace count.
+- **Un-vetting a publisher with live origins**: the seated origins stay. The policy marking a wallet un-vetted stops new `addOrigin` calls immediately. The foundation then removes the live origins one at a time with `removeOrigin`. Eviction from every namespace in one call is unbounded in the publisher's namespace count.
 - **Namespace transferred to an unvetted owner**: the origins already seated for it keep serving. The new owner can call `removeOrigin` but not `addOrigin` until the installed policy vets them. Transfers do not interrupt delivery.
 - **`addOrigin` for an operator that is already seated**: reverts `DuplicateOperator`, whatever the current set size. The duplicate check precedes the cap check, so a re-add never reports `TooManyOrigins`.
-- **`maxOriginsPerNamespace` lowered below a live set**: nothing is evicted. The cap binds `addOrigin` only, so an existing set may exceed it until the publisher removes operators.
-- **A reverting or misconfigured policy**: `addOrigin` reverts and fails closed. Governance owns the policy address, so a loud failure is preferable to silently denying every publisher.
+- **Origin cap**: `MAX_ORIGINS_PER_NAMESPACE` is a constant of 10. It bounds the `getOrigins` copy that nodes read with `eth_call`, so no setter exists.
+- **A reverting or misconfigured policy**: `addOrigin` reverts and fails closed. The foundation owns the policy address, so a loud failure is preferable to silently denying every publisher.
 - **A seated origin leaves the registry**: nothing on `OriginAssignment` reacts. The seat set is a routing hint, and consumers of `getOrigins` drop an unregistered operator. `pruneInactiveOrigin` clears the stale entry.
+- **A seated origin migrates**: `OperatorRegistry.migrate` moves the registration to a new address ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)). The seat stays on the old address until a prune, and consumers drop the old address. `pruneInactiveOrigin` moves the seat to the registered end of the `migratedTo` chain when that address is not seated. The namespace then keeps its origin. If the new address already holds a seat, the prune only removes the old one. The publisher does not need to seat the new address. Only a `migrate` that the operator sends and the new address signs sets the target, so a prune caller cannot choose it. The publisher can unseat the new address with `removeOrigin`. The move swaps one seat for another, so it succeeds when the set is at the cap. `decdn node rotate-key --key eth` sends the prune for each namespace that seats the old address, right after the migration. It needs an `OriginAssignment` address for this step. It finds seats through `getOrigins`, which is empty while a namespace is suspended, so it skips a suspended namespace. Any later prune, during or after the suspension, moves that seat.
 - **`removeOrigin` of a non-member operator**: reverts. This is typo protection: the explicit error surfaces an address mismatch that would otherwise pass silently.
 
 ### Lifecycle
@@ -279,24 +286,25 @@ interface IOriginAssignment {
 1. **Publisher vetting.** The publisher becomes vetted through the installed policy. Under the genesis `ManualVettingPolicy` a `VETTER_ROLE` holder approves the wallet off-chain. The holder either gives the publisher a signed `Vetting` approval, which the publisher submits with `claimVetting` (`decdn publish vet`), or calls `setVetted(publisher, true)` itself. Once the approval lands, the publisher can seat origins immediately. Vetting is per wallet and covers every namespace the publisher owns, now and later.
 2. **Origin seating.** The vetted publisher calls `addOrigin(namespaceId, operator)` for each operator it wants. The contract validates ownership of the namespace, the publisher's vetted status (via the policy), and that operator's registration, uniqueness and the per-namespace cap. The operator is authorized when the transaction confirms.
 3. **Operator notification.** Seated operators are authorized to act as origins for the namespace. They configure their origin store locally and begin serving the namespace's content. The wire protocol does not distinguish origins from cache nodes in a discovery answer. Origin status is a publisher-level commitment that `getOrigins(namespaceId)` surfaces for off-chain consumers.
-4. **Removal.** A publisher may unseat an operator from its own namespace at any time, for example when the operator performs poorly. Governance may unseat any operator from any namespace. Governance may also un-vet the publisher through the installed policy to stop further seating.
+4. **Removal.** A publisher may unseat an operator from its own namespace at any time, for example when the operator performs poorly. The foundation may unseat any operator from any namespace. The foundation may also un-vet the publisher through the installed policy to stop further seating.
 
-The split between the two decisions is deliberate. Publishers know their content best, so they choose which operators serve it. The network decides whether a publisher may seat origins at all, through a policy governance can swap as compliance needs change. Only that second question needs protocol-wide policy.
+The split between the two decisions is deliberate. Publishers know their content best, so they choose which operators serve it. The network decides whether a publisher may seat origins at all, through a policy the foundation can swap as compliance needs change. Only that second question needs protocol-wide policy.
 
-The backstops are reactive, not preventive. Governance removes a bad origin or un-vets a bad publisher. The emergency authority suspends a namespace when a removal cannot wait for a governance vote (see [§ Namespace suspension](#namespace-suspension)). Each backstop takes effect on its own. Content integrity does not depend on any of them. Clients verify bytes against the BLAKE3 address, whoever served them ([ADR 002](002-content-addressing.md#adr-002-content-addressing)).
+The backstops are reactive, not preventive. The foundation removes a bad origin or un-vets a bad publisher. The emergency authority suspends a namespace when a removal cannot wait for the foundation (see [§ Namespace suspension](#namespace-suspension)). Each backstop takes effect on its own. Content integrity does not depend on any of them. Clients verify bytes against the BLAKE3 address, whoever served them ([ADR 002](002-content-addressing.md#adr-002-content-addressing)).
 
 ### Namespace suspension
 
-A publisher withdraws its own content: it unseats its origins, or its origins stop attesting a hash (see [§ Unassigned namespaces](#unassigned-namespaces)). Governance unseats any origin, but a governance vote takes about 10 days ([ADR 009](009-governance.md#emergency-multisig)). Namespace suspension closes the gap when a publisher does not respond and the content must leave the network at once.
+A publisher withdraws its own content: it unseats its origins, or its origins stop attesting a hash (see [§ Unassigned namespaces](#unassigned-namespaces)). The foundation unseats any origin. Namespace suspension closes the gap when a publisher does not respond and the content must leave the network at once, before the foundation can act.
 
-- **Who.** Only the `EMERGENCY_ROLE` holder calls `suspendNamespace(namespaceId, noticeDigest)`. The default holder is the emergency multisig. `GOVERNANCE_ROLE` administers the role, so governance assigns and rotates the holder.
+- **Who.** Only the `EMERGENCY_ROLE` holder calls `suspendNamespace(namespaceId, noticeDigest)`. The default holder is the emergency multisig. `FOUNDATION_ROLE` administers the role, so the foundation assigns and rotates the holder.
 - **Effect.** While a namespace is suspended, its seats do not count. `getOrigins` returns an empty list and `isAuthorizedOrigin` returns false. The seats stay in storage. Each node drops the namespace's seats at its next seat-set read, so every origin attestation under the namespace becomes invalid ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)). A cache then stops serving a hash of the namespace, unless it holds a live attestation for the hash in another namespace. Other namespaces of the same publisher do not change.
-- **Term.** A suspension lasts `SUSPENSION_TERM`, 14 days. The term is a constant. It is longer than one governance vote, so governance can act before the suspension lapses. When the term ends, the seats count again with no transaction.
+- **Term.** A suspension lasts `SUSPENSION_TERM`, 14 days. The term is a constant. It leaves the foundation time to act before the suspension lapses. When the term ends, the seats count again with no transaction.
 - **One use per namespace.** The emergency authority suspends each namespace one time only. A lapse or a lift does not give it a second use. Thus the emergency authority cannot keep a namespace off the network past one term without a vote.
-- **Lift.** Governance or the emergency authority lifts a live suspension at any time with `liftSuspension`. The emergency authority lifts its own suspension when it was a mistake or when the publisher has already removed the content, so the namespace does not wait for a vote. A lift only reduces the suspension: it leaves the one use spent.
-- **Governance.** To keep a namespace off the network after the term, governance unseats its origins with `removeOrigin` and un-vets the publisher through the installed policy, so that the publisher cannot seat new origins.
+- **Lift.** The foundation or the emergency authority lifts a live suspension at any time with `liftSuspension`. The emergency authority lifts its own suspension when it was a mistake or when the publisher has already removed the content, so the namespace does not wait for a vote. A lift only reduces the suspension: it leaves the one use spent.
+- **Foundation.** To keep a namespace off the network after the term, the foundation unseats its origins with `removeOrigin` and un-vets the publisher through the installed policy, so that the publisher cannot seat new origins.
 - **Notice.** Each suspension commits to a notice document through `noticeDigest`, a non-zero `bytes32`. The `NamespaceSuspended` event records it, so each use is publicly attributable to a document. The document itself stays off-chain.
 - **Publisher seating during a suspension.** The publisher can still call `addOrigin` and `removeOrigin`. A new seat does not count until the suspension ends.
+- **Prune during a suspension.** `pruneInactiveOrigin` works during a suspension. A migrated seat moves in storage and counts when the suspension ends.
 
 ### Namespace 0
 
@@ -314,7 +322,7 @@ The contract rejects an `addOrigin` for an operator already seated in the namesp
 
 - `OriginAssignment` reads `PublisherRegistry.ownerOf(namespaceId)` to validate that the caller owns the namespace it seats or unseats an origin for.
 - `OriginAssignment` makes no `PublisherRegistry.namespaceCount` read. Vetting is the installed policy's concern, and `OriginAssignment` only asks it `isVetted(publisher)`. A policy that gates its own application on namespace ownership reads `namespaceCount` itself.
-- `OriginAssignment` reads `OperatorRegistry.isRegistered(operator)` to validate an origin candidate at seating time. The check runs at seating only. Consumers filter an operator that deregisters while seated through their own registration check, so a lookup makes no cross-contract call. `pruneInactiveOrigin` reads the same `isRegistered` to clean up an entry once the operator leaves the registry, one (`namespaceId`, operator) pair at a time.
+- `OriginAssignment` reads `OperatorRegistry.isRegistered(operator)` to validate an origin candidate at seating time. The check runs at seating only. Consumers filter an operator that deregisters while seated through their own registration check, so a lookup makes no cross-contract call. `pruneInactiveOrigin` reads the same `isRegistered` to clean up an entry once the operator leaves the registry, one (`namespaceId`, operator) pair at a time. It also reads `OperatorRegistry.migratedTo` to move the seat of an operator that migrated.
 - `OriginAssignment` holds no `ContentBlacklist` binding, and `ContentBlacklist` holds no `OriginAssignment` binding.
 
 ### Permissionless property
@@ -423,25 +431,25 @@ A client removes the refusing node for this hash for the rest of the fetch, and 
 
 ### Positive
 
-- Global removal needs no list: the publisher withdraws through its attestations, and the emergency authority and governance back it up through the seat set.
+- Global removal needs no list: the publisher withdraws through its attestations, and the emergency authority and the foundation back it up through the seat set.
 - No on-chain list names a fetchable hash. A tag tells a reader nothing unless the reader already knows the hash, and an add transaction opens no fetch window.
 - A node tests tags locally and never sends a content hash to its RPC provider.
-- Regional bodies act without a global governance vote, which matches the speed of real-world legal processes.
+- Regional bodies act without a vote, which matches the speed of real-world legal processes.
 - An operator with obligations in several jurisdictions follows each of their lists through local config.
 - The local denylist preserves operator autonomy for direct legal notices.
-- Origin assignment gives publishers a protocol-level way to commit specific operators to serve their content. The operator-set size is a publisher and governance decision, not a contract-enforced floor.
+- Origin assignment gives publishers a protocol-level way to commit specific operators to serve their content. The operator-set size is a publisher decision, not a contract-enforced floor.
 - Namespace 0 (`namespaceId == 0`) has no authorized origins. Only registered namespaces carry a DAO-authorized origin set, so on-chain state is bounded by the number of namespaces rather than by content volume.
 
 ### Negative
 
 - A tag matches exact copies only. A trivial re-encoding needs a new notice. Content-agnostic blobs have no protocol-level fix for this.
 - Node region is self-reported and unverified. Regional compliance relies on the operator's legal incentive, not on cryptographic enforcement.
-- Governance becomes a content-moderation body for origin seats and regional-body registration. This needs off-chain processes (abuse intake, legal review) that the protocol does not define.
-- Multiple regional bodies add governance coordination overhead.
+- The foundation becomes a content-moderation body for origin seats and regional-body registration. This needs off-chain processes (abuse intake, legal review) that the protocol does not define.
+- Multiple regional bodies add coordination overhead for the foundation.
 - Removed content stays content-addressable and verifiable off-network. Removal stops CDN serving. It does not prevent redistribution by other means.
-- Origin assignment places positive node-role authorization in governance scope. Capture risk and operator-concentration risk are governance concerns.
-- The cache-only role is permissionless per [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh). The origin role is governance-gated for registered namespaces through `OriginAssignment`, and namespace 0 has no origin role at all. Reliable retrieval requires the requester to know the namespace.
-- A wrongful regional entry has no fast relief path when its body does not act. The only route is a governance vote that replaces the body (about 10 days), and the content stays unservable in that region meanwhile.
+- Origin assignment places positive node-role authorization in the foundation's scope. Capture risk and operator-concentration risk are foundation concerns.
+- The cache-only role is permissionless per [ADR 001](001-network.md#adr-001-network-topology-and-peer-mesh). The origin role is vetting-gated for registered namespaces through `OriginAssignment`, and namespace 0 has no origin role at all. Reliable retrieval requires the requester to know the namespace.
+- A wrongful regional entry has no fast relief path when its body does not act. The only route is the foundation replacing the body, and the content stays unservable in that region until it does.
 
 ## Governance Process (Off-Chain)
 
@@ -450,6 +458,6 @@ The minimum viable process at launch:
 1. A `takedown@` contact address is published alongside the node registry.
 2. A notice that applies everywhere goes to the publisher, which withdraws the content: its origins stop attesting the hash, or it unseats its origins.
 3. When the publisher does not respond and the content must leave at once, the emergency authority suspends the namespace with `suspendNamespace` and a `noticeDigest` of the notice.
-4. Governance unseats origins with `removeOrigin` and un-vets the publisher to keep content off the network past a suspension.
+4. The foundation unseats origins with `removeOrigin` and un-vets the publisher to keep content off the network past a suspension.
 5. A notice that applies in one jurisdiction goes to that region's registered body, which lists the tag with `addTag` and the notice digest.
-6. A disputed regional entry goes to its body, which removes it with `removeTag`. Governance replaces a body that does not act ([§ Removing a wrongful entry](#removing-a-wrongful-entry)).
+6. A disputed regional entry goes to its body, which removes it with `removeTag`. The foundation replaces a body that does not act ([§ Removing a wrongful entry](#removing-a-wrongful-entry)).

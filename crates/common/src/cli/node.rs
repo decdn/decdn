@@ -69,11 +69,14 @@ pub enum NodeCommand {
     Earnings(EarningsArgs),
     /// Send the operator's pending protocol share to the governance chain
     /// (ADR 003 § Redemption-path interface). For each payment pool it reads
-    /// `pending` for the operator and every `--with` operator, and
-    /// `minSweep()`, and calls `sweep(operators)` with the operators that
-    /// have a share once the batch total reaches `minSweep`. The sweep burns
-    /// the USDC over CCTP; `decdn node receive-sweeps` completes it on the
-    /// governance chain.
+    /// `pending` for the operator and every `--with` operator, and calls
+    /// `sweep(operators)` with the operators that have a share. The pool sets
+    /// no floor, so any non-zero batch total is sent. The sweep burns the USDC over CCTP;
+    /// `decdn node receive-sweeps` completes it on the governance chain. It
+    /// reads every pool before it sends anything, sends in turn, and stops at
+    /// the first sweep that fails. It prints every pool's line, with each
+    /// broadcast sweep's transaction, then exits non-zero when a pool failed.
+    /// `--dry-run` simulates each sweep and sends nothing.
     Sweep(SweepArgs),
     /// Complete the operator's sweeps on the governance chain. For each sweep
     /// transaction that carried the operator's share it fetches the CCTP
@@ -136,7 +139,7 @@ pub enum NodeCommand {
     /// submitting.
     Register(RegisterArgs),
     /// Fund or withdraw the operator's TOKEN deposit in the operator
-    /// registry, or rejoin after a lapse (ADR 042). The deposit pays the
+    /// registry, or start a new run for an operator with no run (ADR 042). The deposit pays the
     /// per-epoch capacity burn; a node participates while it covers the
     /// current epoch.
     Deposit(DepositArgs),
@@ -146,6 +149,14 @@ pub enum NodeCommand {
     /// the capacity is already declared. Pass `--dry-run` to print the plan
     /// without submitting.
     Declare(DeclareArgs),
+    /// Settle lapsed operators via `OperatorRegistry.poke` (ADR 042), so a
+    /// lapsed run leaves the network capacity sum that quorum reads. Checks
+    /// the named operators, or every registered operator with `--all`, and
+    /// pokes those whose run has lapsed but is not yet settled, up to 100 per
+    /// transaction. Sends nothing when there is none. Anyone may poke; the
+    /// signer pays the gas. Pass `--dry-run` to print the plan without
+    /// submitting.
+    Poke(PokeArgs),
     /// Leave the registry on-chain via `deregisterNode` (ADR 003 § Node
     /// Registry), the reverse of `decdn node register`. The node stops
     /// participating, and its deposit stays in the registry, withdrawable
@@ -185,10 +196,9 @@ pub enum NodeCommand {
     /// Like the other on-chain `node` subcommands this talks to the chain, not
     /// a running node's admin RPC, and signs with the operator Ethereum key.
     /// The node must be active; the contract's guardrails — the
-    /// `maxMultiaddrSize` byte ceiling and the `multiaddrUpdateCooldown`
-    /// between updates — are pre-checked and reported before the send. Pass
-    /// `--dry-run` to print the plan (packed size, ceiling, cooldown state)
-    /// without submitting.
+    /// `maxMultiaddrSize` byte ceiling — is pre-checked and reported before the
+    /// send. Pass `--dry-run` to print the plan (packed size, ceiling) without
+    /// submitting.
     UpdateMultiaddrs(UpdateMultiaddrsArgs),
     /// (Re)attest this node's region on-chain via `OperatorRegistry.updateRegion`
     /// (ADR 030). The one-command fix for a node that registered the wrong
@@ -701,7 +711,9 @@ pub enum RotateKeyTarget {
     Iroh,
     /// The secp256k1 Ethereum signing key. One `migrate` transaction moves
     /// the registration, node id, deposit and declared capacity to a new
-    /// address. Tenure restarts at the current epoch.
+    /// address. Tenure restarts at the current epoch. Then one
+    /// `pruneInactiveOrigin` per namespace that seats the old address moves
+    /// each origin seat to the new address.
     #[value(name = "eth")]
     Eth,
 }
@@ -756,6 +768,13 @@ pub struct RotateKeyArgs {
     #[arg(long = "accept-terms")]
     pub accept_terms: bool,
 
+    /// (`--key eth`) `OriginAssignment` contract address. Overrides
+    /// `blockchain.origin_assignment_address`. The command moves the old
+    /// address's origin seats through it. Without an address it moves no
+    /// seat, and says so.
+    #[arg(long, value_name = "ADDR", env = "DECDN_ORIGIN_ASSIGNMENT_ADDRESS")]
+    pub origin_assignment_address: Option<String>,
+
     /// Skip the interactive confirmation. Required from a non-interactive
     /// shell. The consequences are printed either way — this suppresses the
     /// prompt, not the warning.
@@ -801,7 +820,8 @@ pub enum DepositCommand {
     /// to print the plan without submitting.
     Withdraw(DepositWithdrawArgs),
     /// Start a new run from the next epoch via `rejoin()`, for a registered
-    /// operator whose run lapsed. The deposit must cover one epoch of burn at
+    /// operator with no run (after a lapse, or after a top-up from another
+    /// wallet). The deposit must cover one epoch of burn at
     /// the current rate; `decdn node deposit fund` tops it up first. Tenure
     /// restarts with the new run. Pass `--dry-run` to print the plan without
     /// submitting.
@@ -831,7 +851,9 @@ pub struct DepositFundArgs {
     pub amount: Option<String>,
 
     /// Fund this operator's deposit instead of the signer's own. The signer
-    /// pays; anyone may fund any operator.
+    /// pays; anyone may fund any operator. A top-up for another address
+    /// never starts a run: a registered operator with no run starts one with
+    /// `decdn node deposit rejoin` from its own key.
     #[arg(long = "for", value_name = "ADDR")]
     pub for_operator: Option<String>,
 
@@ -868,6 +890,28 @@ pub struct DeclareArgs {
     /// lower live `minDeclaredMbps`.
     #[arg(long, value_name = "MBPS", value_parser = clap::value_parser!(u64).range(..=MAX_DECLARED_MBPS))]
     pub mbps: u64,
+
+    /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
+    #[command(flatten)]
+    pub chain: ChainArgs,
+}
+
+/// `decdn node poke (ADDR... | --all)` — settle lapsed operators via
+/// `OperatorRegistry.poke` (ADR 042).
+#[derive(Args, Debug)]
+pub struct PokeArgs {
+    /// Operator addresses to settle. At least one, unless `--all`.
+    #[arg(
+        value_name = "ADDR",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    pub operators: Vec<String>,
+
+    /// Scan every registered operator instead of naming them, and settle
+    /// each lapsed one. Lists only the lapsed operators it finds.
+    #[arg(long)]
+    pub all: bool,
 
     /// Chain coordinates: RPC endpoint, contract addresses, and keystore.
     #[command(flatten)]

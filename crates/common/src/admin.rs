@@ -106,9 +106,8 @@ pub struct HealthResponse {
     /// Purely diagnostic. The daemon does **not** gate delivery on it — a node
     /// policing its own registration constrains only operators who were never
     /// the threat (see ADR 019 §How criterion 1 is enforced). What `false`
-    /// means is that the two EXTERNAL constraints are in force: `FeeRouter`
-    /// credits the operator no vote weight while it does not participate, and
-    /// peers admit only participating nodes to the DHT.
+    /// means is that the external constraint is in force: peers admit only
+    /// participating nodes to the DHT.
     ///
     /// Unlike [`Self::binding`], this is read LIVE on every poll: it is a
     /// lookup in the registry projection the daemon keeps current with
@@ -569,13 +568,8 @@ pub struct PoolEarnings {
 /// The pending protocol share of one operator in one `PaymentPool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolShare {
-    /// Micro-USDC waiting for a sweep (`pending(operator).usdcAmount`).
+    /// Micro-USDC waiting for a sweep (`pending(operator)`).
     pub pending_micro_usdc: u64,
-    /// The paid-proportional bytes that ride with it
-    /// (`pending(operator).servedBytes`).
-    pub pending_bytes: u64,
-    /// The smallest share `sweep` sends (`minSweep()`), micro-USDC.
-    pub min_sweep_micro_usdc: u64,
 }
 
 /// The settlements landed in one period, summed.

@@ -60,7 +60,6 @@ contract PaymentPoolInterfaceFreezeTest is Test {
 
         assertEq(p.disputeWindow.selector, bytes4(keccak256("disputeWindow()")), "disputeWindow");
         assertEq(p.operatorBps.selector, bytes4(keccak256("operatorBps()")), "operatorBps");
-        assertEq(p.minSweep.selector, bytes4(keccak256("minSweep()")), "minSweep");
         assertEq(p.minDeposit.selector, bytes4(keccak256("minDeposit()")), "minDeposit");
         assertEq(p.pauser.selector, bytes4(keccak256("pauser()")), "pauser");
         assertEq(p.MAX_SWEEP_BATCH.selector, bytes4(keccak256("MAX_SWEEP_BATCH()")), "MAX_SWEEP_BATCH");

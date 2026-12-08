@@ -210,6 +210,46 @@ async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<(
     Ok(())
 }
 
+/// A stream pays only under the capability its open presented: the node judges
+/// the stream by that one, so a lane that holds another opens its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_is_not_paid_under_another_capability() -> anyhow::Result<()> {
+    let blob = blob();
+    let node = FakeNode::spawn(
+        Answer::Serve {
+            blob: blob.clone(),
+            rate: 7,
+        },
+        domain(),
+    )
+    .await?;
+    let (ep, conns) = client().await?;
+    let base = ctx(1);
+    let capped = |spending_cap| {
+        let capability = decdn_incentive::Capability {
+            signer: base.client_signer.address(),
+            spending_cap,
+            pool_id: base.pool_id,
+            expiry: u64::MAX,
+        }
+        .sign(base.client_signer.as_ref(), &domain())?;
+        anyhow::Ok(base.clone().with_capability(capability))
+    };
+    let (old, new) = (capped(1_000)?, capped(2_000)?);
+
+    let opened = open_on(&node, &conns, &old, hash_of(&blob)).await?;
+    anyhow::ensure!(opened.paid_by(&old) && opened.paid_by(&capped(1_000)?));
+    anyhow::ensure!(!opened.paid_by(&new) && !opened.paid_by(&base));
+    let deadlines = PullDeadlines::new(OPEN, OPEN, 0)?;
+    let err = opened
+        .into_pull(&new, Arc::new(new.new_ledger()), 0, 0, deadlines)
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("another capability must not adopt"))?;
+    anyhow::ensure!(err.to_string().contains("capability"), "{err:#}");
+    ep.close().await;
+    Ok(())
+}
+
 /// The payer's checks run at adoption: a refusal is the typed refusal, and a
 /// quote above the ceiling is refused before any voucher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

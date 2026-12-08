@@ -127,6 +127,10 @@ impl<S: BlobSource> BlobSource for TimedSource<S> {
     fn narrow(&self, reader: &mut Self::Reader, range: &AlignedRange) -> bool {
         self.inner.narrow(&mut reader.inner, range)
     }
+
+    fn is_current(&self, reader: &Self::Reader) -> bool {
+        self.inner.is_current(&reader.inner)
+    }
 }
 
 /// A pull-leg reader that records the time from the start of its open to its

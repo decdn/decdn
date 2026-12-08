@@ -6,6 +6,7 @@ import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 import { IGovernor } from "@openzeppelin/contracts/governance/IGovernor.sol";
+import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
@@ -13,6 +14,8 @@ import { FeeRouter } from "../src/FeeRouter.sol";
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { ContentBlacklist } from "../src/ContentBlacklist.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
+import { OriginAssignment } from "../src/OriginAssignment.sol";
+import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
@@ -40,31 +43,35 @@ contract LifecycleUSDC is ERC20 {
 ///         each setter's happy path closes through the Governor → Timelock →
 ///         target wiring. A bound revert surfaces through `execute()` the same
 ///         way for every setter, so this file checks it once end to end
-///         (`setWindowEpochs`, state unchanged) and otherwise only for bounds
-///         the target's own suite does not pin. Sensitive proposals
-///         (`setFeeRecipient`, regional bodies, Governor targets other than
-///         `setVoteCapBps`) run through the same helper, which waits for each
-///         proposal's own Timelock eta.
+///         (`setMinDeclaredMbps`) and otherwise only for bounds the target's
+///         own suite does not pin. Sensitive proposals (`setFeeRecipient`,
+///         every Governor target) run through the same
+///         helper, which waits for each proposal's own Timelock eta.
 ///
 /// @dev    Seeding strategy for proposal-threshold (0.1%) + quorum: three test
 ///         operators (`proposer`, `voter1`, `voter2`) fund a deposit and
-///         register in epoch 0, so each participates from epoch 1. We then
-///         walk forward 60 epochs (≈ 420 days, past the default 6-month age
-///         ramp so `age_ramp == 1`). Across the trailing 13 epochs we call
-///         the permissionless `FeeRouter.deposit` to populate `bytesPerEpoch`
-///         for each operator. With equal bytes and `voteCapBps` at its 1000 bps
-///         launch value, each operator's weight is capped at 1/9 of the others'
-///         bytes: three operators voting `For` hold 2/9 of the window, which
-///         clears the 4% ordinary quorum and the 20% sensitive quorum, and
-///         `proposer` alone clears the 0.1% proposal threshold.
+///         register in epoch 0, so each participates from epoch 1 at the
+///         floor declared capacity (100 Mbps). We then walk forward 60 epochs
+///         (≈ 420 days, past the default 6-month age ramp so `age_ramp == 1`).
+///         The registry writes the network total from the epoch after each
+///         change, so the total is 300 Mbps at every epoch read. With
+///         `voteCapBps` at its 1000 bps launch value, each operator's weight
+///         is capped at 1/9 of the others' capacity (200 Mbps): three
+///         operators voting `For` hold 2/9 of the network, which clears the
+///         4% ordinary quorum and the 20% sensitive quorum, and `proposer`
+///         alone clears the 0.1% proposal threshold.
 contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     // -----------------------------------------------------------------
     // Constants
     // -----------------------------------------------------------------
 
     uint64 internal constant EPOCH = 7 days;
-    uint64 internal constant WINDOW_EPOCHS = 13;
     uint64 internal constant FINAL_EPOCH = 60;
+    /// @dev Floor declared capacity of each seeded operator, in bit/s.
+    uint256 internal constant FLOOR_BITS = 100e6;
+    /// @dev The share cap of each seeded operator at 1000 bps: 200 Mbps of
+    ///      others × 1000 / 9000, in bit/s.
+    uint256 internal constant SEEDED_WEIGHT = 22_222_222;
     // Matches the ADR 009 production minimum. Lifecycle helpers read each
     // proposal's eta, so a change here does not desync them.
     uint256 internal constant TIMELOCK_DELAY = 48 hours;
@@ -86,6 +93,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     FeeRouter internal router;
     ContentBlacklist internal blacklist;
     PublisherRegistry internal registry;
+    OriginAssignment internal originAssignment;
+    ManualVettingPolicy internal vettingPolicy;
     TimelockController internal timelock;
     DecdnGovernor internal gov;
 
@@ -98,6 +107,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     address internal voter2 = address(0xCCCC);
     bytes32 internal constant TERMS_HASH = keccak256("decdn operator terms v1");
     address internal multisig = address(0xC0DE);
+    address internal foundation = address(0xF0F0);
     address internal feeRecipient = address(0xFEE);
     bytes32 internal constant REGION_DE = bytes32("DE");
 
@@ -119,6 +129,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             ed25519Verifier: ed25519,
             deployer: address(this),
             emergencyMultisig: multisig,
+            foundation: foundation,
             // Token is minted entirely to the test harness so it can fund
             // operator deposits downstream.
             initialTokenHolder: address(this),
@@ -129,12 +140,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            multiaddrUpdateCooldown: 0,
-            maxMultiaddrSize: 1024,
             currentTermsHash: TERMS_HASH,
-            feeRouterEpochLength: EPOCH,
-            feeRouterWindowEpochs: WINDOW_EPOCHS,
-            feeRouterDeliveryFloor: 1,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
         });
@@ -145,6 +151,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         router = d.router;
         blacklist = d.blacklist;
         registry = d.registry;
+        originAssignment = d.originAssignment;
+        vettingPolicy = d.vettingPolicy;
         timelock = d.timelock;
         gov = d.governor;
 
@@ -156,10 +164,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
         // Fund each operator's deposit from the harness, then register: the
         // deposit covers an epoch at the current rate, so each operator joins
-        // from the next epoch. `FeeRouter.deposit` credits bytes only to a
-        // participating operator. The floor seat (100 Mbps × 7-day epoch ×
-        // 125_000) vastly exceeds the 1_000_000-byte fixture deposits, so the
-        // ADR 036 per-epoch cap does not bind.
+        // from the next epoch at the floor declared capacity.
         token.approve(address(operatorRegistry), type(uint256).max);
         for (uint256 i = 0; i < ops.length; i++) {
             operatorRegistry.fund(ops[i], OPERATOR_DEPOSIT);
@@ -169,21 +174,10 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             assertEq(operatorRegistry.participatingSince(ops[i]), 1, "operator does not join next epoch");
         }
 
-        usdc.approve(address(router), type(uint256).max);
-
-        // Walk forward `FINAL_EPOCH` epochs in chronological order. Settlement
-        // is recorded for the trailing `WINDOW_EPOCHS` epochs so every
-        // operator's `bytesInWindow` is non-zero at the eventual proposal
-        // snapshot.
-        for (uint64 e = 1; e <= FINAL_EPOCH; e++) {
-            vm.warp(uint256(e) * EPOCH + 1);
-            if (e + WINDOW_EPOCHS > FINAL_EPOCH) {
-                for (uint256 k = 0; k < ops.length; k++) {
-                    // 1_000_000 bytes / 1e6 USDC unit per deposit.
-                    router.deposit(ops[k], 1_000_000, 1e6);
-                }
-            }
-        }
+        // Walk forward past the age ramp. The registry writes each operator's
+        // capacity and the network total from the epoch after the join, so
+        // every epoch read from here on sees all three.
+        vm.warp(uint256(FINAL_EPOCH) * EPOCH + 1);
 
         // Sanity: each operator individually has non-zero vote weight at the
         // current snapshot AND `proposer` clears the proposal threshold. If
@@ -278,20 +272,54 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         desc = string(abi.encodePacked("lifecycle proposal #", vm.toString(_propCounter)));
     }
 
-    // =================================================================
-    // FeeRouter (3 setters)
-    // =================================================================
-
     // -----------------------------------------------------------------
     // Vote weight against the real OperatorRegistry
     // -----------------------------------------------------------------
 
-    /// @notice A lapse ends the run, so the operator's vote weight drops to 0
-    ///         although its window still holds credited bytes.
+    /// @notice A participating operator's weight is its declared capacity in
+    ///         bit/s, bounded by the share cap of the others' capacity.
+    ///         Quorum is 4% of the network total at the last elapsed epoch.
+    function test_votes_weightIsCappedDeclaredCapacity() public view {
+        uint64 lastEpoch = uint64(block.timestamp / EPOCH) - 1;
+        assertEq(operatorRegistry.declaredMbpsAtEpoch(voter1, lastEpoch) * 1e6, FLOOR_BITS);
+        assertEq(operatorRegistry.totalDeclaredMbpsAtEpoch(lastEpoch), 300, "total is the sum of all three");
+
+        uint48 snap = gov.clock() - 1;
+        assertEq(gov.getVotes(proposer, snap), SEEDED_WEIGHT);
+        assertEq(gov.getVotes(voter1, snap), SEEDED_WEIGHT);
+        assertEq(gov.getVotes(voter2, snap), SEEDED_WEIGHT);
+        assertEq(gov.quorum(snap), 12_000_000, "4% of 300 Mbps");
+        assertEq(gov.proposalThreshold(), 300_000, "0.1% of 300 Mbps");
+    }
+
+    /// @notice An unregistered address that adds no capacity has no weight, and
+    ///         capacity declared this epoch changes neither the weight nor the
+    ///         quorum read at a snapshot taken before it lands.
+    function test_votes_newCapacityDoesNotChangeEarlierSnapshot() public {
+        uint48 snap = gov.clock() - 1;
+        uint256 weightBefore = gov.getVotes(voter1, snap);
+        uint256 quorumBefore = gov.quorum(snap);
+
+        address newcomer = address(0xDDDD);
+        assertEq(gov.getVotes(newcomer, snap), 0, "no capacity, no weight");
+        token.approve(address(operatorRegistry), type(uint256).max);
+        operatorRegistry.fund(newcomer, OPERATOR_DEPOSIT);
+        vm.prank(newcomer);
+        operatorRegistry.registerNode(bytes32(uint256(uint160(newcomer))), hex"", "DE", TERMS_HASH, hex"01");
+
+        assertEq(gov.getVotes(voter1, snap), weightBefore, "weight is fixed at the snapshot");
+        assertEq(gov.quorum(snap), quorumBefore, "quorum is fixed at the snapshot");
+        assertEq(gov.getVotes(newcomer, snap), 0, "a newcomer holds nothing at an earlier snapshot");
+
+        // Once the epoch it lands in has elapsed the added capacity enters the total.
+        vm.warp(block.timestamp + 2 * EPOCH);
+        assertGt(gov.quorum(gov.clock() - 1), quorumBefore, "added capacity raises quorum");
+    }
+
+    /// @notice A lapse ends the run, so the operator's vote weight drops to 0.
     function test_votes_lapseZeroesWeight() public {
         uint48 snap = gov.clock() - 1;
         assertGt(gov.getVotes(voter2, snap), 0);
-        assertGt(router.bytesInWindow(voter2, uint64(block.timestamp / EPOCH) - 1, WINDOW_EPOCHS), 0);
 
         // The current epoch is paid; nothing is left for the next one.
         vm.prank(voter2);
@@ -304,8 +332,8 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     /// @notice `migrate` restarts tenure at the current epoch. The old address
-    ///         loses its vote weight, and the new one builds weight only from
-    ///         bytes credited to it, ramped from the migration epoch.
+    ///         loses its vote weight, and the new one builds weight from the
+    ///         capacity it declares, ramped from the migration epoch.
     function test_votes_migrateRestartsTenure() public {
         uint256 newPk = 0xBEEF;
         address moved = vm.addr(newPk);
@@ -319,24 +347,18 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
         assertEq(operatorRegistry.participatingSince(moved), epoch, "tenure restarts at the current epoch");
         assertEq(gov.getVotes(voter1, gov.clock() - 1), 0, "the old address has no vote weight");
-        assertEq(gov.getVotes(moved, gov.clock() - 1), 0, "the window's bytes stay with the old address");
+        assertEq(gov.getVotes(moved, gov.clock() - 1), 0, "the earlier epochs' capacity stays with the old address");
 
-        for (uint256 i = 0; i < 3; i++) {
-            router.deposit(moved, 1_000_000, 1e6);
-            router.deposit(voter2, 1_000_000, 1e6);
-            vm.warp(block.timestamp + EPOCH);
-        }
+        vm.warp(block.timestamp + 3 * EPOCH);
         uint256 movedVotes = gov.getVotes(moved, gov.clock() - 1);
-        assertGt(movedVotes, 0, "bytes credited after the move count");
-        assertLt(movedVotes, 3_000_000, "the ramp restarts: three epochs of tenure are far from full weight");
+        assertGt(movedVotes, 0, "capacity declared after the move counts");
+        assertLt(movedVotes, SEEDED_WEIGHT / 2, "the ramp restarts: three epochs of tenure are far from full weight");
         assertLt(movedVotes, gov.getVotes(voter2, gov.clock() - 1));
     }
 
-    function test_lifecycle_FeeRouter_setDeliveryFloor_happy() public {
-        uint256 id = _runLifecycle(address(router), abi.encodeCall(FeeRouter.setDeliveryFloor, (uint256(250))));
-        assertFalse(gov.isSensitive(id));
-        assertEq(router.deliveryFloor(), 250);
-    }
+    // =================================================================
+    // FeeRouter (1 setter)
+    // =================================================================
 
     function test_lifecycle_FeeRouter_setFeeRecipient_happy() public {
         address newAddr = address(0xD8);
@@ -345,26 +367,17 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertEq(router.feeRecipient(), newAddr);
     }
 
-    function test_lifecycle_FeeRouter_setWindowEpochs_happy() public {
-        _runLifecycle(address(router), abi.encodeCall(FeeRouter.setWindowEpochs, (uint64(20))));
-        assertEq(router.windowEpochs(), 20);
-    }
-
-    function test_lifecycle_FeeRouter_setWindowEpochs_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(router),
-            abi.encodeCall(FeeRouter.setWindowEpochs, (uint64(27))),
-            abi.encodeWithSelector(FeeRouter.WindowOutOfBounds.selector, uint64(27), uint64(4), uint64(26))
-        );
-        assertEq(router.windowEpochs(), WINDOW_EPOCHS);
-    }
-
     // =================================================================
     // OperatorRegistry (6 setters)
     // =================================================================
 
+    /// @notice An ordinary parameter proposal closes through the Governor and
+    ///         the Timelock at the ordinary delay.
     function test_lifecycle_OperatorRegistry_setMinDeclaredMbps_happy() public {
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMinDeclaredMbps, (uint256(250))));
+        uint256 id = _runLifecycle(
+            address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMinDeclaredMbps, (uint256(250)))
+        );
+        assertFalse(gov.isSensitive(id));
         assertEq(operatorRegistry.minDeclaredMbps(), 250);
     }
 
@@ -389,38 +402,28 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertEq(operatorRegistry.k(), kBefore * 9000 / 10_000);
     }
 
-    function test_lifecycle_OperatorRegistry_setCurrentTermsHash_happy() public {
+    /// @notice The terms hash is a foundation call: it needs no proposal, and
+    ///         a Timelock proposal for it reverts at execution.
+    function test_foundation_setCurrentTermsHash() public {
         bytes32 newHash = keccak256("decdn operator terms v2");
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setCurrentTermsHash, (newHash)));
+        vm.prank(foundation);
+        operatorRegistry.setCurrentTermsHash(newHash);
         assertEq(operatorRegistry.currentTermsHash(), newHash);
-    }
 
-    function test_lifecycle_OperatorRegistry_setMultiaddrUpdateCooldown_happy() public {
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMultiaddrUpdateCooldown, (1 hours)));
-        assertEq(operatorRegistry.multiaddrUpdateCooldown(), 1 hours);
-    }
-
-    function test_lifecycle_OperatorRegistry_setMultiaddrUpdateCooldown_outOfBounds() public {
         _runLifecycleExpectExecuteRevert(
             address(operatorRegistry),
-            abi.encodeCall(OperatorRegistry.setMultiaddrUpdateCooldown, (uint256(2 days))),
-            abi.encodeWithSelector(
-                OperatorRegistry.ParamOutOfBounds.selector, uint256(2 days), uint256(0), uint256(1 days)
-            )
+            abi.encodeCall(OperatorRegistry.setCurrentTermsHash, (keccak256("v3"))),
+            _missingRole(address(timelock), FOUNDATION_ROLE)
         );
     }
 
-    function test_lifecycle_OperatorRegistry_setMaxMultiaddrSize_happy() public {
-        _runLifecycle(address(operatorRegistry), abi.encodeCall(OperatorRegistry.setMaxMultiaddrSize, (512)));
-        assertEq(operatorRegistry.maxMultiaddrSize(), 512);
+    function _missingRole(address account, bytes32 role) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, account, role);
     }
 
-    function test_lifecycle_OperatorRegistry_setMaxMultiaddrSize_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(operatorRegistry),
-            abi.encodeCall(OperatorRegistry.setMaxMultiaddrSize, (uint256(32))),
-            abi.encodeWithSelector(OperatorRegistry.ParamOutOfBounds.selector, uint256(32), uint256(64), uint256(1024))
-        );
+    function test_frozenConstants_readableOnChain() public view {
+        assertEq(operatorRegistry.maxMultiaddrSize(), 1024);
+        assertEq(originAssignment.MAX_ORIGINS_PER_NAMESPACE(), 10);
     }
 
     // =================================================================
@@ -431,7 +434,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         // Cap launches at the 1000 bps ceiling; a strict decrease to 500 succeeds.
         assertEq(gov.voteCapBps(), 1000);
         uint256 id = _runLifecycle(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (uint256(500))));
-        assertFalse(gov.isSensitive(id));
+        assertTrue(gov.isSensitive(id));
         assertEq(gov.voteCapBps(), 500);
     }
 
@@ -476,15 +479,13 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
     }
 
     // =================================================================
-    // ContentBlacklist (2 setters)
+    // ContentBlacklist (2 foundation calls)
     // =================================================================
 
-    function test_lifecycle_ContentBlacklist_registerRegionalBody_happy() public {
+    function test_foundation_registerRegionalBody_happy() public {
         address regionalBody = address(0xEEEE01);
-        uint256 id = _runLifecycle(
-            address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
-        );
-        assertTrue(gov.isSensitive(id));
+        vm.prank(foundation);
+        blacklist.registerRegionalBody(REGION_DE, regionalBody);
         assertEq(blacklist.regionalBodyOf(REGION_DE), regionalBody);
         assertEq(blacklist.regionOfBody(regionalBody), REGION_DE);
 
@@ -495,40 +496,107 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         assertTrue(blacklist.isTagged(REGION_DE, tag));
     }
 
-    function test_lifecycle_ContentBlacklist_registerRegionalBody_outOfBounds() public {
-        _runLifecycleExpectExecuteRevert(
-            address(blacklist),
-            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, address(0))),
-            abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector)
-        );
+    function test_foundation_registerRegionalBody_zeroAddressReverts() public {
+        vm.prank(foundation);
+        vm.expectRevert(abi.encodeWithSelector(ContentBlacklist.ZeroAddress.selector));
+        blacklist.registerRegionalBody(REGION_DE, address(0));
     }
 
-    function test_lifecycle_ContentBlacklist_deregisterRegionalBody_happy() public {
+    function test_foundation_deregisterRegionalBody_happy() public {
         address regionalBody = address(0xEEEE02);
-        _runLifecycle(
-            address(blacklist), abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, regionalBody))
-        );
-        uint256 id =
-            _runLifecycle(address(blacklist), abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)));
-        assertTrue(gov.isSensitive(id));
+        vm.startPrank(foundation);
+        blacklist.registerRegionalBody(REGION_DE, regionalBody);
+        blacklist.deregisterRegionalBody(REGION_DE);
+        vm.stopPrank();
         assertEq(blacklist.regionalBodyOf(REGION_DE), address(0));
         assertEq(blacklist.regionOfBody(regionalBody), bytes32(0));
     }
 
-    function test_lifecycle_ContentBlacklist_deregisterRegionalBody_outOfBounds() public {
+    function test_foundation_deregisterRegionalBody_unregisteredReverts() public {
+        vm.prank(foundation);
+        vm.expectRevert(abi.encodeWithSelector(ContentBlacklist.RegionalBodyNotRegistered.selector, REGION_DE));
+        blacklist.deregisterRegionalBody(REGION_DE);
+    }
+
+    /// @notice A Timelock proposal cannot register a regional body: the
+    ///         call needs `FOUNDATION_ROLE`.
+    function test_lifecycle_registerRegionalBody_timelockDenied() public {
         _runLifecycleExpectExecuteRevert(
             address(blacklist),
-            abi.encodeCall(ContentBlacklist.deregisterRegionalBody, (REGION_DE)),
-            abi.encodeWithSelector(ContentBlacklist.RegionalBodyNotRegistered.selector, REGION_DE)
+            abi.encodeCall(ContentBlacklist.registerRegionalBody, (REGION_DE, address(0xEEEE03))),
+            _missingRole(address(timelock), FOUNDATION_ROLE)
         );
     }
 
     // =================================================================
-    // PublisherRegistry (1 setter)
+    // Replacing the foundation (a sensitive proposal)
     // =================================================================
 
-    function test_lifecycle_PublisherRegistry_setMaxNamespacesPerPublisher_happy() public {
-        _runLifecycle(address(registry), abi.encodeCall(PublisherRegistry.setMaxNamespacesPerPublisher, (uint256(500))));
-        assertEq(registry.maxNamespacesPerPublisher(), 500);
+    /// @notice The Timelock holds `GOVERNANCE_ROLE`, the admin of
+    ///         `FOUNDATION_ROLE`. One proposal revokes the foundation and
+    ///         grants its successor on every foundation target. The proposal
+    ///         is sensitive because it calls `grantRole` and `revokeRole`.
+    function test_lifecycle_replaceFoundation_isSensitiveAndMovesEveryRole() public {
+        address successor = address(0xF0F1);
+        address[5] memory targetList = [
+            address(operatorRegistry),
+            address(router),
+            address(blacklist),
+            address(originAssignment),
+            address(vettingPolicy)
+        ];
+        address[] memory targets = new address[](10);
+        uint256[] memory values = new uint256[](10);
+        bytes[] memory calldatas = new bytes[](10);
+        for (uint256 i = 0; i < targetList.length; i++) {
+            targets[2 * i] = targetList[i];
+            calldatas[2 * i] = abi.encodeCall(IAccessControl.revokeRole, (FOUNDATION_ROLE, foundation));
+            targets[2 * i + 1] = targetList[i];
+            calldatas[2 * i + 1] = abi.encodeCall(IAccessControl.grantRole, (FOUNDATION_ROLE, successor));
+        }
+        string memory desc = "replace the foundation";
+
+        vm.prank(proposer);
+        uint256 id = gov.propose(targets, values, calldatas, desc);
+        assertTrue(gov.isSensitive(id), "replacing the foundation is sensitive");
+
+        vm.warp(block.timestamp + gov.votingDelay() + 1);
+        vm.prank(proposer);
+        gov.castVote(id, 1);
+        vm.prank(voter1);
+        gov.castVote(id, 1);
+        vm.prank(voter2);
+        gov.castVote(id, 1);
+        vm.warp(block.timestamp + gov.votingPeriod() + 1);
+        bytes32 descHash = keccak256(bytes(desc));
+        gov.queue(targets, values, calldatas, descHash);
+        vm.warp(gov.proposalEta(id) + 1);
+        gov.execute(targets, values, calldatas, descHash);
+
+        for (uint256 i = 0; i < targetList.length; i++) {
+            IAccessControl t = IAccessControl(targetList[i]);
+            assertFalse(t.hasRole(FOUNDATION_ROLE, foundation), "old foundation revoked");
+            assertTrue(t.hasRole(FOUNDATION_ROLE, successor), "successor granted");
+        }
+        vm.prank(successor);
+        operatorRegistry.setCurrentTermsHash(keccak256("successor terms"));
+        vm.prank(foundation);
+        vm.expectRevert(_missingRole(foundation, FOUNDATION_ROLE));
+        operatorRegistry.setCurrentTermsHash(keccak256("old foundation terms"));
+    }
+
+    /// @notice The foundation does not hold `GOVERNANCE_ROLE`, so it cannot
+    ///         grant `FOUNDATION_ROLE` to itself or anyone else.
+    function test_foundation_cannotGrantFoundationRole() public {
+        vm.prank(foundation);
+        vm.expectRevert(_missingRole(foundation, GOVERNANCE_ROLE));
+        operatorRegistry.grantRole(FOUNDATION_ROLE, address(0xBAD));
+    }
+
+    /// @notice The foundation cannot set its own payee.
+    function test_foundation_cannotSetFeeRecipient() public {
+        vm.prank(foundation);
+        vm.expectRevert(_missingRole(foundation, GOVERNANCE_ROLE));
+        router.setFeeRecipient(foundation);
     }
 }

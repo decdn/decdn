@@ -20,6 +20,67 @@ fn hydrate_seeds_registered_until_zero() {
     assert_eq!(st.registered_until, 0, "hydrate seeds unknown");
 }
 
+/// A lane takes a capability whole, and only one that lowers neither of its
+/// terms. Its voucher frontier and what it knows of the chain never move.
+#[test]
+fn a_lane_adopts_a_capability_that_lowers_neither_term() {
+    let lane = |cap: u64, expiry, sig: u8| {
+        let mut st = LaneState::hydrate(
+            POOL_ID,
+            Address::repeat_byte(1),
+            PROVIDER,
+            U256::from(cap),
+            expiry,
+            U256::from(90u64),
+            U256::from(1_000u64),
+            Some([7u8; 65]),
+            LaneChain::NONE,
+        );
+        st.owner_sig = Some([sig; 65]);
+        (st.registered_cap, st.registered_until) = (100, 100);
+        st
+    };
+    for (cap, expiry, sig, adopted) in [
+        (200, 200, 2, true),
+        (200, 100, 2, true),
+        (100, 200, 2, true),
+        // The same terms under another signature.
+        (100, 100, 2, true),
+        (100, 100, 1, false),
+        (99, 200, 2, false),
+        (200, 99, 2, false),
+        (99, 99, 2, false),
+    ] {
+        let mut held = lane(100, 100, 1);
+        let grant = LaneState::hydrate(
+            POOL_ID,
+            Address::repeat_byte(1),
+            PROVIDER,
+            U256::from(cap),
+            expiry,
+            U256::ZERO,
+            U256::ZERO,
+            None,
+            LaneChain::NONE,
+        );
+        let grant = LaneState {
+            owner_sig: Some([sig; 65]),
+            ..grant
+        };
+        assert_eq!(
+            held.adopt_capability(&grant),
+            adopted,
+            "{cap} {expiry} {sig}"
+        );
+        let want = if adopted {
+            lane(cap, expiry, sig)
+        } else {
+            lane(100, 100, 1)
+        };
+        assert_eq!(held, want, "{cap} {expiry} {sig}");
+    }
+}
+
 const CHAIN_ID: u64 = 421_614;
 const VERIFYING: Address = address!("0000000000000000000000000000000000001234");
 const PROVIDER: Address = address!("00000000000000000000000000000000000000b2");

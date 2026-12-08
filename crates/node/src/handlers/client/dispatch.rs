@@ -542,11 +542,7 @@ impl ClientHandler {
         // tier: zero for a peer in `payment.free_peers`, decided here, before
         // any pool gate (ADR 005 § Quote rules); the configured `rate_per_mb`,
         // quoted verbatim, for every other peer. The QUIC handshake proves the
-        // peer's NodeId, so no other peer can claim the zero quote. The
-        // delivery floor never rewrites the rate — a sub-floor rate still
-        // sells, and the floor prices only the vote-weight credit the
-        // governance chain's `FeeRouter` grants on a sweep (ADR 003 §
-        // Rate-floor enforcement).
+        // peer's NodeId, so no other peer can claim the zero quote.
         let rate_per_mb = self.quote_for(&peer);
         let free = rate_per_mb == 0;
 
@@ -569,6 +565,21 @@ impl ClientHandler {
         {
             return self
                 .respond_error(&mut send, &req, ServeRejectReason::ChainStale, rate_per_mb)
+                .await;
+        }
+
+        // Region deny-list gate (`security.deny_regions`). The refusal
+        // depends on who asks, not on the blob, so it comes before every
+        // gate that reads the blob, the lane or the chain. A relayed
+        // connection carries no client address and passes.
+        if self.limiter.region_denied(&conn) {
+            return self
+                .respond_error(
+                    &mut send,
+                    &req,
+                    ServeRejectReason::RegionDenied,
+                    rate_per_mb,
+                )
                 .await;
         }
 
@@ -1109,7 +1120,8 @@ pub(super) fn range_out_of_bounds(byte_offset: u64, byte_len: u64, total_bytes: 
     decdn_bao_range::align_range_clamped(byte_offset, byte_len, total_bytes).is_err()
 }
 
-/// The admit-gate verdict on a signer's on-chain authorization (ADR 003
+/// The admit-gate verdict on a signer's on-chain authorization, raised by the
+/// capability this node lands for it (ADR 003
 /// §Capability delegation). `None` from the view means the read faulted with no
 /// earlier registered read of the signer, which is a chain problem and refuses as
 /// [`ServeRejectReason::PoolUnconfirmed`]. A registration at or past its expiry

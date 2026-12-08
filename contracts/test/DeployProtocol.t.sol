@@ -13,6 +13,7 @@ import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { TransitionToGovernor } from "../script/TransitionToGovernor.s.sol";
 import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
+import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
@@ -55,6 +56,8 @@ contract DeployUSDC is ERC20 {
 ///         own context so it asserts state without relying on a fork.
 contract DeployProtocolTest is Test, BaseProtocolDeploy {
     address internal emergencyMultisig = address(0xC0DE);
+    /// @dev Holder of FOUNDATION_ROLE, distinct from the deployer.
+    address internal foundation = address(0xF0F0);
     address internal initialTokenHolder = address(0xBEEF);
     /// @dev Genesis ManualVettingPolicy VETTER_ROLE holder (ADR 011).
     address internal initialVetter = address(0xDECAF);
@@ -86,21 +89,16 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
             ed25519Verifier: ed,
             deployer: address(this),
             emergencyMultisig: emergencyMultisig,
+            foundation: foundation,
             initialTokenHolder: initialTokenHolder,
             betaToken: false,
-            // Testnet default: the Timelock receives every fee.
-            feeRecipient: address(0),
+            feeRecipient: address(0xFEE),
             initialVetter: initialVetter,
             timelockDelay: 48 hours,
             // Direct-to-Timelock handoff; the ADR 009 bootstrap phase is opt-in.
             bootstrapMultisig: address(0),
             launchK: LAUNCH_K,
-            multiaddrUpdateCooldown: 0,
-            maxMultiaddrSize: 1024,
             currentTermsHash: keccak256("decdn operator terms v1"),
-            feeRouterEpochLength: 7 days,
-            feeRouterWindowEpochs: 13,
-            feeRouterDeliveryFloor: 1,
             cctpMessageTransmitter: IMessageTransmitterV2(address(cctp)),
             cctpTokenMessenger: address(cctp)
         });
@@ -133,20 +131,20 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertFalse(d.vettingPolicy.hasRole(DEFAULT_ADMIN_ROLE, tl), "vettingPolicy admin master key");
     }
 
-    // #2028 — the rotatable off-chain-key roles are GOVERNANCE_ROLE-administered,
-    // so a compromised key is rotated out via a timelocked proposal after
+    // #2028 — the rotatable off-chain-key roles are FOUNDATION_ROLE-administered,
+    // so a compromised key is rotated out by the foundation after
     // DEFAULT_ADMIN_ROLE is renounced. GOVERNANCE_ROLE itself stays under the
     // unheld DEFAULT_ADMIN_ROLE: frozen, so no new governance key can be minted.
-    function test_roleMatrix_rotatableRolesAdminedByGovernance() public view {
+    function test_roleMatrix_rotatableRolesAdminedByFoundation() public view {
         assertEq(
             d.operatorRegistry.getRoleAdmin(d.operatorRegistry.PAUSER_ROLE()),
-            GOVERNANCE_ROLE,
+            FOUNDATION_ROLE,
             "operatorRegistry pauser admin"
         );
-        assertEq(d.router.getRoleAdmin(d.router.PAUSER_ROLE()), GOVERNANCE_ROLE, "router pauser admin");
+        assertEq(d.router.getRoleAdmin(d.router.PAUSER_ROLE()), FOUNDATION_ROLE, "router pauser admin");
         assertEq(
             d.originAssignment.getRoleAdmin(d.originAssignment.EMERGENCY_ROLE()),
-            GOVERNANCE_ROLE,
+            FOUNDATION_ROLE,
             "originAssignment emergency admin"
         );
         // GOVERNANCE_ROLE is frozen: its admin is the renounced DEFAULT_ADMIN_ROLE.
@@ -169,13 +167,12 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     // #2028 acceptance — a compromised emergency pauser stays rotatable. The
-    // Timelock holds GOVERNANCE_ROLE, which admins PAUSER_ROLE, so governance can
-    // seat a new pauser and evict the old one (here direct-from-Timelock; in
-    // production the same calls run through a 48h proposal).
-    function test_2028_pauserRotatableByGovernance() public {
+    // foundation holds FOUNDATION_ROLE, which admins PAUSER_ROLE, so it can
+    // seat a new pauser and evict the old one without the Timelock delay.
+    function test_2028_pauserRotatableByFoundation() public {
         address newPauser = address(0xBEEF);
         bytes32 pauser = d.router.PAUSER_ROLE();
-        vm.startPrank(address(d.timelock));
+        vm.startPrank(foundation);
         d.router.grantRole(pauser, newPauser);
         d.router.revokeRole(pauser, emergencyMultisig);
         vm.stopPrank();
@@ -218,7 +215,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     // Holding PAUSER_ROLE is necessary but not sufficient: the deployed multisig
     // must ACTUALLY pause, and a whenNotPaused entrypoint must then revert.
-    // `declareMbps` is a clean whenNotPaused entrypoint (no token prerequisites).
+    // A `declareMbps` raise is a clean paused-blocked entrypoint (no token
+    // prerequisites).
     function test_emergencyMultisig_canPauseAndBlockEntrypoint() public {
         vm.prank(emergencyMultisig);
         d.operatorRegistry.pause();
@@ -239,10 +237,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     function test_crossContractWiring_peerBindings() public view {
         assertEq(address(d.sweepReceiver.feeRouter()), address(d.router), "sweepReceiver deposits into router");
         assertEq(address(d.sweepReceiver.usdc()), address(cfg.usdc), "sweepReceiver usdc binding");
-        assertEq(address(d.router.operatorRegistry()), address(d.operatorRegistry), "router operatorRegistry binding");
         assertEq(address(d.operatorRegistry.token()), address(d.token), "operatorRegistry token binding");
         assertEq(address(d.governor.operatorRegistry()), address(d.operatorRegistry), "governor operatorRegistry");
-        assertEq(address(d.governor.feeRouter()), address(d.router), "governor feeRouter");
         assertEq(address(d.originAssignment.operatorRegistry()), address(d.operatorRegistry), "origin registry");
         assertEq(
             address(d.sweepReceiver.messageTransmitter()),
@@ -258,14 +254,60 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     /// The genesis vetter is seated with VETTER_ROLE; the deployer is not. The
-    /// role's admin (GOVERNANCE_ROLE) hands off to the Timelock, so governance,
-    /// not the deployer, controls the vetter set after the handoff.
-    function test_manualVettingPolicy_vetterSeatedAndGovernedByTimelock() public view {
+    /// role's admin is FOUNDATION_ROLE, held by the foundation, so the
+    /// foundation, not the deployer, controls the vetter set after the handoff.
+    function test_manualVettingPolicy_vetterSeatedAndAdministeredByFoundation() public view {
         bytes32 vetterRole = d.vettingPolicy.VETTER_ROLE();
         assertTrue(d.vettingPolicy.hasRole(vetterRole, initialVetter), "genesis vetter holds VETTER_ROLE");
         assertFalse(d.vettingPolicy.hasRole(vetterRole, address(this)), "deployer is not a vetter");
-        assertEq(d.vettingPolicy.getRoleAdmin(vetterRole), GOVERNANCE_ROLE, "GOVERNANCE_ROLE admins the vetter set");
+        assertEq(d.vettingPolicy.getRoleAdmin(vetterRole), FOUNDATION_ROLE, "FOUNDATION_ROLE admins the vetter set");
         assertTrue(d.vettingPolicy.hasRole(GOVERNANCE_ROLE, address(d.timelock)), "Timelock governs the vetting policy");
+    }
+
+    // FOUNDATION_ROLE: the foundation holds it on every target with a
+    // foundation-gated call, the deployer holds it nowhere, and GOVERNANCE_ROLE
+    // administers it.
+    function test_roleMatrix_foundationHoldsRoleDeployerDoesNot() public view {
+        IAccessControl[5] memory targets = [
+            IAccessControl(address(d.router)),
+            IAccessControl(address(d.operatorRegistry)),
+            IAccessControl(address(d.blacklist)),
+            IAccessControl(address(d.originAssignment)),
+            IAccessControl(address(d.vettingPolicy))
+        ];
+        for (uint256 i = 0; i < targets.length; i++) {
+            assertTrue(targets[i].hasRole(FOUNDATION_ROLE, foundation), "foundation holds FOUNDATION_ROLE");
+            assertFalse(targets[i].hasRole(FOUNDATION_ROLE, cfg.deployer), "deployer holds no FOUNDATION_ROLE");
+            assertEq(targets[i].getRoleAdmin(FOUNDATION_ROLE), GOVERNANCE_ROLE, "GOVERNANCE_ROLE admins foundation");
+        }
+        assertFalse(d.registry.hasRole(FOUNDATION_ROLE, foundation), "registry has no foundation call");
+        assertFalse(d.timelock.hasRole(FOUNDATION_ROLE, address(d.timelock)), "Timelock holds no foundation power");
+    }
+
+    function test_roleMatrix_peerRoleAdminsAreFoundation() public view {
+        assertEq(d.operatorRegistry.getRoleAdmin(d.operatorRegistry.PAUSER_ROLE()), FOUNDATION_ROLE);
+        assertEq(d.router.getRoleAdmin(d.router.PAUSER_ROLE()), FOUNDATION_ROLE);
+        assertEq(d.originAssignment.getRoleAdmin(d.originAssignment.EMERGENCY_ROLE()), FOUNDATION_ROLE);
+        assertEq(d.vettingPolicy.getRoleAdmin(d.vettingPolicy.VETTER_ROLE()), FOUNDATION_ROLE);
+    }
+
+    /// The foundation, not the Timelock, rotates a compromised pauser.
+    function test_foundation_rotatesPauserTimelockCannot() public {
+        bytes32 pauser = d.router.PAUSER_ROLE();
+        vm.prank(address(d.timelock));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControl.AccessControlUnauthorizedAccount.selector, address(d.timelock), FOUNDATION_ROLE
+            )
+        );
+        d.router.grantRole(pauser, address(0xBEEF));
+
+        vm.startPrank(foundation);
+        d.router.grantRole(pauser, address(0xBEEF));
+        d.router.revokeRole(pauser, emergencyMultisig);
+        vm.stopPrank();
+        assertTrue(d.router.hasRole(pauser, address(0xBEEF)));
+        assertFalse(d.router.hasRole(pauser, emergencyMultisig));
     }
 
     // -----------------------------------------------------------------
@@ -295,26 +337,40 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         // k = 1e-9 against the 1B genesis supply: 1 TOKEN per Mbps per epoch.
         assertEq(d.operatorRegistry.currentRate(), 1e18, "1 TOKEN per Mbps per epoch");
         assertEq(d.operatorRegistry.currentTermsHash(), cfg.currentTermsHash, "terms hash");
-        assertEq(d.operatorRegistry.maxMultiaddrSize(), cfg.maxMultiaddrSize, "max multiaddr size");
+        assertEq(d.operatorRegistry.maxMultiaddrSize(), 1024, "max multiaddr size");
+        assertEq(d.originAssignment.MAX_ORIGINS_PER_NAMESPACE(), 10, "origin cap");
     }
 
-    function test_feeRouter_launchState() public view {
-        assertEq(d.router.deliveryFloor(), cfg.feeRouterDeliveryFloor, "delivery floor at launch");
-        assertEq(d.router.windowEpochs(), cfg.feeRouterWindowEpochs, "window at launch");
+    /// @notice The deploy wires the recipient the config names.
+    function test_feeRouter_paysNamedRecipient() public view {
+        assertEq(d.router.feeRecipient(), address(0xFEE), "named recipient wired");
     }
 
-    /// @notice A testnet deploy that names no fee recipient pays the Timelock
-    ///         this script deploys, never an external EOA.
-    function test_feeRouter_testnetDefaultRecipientIsTimelock() public view {
-        assertEq(cfg.feeRecipient, address(0), "precondition: none named");
-        assertEq(d.router.feeRecipient(), address(d.timelock), "router.feeRecipient == timelock");
+    /// @notice After the handoff the Timelock cannot name itself the fee
+    ///         recipient, even through a sensitive proposal.
+    function test_feeRouter_timelockCannotNameItself() public {
+        vm.prank(address(d.timelock));
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RecipientIsGovernance.selector, address(d.timelock)));
+        d.router.setFeeRecipient(address(d.timelock));
     }
 
-    function test_feeRouter_explicitRecipientHonoured() public {
-        DeployConfig memory c = _testConfig();
-        c.feeRecipient = address(0xFEE);
-        Deployment memory x = _runFullDeploy(c);
-        assertEq(x.router.feeRecipient(), address(0xFEE), "named recipient wired");
+    /// @notice The deploy requires a fee recipient on every chain.
+    function test_revertsWithoutFeeRecipient() public {
+        DeployConfig memory bad = _testConfig();
+        bad.feeRecipient = address(0);
+        vm.expectRevert(BaseProtocolDeploy.FeeRecipientRequired.selector);
+        this.externalRunFullDeploy(bad);
+    }
+
+    /// @notice The deploy refuses the Timelock as the fee recipient: an
+    ///         ordinary proposal could move the fees it holds.
+    function test_revertsWhenFeeRecipientIsTimelock() public {
+        DeployConfig memory bad = _testConfig();
+        // The Timelock is the deploy's first CREATE.
+        address timelock = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        bad.feeRecipient = timelock;
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.FeeRecipientIsTimelock.selector, timelock));
+        this.externalRunFullDeploy(bad);
     }
 
     function test_token_initialHolderHoldsFullSupply() public view {
@@ -388,9 +444,8 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         _assertNoBackDoors(cfg2, d2);
     }
 
-    // The payment path: `CctpSweepReceiver → FeeRouter → OperatorRegistry →
-    // TOKEN`, the fee recipient, and the Governor's two vote-weight sources.
-    // Each binding is immutable but the recipient, so a mis-wire cannot be
+    // The payment path: `CctpSweepReceiver → FeeRouter → fee recipient`, the
+    // registry's TOKEN, and the Governor's vote-weight source. Each binding is immutable but the recipient, so a mis-wire cannot be
     // fixed after the deploy; `_assertNoBackDoors` re-reads every one. Each
     // test below breaks exactly one pointer (with `vm.mockCall`, the only way
     // to move an immutable) and expects that pointer's `BindingNotWired`.
@@ -413,27 +468,20 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         _expectBindingNotWired(address(d.sweepReceiver), address(d.router), address(0xBAD));
     }
 
-    function test_assertNoBackDoors_revertsWhenRouterCreditsAnotherRegistry() public {
-        vm.mockCall(
-            address(d.router), abi.encodeWithSelector(d.router.operatorRegistry.selector), abi.encode(address(0xBAD))
-        );
-        _expectBindingNotWired(address(d.router), address(d.operatorRegistry), address(0xBAD));
-    }
-
     function test_assertNoBackDoors_revertsWhenRouterPaysAnotherRecipient() public {
         vm.prank(address(d.timelock));
         d.router.setFeeRecipient(address(0xBAD));
-        _expectBindingNotWired(address(d.router), address(d.timelock), address(0xBAD));
+        _expectBindingNotWired(address(d.router), address(0xFEE), address(0xBAD));
     }
 
-    /// @notice The expected recipient is the named one when the config names
-    ///         one, so a deploy that wired the Timelock instead fails.
+    /// @notice The expected recipient is the one the config names, so a deploy
+    ///         that wired another fails.
     function test_assertNoBackDoors_revertsWhenNamedRecipientNotWired() public {
         DeployConfig memory named = cfg;
-        named.feeRecipient = address(0xFEE);
+        named.feeRecipient = address(0xF00);
         vm.expectRevert(
             abi.encodeWithSelector(
-                BaseProtocolDeploy.BindingNotWired.selector, address(d.router), address(0xFEE), address(d.timelock)
+                BaseProtocolDeploy.BindingNotWired.selector, address(d.router), address(0xF00), address(0xFEE)
             )
         );
         this.externalAssertNoBackDoors(named, d);
@@ -448,25 +496,19 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         _expectBindingNotWired(address(d.governor), address(d.operatorRegistry), address(0xBAD));
     }
 
-    function test_assertNoBackDoors_revertsWhenGovernorReadsAnotherRouter() public {
-        vm.mockCall(
-            address(d.governor), abi.encodeWithSelector(d.governor.feeRouter.selector), abi.encode(address(0xBAD))
-        );
-        _expectBindingNotWired(address(d.governor), address(d.router), address(0xBAD));
-    }
-
     /// @notice A real, independently deployed Governor bound to another
-    ///         router: the same check without a mock.
+    ///         registry: the same check without a mock.
     function test_assertNoBackDoors_revertsOnForeignGovernor() public {
         Deployment memory other = _runFullDeploy(_testConfig());
-        DecdnGovernor foreign = new DecdnGovernor(
-            IFeeRouter(address(other.router)), IOperatorRegistry(address(d.operatorRegistry)), d.timelock
-        );
+        DecdnGovernor foreign = new DecdnGovernor(IOperatorRegistry(address(other.operatorRegistry)), d.timelock);
         Deployment memory d2 = d;
         d2.governor = foreign;
         vm.expectRevert(
             abi.encodeWithSelector(
-                BaseProtocolDeploy.BindingNotWired.selector, address(foreign), address(d.router), address(other.router)
+                BaseProtocolDeploy.BindingNotWired.selector,
+                address(foreign),
+                address(d.operatorRegistry),
+                address(other.operatorRegistry)
             )
         );
         this.externalAssertNoBackDoors(cfg, d2);
@@ -515,6 +557,11 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         bytes32 routerPauser = d2.router.PAUSER_ROLE();
         bytes32 emergencyRole = d2.originAssignment.EMERGENCY_ROLE();
         vm.startPrank(cfg2.deployer);
+        IAccessControl[5] memory foundationTargets = _foundationTargets(d2);
+        for (uint256 i = 0; i < foundationTargets.length; i++) {
+            foundationTargets[i].grantRole(FOUNDATION_ROLE, cfg2.foundation);
+            foundationTargets[i].grantRole(FOUNDATION_ROLE, cfg2.deployer);
+        }
         d2.operatorRegistry.grantRole(registryPauser, cfg2.emergencyMultisig);
         d2.router.grantRole(routerPauser, cfg2.emergencyMultisig);
         vm.stopPrank();
@@ -542,6 +589,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         Deployment memory d2 = _deployTargets(cfg2, _deployTimelock(cfg2));
         _deployGovernor(cfg2, d2);
         _wireCrossContractRoles(cfg2, d2);
+        d2.router.revokeRole(FOUNDATION_ROLE, cfg2.deployer);
         d2.router.revokeRole(GOVERNANCE_ROLE, cfg2.deployer);
 
         vm.expectRevert(
@@ -640,7 +688,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     function test_bootstrap_multisigChangesAreTimelocked() public {
         Deployment memory bd = _runFullDeploy(_bootstrapConfig());
         address target = address(bd.operatorRegistry);
-        bytes memory payload = abi.encodeCall(bd.operatorRegistry.setCurrentTermsHash, (keccak256("terms v2")));
+        bytes memory payload = abi.encodeCall(bd.operatorRegistry.setMinDeclaredMbps, (250));
 
         // Hoisted: a nested read inside the argument list would consume the
         // `vm.prank` before the pranked call ever runs.
@@ -654,7 +702,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
         vm.warp(block.timestamp + delay + 1);
         bd.timelock.execute(target, 0, payload, bytes32(0), bytes32(0));
-        assertEq(bd.operatorRegistry.currentTermsHash(), keccak256("terms v2"), "change landed after the delay");
+        assertEq(bd.operatorRegistry.minDeclaredMbps(), 250, "change landed after the delay");
     }
 
     // -----------------------------------------------------------------
@@ -1026,8 +1074,58 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     function _mainnetConfig() internal returns (DeployConfig memory c) {
         c = _testConfig();
         c.emergencyMultisig = address(new MockMultisig());
+        c.foundation = address(new MockMultisig());
         c.bootstrapMultisig = bootstrapMultisig;
-        c.feeRecipient = address(0xFEE);
+    }
+
+    /// @notice On Ethereum mainnet the deployer key cannot be the foundation.
+    function test_mainnet_revertsWhenFoundationIsDeployer() public {
+        vm.chainId(1);
+        DeployConfig memory bad = _mainnetConfig();
+        bad.foundation = bad.deployer;
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.FoundationIsDeployer.selector, bad.deployer));
+        this.externalRunFullDeploy(bad);
+    }
+
+    /// @notice On Ethereum mainnet the deployer key cannot be the initial vetter.
+    function test_mainnet_revertsWhenInitialVetterIsDeployer() public {
+        vm.chainId(1);
+        DeployConfig memory bad = _mainnetConfig();
+        bad.initialVetter = bad.deployer;
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.InitialVetterIsDeployer.selector, bad.deployer));
+        this.externalRunFullDeploy(bad);
+    }
+
+    /// @notice On Ethereum mainnet the foundation must hold code.
+    function test_mainnet_revertsWhenFoundationIsNotAContract() public {
+        vm.chainId(1);
+        DeployConfig memory bad = _mainnetConfig();
+        bad.foundation = address(0xDEAD);
+        vm.expectRevert(abi.encodeWithSelector(BaseProtocolDeploy.FoundationNotAContract.selector, address(0xDEAD)));
+        this.externalRunFullDeploy(bad);
+    }
+
+    /// @notice A deployer that is the foundation (a testnet deploy) keeps its
+    ///         one FOUNDATION_ROLE grant, and the deploy still passes every
+    ///         post-deploy assertion.
+    function test_testnet_deployerCanBeFoundation() public {
+        DeployConfig memory c = _testConfig();
+        c.foundation = c.deployer;
+        Deployment memory t = this.externalRunFullDeploy(c);
+        assertTrue(t.operatorRegistry.hasRole(FOUNDATION_ROLE, c.deployer));
+    }
+
+    /// @notice `_assertNoBackDoors` reverts when the deployer keeps a
+    ///         transient FOUNDATION_ROLE after the handoff.
+    function test_assertNoBackDoors_revertsWhenDeployerKeepsFoundationRole() public {
+        vm.prank(address(d.timelock));
+        d.operatorRegistry.grantRole(FOUNDATION_ROLE, cfg.deployer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                BaseProtocolDeploy.DeployerStillHoldsRole.selector, address(d.operatorRegistry), FOUNDATION_ROLE
+            )
+        );
+        this.externalAssertNoBackDoors(cfg, d);
     }
 
     /// @notice On Ethereum mainnet the deployer key cannot be the emergency
@@ -1062,16 +1160,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         this.externalRunFullDeploy(bad);
     }
 
-    /// @notice On Ethereum mainnet the deploy requires a named fee recipient;
-    ///         the Timelock stands in only on a testnet.
-    function test_mainnet_revertsWithoutFeeRecipient() public {
-        vm.chainId(1);
-        DeployConfig memory bad = _mainnetConfig();
-        bad.feeRecipient = address(0);
-        vm.expectRevert(BaseProtocolDeploy.FeeRecipientRequired.selector);
-        this.externalRunFullDeploy(bad);
-    }
-
     /// @notice On Ethereum mainnet a deploy with every required input lands in
     ///         the bootstrap phase, paying the named recipient.
     function test_mainnet_deploysWithBootstrapMultisig() public {
@@ -1082,14 +1170,12 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         assertEq(m.router.feeRecipient(), address(0xFEE), "named recipient");
     }
 
-    /// @notice Off mainnet `BOOTSTRAP_MULTISIG` and `FEE_RECIPIENT` stay
-    ///         optional: the default deploy seats the Governor as proposer at
-    ///         genesis and pays the Timelock.
+    /// @notice Off mainnet `BOOTSTRAP_MULTISIG` stays optional: the default
+    ///         deploy seats the Governor as proposer at genesis.
     function test_testnet_deploysWithoutBootstrapMultisig() public {
         vm.chainId(421_614);
         Deployment memory t = this.externalRunFullDeploy(_testConfig());
         assertTrue(t.timelock.hasRole(t.timelock.PROPOSER_ROLE(), address(t.governor)));
-        assertEq(t.router.feeRecipient(), address(t.timelock), "testnet recipient is the Timelock");
     }
 
     function externalRunFullDeploy(DeployConfig calldata cfgIn) external returns (Deployment memory) {
@@ -1200,6 +1286,12 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         DeployConfig memory bad = _testConfig();
         bad.emergencyMultisig = address(0);
         _expectZeroAddressRevert(bad, "emergencyMultisig");
+    }
+
+    function test_deployTargets_revertsOnZeroFoundation() public {
+        DeployConfig memory bad = _testConfig();
+        bad.foundation = address(0);
+        _expectZeroAddressRevert(bad, "foundation");
     }
 
     function test_deployTargets_revertsOnZeroInitialTokenHolder() public {

@@ -286,8 +286,8 @@ fires, and returns a typed outcome. The rules below apply to every caller.
 The flags name the CLI's form of each input.
 
 With a delegated slot, every lane reads the slot's current credential when
-the engine builds the lane. The application can swap a new key and capability
-into the slot during the pull. The swap applies as
+the engine builds the lane. During the pull, the application can swap a new
+capability into the slot, for the same key or for a new one. The swap applies as
 [ADR 039 § Client SDK funding signal](039-multi-source-parallel-fetch.md#client-sdk-funding-signal)
 describes. The running-low signal prices the work that the whole bundle has
 left, not the work of one entry. The CLI swaps in no new credential.

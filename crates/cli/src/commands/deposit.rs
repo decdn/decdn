@@ -6,18 +6,22 @@
 //! from the next epoch once registered with a deposit that covers one.
 //!
 //! - `fund` adds TOKEN to any operator's deposit. The signer pays, so a
-//!   cold wallet can top up a hot operator with `--for`. The default amount is
+//!   cold wallet can top up a hot operator with `--for`. Only the operator's
+//!   own fund starts a run: a top-up from another wallet only adds to the
+//!   deposit, and a registered operator with no run then starts one with
+//!   `rejoin` from its own key. The default amount is
 //!   [`cli::DEFAULT_DEPOSIT_EPOCHS`] epochs of burn at the operator's
-//!   effective capacity and the live rate (`k × totalSupply / 1e18`), the rate
-//!   the next epoch and a join are priced at. After the send it reads the
-//!   operator's run back, so a registered operator whose deposit still does
-//!   not cover one epoch hears that it does not participate.
+//!   effective capacity and the live rate (`k × totalSupply / 1e18`), the
+//!   rate the next epoch and a join are priced at. After the send it reads
+//!   the operator's run back, so the signer learns why a registered operator
+//!   has no run and what starts one.
 //! - `withdraw` sends TOKEN from the signer's own deposit to `--to` (default:
 //!   the operator). With no `--amount` it withdraws everything: the call
 //!   carries `type(uint256).max`, which the contract reads as "all of it".
 //!
 //! - `rejoin` starts a new run from the next epoch for a registered operator
-//!   whose run lapsed. It checks first that the signer is registered, holds no
+//!   with no run: one whose run lapsed, or one whose deposit came from
+//!   another wallet. It checks first that the signer is registered, holds no
 //!   run, and holds a deposit that covers one epoch at the current rate.
 //!
 //! Each command prints the same `key=value` / `--json` report on success, on
@@ -391,18 +395,31 @@ pub(crate) fn unregistered_target_note(plan: &FundPlan) -> Option<String> {
 }
 
 /// A note for a registered operator that a landed `fund` left with no live
-/// run: the deposit does not cover one epoch at the rate the join was checked
-/// against, so it does not participate.
+/// run. A fund from another wallet never starts a run, so that note points at
+/// `decdn node deposit rejoin` from the operator's key. A self-fund starts a
+/// run unless the deposit is short of one epoch at the rate the join was
+/// checked against, so that note asks for more TOKEN.
 pub(crate) fn no_join_note(plan: &FundPlan, outcome: &FundOutcome) -> Option<String> {
-    (plan.state.registered && outcome.since_after == Some(0)).then(|| {
-        format!(
-            "note: {:#x} has no live run: its deposit does not cover one epoch's burn at the \
-             live rate (about {} base units), so it does not participate. Fund more with \
-             `decdn node deposit fund`.",
+    if !plan.state.registered || outcome.since_after != Some(0) {
+        return None;
+    }
+    if plan.payer != plan.operator {
+        return Some(format!(
+            "note: {:#x} has no live run, and a fund from another wallet never starts one. \
+             With the operator's key, run `decdn node deposit rejoin` to participate from the \
+             next epoch (the deposit must cover one epoch's burn at the live rate, about {} \
+             base units).",
             plan.operator,
             plan.state.epoch_burn(),
-        )
-    })
+        ));
+    }
+    Some(format!(
+        "note: {:#x} has no live run: its deposit does not cover one epoch's burn at the live \
+         rate (about {} base units), so it does not participate. Fund more with `decdn node \
+         deposit fund`.",
+        plan.operator,
+        plan.state.epoch_burn(),
+    ))
 }
 
 /// Refuse a payer whose TOKEN balance is short of the amount.
@@ -691,8 +708,9 @@ pub(crate) fn lapse_note(plan: &WithdrawPlan, in_run: bool, epoch_burn: U256) ->
     (in_run && plan.deposit_after() < epoch_burn).then(|| {
         format!(
             "note: the deposit left ({} base units) is short of one epoch's burn ({epoch_burn} \
-             base units), so the run lapses at the next epoch. \
-             `decdn node deposit fund` restores it.",
+             base units), so the run lapses at the next epoch. A `decdn node deposit fund` \
+             from this key before then keeps the run; after the lapse, it or `decdn node \
+             deposit rejoin` starts a new one.",
             plan.deposit_after()
         )
     })
@@ -783,8 +801,8 @@ impl RejoinPlan {
         anyhow::ensure!(
             seat.covers_one_epoch(),
             "the deposit ({} TOKEN) is short of one epoch's burn ({} TOKEN at {} Mbps). Top it \
-             up with `decdn node deposit fund` first; a deposit that covers one epoch joins on \
-             its own.",
+             up with `decdn node deposit fund` from this key first, which joins once the \
+             deposit covers one epoch.",
             format_token(seat.deposit),
             format_token(seat.burn_per_epoch()),
             seat.effective_mbps,

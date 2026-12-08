@@ -7,10 +7,8 @@ import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.so
 import { TimelockController } from "@openzeppelin/contracts/governance/TimelockController.sol";
 
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
-import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
 import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
 
-import { MockFeeRouter } from "./mocks/MockFeeRouter.sol";
 import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// @notice A governed target the Timelock calls: one sensitive setter and one
@@ -43,34 +41,34 @@ contract SensitiveTarget {
 ///         quorum, the 7-day Timelock floor, and the Timelock plumbing the
 ///         Governor owns (`relay` disabled, no timelock setter, cancellation
 ///         in the Timelock).
-/// @dev    Vote weight is injected through mock `FeeRouter` +
-///         `OperatorRegistry`. Every voter has a run from epoch 1 (full
-///         ramp) and bytes only in epoch 199, the last fully-elapsed epoch at
-///         every snapshot these tests take. The window total is fixed at
-///         `TOTAL`, and no voter exceeds `TOTAL / 10`, so the share cap never
-///         binds and each voter's weight equals its seeded bytes.
+/// @dev    Vote weight is injected through a mock `OperatorRegistry`. Every
+///         voter has a run from epoch 1 (full ramp) and declares its Mbps in
+///         every epoch. The network total is set only at epoch 199, the last
+///         fully-elapsed epoch at every snapshot these tests take, and no voter
+///         exceeds `TOTAL_MBPS / 10`, so the share cap never binds and each
+///         voter's weight equals its declared capacity in bit/s.
 contract DecdnGovernorSensitiveTest is Test {
-    MockFeeRouter internal feeRouter;
     MockOperatorRegistry internal registry;
     TimelockController internal timelock;
     DecdnGovernor internal gov;
     SensitiveTarget internal target;
 
     uint64 internal constant EPOCH = 7 days;
-    uint64 internal constant WINDOW = 13;
     uint256 internal constant TIMELOCK_DELAY = 48 hours;
+    uint256 internal constant BITS_PER_MBIT = 1_000_000;
 
-    /// @dev Proposals open inside epoch 200; the window ends at epoch 199.
+    /// @dev Proposals open inside epoch 200; capacity is read at epoch 199.
     uint256 internal constant T = 200 * uint256(EPOCH) + 1;
     uint64 internal constant SEEDED_EPOCH = 199;
 
-    uint256 internal constant TOTAL = 10_000_000;
-    /// @dev 4% of `TOTAL`.
-    uint256 internal constant ORDINARY_QUORUM = 400_000;
-    /// @dev 20% of `TOTAL`.
-    uint256 internal constant SENSITIVE_QUORUM = 2_000_000;
-    /// @dev 0.1% of `TOTAL`.
-    uint256 internal constant THRESHOLD = 10_000;
+    /// @dev Network capacity at `SEEDED_EPOCH`, in Mbps.
+    uint256 internal constant TOTAL_MBPS = 10_000;
+    /// @dev 4% of the network capacity, in bit/s.
+    uint256 internal constant ORDINARY_QUORUM = 400_000_000;
+    /// @dev 20% of the network capacity, in bit/s.
+    uint256 internal constant SENSITIVE_QUORUM = 2_000_000_000;
+    /// @dev 0.1% of the network capacity, in bit/s.
+    uint256 internal constant THRESHOLD = 10_000_000;
 
     uint8 internal constant AGAINST = 0;
     uint8 internal constant FOR = 1;
@@ -87,7 +85,6 @@ contract DecdnGovernorSensitiveTest is Test {
     uint256 internal _propCounter;
 
     function setUp() public {
-        feeRouter = new MockFeeRouter(WINDOW, EPOCH);
         registry = new MockOperatorRegistry(EPOCH);
 
         address[] memory empty = new address[](0);
@@ -95,28 +92,28 @@ contract DecdnGovernorSensitiveTest is Test {
         exec[0] = address(0);
         timelock = new TimelockController(TIMELOCK_DELAY, empty, exec, address(this));
 
-        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
+        gov = new DecdnGovernor(IOperatorRegistry(address(registry)), timelock);
         timelock.grantRole(timelock.PROPOSER_ROLE(), address(gov));
         timelock.grantRole(timelock.CANCELLER_ROLE(), canceller);
 
         target = new SensitiveTarget(address(timelock));
 
-        feeRouter.setTotalBytes(SEEDED_EPOCH, TOTAL);
+        registry.setTotalMbpsAt(SEEDED_EPOCH, TOTAL_MBPS);
         vm.warp(T);
-        proposer = _voter(THRESHOLD);
+        proposer = _voter(THRESHOLD / BITS_PER_MBIT);
     }
 
     // -----------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------
 
-    /// @dev A fresh operator whose weight at every snapshot here is `weight`.
-    function _voter(uint256 weight) internal returns (address v) {
+    /// @dev A fresh participating operator declaring `mbps`, whose weight at
+    ///      every snapshot here is `mbps` in bit/s.
+    function _voter(uint256 mbps) internal returns (address v) {
         _voterCount++;
         v = address(uint160(0x10000 + _voterCount));
         registry.setParticipatingSince(v, 1);
-        registry.setDeclaredMbpsAtEpoch(v, SEEDED_EPOCH, 1000);
-        feeRouter.setBytes(v, SEEDED_EPOCH, weight);
+        registry.set(v, true, mbps);
     }
 
     function _args(address t, bytes memory data)
@@ -183,9 +180,9 @@ contract DecdnGovernorSensitiveTest is Test {
         vm.warp(gov.proposalDeadline(p.id) + 1);
     }
 
-    function _vote(Proposal memory p, uint256 weight, uint8 support) internal {
-        address v = _voter(weight);
-        assertEq(gov.getVotes(v, gov.proposalSnapshot(p.id)), weight, "voter weight");
+    function _vote(Proposal memory p, uint256 mbps, uint8 support) internal {
+        address v = _voter(mbps);
+        assertEq(gov.getVotes(v, gov.proposalSnapshot(p.id)), mbps * BITS_PER_MBIT, "voter weight");
         vm.prank(v);
         gov.castVote(p.id, support);
     }
@@ -197,8 +194,8 @@ contract DecdnGovernorSensitiveTest is Test {
     /// @dev Pass `p` with votes for of exactly the sensitive quorum.
     function _pass(Proposal memory p) internal {
         _activate(p);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, FOR);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, FOR);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Succeeded);
     }
@@ -231,11 +228,13 @@ contract DecdnGovernorSensitiveTest is Test {
         assertTrue(_isSensitive(address(gov), ""));
     }
 
-    function test_classify_governorSetVoteCapBpsIsOrdinary() public {
-        assertFalse(_isSensitive(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (500))));
+    /// @notice #3115: a cap cut lowers every capped vote but not the quorum,
+    ///         so it needs the sensitive bar.
+    function test_classify_governorSetVoteCapBpsIsSensitive() public {
+        assertTrue(_isSensitive(address(gov), abi.encodeCall(DecdnGovernor.setVoteCapBps, (500))));
     }
 
-    /// @notice `setVoteCapBps` is ordinary only on the Governor itself.
+    /// @notice The selector alone does not make a call sensitive.
     function test_classify_setVoteCapBpsElsewhereIsOrdinary() public {
         assertFalse(_isSensitive(address(target), abi.encodeCall(DecdnGovernor.setVoteCapBps, (500))));
     }
@@ -253,22 +252,23 @@ contract DecdnGovernorSensitiveTest is Test {
         assertTrue(_isSensitive(address(0xBEEF), abi.encodeCall(IAccessControl.grantRole, (bytes32(0), other))));
     }
 
-    function test_classify_vetterRoleChangesAreOrdinary() public {
-        assertFalse(_isSensitive(address(target), abi.encodeCall(IAccessControl.grantRole, (VETTER_ROLE, other))));
-        assertFalse(_isSensitive(address(target), abi.encodeCall(IAccessControl.revokeRole, (VETTER_ROLE, other))));
-        assertFalse(_isSensitive(address(target), abi.encodeCall(IAccessControl.renounceRole, (VETTER_ROLE, other))));
+    /// @notice Role changes carry no exemption: `VETTER_ROLE` is a role like any other.
+    function test_classify_vetterRoleChangesAreSensitive() public {
+        assertTrue(_isSensitive(address(target), abi.encodeCall(IAccessControl.grantRole, (VETTER_ROLE, other))));
+        assertTrue(_isSensitive(address(target), abi.encodeCall(IAccessControl.revokeRole, (VETTER_ROLE, other))));
+        assertTrue(_isSensitive(address(target), abi.encodeCall(IAccessControl.renounceRole, (VETTER_ROLE, other))));
     }
 
-    function test_classify_regionalBodyChangesAreSensitive() public {
+    function test_classify_regionalBodyChangesAreOrdinary() public {
         bytes4 reg = bytes4(keccak256("registerRegionalBody(bytes32,address)"));
         bytes4 dereg = bytes4(keccak256("deregisterRegionalBody(bytes32)"));
-        assertTrue(_isSensitive(address(target), abi.encodeWithSelector(reg, bytes32("DE"), other)));
-        assertTrue(_isSensitive(address(target), abi.encodeWithSelector(dereg, bytes32("DE"))));
+        assertFalse(_isSensitive(address(target), abi.encodeWithSelector(reg, bytes32("DE"), other)));
+        assertFalse(_isSensitive(address(target), abi.encodeWithSelector(dereg, bytes32("DE"))));
     }
 
     function test_classify_ordinaryParameterCallIsOrdinary() public {
         assertFalse(_isSensitive(address(target), abi.encodeCall(SensitiveTarget.setParam, (7))));
-        assertFalse(_isSensitive(address(feeRouter), abi.encodeWithSignature("setDeliveryFloor(uint256)", 250)));
+        assertFalse(_isSensitive(address(registry), abi.encodeWithSignature("setMinDeclaredMbps(uint256)", 250)));
     }
 
     function test_classify_mixedBatchWithOneSensitiveCallIsSensitive() public {
@@ -291,8 +291,7 @@ contract DecdnGovernorSensitiveTest is Test {
     }
 
     /// @notice Calldata shorter than a selector carries no selector; calldata
-    ///         holding a role selector but no full role argument reads role 0,
-    ///         which is not `VETTER_ROLE`.
+    ///         holding a role selector is sensitive whatever its arguments.
     function test_classify_shortCalldata() public {
         bytes4 setFee = SensitiveTarget.setFeeRecipient.selector;
         // Three bytes of the `setFeeRecipient` selector: no selector, ordinary.
@@ -306,8 +305,8 @@ contract DecdnGovernorSensitiveTest is Test {
         assertTrue(
             _isSensitive(address(target), abi.encodePacked(IAccessControl.grantRole.selector, bytes31(VETTER_ROLE)))
         );
-        // `grantRole(VETTER_ROLE)` with the role in full and no account: ordinary.
-        assertFalse(_isSensitive(address(target), abi.encodePacked(IAccessControl.grantRole.selector, VETTER_ROLE)));
+        // `grantRole` with the role in full and no account: sensitive.
+        assertTrue(_isSensitive(address(target), abi.encodePacked(IAccessControl.grantRole.selector, VETTER_ROLE)));
     }
 
     function test_propose_emitsSensitiveProposal() public {
@@ -328,9 +327,9 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_count_exactlyTwoThirdsPasses() public {
         Proposal memory p = _proposeSensitive();
         _activate(p);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, AGAINST);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, AGAINST);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Succeeded);
     }
@@ -338,10 +337,10 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_count_justBelowTwoThirdsFails() public {
         Proposal memory p = _proposeSensitive();
         _activate(p);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 999_999, AGAINST);
-        _vote(p, 2, AGAINST);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, AGAINST);
+        _vote(p, 1, AGAINST);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Defeated);
     }
@@ -350,9 +349,9 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_count_abstainCountsInTheRatio_exact() public {
         Proposal memory p = _proposeSensitive();
         _activate(p);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, ABSTAIN);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, ABSTAIN);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Succeeded);
     }
@@ -365,10 +364,10 @@ contract DecdnGovernorSensitiveTest is Test {
         _activate(s);
         for (uint256 i = 0; i < 2; i++) {
             Proposal memory p = i == 0 ? s : o;
-            _vote(p, 1_000_000, FOR);
-            _vote(p, 1_000_000, FOR);
-            _vote(p, 999_999, ABSTAIN);
-            _vote(p, 2, ABSTAIN);
+            _vote(p, 1000, FOR);
+            _vote(p, 1000, FOR);
+            _vote(p, 1000, ABSTAIN);
+            _vote(p, 1, ABSTAIN);
         }
         _close(s);
         _assertState(s, IGovernor.ProposalState.Defeated);
@@ -382,8 +381,8 @@ contract DecdnGovernorSensitiveTest is Test {
         _close(p);
         _assertState(p, IGovernor.ProposalState.Defeated);
 
-        // Epoch 500: the window (487..499) is empty, so the quorum and the
-        // proposal threshold are 0.
+        // Epoch 500: the network total at epoch 499 is 0, so the quorum and
+        // the proposal threshold are 0.
         vm.warp(500 * uint256(EPOCH) + 1);
         Proposal memory empty = _proposeSensitive();
         assertEq(gov.quorum(gov.proposalSnapshot(empty.id)), 0);
@@ -398,8 +397,8 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_quorum_sensitiveNeedsTwentyPercentFor() public {
         Proposal memory p = _proposeSensitive();
         _activate(p);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 1_000_000, FOR);
+        _vote(p, 1000, FOR);
+        _vote(p, 1000, FOR);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Succeeded);
     }
@@ -409,10 +408,10 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_quorum_sensitiveJustBelowFailsAndAbstainDoesNotCount() public {
         Proposal memory p = _proposeSensitive();
         _activate(p);
-        _vote(p, 1_000_000, FOR);
-        _vote(p, 999_999, FOR);
-        // 1_999_999 × 3 ≥ 2 × 2_999_999: the 2/3 ratio holds.
-        _vote(p, 1_000_000, ABSTAIN);
+        _vote(p, 1000, FOR);
+        _vote(p, 999, FOR);
+        // 1999 × 3 ≥ 2 × 2998: the 2/3 ratio holds.
+        _vote(p, 999, ABSTAIN);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Defeated);
     }
@@ -422,8 +421,8 @@ contract DecdnGovernorSensitiveTest is Test {
         Proposal memory p = _proposeOrdinary();
         assertEq(gov.quorum(gov.proposalSnapshot(p.id)), ORDINARY_QUORUM);
         _activate(p);
-        _vote(p, 100_000, FOR);
-        _vote(p, 300_000, ABSTAIN);
+        _vote(p, 100, FOR);
+        _vote(p, 300, ABSTAIN);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Succeeded);
     }
@@ -431,8 +430,8 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_quorum_ordinaryJustBelowFails() public {
         Proposal memory p = _proposeOrdinary();
         _activate(p);
-        _vote(p, 100_000, FOR);
-        _vote(p, 299_999, ABSTAIN);
+        _vote(p, 100, FOR);
+        _vote(p, 299, ABSTAIN);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Defeated);
     }
@@ -442,7 +441,7 @@ contract DecdnGovernorSensitiveTest is Test {
     function test_quorum_ordinaryQuorumDoesNotCarrySensitive() public {
         Proposal memory p = _proposeSensitive();
         _activate(p);
-        _vote(p, ORDINARY_QUORUM, FOR);
+        _vote(p, ORDINARY_QUORUM / BITS_PER_MBIT, FOR);
         _close(p);
         _assertState(p, IGovernor.ProposalState.Defeated);
         assertLt(ORDINARY_QUORUM, SENSITIVE_QUORUM);
@@ -458,8 +457,8 @@ contract DecdnGovernorSensitiveTest is Test {
         _activate(s);
         for (uint256 i = 0; i < 2; i++) {
             Proposal memory p = i == 0 ? s : o;
-            _vote(p, 1_000_000, FOR);
-            _vote(p, 1_000_000, FOR);
+            _vote(p, 1000, FOR);
+            _vote(p, 1000, FOR);
         }
         _close(s);
 
@@ -500,7 +499,7 @@ contract DecdnGovernorSensitiveTest is Test {
         address[] memory exec = new address[](1);
         exec[0] = address(0);
         timelock = new TimelockController(10 days, empty, exec, address(this));
-        gov = new DecdnGovernor(IFeeRouter(address(feeRouter)), IOperatorRegistry(address(registry)), timelock);
+        gov = new DecdnGovernor(IOperatorRegistry(address(registry)), timelock);
         timelock.grantRole(timelock.PROPOSER_ROLE(), address(gov));
         target = new SensitiveTarget(address(timelock));
         // The Governor's parameters are checkpointed from its deploy second.

@@ -58,11 +58,11 @@ pub struct LaneKey {
 /// [`Self::hydrate`] rather than a struct literal (#751).
 ///
 /// The remaining fields stay `pub` deliberately: `pool_id`/`signer`/`provider`
-/// are immutable identity set once; `cap`, `expiry`, and `registered_until`
-/// are set from the registered capability by trusted node-side writers. They
-/// are not replay-critical (they don't gate the amount/bytes monotonicity the
-/// #527 guard protects), so they don't need the private treatment the
-/// `last_*` fields do.
+/// are immutable identity set once; `cap` and `expiry` come from the capability
+/// the lane holds, `registered_cap` and `registered_until` from the chain, and
+/// trusted node-side writers set all four. They are not replay-critical (they
+/// don't gate the amount/bytes monotonicity the #527 guard protects), so they
+/// don't need the private treatment the `last_*` fields do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneState {
     /// The pool these vouchers draw from (on-chain `PaymentPool` deposit id).
@@ -85,19 +85,26 @@ pub struct LaneState {
     pub expiry: u64,
     /// The observed on-chain capability expiry for this lane's signer
     /// (`authorized[pool_id][signer].expiry`), in Unix seconds; `0` means
-    /// "unknown / not yet registered". The seller redeemer reads it to skip a
-    /// `CapabilityReg` when the registration is already known and still live.
+    /// "unknown / not yet registered". With [`Self::registered_cap`] it tells
+    /// the seller redeemer whether the chain already holds the lane's terms
+    /// ([`Self::terms_registered`]).
     /// Not replay-critical (it gates no amount/bytes monotonicity), so it is
     /// `pub` like `cap`/`expiry` rather than a private `last_*` field.
     pub registered_until: u64,
+    /// The observed on-chain spending cap for this lane's signer
+    /// (`authorized[pool_id][signer].cap`); `0` means "unknown". In memory
+    /// only: a restarted node attaches one `CapabilityReg` again, which the
+    /// chain takes as a no-op, and reads the cap back.
+    pub registered_cap: u64,
     /// The owner's EIP-712 signature over the presented `Capability` (`r‖s‖v`,
     /// exactly 65 bytes), which the seller redeemer submits as the `ownerSig` of
-    /// a `PaymentPool.redeemMany` `CapabilityReg` to register the signer on its
-    /// first on-chain redemption (ADR 003 §Capability delegation). `None` until
-    /// the seller intake path verifies a grant against the pool owner and sets
-    /// it. Kept ON the lane record — not a side table — so it is written in the
-    /// same durable transaction as the voucher frontier it backs and can never
-    /// be durable-out-of-step with it. Set by trusted node-side writers (the
+    /// a `PaymentPool.redeemMany` `CapabilityReg` to register the signer or raise
+    /// its terms (ADR 003 §Capability delegation). `None` until the seller intake
+    /// path verifies a grant against the pool owner and sets it. A raised
+    /// capability replaces it ([`Self::adopt_capability`]). Kept ON the lane
+    /// record — not a side table — so it is written in the same durable
+    /// transaction as the voucher frontier it backs and can never be
+    /// durable-out-of-step with it. Set by trusted node-side writers (the
     /// intake path and the on-disk decoder) like `cap`/`expiry`/`registered_until`,
     /// not replay-critical, so it is `pub` rather than a private `last_*` field.
     pub owner_sig: Option<[u8; 65]>,
@@ -266,7 +273,7 @@ impl LaneState {
     /// not add callers without round-trip coverage that pins a signer distinct
     /// from the provider.
     ///
-    /// Hydration seeds `registered_until` to `0` (unknown), `owner_sig` to
+    /// Hydration seeds `registered_until` and `registered_cap` to `0` (unknown), `owner_sig` to
     /// `None`, and `paid_cumulative` to `U256::ZERO` regardless of caller-supplied
     /// `expiry`; the trusted on-disk decoder (`StoredLaneState::into_state`)
     /// assigns the persisted values on the returned `Self` after construction, the
@@ -292,6 +299,7 @@ impl LaneState {
             cap,
             expiry,
             registered_until: 0,
+            registered_cap: 0,
             owner_sig: None,
             paid_cumulative: U256::ZERO,
             last_amount,
@@ -309,6 +317,39 @@ impl LaneState {
             signer: self.signer,
             provider: self.provider,
         }
+    }
+
+    /// Whether the chain already holds this lane's terms: its registered cap
+    /// and expiry are at least the lane's. A `CapabilityReg` for them is then
+    /// the no-op the contract skips. Terms the lane adopts later are not
+    /// registered until the chain is read back at or above them.
+    #[must_use]
+    pub fn terms_registered(&self) -> bool {
+        self.cap <= U256::from(self.registered_cap) && self.expiry <= self.registered_until
+    }
+
+    /// Whether the lane can hold a capability of `cap` and `expiry` in place of
+    /// the one it holds: neither field is lower. The lane holds one owner
+    /// signature, so it takes a capability whole. One that raises a field and
+    /// lowers the other would give up terms the lane's vouchers may rest on.
+    #[must_use]
+    pub fn accepts_terms(&self, cap: U256, expiry: u64) -> bool {
+        cap >= self.cap && expiry >= self.expiry
+    }
+
+    /// Take the capability `grant` holds, its cap, expiry and owner signature
+    /// together, when [`Self::accepts_terms`] allows it. Returns whether
+    /// anything changed. The voucher frontier never moves (#527).
+    ///
+    /// The caller has verified `grant`'s owner signature.
+    pub fn adopt_capability(&mut self, grant: &Self) -> bool {
+        let held = (self.cap, self.expiry, self.owner_sig);
+        let offered = (grant.cap, grant.expiry, grant.owner_sig);
+        if !self.accepts_terms(grant.cap, grant.expiry) || held == offered {
+            return false;
+        }
+        (self.cap, self.expiry, self.owner_sig) = offered;
+        true
     }
 
     /// Cumulative amount of the most-recently-accepted voucher (`U256::ZERO`

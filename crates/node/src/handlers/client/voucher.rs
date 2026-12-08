@@ -643,10 +643,7 @@ impl ClientHandler {
     /// against the lane watermark, and rejects an underpayment as
     /// [`VoucherRejectReason::Underpaid`] carrying the lane's last-accepted
     /// watermark, so a payer whose local watermark diverged can rebase to it.
-    /// Delivery stops either way. There is no cumulative rate-floor check: the
-    /// delivery floor prices only the vote-weight credit the governance chain's
-    /// `FeeRouter` grants on a sweep, so a sub-floor cumulative never stops the
-    /// stream here.
+    /// Delivery stops either way. There is no cumulative rate-floor check.
     fn verify_voucher(
         state: &LaneState,
         cumulative_bytes: U256,
@@ -705,12 +702,8 @@ impl ClientHandler {
                     }
                 }
 
-                // No cumulative-rate floor check here. The delivery floor is a
-                // governance-chain `FeeRouter` parameter that prices only the
-                // vote-weight credit a sweep earns; the pool settles a sub-floor
-                // voucher in full (ADR 003 § Rate-floor enforcement). The node
-                // never gates a voucher on the floor — it is not a wire check. The advertised-rate check above still
-                // protects this node's per-delta revenue at its own quote.
+                // No cumulative-rate floor check here. The advertised-rate check
+                // above protects this node's per-delta revenue at its own quote.
                 // The byte watermark this voucher settles is the CHAIN-EXTENDED
                 // one: a rollover voucher's own `bytes_delivered` already folds
                 // the retired chain in, but a voucher that merely re-asserts the

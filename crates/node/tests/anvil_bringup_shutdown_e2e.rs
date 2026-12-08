@@ -256,11 +256,17 @@ async fn run_deploy_script(
             .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
+            .env("FOUNDATION", DEPLOYER_ADDR)
             // DeployProtocol requires a genesis VETTER_ROLE holder (a deploy with
             // none is a governance deadlock); the deployer plays it here.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
             // The burn share: 1 TOKEN per Mbps per epoch at the 1B supply.
             .env("LAUNCH_K", "1000000000")
+            // The address `FeeRouter` pays; the deploy requires one.
+            .env(
+                "FEE_RECIPIENT",
+                "0x000000000000000000000000000000000000fee0",
+            )
             // ADR 019 § Terms Acceptance — DeployProtocol requires a non-zero
             // genesis terms hash (OperatorRegistry rejects the zero sentinel).
             .env(
@@ -446,6 +452,7 @@ fn build_config(
         },
         security: ResolvedSecurity {
             max_concurrent_handlers: 256,
+            ..Default::default()
         },
         load_shed: decdn_common::config::ResolvedLoadShed::default(),
         content: decdn_common::config::ResolvedContent::default(),

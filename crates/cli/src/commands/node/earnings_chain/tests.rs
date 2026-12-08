@@ -152,8 +152,6 @@ fn aggregate_splits_per_pool_and_sums_the_totals() {
     b_last.landed_at_unix = 2_000;
     let share = ProtocolShare {
         pending_micro_usdc: 44,
-        pending_bytes: 1_800,
-        min_sweep_micro_usdc: 1_000_000,
     };
     let scans = vec![
         PoolScan {

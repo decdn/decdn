@@ -9,10 +9,7 @@
 //! operator's last checkpoint the entry is overwritten in place. In any later
 //! second the call pushes a fresh slot, which costs about 22k gas more. So an
 //! estimate taken in that second prices the overwrite, and the transaction
-//! runs out of gas if it mines in the next second (#2730). A redeem has the
-//! same shape at an epoch roll: `FeeRouter` adds the delivered bytes to
-//! counters keyed by `block.timestamp / epochLength`, so a redeem mined in a
-//! later epoch than its estimate writes two fresh slots.
+//! runs out of gas if it mines in the next second (#2730).
 //!
 //! alloy's `GasFiller` sends at the raw estimate. [`GasHeadroomFiller`] wraps
 //! it and adds [`GAS_HEADROOM`] to the limit it estimated. A gas limit the
@@ -38,8 +35,7 @@ use alloy::transports::TransportResult;
 /// It covers two fresh storage slots that the estimate's path did not write,
 /// at 22,100 each for a cold zero-to-nonzero `SSTORE`, plus the 1/64 of the
 /// remaining gas a call frame withholds from the call it makes. A checkpoint
-/// push writes one fresh slot, and a `FeeRouter` settle in a new epoch writes
-/// two.
+/// push writes one fresh slot.
 pub const GAS_HEADROOM: u64 = 50_000;
 
 /// alloy's `GasFiller` with [`GAS_HEADROOM`] added to every gas limit it

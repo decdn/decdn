@@ -861,7 +861,8 @@ impl LaneKeys<'_> {
 /// carries these like any open, and the node defers funding admission to the
 /// first voucher, so the pool need not be open yet. The context pays no
 /// provider: a lane that adopts an open's stream pays it under its own
-/// context, which names the same pool and key ([`crate::OpenedStream::paid_by`]).
+/// context, which names the same pool, key and capability
+/// ([`crate::OpenedStream::paid_by`]).
 ///
 /// The pool is, in turn:
 ///

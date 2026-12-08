@@ -198,11 +198,10 @@ fn namespace_created_with_id_emits_the_id() {
     assert_eq!(v["namespace_id"], serde_json::json!(9));
 }
 
-/// A `namespace create` failure must only warn about the burnt quota when a
-/// namespace was actually minted. Claiming it on the path where the send was
-/// rejected — the modal failure, since `NamespaceCapReached` surfaces from
-/// the pre-flight gas estimate — sends the publisher hunting for a namespace
-/// that does not exist, and contradicts the `status=failed` receipt printed
+/// A `namespace create` failure must only warn about a minted namespace when
+/// one was actually minted. Claiming it on the path where the send was
+/// rejected sends the publisher hunting for a namespace that does not exist,
+/// and contradicts the `status=failed` receipt printed
 /// one line above.
 #[test]
 fn namespace_failure_context_only_claims_a_namespace_when_one_exists() {
@@ -210,10 +209,7 @@ fn namespace_failure_context_only_claims_a_namespace_when_one_exists() {
     let in_flight =
         namespace_failure_context(NamespaceStatus::InFlight(B256::repeat_byte(0x55))).unwrap();
     assert!(in_flight.contains("was broadcast"), "{in_flight}");
-    assert!(
-        in_flight.contains("maxNamespacesPerPublisher"),
-        "{in_flight}"
-    );
+    assert!(in_flight.contains("minted a namespace"), "{in_flight}");
 
     // Confirmed, but the id could not be decoded: the namespace IS owned.
     let landed = namespace_failure_context(NamespaceStatus::Created {
@@ -238,7 +234,7 @@ fn namespace_failure_context_only_claims_a_namespace_when_one_exists() {
     let maybe = namespace_failure_context(NamespaceStatus::MaybeBroadcast).unwrap();
     assert!(maybe.contains("may be in a mempool"), "{maybe}");
     assert!(maybe.contains("this signer's pending"), "{maybe}");
-    assert!(maybe.contains("maxNamespacesPerPublisher"), "{maybe}");
+    assert!(maybe.contains("minted a namespace"), "{maybe}");
 
     // Nothing reached the chain — nothing minted, and no hash to cite.
     assert!(

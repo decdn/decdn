@@ -17,10 +17,7 @@
 //! Like `decdn node deregister`, the contract's guardrails are read and checked
 //! before the send so they surface as named errors rather than a bare
 //! `execution reverted`: `NodeNotActive` (the operator must be registered), the
-//! `maxMultiaddrSize` byte ceiling (`MultiaddrsTooLarge`), and the
-//! `multiaddrUpdateCooldown` between updates (`MultiaddrCooldownActive`). The
-//! cooldown is compared against the head block timestamp — the same clock the
-//! contract uses — so the pre-check and the on-chain check agree.
+//! `maxMultiaddrSize` byte ceiling (`MultiaddrsTooLarge`).
 
 use std::io;
 use std::path::Path;
@@ -74,7 +71,7 @@ pub async fn run(
 
     // Pre-flight rather than a bare revert: name which guardrail would trip and
     // report its exact chain-read bound. The check order mirrors the contract's
-    // (active → size → cooldown) so the first failing gate is the one reported.
+    // (active → size) so the first failing gate is the one reported.
     ensure_submittable(&plan)?;
 
     // Caller-owned slot (#1355): from the send onward the transaction is
@@ -84,10 +81,7 @@ pub async fn run(
     let result = chain_ctx::send(
         registry.updateMultiaddrs(Bytes::from(packed)),
         "updateMultiaddrs",
-        Some(
-            "the node must be active and within the maxMultiaddrSize ceiling, and the \
-             multiaddr-update cooldown must have elapsed",
-        ),
+        Some("the node must be active and within the maxMultiaddrSize ceiling"),
         &mut tx,
     )
     .await;
@@ -118,23 +112,11 @@ pub(crate) struct Plan {
     pub(crate) multiaddr_count: usize,
     /// Packed byte length of the `multiaddrs` field the transaction carries.
     pub(crate) packed_size: usize,
-    /// Governable `maxMultiaddrSize` ceiling (bytes) the packed size must not
-    /// exceed.
+    /// `maxMultiaddrSize` ceiling (bytes) the packed size must not exceed.
     pub(crate) max_multiaddr_size: U256,
-    /// `lastMultiaddrUpdate` timestamp (unix seconds); `0` when never updated.
-    pub(crate) last_update: u64,
-    /// Governable `multiaddrUpdateCooldown` (seconds) between updates.
-    pub(crate) cooldown_secs: u64,
-    /// Earliest timestamp a new update is accepted: `last_update +
-    /// cooldown_secs`.
-    pub(crate) ready_at: u64,
-    /// Head block timestamp — the clock the contract compares `ready_at`
-    /// against, read here so the pre-check and the on-chain check agree.
-    pub(crate) head_timestamp: u64,
 }
 
-/// Read the operator's registry state and the two governable guardrails, plus
-/// the head block timestamp the cooldown is measured against.
+/// Read the operator's registry state and the `maxMultiaddrSize` guardrail.
 async fn build_plan<P: Provider + Clone>(
     registry: &OperatorRegistry::OperatorRegistryInstance<P>,
     operator: Address,
@@ -155,18 +137,6 @@ async fn build_plan<P: Provider + Clone>(
         .call()
         .await
         .with_context(|| ctx("maxMultiaddrSize"))?;
-    let cooldown = registry
-        .multiaddrUpdateCooldown()
-        .call()
-        .await
-        .with_context(|| ctx("multiaddrUpdateCooldown"))?;
-    let head_timestamp = chain_ctx::head_timestamp(registry.provider()).await?;
-
-    // Saturating rather than `try_into`: the cooldown is a governance parameter
-    // bounded far below `u64::MAX`, so a value past `u64` is unreachable — and
-    // failing the whole command on an unreachable read would be worse than clamping.
-    let cooldown_secs: u64 = cooldown.saturating_to();
-    let ready_at = info.lastMultiaddrUpdate.saturating_add(cooldown_secs);
     let packed_size = packed.len();
 
     Ok(Plan {
@@ -177,10 +147,6 @@ async fn build_plan<P: Provider + Clone>(
         multiaddr_count,
         packed_size,
         max_multiaddr_size,
-        last_update: info.lastMultiaddrUpdate,
-        cooldown_secs,
-        ready_at,
-        head_timestamp,
     })
 }
 
@@ -204,8 +170,7 @@ pub(crate) fn reject_blank_multiaddrs(multiaddrs: &[String]) -> anyhow::Result<(
 
 /// Refuse a run the contract would revert, naming the guardrail and its exact
 /// bound. Split from `run` so every branch is testable without a chain. The
-/// order matches the contract: `NodeNotActive`, then `MultiaddrsTooLarge`, then
-/// `MultiaddrCooldownActive`.
+/// order matches the contract: `NodeNotActive`, then `MultiaddrsTooLarge`.
 pub(crate) fn ensure_submittable(plan: &Plan) -> anyhow::Result<()> {
     anyhow::ensure!(
         plan.active,
@@ -217,20 +182,7 @@ pub(crate) fn ensure_submittable(plan: &Plan) -> anyhow::Result<()> {
         plan.packed_size,
         plan.max_multiaddr_size,
         "updateMultiaddrs",
-    )?;
-    if plan.head_timestamp < plan.ready_at {
-        let wait = plan.ready_at.saturating_sub(plan.head_timestamp);
-        anyhow::bail!(
-            "the multiaddr-update cooldown is active — `updateMultiaddrs` would revert \
-             MultiaddrCooldownActive. Last update was at {} (unix); the next is accepted at \
-             {} (unix), ~{} s from the current head at {}.",
-            plan.last_update,
-            plan.ready_at,
-            wait,
-            plan.head_timestamp,
-        );
-    }
-    Ok(())
+    )
 }
 
 /// Refuse a packed multiaddr set the contract would revert `MultiaddrsTooLarge`
@@ -277,10 +229,6 @@ pub(crate) fn write_plan(
             "multiaddrs": p.multiaddr_count,
             "packed_bytes": p.packed_size,
             "max_multiaddr_size": p.max_multiaddr_size.to_string(),
-            "last_update": p.last_update,
-            "cooldown_secs": p.cooldown_secs,
-            "ready_at": p.ready_at,
-            "head_timestamp": p.head_timestamp,
             "update_tx": tx_hex,
         });
         return writeln!(w, "{value}");
@@ -292,10 +240,6 @@ pub(crate) fn write_plan(
     writeln!(w, "multiaddrs={}", p.multiaddr_count)?;
     writeln!(w, "packed_bytes={}", p.packed_size)?;
     writeln!(w, "max_multiaddr_size={}", p.max_multiaddr_size)?;
-    writeln!(w, "last_update={}", p.last_update)?;
-    writeln!(w, "cooldown_secs={}", p.cooldown_secs)?;
-    writeln!(w, "ready_at={}", p.ready_at)?;
-    writeln!(w, "head_timestamp={}", p.head_timestamp)?;
     match tx_hex {
         Some(h) => writeln!(w, "update_tx={h}")?,
         None => writeln!(w, "update_tx=skipped")?,

@@ -15,7 +15,7 @@
 //! client on the upstream leg):
 //!
 //! - immutables: `usdc()`, `operatorBps()` (the redeemer's same-transaction
-//!   share), `minSweep()`, `minDeposit()`, `disputeWindow()`, `pauser()`, and
+//!   share), `minDeposit()`, `disputeWindow()`, `pauser()`, and
 //!   the CCTP sweep route `tokenMessenger()`, `sweepRecipient()` and
 //!   `sweepDomain()`;
 //! - reads: `getPool(poolId)` (owner, status, deposit, dispute deadline,
@@ -31,7 +31,7 @@
 //!   `ownerPoolNonce(owner)` (next
 //!   nonce used to derive a pool id), `getPools(owner, offset, limit)` (page
 //!   of an owner's pool ids), `pending(operator)` (the operator's unswept
-//!   protocol share and the served bytes that ride with it), and the issuer
+//!   protocol share), and the issuer
 //!   reads `issuerValidUntil(poolId, issuer)`, `isIssuer(poolId, issuer)` and
 //!   their batch companion `getIssuers(poolIds, issuers)`;
 //! - owner writes: `openPool` (escrow a deposit and derive a fresh
@@ -46,8 +46,8 @@
 //!   node's redeem sweep collapses a tick's redemptions into one tx), and
 //!   `sweep(operators)` (anyone may send the pending
 //!   protocol shares of up to `MAX_SWEEP_BATCH()` operators over CCTP to the
-//!   governance chain's `CctpSweepReceiver` in one transfer once the batch
-//!   total reaches `minSweep`);
+//!   governance chain's `CctpSweepReceiver` in one transfer when the batch
+//!   total is non-zero);
 //! - events: `PoolOpened` (the buyer decodes its pool id from the open
 //!   receipt), `PoolToppedUp`, `PoolRedeemed` (one per pool group of a
 //!   `redeemMany`; the seller decodes its paid watermarks from its own
@@ -106,8 +106,8 @@ mod sol_types {
                 uint64 totalRedeemed;
             }
 
-            /// Per-`(pool, signer)` authorization, set once on first
-            /// redemption for that signer from the owner-signed capability.
+            /// Per-`(pool, signer)` authorization, raised field by field by
+            /// each capability that lands for the signer.
             /// Field order is part of the `getAuthorization` ABI tuple.
             struct Authorization {
                 uint64 cap;
@@ -199,10 +199,6 @@ mod sol_types {
             /// same transaction, in basis points of `10_000`.
             function operatorBps() external view returns (uint256);
 
-            /// Immutable smallest pending protocol share `sweep` sends, in
-            /// USDC base units.
-            function minSweep() external view returns (uint64);
-
             /// Immutable minimum credited `openPool` deposit, in USDC base
             /// units. `0` leaves the floor dormant.
             function minDeposit() external view returns (uint64);
@@ -224,9 +220,8 @@ mod sol_types {
             /// Immutable CCTP domain of the governance chain.
             function sweepDomain() external view returns (uint32);
 
-            /// The operator's unswept protocol share and the paid-proportional
-            /// served bytes that ride with it.
-            function pending(address operator) external view returns (uint256 servedBytes, uint256 usdcAmount);
+            /// The operator's unswept protocol share, in USDC base units.
+            function pending(address operator) external view returns (uint256);
 
             /// Full on-chain pool record.
             function getPool(bytes32 poolId) external view returns (Pool memory);
@@ -348,7 +343,7 @@ mod sol_types {
             /// a single lane is a one-pool batch of one. Each voucher pays
             /// the increment over its lane watermark, bounded by the
             /// signer's remaining cap and the pool's remaining deposit; a
-            /// transient-empty voucher (already-registered signer, expired
+            /// transient-empty voucher (unregistered signer, expired
             /// capability, stale cumulative, or a drained lane/cap) is
             /// skipped rather than reverting. A claim that is caller error (a
             /// closed pool's group, a bad capability owner signature, a bad
@@ -367,7 +362,6 @@ mod sol_types {
             /// order is part of the ABI tuple; do not rearrange.
             struct SweepShare {
                 address operator;
-                uint256 servedBytes;
                 uint256 amount;
             }
 
@@ -378,8 +372,8 @@ mod sol_types {
             /// bytes of 1 to `MAX_SWEEP_BATCH` operators over CCTP to the
             /// governance chain's `CctpSweepReceiver` in one transfer. Skips
             /// an operator with nothing pending. Reverts `BadSweepBatch` on
-            /// an empty or over-long list, and `BelowMinSweep` when the batch
-            /// total is zero or under `minSweep`.
+            /// an empty or over-long list, and `NothingToSweep` when the batch
+            /// total is zero. The pool sets no floor on a non-zero total.
             function sweep(address[] calldata operators) external;
 
             // -----------------------------------------------------------------
@@ -458,16 +452,16 @@ mod sol_types {
             /// to `owner` and the pool is now `Closed`.
             event PoolReclaimed(bytes32 indexed poolId, address indexed owner, uint256 ownerRefund);
 
-            /// `sweep` sent `amount` and `servedBytes` for `operator` to the
-            /// governance chain. One per swept operator in the batch.
-            event Swept(address indexed operator, uint256 servedBytes, uint256 amount);
+            /// `sweep` sent `amount` for `operator` to the governance chain.
+            /// One per swept operator in the batch.
+            event Swept(address indexed operator, uint256 amount);
 
             /// `sweep` burned the batch total `amount` over CCTP. `maxFee` is
             /// the bridge fee the sweep allowed. One per batch.
             event SweepSent(uint256 amount, uint256 maxFee);
 
-            /// A sweep batch total is zero or under `minSweep`.
-            error BelowMinSweep(uint256 total, uint256 minSweep);
+            /// A sweep batch total is zero.
+            error NothingToSweep();
 
             /// A sweep batch is empty or longer than `MAX_SWEEP_BATCH`.
             error BadSweepBatch(uint256 length);
@@ -475,31 +469,15 @@ mod sol_types {
     }
 
     alloy::sol! {
+        /// The governance-chain fee router. Mirrors
+        /// `contracts/src/FeeRouter.sol`.
         #[sol(rpc)]
         contract FeeRouter {
-            /// Governance-chain entry for one swept protocol share: pulls
-            /// `amount` USDC from the caller, pays the rebate to an active
-            /// `operator`, sends the rest to the treasury, and credits
-            /// `servedBytes` toward the operator's vote weight.
-            /// Mirrors `contracts/src/FeeRouter.sol`.
-            function deposit(address operator, uint256 servedBytes, uint256 amount) external;
+            /// Pulls `amount` USDC from the caller to the fee recipient.
+            function deposit(uint256 amount) external;
 
-            /// Share of each deposit rebated to an active operator, in bps.
-            function rebateBps() external view returns (uint256);
-
-            /// USDC per MiB that prices a deposit's vote-weight byte credit.
-            function deliveryFloor() external view returns (uint256);
-
-            /// One deposit landed. `credit` is the bytes added to the
-            /// operator's epoch counter; `epoch` is the arrival epoch.
-            event Deposited(
-                address indexed depositor,
-                address indexed operator,
-                uint256 amount,
-                uint256 servedBytes,
-                uint256 credit,
-                uint64 indexed epoch
-            );
+            /// One deposit landed.
+            event Deposited(address indexed depositor, uint256 amount);
         }
     }
 
@@ -508,7 +486,8 @@ mod sol_types {
         contract CctpSweepReceiver {
             /// Receive one attested CCTP sweep batch and deposit the minted
             /// USDC into `FeeRouter`, pro rata, for each operator in the hook
-            /// data. Permissionless. Mirrors `contracts/src/CctpSweepReceiver.sol`.
+            /// data. Permissionless.
+            /// Mirrors `contracts/src/CctpSweepReceiver.sol`.
             function receiveSweep(bytes calldata message, bytes calldata attestation) external;
 
             /// The `FeeRouter` every sweep is deposited into.
@@ -710,6 +689,26 @@ impl SignerAuthorization {
                 expiry: auth.expiry,
                 spent: auth.spent,
             }
+        }
+    }
+
+    /// The terms the chain holds once a capability of `cap` and `expiry` lands:
+    /// registration keeps the larger value of each field, and `spent` stays. An
+    /// unregistered signer stays unregistered, for it admits on its capability
+    /// already.
+    #[must_use]
+    pub fn raised_by(self, cap: u64, expiry: u64) -> Self {
+        match self {
+            Self::Unregistered => Self::Unregistered,
+            Self::Registered {
+                cap: held_cap,
+                expiry: held_expiry,
+                spent,
+            } => Self::Registered {
+                cap: held_cap.max(cap),
+                expiry: held_expiry.max(expiry),
+                spent,
+            },
         }
     }
 

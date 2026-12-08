@@ -594,7 +594,7 @@ pub struct PersistentPoolStateStore {
     /// The per-lane working set, hydrated from disk when the view opens.
     lanes: DashMap<LaneKey, LaneSlot>,
     /// Lock-free work-list of lanes changed since the last flush.
-    /// `record`/`forget`/`set_registered_until` push their key; `flush` drains
+    /// `record`/`forget`/`set_registered` push their key; `flush` drains
     /// it and re-reads each slot from `lanes` (the source of truth), so a
     /// duplicate or a since-superseded key is harmless. Draining the queue —
     /// rather than clearing a shared dirty set in place — is what bounds the
@@ -1089,11 +1089,12 @@ impl PoolStateStore for PersistentPoolStateStore {
             Entry::Occupied(mut occ) => {
                 if let LaneSlot::Live(existing) = occ.get() {
                     next.registered_until = next.registered_until.max(existing.registered_until);
+                    next.registered_cap = next.registered_cap.max(existing.registered_cap);
                     // Never let a record that omits the owner-signed material drop
-                    // a grant the lane already holds: like `registered_until`,
-                    // `owner_sig` is trusted-writer state set once and kept, and
-                    // losing it would strand the redeemer for a lane whose frontier
-                    // still advances (#1906).
+                    // a grant the lane already holds: `owner_sig` is trusted-writer
+                    // state that a record may replace but never clear, and losing
+                    // it would strand the redeemer for a lane whose frontier still
+                    // advances (#1906).
                     if next.owner_sig.is_none() {
                         next.owner_sig = existing.owner_sig;
                     }
@@ -1114,20 +1115,22 @@ impl PoolStateStore for PersistentPoolStateStore {
         Ok(())
     }
 
-    /// Raise this lane's observed on-chain registration expiry, monotonically —
-    /// touches ONLY `registered_until`, never the replay-critical `last_*`
-    /// tuple, so it cannot race a concurrent voucher `record` into a lost
-    /// update. A no-op for a lane with no live record. Buffered like `record`;
-    /// durability is the next `flush`'s job.
-    fn set_registered_until(&self, key: LaneKey, registered_until: u64) -> Result<(), StoreError> {
+    /// Raise this lane's observed on-chain registration, each field
+    /// monotonically — touches ONLY `registered_cap` and `registered_until`,
+    /// never the replay-critical `last_*` tuple, so it cannot race a concurrent
+    /// voucher `record` into a lost update. A no-op for a lane with no live
+    /// record. The expiry is buffered like `record`, and durability is the next
+    /// `flush`'s job; the cap stays in memory.
+    fn set_registered(&self, key: LaneKey, cap: u64, expiry: u64) -> Result<(), StoreError> {
         let Some(mut slot) = self.lanes.get_mut(&key) else {
             return Ok(());
         };
         let LaneSlot::Live(state) = slot.value_mut() else {
             return Ok(());
         };
-        if registered_until > state.registered_until {
-            state.registered_until = registered_until;
+        state.registered_cap = state.registered_cap.max(cap);
+        if expiry > state.registered_until {
+            state.registered_until = expiry;
             self.dirty.push(key);
         }
         Ok(())

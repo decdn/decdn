@@ -29,6 +29,7 @@ pub mod manifest;
 pub mod node;
 pub mod node_top;
 pub mod origin;
+pub mod poke;
 pub mod pool;
 pub(crate) mod pool_select;
 pub(crate) mod price;

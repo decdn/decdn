@@ -28,7 +28,7 @@ pub(super) struct SendGuards {
     /// The namespace the stream's request names, which the attestation check
     /// prefers ([`crate::attestations::Attestations::live`]).
     namespace: [u8; 32],
-    /// The cap the node holds on the lane, or `None` when no re-check applies.
+    /// The cap the lane held at admission, or `None` when no re-check applies.
     held_signer_cap: Option<U256>,
     /// When the pool and signer re-checks last ran.
     last_pool_check: Instant,

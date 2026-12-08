@@ -20,7 +20,7 @@ use bao_tree::io::DecodeError;
 use bytes::{Bytes, BytesMut};
 use decdn_bao_range::{CHUNK_GROUP_BYTES, align_range, bao_encoded_size};
 
-use crate::{HashMismatch, UpstreamPull};
+use crate::{HashMismatch, PoolContext, UpstreamPull};
 
 /// An [`iroh_io::AsyncStreamReader`] over a live [`UpstreamPull`], so the bao
 /// decoder can pull wire bytes on demand instead of being handed a complete
@@ -66,6 +66,11 @@ impl PullReader {
     /// its wire ([`UpstreamPull::narrow`]).
     pub(crate) fn narrow(&mut self, prefix_wire: u64) {
         self.pull.narrow(prefix_wire);
+    }
+
+    /// Whether the pull's open presented the capability `ctx` holds.
+    pub(crate) fn presented(&self, ctx: &PoolContext) -> bool {
+        self.pull.ctx.capability == ctx.capability
     }
 
     pub(crate) fn new(pull: UpstreamPull) -> Self {

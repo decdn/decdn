@@ -37,14 +37,15 @@ import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 ///
 ///         Joining, rejoining and declarations take effect from the next
 ///         epoch, so the current epoch is always paid at the values it began
-///         with. A lapse is sticky: the operator stays out until `fund` or
-///         `rejoin`. A pause never blocks `fund`, `rejoin`, `withdraw` or
+///         with. A lapse is sticky: the operator stays out until its own
+///         `fund` or `rejoin`. A pause never blocks `fund`, `rejoin`, `withdraw` or
 ///         `deregisterNode`.
 ///
 ///         Origins register with no deposit and never participate.
 contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, ReentrancyGuard, SunsettingPausable {
     using SafeERC20 for IERC20;
     using SafeCast for uint256;
+    using Checkpoints for Checkpoints.Trace208;
 
     // -----------------------------------------------------------------
     // Roles and constants
@@ -69,13 +70,17 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     uint256 internal constant BPS_DENOMINATOR = 10_000;
     uint256 internal constant WAD = 1e18;
 
-    uint256 internal constant MULTIADDR_COOLDOWN_CEILING = 1 days;
-    uint256 internal constant MAX_MULTIADDR_SIZE_FLOOR = 64;
-    uint256 internal constant MAX_MULTIADDR_SIZE_CEILING = 1024;
+    /// @notice The most bytes of packed multiaddrs a node registers. Fixed.
+    uint256 public constant MAX_MULTIADDR_SIZE = 1024;
+
     uint256 internal constant MAX_REGION_HINT_BYTES = 16;
 
     /// @dev Domain tag of the `migrate` acceptance message.
     bytes32 internal constant MIGRATE_TAG = keccak256("decdn.OperatorRegistry.migrate");
+
+    /// @notice Domain tag of the NodeId ownership message the Ed25519 key
+    ///         signs (`registerNode`, `bindNodeId`, `reclaimNodeId`).
+    bytes32 public constant NODE_ID_OWNERSHIP_TAG = keccak256("decdn.OperatorRegistry.nodeIdOwnership");
 
     /// @inheritdoc IOperatorRegistry
     function epochLength() external pure override returns (uint64) {
@@ -152,17 +157,23 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @dev Per-operator history of `d`, keyed by the epoch it takes effect.
     mapping(address operator => Checkpoints.Trace208) internal _effectiveMbpsHistory;
 
+    /// @dev Network sum of `d` over the operators whose stored account holds a
+    ///      run, keyed by the epoch it takes effect. Every write lands at the
+    ///      next epoch, so keys only grow and a read for a past epoch never
+    ///      changes. A lapse counts only once someone settles the operator
+    ///      (`poke`), so the sum is at least the sum of the participating
+    ///      operators' capacity.
+    Checkpoints.Trace208 internal _totalMbpsHistory;
+
     // -----------------------------------------------------------------
     // Storage: node registry (ADR 003 § Node Registry, ADR 019)
     // -----------------------------------------------------------------
 
     struct NodeInfo {
         bytes32 nodeId;
-        // `ethAddress` (20B) + `active` (1B) + `lastMultiaddrUpdate` (8B)
-        // pack into one slot.
+        // `ethAddress` (20B) + `active` (1B) pack into one slot.
         address ethAddress;
         bool active;
-        uint64 lastMultiaddrUpdate;
         bytes multiaddrs;
         string regionHint;
     }
@@ -175,11 +186,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     address[] internal _registeredAddrs;
     mapping(address operator => uint256 onePlusIndex) internal _registeredIndex;
 
-    uint256 public multiaddrUpdateCooldown;
-    uint256 public maxMultiaddrSize;
-
     /// @notice The operator-terms hash new registrants accept (ADR 019 §
-    ///         Governance-canonical terms version).
+    ///         Terms Acceptance). The `FOUNDATION_ROLE` holder sets it.
     bytes32 public currentTermsHash;
 
     // -----------------------------------------------------------------
@@ -206,8 +214,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         the next epoch.
     event KScaled(uint64 indexed epoch, uint256 oldK, uint256 newK);
     event MinDeclaredMbpsUpdated(uint256 oldValue, uint256 newValue);
-    event MultiaddrUpdateCooldownUpdated(uint256 oldValue, uint256 newValue);
-    event MaxMultiaddrSizeUpdated(uint256 oldValue, uint256 newValue);
 
     event NodeRegistered(
         bytes32 indexed nodeId,
@@ -249,7 +255,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     error TermsHashMismatch(bytes32 provided, bytes32 expected);
     error ZeroTermsHash();
     error MultiaddrsTooLarge(uint256 size, uint256 ceiling);
-    error MultiaddrCooldownActive(uint256 readyAt);
     error NodeNotActive();
     error NodeIdNotBound(bytes32 nodeId);
     error RegionHintTooLong(uint256 size, uint256 ceiling);
@@ -277,16 +282,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @param ed25519Verifier_         Verifier for the NodeId ownership proof.
     /// @param admin                    Initial `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE`.
     /// @param k_                       Launch burn share per Mbps per epoch, 18 decimals.
-    /// @param multiaddrUpdateCooldown_ Initial multiaddr-update cooldown.
-    /// @param maxMultiaddrSize_        Initial multiaddrs byte-length cap.
     /// @param currentTermsHash_        Genesis operator-terms hash (ADR 019 § Terms Acceptance).
     constructor(
         IERC20 token_,
         IEd25519Verifier ed25519Verifier_,
         address admin,
         uint256 k_,
-        uint256 multiaddrUpdateCooldown_,
-        uint256 maxMultiaddrSize_,
         bytes32 currentTermsHash_
     ) {
         if (address(token_) == address(0) || address(ed25519Verifier_) == address(0) || admin == address(0)) {
@@ -294,8 +295,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         }
         if (k_ == 0) revert KStepOutOfBounds(0, 0);
         if (currentTermsHash_ == bytes32(0)) revert ZeroTermsHash();
-        _enforceMultiaddrCooldownBounds(multiaddrUpdateCooldown_);
-        _enforceMaxMultiaddrSizeBounds(maxMultiaddrSize_);
 
         token = token_;
         ed25519Verifier = ed25519Verifier_;
@@ -305,15 +304,13 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         _kEpoch = _epoch();
         _kAtEpochStart = k_;
         minDeclaredMbps = MIN_DECLARED_MBPS_FLOOR;
-        multiaddrUpdateCooldown = multiaddrUpdateCooldown_;
-        maxMultiaddrSize = maxMultiaddrSize_;
         currentTermsHash = currentTermsHash_;
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(GOVERNANCE_ROLE, admin);
         // Deploy renounces DEFAULT_ADMIN_ROLE, freezing the role table (#2028).
-        // PAUSER_ROLE stays rotatable under GOVERNANCE_ROLE.
-        _setRoleAdmin(PAUSER_ROLE, GOVERNANCE_ROLE);
+        // PAUSER_ROLE is rotatable by FOUNDATION_ROLE.
+        _setRoleAdmin(PAUSER_ROLE, FOUNDATION_ROLE);
     }
 
     /// @dev Burn the charges the function settled, after it has written all
@@ -332,9 +329,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     // -----------------------------------------------------------------
 
     /// @notice Add `amount` TOKEN from the caller to `operator`'s deposit.
-    ///         Permissionless, so an operator tops up from any wallet. A
-    ///         registered operator with no run joins from the next epoch when
-    ///         the deposit covers one epoch at the current rate. Never paused.
+    ///         Permissionless, so an operator tops up from any wallet. When
+    ///         the caller is the operator, a registered operator with no run
+    ///         joins from the next epoch if the new deposit covers one epoch
+    ///         at the current rate. A fund from any other caller only adds to
+    ///         the deposit and never starts a run: a run burns the deposit,
+    ///         so only the operator starts one. Never paused.
     function fund(address operator, uint256 amount) external nonReentrant burnsCharges {
         if (operator == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
@@ -344,9 +344,35 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.deposit = (uint256(a.deposit) + amount).toUint128();
         // `since == 0` is the "no run" sentinel, never a compared amount.
         // slither-disable-next-line incorrect-equality
-        if (a.since == 0 && _nodes[operator].active) _tryJoin(operator, a);
+        if (a.since == 0 && msg.sender == operator && _nodes[operator].active) _tryJoin(operator, a);
         _accounts[operator] = a;
         emit Funded(operator, msg.sender, amount, a.deposit);
+    }
+
+    /// @notice Settle `operator`'s charges through the current epoch. A
+    ///         lapse the settlement finds ends the run and leaves the network
+    ///         capacity sum from the next epoch (`totalDeclaredMbpsAtEpoch`).
+    ///         Permissionless: the charge is due whoever settles it, and an
+    ///         operator with no run settles nothing. Never paused.
+    function poke(address operator) external nonReentrant burnsCharges {
+        // `since == 0` is the "no run" sentinel, never a compared amount.
+        // slither-disable-next-line incorrect-equality
+        if (_accounts[operator].since == 0) return;
+        _settle(operator);
+    }
+
+    /// @notice `poke` for each of `operators`, with one burn for the whole
+    ///         call. An operator with no run settles nothing. An empty array
+    ///         does nothing. Permissionless and never paused. The
+    ///         `FOUNDATION_ROLE` holder or anyone else pokes lapsed operators
+    ///         in a batch.
+    function poke(address[] calldata operators) external nonReentrant burnsCharges {
+        for (uint256 i = 0; i < operators.length; ++i) {
+            // `since == 0` is the "no run" sentinel, never a compared amount.
+            // slither-disable-next-line incorrect-equality
+            if (_accounts[operators[i]].since == 0) continue;
+            _settle(operators[i]);
+        }
     }
 
     /// @notice Settle the caller's charges, then send `amount` of its deposit
@@ -387,16 +413,21 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         `max(mbps, floor)` from the next epoch. During a run the
     ///         declaration also lowers the operator's floor to the live
     ///         `minDeclaredMbps` when that is lower. An address that migrated
-    ///         away cannot declare.
-    function declareMbps(uint256 mbps) external nonReentrant whenNotPaused burnsCharges {
+    ///         away cannot declare. A pause blocks only a raise: the burn runs
+    ///         during a pause, so an operator can always cut what it pays.
+    function declareMbps(uint256 mbps) external nonReentrant burnsCharges {
         if (mbps > MAX_DECLARED_MBPS) revert DeclaredMbpsTooHigh(mbps, MAX_DECLARED_MBPS);
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         Account memory a = _settle(msg.sender);
         uint256 old = a.mbps;
+        if (mbps > old) _requireNotPaused();
+        uint256 oldD = _effectiveMbps(a.mbps, a.floor);
         a.mbps = uint32(mbps);
         if (a.since != 0) {
             if (minDeclaredMbps < a.floor) a.floor = uint32(minDeclaredMbps);
-            _recordEffective(msg.sender, _epoch() + 1, _effectiveMbps(a.mbps, a.floor));
+            uint256 newD = _effectiveMbps(a.mbps, a.floor);
+            _recordEffective(msg.sender, _epoch() + 1, newD);
+            _moveTotal(oldD, newD);
         }
         _accounts[msg.sender] = a;
         emit MbpsDeclared(msg.sender, old, mbps);
@@ -437,8 +468,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (termsHash != currentTermsHash) revert TermsHashMismatch(termsHash, currentTermsHash);
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         if (nodeId == bytes32(0)) revert ZeroNodeId();
-        if (multiaddrs.length > maxMultiaddrSize) {
-            revert MultiaddrsTooLarge({ size: multiaddrs.length, ceiling: maxMultiaddrSize });
+        if (multiaddrs.length > MAX_MULTIADDR_SIZE) {
+            revert MultiaddrsTooLarge({ size: multiaddrs.length, ceiling: MAX_MULTIADDR_SIZE });
         }
         if (bytes(regionHint).length > MAX_REGION_HINT_BYTES) {
             revert RegionHintTooLong({ size: bytes(regionHint).length, ceiling: MAX_REGION_HINT_BYTES });
@@ -456,7 +487,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         info.nodeId = nodeId;
         info.ethAddress = msg.sender;
         info.active = true;
-        info.lastMultiaddrUpdate = uint64(block.timestamp);
         info.multiaddrs = multiaddrs;
         info.regionHint = regionHint;
         _addToRegisteredSet(msg.sender);
@@ -510,7 +540,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
 
     /// @notice Take a NodeId back from its current holder with the NodeId's
     ///         own Ed25519 proof. A holder registered under it leaves the
-    ///         registry and its run ends.
+    ///         registry and its run ends. An address that migrated away
+    ///         cannot reclaim.
     function reclaimNodeId(bytes32 nodeId, bytes calldata ed25519Signature)
         external
         nonReentrant
@@ -518,6 +549,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         burnsCharges
     {
         if (nodeId == bytes32(0)) revert ZeroNodeId();
+        if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         address currentHolder = nodeIdToAddress[nodeId];
         if (currentHolder == address(0)) revert NodeIdNotBound(nodeId);
 
@@ -535,7 +567,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         }
         delete nodeIdToAddress[nodeId];
         delete addressToNodeId[currentHolder];
-        registrationNonce[nodeId] += 1;
 
         emit NodeIdReclaimed(nodeId, currentHolder);
     }
@@ -545,8 +576,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         no NodeId and did not migrate before. A deposit `newAddress`
     ///         already holds joins the moved one, so funding the target cannot
     ///         block the move. The caller settles first. A run in progress
-    ///         carries over, but tenure restarts at the current epoch. The
-    ///         caller can never register again.
+    ///         carries over, but tenure restarts at the current epoch, and
+    ///         `newAddress` holds no capacity until the next one. The move
+    ///         increments the NodeId's registration nonce. The caller can never
+    ///         register again.
     /// @param acceptance `newAddress`'s signature (EOA or ERC-1271) over
     ///        `migrationDigest(msg.sender, newAddress)`. It accepts the move
     ///        and the current operator terms.
@@ -568,10 +601,12 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (a.since != 0) {
             // The current epoch is paid; tenure restarts with it.
             if (a.since <= epoch) {
-                // The current epoch keeps the capacity it was charged at; a
-                // declaration made earlier in it applies from the next epoch.
+                // The capacity paid for the current epoch stays in the network
+                // sum, and neither address counts it for weight, so one
+                // epoch's burn buys at most one epoch's weight however often
+                // the operator moves.
                 a.since = uint32(epoch);
-                _recordEffective(newAddress, epoch, DeclaredMbpsHistoryLib.atEpoch(_effectiveMbpsHistory, from, epoch));
+                _recordEffective(newAddress, epoch, 0);
                 _recordEffective(newAddress, epoch + 1, _effectiveMbps(a.mbps, a.floor));
             } else {
                 _recordEffective(newAddress, a.since, _effectiveMbps(a.mbps, a.floor));
@@ -589,7 +624,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         info.nodeId = nodeId;
         info.ethAddress = newAddress;
         info.active = true;
-        info.lastMultiaddrUpdate = oldInfo.lastMultiaddrUpdate;
         info.multiaddrs = oldInfo.multiaddrs;
         info.regionHint = oldInfo.regionHint;
         oldInfo.active = false;
@@ -598,6 +632,9 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         nodeIdToAddress[nodeId] = newAddress;
         addressToNodeId[newAddress] = nodeId;
         delete addressToNodeId[from];
+        // Every ownership signature made for the NodeId before the move dies
+        // with it, whatever address it names.
+        registrationNonce[nodeId] += 1;
         uint64 boundEpoch = nodeIdBoundEpoch[from];
         nodeIdBoundEpoch[newAddress] = boundEpoch;
         delete nodeIdBoundEpoch[from];
@@ -624,14 +661,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     function updateMultiaddrs(bytes calldata multiaddrs) external whenNotPaused {
         NodeInfo storage info = _nodes[msg.sender];
         if (!info.active) revert NodeNotActive();
-        if (multiaddrs.length > maxMultiaddrSize) {
-            revert MultiaddrsTooLarge({ size: multiaddrs.length, ceiling: maxMultiaddrSize });
+        if (multiaddrs.length > MAX_MULTIADDR_SIZE) {
+            revert MultiaddrsTooLarge({ size: multiaddrs.length, ceiling: MAX_MULTIADDR_SIZE });
         }
-        uint256 readyAt = info.lastMultiaddrUpdate + multiaddrUpdateCooldown;
-        // forge-lint: disable-next-line(block-timestamp)
-        if (block.timestamp < readyAt) revert MultiaddrCooldownActive(readyAt);
         info.multiaddrs = multiaddrs;
-        info.lastMultiaddrUpdate = uint64(block.timestamp);
         emit NodeMultiaddrUpdated(info.nodeId, multiaddrs);
     }
 
@@ -678,25 +711,18 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     }
 
     /// @notice Swap the operator-terms hash new registrants accept (ADR 019).
-    function setCurrentTermsHash(bytes32 newHash) external onlyRole(GOVERNANCE_ROLE) {
+    ///         `FOUNDATION_ROLE` only. It takes effect without the Timelock
+    ///         delay.
+    function setCurrentTermsHash(bytes32 newHash) external onlyRole(FOUNDATION_ROLE) {
         if (newHash == bytes32(0)) revert ZeroTermsHash();
         bytes32 oldHash = currentTermsHash;
         currentTermsHash = newHash;
         emit CurrentTermsHashUpdated(oldHash, newHash);
     }
 
-    function setMultiaddrUpdateCooldown(uint256 newCooldown) external onlyRole(GOVERNANCE_ROLE) {
-        _enforceMultiaddrCooldownBounds(newCooldown);
-        uint256 oldCooldown = multiaddrUpdateCooldown;
-        multiaddrUpdateCooldown = newCooldown;
-        emit MultiaddrUpdateCooldownUpdated(oldCooldown, newCooldown);
-    }
-
-    function setMaxMultiaddrSize(uint256 newSize) external onlyRole(GOVERNANCE_ROLE) {
-        _enforceMaxMultiaddrSizeBounds(newSize);
-        uint256 oldSize = maxMultiaddrSize;
-        maxMultiaddrSize = newSize;
-        emit MaxMultiaddrSizeUpdated(oldSize, newSize);
+    /// @notice The most bytes of packed multiaddrs a node registers.
+    function maxMultiaddrSize() external pure returns (uint256) {
+        return MAX_MULTIADDR_SIZE;
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {
@@ -751,6 +777,11 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @inheritdoc IOperatorRegistry
     function declaredMbpsAtEpoch(address operator, uint64 epoch) external view override returns (uint256) {
         return DeclaredMbpsHistoryLib.atEpoch(_effectiveMbpsHistory, operator, epoch);
+    }
+
+    /// @inheritdoc IOperatorRegistry
+    function totalDeclaredMbpsAtEpoch(uint64 epoch) external view override returns (uint256) {
+        return _totalMbpsHistory.upperLookupRecent(uint256(epoch).toUint48());
     }
 
     /// @notice The operator's deposit after the charges due through the
@@ -954,6 +985,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a = _accounts[operator];
         (uint256 charge, uint64 end, uint64 lapse) = _due(a, cur, _indexView());
         if (lapse != 0) {
+            _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
             a.since = 0;
             a.floor = 0;
             emit Lapsed(operator, lapse);
@@ -980,6 +1012,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         a.since = uint32(since);
         a.floor = uint32(floor);
         _recordEffective(operator, since, d);
+        _moveTotal(0, d);
         emit Joined(operator, since, floor);
         return true;
     }
@@ -988,11 +1021,20 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     function _leave(address operator) internal {
         Account memory a = _settle(operator);
         if (a.since != 0) {
+            _moveTotal(_effectiveMbps(a.mbps, a.floor), 0);
             a.since = 0;
             a.floor = 0;
             _accounts[operator] = a;
             emit Left(operator, _epoch());
         }
+    }
+
+    /// @dev Replace `from_` with `to_` in the network capacity sum from the
+    ///      next epoch.
+    function _moveTotal(uint256 from_, uint256 to_) internal {
+        uint256 next = _totalMbpsHistory.latest() + to_ - from_;
+        // slither-disable-next-line unused-return
+        _totalMbpsHistory.push(uint256(_epoch() + 1).toUint48(), next.toUint208());
     }
 
     function _recordEffective(address operator, uint64 fromEpoch, uint256 d) internal {
@@ -1011,10 +1053,19 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (currentBinding != bytes32(0) && currentBinding != nodeId) revert AddressAlreadyBound(currentBinding);
     }
 
-    function _verifyEd25519OwnershipSignature(bytes32 nodeId, bytes calldata sig) internal view returns (uint64 nonce) {
+    /// @dev Verify the NodeId key's signature over
+    ///      `keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this),
+    ///      nodeId, msg.sender, block.chainid, registrationNonce[nodeId]))`,
+    ///      then consume the nonce. A signature therefore names one registry,
+    ///      one wallet and one use: no other deployment, call or later call
+    ///      accepts it.
+    function _verifyEd25519OwnershipSignature(bytes32 nodeId, bytes calldata sig) internal returns (uint64 nonce) {
         nonce = registrationNonce[nodeId];
-        bytes32 messageHash = keccak256(abi.encodePacked(nodeId, msg.sender, block.chainid, nonce));
+        bytes32 messageHash = keccak256(
+            abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this), nodeId, msg.sender, block.chainid, nonce)
+        );
         if (!ed25519Verifier.verify(nodeId, messageHash, sig)) revert InvalidEd25519Signature();
+        registrationNonce[nodeId] = nonce + 1;
     }
 
     function _addToRegisteredSet(address operator) internal {
@@ -1035,15 +1086,5 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         }
         _registeredAddrs.pop();
         delete _registeredIndex[operator];
-    }
-
-    function _enforceMultiaddrCooldownBounds(uint256 value) internal pure {
-        if (value > MULTIADDR_COOLDOWN_CEILING) revert ParamOutOfBounds(value, 0, MULTIADDR_COOLDOWN_CEILING);
-    }
-
-    function _enforceMaxMultiaddrSizeBounds(uint256 value) internal pure {
-        if (value < MAX_MULTIADDR_SIZE_FLOOR || value > MAX_MULTIADDR_SIZE_CEILING) {
-            revert ParamOutOfBounds(value, MAX_MULTIADDR_SIZE_FLOOR, MAX_MULTIADDR_SIZE_CEILING);
-        }
     }
 }

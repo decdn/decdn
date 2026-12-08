@@ -3,7 +3,7 @@
 //! Each `redeemMany` pays the operator share at once and leaves the rest of
 //! the payout in the pool as the operator's pending protocol share, until a
 //! `decdn node sweep` sends it to the governance chain. The earnings call
-//! reads it per pool with `pending(operator)` and `minSweep()`.
+//! reads it per pool with `pending(operator)`.
 
 use alloy::primitives::Address;
 use alloy::providers::Provider;
@@ -17,13 +17,13 @@ use crate::chain_events::timed;
 /// [`crate::admin::AdminState`] stays non-generic over the provider type.
 #[async_trait::async_trait]
 pub trait ProtocolShareSource: Send + Sync {
-    /// `operator`'s pending protocol share in the pool, and the pool's
-    /// `minSweep`. `Err` when a read fails or times out.
+    /// `operator`'s pending protocol share in the pool. `Err` when the read
+    /// fails or times out.
     async fn share(&self, operator: Address) -> anyhow::Result<ProtocolShare>;
 }
 
 /// [`ProtocolShareSource`] over a `PaymentPool` binding: one bounded
-/// `pending` and one bounded `minSweep` read per call.
+/// `pending` read per call.
 pub struct ChainProtocolShare<P: Provider + Clone> {
     contract: PaymentPool::PaymentPoolInstance<P>,
 }
@@ -52,11 +52,8 @@ impl<P: Provider + Clone + 'static> ProtocolShareSource for ChainProtocolShare<P
             self.contract.pending(operator).call(),
         )
         .await?;
-        let min_sweep = timed(None, "admin minSweep", self.contract.minSweep().call()).await?;
         Ok(ProtocolShare {
-            pending_micro_usdc: u64::try_from(pending.usdcAmount).unwrap_or(u64::MAX),
-            pending_bytes: u64::try_from(pending.servedBytes).unwrap_or(u64::MAX),
-            min_sweep_micro_usdc: min_sweep,
+            pending_micro_usdc: u64::try_from(pending).unwrap_or(u64::MAX),
         })
     }
 }

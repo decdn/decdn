@@ -2,9 +2,8 @@
 //! § Open-time refusal classes).
 //!
 //! The funding gates read the pool, the signer's registration and the lane:
-//! pool status, signer authorization, the funder deny, capability intake, the
-//! lane, a closing pool, an expiring capability, and
-//! the pool deposit gate. Each runs once per stream, at one point: when the
+//! pool status, signer authorization, capability intake, the lane, a closing
+//! pool, an expiring capability, and the pool deposit gate. Each runs once per stream, at one point: when the
 //! payer's first proof is on the stream
 //! ([`ClientHandler::admit_on_first_proof`]).
 //!
@@ -168,9 +167,9 @@ impl ClientHandler {
     /// `lane_key` on the accepted pool `deployment` (ADR 003 § Pool solvency,
     /// § Capability delegation): the pool status, capability verification,
     /// the signer's authorization for a requester that holds a lane or a
-    /// verified grant, the funder deny, a closing pool, then the
-    /// grant's lane registration, the lane, and the expiry margin of the lane
-    /// or, with no lane, of the grant. A refused request registers no lane.
+    /// verified grant, a closing pool, then the grant's lane registration, the lane, and the expiry margin of the lane
+    /// or, with no lane, of the grant. A refused request registers no lane and
+    /// raises no lane's terms.
     /// Returns what they read, or the refusal.
     ///
     /// With no pool view wired for `deployment` (dev/test) the pool gates pass
@@ -205,26 +204,61 @@ impl ClientHandler {
         // runs only with a confirmed pool, so the owner is known. The grant
         // registers its lane only after the closing and expiry gates below, so
         // a refused request leaves no lane behind.
-        let grant = match (verified_client, ext.capability.as_ref(), pool_status) {
+        let mut grant = match (verified_client, ext.capability.as_ref(), pool_status) {
             (Some(signer), Some(capability), Some(status)) => {
                 self.verify_capability(deployment, pool_id, signer, status.owner, capability)
                     .await
             }
             _ => None,
         };
-        let holds_lane = lane_key.is_some_and(|key| self.lanes.contains_key(&key));
+        let held_lane =
+            lane_key.and_then(|key| self.lanes.get(&key).map(|e| Arc::clone(e.value())));
+        let proven = held_lane.is_some() || grant.is_some();
+
+        // This node lands the capability its lane holds, so a grant counts
+        // below only if the lane will hold it. A grant inside the expiry margin
+        // cannot pay for a voucher, so no lane takes it, and a lane this node
+        // already holds takes only a grant that lowers neither of its terms.
+        // The request still runs on that lane, under the lane's own terms.
+        let expiring_grant = grant
+            .as_ref()
+            .is_some_and(|grant| self.inside_expiry_margin(grant.expiry));
+        if let (Some(offered), Some(lane)) = (&grant, &held_lane) {
+            let lane = lane.lock().await;
+            let held = &lane.state;
+            if !held.accepts_terms(offered.cap, offered.expiry) {
+                tracing::debug!(
+                    %pool_id,
+                    signer = %offered.signer,
+                    held_cap = %held.cap,
+                    held_expiry = held.expiry,
+                    offered_cap = %offered.cap,
+                    offered_expiry = offered.expiry,
+                    "a capability lowers the cap or expiry its lane holds; the lane keeps its own"
+                );
+                grant = None;
+            }
+        }
+        if expiring_grant {
+            grant = None;
+        }
 
         // Refuse a registered signer whose registration expired or whose
-        // `cap - spent` cannot pay one chunk. Only a proven requester costs a
-        // signer read: one that holds a lane or presents a verified grant.
+        // `cap - spent` cannot pay one chunk. The grant this node lands with its
+        // next redemption raises the registration, so it counts here: the
+        // signer pays up to the larger of each term. Only a proven requester
+        // costs a signer read: one that holds a lane or presents a verified grant.
         // Any other request reads nothing here and refuses as an unknown lane
         // below. A read fault with no earlier registered read refuses as
         // unconfirmed, never as an exhausted cap.
         if let (Some(view), Some(signer)) = (pool_view, verified_client)
-            && (holds_lane || grant.is_some())
+            && proven
         {
             let floor_micro = decdn_incentive::min_payment(CHUNK_BYTES, rate_per_mb);
-            let auth = view.signer_authorization(pool_id, signer).await;
+            let mut auth = view.signer_authorization(pool_id, signer).await;
+            if let Some(grant) = &grant {
+                auth = auth.map(|auth| auth.raised_by(grant.cap.saturating_to(), grant.expiry));
+            }
             let now = self.coarse_clock.unix_seconds();
             if let Some(reason) = super::dispatch::signer_refusal(auth, floor_micro, now) {
                 return Err(reason);
@@ -238,21 +272,11 @@ impl ClientHandler {
         if let Some(status) = pool_status
             && matches!(status.lifecycle, Lifecycle::Closing { .. })
         {
-            return Err(ServeRejectReason::PoolClosing {
-                proven: grant.is_some() || holds_lane,
-            });
+            return Err(ServeRejectReason::PoolClosing { proven });
         }
 
-        // A grant inside the expiry margin cannot pay for a voucher, so it
-        // registers no lane. The request still runs on a lane this node already
-        // holds, under that lane's own expiry check below.
-        let expiring_grant = grant
-            .as_ref()
-            .is_some_and(|lane| self.inside_expiry_margin(lane.expiry));
-        if let Some(lane) = grant
-            && !expiring_grant
-        {
-            self.register_grant(deployment, lane);
+        if let Some(grant) = grant {
+            self.register_grant(deployment, grant).await;
         }
 
         // The request's one lane read, after intake, so a lane its own

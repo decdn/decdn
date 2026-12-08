@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::network::{EthereumWallet, TransactionBuilder};
-use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::Filter;
 use alloy::signers::local::PrivateKeySigner;
@@ -124,7 +124,7 @@ const DEPLOYER_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 // it would desync alloy's cached nonce ("nonce too low").
 const ADMIN_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
-const RATE_PER_MB: u64 = 10; // µUSDC per MiB (within deliveryFloor/ceiling)
+const RATE_PER_MB: u64 = 10; // µUSDC per MiB
 const MIB: usize = 1024 * 1024;
 
 // The redeem threshold sits below the seller stream's ~15 µUSDC claim so the
@@ -634,18 +634,17 @@ async fn run_e2e() -> anyhow::Result<()> {
     // Acceptance).
     let terms_hash = registry.currentTermsHash().call().await?;
     let bind_domain = operator_registry_domain(CHAIN_ID, operator_registry);
-    // Ed25519 ownership proof: iroh key over
-    // keccak256(nodeId ‖ ethAddr ‖ chainid ‖ registrationNonce=0) — PureEdDSA,
-    // verified by the production Ed25519Verifier (dalek verify_strict parity).
-    let mut msg = Vec::with_capacity(92);
-    msg.extend_from_slice(node_id.as_slice()); // bytes32
-    msg.extend_from_slice(node_addr.as_slice()); // address (20)
-    msg.extend_from_slice(&U256::from(CHAIN_ID).to_be_bytes::<32>()); // uint256
-    msg.extend_from_slice(&0u64.to_be_bytes()); // uint64 nonce
-    let ed_sig = node_iroh_sk
-        .sign(keccak256(&msg).as_slice())
-        .to_bytes()
-        .to_vec();
+    // Ed25519 ownership proof: iroh key over the production ownership digest
+    // at registrationNonce 0 — PureEdDSA, verified by the production
+    // Ed25519Verifier (dalek verify_strict parity).
+    let digest = decdn_incentive::node_register::ownership_message_digest(
+        operator_registry,
+        node_id,
+        node_addr,
+        CHAIN_ID,
+        0,
+    );
+    let ed_sig = node_iroh_sk.sign(digest.as_slice()).to_bytes().to_vec();
 
     registry
         .registerNode(
@@ -904,16 +903,14 @@ async fn run_e2e() -> anyhow::Result<()> {
         "on-chain redeem never landed (normalized v-byte not accepted, or capability lane not registered)"
     );
 
-    // Protocol share: the redeem credited its byte delta and the protocol's
-    // USDC share to the operator's pending sweep (`pending(operator)`), which
-    // a sweep carries to the governance chain's `FeeRouter`. Which voucher the
-    // single redeem lands on is timing-dependent, so assert it grew, not an
-    // exact value.
+    // Protocol share: the redeem credited the protocol's USDC share to the
+    // operator's pending sweep (`pending(operator)`), which a sweep carries to
+    // the governance chain's `FeeRouter`. Which voucher the single redeem
+    // lands on is timing-dependent, so assert it grew, not an exact value.
     let pending = pool_read.pending(node_addr).call().await?;
     anyhow::ensure!(
-        pending.servedBytes > U256::ZERO,
-        "PaymentPool.pending did not credit the operator's served bytes: {}",
-        pending.servedBytes
+        pending > U256::ZERO,
+        "PaymentPool.pending did not credit the operator's protocol share: {pending}"
     );
 
     // ------------------------------------------------------------
@@ -921,8 +918,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     // lane must have attached a `CapabilityReg` (the signer registers
     // on-chain) and persisted the observed expiry to `registered_until`; a
     // second sweep on the identical lane must then skip the `getAuthorizations`
-    // read entirely (registration is already known) while still advancing the
-    // paid watermark.
+    // read entirely (the registered cap and expiry are already known) while still
+    // advancing the paid watermark.
     // ------------------------------------------------------------
     let auth_after_first = pool_read
         .getAuthorization(pool_id, client_addr)
@@ -939,7 +936,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     };
     // The redeem's on-chain confirmation (`getWatermark` above) is observable
     // via `eth_call` immediately after the block is mined, but the redeemer's
-    // `store.set_registered_until` (crates/node/src/payment_settlement.rs:1232)
+    // `store.set_registered` (crates/node/src/payment_settlement.rs)
     // runs in the same task after `TxOutcome::Landed`. Poll the store so the
     // assertion does not race that buffered write (#1826).
     let lane_after_first = poll_until(Duration::from_secs(10), || {
@@ -1005,8 +1002,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     //
     // No `capability` is attached this time — the lane already registered on its
     // first delivery, so a second sweep must resolve the redemption purely from
-    // the persisted `registered_until` watermark rather than a fresh capability
-    // grant.
+    // the registered terms it read back rather than a fresh capability grant.
     let second_ctx = PoolContext {
         prior_bytes_delivered: lane_after_first.owed_bytes(),
         prior_amount: lane_after_first.owed(),
@@ -1110,7 +1106,7 @@ async fn run_e2e() -> anyhow::Result<()> {
         "Authorization must not change across the second, already-registered sweep"
     );
     // Poll for the same reason as `lane_after_first`: the second redeem's
-    // `store.set_registered_until` (if any) and the receipt `paid` update race
+    // `store.set_registered` (if any) and the receipt `paid` update race
     // the `getWatermark` poll above.
     let _lane_after_second = poll_until(Duration::from_secs(10), || {
         let store = Arc::clone(&store);
@@ -1152,7 +1148,7 @@ async fn run_e2e() -> anyhow::Result<()> {
     )
     .await?;
     // `CapCountLayer` is fed by `submit_chunk`'s `info!(cap_count)` which runs
-    // after `store.set_registered_until` in the same task, so poll for its
+    // after `store.set_registered` in the same task, so poll for its
     // capture to avoid racing the log layer's `on_event` delivery.
     let cap_count_first = poll_until(Duration::from_secs(10), || {
         let captured = Arc::clone(&cap_count_log);
@@ -1183,9 +1179,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     .ok_or_else(|| anyhow::anyhow!("no captured cap_count log line for redeem tx {tx_second}"))?;
     anyhow::ensure!(
         cap_count_second == 0,
-        "second sweep must attach NO CapabilityReg — registration is already known from the \
-         persisted registered_until watermark, so the batched-read skip must fire: \
-         cap_count={cap_count_second}"
+        "second sweep must attach NO CapabilityReg — the registered terms are already known, \
+         so the batched-read skip must fire: cap_count={cap_count_second}"
     );
 
     // The settlement ledger (#2598): one row per landed `redeemMany`, in chain
@@ -1604,12 +1599,18 @@ async fn run_deploy_script(
             .env("CCTP_TOKEN_MESSENGER", cctp.to_string())
             .env("INITIAL_TOKEN_HOLDER", initial_token_holder.to_string())
             .env("EMERGENCY_MULTISIG", DEPLOYER_ADDR)
+            .env("FOUNDATION", DEPLOYER_ADDR)
             // DeployProtocol.s.sol requires a genesis VETTER_ROLE holder (a deploy
             // with none can vet no publisher and is a governance deadlock). This
             // suite exercises settlement, not vetting; the deployer plays the role.
             .env("INITIAL_VETTER", DEPLOYER_ADDR)
             // The burn share: 1 TOKEN per Mbps per epoch at the 1B supply.
             .env("LAUNCH_K", "1000000000")
+            // The address `FeeRouter` pays; the deploy requires one.
+            .env(
+                "FEE_RECIPIENT",
+                "0x000000000000000000000000000000000000fee0",
+            )
             // ADR 019 § Terms Acceptance — DeployProtocol.s.sol requires a
             // non-zero genesis terms hash (OperatorRegistry rejects the zero
             // sentinel). The registration path reads it back from the contract.

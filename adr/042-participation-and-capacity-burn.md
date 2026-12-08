@@ -4,7 +4,7 @@
 
 ## Context
 
-An operator node routes DHT lookups, holds DHT records and earns vote weight. Each of these roles needs a price per identity. Without a price, one actor registers many identities, crowds the DHT and splits its vote weight past the per-operator cap.
+An operator node routes DHT lookups, holds DHT records and holds vote weight. Each of these roles needs a price per identity. Without a price, one actor registers many identities, crowds the DHT and splits its vote weight past the per-operator cap.
 
 The price must have these properties:
 
@@ -15,13 +15,13 @@ The price must have these properties:
 - The operator can take back what it has not used.
 - An origin, which only serves the namespaces that seat it, takes part without it.
 
-This ADR defines that price. The operator holds a TOKEN deposit in `OperatorRegistry`. Each epoch, the registry burns a share of TOKEN supply from the deposit, in proportion to the operator's declared capacity. An operator whose deposit pays an epoch participates in that epoch. Participation gates DHT admission and vote credit.
+This ADR defines that price. The operator holds a TOKEN deposit in `OperatorRegistry`. Each epoch, the registry burns a share of TOKEN supply from the deposit, in proportion to the operator's declared capacity. An operator whose deposit pays an epoch participates in that epoch. Participation gates DHT admission and vote weight. The capacity an operator pays to burn for is its vote weight ([ADR 036](036-capacity-voting-weight.md#adr-036-capacity-voting-weight)).
 
 ## Decision
 
 ### Epochs
 
-An epoch is 7 days. The epoch number is `block.timestamp / 7 days`. `OperatorRegistry.EPOCH_LENGTH` holds the length as a constant. `FeeRouter` uses the same length, and its constructor reverts `EpochLengthMismatch` when the two differ ([ADR 016 § Contract: FeeRouter](016-contract-interactions.md#contract-feerouter)).
+An epoch is 7 days. The epoch number is `block.timestamp / 7 days`. `OperatorRegistry.EPOCH_LENGTH` holds the length as a constant.
 
 The registry's first charged epoch is `startEpoch`, the epoch after its deployment. No operator participates in the deployment epoch.
 
@@ -29,12 +29,12 @@ The registry's first charged epoch is `startEpoch`, the epoch after its deployme
 
 Each operator has one TOKEN deposit in `OperatorRegistry`. The deposit pays the burn and nothing else. It earns nothing. It gives no vote and no traffic. Governance cannot move it. Only the burn takes from it, and only the operator withdraws it.
 
-- **`fund(operator, amount)`.** Any caller adds `amount` TOKEN from its own balance to `operator`'s deposit. The call settles the operator first ([§ The rate index and the lazy charge](#the-rate-index-and-the-lazy-charge)). An operator can top up from any wallet, so the node's keys stay on the node. When the operator is registered, has no run, and the new deposit covers one epoch at the current rate, the operator joins from the next epoch. A `fund` for an address that migrated away reverts `AddressMigrated`. The call emits `Funded(operator, from, amount, newDeposit)`.
+- **`fund(operator, amount)`.** Any caller adds `amount` TOKEN from its own balance to `operator`'s deposit. The call settles the operator first ([§ The rate index and the lazy charge](#the-rate-index-and-the-lazy-charge)). An operator can top up from any wallet, so the node's keys stay on the node. A `fund` from the operator itself can join the operator. The operator joins from the next epoch when it is registered and has no run, and the new deposit covers one epoch at the current rate. A `fund` from another caller only adds to the deposit. It never starts a run. A run burns the deposit, and only the operator agrees to that burn. A `fund` for an address that migrated away reverts `AddressMigrated`. The call emits `Funded(operator, from, amount, newDeposit)`.
 - **`withdraw(amount, to)`.** The operator sends `amount` of its deposit to `to`. The call settles first. `type(uint256).max` withdraws the whole settled deposit. The current epoch is already paid, so a withdrawal never escapes a charge. A deposit left short of the next epoch lapses at that epoch. The call emits `Withdrawn(operator, to, amount, newDeposit)`.
 - **`rejoin()`.** A registered operator with no run starts a new run from the next epoch. The deposit must cover one epoch at the current rate, or the call reverts `InsufficientDeposit`. A participating operator gets `AlreadyParticipating`.
 - **Views.** `depositOf(op)` returns the settled deposit and the epoch it is settled through. `projectedDeposit(op)` returns the deposit after the charges due through the current epoch.
 
-A pause never blocks `fund`, `withdraw`, `rejoin` or `deregisterNode` ([§ Pause](#pause)).
+A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a capacity cut ([§ Pause](#pause)).
 
 ### Participation
 
@@ -42,7 +42,7 @@ An operator participates in epoch `e` when it is registered and its deposit paid
 
 Participation comes in runs. A run is a sequence of consecutive epochs. It starts in the epoch after a join and ends at a lapse or an exit.
 
-- **Join.** Three calls join an operator: `registerNode` with a deposit that covers one epoch, `fund` for a registered operator with no run, and `rejoin()`. Each join emits `Joined(operator, sinceEpoch, floorMbps)`.
+- **Join.** Three calls join an operator: `registerNode` with a deposit that covers one epoch, a `fund` that a registered operator with no run sends to its own deposit when the new deposit covers one epoch, and `rejoin()`. Each join emits `Joined(operator, sinceEpoch, floorMbps)`.
 - **Lapse.** The run ends before the first epoch the deposit cannot pay ([§ Lapse](#lapse)).
 - **Exit.** `deregisterNode` ends the run. A `reclaimNodeId` against the holder's registered NodeId ends the holder's run too. Each exit emits `Left(operator, epoch)`.
 - **`migrate`.** The run moves to the new address ([§ Migrate](#migrate)).
@@ -56,6 +56,7 @@ The registry answers these reads:
 | `isActive(op)` | `isParticipating(op, currentEpoch)`. |
 | `participatingSince(op)` | First epoch of the current run, or 0 when there is none or the run has lapsed. |
 | `declaredMbpsAtEpoch(op, e)` | `d(op)` as it stood when epoch `e` began ([§ Next-epoch rules](#next-epoch-rules)). |
+| `totalDeclaredMbpsAtEpoch(e)` | The network sum of `d` over the operators whose stored account holds a run, in epoch `e` ([§ The capacity total](#the-capacity-total)). |
 | `nodeIdBoundEpoch(op)` | The epoch `op`'s current NodeId was bound ([§ NodeId bind epoch](#nodeid-bind-epoch)). |
 
 The charge for an epoch is made at its start. Participation is therefore fixed for the whole epoch.
@@ -98,16 +99,24 @@ The current epoch is always paid at the values it began with. Every change to th
 - `scaleK` appends the current epoch at the old `k` first, so the new `k` applies from the next epoch ([§ k](#k)).
 - `setMinDeclaredMbps` reaches only operators that join after it ([§ The floor](#the-floor)).
 
-`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`, or 0 before the operator's first run. It says nothing about participation. `FeeRouter` and `DecdnGovernor` read it for the vote clamp, and check participation separately ([ADR 036 § Formula](036-served-bytes-voting-weight.md#formula)).
+`declaredMbpsAtEpoch(op, e)` reads a per-operator history of `d`, keyed by the epoch each value takes effect. It returns the value for `e`. It returns 0 before the operator's first run, and 0 for a migration target in the epoch of the move ([§ Migrate](#migrate)). It says nothing about participation. `DecdnGovernor` reads it as the operator's vote weight, and checks participation separately ([ADR 036 § Formula](036-capacity-voting-weight.md#formula)).
+
+### The capacity total
+
+`OperatorRegistry` keeps the network sum of `d` as an aggregate, keyed by the epoch each value takes effect. A join, a `rejoin`, a declaration, a leave and a lapse each write the aggregate at `epoch + 1`. A `migrate` moves the run and leaves the aggregate unchanged. Keys only grow, so a read for a past epoch never changes. `DecdnGovernor` reads the sum for quorum, proposal threshold and the share cap ([ADR 036 § The network capacity total](036-capacity-voting-weight.md#the-network-capacity-total)).
+
+A lapse counts only after someone settles the operator. `poke(operator)` is permissionless. It settles the operator's charges through the current epoch. `poke(operators[])` does the same for a batch with one burn for the whole call. A lapse that the settlement finds ends the run, and the aggregate drops from the next epoch. An operator with no run settles nothing. Any other call that settles the operator has the same effect. A lapsed operator that nobody has settled stays in the sum. The sum is therefore at least the sum of the participating operators' capacity, which only raises the quorum. `poke` is never paused. Nodes have no incentive to settle a lapsed peer, and no node-side keeper does it. The foundation, or anyone, pokes lapsed operators in a batch.
 
 ### Lapse
 
 An operator lapses at the first epoch its deposit cannot pay. The settlement that finds the lapse emits `Lapsed(operator, epoch)`.
 
 - The lapsed epoch and the epochs after it are not charged.
+- The lapse leaves the capacity total from the next epoch once any caller settles the operator, for example with `poke(operator)` ([§ The capacity total](#the-capacity-total)).
 - The rest of the deposit stays the operator's to withdraw.
 - A lapse is sticky. The operator stays out, also when the rate later falls far enough for its deposit to cover an epoch.
-- `fund` or `rejoin()` brings the operator back from the next epoch, when the deposit covers one epoch at the current rate. The new run restarts tenure.
+- `rejoin()`, or a `fund` that the operator sends from its own address, brings the operator back from the next epoch. The deposit must cover one epoch at the current rate. The new run restarts tenure.
+- A `fund` from another caller only adds to the deposit. It does not bring the operator back.
 - A lapse ends the operator's floor. The next join takes the live `minDeclaredMbps`.
 
 The CLI warns when the deposit covers fewer than 4 epochs, and `decdn node deposit fund` funds 26 epochs by default ([ADR 019 § Phase 2](019-node-onboarding.md#phase-2--on-chain-setup)).
@@ -148,21 +157,21 @@ An origin registers its NodeId with `registerNode` and the Ed25519 ownership pro
 
 - A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)).
-- An origin holds no routing-table slot, is not a STORE holder and earns no vote credit.
-- One node can have both roles. An origin that funds a deposit participates like any operator and keeps its seats.
+- An origin holds no routing-table slot, is not a STORE holder and holds no vote weight.
+- One node can have both roles. An origin that funds its own deposit participates like any operator and keeps its seats. A `fund` from another caller never makes an origin participate.
 
 ### What participation gates
 
 Participation gates two things:
 
 - **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`, so one NodeId per operator is in the set ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)).
-- **Vote credit.** `FeeRouter.deposit` credits served bytes only while `isParticipating(operator, arrivalEpoch)` is true. It clamps the credit to `declaredMbpsAtEpoch(operator, epoch) × epochLength × 125 000` bytes. `DecdnGovernor` ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-served-bytes-voting-weight.md#behaviors-that-follow-from-the-formula)).
+- **Vote weight.** `DecdnGovernor` counts `declaredMbpsAtEpoch(operator, e)` only while `isParticipating(operator, e)` is true for the last elapsed epoch `e`. It ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 Participation does not gate these:
 
 - **Payment.** A client pays any node it reaches. Payment stays content-agnostic ([ADR 003](003-payments.md#adr-003-payment-model)).
 - **Origin attestation.** The verifier admits a signer that is registered and seated.
-- **Traffic.** A requester orders holders by its own RTT, price and local reputation measurements. Declared capacity plays no part. A higher declaration buys only a higher vote clamp.
+- **Traffic.** A requester orders holders by its own RTT, price and local reputation measurements. Declared capacity plays no part. A higher declaration buys only more vote weight.
 
 `getRegisteredNodes(offset, limit)` returns every registered node, origins and lapsed operators included, in one call with three parallel arrays: `active[i] = isActive(op)`, `since[i] = participatingSince(op)` and `boundEpoch[i] = nodeIdBoundEpoch(op)`.
 
@@ -179,13 +188,16 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 - **Caller.** The caller must hold a registered node.
 - **Target.** `newAddress` has never registered, has no bound NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
 - **Acceptance.** `acceptance` is `newAddress`'s signature, EOA or ERC-1271, over `migrationDigest(from, newAddress)`. The digest is the EIP-191 personal-message hash of `keccak256(abi.encode(tag, chainId, registry, from, newAddress, currentTermsHash))`. The signature accepts the move and the current operator terms ([ADR 019 § Operator Safety Obligations](019-node-onboarding.md#operator-safety-obligations)).
-- **Settlement.** The call settles the caller first. A run carries over, but tenure restarts in the current epoch.
-- **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind a NodeId or migrate again.
+- **Settlement.** The call settles the caller first. A run in progress carries over, but tenure restarts in the current epoch. A run that starts next epoch keeps its start.
+- **Capacity.** `newAddress` holds no capacity in the current epoch. A run in progress gives `newAddress` the moved declaration from the next epoch. A run that has not started gives it from the run's first epoch. An operator with no run gets it when `newAddress` joins. The network capacity total does not change. One epoch's burn buys one epoch's vote weight, however often the operator moves.
+- **Nonce.** The call increments `registrationNonce[nodeId]`. Every ownership signature made for the NodeId before the move is then invalid, whatever address it names.
+- **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind or reclaim a NodeId, or migrate again.
+- **Origin seats.** `migrate` does not change `OriginAssignment`. A seat stays on the old address until any caller sends `OriginAssignment.pruneInactiveOrigin(namespaceId, from)`. The prune reads `migratedTo` and moves the seat to the registered end of the chain, when that address is not seated ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - **Events.** `Migrated(from, to)`, `NodeIdBound(to, nodeId, boundEpoch)` and `TermsAccepted`.
 
 ### Pause
 
-`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, `declareMbps`, `bindNodeId`, `reclaimNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin` or `deregisterNode`. No operator lapses or loses tenure because of a pause.
+`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, a `declareMbps` that raises the declared capacity, `bindNodeId`, `reclaimNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a `declareMbps` that keeps or lowers the declared capacity. The burn runs during a pause, so an operator can always cut what it pays. No operator lapses or loses tenure because of a pause.
 
 ### Beta TOKEN
 
@@ -203,12 +215,11 @@ Governance cannot move a contract bound.
 
 | Parameter | Contract | Launch value | Bounds |
 | --- | --- | --- | --- |
-| Epoch length | `OperatorRegistry`, `FeeRouter` | 7 days | Constant |
+| Epoch length | `OperatorRegistry` | 7 days | Constant |
 | `k` | `OperatorRegistry` | `LAUNCH_K` (deploy input) | Above 0. Per epoch, 50% to 120% of `k` at the epoch start, through `scaleK(bps, epoch)` in the current epoch. No fixed range. |
 | `minDeclaredMbps` | `OperatorRegistry` | 100 Mbps | [100, 1000] Mbps. A raise reaches new runs only. |
 | `MAX_DECLARED_MBPS` | `OperatorRegistry` | 1,000,000 Mbps | Constant |
 | Join threshold | `OperatorRegistry` | One epoch at the current rate | Constant |
-| Vote clamp | `FeeRouter`, `DecdnGovernor` | `d × epochLength × 125 000` bytes per epoch | Constant |
 | `operatorBps` | `PaymentPool` | 9000 | Immutable per pool ([ADR 026 § Fee split](026-tokenomics.md#fee-split)) |
 
 [ADR 016 § Tunable Economics](016-contract-interactions.md#tunable-economics) lists every tunable parameter of the contract set.
@@ -239,4 +250,4 @@ Governance cannot move a contract bound.
 - **[ADR 019: Node Onboarding](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow):** An operator declares capacity, funds its deposit and registers. An origin registers with no deposit.
 - **[ADR 022: Content Discovery](022-content-discovery.md#adr-022--content-discovery-at-scale):** DHT admission follows participation per epoch.
 - **[ADR 026: Tokenomics](026-tokenomics.md#adr-026-tokenomics):** TOKEN's one protocol use is the burn.
-- **[ADR 036: Served-Bytes Voting Weight](036-served-bytes-voting-weight.md#adr-036-served-bytes-voting-weight):** Credit only while participating, the clamp from `declaredMbpsAtEpoch`, and tenure from `participatingSince`.
+- **[ADR 036: Capacity Voting Weight](036-capacity-voting-weight.md#adr-036-capacity-voting-weight):** Weight only while participating, the weight from `declaredMbpsAtEpoch`, the total from `totalDeclaredMbpsAtEpoch`, and tenure from `participatingSince`.

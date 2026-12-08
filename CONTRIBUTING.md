@@ -372,21 +372,26 @@ CCTP=$(forge create testnet/LoopbackCctp.sol:LoopbackCctp \
 #    deployer (account #0, the `--sender`) so it holds the genesis TOKEN and can
 #    later send operator budgets. LAUNCH_K is the burn share per Mbps per epoch
 #    (18 decimals; 1e9 burns 1 TOKEN per Mbps per epoch at 1B supply). FEE_RECIPIENT
-#    is optional on a testnet and defaults to the Timelock. INITIAL_VETTER is the
-#    genesis VETTER_ROLE holder on
-#    ManualVettingPolicy — required, because a deploy with no vetter can vet no
-#    publisher and is a governance deadlock; the deployer plays it locally. The
+#    is the address FeeRouter pays every deposit — required, and never the
+#    Timelock the script deploys; the deployer receives the fees locally.
+#    INITIAL_VETTER is the genesis VETTER_ROLE holder on ManualVettingPolicy —
+#    required, because a deploy with no vetter can vet no publisher;
+#    the deployer plays it locally. FOUNDATION is the FOUNDATION_ROLE holder
+#    (the legal representative's multisig in production); the deployer plays it
+#    locally and keeps the role after the handoff. The
 #    deployer must NOT be forge's default sender, so always pass `--sender`
 #    explicitly. CURRENT_TERMS_HASH is any non-zero bytes32 for local testing —
 #    OperatorRegistry rejects the zero sentinel, so an accidental terms-disabled
 #    deployment is forbidden.
 LAUNCH_K=1000000000 \
+FEE_RECIPIENT=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
 USDC_ADDRESS=$USDC \
 CCTP_MESSAGE_TRANSMITTER=$CCTP \
 CCTP_TOKEN_MESSENGER=$CCTP \
 EMERGENCY_MULTISIG=0x70997970C51812dc3A010C7d01b50e0d17dc79C8 \
 INITIAL_TOKEN_HOLDER=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
 INITIAL_VETTER=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
+FOUNDATION=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
 CURRENT_TERMS_HASH=0x0000000000000000000000000000000000000000000000000000000000000001 \
 forge script script/DeployProtocol.s.sol:DeployProtocol \
   --rpc-url http://127.0.0.1:8545 \
@@ -412,7 +417,7 @@ jq . deployments/31337.json deployments/31337-payment.json
 Notes and common snags:
 
 - **Drop `--broadcast` for a dry run** — the script simulates against the fork and prints addresses without sending transactions.
-- **Required env vars:** `DeployProtocol` needs `USDC_ADDRESS`, `CCTP_MESSAGE_TRANSMITTER`, `CCTP_TOKEN_MESSENGER`, `EMERGENCY_MULTISIG`, `INITIAL_TOKEN_HOLDER`, `INITIAL_VETTER`, `CURRENT_TERMS_HASH`, `LAUNCH_K`, and takes `FEE_RECIPIENT` (required on Ethereum mainnet) and `BETA_TOKEN`; `DeployPaymentPool` needs `USDC_ADDRESS`, `CCTP_TOKEN_MESSENGER`, `SWEEP_RECIPIENT`, `PAUSER`, and takes `OPERATOR_BPS` (default 9000), `MIN_SWEEP`, `DISPUTE_WINDOW`, `MIN_DEPOSIT`, `SWEEP_DOMAIN` with reference defaults. Every other governance-chain parameter (`TIMELOCK_DELAY`, `FEE_ROUTER_WINDOW_EPOCHS`, …) has a production-shaped default and is overridable via env var — see `_readConfig` in `DeployProtocol.s.sol` for the full list and defaults.
+- **Required env vars:** `DeployProtocol` needs `USDC_ADDRESS`, `CCTP_MESSAGE_TRANSMITTER`, `CCTP_TOKEN_MESSENGER`, `EMERGENCY_MULTISIG`, `INITIAL_TOKEN_HOLDER`, `INITIAL_VETTER`, `FOUNDATION`, `CURRENT_TERMS_HASH`, `LAUNCH_K`, `FEE_RECIPIENT` (never the Timelock), and takes `BETA_TOKEN`; `DeployPaymentPool` needs `USDC_ADDRESS`, `CCTP_TOKEN_MESSENGER`, `SWEEP_RECIPIENT`, `PAUSER`, and takes `OPERATOR_BPS` (default 9000), `DISPUTE_WINDOW`, `MIN_DEPOSIT`, `SWEEP_DOMAIN` with reference defaults. Every other governance-chain parameter (`TIMELOCK_DELAY`, …) has a production-shaped default and is overridable via env var — see `_readConfig` in `DeployProtocol.s.sol` for the full list and defaults.
 - **`--sender` becomes the deployer.** The script reverts (`DeployerIsForgeDefaultSender`) if you let forge use its default sender, so always pass `--sender`. The deployer's roles are granted to the Timelock and then revoked as the final step; the script reverts if any privileged role is left on the deployer.
 - **Re-running on the same chain reverts** with `ManifestAlreadyExists` (the guard fires before any gas is spent). Either `rm deployments/31337.json`, restart Anvil for a clean slate, or set `FORCE_OVERWRITE_MANIFEST=true`.
 - **The split is set on each payment chain.** `PaymentPool` pays the operator `operatorBps` (9000) at redemption and sweeps the other 10% to `FeeRouter`, which pays all of it to the fee recipient. Governance changes the recipient with `FeeRouter.setFeeRecipient`, a sensitive proposal.

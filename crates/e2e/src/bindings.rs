@@ -64,8 +64,8 @@ alloy::sol! {
         // The cumulative rate index `I(epoch)`; an epoch not yet appended is
         // projected at the live rate.
         function cumulativeRate(uint64 epoch) external view returns (uint256);
-        // The capacity the operator pays for in `epoch`, which also clamps
-        // its `FeeRouter` credit for that epoch.
+        // The capacity the operator pays for in `epoch`, which is its vote
+        // weight base for that epoch.
         function declaredMbpsAtEpoch(address operator, uint64 epoch) external view returns (uint256);
         /// `scaleK` named an epoch other than the current one.
         error WrongEpoch(uint64 named, uint64 current);
@@ -93,7 +93,6 @@ alloy::sol! {
             bytes32 nodeId;
             address ethAddress;
             bool active;
-            uint64 lastMultiaddrUpdate;
             bytes multiaddrs;
             string regionHint;
         }
@@ -117,6 +116,7 @@ alloy::sol! {
         // `max(declaredMbps, floor)`: the capacity the operator pays for.
         function effectiveMbps(address operator) external view returns (uint256);
         function minDeclaredMbps() external view returns (uint256);
+        function setMinDeclaredMbps(uint256 newMin) external;
         // First epoch of the current run, `0` while none runs. It anchors the
         // Governor tenure ramp; an iroh-key rotation keeps it and an
         // Ethereum-key migration restarts it at the migration epoch (G-NODE-07).
@@ -135,30 +135,18 @@ alloy::sol! {
         error AddressMigrated(address operator);
     }
 
-    /// `FeeRouter`: the governance-canonical served-bytes counter (ADR 036),
-    /// the deposit that pays the fee recipient and credits vote weight, and
-    /// the two governed setters the governance journeys propose.
+    /// `FeeRouter`: the direct deposit that pays the fee recipient, and the
+    /// governed setter the fixture and the governance journeys send.
     #[sol(rpc)]
     contract FeeRouter {
-        function bytesPerEpoch(address operator, uint64 epoch) external view returns (uint256);
         function feeRecipient() external view returns (address);
-        function deliveryFloor() external view returns (uint256);
-        function deposit(address operator, uint256 servedBytes, uint256 amount) external;
+        function deposit(uint256 amount) external;
         function setFeeRecipient(address newAddr) external;
-        function setDeliveryFloor(uint256 newFloor) external;
-        /// One deposit landed: `amount` went to the fee recipient and
-        /// `credit` bytes were added to `bytesPerEpoch[operator][epoch]`.
-        event Deposited(
-            address indexed depositor,
-            address indexed operator,
-            uint256 amount,
-            uint256 servedBytes,
-            uint256 credit,
-            uint64 indexed epoch
-        );
+        /// One deposit landed: `amount` went to the fee recipient.
+        event Deposited(address indexed depositor, uint256 amount);
     }
 
-    /// `DecdnGovernor`: the served-bytes-weighted Governor that proposes
+    /// `DecdnGovernor`: the capacity-weighted Governor that proposes
     /// through the Timelock (ADR 036, ADR 009 § Sensitive proposals).
     #[sol(rpc)]
     contract DecdnGovernor {
@@ -198,6 +186,9 @@ alloy::sol! {
         function votingDelay() external view returns (uint256);
         function votingPeriod() external view returns (uint256);
         function SENSITIVE_DELAY() external view returns (uint256);
+        function voteCapBps() external view returns (uint256);
+        function ageRampMonths() external view returns (uint256);
+        function setVoteCapBps(uint256 newValue) external;
     }
 
     /// The OpenZeppelin `TimelockController` every proposal executes through.
@@ -221,7 +212,7 @@ alloy::sol! {
     /// publisher wallet may seat origins is decided by a swappable
     /// `IVettingPolicy` (see [`ManualVettingPolicy`], the genesis default);
     /// `vettingPolicy` is the installed address and `setVettingPolicy` re-points
-    /// it under `GOVERNANCE_ROLE`. A vetted publisher seats and unseats origins
+    /// it under `FOUNDATION_ROLE`. A vetted publisher seats and unseats origins
     /// itself with no wait.
     #[sol(rpc)]
     contract OriginAssignment {
@@ -240,10 +231,9 @@ alloy::sol! {
     }
 
     /// `ManualVettingPolicy` — the genesis vetting policy (ADR 011). A
-    /// `VETTER_ROLE` holder approves publishers via `setVetted`; `GOVERNANCE_ROLE`
-    /// admins `VETTER_ROLE` (the Timelock post-handoff). The `ChainFixture` vets a
-    /// publisher by impersonating the Timelock to grant itself `VETTER_ROLE` and
-    /// then calling `setVetted`. [`ChainFixture::sign_vetting`] signs the
+    /// `VETTER_ROLE` holder approves publishers via `setVetted`; `FOUNDATION_ROLE`
+    /// admins `VETTER_ROLE`. The `ChainFixture` vets a publisher by impersonating
+    /// the foundation to grant itself `VETTER_ROLE` and then calling `setVetted`. [`ChainFixture::sign_vetting`] signs the
     /// `Vetting` approval a publisher submits with `claimVetting` instead.
     ///
     /// [`ChainFixture::sign_vetting`]: crate::chain::ChainFixture::sign_vetting
@@ -274,7 +264,6 @@ alloy::sol! {
         function sweepDomain() external view returns (uint32);
         function disputeWindow() external view returns (uint32);
         function operatorBps() external view returns (uint256);
-        function minSweep() external view returns (uint64);
         function minDeposit() external view returns (uint64);
         function pauser() external view returns (address);
     }

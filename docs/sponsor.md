@@ -50,8 +50,10 @@ its own hot key and make it an issuer once from the owner:
 issuer signs capabilities and nothing else; closing and reclaiming the pool stay
 with the owner. Anyone can top up an open pool, so the keeper tops it up from
 the sponsor key's own USDC. To rotate the sponsor key, `set-issuer` the new key,
-then `decdn pool revoke-issuer` the old one: capabilities the old key signed
-stay redeemable for the pool's dispute window.
+restart `decdn sponsor` on it, then `decdn pool revoke-issuer` the old one.
+Nodes refuse a capability from a revoked key as soon as they read the
+revocation. Capabilities they took before it stay redeemable for the pool's
+dispute window.
 3. Read the bearer token from `<data-dir>/sponsor/token` (created on first
    start, owner-only), or pass `--token-file` with your own 64-hex-character
    token. Give it to your backend.

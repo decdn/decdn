@@ -40,10 +40,12 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     // address directly.
     address internal constant TEST_ED25519 = address(0xeD25);
     address internal constant TEST_MULTISIG = address(0xC0DE);
+    address internal constant TEST_FOUNDATION = address(0xF0F0);
     address internal constant TEST_INITIAL_HOLDER = address(0xbEEF);
     address internal constant TEST_VETTER = address(0xDECAF);
     address internal constant TEST_TRANSMITTER = address(0xE737);
     address internal constant TEST_MESSENGER = address(0x8FE6);
+    address internal constant TEST_FEE_RECIPIENT = address(0xFEE);
 
     // Test-only chain ids so manifest writes never collide with a real
     // `deployments/<realChain>.json`. Each test uses a distinct id to avoid
@@ -66,10 +68,12 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         vm.setEnv("CCTP_MESSAGE_TRANSMITTER", vm.toString(TEST_TRANSMITTER));
         vm.setEnv("CCTP_TOKEN_MESSENGER", vm.toString(TEST_MESSENGER));
         vm.setEnv("EMERGENCY_MULTISIG", vm.toString(TEST_MULTISIG));
+        vm.setEnv("FOUNDATION", vm.toString(TEST_FOUNDATION));
         vm.setEnv("INITIAL_TOKEN_HOLDER", vm.toString(TEST_INITIAL_HOLDER));
         vm.setEnv("INITIAL_VETTER", vm.toString(TEST_VETTER));
         vm.setEnv("CURRENT_TERMS_HASH", vm.toString(TEST_TERMS_HASH));
         vm.setEnv("LAUNCH_K", vm.toString(TEST_LAUNCH_K));
+        vm.setEnv("FEE_RECIPIENT", vm.toString(TEST_FEE_RECIPIENT));
         vm.setEnv("FORCE_OVERWRITE_MANIFEST", "false");
     }
 
@@ -104,27 +108,18 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(cfg.initialVetter, TEST_VETTER, "initialVetter");
         assertEq(cfg.timelockDelay, DEFAULT_TIMELOCK_DELAY, "timelockDelay");
         assertEq(cfg.launchK, TEST_LAUNCH_K, "launchK");
-        assertEq(cfg.feeRecipient, address(0), "feeRecipient unset = the Timelock on a testnet");
+        assertEq(cfg.feeRecipient, TEST_FEE_RECIPIENT, "feeRecipient");
         assertFalse(cfg.betaToken, "Token by default");
         assertEq(cfg.bootstrapMultisig, address(0), "bootstrapMultisig unset");
-        assertEq(cfg.multiaddrUpdateCooldown, DEFAULT_MULTIADDR_UPDATE_COOLDOWN, "multiaddrCooldown");
-        assertEq(cfg.maxMultiaddrSize, DEFAULT_MAX_MULTIADDR_SIZE, "maxMultiaddrSize");
+        assertEq(cfg.foundation, TEST_FOUNDATION, "foundation");
         assertEq(cfg.currentTermsHash, TEST_TERMS_HASH, "currentTermsHash");
-        // Epoch length is fixed (not env-tunable); the FeeRouter constructor
-        // checks it matches OperatorRegistry.EPOCH_LENGTH.
-        assertEq(uint256(cfg.feeRouterEpochLength), uint256(FEE_ROUTER_EPOCH_LENGTH), "epochLen");
-        assertEq(uint256(cfg.feeRouterEpochLength), uint256(7 days), "epochLen is the registry epoch");
-        assertEq(uint256(cfg.feeRouterWindowEpochs), uint256(DEFAULT_FEE_ROUTER_WINDOW_EPOCHS), "windowEpochs");
-
-        // The delivery floor is hard-coded in the script, not env-driven.
-        assertEq(cfg.feeRouterDeliveryFloor, LAUNCH_DELIVERY_FLOOR, "deliveryFloor");
         assertEq(address(cfg.cctpMessageTransmitter), TEST_TRANSMITTER, "transmitter");
         assertEq(cfg.cctpTokenMessenger, TEST_MESSENGER, "messenger");
     }
 
-    /// A deploy with no genesis vetter is a governance deadlock (no one can vet a
-    /// publisher, so nothing is served, so served-bytes voting never starts). The
-    /// script refuses rather than ship it.
+    /// A deploy with no genesis vetter vets no publisher and seats no origin
+    /// until a sensitive governance proposal grants the role. The script
+    /// refuses rather than ship it.
     function test_readConfig_requiresInitialVetter() public {
         vm.setEnv("INITIAL_VETTER", vm.toString(address(0)));
         vm.expectRevert(DeployProtocol.MissingInitialVetter.selector);
@@ -204,6 +199,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
 
         assertEq(json.readAddress(".externalDeps.usdc"), TEST_USDC, "usdc");
         assertEq(json.readAddress(".externalDeps.emergencyMultisig"), TEST_MULTISIG, "multisig");
+        assertEq(json.readAddress(".externalDeps.foundation"), TEST_FOUNDATION, "foundation");
         assertEq(json.readAddress(".externalDeps.cctpMessageTransmitter"), TEST_TRANSMITTER, "transmitter");
         assertEq(json.readAddress(".externalDeps.cctpTokenMessenger"), TEST_MESSENGER, "messenger");
         // The recipient as wired on the router, not as configured.
@@ -216,10 +212,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertEq(json.readUint(".config.timelockDelay"), DEFAULT_TIMELOCK_DELAY, "timelockDelay");
         assertEq(json.readUint(".config.launchK"), TEST_LAUNCH_K, "launchK");
         assertFalse(json.readBool(".config.betaToken"), "betaToken");
-        assertEq(json.readUint(".config.feeRouterDeliveryFloor"), LAUNCH_DELIVERY_FLOOR, "deliveryFloor");
-        assertEq(json.readUint(".config.feeRouterWindowEpochs"), DEFAULT_FEE_ROUTER_WINDOW_EPOCHS, "windowEpochs");
         assertFalse(vm.keyExistsJson(json, ".config.minBond"), "no minBond");
-        assertFalse(vm.keyExistsJson(json, ".config.feeRouterRebateBps"), "no rebate");
 
         _cleanupManifest(CHAIN_ID_WRITE);
     }

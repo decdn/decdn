@@ -3,14 +3,13 @@ pragma solidity 0.8.28;
 
 import { Test } from "forge-std/Test.sol";
 import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { IAccessControl } from "@openzeppelin/contracts/access/IAccessControl.sol";
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { SunsettingPausable } from "../src/SunsettingPausable.sol";
-import { IOperatorRegistry } from "../src/interfaces/IOperatorRegistry.sol";
-import { MockOperatorRegistry } from "./mocks/MockOperatorRegistry.sol";
 
 /// @dev Six-decimal USDC stand-in.
 contract TestUSDC is ERC20 {
@@ -25,313 +24,121 @@ contract TestUSDC is ERC20 {
 
 contract FeeRouterTest is Test {
     TestUSDC internal usdc;
-    MockOperatorRegistry internal opReg;
     FeeRouter internal router;
 
     address internal admin = address(0xA11CE);
     address internal adapter = address(0xCAFE);
-    address internal operator = address(0xB0B);
+    address internal stranger = address(0xB0B);
     address internal recipient = address(0xD7);
+    address internal gov = address(0x60F);
 
-    uint64 internal constant EPOCH = 7 days;
-    uint256 internal constant MIB = 1_048_576;
-    /// @dev 1 Gbps declared: the clamp is 1000 * 7 days * 125_000 bytes.
-    uint256 internal constant MBPS = 1000;
-    uint256 internal constant CLAMP = MBPS * uint256(EPOCH) * 125_000;
-
-    event Deposited(
-        address indexed depositor,
-        address indexed operator,
-        uint256 amount,
-        uint256 servedBytes,
-        uint256 credit,
-        uint64 indexed epoch
-    );
+    event Deposited(address indexed depositor, uint256 amount);
     event FeeRecipientUpdated(address indexed oldAddr, address indexed newAddr);
 
     function setUp() public {
         usdc = new TestUSDC();
-        opReg = new MockOperatorRegistry(EPOCH);
-        opReg.set(operator, true, MBPS);
-
-        router = _deployRouter(opReg, EPOCH, 1);
+        router = new FeeRouter(IERC20(address(usdc)), recipient, admin);
+        // `admin` plays the foundation. `gov` holds `GOVERNANCE_ROLE` only.
+        vm.startPrank(admin);
+        router.grantRole(router.FOUNDATION_ROLE(), admin);
+        router.grantRole(router.GOVERNANCE_ROLE(), gov);
+        vm.stopPrank();
 
         usdc.transfer(adapter, 1_000_000e6);
         vm.prank(adapter);
         usdc.approve(address(router), type(uint256).max);
-        vm.warp(EPOCH + 1);
     }
 
-    function _deployRouter(IOperatorRegistry opReg_, uint64 epochLength_, uint256 floor_) internal returns (FeeRouter) {
-        return new FeeRouter({
-            usdc_: usdc,
-            operatorRegistry_: opReg_,
-            feeRecipient_: recipient,
-            epochLength_: epochLength_,
-            windowEpochs_: 13,
-            deliveryFloor_: floor_,
-            admin: admin
-        });
-    }
-
-    function _deposit(uint256 servedBytes, uint256 amount) internal {
+    function _deposit(uint256 amount) internal {
         vm.prank(adapter);
-        router.deposit(operator, servedBytes, amount);
+        router.deposit(amount);
     }
 
-    function _epoch() internal view returns (uint64) {
-        return uint64(block.timestamp / EPOCH);
+    function _expectMissingRole(address caller, bytes32 role) internal {
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, caller, role));
     }
 
     // -----------------------------------------------------------------
-    // Constructor guards
+    // Constructor
     // -----------------------------------------------------------------
 
     function test_constructor_storesWiring() public view {
         assertEq(address(router.usdc()), address(usdc));
-        assertEq(address(router.operatorRegistry()), address(opReg));
         assertEq(router.feeRecipient(), recipient);
-        assertEq(router.epochLength(), EPOCH);
-        assertEq(router.windowEpochs(), 13);
-        assertEq(router.deliveryFloor(), 1);
-    }
-
-    function test_constructor_revertsOnEpochLengthMismatch() public {
-        MockOperatorRegistry mismatched = new MockOperatorRegistry(EPOCH + 1 days);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.EpochLengthMismatch.selector, EPOCH + 1 days, EPOCH));
-        _deployRouter(mismatched, EPOCH, 1);
-    }
-
-    function test_constructor_revertsOnZeroEpochLengthEvenWhenRegistryAgrees() public {
-        MockOperatorRegistry zeroReg = new MockOperatorRegistry(0);
-        vm.expectRevert(FeeRouter.ZeroEpochLength.selector);
-        _deployRouter(zeroReg, 0, 1);
-    }
-
-    function test_constructor_revertsOnFloorOutOfBounds() public {
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.DeliveryFloorOutOfBounds.selector, uint256(0)));
-        _deployRouter(opReg, EPOCH, 0);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.DeliveryFloorOutOfBounds.selector, uint256(1001)));
-        _deployRouter(opReg, EPOCH, 1001);
+        assertTrue(router.hasRole(router.GOVERNANCE_ROLE(), admin));
+        assertTrue(router.hasRole(router.DEFAULT_ADMIN_ROLE(), admin));
     }
 
     function test_constructor_revertsOnZeroAddresses() public {
+        IERC20 token = IERC20(address(usdc));
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(usdc, opReg, address(0), EPOCH, 13, 1, admin);
+        new FeeRouter(IERC20(address(0)), recipient, admin);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(usdc, IOperatorRegistry(address(0)), recipient, EPOCH, 13, 1, admin);
+        new FeeRouter(token, address(0), admin);
         vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        new FeeRouter(usdc, opReg, recipient, EPOCH, 13, 1, address(0));
+        new FeeRouter(token, recipient, address(0));
     }
 
     // -----------------------------------------------------------------
-    // deposit: payment
+    // deposit
     // -----------------------------------------------------------------
 
     function test_deposit_wholeAmountLandsAtRecipient() public {
-        uint256 adapterBefore = usdc.balanceOf(adapter);
-        _deposit(0, 1000e6);
-        assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
-        assertEq(usdc.balanceOf(operator), 0, "operator paid nothing");
+        _deposit(100e6);
+        assertEq(usdc.balanceOf(recipient), 100e6, "recipient paid");
         assertEq(usdc.balanceOf(address(router)), 0, "router holds nothing");
-        assertEq(adapterBefore - usdc.balanceOf(adapter), 1000e6, "adapter debited");
+        assertEq(usdc.balanceOf(adapter), 1_000_000e6 - 100e6, "depositor debited");
     }
 
     function test_deposit_dustLandsAtRecipient() public {
-        _deposit(0, 1);
+        _deposit(1);
         assertEq(usdc.balanceOf(recipient), 1);
         assertEq(usdc.balanceOf(address(router)), 0);
     }
 
-    function test_deposit_nonParticipatingOperatorPaysRecipientWithoutCredit() public {
-        opReg.set(operator, false, MBPS);
-        _deposit(5_000_000, 1000e6);
-        assertEq(usdc.balanceOf(recipient), 1000e6, "whole deposit to recipient");
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 0, "no credit");
-        assertEq(router.totalBytesPerEpoch(_epoch()), 0, "no total");
+    function test_deposit_emitsDeposited() public {
+        vm.expectEmit(true, false, false, true, address(router));
+        emit Deposited(adapter, 7e6);
+        _deposit(7e6);
     }
 
-    function test_deposit_unknownOperatorPaysRecipientWithoutCredit() public {
-        address stranger = address(0x5EED);
-        vm.prank(adapter);
-        router.deposit(stranger, 5_000_000, 10e6);
-        assertEq(usdc.balanceOf(recipient), 10e6);
-        assertEq(router.bytesPerEpoch(stranger, _epoch()), 0);
-    }
-
-    function test_deposit_creditOnlyInParticipatingEpochs() public {
-        uint64 e = _epoch();
-        opReg.setParticipatingAt(operator, e, false);
-        opReg.setParticipatingAt(operator, e + 1, true);
-
-        _deposit(100, 1e6);
-        assertEq(router.bytesPerEpoch(operator, e), 0, "lapsed epoch credits nothing");
-
-        vm.warp(block.timestamp + EPOCH);
-        _deposit(100, 1e6);
-        assertEq(router.bytesPerEpoch(operator, e + 1), 100, "participating epoch credits");
-        assertEq(usdc.balanceOf(recipient), 2e6, "both deposits paid");
-    }
-
-    function test_deposit_isPermissionless() public {
-        address stranger = address(0x5157);
-        usdc.transfer(stranger, 10e6);
+    function test_deposit_anyCallerPaysTheRecipientAndNothingElseChanges() public {
+        usdc.transfer(stranger, 50e6);
         vm.startPrank(stranger);
-        usdc.approve(address(router), 10e6);
-        router.deposit(operator, 7, 10e6);
+        usdc.approve(address(router), type(uint256).max);
+        router.deposit(50e6);
         vm.stopPrank();
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 7);
-        assertEq(usdc.balanceOf(recipient), 10e6);
+
+        assertEq(usdc.balanceOf(recipient), 50e6);
+        assertEq(usdc.balanceOf(stranger), 0);
+        assertEq(usdc.balanceOf(address(router)), 0);
     }
 
-    function test_deposit_revertsOnZeroOperatorOrAmount() public {
-        vm.prank(adapter);
-        vm.expectRevert(FeeRouter.ZeroAddress.selector);
-        router.deposit(address(0), 1, 1);
+    function test_deposit_revertsOnZeroAmount() public {
         vm.prank(adapter);
         vm.expectRevert(FeeRouter.ZeroAmount.selector);
-        router.deposit(operator, 1, 0);
+        router.deposit(0);
     }
 
     function test_deposit_revertsWhenPaused() public {
-        bytes32 role = router.PAUSER_ROLE();
+        bytes32 pauserRole = router.PAUSER_ROLE();
         vm.startPrank(admin);
-        router.grantRole(role, admin);
+        router.grantRole(pauserRole, admin);
         router.pause();
         vm.stopPrank();
 
         vm.prank(adapter);
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        router.deposit(operator, 1, 1e6);
-    }
+        router.deposit(1e6);
 
-    function test_deposit_emitsDeposited() public {
-        vm.expectEmit(true, true, true, true, address(router));
-        emit Deposited(adapter, operator, 1000e6, 42, 42, _epoch());
-        _deposit(42, 1000e6);
-    }
-
-    function test_deposit_emitsZeroCreditWhenNotParticipating() public {
-        opReg.set(operator, false, MBPS);
-        vm.expectEmit(true, true, true, true, address(router));
-        emit Deposited(adapter, operator, 1000e6, 42, 0, _epoch());
-        _deposit(42, 1000e6);
-    }
-
-    // -----------------------------------------------------------------
-    // deposit: credit
-    // -----------------------------------------------------------------
-
-    /// At floor 1 one USDC base unit buys one MiB of credit, so `bytes` binds here.
-    function test_deposit_creditIsBytesWhenDepositCoversThem() public {
-        _deposit(1_000_000, 1000e6);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 1_000_000);
-        assertEq(router.totalBytesPerEpoch(_epoch()), 1_000_000);
-    }
-
-    /// A 25-base-unit deposit at floor 1 backs 25 MiB, below the claimed bytes.
-    function test_deposit_creditIsCappedByDeposit() public {
-        _deposit(1000 * MIB, 25);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 25 * MIB);
-    }
-
-    function test_deposit_floorPricesCredit() public {
         vm.prank(admin);
-        router.setDeliveryFloor(1000);
-        // 1000e6 base units at 1000 per MiB back 1_000_000 MiB.
-        _deposit(type(uint64).max, 1000e6);
-        uint256 backed = 1_000_000 * MIB;
-        assertEq(router.bytesPerEpoch(operator, _epoch()), backed > CLAMP ? CLAMP : backed);
-
-        vm.warp(block.timestamp + EPOCH);
-        _deposit(type(uint64).max, 1000);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), MIB, "1000 base units back 1 MiB");
-    }
-
-    function test_deposit_capacityClampBindsOperatorAndTotal() public {
-        _deposit(CLAMP - 10, 1_000_000e6 / 10);
-        _deposit(100, 1e6);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), CLAMP, "operator clamped");
-        assertEq(router.totalBytesPerEpoch(_epoch()), CLAMP, "total clamped alike");
-        _deposit(100, 1e6);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), CLAMP, "no room left");
-    }
-
-    function test_deposit_zeroDeclaredCapacityCreditsNothing() public {
-        opReg.set(operator, true, 0);
-        _deposit(1000, 1000e6);
-        assertEq(router.bytesPerEpoch(operator, _epoch()), 0);
-        assertEq(usdc.balanceOf(recipient), 1000e6, "deposit still paid");
-    }
-
-    /// The clamp reads the capacity of the arrival epoch: a change the
-    /// registry records for another epoch leaves this epoch's clamp alone.
-    function test_deposit_clampReadsArrivalEpochCapacity() public {
-        uint64 e = _epoch();
-        opReg.setDeclaredMbpsAtEpoch(operator, e, 1);
-        opReg.setDeclaredMbpsAtEpoch(operator, e + 1, MBPS);
-        uint256 smallClamp = uint256(EPOCH) * 125_000;
-
-        _deposit(CLAMP, 1_000_000e6 / 10);
-        assertEq(router.bytesPerEpoch(operator, e), smallClamp, "clamped to the arrival-epoch capacity");
-
-        vm.warp(block.timestamp + EPOCH);
-        _deposit(CLAMP, 1_000_000e6 / 10);
-        assertEq(router.bytesPerEpoch(operator, e + 1), CLAMP, "next epoch clamps to its own capacity");
-        assertEq(router.bytesPerEpoch(operator, e), smallClamp, "earlier epoch untouched");
-    }
-
-    function test_deposit_stampsArrivalEpoch() public {
-        _deposit(10, 1e6);
-        uint64 first = _epoch();
-        vm.warp(block.timestamp + EPOCH);
-        _deposit(20, 1e6);
-        assertEq(router.bytesPerEpoch(operator, first), 10);
-        assertEq(router.bytesPerEpoch(operator, first + 1), 20);
+        router.unpause();
+        _deposit(1e6);
+        assertEq(usdc.balanceOf(recipient), 1e6);
     }
 
     // -----------------------------------------------------------------
-    // Windows
-    // -----------------------------------------------------------------
-
-    function test_bytesInWindow_sumsTrailingWindow() public {
-        for (uint64 i = 1; i <= 4; i++) {
-            vm.warp(uint256(i) * EPOCH + 1);
-            _deposit(i * 1000, 100e6);
-        }
-        assertEq(router.bytesInWindow(operator, 4, 4), 10_000);
-        assertEq(router.totalBytesInWindow(4, 4), 10_000);
-    }
-
-    function test_bytesInWindow_clampsOversizedWindow() public {
-        for (uint64 i = 1; i <= 4; i++) {
-            vm.warp(uint256(i) * EPOCH + 1);
-            _deposit(i * 1000, 100e6);
-        }
-        uint256 clamped = router.bytesInWindow(operator, 4, type(uint64).max);
-        assertEq(clamped, 10_000);
-        assertEq(clamped, router.bytesInWindow(operator, 4, 26));
-        assertEq(router.totalBytesInWindow(4, type(uint64).max), router.totalBytesInWindow(4, 26));
-    }
-
-    function test_bytesInWindow_zeroWindowReturnsZero() public view {
-        assertEq(router.bytesInWindow(operator, 100, 0), 0);
-        assertEq(router.totalBytesInWindow(100, 0), 0);
-    }
-
-    function test_setWindowEpochs_enforcesBounds() public {
-        vm.startPrank(admin);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.WindowOutOfBounds.selector, uint64(3), uint64(4), uint64(26)));
-        router.setWindowEpochs(3);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.WindowOutOfBounds.selector, uint64(27), uint64(4), uint64(26)));
-        router.setWindowEpochs(27);
-        router.setWindowEpochs(20);
-        vm.stopPrank();
-        assertEq(router.windowEpochs(), 20);
-    }
-
-    // -----------------------------------------------------------------
-    // Governance setters
+    // setFeeRecipient
     // -----------------------------------------------------------------
 
     function test_setFeeRecipient_redirectsDeposits() public {
@@ -342,7 +149,7 @@ contract FeeRouterTest is Test {
         router.setFeeRecipient(next);
         assertEq(router.feeRecipient(), next);
 
-        _deposit(0, 5e6);
+        _deposit(5e6);
         assertEq(usdc.balanceOf(next), 5e6, "new recipient paid");
         assertEq(usdc.balanceOf(recipient), 0, "old recipient unpaid");
     }
@@ -353,35 +160,19 @@ contract FeeRouterTest is Test {
         router.setFeeRecipient(address(0));
     }
 
-    /// The registry pointer is immutable: the router exposes no setter for it.
-    function test_operatorRegistry_hasNoSetter() public {
+    /// The governance caller (the Timelock) cannot name itself: an ordinary
+    /// proposal could spend fees it held.
+    function test_setFeeRecipient_rejectsCaller() public {
         vm.prank(admin);
-        (bool ok,) = address(router).call(abi.encodeWithSignature("setOperatorRegistry(address)", address(0x1234)));
-        assertFalse(ok, "setOperatorRegistry");
-        assertEq(address(router.operatorRegistry()), address(opReg));
+        vm.expectRevert(abi.encodeWithSelector(FeeRouter.RecipientIsGovernance.selector, admin));
+        router.setFeeRecipient(admin);
     }
 
-    function test_setDeliveryFloor_enforcesBounds() public {
-        vm.startPrank(admin);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.DeliveryFloorOutOfBounds.selector, uint256(0)));
-        router.setDeliveryFloor(0);
-        vm.expectRevert(abi.encodeWithSelector(FeeRouter.DeliveryFloorOutOfBounds.selector, uint256(1001)));
-        router.setDeliveryFloor(1001);
-        router.setDeliveryFloor(1000);
-        vm.stopPrank();
-        assertEq(router.deliveryFloor(), 1000);
-    }
-
-    function test_setters_revertWithoutRole() public {
-        bytes32 gov = router.GOVERNANCE_ROLE();
-        vm.startPrank(operator);
-        _expectMissingRole(operator, gov);
+    function test_setFeeRecipient_revertsWithoutRole() public {
+        bytes32 govRole = router.GOVERNANCE_ROLE();
+        _expectMissingRole(stranger, govRole);
+        vm.prank(stranger);
         router.setFeeRecipient(address(0x9999));
-        _expectMissingRole(operator, gov);
-        router.setDeliveryFloor(2);
-        _expectMissingRole(operator, gov);
-        router.setWindowEpochs(20);
-        vm.stopPrank();
     }
 
     // -----------------------------------------------------------------
@@ -400,21 +191,44 @@ contract FeeRouterTest is Test {
     }
 
     function test_pause_revertsWithoutRole() public {
-        bytes32 pauserRole = router.PAUSER_ROLE();
-        _expectMissingRole(operator, pauserRole);
-        vm.prank(operator);
+        _expectMissingRole(stranger, router.PAUSER_ROLE());
+        vm.prank(stranger);
         router.pause();
     }
 
-    function test_renounceRole_governanceRoleReverts() public {
-        bytes32 gov = router.GOVERNANCE_ROLE();
-        vm.prank(admin);
-        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
-        router.renounceRole(gov, admin);
-        assertTrue(router.hasRole(gov, admin), "admin keeps governance");
+    function test_unpause_revertsWithoutRole() public {
+        _expectMissingRole(stranger, router.PAUSER_ROLE());
+        vm.prank(stranger);
+        router.unpause();
     }
 
-    function _expectMissingRole(address caller, bytes32 role) internal {
-        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, caller, role));
+    function test_pauserRole_isAdministeredByFoundation() public {
+        assertEq(router.getRoleAdmin(router.PAUSER_ROLE()), router.FOUNDATION_ROLE());
+        assertEq(router.getRoleAdmin(router.FOUNDATION_ROLE()), router.GOVERNANCE_ROLE());
+
+        bytes32 pauserRole = router.PAUSER_ROLE();
+        _expectMissingRole(gov, router.FOUNDATION_ROLE());
+        vm.prank(gov);
+        router.grantRole(pauserRole, gov);
+    }
+
+    /// The foundation cannot set its own payee: `setFeeRecipient` needs
+    /// `GOVERNANCE_ROLE`.
+    function test_setFeeRecipient_foundationOnlyDenied() public {
+        address foundation = address(0xF0F0);
+        bytes32 foundationRole = router.FOUNDATION_ROLE();
+        vm.prank(admin);
+        router.grantRole(foundationRole, foundation);
+        _expectMissingRole(foundation, router.GOVERNANCE_ROLE());
+        vm.prank(foundation);
+        router.setFeeRecipient(foundation);
+    }
+
+    function test_renounceRole_governanceRoleReverts() public {
+        bytes32 govRole = router.GOVERNANCE_ROLE();
+        vm.prank(admin);
+        vm.expectRevert(GovernedAccessControl.GovernanceRoleNotRenounceable.selector);
+        router.renounceRole(govRole, admin);
+        assertTrue(router.hasRole(govRole, admin), "admin keeps governance");
     }
 }

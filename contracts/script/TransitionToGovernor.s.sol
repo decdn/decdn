@@ -19,7 +19,7 @@ interface IGovernorTimelock {
 
 /// @title TransitionToGovernor — end the ADR 009 bootstrap-multisig phase.
 /// @notice ADR 009 § Bootstrap-multisig phase: at launch the operator set is too
-///         thin for served-bytes-weighted DAO voting to be safe against a cheap
+///         thin for capacity-weighted DAO voting to be safe against a cheap
 ///         operator-fleet takeover, so `DeployProtocol` (with `BOOTSTRAP_MULTISIG`
 ///         set) seats the bootstrap multisig as the `TimelockController`'s sole
 ///         `PROPOSER_ROLE`/`CANCELLER_ROLE` holder and grants `DecdnGovernor`
@@ -46,6 +46,14 @@ interface IGovernorTimelock {
 ///         DAO that inherits the role could in principle vote to re-grant it, which
 ///         is what ADR 009 § Transition means by "the bootstrap-multisig cannot be
 ///         reinstated" — no *standing* party can undo it.
+///
+///         **Check pending operations first.** An operation the multisig
+///         scheduled before the transition stays executable after it, and the
+///         Timelock executor is open. Before executing the batch, read every
+///         `CallScheduled` event from the multisig that has no matching
+///         `CallExecuted` or `Cancelled`, and cancel any that grants a role. After
+///         the batch, the Governor and the canceller multisig hold
+///         `CANCELLER_ROLE` and cancel one inside its delay.
 ///
 ///         Env vars:
 ///           - `GOVERNANCE_TIMELOCK` — the deployed TimelockController

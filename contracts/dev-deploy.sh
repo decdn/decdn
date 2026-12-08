@@ -107,13 +107,20 @@ log "deploying governance-chain suite (DeployProtocol)"
 # operator-terms hash (OperatorRegistry rejects the zero sentinel). For local dev
 # any non-zero placeholder is fine; production supplies keccak256(TERMS.md).
 # DeployProtocol also requires INITIAL_VETTER (a deploy with no genesis
-# VETTER_ROLE holder is a governance deadlock); the local deployer plays it.
+# VETTER_ROLE holder cannot vet any publisher); the local deployer plays it.
+# It requires FOUNDATION (the FOUNDATION_ROLE holder); the local deployer plays
+# it, so it keeps FOUNDATION_ROLE after the handoff.
+# It requires LAUNCH_K (the burn share the operator budgets assume) and
+# FEE_RECIPIENT (never the Timelock); the local deployer receives the fees.
 USDC_ADDRESS="$USDC" \
 CCTP_MESSAGE_TRANSMITTER="$CCTP" \
 CCTP_TOKEN_MESSENGER="$CCTP" \
 EMERGENCY_MULTISIG="$ACC1_ADDR" \
+FOUNDATION="$ACC0_ADDR" \
 INITIAL_TOKEN_HOLDER="$ACC0_ADDR" \
 INITIAL_VETTER="$ACC0_ADDR" \
+LAUNCH_K="$K_WAD" \
+FEE_RECIPIENT="$ACC0_ADDR" \
 CURRENT_TERMS_HASH="${CURRENT_TERMS_HASH:-0x0000000000000000000000000000000000000000000000000000000000000001}" \
 forge script script/DeployProtocol.s.sol:DeployProtocol \
   --rpc-url "$RPC_URL" --sender "$ACC0_ADDR" --private-key "$ACC0_KEY" --broadcast

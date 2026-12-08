@@ -594,6 +594,7 @@ async fn health_reports_in_flight_streams_from_dispatch_gauge() {
     let limiter = crate::dispatch::ConnectionLimiter::new(
         &ResolvedSecurity {
             max_concurrent_handlers: u32::MAX,
+            ..Default::default()
         },
         Arc::clone(&metrics),
     );
@@ -1515,8 +1516,6 @@ mod earnings {
         all.push(other);
         let share = ProtocolShare {
             pending_micro_usdc: 30,
-            pending_bytes: 300,
-            min_sweep_micro_usdc: 1_000,
         };
         let resp = build_earnings_response(
             &all,

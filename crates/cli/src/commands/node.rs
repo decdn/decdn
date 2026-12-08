@@ -226,6 +226,7 @@ pub async fn node_dispatch(
         cli::NodeCommand::Register(r) => crate::commands::register::run(r, global_config).await,
         cli::NodeCommand::Deposit(d) => crate::commands::deposit::run(d, global_config).await,
         cli::NodeCommand::Declare(d) => crate::commands::declare::run(d, global_config).await,
+        cli::NodeCommand::Poke(p) => crate::commands::poke::run(p, global_config).await,
         cli::NodeCommand::Deregister(d) => crate::commands::deregister::run(d, global_config).await,
         cli::NodeCommand::RotateKey(r) => crate::commands::rotate_key::run(r, global_config).await,
         cli::NodeCommand::UpdateMultiaddrs(u) => {
@@ -285,8 +286,8 @@ fn write_health(w: &mut impl io::Write, resp: &HealthResponse) -> io::Result<()>
     }
     // Always printed (#1030). `false` is the answer to "the node is up and
     // healthy, why is it earning nothing": it is absent from the on-chain
-    // registry, so it accrues no governance weight (its declared capacity caps
-    // credited bytes at zero) and peers route only to nodes in the active set.
+    // registry, so it accrues no governance weight (weight is declared
+    // capacity while participating) and peers route only to nodes in the active set.
     // Nothing on the wire says so — the node simply gets no
     // requests — which is exactly why this line exists.
     writeln!(w, "registry_active={}", resp.registry_active)?;
@@ -898,17 +899,14 @@ fn write_pool_earnings(
     let share = match &pool.protocol_share {
         None => "protocol share unknown".to_owned(),
         Some(share) => {
-            let ready = if share.pending_micro_usdc > 0
-                && share.pending_micro_usdc >= share.min_sweep_micro_usdc
-            {
-                "ready: decdn node sweep"
+            let ready = if share.pending_micro_usdc > 0 {
+                " (ready: decdn node sweep)"
             } else {
-                "below min sweep"
+                ""
             };
             format!(
-                "protocol share {} USDC pending (min sweep {}; {ready})",
+                "protocol share {} USDC pending{ready}",
                 format_usdc(share.pending_micro_usdc),
-                format_usdc(share.min_sweep_micro_usdc),
             )
         }
     };

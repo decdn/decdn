@@ -331,12 +331,82 @@ mechanism.
 3. **If you believe the entry is wrong, raise it with the region's body.**
    There is no per-entry appeal contract. Only the body registered for the
    region can call `removeTag`: for it this is one transaction, no vote. If the
-   body will not act, governance must replace it with `deregisterRegionalBody`
-   then `registerRegionalBody`, and the new body removes the tag. That is two
-   governance actions, so budget more than one timelock cycle. A removal lifts
+   body will not act, the foundation replaces it with `deregisterRegionalBody`
+   then `registerRegionalBody`, and the new body removes the tag. The foundation
+   acts directly, with no vote and no timelock delay. A removal lifts
    the tag refusal only. The node's eviction of the blob stays in place.
    Semantics:
    [ADR 011 § Removing a wrongful entry](../adr/011-content-takedown.md#removing-a-wrongful-entry).
+
+## Refusing clients by region
+
+A node sees the IP of every client that connects directly. An operator who
+must not serve some regions (for example under US sanctions law) lists them.
+Compliance is the operator's duty, and this list is the operator's tool for it.
+No firewall or proxy is needed.
+
+1. Download a MaxMind-format database. The node does not ship one.
+   - For country entries (`"KP"`), DB-IP Country Lite (free, CC-BY, about
+     8 MB) or GeoLite2-Country (MaxMind account and licence key) both work.
+   - For subdivision entries (`"UA-43"`, an ISO 3166-2 code), the database
+     must carry subdivision codes. GeoLite2-City does. DB-IP City Lite lists
+     subdivisions by name only, so the node refuses it with a subdivision
+     entry at startup and at reload.
+2. Set both keys in `[security]`:
+
+   ```toml
+   [security]
+   deny_regions = ["KP", "IR", "UA-43", "UA-40", "UA-14", "UA-09"]
+   geoip_database = "/var/lib/decdn/GeoLite2-City.mmdb"
+   ```
+
+   A country entry denies the whole country. A subdivision entry denies only
+   that subdivision. In GeoLite2-City, Crimea is `UA-43` and Sevastopol is
+   `UA-40`, so a rule for the Crimea region lists both. Donetsk is `UA-14` and
+   Luhansk is `UA-09`.
+3. Start the node, or send `SIGHUP`. A reload that cannot read the file, or
+   that pairs a subdivision entry with a database without subdivision codes,
+   fails as a whole and keeps the previous list.
+
+A client whose IP maps to a listed region gets `Declined` on its request and
+looks for another node. The count is `decdn_serve_stream_rejected_region_denied_total`.
+
+To update the data, replace the file and send `SIGHUP`. The node re-reads the
+file on every reload.
+
+The node serves a client in these cases, because it has no knowledge of the
+client's region:
+
+- The client arrives through a relay. A relayed connection carries no client
+  address. A client that later gets a direct path is judged on that address.
+- The database does not list the address.
+
+The filter is only as accurate as the database. Before you rely on a
+subdivision entry, look up a few addresses that you know are in that
+subdivision and check that your database tags them with its code.
+
+A node keeps no log of client IPs for this check.
+
+## Client IPs and logs
+
+A client's NodeId is a persistent key, and the node sees the client's IP on a
+direct connection. A log that pairs the two links every later session under
+that NodeId to that IP. A client that connected once without its VPN stays
+linked to its real address. A log that holds client addresses is personal data
+under GDPR and Swiss data-protection law, so keeping less also reduces your
+liability.
+
+Keep NodeId-to-IP records only as long as you need them to run the node, and
+delete them after that. Check these places:
+
+- **The node's own logs.** At `info` level and above, the node does not log
+  client addresses. At `debug` level it logs the client address when the
+  dispatch cap refuses a connection. Run `debug` only while you investigate.
+- **Your firewall, load balancer and cloud flow logs.** These record client
+  addresses whatever the node does. Set their retention to the shortest value
+  that you need.
+- **Your log shipper and metrics.** Check that nothing joins a NodeId to an
+  address in a long-lived store.
 
 ## Node-to-node pulls never succeed (buyer wallet or pool)
 
@@ -628,7 +698,7 @@ and restart the daemon. The boot read refills the set.
 ## Deposit low or operator lapsed
 
 **Symptoms:** the node serves paid streams but peers stop storing records with
-it and its vote credit stops. `decdn node health` shows
+it and its vote weight stops. `decdn node health` shows
 `registry_active: false`.
 
 **Detect:** `decdn_operator_deposit_epochs_remaining` below
@@ -659,17 +729,27 @@ deposit
 ([ADR 042 § The burn](../adr/042-participation-and-capacity-burn.md#the-burn)).
 An operator participates in an epoch only when its deposit paid it. At the
 first epoch the deposit cannot pay, the operator lapses: it leaves the DHT and
-earns no vote credit. A lapse is sticky. The operator stays out until it acts,
+holds no vote weight. A lapse is sticky. The operator stays out until it acts,
 also when the rate later falls. Lapsed epochs are not charged, and the rest of
 the deposit stays withdrawable. Payment is not gated: clients that reach the
-node still pay it.
+node still pay it. A lapsed operator leaves the network capacity total only
+after someone settles it. Nodes have no incentive to settle a lapsed peer, and
+no node-side keeper does it. The foundation, or anyone, settles lapsed
+operators in a batch. Any caller can run
+`decdn node poke <operator> [<operator>...]` to do that, or
+`decdn node poke --all` to scan every registered operator. It sends
+`poke(address[])` for the lapsed operators that are not yet settled, up to 100
+per transaction, and nothing when there is none (`--dry-run` prints the plan). Until
+then the operator stays in the total, which only raises quorum.
 
 **Remediate:**
 
 1. Top up: `decdn node deposit fund` (26 epochs at the live rate by
    default; `--epochs N` or `--amount X` to size it, `--for <addr>` to fund
-   another operator from this wallet). A `fund` for a registered operator with
-   no run also starts a new run from the next epoch.
+   another operator from this wallet). A `fund` from the operator's own key
+   for a registered operator with no run also starts a new run from the next
+   epoch. A `--for` top-up from another wallet never starts a run, so follow
+   it with step 2.
 2. If the deposit already covers an epoch, start the run without new TOKEN
    with `decdn node deposit rejoin`.
 3. The node participates again from the next epoch. Tenure, and with it the
@@ -932,34 +1012,54 @@ ignores a row from another deployment.
 Each `redeemMany` pays the operator share on the payment chain at once. The
 pool keeps the protocol share as `pending(operator)` until a sweep sends it
 over CCTP to the governance chain's `CctpSweepReceiver`, which deposits it into
-`FeeRouter`, which pays it to the fee recipient in the same call. The sweep
-carries the operator's vote weight. The
-daemon does not sweep: run it by hand, about once per epoch.
+`FeeRouter`, which pays it to the fee recipient in the same call. A sweep
+earns no vote weight. `decdn node receive-sweeps` reports each received
+sweep's deposit.
+
+The daemon does not sweep: run it by hand, about once per epoch.
 
 One sweep is a batch of 1 to 32 operators (`MAX_SWEEP_BATCH()`): one CCTP
 transfer on the payment chain and one receive on the governance chain, whose
-cost the batch shares. The batch total, not each share, must reach the pool's
-`minSweep`, so operators with small shares reach it together.
+cost the batch shares. The pool sets no minimum, and `decdn node sweep` sends
+any non-zero pending share. Run it when the share is worth the receive gas.
+Operators with small shares batch them to split that gas. If Circle sets a
+CCTP minimum fee, the messenger can refuse a total below it.
 
 1. Check what each pool holds: `decdn node earnings` prints one `pool …` line
-   per `PaymentPool` with the pending protocol share and `minSweep`.
-2. Send it: `decdn node sweep` reads the operator's `pending` and `minSweep()`
-   on every configured pool and calls `sweep([operator])` where the share has
-   reached `minSweep`. To share the receive with other operators, list them
-   with `--with <address>` (repeat it for each). The command reads each listed
+   per `PaymentPool` with the pending protocol share.
+2. Send it: `decdn node sweep` reads the operator's `pending` on every
+   configured pool and calls `sweep([operator])` where the share is non-zero.
+   To share the receive with other operators, list them with
+   `--with <address>` (repeat it for each). The command reads each listed
    operator's `pending`, leaves out an operator with nothing pending (the
-   pool skips one too), and sends the batch when its total reaches
-   `minSweep`:
+   pool skips one too), and sends the batch when its total is non-zero:
 
    ```bash
    decdn node sweep --with 0xAbc… --with 0xDef…
    ```
 
-   For each pool it prints the batch total, and after the sweep the
-   transaction, the `SweepSent` total and bridge fee, and one line per swept
-   operator with its share and served bytes (`--json` for the same as JSON).
-   `--pool eip155:<chainId>:<address>` sweeps one pool; `--dry-run` sends
-   nothing. The operator keystore pays the gas on each payment chain.
+   The command reads and plans every pool before it sends anything, so a
+   failed read sends no transaction. For each pool with a share it prints the
+   batch total, the number of operators in the batch and any listed operator
+   it skipped. After the sweep it prints the transaction, the `SweepSent`
+   total and bridge fee, and one line per swept operator with its share.
+   `--json` gives the same data as JSON, with `pending` and
+   `batch` in place of the count and the skipped list.
+   `--pool eip155:<chainId>:<address>` sweeps one pool. The operator keystore
+   pays the gas on each payment chain.
+
+   `--dry-run` sends nothing. It simulates each pool's sweep. A sweep that the
+   pool or the CCTP messenger would refuse reads `would_revert` with the
+   reason, and the command exits non-zero.
+
+   The command sends the pools' sweeps in turn and stops at the first sweep
+   that fails. That pool's line reads `failed` with the error. Each later pool
+   with a share reads `not_sent`. The command prints every line, then exits
+   non-zero. A line keeps the `tx` of each sweep that was broadcast: pass a
+   confirmed one to `receive-sweeps --tx`. A sweep whose receipt was not read
+   can still confirm, so check its `tx` before a re-run. A re-run reads a
+   share already swept as nothing pending.
+
 3. Complete it on the governance chain: `decdn node receive-sweeps` scans each
    pool for the operator's `Swept` events (from the known deployment block, or
    `--from-block`). A batch another operator sent is found too, since
@@ -993,9 +1093,9 @@ only. It does not stop serving, payment or governance.
 - Nothing is lost. A sweep that already burned waits for its attestation,
   and standard CCTP messages never expire. A share not yet swept stays in the
   pool's `pending`.
-- Governance keeps its quorum. Vote weight is the served bytes of the last
-  `windowEpochs` epochs (13 weekly epochs by default), and quorum is a
-  fraction of the same window total. An outage lowers both together.
+- Governance keeps its quorum. Vote weight is declared capacity in
+  `OperatorRegistry`, and quorum is a fraction of the network capacity total.
+  A sweep gives no weight, so an outage changes neither.
 
 **Detect:**
 
@@ -1004,41 +1104,15 @@ only. It does not stop serving, payment or governance.
 3. If Circle has paused the burn side, `decdn node sweep` reverts and the
    share stays in `pending`. Nothing needs undoing.
 
-**Keep governance working:**
-
-Each week of outage removes about 1/`windowEpochs` of the new weight. Before
-a vote that must pass, or once the outage reaches 4 to 6 weeks, operators
-that need weight deposit USDC directly into `FeeRouter` on the governance
-chain. `$USDC` is the governance chain's USDC, `$FEE_ROUTER` the `FeeRouter`,
-`$OPERATOR` the operator address the weight is for, `$AMOUNT` the deposit in
-micro-USDC and `$BYTES` the served bytes it credits:
-
-```bash
-cast send $USDC "approve(address,uint256)" $FEE_ROUTER $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
-cast send $FEE_ROUTER "deposit(address,uint256,uint256)" $OPERATOR $BYTES $AMOUNT --rpc-url $GOVERNANCE_RPC --account <operator>
-```
-
-- Size `$BYTES` to about one normal epoch of the operator's traffic.
-- Only an operator that participates in the arrival epoch
-  (`OperatorRegistry.isParticipating`) earns the credit.
-- The credit is at most `amount × 1 MiB / deliveryFloor`, and the capacity
-  clamp applies. The whole amount goes to the fee recipient.
-- At least two participating operators must deposit. The share cap sizes each
-  operator's weight from the other operators' bytes, so one depositor alone
-  gets no weight.
-- The credit counts after its arrival epoch fully elapses.
+Governance needs no action during the outage.
 
 **Recover:**
 
 1. When attestations complete again, list the backlog with
    `decdn node receive-sweeps --dry-run`.
-2. Receive the backlog about one epoch's worth per epoch, with
-   `decdn node receive-sweeps --pool <caip10> --tx <sweep tx hash>` for the
-   sweeps of that epoch. Bytes count in the epoch they arrive, and the
-   capacity clamp limits each operator's credit per epoch. A backlog of
-   several weeks received in one epoch loses most of its weight credit; the
-   USDC still arrives. Messages never expire, so a later receive costs
-   nothing.
+2. Receive the backlog with
+   `decdn node receive-sweeps --pool <caip10> --tx <sweep tx hash>`. Messages
+   never expire, so a later receive costs nothing.
 3. Resume normal batched sweeps (`decdn node sweep`, with `--with` for the
    operators that share the receive).
 

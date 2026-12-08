@@ -50,6 +50,7 @@ fn dht_conns(ep: &Endpoint) -> decdn_client::Connections {
 fn permissive_limiter(metrics: &Arc<Metrics>) -> Arc<ConnectionLimiter> {
     let cfg = ResolvedSecurity {
         max_concurrent_handlers: u32::MAX,
+        ..Default::default()
     };
     Arc::new(ConnectionLimiter::new(&cfg, Arc::clone(metrics)))
 }

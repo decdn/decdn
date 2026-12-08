@@ -6,15 +6,16 @@
 //! `pending(operator)`. `sweep` sends a batch of shares: the operator's own,
 //! plus any `--with` operators that agree to share the governance-chain
 //! receive. The pool burns the batch total over CCTP V2 to the governance
-//! chain's `CctpSweepReceiver` once it reaches `minSweep`, with one
-//! `SweepShare` (operator, served bytes, amount) per swept operator as the
-//! hook data. CCTP then needs an attestation from Circle's attestation
-//! service (Iris). `receive-sweeps` finds every batch that carried the
-//! operator's share, fetches its message and attestation once, waits while
-//! the attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
+//! chain's `CctpSweepReceiver` when it is non-zero, with one `SweepShare`
+//! (operator, amount) per swept operator as the hook data. The
+//! pool sets no floor, and this command sends whenever the batch total is
+//! non-zero. CCTP then needs an attestation from Circle's attestation service
+//! (Iris). `receive-sweeps` finds every batch that carried the operator's
+//! share, fetches its message and attestation once, waits while the
+//! attestation is pending, and calls `CctpSweepReceiver.receiveSweep`
 //! once per message, which mints the USDC and deposits each entry's share
-//! into `FeeRouter`. Both calls are permissionless; the operator runs them by
-//! hand, and no daemon task does.
+//! into `FeeRouter`. `sweep` and `receiveSweep` are both permissionless; the
+//! operator runs them by hand, and no daemon task does.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +33,9 @@ use decdn_incentive::tx::{SendOutcome, send_for_receipt};
 use serde::{Deserialize, Serialize};
 
 use super::chain_ctx;
-use super::node::earnings_chain::{bounded, scan_failed, scan_progress, scan_span, scan_targets};
+use super::node::earnings_chain::{
+    RPC_CALL_TIMEOUT, bounded, scan_failed, scan_progress, scan_span, scan_targets,
+};
 use super::node::format_usdc;
 
 mod iris;
@@ -48,41 +51,30 @@ pub(crate) struct PendingShare {
     pub(crate) micro_usdc: u64,
 }
 
-/// What `sweep` does with one pool, from the batch's pending shares and
-/// `minSweep`.
+/// What `sweep` does with one pool, from the batch's pending shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SweepPlan {
-    /// The batch total has reached `minSweep`: send `sweep(operators)`.
+    /// The batch total is non-zero: send `sweep(operators)`.
     Send {
         /// The operators with a share, in input order.
         operators: Vec<Address>,
         /// The batch total, micro-USDC.
         total: u64,
     },
-    /// The batch total is under `minSweep`, or zero: the pool would revert
-    /// `BelowMinSweep`, so nothing is sent.
-    Below {
-        /// The batch total, micro-USDC.
-        total: u64,
-        /// The pool's `minSweep`, micro-USDC.
-        min_sweep: u64,
-    },
+    /// No listed operator has a share: the pool would revert
+    /// `NothingToSweep`, so nothing is sent.
+    Empty,
 }
 
-/// The plan for the shares `shares` against `min_sweep`. The batch keeps
-/// each operator with a share once, in input order, and leaves out the rest,
-/// as the pool does. The pool sends a total at or above `minSweep` and never
-/// an empty one.
+/// The plan for the shares `shares`. The batch keeps each operator with a
+/// share once, in input order, and leaves out the rest, as the pool does. The
+/// pool sends any non-zero total and never an empty batch.
 ///
 /// # Errors
 ///
 /// The batch holds more than `max_batch` operators: the pool reverts
 /// `BadSweepBatch`.
-pub(crate) fn plan_sweep(
-    shares: &[PendingShare],
-    min_sweep: u64,
-    max_batch: usize,
-) -> anyhow::Result<SweepPlan> {
+pub(crate) fn plan_sweep(shares: &[PendingShare], max_batch: usize) -> anyhow::Result<SweepPlan> {
     let mut operators: Vec<Address> = Vec::with_capacity(shares.len());
     let mut total = 0u64;
     for share in shares {
@@ -97,8 +89,8 @@ pub(crate) fn plan_sweep(
         "{} operators have a share, but one sweep carries at most {max_batch}; pass fewer --with",
         operators.len()
     );
-    Ok(if total == 0 || total < min_sweep {
-        SweepPlan::Below { total, min_sweep }
+    Ok(if total == 0 {
+        SweepPlan::Empty
     } else {
         SweepPlan::Send { operators, total }
     })
@@ -211,8 +203,25 @@ pub(crate) struct SweptShare {
     pub(crate) operator: Address,
     /// The share sent, micro-USDC.
     pub(crate) micro_usdc: u64,
-    /// The served bytes sent with it.
-    pub(crate) served_bytes: u64,
+}
+
+/// What `decdn node sweep` did with one pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SweepOutcome {
+    /// The sweep confirmed with its `SweepSent` event.
+    Swept,
+    /// No listed operator has a share: nothing is sent.
+    NothingPending,
+    /// A dry run whose simulated sweep passes: nothing is sent.
+    DryRun,
+    /// A dry run whose simulated sweep reverts: nothing is sent.
+    WouldRevert,
+    /// The sweep was sent and failed, or its outcome is unknown.
+    Failed,
+    /// The pool has a share, but an earlier pool's sweep failed, so the run
+    /// stops before this pool's sweep.
+    NotSent,
 }
 
 /// One pool's line of `decdn node sweep` output.
@@ -220,16 +229,19 @@ pub(crate) struct SweptShare {
 struct SweepLine {
     /// The pool, as a CAIP-10 account.
     pool: String,
-    /// `swept`, `below_min_sweep` or `dry_run`.
-    outcome: &'static str,
+    /// What the run did with the pool.
+    outcome: SweepOutcome,
     /// Each listed operator's pending share before the sweep: this operator
     /// first, then each `--with` operator.
     pending: Vec<PendingShare>,
+    /// The operators the sweep carries: each listed operator with a share,
+    /// once, in listed order. Empty when nothing is pending.
+    batch: Vec<Address>,
     /// The batch total before the sweep, micro-USDC.
     total_micro_usdc: u64,
-    /// The pool's `minSweep`, micro-USDC.
-    min_sweep_micro_usdc: u64,
-    /// The sweep transaction, when one was sent.
+    /// The sweep transaction, once one is broadcast: a sweep that confirms, a
+    /// sweep that reverts, or a sweep whose receipt is not read and that can
+    /// still confirm. `error` says which of the last two.
     tx: Option<String>,
     /// Each swept operator's share, from the `Swept` events.
     swept: Vec<SweptShare>,
@@ -238,48 +250,116 @@ struct SweepLine {
     /// The bridge fee the `SweepSent` event says the sweep allowed,
     /// micro-USDC.
     max_fee_micro_usdc: Option<u64>,
+    /// Why the sweep failed or would revert, with RPC URLs removed.
+    error: Option<String>,
 }
 
 impl SweepLine {
+    /// A line for `pool` with nothing read: nothing pending, nothing sent.
+    const fn new(pool: String) -> Self {
+        Self {
+            pool,
+            outcome: SweepOutcome::NothingPending,
+            pending: Vec::new(),
+            batch: Vec::new(),
+            total_micro_usdc: 0,
+            tx: None,
+            swept: Vec::new(),
+            sent_micro_usdc: None,
+            max_fee_micro_usdc: None,
+            error: None,
+        }
+    }
+
+    /// End the line as `outcome` with the reason `err`, its whole cause chain
+    /// with RPC URLs removed. What the line already holds, such as a
+    /// broadcast sweep's transaction, stays.
+    fn fail(&mut self, outcome: SweepOutcome, err: &anyhow::Error) {
+        self.outcome = outcome;
+        self.error = Some(decdn_common::redact::sanitize_err_chain(err));
+    }
+
+    /// The listed operators the batch leaves out, each once: the operators
+    /// with nothing pending.
+    fn skipped(&self) -> Vec<Address> {
+        let mut skipped: Vec<Address> = Vec::new();
+        for share in &self.pending {
+            if !self.batch.contains(&share.operator) && !skipped.contains(&share.operator) {
+                skipped.push(share.operator);
+            }
+        }
+        skipped
+    }
+
     /// The human-readable form: one line for the pool, then one per swept
     /// operator.
     fn text(&self) -> String {
-        let base = format!(
-            "pool={} total_usdc={} min_sweep_usdc={} operators={}",
-            self.pool,
-            format_usdc(self.total_micro_usdc),
-            format_usdc(self.min_sweep_micro_usdc),
-            self.pending.iter().filter(|p| p.micro_usdc > 0).count()
-        );
-        match (self.outcome, &self.tx) {
-            ("swept", Some(tx)) => std::iter::once(format!(
-                "{base} tx={tx} sent_usdc={} max_fee_usdc={}",
+        let batch = if self.batch.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " total_usdc={} operators={}",
+                format_usdc(self.total_micro_usdc),
+                self.batch.len()
+            )
+        };
+        let skipped = self.skipped();
+        let skipped = if self.batch.is_empty() || skipped.is_empty() {
+            String::new()
+        } else {
+            let skipped: Vec<String> = skipped.iter().map(ToString::to_string).collect();
+            format!(" skipped={}", skipped.join(","))
+        };
+        let tx = self
+            .tx
+            .as_deref()
+            .map(|tx| format!(" tx={tx}"))
+            .unwrap_or_default();
+        let error = self.error.as_deref().unwrap_or("unknown error");
+        let base = format!("pool={}{batch}{skipped}{tx}", self.pool);
+        let head = match self.outcome {
+            SweepOutcome::Swept => format!(
+                "{base} sent_usdc={} max_fee_usdc={}",
                 format_usdc(self.sent_micro_usdc.unwrap_or(0)),
                 format_usdc(self.max_fee_micro_usdc.unwrap_or(0))
-            ))
+            ),
+            SweepOutcome::NothingPending => format!("{base} (nothing pending; nothing sent)"),
+            SweepOutcome::DryRun => {
+                format!("{base} (dry run: the simulated sweep passes; nothing sent)")
+            }
+            SweepOutcome::WouldRevert => {
+                format!("{base} (dry run: the sweep would revert: {error}; nothing sent)")
+            }
+            SweepOutcome::Failed => format!("{base} (failed: {error})"),
+            SweepOutcome::NotSent => format!("{base} (not sent: an earlier pool's sweep failed)"),
+        };
+        std::iter::once(head)
             .chain(self.swept.iter().map(|share| {
                 format!(
-                    "  operator={} swept_usdc={} served_bytes={}",
+                    "  operator={} swept_usdc={}",
                     share.operator,
-                    format_usdc(share.micro_usdc),
-                    share.served_bytes
+                    format_usdc(share.micro_usdc)
                 )
             }))
             .collect::<Vec<_>>()
-            .join("\n"),
-            ("dry_run", _) => format!("{base} (dry run: would sweep)"),
-            _ => format!("{base} (below minSweep; nothing sent)"),
-        }
+            .join("\n")
     }
 }
 
 /// `decdn node sweep`.
 ///
+/// The command reads and plans every pool before it sends anything, so a
+/// failed read sends no transaction. It then sends each pool's sweep in
+/// turn and stops at the first sweep that fails. It prints every pool's
+/// line, including each broadcast sweep's transaction, before it returns
+/// the error. A dry run simulates each sweep and sends nothing.
+///
 /// # Errors
 ///
 /// A pool, keystore or `--with` address that does not resolve, an RPC on
-/// another chain, a failed read, a batch over `MAX_SWEEP_BATCH()`, or a sweep
-/// that reverts or does not confirm.
+/// another chain, a failed read, a batch over `MAX_SWEEP_BATCH()`, a
+/// simulation that fails other than by a revert, or a pool whose line is
+/// `failed` or `would_revert`.
 pub async fn sweep(args: &cli::SweepArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let op = resolve_operator(&args.operator, global_config)?;
     let pools = chain_pools(&args.payment, &op.file)?;
@@ -292,94 +372,215 @@ pub async fn sweep(args: &cli::SweepArgs, global_config: Option<&Path>) -> anyho
         chain_ctx::load_signer_with_password_file(op.password_file.as_deref(), &op.keystore)
             .await?;
     let operators: Vec<Address> = std::iter::once(signer.address()).chain(others).collect();
-    let mut lines = Vec::with_capacity(pools.len());
+    let mut planned = Vec::with_capacity(pools.len());
     for pool in &pools {
-        lines.push(sweep_pool(pool, &signer, &operators, args.operator.dry_run).await?);
+        let account = pool.deployment.pool_account().to_string();
+        let chain_id = pool.deployment.chain_id;
+        decdn_client::provider::ensure_chain_id(&pool.rpc_url, chain_id, &account).await?;
+        let provider = decdn_client::provider::build_provider(&pool.rpc_url, chain_id, &signer)?;
+        let contract = PaymentPool::new(pool.deployment.payment_pool, provider);
+        let line = plan_on(&contract, account.clone(), &operators)
+            .await
+            .with_context(|| format!("reading {account}; no sweep was sent"))?;
+        planned.push((contract, line));
     }
-    print_lines(&lines, args.operator.json, SweepLine::text)
+    let lines = run_planned(planned, args.operator.dry_run).await?;
+    print_lines(&lines, args.operator.json, SweepLine::text)?;
+    refused_pools(&lines)
 }
 
-/// Read the listed operators' shares in one pool and send the batch's sweep
-/// when the plan says so.
-async fn sweep_pool(
-    pool: &PaymentPoolChain,
-    signer: &alloy::signers::local::PrivateKeySigner,
+/// An error naming each pool whose line is `failed` or `would_revert`, and
+/// each pool the run did not send, or `Ok` when every pool's line is clean.
+fn refused_pools(lines: &[SweepLine]) -> anyhow::Result<()> {
+    let named = |outcomes: &[SweepOutcome]| -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|line| outcomes.contains(&line.outcome))
+            .map(|line| line.pool.as_str())
+            .collect()
+    };
+    let failed = named(&[SweepOutcome::Failed, SweepOutcome::WouldRevert]);
+    let not_sent = named(&[SweepOutcome::NotSent]);
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let rest = if not_sent.is_empty() {
+        String::new()
+    } else {
+        format!("; not sent: {}", not_sent.join(", "))
+    };
+    anyhow::bail!(
+        "the sweep failed on {}{rest}; each pool's line gives its error",
+        failed.join(", ")
+    )
+}
+
+/// Read the listed operators' shares in the pool `contract`, named `pool`,
+/// and plan its batch.
+///
+/// # Errors
+///
+/// A failed read, or a batch over `MAX_SWEEP_BATCH()`.
+async fn plan_on<P: Provider>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    pool: String,
     operators: &[Address],
-    dry_run: bool,
 ) -> anyhow::Result<SweepLine> {
-    let account = pool.deployment.pool_account().to_string();
-    let chain_id = pool.deployment.chain_id;
-    decdn_client::provider::ensure_chain_id(&pool.rpc_url, chain_id, &account).await?;
-    let provider = decdn_client::provider::build_provider(&pool.rpc_url, chain_id, signer)?;
-    let contract = PaymentPool::new(pool.deployment.payment_pool, &provider);
-    let mut pending = Vec::with_capacity(operators.len());
+    let mut line = SweepLine::new(pool);
     for &operator in operators {
         let share = bounded(
-            "PaymentPool.pending(operator)",
+            &format!("PaymentPool.pending({operator})"),
             contract.pending(operator).call(),
         )
         .await?;
-        pending.push(PendingShare {
+        line.pending.push(PendingShare {
             operator,
-            micro_usdc: u64::try_from(share.usdcAmount).unwrap_or(u64::MAX),
+            micro_usdc: u64::try_from(share).unwrap_or(u64::MAX),
         });
     }
-    let min_sweep = bounded("PaymentPool.minSweep()", contract.minSweep().call()).await?;
     let max_batch = bounded(
         "PaymentPool.MAX_SWEEP_BATCH()",
         contract.MAX_SWEEP_BATCH().call(),
     )
     .await?;
-    let plan = plan_sweep(
-        &pending,
-        min_sweep,
+    if let SweepPlan::Send { operators, total } = plan_sweep(
+        &line.pending,
         usize::try_from(max_batch).unwrap_or(usize::MAX),
-    )
-    .with_context(|| format!("sweeping {account}"))?;
-    let total = match &plan {
-        SweepPlan::Send { total, .. } | SweepPlan::Below { total, .. } => *total,
-    };
-    let mut line = SweepLine {
-        pool: account.clone(),
-        outcome: "below_min_sweep",
-        pending,
-        total_micro_usdc: total,
-        min_sweep_micro_usdc: min_sweep,
-        tx: None,
-        swept: Vec::new(),
-        sent_micro_usdc: None,
-        max_fee_micro_usdc: None,
-    };
-    let SweepPlan::Send { operators, .. } = plan else {
-        return Ok(line);
-    };
-    if dry_run {
-        line.outcome = "dry_run";
-        return Ok(line);
+    )? {
+        line.batch = operators;
+        line.total_micro_usdc = total;
     }
+    Ok(line)
+}
+
+/// Simulate or send each planned pool's sweep, in order. A live run stops
+/// at the first sweep that fails: each pool after it with a batch reads
+/// `not_sent`. A dry run simulates every pool.
+///
+/// # Errors
+///
+/// A simulation that fails other than by a revert. Nothing is sent in a dry
+/// run, so this ends the run before any line is printed.
+async fn run_planned<P: Provider>(
+    planned: Vec<(PaymentPool::PaymentPoolInstance<P>, SweepLine)>,
+    dry_run: bool,
+) -> anyhow::Result<Vec<SweepLine>> {
+    let mut lines = Vec::with_capacity(planned.len());
+    let mut stopped = false;
+    for (contract, mut line) in planned {
+        if line.batch.is_empty() {
+            // Nothing pending: the line stays `nothing_pending`.
+        } else if dry_run {
+            simulate_on(&contract, &mut line)
+                .await
+                .with_context(|| format!("simulating the sweep of {}", line.pool))?;
+        } else if stopped {
+            line.outcome = SweepOutcome::NotSent;
+        } else if let Err(err) = send_on(&contract, &mut line).await {
+            line.fail(SweepOutcome::Failed, &err);
+            stopped = true;
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+/// Run the planned sweep of `line` as an `eth_call`. A pass makes the line
+/// `dry_run`. A revert makes it `would_revert`, with or without revert data.
+/// The line names the pool's error when it is one of the pool's own, and
+/// otherwise decodes an `Error(string)` or `Panic(uint256)` reason.
+///
+/// # Errors
+///
+/// The call fails other than by a revert: a timeout or a transport error.
+async fn simulate_on<P: Provider>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    line: &mut SweepLine,
+) -> anyhow::Result<()> {
+    let sweep = contract.sweep(line.batch.clone());
+    let err = match tokio::time::timeout(RPC_CALL_TIMEOUT, sweep.call().into_future()).await {
+        Ok(Ok(_)) => {
+            line.outcome = SweepOutcome::DryRun;
+            return Ok(());
+        }
+        Ok(Err(err)) => err,
+        Err(_) => anyhow::bail!(
+            "PaymentPool.sweep did not answer within {}s",
+            RPC_CALL_TIMEOUT.as_secs()
+        ),
+    };
+    if !is_revert(&err) {
+        return Err(anyhow::Error::new(err).context("PaymentPool.sweep"));
+    }
+    let reason = err.as_revert_data().and_then(|data| revert_reason(&data));
+    let err = anyhow::Error::new(err);
+    line.fail(
+        SweepOutcome::WouldRevert,
+        &match reason {
+            Some(reason) => err.context(reason),
+            None => err,
+        },
+    );
+    Ok(())
+}
+
+/// Whether `err` is the node's answer that the call reverts. A revert answer
+/// can carry no revert data, as a bare `revert()` does.
+fn is_revert(err: &alloy::contract::Error) -> bool {
+    let alloy::contract::Error::TransportError(err) = err else {
+        return false;
+    };
+    err.as_error_resp()
+        .is_some_and(|resp| resp.message.contains("revert"))
+}
+
+/// The reason in the revert data `data`: one of the pool's own errors by
+/// name, else a decoded `Error(string)` or `Panic(uint256)`.
+fn revert_reason(data: &[u8]) -> Option<String> {
+    let selector = <[u8; 4]>::try_from(data.get(..4)?).ok()?;
+    PaymentPool::PaymentPoolErrors::signature_by_selector(selector)
+        .map(|named| format!("the pool reverts {named}"))
+        .or_else(|| alloy::sol_types::decode_revert_reason(data))
+}
+
+/// Send the planned sweep of `line` and fill the line from its receipt.
+///
+/// # Errors
+///
+/// The sweep is not sent, reverts, or does not confirm, or its receipt
+/// carries no `SweepSent` event. The line keeps the transaction of any
+/// sweep that was broadcast.
+async fn send_on<P: Provider>(
+    contract: &PaymentPool::PaymentPoolInstance<P>,
+    line: &mut SweepLine,
+) -> anyhow::Result<()> {
+    let pool = *contract.address();
     let mut outcome = SendOutcome::NotSent;
-    let receipt = send_for_receipt(
-        contract.sweep(operators),
-        &format!("PaymentPool.sweep on {account}"),
-        Some("re-run `decdn node sweep`: a share already swept reads as nothing pending"),
+    let sent = send_for_receipt(
+        contract.sweep(line.batch.clone()),
+        &format!("PaymentPool.sweep on {}", line.pool),
+        Some(
+            "check the transaction before re-running `decdn node sweep`: a share already \
+             swept reads as nothing pending",
+        ),
         &mut outcome,
     )
-    .await?;
-    let sent = sweep_sent_from_receipt(&receipt, pool.deployment.payment_pool)
-        .context("the sweep landed but its receipt carries no SweepSent event")?;
-    line.outcome = "swept";
-    line.tx = Some(format!("{:#x}", receipt.transaction_hash));
-    line.swept = swept_from_receipt(&receipt, pool.deployment.payment_pool)
+    .await;
+    line.tx = outcome.tx().map(|tx| format!("{tx:#x}"));
+    let receipt = sent?;
+    line.swept = swept_from_receipt(&receipt, pool)
         .into_iter()
         .map(|swept| SweptShare {
             operator: swept.operator,
             micro_usdc: u64::try_from(swept.amount).unwrap_or(u64::MAX),
-            served_bytes: u64::try_from(swept.servedBytes).unwrap_or(u64::MAX),
         })
         .collect();
+    let sent = sweep_sent_from_receipt(&receipt, pool)
+        .context("the sweep landed but its receipt carries no SweepSent event")?;
+    line.outcome = SweepOutcome::Swept;
     line.sent_micro_usdc = Some(u64::try_from(sent.amount).unwrap_or(u64::MAX));
     line.max_fee_micro_usdc = Some(u64::try_from(sent.maxFee).unwrap_or(u64::MAX));
-    Ok(line)
+    Ok(())
 }
 
 /// The pools a sweep command acts on: `--pool`, else every configured pool,
@@ -685,6 +886,15 @@ pub(crate) async fn receive_all<P: Provider + Clone>(
     Ok(lines)
 }
 
+/// `operator`'s entry in a sweep's `shares`, micro-USDC, saturating at
+/// `u64::MAX`.
+fn operator_share(shares: Option<&[PaymentPool::SweepShare]>, operator: Address) -> Option<u64> {
+    shares?
+        .iter()
+        .find(|share| share.operator == operator)
+        .map(|share| u64::try_from(share.amount).unwrap_or(u64::MAX))
+}
+
 /// Complete the sweep `sweep`, whose payment-chain receipt is `receipt`:
 /// one line per CCTP message of the transaction. `transmitter` is the
 /// receiver's `MessageTransmitterV2`.
@@ -715,12 +925,7 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
         sweep_tx: format!("{:#x}", sweep.tx),
         outcome: outcome.to_owned(),
         batch_operators: shares.as_ref().map(Vec::len),
-        share_micro_usdc: shares.as_ref().and_then(|shares| {
-            shares
-                .iter()
-                .find(|share| share.operator == on.operator)
-                .map(|share| u64::try_from(share.amount).unwrap_or(u64::MAX))
-        }),
+        share_micro_usdc: operator_share(shares.as_deref(), on.operator),
         receive_tx,
     };
     let messages = match fetch_messages(on.client, on.iris, domain, sweep.tx, on.wait).await? {
@@ -768,10 +973,12 @@ pub(crate) async fn receive_one<P: Provider + Clone>(
         )
         .await;
         match sent {
-            Ok(receipt) => lines.push(line(
-                "received",
-                Some(format!("{:#x}", receipt.transaction_hash)),
-            )),
+            Ok(receipt) => {
+                lines.push(line(
+                    "received",
+                    Some(format!("{:#x}", receipt.transaction_hash)),
+                ));
+            }
             // Another caller may have received it between the `usedNonces`
             // read and the send: receiving is permissionless.
             Err(_) if used(nonce).await.unwrap_or(false) => {

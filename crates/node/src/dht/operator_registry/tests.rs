@@ -137,7 +137,6 @@ async fn a_page_length_mismatch_is_a_permanent_boot_fault() {
         nodeId: B256::repeat_byte(0x01),
         ethAddress: Address::repeat_byte(0x02),
         active: true,
-        lastMultiaddrUpdate: 0,
         multiaddrs: Bytes::new(),
         regionHint: String::new(),
     }];
@@ -428,7 +427,6 @@ async fn a_page_fills_the_participation_map() {
         nodeId: B256::repeat_byte(byte),
         ethAddress: Address::repeat_byte(byte),
         active: true,
-        lastMultiaddrUpdate: 0,
         multiaddrs: Bytes::new(),
         regionHint: String::new(),
     };

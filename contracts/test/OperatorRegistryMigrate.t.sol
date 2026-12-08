@@ -4,8 +4,14 @@ pragma solidity 0.8.28;
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
+import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
+
+import { OriginAssignment } from "../src/OriginAssignment.sol";
+import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
+import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
 
 import { OperatorRegistryFixture } from "./OperatorRegistry.t.sol";
+import { MockPublisherRegistry } from "./OriginAssignment.t.sol";
 
 /// @notice ERC-1271 wallet that accepts exactly one approved hash.
 contract MockErc1271Wallet {
@@ -56,7 +62,9 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.expectEmit(true, false, false, true, address(registry));
         emit OperatorRegistry.Charged(from, 750e18, cur);
         vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.EffectiveMbpsUpdated(to, cur, 250);
+        emit OperatorRegistry.EffectiveMbpsUpdated(to, cur, 0);
+        vm.expectEmit(true, false, false, true, address(registry));
+        emit OperatorRegistry.EffectiveMbpsUpdated(to, cur + 1, 250);
         vm.expectEmit(true, true, false, false, address(registry));
         emit OperatorRegistry.Migrated(from, to);
         vm.expectEmit(true, true, false, true, address(registry));
@@ -83,7 +91,6 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertTrue(info.active);
         assertEq(info.multiaddrs, hex"c0ffee");
         assertEq(info.regionHint, "us-east");
-        assertEq(info.lastMultiaddrUpdate, START_TS);
         assertEq(registry.getNodeByAddress(from).nodeId, bytes32(0));
         assertEq(registry.getRegisteredNodeCount(), 1);
         (OperatorRegistry.NodeInfo[] memory page,, uint64[] memory since, uint64[] memory bound) =
@@ -101,7 +108,9 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(paidThrough, 0);
         assertEq(registry.declaredMbps(to), 250);
         assertEq(registry.floorMbps(to), 100, "the floor carries over");
-        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250);
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 0, "the paid capacity of this epoch stays with the old address");
+        assertEq(registry.declaredMbpsAtEpoch(from, cur), 250);
+        assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 250);
         assertEq(registry.declaredMbpsAtEpoch(to, cur - 1), 0);
 
         // Tenure restarts at the current epoch, which is paid.
@@ -143,7 +152,11 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
         vm.prank(admin);
         registry.fund(to, 500e18);
-        assertEq(registry.participatingSince(to), cur + 1, "funding rejoins the new address");
+        assertEq(registry.participatingSince(to), 0, "a third-party fund starts no run");
+
+        vm.prank(to);
+        registry.rejoin();
+        assertEq(registry.participatingSince(to), cur + 1, "the new address rejoins");
         assertEq(registry.floorMbps(to), 100);
     }
 
@@ -171,6 +184,11 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.prank(from);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
         registry.bindNodeId(keccak256("fresh"), hex"01");
+
+        bytes32 movedNodeId = registry.addressToNodeId(to);
+        vm.prank(from);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
+        registry.reclaimNodeId(movedNodeId, hex"01");
 
         vm.prank(from);
         vm.expectRevert(OperatorRegistry.NodeNotActive.selector);
@@ -217,29 +235,117 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         registry.migrate(binder, hex"");
     }
 
-    /// A declaration made earlier in the migration epoch still applies from
-    /// the next epoch under the new address.
-    function test_migrate_keepsCurrentEpochCapacityAfterDeclare() public {
+    /// A declaration made earlier in the migration epoch applies from the
+    /// next epoch under the new address, which holds no capacity before it.
+    function test_migrate_declarationAppliesNextEpoch() public {
         _warpEpochs(2);
         uint64 cur = _ep();
         vm.prank(from);
         registry.declareMbps(400);
         _migrate();
-        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250, "the current epoch keeps its capacity");
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 0, "no capacity in the migration epoch");
         assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
     }
 
-    /// In the first epoch of a run, a declaration made earlier in that epoch
-    /// still applies only from the next epoch after a migration.
-    function test_migrate_firstRunEpochKeepsCapacityAfterDeclare() public {
+    /// The same holds in the first epoch of a run.
+    function test_migrate_firstRunEpochDeclarationAppliesNextEpoch() public {
         _warpEpochs(1);
         uint64 cur = _ep();
         assertEq(registry.participatingSince(from), cur, "the run starts this epoch");
         vm.prank(from);
         registry.declareMbps(400);
         _migrate();
-        assertEq(registry.declaredMbpsAtEpoch(to, cur), 250, "the current epoch keeps its capacity");
+        assertEq(registry.declaredMbpsAtEpoch(to, cur), 0, "no capacity in the migration epoch");
         assertEq(registry.declaredMbpsAtEpoch(to, cur + 1), 400, "the declaration applies next epoch");
+    }
+
+    /// One epoch's burn buys one epoch's cap: a chain of moves in one epoch
+    /// leaves the paid capacity at the first address only.
+    function test_migrate_chainHoldsOneEpochCap() public {
+        _warpEpochs(2);
+        uint64 cur = _ep();
+        _migrate();
+        uint256 thirdPk = 0xF00D;
+        address third = vm.addr(thirdPk);
+        bytes memory sig = _accept(thirdPk, to, third);
+        vm.prank(to);
+        registry.migrate(third, sig);
+
+        uint256 capacity = registry.declaredMbpsAtEpoch(from, cur) + registry.declaredMbpsAtEpoch(to, cur)
+            + registry.declaredMbpsAtEpoch(third, cur);
+        assertEq(capacity, 250, "the three addresses hold one cap between them");
+        assertFalse(registry.isParticipating(from, cur));
+        assertFalse(registry.isParticipating(to, cur));
+        assertEq(registry.declaredMbpsAtEpoch(third, cur + 1), 250, "the run carries its capacity forward");
+    }
+
+    /// The ownership message `sender` signs for `nodeId` at its current nonce.
+    function _ownershipMessage(bytes32 nodeId, address sender) internal view returns (bytes32) {
+        return keccak256(
+            abi.encodePacked(
+                registry.NODE_ID_OWNERSHIP_TAG(),
+                address(registry),
+                nodeId,
+                sender,
+                block.chainid,
+                registry.registrationNonce(nodeId)
+            )
+        );
+    }
+
+    /// The move uses up the NodeId's registration nonce, so the ownership
+    /// signature the old address registered with opens nothing afterwards.
+    function test_migrate_bumpsRegistrationNonce() public {
+        bytes32 nodeId = _nodeId(from);
+        uint64 nonce = registry.registrationNonce(nodeId);
+        _migrate();
+        assertEq(registry.registrationNonce(nodeId), nonce + 1);
+    }
+
+    /// The old address replays the signature it registered with. The verifier
+    /// accepts that one message only. The registry refuses the old address
+    /// before it checks the signature.
+    function test_migrate_oldAddressCannotReclaimWithItsRegistrationSignature() public {
+        bytes32 nodeId = _nodeId(from);
+        bytes memory registrationSig = hex"01";
+        bytes32 registeredMessage = _ownershipMessage(nodeId, from);
+        _migrate();
+
+        verifier.setAccept(false);
+        vm.mockCall(
+            address(verifier),
+            abi.encodeCall(IEd25519Verifier.verify, (nodeId, registeredMessage, registrationSig)),
+            abi.encode(true)
+        );
+        vm.prank(from);
+        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
+        registry.reclaimNodeId(nodeId, registrationSig);
+
+        assertTrue(registry.isRegistered(to));
+        assertEq(registry.nodeIdToAddress(nodeId), to);
+    }
+
+    /// The move kills every ownership signature at the old nonce, including one
+    /// made for an address other than the old holder.
+    function test_migrate_killsOutstandingOwnershipSignatureForAnotherAddress() public {
+        bytes32 nodeId = _nodeId(from);
+        address holder = makeAddr("holder");
+        bytes memory staleSig = hex"02";
+        bytes32 staleMessage = _ownershipMessage(nodeId, holder);
+        _migrate();
+
+        verifier.setAccept(false);
+        vm.mockCall(
+            address(verifier),
+            abi.encodeCall(IEd25519Verifier.verify, (nodeId, staleMessage, staleSig)),
+            abi.encode(true)
+        );
+        vm.prank(holder);
+        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
+        registry.reclaimNodeId(nodeId, staleSig);
+
+        assertEq(registry.nodeIdToAddress(nodeId), to);
+        assertTrue(registry.isRegistered(to));
     }
 
     /// A deposit someone funded to the target joins the moved deposit, so
@@ -285,9 +391,9 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         vm.expectRevert(OperatorRegistry.InvalidAcceptance.selector);
         registry.migrate(to, hex"");
 
-        // Signed under terms governance has since replaced.
+        // Signed under terms the foundation has since replaced.
         bytes memory stale = _accept(NEW_PK, from, to);
-        vm.prank(admin);
+        vm.prank(foundation);
         registry.setCurrentTermsHash(keccak256("decdn operator terms v2"));
         vm.prank(from);
         vm.expectRevert(OperatorRegistry.InvalidAcceptance.selector);
@@ -340,5 +446,51 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertEq(registry.nodeIdBoundEpoch(to), _ep());
         assertEq(registry.nodeIdToAddress(_nodeId(from)), address(0));
         assertEq(registry.getNodeByAddress(to).nodeId, rotated);
+    }
+
+    /// `OriginAssignment` over this registry, with `from` seated in one
+    /// namespace by a vetted publisher.
+    function _seatFrom(uint256 ns) internal returns (OriginAssignment oa) {
+        address publisher = makeAddr("publisher");
+        MockPublisherRegistry publishers = new MockPublisherRegistry();
+        publishers.setOwner(ns, publisher);
+        ManualVettingPolicy policy = new ManualVettingPolicy(admin, admin);
+        vm.prank(admin);
+        policy.setVetted(publisher, true);
+        oa = new OriginAssignment(registry, publishers, IVettingPolicy(address(policy)), admin);
+        vm.prank(publisher);
+        oa.addOrigin(ns, from);
+    }
+
+    /// After `migrate`, a prune moves the origin seat to the new
+    /// address, and the namespace keeps its origin.
+    function test_migrate_pruneMovesOriginSeat() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+
+        vm.expectEmit(true, true, true, true, address(oa));
+        emit OriginAssignment.OriginMigrated(1, from, to, address(this));
+        oa.pruneInactiveOrigin(1, from);
+
+        address[] memory seats = oa.getOrigins(1);
+        assertEq(seats.length, 1);
+        assertEq(seats[0], to);
+        assertEq(oa.assignedNamespaceCount(), 1);
+    }
+
+    /// The seat follows two moves to the registered end of the chain.
+    function test_migrate_pruneFollowsChainedMoves() public {
+        OriginAssignment oa = _seatFrom(1);
+        _migrate();
+        uint256 thirdPk = 0xF00D;
+        address third = vm.addr(thirdPk);
+        bytes memory sig = _accept(thirdPk, to, third);
+        vm.prank(to);
+        registry.migrate(third, sig);
+
+        oa.pruneInactiveOrigin(1, from);
+
+        assertTrue(oa.isAuthorizedOrigin(1, third));
+        assertFalse(oa.isAuthorizedOrigin(1, to));
     }
 }

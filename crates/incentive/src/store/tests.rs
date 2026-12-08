@@ -20,37 +20,39 @@ fn sample(pool_id_byte: u8, signer_byte: u8) -> LaneState {
 }
 
 #[test]
-fn record_does_not_regress_registered_until() -> Result<(), StoreError> {
+fn record_does_not_regress_the_registered_terms() -> Result<(), StoreError> {
     let store = MemoryPoolStateStore::new();
     let mut st = sample(1, 2);
     st.registered_until = 0;
     store.record(&st)?; // voucher-path shape: unknown
-    store.set_registered_until(st.key(), 1_800_000_000)?; // redeemer learns expiry
-    // A later voucher record carries registered_until 0 again.
+    store.set_registered(st.key(), 5_000, 1_800_000_000)?; // redeemer learns the terms
+    // A later voucher record carries no registered terms again.
     store.record(&st)?;
     let got = store.get(st.key())?.ok_or(StoreError::Corrupt {
         pool_id: None,
         detail: "missing".into(),
     })?;
     assert_eq!(
-        got.registered_until, 1_800_000_000,
+        (got.registered_cap, got.registered_until),
+        (5_000, 1_800_000_000),
         "record must not clobber to 0"
     );
     Ok(())
 }
 
 #[test]
-fn set_registered_until_is_monotone() -> Result<(), StoreError> {
+fn set_registered_is_monotone_in_each_field() -> Result<(), StoreError> {
     let store = MemoryPoolStateStore::new();
     let st = sample(3, 4);
     store.record(&st)?;
-    store.set_registered_until(st.key(), 100)?;
-    store.set_registered_until(st.key(), 50)?; // lower: no-op
+    store.set_registered(st.key(), 7, 100)?;
+    store.set_registered(st.key(), 9, 50)?; // the lower expiry is a no-op
+    store.set_registered(st.key(), 8, 0)?; // the lower cap too
     let got = store.get(st.key())?.ok_or(StoreError::Corrupt {
         pool_id: None,
         detail: "x".into(),
     })?;
-    assert_eq!(got.registered_until, 100);
+    assert_eq!((got.registered_cap, got.registered_until), (9, 100));
     Ok(())
 }
 

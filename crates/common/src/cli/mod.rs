@@ -39,7 +39,7 @@ pub use key_gen::KeyGenArgs;
 pub use node::{
     ChainArgs, DEFAULT_DEPOSIT_EPOCHS, DeclareArgs, DepositArgs, DepositCommand, DepositFundArgs,
     DepositRejoinArgs, DepositWithdrawArgs, DeregisterArgs, DoctorArgs, DrainArgs, EarningsArgs,
-    EvictArgs, HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs,
+    EvictArgs, HealthArgs, LanesArgs, LookupArgs, NodeArgs, NodeCommand, OperatorKeyArgs, PokeArgs,
     ReceiveSweepsArgs, RegisterArgs, ReloadArgs, RotateKeyArgs, RotateKeyTarget, StatusArgs,
     SweepArgs, TopArgs, UpdateMultiaddrsArgs, UpdateRegionArgs,
 };

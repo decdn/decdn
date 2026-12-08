@@ -22,7 +22,7 @@ uint256 constant SWEEP_BATCH_LIMIT = 32;
 ///         PaymentPool, ADR 016 § Bridge adapters). One funded USDC pool backs
 ///         payments from many capped signers to many nodes. A redemption pays
 ///         `operatorBps` to the redeemer in the same transaction and accrues
-///         the rest, with the paid-proportional served bytes, in `pending`.
+///         the rest in `pending`.
 ///         `sweep` sends a batch of operators' `pending` to the governance
 ///         chain in one bridge transfer through the variant's bridge.
 /// @dev    No governance, no roles, no setters: every parameter is a
@@ -67,9 +67,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // EIP-712 typing (ADR 003 § EIP-712 Voucher Signature)
     // -----------------------------------------------------------------
 
-    /// @dev Signed by the pool owner or one of its issuers, verified once per
-    ///      signer on first redemption. Names
-    ///      no provider: a capability is valid at every node.
+    /// @dev Signed by the pool owner or one of its issuers, verified when it
+    ///      raises a registered term. Names no provider: a capability is valid
+    ///      at every node.
     bytes32 public constant CAPABILITY_TYPEHASH =
         keccak256("Capability(address signer,uint256 spendingCap,bytes32 poolId,uint64 expiry)");
 
@@ -102,15 +102,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     uint32 public immutable disputeWindow;
 
     /// @notice Share of each redemption paid to the redeemer in the same
-    ///         transaction, in bps (6000 in the reference deployment).
+    ///         transaction, in bps (9000 in the reference deployment).
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable operatorBps;
-
-    /// @notice Smallest batch total `sweep` sends, in USDC base units. Each
-    ///         sweep costs one receive on the governance chain, so the batch
-    ///         total, not each operator's share, must cover it.
-    // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    uint64 public immutable minSweep;
 
     /// @notice Minimum credited `openPool` deposit in USDC base units. `0`
     ///         leaves the Sybil floor dormant. `topUp` is exempt.
@@ -152,31 +146,24 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         uint64 bytesDelivered;
     }
 
-    /// @dev One slot. The unswept protocol share of one operator and the
-    ///      paid-proportional bytes that ride with it.
-    struct Pending {
-        uint192 servedBytes;
-        uint64 usdc;
-    }
-
     /// @notice One operator's entry in a sweep. The bridge payload is
     ///         `abi.encode(SweepShare[])`, in `sweep` input order.
     struct SweepShare {
         address operator;
-        uint256 servedBytes;
         uint256 amount;
     }
 
     mapping(bytes32 poolId => Pool) internal pools;
 
-    /// @notice Per-signer authorization, set once on the signer's first
-    ///         redemption.
+    /// @notice Per-signer authorization: the larger value of each term over
+    ///         every capability landed for the signer.
     mapping(bytes32 poolId => mapping(address signer => Authorization)) public authorized;
 
     /// @notice Per-`(pool, signer, provider)` redemption lane.
     mapping(bytes32 poolId => mapping(address signer => mapping(address provider => Lane))) public watermark;
 
-    mapping(address operator => Pending) internal _pending;
+    /// @dev The unswept protocol share of each operator, in USDC base units.
+    mapping(address operator => uint64) internal _pending;
 
     /// @notice The last second at which `issuer` may sign capabilities for
     ///         `poolId`: `type(uint64).max` while active, `0` if never set,
@@ -250,9 +237,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     /// @notice `reclaim` refunded `ownerRefund` and closed the pool.
     event PoolReclaimed(bytes32 indexed poolId, address indexed owner, uint256 ownerRefund);
 
-    /// @notice `sweep` sent `amount` and `servedBytes` for `operator` to the
-    ///         governance chain. Emitted once per operator in the batch.
-    event Swept(address indexed operator, uint256 servedBytes, uint256 amount);
+    /// @notice `sweep` sent `amount` for `operator` to the governance chain.
+    ///         Emitted once per operator in the batch.
+    event Swept(address indexed operator, uint256 amount);
 
     /// @notice `sweep` handed one batch total `amount` to the bridge. `maxFee`
     ///         is the bridge fee the sweep allowed.
@@ -280,8 +267,8 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     error GraceWindowActive();
     /// @notice Batch view arrays differ in length.
     error LengthMismatch();
-    /// @notice The batch total is below `minSweep`.
-    error BelowMinSweep(uint256 total, uint256 minSweep);
+    /// @notice No listed operator holds a pending share.
+    error NothingToSweep();
     /// @notice A sweep batch is empty or longer than `MAX_SWEEP_BATCH`.
     error BadSweepBatch(uint256 length);
     /// @notice `pause` or `unpause` from an address other than `pauser`.
@@ -296,23 +283,16 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     /// @param usdc_          Native USDC on this chain.
     /// @param disputeWindow_ Grace window in seconds.
     /// @param operatorBps_   Same-transaction operator share (at most 10000).
-    /// @param minSweep_      Smallest sweep batch total in USDC base units.
     /// @param minDeposit_    Minimum credited `openPool` deposit (`0` is dormant).
     /// @param pauser_        The address that may pause inflows.
-    constructor(
-        IERC20 usdc_,
-        uint32 disputeWindow_,
-        uint256 operatorBps_,
-        uint64 minSweep_,
-        uint64 minDeposit_,
-        address pauser_
-    ) EIP712("PaymentPool", "1") {
+    constructor(IERC20 usdc_, uint32 disputeWindow_, uint256 operatorBps_, uint64 minDeposit_, address pauser_)
+        EIP712("PaymentPool", "1")
+    {
         if (address(usdc_) == address(0) || pauser_ == address(0)) revert ZeroAddress();
         if (operatorBps_ > BPS_DENOMINATOR) revert OperatorBpsAboveWhole(operatorBps_);
         usdc = usdc_;
         disputeWindow = disputeWindow_;
         operatorBps = operatorBps_;
-        minSweep = minSweep_;
         minDeposit = minDeposit_;
         pauser = pauser_;
         DOMAIN_SEPARATOR = _domainSeparatorV4();
@@ -480,8 +460,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     /// @notice The sole redemption entry point (ADR 003 § Batch redemption):
     ///         per pool, register every capability, then redeem every voucher.
     ///         Pays `operatorBps` of the total paid to `msg.sender` in the same
-    ///         transaction and accrues the rest, with the paid-proportional
-    ///         served bytes, in `pending[msg.sender]`. The pool clamps no bytes.
+    ///         transaction and accrues the rest in `pending[msg.sender]`.
     /// @dev    A claim that is caller error is skipped with no state written
     ///         and reported in one `ClaimsRejected`: a closed pool skips its
     ///         group, a capability signed by neither the owner nor an issuer
@@ -491,16 +470,13 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     ///         bad claim never blocks the rest of the batch. Every lane advance
     ///         lands before the single transfer.
     function redeemMany(PoolBatch[] calldata batches) external nonReentrant returns (uint256 totalPaid) {
-        uint256 totalBytes = 0;
         RejectLog memory log;
         for (uint256 b = 0; b < batches.length; b++) {
             log.capacity += 1 + batches[b].capabilities.length + batches[b].vouchers.length;
         }
 
         for (uint256 b = 0; b < batches.length; b++) {
-            (uint64 poolPaid, uint256 poolBytes) = _redeemPool(batches[b], log);
-            totalPaid += poolPaid;
-            totalBytes += poolBytes;
+            totalPaid += _redeemPool(batches[b], log);
         }
 
         uint256 rejectedCount = log.count;
@@ -517,9 +493,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
 
         if (totalPaid != 0) {
             uint256 operatorShare = (totalPaid * operatorBps) / BPS_DENOMINATOR;
-            Pending storage pd = _pending[msg.sender];
-            pd.usdc += (totalPaid - operatorShare).toUint64();
-            pd.servedBytes += totalBytes.toUint192();
+            _pending[msg.sender] += (totalPaid - operatorShare).toUint64();
             if (operatorShare != 0) usdc.safeTransfer(msg.sender, operatorShare);
         }
     }
@@ -528,13 +502,14 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
     // Sweep
     // -----------------------------------------------------------------
 
-    /// @notice Send each listed operator's pending protocol share and served
-    ///         bytes to the governance chain in one bridge transfer.
+    /// @notice Send each listed operator's pending protocol share to the
+    ///         governance chain in one bridge transfer.
     ///         Permissionless. Takes 1 to `MAX_SWEEP_BATCH` operators. Skips an
     ///         entry with no pending share, so a repeated entry or an operator
-    ///         swept first by someone else never reverts the batch. Needs the
-    ///         batch total to be non-zero and at least `minSweep`. Resets every
-    ///         swept `pending` before the bridge call.
+    ///         swept first by someone else never reverts the batch. Needs a
+    ///         non-zero batch total; the caller decides when a total is worth
+    ///         the receive on the governance chain. Resets every swept
+    ///         `pending` before the bridge call.
     function sweep(address[] calldata operators) external nonReentrant {
         uint256 n = operators.length;
         if (n == 0 || n > MAX_SWEEP_BATCH) revert BadSweepBatch(n);
@@ -543,15 +518,17 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         uint256 total = 0;
         for (uint256 i = 0; i < n; i++) {
             address operator = operators[i];
-            Pending memory p = _pending[operator];
+            uint256 amount = _pending[operator];
             // slither-disable-next-line incorrect-equality
-            if (p.usdc == 0) continue;
+            if (amount == 0) continue;
             delete _pending[operator];
-            found[k++] = SweepShare({ operator: operator, servedBytes: p.servedBytes, amount: p.usdc });
-            total += p.usdc;
-            emit Swept(operator, p.servedBytes, p.usdc);
+            found[k++] = SweepShare({ operator: operator, amount: amount });
+            total += amount;
+            emit Swept(operator, amount);
         }
-        if (total == 0 || total < minSweep) revert BelowMinSweep(total, minSweep);
+        // A zero test on a summed amount, not a balance comparison.
+        // slither-disable-next-line incorrect-equality
+        if (total == 0) revert NothingToSweep();
         SweepShare[] memory shares = new SweepShare[](k);
         for (uint256 i = 0; i < k; i++) {
             shares[i] = found[i];
@@ -561,11 +538,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         _sendSweep(shares, total, fee);
     }
 
-    /// @notice An operator's unswept protocol share and the served bytes that
-    ///         ride with it.
-    function pending(address operator) external view returns (uint256 servedBytes, uint256 usdcAmount) {
-        Pending memory p = _pending[operator];
-        return (p.servedBytes, p.usdc);
+    /// @notice An operator's unswept protocol share, in USDC base units.
+    function pending(address operator) external view returns (uint256) {
+        return _pending[operator];
     }
 
     /// @dev The bridge fee a sweep of `amount` allows.
@@ -693,13 +668,9 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
 
     /// @dev Redeem one pool group for `msg.sender`: gate the pool's status,
     ///      register every capability, then redeem every voucher. Returns the
-    ///      group's paid total and paid-proportional bytes. A closed pool, or
-    ///      one past its grace window, logs one `PoolClosed` rejection and
-    ///      writes nothing.
-    function _redeemPool(PoolBatch calldata batch, RejectLog memory log)
-        internal
-        returns (uint64 poolPaid, uint256 poolBytes)
-    {
+    ///      group's paid total. A closed pool, or one past its grace window,
+    ///      logs one `PoolClosed` rejection and writes nothing.
+    function _redeemPool(PoolBatch calldata batch, RejectLog memory log) internal returns (uint64 poolPaid) {
         bytes32 poolId = batch.poolId;
         Pool storage p = pools[poolId];
 
@@ -709,7 +680,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
                 || (p.status == Status.Closing && block.timestamp >= p.disputeDeadline)
         ) {
             _logReject(log, poolId, address(0), RejectReason.PoolClosed);
-            return (0, 0);
+            return 0;
         }
 
         for (uint256 i = 0; i < batch.capabilities.length; i++) {
@@ -729,7 +700,6 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
                 });
                 settledCount++;
                 poolPaid += paid;
-                poolBytes += bytesPaid;
             }
         }
 

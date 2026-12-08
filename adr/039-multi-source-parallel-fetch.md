@@ -82,8 +82,14 @@ Local faults end the fetch, because only the user can fix them:
 
 - an escrow that no local record credits,
 - a local store or disk fault,
-- a keystore failure,
-- the client's size cap, for this item only.
+- a keystore failure.
+
+Two local faults end only their item:
+
+- the client's size cap,
+- a refusal of one entry's export destination: a permission error, a path of the wrong kind, or a file larger than the destination file system allows. The failed entry is reported, and the other entries of the bundle continue.
+
+The client scopes an export fault by where the write happened, not by the kind of the I/O error. A full or read-only disk ends every entry. A fault of the shared store ends every entry, whatever its I/O kind.
 
 A voucher rejection for the watermark of one lane can carry a bundle that heals the lane ledger. The client heals the ledger and retries the source, within a retry budget. A lane-watermark rejection that the client heals but cannot resume within the retry budget cools that source, and its range moves to another source. Each other lane keeps its own watermark. A rejection that no bundle can heal acts as `Declined` or `Unfunded` from that source ([ADR 005 § `VoucherRejected` semantics](005-protocol.md#voucherrejected-semantics)).
 
@@ -111,9 +117,9 @@ Each source is paid from the client's single pool via node-addressed vouchers on
 
 A delegated client pays from a pool it does not own, so it cannot top the pool up. Its application gets new capabilities from the pool owner, for example from a sponsor gateway. The client SDK gives the application three things for this.
 
-**The credential slot.** A delegated fetch holds its voucher credential in a `CredentialSlot`: the voucher-signing key and the owner-signed `dcap1` capability for it. The application can swap a new key and capability into the slot at any time. The SDK only receives credentials. It does not ask for them. A source provider reads the current credential when it builds a lane.
+**The credential slot.** A delegated fetch holds its voucher credential in a `CredentialSlot`: the voucher-signing key and the owner-signed `dcap1` capability for it. The application can swap a new capability into the slot at any time, for the same key or for a new one. The SDK only receives credentials. It does not ask for them. A source provider reads the current credential when it builds a lane.
 
-**Retire at a voucher boundary.** After a swap, each live lane on the old key stops its open stream at its next voucher boundary. It pays for what it received and ends. The client then builds a new lane under the new key, and the lane resumes from the delivered frontier. The client fetches no byte twice and pays for no byte twice.
+**Retire at a voucher boundary.** After a swap, each live lane stops its open streams at their next voucher boundary. It pays for what it received. The client then resumes from the delivered frontier. For the same key, the lane keeps its voucher totals, and its next open presents the new capability. For a new key, the client ends the lane and builds a new one. The client fetches no byte twice and pays for no byte twice.
 
 **The running-low signal.** The client computes the signal locally, with no chain read:
 
@@ -123,7 +129,7 @@ A delegated client pays from a pool it does not own, so it cannot top the pool u
 
 The client emits `RunningLow` when the headroom is less than the projected need plus one credit window. It also emits `RunningLow` when the capability expires inside the node expiry margin: one redeem interval plus the redeem landing slack. The application swaps in a new credential before the fetch stalls.
 
-At the exhausted candidate set, a delegated fetch waits for a swap for a bounded time (60 s by default). A swap in the wait is a recovery step, under the [progress rule](003-payments.md#funding-recovery). The fetch then makes one more pass under the new key. With no swap, the fetch ends with `FundingNeeded::NewCapability`, which names the pool and the cause: the cap is spent, the capability expired, or nodes refuse it while it still covers the work. When the capability still covers the work and nodes refuse `Unfunded`, the fetch ends at once with `FundingNeeded::PublisherPool`, which names the pool. Only the pool owner can fix that. A node also refuses `Unfunded` when the signer's registered on-chain terms are spent, and the client cannot read those terms locally. So the owner's fix is a top-up, or a capability for a new signer key.
+At the exhausted candidate set, a delegated fetch waits for a swap for a bounded time (60 s by default). A swap in the wait is a recovery step, under the [progress rule](003-payments.md#funding-recovery). The fetch then makes one more pass under the new credential. With no swap, the fetch ends with `FundingNeeded::NewCapability`, which names the pool and the cause: the cap is spent, the capability expired, or nodes refuse it while it still covers the work. When the capability still covers the work and nodes refuse `Unfunded`, the fetch ends at once with `FundingNeeded::PublisherPool`, which names the pool. Only the pool owner can fix that. A node also refuses `Unfunded` when another holder of the signer key spent the cap, and the client cannot see that spend locally. So the owner's fix is a top-up, or a new capability.
 
 ### Source diversity and per-peer memory
 

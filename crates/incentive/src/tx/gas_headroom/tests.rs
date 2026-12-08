@@ -61,9 +61,8 @@ async fn a_caller_set_limit_is_sent_unchanged() {
     assert_eq!(send_through_filler(Some(21_000)).await, vec![21_000]);
 }
 
-/// The headroom covers two fresh slots, a `FeeRouter` settle in a new epoch:
-/// a cold zero-to-nonzero `SSTORE` (22,100) each, plus the 1/64 a calling
-/// frame withholds.
+/// The headroom covers two fresh slots: a cold zero-to-nonzero `SSTORE`
+/// (22,100) each, plus the 1/64 a calling frame withholds.
 #[test]
 fn the_headroom_covers_two_fresh_slots() {
     let fresh_slots = 2 * 22_100;

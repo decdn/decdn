@@ -440,11 +440,17 @@ async fn a_failed_write_ends_the_ingest() -> anyhow::Result<()> {
 /// Assert `err` judges as this side's fault, which ends the command and
 /// blames no source.
 fn assert_local_fault(err: &anyhow::Error) {
-    use crate::fault::{Cause, FatalScope, Fault};
+    assert_local_fault_of(err, crate::fault::FatalScope::Command);
+}
+
+/// Assert `err` judges as this side's fault of `scope`, which blames no
+/// source.
+fn assert_local_fault_of(err: &anyhow::Error, scope: crate::fault::FatalScope) {
+    use crate::fault::{Cause, Fault};
     let judged = crate::fault::verdict(err);
     assert_eq!(
         (judged.fault, judged.cause),
-        (Fault::Fatal(FatalScope::Command), Cause::OurFault),
+        (Fault::Fatal(scope), Cause::OurFault),
         "{err:#}"
     );
 }
@@ -521,8 +527,8 @@ async fn a_read_only_store_dir_fails_the_ingest_as_a_local_disk_fault() -> anyho
 
 /// An export into a directory that refuses writes fails `finalize` with the
 /// `PermissionDenied` I/O error under its backend error, judged as this
-/// side's fault: the empty blob, which the call writes itself, and a blob
-/// the store exports.
+/// side's fault that ends only this blob's fetch: the empty blob, which the
+/// call writes itself, and a blob the store exports.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow::Result<()> {
@@ -551,7 +557,7 @@ async fn a_read_only_export_dir_fails_finalize_as_a_local_disk_fault() -> anyhow
             denies_permission(&err),
             "the backend error keeps its I/O source: {err:#}"
         );
-        assert_local_fault(&err);
+        assert_local_fault_of(&err, crate::fault::FatalScope::Item);
     }
     Ok(())
 }

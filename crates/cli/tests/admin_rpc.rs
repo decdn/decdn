@@ -781,6 +781,7 @@ async fn cli_drain_wait_times_out_on_stuck_stream() -> anyhow::Result<()> {
     let limiter = decdn_node::dispatch::ConnectionLimiter::new(
         &ResolvedSecurity {
             max_concurrent_handlers: u32::MAX,
+            ..Default::default()
         },
         Arc::clone(&metrics),
     );

@@ -9,8 +9,8 @@
 //! daemon's ledger decodes its own ([`settlement_from_receipt`]): the net is
 //! the transfer, the gross is `ceil(net × 10000 / operatorBps)`, and the bytes
 //! come from the operator's `PoolRedeemed` lanes in the same receipt. The
-//! pool's `pending(operator)` and `minSweep()` give the protocol share that
-//! waits for `decdn node sweep`.
+//! pool's `pending(operator)` gives the protocol share that waits for
+//! `decdn node sweep`.
 //!
 //! Period cutoffs are block numbers found per chain by a binary search over
 //! block timestamps, so the cost is a few dozen header reads however many
@@ -56,7 +56,7 @@ const WEEK_SECS: u64 = 7 * DAY_SECS;
 /// How long one RPC read may take. The read-only provider sets no request
 /// timeout of its own, and an endpoint that accepts the connection but never
 /// answers would otherwise hang the command.
-const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Await `call` for at most [`RPC_CALL_TIMEOUT`]; an elapsed deadline is an
 /// error naming `what`.
@@ -219,7 +219,7 @@ pub(super) struct PoolScan {
     /// How many of `rows`, counted from the end, landed in the `--since`
     /// period.
     pub(super) in_since: usize,
-    /// The pending protocol share and `minSweep`.
+    /// The pending protocol share.
     pub(super) share: Option<ProtocolShare>,
 }
 
@@ -368,7 +368,6 @@ async fn scan_pool(
         contract.pending(operator).call(),
     )
     .await?;
-    let min_sweep = bounded("PaymentPool.minSweep()", contract.minSweep().call()).await?;
     Ok(PoolScan {
         pool: account,
         from_unix,
@@ -377,9 +376,7 @@ async fn scan_pool(
         in_week,
         in_since,
         share: Some(ProtocolShare {
-            pending_micro_usdc: u64::try_from(pending.usdcAmount).unwrap_or(u64::MAX),
-            pending_bytes: u64::try_from(pending.servedBytes).unwrap_or(u64::MAX),
-            min_sweep_micro_usdc: min_sweep,
+            pending_micro_usdc: u64::try_from(pending).unwrap_or(u64::MAX),
         }),
     })
 }

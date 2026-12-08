@@ -2035,6 +2035,7 @@ where
     Pc: Pacer,
 {
     let extra = matches!(hold, Hold::Extra(_));
+    let credential = WorkerCredential::start(engine.credentials, &lane);
     let Engine {
         store,
         hash,
@@ -2072,10 +2073,10 @@ where
     let lane_parked = AtomicBool::new(false);
     let lane_parked_wake = Notify::new();
     loop {
-        // A swapped credential retires this lane: its last unit stopped at a
+        // A swapped credential retires this worker: its last unit stopped at a
         // voucher boundary, paid for what it received. The rest goes back to
-        // the queue, and the loop builds a lane under the new key.
-        if retired(engine.credentials, &lane) {
+        // the queue, and the loop starts a lane under the new credential.
+        if credential.retired(&lane) {
             requeue_missing(store, work, i).await?;
             {
                 let mut w = work.lock().await;
@@ -2248,7 +2249,7 @@ where
         });
         for (g_start, g_len) in gaps {
             // A retired lane opens no new leg.
-            if retired(engine.credentials, &lane) {
+            if credential.retired(&lane) {
                 break;
             }
             piece_at = g_start;
@@ -2314,7 +2315,7 @@ where
                     }
                     // Never ends: on a swap it lowers the unit's end, and the
                     // leg stops at its next voucher boundary.
-                    () = retire_on_swap(engine.credentials, &lane, &unit, g_start) => {
+                    () = credential.retire_on_swap(&lane, &unit, g_start) => {
                         UnitOutcome::Cancelled
                     }
                 }
@@ -2359,7 +2360,7 @@ where
                 // reach `end`.
                 let reached = unit.progress.frontier.load(Ordering::Acquire).min(end);
                 // A retired lane lowers its own end, with no steal.
-                let is_retired = retired(engine.credentials, &lane);
+                let is_retired = credential.retired(&lane);
                 if split < end && reached < end && !is_retired {
                     tracing::debug!(
                         %provider,
@@ -2401,6 +2402,19 @@ where
                         "cancelled leg re-queued the missing bytes of its trimmed range"
                     );
                 }
+            }
+            // A node refused the funding of a credential a swap has replaced.
+            // That says nothing about the new one, so the node is not charged:
+            // the loop top retires the worker.
+            Some(UnitOutcome::Faulted(Some(err)))
+                if credential.retired(&lane)
+                    && crate::fault::classify(&err) == Fault::Unaffordable =>
+            {
+                tracing::debug!(
+                    %provider,
+                    error = %decdn_common::redact::sanitize_err_chain(&err),
+                    "a node refused a credential that a swap has replaced"
+                );
             }
             // Stalled/faulted: re-queue the missing bytes, as for a cancel, and
             // end the worker.
@@ -2460,7 +2474,7 @@ where
         }
         // An extra worker takes one piece, then gives its stream back. A
         // retired one first re-queues what it did not receive (loop top).
-        if extra && !retired(engine.credentials, &lane) {
+        if extra && !credential.retired(&lane) {
             work.lock().await.end_extra(i);
             wake();
             return Ok(WorkerEnd {
@@ -2477,37 +2491,57 @@ where
     }
 }
 
-/// Whether `lane` signs under a key `slot` no longer holds.
-fn retired<S>(slot: Option<&CredentialSlot>, lane: &StreamCandidate<S>) -> bool {
-    slot.is_some_and(|slot| slot.is_stale(&lane.ctx))
+/// The credential one worker pays under: the slot, and the generation it held
+/// when the worker started.
+///
+/// A worker retires on any later swap, one to the same key included. It judges
+/// a swap by its own generation, not by the capability in the lane's context:
+/// the lane's streams, and a sibling entry's, share that context, so a worker
+/// that has started under the new credential renews it for all of them. A worker
+/// whose verdict could turn back that way would clear a range it has not
+/// finished.
+#[derive(Clone, Copy)]
+struct WorkerCredential<'a> {
+    slot: Option<&'a CredentialSlot>,
+    generation: u64,
 }
 
-/// Retire `unit` at its next voucher boundary once `slot` no longer holds
-/// `lane`'s key: lower its end to the chunk group its frontier reaches, at or
-/// past `start`. The leg in flight stops there on its open stream, paid for
-/// what it received ([`crate::BlobSource::stop`]). Never completes.
-async fn retire_on_swap<S>(
-    slot: Option<&CredentialSlot>,
-    lane: &StreamCandidate<S>,
-    unit: &Unit,
-    start: u64,
-) {
-    if let Some(slot) = slot {
-        loop {
-            // The generation first: a swap after it wakes the wait below.
-            let generation = slot.generation();
-            if slot.is_stale(&lane.ctx) {
-                // `SeqCst`, as a steal orders its end against the frontier.
-                let frontier = unit.progress.frontier.load(Ordering::SeqCst).max(start);
-                let group = decdn_bao_range::CHUNK_GROUP_BYTES;
-                let end = frontier.div_ceil(group).saturating_mul(group);
-                unit.stop_at.fetch_min(end, Ordering::SeqCst);
-                break;
-            }
-            slot.swapped_since(generation).await;
+impl<'a> WorkerCredential<'a> {
+    /// Start a worker of `lane` under `slot`'s current credential. A lane on
+    /// the credential's key presents its capability from here on.
+    fn start<S>(slot: Option<&'a CredentialSlot>, lane: &StreamCandidate<S>) -> Self {
+        // The generation first: a swap between the two retires the worker.
+        let generation = slot.map_or(0, CredentialSlot::generation);
+        if let Some(slot) = slot {
+            slot.renew(&lane.ctx);
         }
+        Self { slot, generation }
     }
-    std::future::pending::<()>().await;
+
+    /// Whether the slot has taken a swap since the worker started, or already
+    /// held another key or pool than `lane`'s then. Once `true`, it stays `true`.
+    fn retired<S>(self, lane: &StreamCandidate<S>) -> bool {
+        self.slot
+            .is_some_and(|slot| slot.generation() != self.generation || slot.is_stale(&lane.ctx))
+    }
+
+    /// Retire `unit` at its next voucher boundary once the worker is
+    /// [`Self::retired`]: lower its end to the chunk group its frontier reaches, at or
+    /// past `start`. The leg in flight stops there on its open stream, paid for
+    /// what it received ([`crate::BlobSource::stop`]). Never completes.
+    async fn retire_on_swap<S>(self, lane: &StreamCandidate<S>, unit: &Unit, start: u64) {
+        if let Some(slot) = self.slot {
+            if !self.retired(lane) {
+                slot.swapped_since(self.generation).await;
+            }
+            // `SeqCst`, as a steal orders its end against the frontier.
+            let frontier = unit.progress.frontier.load(Ordering::SeqCst).max(start);
+            let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+            let end = frontier.div_ceil(group).saturating_mul(group);
+            unit.stop_at.fetch_min(end, Ordering::SeqCst);
+        }
+        std::future::pending::<()>().await;
+    }
 }
 
 /// One worker's future: [`run_worker`], holding `hold`, what its stream
@@ -3434,11 +3468,13 @@ where
             let now = Instant::now();
             let deposit = pool_deposit(&deposit_rx, &started.0);
 
-            // A swapped credential: every built lane on the old key drops, so
-            // each provider's next start builds a lane under the new one. The
-            // running lanes retire themselves at their next voucher boundary.
-            // What the sources refused under the old key says nothing about
-            // the new one.
+            // A swapped credential: every built lane on another key drops, so
+            // each provider's next start builds a lane under the new one. A
+            // lane on the same key stays, with its voucher totals, and its
+            // next worker presents the new capability. The running workers
+            // retire themselves at their next voucher boundary.
+            // What the sources refused under the old credential says nothing
+            // about the new one.
             if let Some(slot) = env.credentials
                 && slot.generation() != generation_seen
             {
@@ -3812,8 +3848,8 @@ where
                     if let Some(at) = pulled_through {
                         sources.record_pull_through(provider, at);
                     }
-                    // A retired lane drops; its provider's next start builds a
-                    // lane under the current credential.
+                    // A retired lane on another key drops; its provider's next
+                    // start builds a lane under the current credential.
                     if let (LaneEnd::Retired, Some(slot)) = (&end, env.credentials) {
                         sources.drop_lanes(|lane| slot.is_stale(&lane.ctx));
                     }

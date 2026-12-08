@@ -379,9 +379,8 @@ pub struct CacheConfig {
     /// per-MB units as the wire `StreamResponse.rate_per_mb`. Absent / `0` =
     /// unlimited. Bounds what this node, as a BUYER on a cache-miss pull, will
     /// accept a provider to quote — on top of the always-applied bound to the
-    /// rate the chosen candidate quoted at discovery. This is a buyer-side ceiling; the node never bounds its own
-    /// sell rate (a rate below the on-chain delivery floor still sells and
-    /// settles, with only its vote-weight byte credit clamped at redemption).
+    /// rate the chosen candidate quoted at discovery. This is a buyer-side
+    /// ceiling; the node never bounds its own sell rate.
     pub max_rate_per_mb: Option<u64>,
     /// Single origin backend for cache pull-through (#437). Absent =>
     /// no origin (unless [`Self::origins`] is set); the node serves only
@@ -970,6 +969,23 @@ pub struct SecurityConfig {
     /// pools. Default: 256.
     /// `0` disables both caps (no concurrency limit).
     pub max_concurrent_handlers: Option<u32>,
+    /// Regions this node refuses to serve. An entry is an ISO 3166-1 alpha-2
+    /// country code (`"KP"`) or an ISO 3166-2 subdivision code (`"UA-43"`).
+    /// A request from a client whose direct IP maps to a listed country, or
+    /// to a listed subdivision, gets the `Declined` refusal. Compliance with
+    /// sanctions law is the operator's duty; this list is the operator's tool
+    /// for it. A client that arrives through a relay shows no address, and
+    /// the node serves it. Needs `geoip_database`, and a subdivision entry
+    /// needs a database that carries subdivisions (a City database).
+    /// Default: empty (no filtering).
+    pub deny_regions: Option<Vec<String>>,
+    /// Path of a `MaxMind`-format database (`GeoLite2`, DB-IP Lite, or any `.mmdb`
+    /// with `country.iso_code` and, for subdivision entries,
+    /// `subdivisions[].iso_code`) that maps client IPs to regions. The
+    /// operator supplies the file. The node reads it at startup and again on
+    /// every config reload, so replacing the file and reloading updates the
+    /// data. An address the database does not list is served. Default: unset.
+    pub geoip_database: Option<PathBuf>,
 }
 
 /// `[load_shed]` section — node-local load-shedding thresholds (overload

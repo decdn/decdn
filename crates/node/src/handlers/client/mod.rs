@@ -555,6 +555,11 @@ enum ServeRejectReason {
     BlobTooLarge,
     /// The blob is on this operator's local denylist (ADR 011 §Local Denylist).
     HashDenied,
+    /// The client's direct IP maps to a country or subdivision on this
+    /// operator's `security.deny_regions` list. Ships [`StreamError::Declined`] (see
+    /// [`Self::wire_error`]): this node will not serve the client, and the
+    /// client asks other nodes.
+    RegionDenied,
     /// The blob's deny tag is on a regional notice list this node follows
     /// (ADR 011 § Regional notice lists).
     /// Separate from [`Self::HashDenied`] for the operator's metrics ONLY — the
@@ -632,6 +637,7 @@ impl ServeRejectReason {
             | Self::RangeNotSatisfiable
             | Self::BlobTooLarge
             | Self::HashDenied
+            | Self::RegionDenied
             | Self::ChainHashDenied
             | Self::ForeignNamespaceDeclined
             | Self::Unattested => StreamError::Declined,
@@ -1573,16 +1579,16 @@ impl ClientHandler {
     /// the lane it authorizes, or `None` when the grant drops. The caller
     /// registers the lane ([`Self::register_grant`]) once the request passes its
     /// funding gates, so the voucher path serves it and the redeemer can
-    /// register the signer on its first on-chain redemption. `signer` is the
+    /// land it with the lane's next redemption. `signer` is the
     /// request's bound Ethereum address; `deployment` is the routed pool
     /// deployment with [`StreamRequest::pool_id`]; `pool_owner` is
     /// `getPool.owner` from the cached pool-view. The capability verifies against
     /// that deployment's EIP-712 domain.
     ///
     /// The check is authoritative here, not deferred: the on-chain
-    /// `PaymentPool.redeemMany` reverts the WHOLE batch on a capability signed by
-    /// neither the owner nor an issuer, which would strand every other lane's
-    /// redemption in an indefinite-retry tick. So a grant whose signature does
+    /// `PaymentPool.redeemMany` skips a capability signed by neither the owner
+    /// nor an issuer, so a voucher would redeem only under terms already
+    /// registered for the signer, or not at all. So a grant whose signature does
     /// not verify is DROPPED — never persisted, never lane-registered.
     ///
     /// Capability signatures are ECDSA only, as on-chain. The verification
@@ -1692,14 +1698,11 @@ impl ClientHandler {
         //
         // The verified owner signature rides the lane record itself, alongside
         // the `cap`/`expiry` it authorizes: it is the `ownerSig` the redeemer
-        // submits as a `CapabilityReg` on the signer's first on-chain redemption.
-        // Stored in the canonical 65-byte form (`as_bytes`, v = 27 + parity),
-        // never the raw wire bytes: `from_raw` also accepts the raw-parity
-        // (0/1) and EIP-155 recovery-byte forms, but on-chain `ecrecover`
-        // returns `address(0)` for v ∉ {27, 28}, so a raw form forwarded
-        // verbatim would make every `redeemMany` the lane joins revert (at
-        // the gas estimate, or mined). Recovery above already proved the
-        // owner, so the grant is normalized, not refused.
+        // submits as a `CapabilityReg` with the lane's next redemption. Stored
+        // in the canonical 65-byte form (`as_bytes`, v = 27 + parity), never the
+        // raw wire bytes: `from_raw` also accepts the raw-parity (0/1) and
+        // EIP-155 recovery-byte forms, so this gives one signature one stored
+        // form.
         // Kept ON the lane — not in a side table — so it is written in the same
         // durable transaction as the voucher frontier and can never be lost while
         // the frontier survives (#1906).
@@ -1720,23 +1723,18 @@ impl ClientHandler {
         Some(lane)
     }
 
-    /// Whether `key` may sign capabilities for `pool_id` now: the pool view's
-    /// `issuerValidUntil` read is at or after the node's clock. A key never
-    /// set, a revoked key past its deadline, a read fault, or no pool view all
-    /// answer `false`, so the grant drops rather than sink a later batch.
+    /// Whether `key` is an active issuer of `pool_id`: the pool view's
+    /// `issuerValidUntil` read is `u64::MAX`. A key never set, a revoked key, a
+    /// read fault, or no pool view all answer `false`, and the grant drops.
     ///
-    /// A revoked issuer's capability stays registrable on-chain until its
-    /// deadline, and the contract skips one registered later without
-    /// reverting, so a lane accepted here costs at most its own value if the
-    /// node misses that deadline.
+    /// The deadline a revocation sets is for capabilities nodes took before
+    /// it: a lane that already holds one still lands it with its next
+    /// redemption.
     async fn is_issuer(&self, deployment: Deployment, pool_id: B256, key: Address) -> bool {
         let Some(view) = self.pool_view(deployment) else {
             return false;
         };
-        let now = self.coarse_clock.unix_seconds();
-        view.issuer_valid_until(pool_id, key)
-            .await
-            .is_some_and(|valid_until| now <= valid_until)
+        view.issuer_valid_until(pool_id, key).await == Some(u64::MAX)
     }
 
     /// Register the lane of a grant [`Self::verify_capability`] accepted, so the
@@ -1746,15 +1744,40 @@ impl ClientHandler {
     /// lands on disk in the periodic lane flush's fsynced commit, not a
     /// per-request fsync on the intake path.
     ///
+    /// A lane this node already tracks takes the grant's terms when they lower
+    /// neither of its own ([`LaneState::adopt_capability`]), so the redeemer
+    /// lands them. It does NOT reset the accepted-voucher watermark (#527).
+    ///
     /// Best-effort: a store that refuses the lane logs and counts on the
-    /// `store_failed` reason of `decdn_capability_intake_dropped_total`, and the
-    /// request refuses as an unknown lane. Registration is idempotent: a
-    /// re-observed grant for an already-tracked lane does NOT reset the
-    /// accepted-voucher watermark (#527).
-    fn register_grant(&self, deployment: Deployment, lane: LaneState) {
-        let (pool_id, signer) = (lane.pool_id, lane.signer);
-        if let Err(e) = self.register_lane(deployment, lane) {
-            tracing::warn!(%pool_id, %signer, error = %e, "lane registration failed; the request refuses as an unknown lane and the client retries");
+    /// `store_failed` reason of `decdn_capability_intake_dropped_total`. The
+    /// request then refuses as an unknown lane, or runs on the terms the lane
+    /// already holds.
+    async fn register_grant(&self, deployment: Deployment, grant: LaneState) {
+        let (pool_id, signer) = (grant.pool_id, grant.signer);
+        let id = LaneId {
+            deployment,
+            key: grant.key(),
+        };
+        let tracked = self.lanes.get(&id).map(|e| Arc::clone(e.value()));
+        let registered = match tracked {
+            Some(lane) => {
+                let mut lane = lane.lock().await;
+                let mut next = lane.state.clone();
+                if !next.adopt_capability(&grant) {
+                    return;
+                }
+                // Recorded under the lane's lock, as a voucher is, and before
+                // the live lane changes: it never holds terms the store refused.
+                let recorded = self.record_lane(deployment, &next);
+                if recorded.is_ok() {
+                    lane.state = next;
+                }
+                recorded
+            }
+            None => self.register_lane(deployment, grant),
+        };
+        if let Err(e) = registered {
+            tracing::warn!(%pool_id, %signer, error = %e, "recording a capability's lane failed; the request runs on the lane's earlier terms, or refuses as an unknown lane and the client retries");
             self.metrics
                 .capability_intake_dropped(crate::metrics::CapabilityIntakeDropReason::StoreFailed);
         }
@@ -2614,6 +2637,7 @@ pub(super) async fn handler_over_store(
         Arc::new(ConnectionLimiter::new(
             &decdn_common::config::ResolvedSecurity {
                 max_concurrent_handlers: u32::MAX,
+                ..Default::default()
             },
             Arc::clone(metrics),
         )),
