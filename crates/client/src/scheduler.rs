@@ -3747,7 +3747,14 @@ where
                         let Some(cause) = view.funding_cause(capability_refused) else {
                             return Err(err.context(FundingNeeded::PublisherPool { pool }));
                         };
-                        match env.recovery.swap_step(slot, generation_seen).await {
+                        // The wait sends nothing on-chain, so a halt ends it.
+                        let swap = tokio::select! {
+                            swap = env.recovery.swap_step(slot, generation_seen) => swap,
+                            halted = env.stop.halted() => {
+                                return Err(anyhow::Error::new(halted));
+                            }
+                        };
+                        match swap {
                             // The loop top rebuilds the lanes under it.
                             SwapStep::Swapped => continue,
                             SwapStep::NoProgress | SwapStep::TimedOut => {

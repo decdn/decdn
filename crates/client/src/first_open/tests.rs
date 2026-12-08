@@ -725,6 +725,49 @@ async fn a_swap_inside_the_wait_resumes_the_first_open() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A halt ends a first open's wait for a swap at once, as it ends
+/// [`crate::acquire`]'s.
+#[tokio::test(start_paused = true)]
+async fn a_halt_ends_the_wait_for_a_swap() -> anyhow::Result<()> {
+    let slot = delegate_slot(1_000).with_swap_wait(Duration::from_mins(1));
+    let sources = StaticSources::new(vec![lane(0xA1)])?;
+    let mut set = SourceSet::new(&sources, [0; 32], Arc::default(), sources.holders());
+    let (funder, gate) = (FakeFunder::new(Recovery::Unavailable), RecoveryGate::new());
+    let stop = policy(None);
+    let started = tokio::time::Instant::now();
+    let open = first_open(
+        &mut set,
+        &stop,
+        &funder,
+        &gate,
+        Some(&slot),
+        None,
+        |_lane| async move {
+            Err::<(), _>(anyhow::Error::new(UpstreamVoucherRejected {
+                reason: VoucherRejectReason::SpendingCapExhausted,
+                bundle: None,
+                proof_generation: None,
+            }))
+        },
+    );
+    let halt = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        stop.halt();
+    };
+    let (opened, ()) = tokio::join!(open, halt);
+    let err = opened.err().ok_or_else(|| anyhow::anyhow!("must stop"))?;
+    assert!(
+        err.downcast_ref::<crate::stop::Halted>().is_some(),
+        "{err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the halt ends the wait, after {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
 /// A refusal of the old credential can reach a first open after the swap that
 /// replaced it, and after the open has taken the swap: here a source that came
 /// back from its cooldown woke it. The refusal says nothing about the new

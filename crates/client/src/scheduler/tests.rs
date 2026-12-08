@@ -7261,9 +7261,21 @@ async fn acquire_delegated_ranges(
     run: Option<&crate::RunDemand>,
     ranges: &[(u64, u64)],
 ) -> anyhow::Result<()> {
+    let stop = StopPolicy::new(false, Some(Duration::from_hours(1)), Arc::default());
+    acquire_delegated_on(store, provider, root, run, ranges, &stop).await
+}
+
+/// [`acquire_delegated_ranges`] on the stop policy `stop`.
+async fn acquire_delegated_on(
+    store: &ClientRangedStore,
+    provider: &SlotSources,
+    root: [u8; 32],
+    run: Option<&crate::RunDemand>,
+    ranges: &[(u64, u64)],
+    stop: &StopPolicy,
+) -> anyhow::Result<()> {
     let total = store.total_bytes();
     let mut set = SourceSet::new(provider, root, Arc::default(), vec![SlotSources::holder()]);
-    let stop = StopPolicy::new(false, Some(Duration::from_hours(1)), Arc::default());
     let gate = RecoveryGate::with_settle(Duration::ZERO);
     acquire(
         AcquireTarget {
@@ -7279,7 +7291,7 @@ async fn acquire_delegated_ranges(
             recovery: &gate,
             credentials: Some(&provider.slot),
             max_lanes: 1,
-            stop: &stop,
+            stop,
             on_progress: None,
             ledgers: None,
             pacing: None,
@@ -7674,6 +7686,38 @@ async fn a_swap_inside_the_wait_resumes_the_fetch() -> anyhow::Result<()> {
         "the swap ends the wait"
     );
     assert_eq!(slot.generation(), 1);
+    Ok(())
+}
+
+/// A halt ends the wait for a swap at once: the wait sends nothing on-chain,
+/// so there is nothing to see through.
+#[tokio::test(start_paused = true)]
+async fn a_halt_ends_the_wait_for_a_swap() -> anyhow::Result<()> {
+    let source = ScriptedSource::new(blob(1024 * 1024))?.with_fault_after(0, cap_rejection);
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let slot = slot_for(&delegate(1), Duration::from_mins(1));
+    let provider = SlotSources::new(&slot, source);
+    let stop = StopPolicy::new(false, Some(Duration::from_hours(1)), Arc::default());
+    let started = tokio::time::Instant::now();
+
+    let halt = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        stop.halt();
+    };
+    let ranges = [(0, total)];
+    let fetch = acquire_delegated_on(&store, &provider, root, None, &ranges, &stop);
+    let (fetched, ()) = tokio::join!(fetch, halt);
+    let err = fetched.err().ok_or_else(|| anyhow::anyhow!("must stop"))?;
+    assert!(
+        err.downcast_ref::<crate::stop::Halted>().is_some(),
+        "{err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the halt ends the wait, after {:?}",
+        started.elapsed()
+    );
     Ok(())
 }
 

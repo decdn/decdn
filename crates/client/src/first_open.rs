@@ -63,8 +63,9 @@ use crate::streamer::StreamCandidate;
 /// registry of a run whose fetches share lanes: every voucher the run signed
 /// under the capability's key counts against its cap, at whichever node.
 ///
-/// The stop never interrupts a recovery step: a give-up or a halt takes
-/// effect once the step returns. A lane build still in flight when the stop
+/// The stop never interrupts a funding step: a give-up or a halt takes
+/// effect once the step returns. A halt does end the wait for a swapped
+/// credential, which sends nothing on-chain. A lane build still in flight when the stop
 /// fires is awaited for at most 30 s, so the stop does not drop it in the
 /// middle of an on-chain `topUp` or `openPool` unless it outlasts that bound.
 /// A caller that drops the open skips this wait.
@@ -203,7 +204,7 @@ where
             }
             // A delegated fetch waits for a swapped credential, as
             // [`crate::acquire`] does.
-            if let Some(err) = delegate.step(sources, gate, err).await? {
+            if let Some(err) = delegate.step(sources, gate, stop, err).await? {
                 deposit =
                     owner_step(sources, funder, gate, deposit, &mut top_ups_seen, err).await?;
             }
@@ -386,11 +387,13 @@ impl<'a> Delegate<'a> {
     /// # Errors
     ///
     /// [`FundingNeeded::PublisherPool`] when the capability still covers the
-    /// work, and [`FundingNeeded::NewCapability`] when no swap comes.
+    /// work, and [`FundingNeeded::NewCapability`] when no swap comes. A halt of
+    /// `stop` ends the wait.
     async fn step<P: SourceProvider>(
         &self,
         sources: &SourceSet<'_, P>,
         gate: &RecoveryGate,
+        stop: &StopPolicy,
         exhausted: anyhow::Error,
     ) -> anyhow::Result<Option<anyhow::Error>> {
         let Some(slot) = self.slot else {
@@ -409,7 +412,12 @@ impl<'a> Delegate<'a> {
         let Some(cause) = cause else {
             return Err(exhausted.context(FundingNeeded::PublisherPool { pool }));
         };
-        match gate.swap_step(slot, self.generation_seen).await {
+        // The wait sends nothing on-chain, so a halt ends it.
+        let swap = tokio::select! {
+            swap = gate.swap_step(slot, self.generation_seen) => swap,
+            halted = stop.halted() => return Err(anyhow::Error::new(halted)),
+        };
+        match swap {
             SwapStep::Swapped => Ok(None),
             SwapStep::NoProgress | SwapStep::TimedOut => {
                 Err(exhausted.context(FundingNeeded::NewCapability { pool, cause }))
