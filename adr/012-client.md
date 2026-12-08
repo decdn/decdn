@@ -24,7 +24,9 @@ This ADR targets **desktop and server clients** — POSIX or Windows hosts with 
 - Direct UDP socket access for iroh QUIC and iroh-relay traversal.
 - Either an OS keychain (production) or a local encrypted keystore file (PoC) for Ethereum key storage.
 
-**Mobile clients (iOS, Android) and web clients (browser) are out of scope.** They require fundamentally different choices for key custody (platform secure enclave / WalletConnect rather than filesystem keystore), transport (WebTransport rather than raw QUIC; no UDP on browsers), and storage (platform sandbox rather than `~/.decdn/`). The voucher-signing UX (a hot EOA signing at delivery speed, per [ADR 003 § PaymentPool](003-payments.md#paymentpool)) and the bootstrap procedure (registry RPC) both assume desktop-class capabilities.
+**An application that embeds the client SDK is in scope, on a desktop, a server or a phone (iOS, Android).** The application supplies the voucher-signing key and a directory for the client state. The key and file locations in this ADR do not apply to it. The key is a hot EOA that signs at delivery speed. It pays from its own pool, or under a capability from a pool owner ([ADR 003 § PaymentPool](003-payments.md#paymentpool)).
+
+**Web clients (browser) are out of scope.** A browser gives a page no UDP socket, so it cannot run the QUIC transport.
 
 ### Client Roles and Capabilities
 

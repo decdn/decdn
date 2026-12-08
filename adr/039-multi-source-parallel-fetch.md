@@ -115,7 +115,7 @@ Each source is paid from the client's single pool via node-addressed vouchers on
 
 ### Client SDK funding signal
 
-A delegated client pays from a pool it does not own, so it cannot top the pool up. Its application gets new capabilities from the pool owner, for example from a sponsor gateway. The client SDK gives the application three things for this.
+A delegated client pays from a pool it does not own, so it cannot top the pool up. Its application gets new capabilities from the pool owner, for example from the owner's backend. The client SDK gives the application three things for this.
 
 **The credential slot.** A delegated fetch holds its voucher credential in a `CredentialSlot`: the voucher-signing key and the owner-signed `dcap1` capability for it. The application can swap a new capability into the slot at any time, for the same key or for a new one. The SDK only receives credentials. It does not ask for them. A source provider reads the current credential when it builds a lane.
 

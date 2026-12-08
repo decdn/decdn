@@ -28,8 +28,8 @@ use crate::PoolContext;
 /// How long a delegated fetch, at the exhausted candidate set, waits for the
 /// application to swap in a new credential before it ends with
 /// [`FundingNeeded::NewCapability`]. One minute is time for an application to
-/// ask a sponsor gateway for a fresh capability; a fetch with no one to ask sets
-/// a zero wait ([`CredentialSlot::with_swap_wait`]).
+/// ask the pool owner's backend for a fresh capability; a fetch with no one to
+/// ask sets a zero wait ([`CredentialSlot::with_swap_wait`]).
 pub const CREDENTIAL_SWAP_WAIT: Duration = Duration::from_mins(1);
 
 /// The node's capability-expiry margin at the default redeem interval: inside
