@@ -118,6 +118,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 jsonrpsee = { workspace = true }
+jsonrpsee-http-client = { workspace = true }
 rand = { workspace = true }
 # Origin directory listing (`walkdir`), bundle include/exclude globs
 # (`globset`) and the bundle digest (`blake3`).
@@ -151,7 +152,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # `node top` (issue #275) scrapes the daemon's loopback /metrics HTTP
 # endpoint. Workspace-pinned: rustls with no built-in provider (`main` installs
-# ring) and no default features — the settings `decdn-node` uses.
+# aws-lc-rs) and no default features — the settings `decdn-node` uses.
 reqwest = { workspace = true }
 # `node register` (ADR 019 § Step 2.3) submits `OperatorRegistry.registerNode`
 # on-chain: it needs alloy's provider/contract/signer surface. `decdn get`

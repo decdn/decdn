@@ -143,6 +143,8 @@ decdn-node = { path = ".", features = ["test-support"] }
 # `cargo build -p decdn-node` never sees them and a production caller cannot reach the
 # zero-stall/uncapped deadline shape (#1145 review).
 decdn-client = { workspace = true, features = ["test-util"] }
+# `anvil_bringup_shutdown_e2e` calls the daemon's admin RPC.
+jsonrpsee-http-client = { workspace = true }
 # `insert_raw_buyer_record` (`#[cfg(any(test, feature = "anvil-e2e"))]`) delegates
 # to `BuyerPoolTable::insert_raw`, which is `test-util`-gated so a corruption
 # seeder stays out of the shipped API. A cross-crate `cfg(test)` doesn't

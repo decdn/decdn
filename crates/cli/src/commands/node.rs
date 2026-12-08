@@ -13,7 +13,7 @@ use alloy::primitives::ruint::UintTryFrom;
 use anyhow::Context;
 use iroh::PublicKey;
 use jsonrpsee::core::client::Error as JsonRpcClientError;
-use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
 use serde::Serialize;
 
 use decdn_client::discovery::{self, NodeCandidate};

@@ -194,7 +194,7 @@ async fn wallet_builder_sends_an_estimate_with_headroom() {
 
 /// reqwest is built with `rustls-no-provider` and panics in `Client::build`
 /// with no process-wide rustls provider. An SDK host that installs none must
-/// still get a chain client, so each builder installs ring itself. nextest
+/// still get a chain client, so each builder installs aws-lc-rs itself. nextest
 /// runs each test in its own process, so nothing installed one beforehand.
 #[test]
 fn read_builder_works_with_no_provider_installed() {

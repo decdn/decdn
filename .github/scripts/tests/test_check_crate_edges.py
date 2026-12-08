@@ -271,9 +271,8 @@ def test_cli_closure_ignores_dev_only_routes():
         "aws-config",
         "aws-smithy-types",
         "aws-credential-types",
-        "aws-lc-rs",
-        "aws-lc-sys",
         "jsonrpsee-server",
+        "ring",
         "hpke",
         "ml-dsa",
     ],
@@ -288,25 +287,33 @@ def test_cli_closure_leak_two_hops_through_an_external_crate(forbidden):
     assert f"{forbidden} ← origin-sdk ← decdn-incentive ← decdn-client" in errors[1], errors[1]
 
 
-def test_aws_lc_reached_through_rustls_is_an_error():
-    """The #2454 shape: a reqwest/rustls feature turning aws-lc on under the SDK."""
-    external = {**EXTERNAL, "rustls": ["aws-lc-rs"], "aws-lc-rs": ["aws-lc-sys"], "aws-lc-sys": []}
+def test_ring_reached_through_rustls_is_an_error():
+    """The #2454 shape: a dependency's rustls feature turning ring on under the SDK."""
+    external = {**EXTERNAL, "rustls": ["ring"], "ring": []}
     ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
     ext["decdn-common"].append("rustls")
     errors = run(external_edges=ext, external=external)
-    # aws-lc-rs and aws-lc-sys, for each of the CLI and the SDK.
-    assert len(errors) == 4, errors
-    assert "aws-lc-sys ← aws-lc-rs ← rustls ← decdn-common ← decdn-client" in "\n".join(errors)
+    # One for each of the CLI and the SDK.
+    assert len(errors) == 2, errors
+    assert "ring ← rustls ← decdn-common ← decdn-client" in "\n".join(errors)
+
+
+def test_aws_lc_reached_through_rustls_is_allowed():
+    """aws-lc is the one TLS backend, so the AWS SDK's prefixes must not catch it."""
+    external = {**EXTERNAL, "rustls": ["aws-lc-rs"], "aws-lc-rs": ["aws-lc-sys"], "aws-lc-sys": []}
+    ext = {k: list(v) for k, v in EXTERNAL_EDGES.items()}
+    ext["decdn-common"].append("rustls")
+    assert run(external_edges=ext, external=external) == []
 
 
 def test_closure_reads_the_per_crate_tree_not_the_workspace_resolve():
-    """The daemon links aws-lc and the JSON-RPC server; the CLI's own tree does not.
+    """The daemon links the AWS SDK and the JSON-RPC server; the CLI's own tree does not.
 
     `cargo metadata` resolves features once for the workspace and would put
     both in every closure. The check reads only the per-crate trees, so a
     crate the metadata names but the tree does not is no error.
     """
-    m = metadata(external_edges={**EXTERNAL_EDGES, "decdn-node": ["jsonrpsee-server", "aws-lc-sys"]})
+    m = metadata(external_edges={**EXTERNAL_EDGES, "decdn-node": ["jsonrpsee-server", "aws-sdk-s3"]})
     trees = {r: tree(r) for r in cce.FOOTPRINT_GUARDED}
     assert cce.check(m, trees) == []
 

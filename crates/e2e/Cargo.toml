@@ -75,6 +75,7 @@ toml = { workspace = true }
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 jsonrpsee = { workspace = true }
+jsonrpsee-http-client = { workspace = true }
 tracing = { workspace = true }
 # `NodeFixture::terminate` sends the daemon a real SIGTERM, the signal
 # `systemctl stop` sends, through `kill(2)`'s safe wrapper: the workspace forbids

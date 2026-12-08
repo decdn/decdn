@@ -36,8 +36,8 @@ thiserror = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 reqwest = { workspace = true }
-# reqwest is built with `rustls-no-provider`; `HttpOrigin` installs ring as the
-# process-wide provider before it builds its client.
+# reqwest is built with `rustls-no-provider`; `HttpOrigin` installs aws-lc-rs as
+# the process-wide provider before it builds its client.
 rustls = { workspace = true }
 # Streaming primitives. `futures-util` brings `Stream` + combinators;
 # `tokio-util` brings `AbortOnDropHandle` for the origin-range encode task and
@@ -74,8 +74,8 @@ default = ["s3"]
 # `has_frequency_estimator`, `origin_read_budget_parts`,
 # `FillSession::observer_count`).
 test-util = []
-# `S3Origin`. Off, the crate links no AWS SDK and no `aws-lc`, for a binary
-# that stores and serves blobs without an S3 origin.
+# `S3Origin`. Off, the crate links no AWS SDK, for a binary that
+# stores and serves blobs without an S3 origin.
 s3 = [
     "dep:aws-config",
     "dep:aws-sdk-s3",

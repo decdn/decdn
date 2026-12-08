@@ -12,7 +12,7 @@
 //! client's registry discovery classify a typed chain error with the same
 //! classifier.
 //!
-//! Both builders install ring as the process-wide rustls provider first
+//! Both builders install aws-lc-rs as the process-wide rustls provider first
 //! ([`decdn_common::tls::install_crypto_provider`]): alloy's HTTP transport
 //! builds a reqwest client, which panics without one. An SDK host that never
 //! installs a provider itself still gets a working chain client.

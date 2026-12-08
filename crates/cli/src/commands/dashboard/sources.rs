@@ -19,7 +19,7 @@ use decdn_common::admin::{
     EARNINGS_UNAVAILABLE_CODE, EarningsRequest,
 };
 use jsonrpsee::core::client::Error as JsonRpcClientError;
-use jsonrpsee::http_client::HttpClient;
+use jsonrpsee_http_client::HttpClient;
 use reqwest::StatusCode;
 use url::Url;
 

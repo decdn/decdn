@@ -26,7 +26,7 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 jsonrpsee = { workspace = true }
-# `tls::install_crypto_provider`: ring as the process-wide rustls provider.
+# `tls::install_crypto_provider`: aws-lc-rs as the process-wide rustls provider.
 rustls = { workspace = true }
 # Free-space probing (`disk.rs`): `statvfs` on Unix, `GetDiskFreeSpaceExW` on
 # Windows, behind one safe API (the workspace forbids `unsafe`).

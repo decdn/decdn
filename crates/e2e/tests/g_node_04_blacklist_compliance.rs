@@ -58,7 +58,7 @@ use decdn_e2e::client::{ClientFixture, PoolSession};
 use decdn_e2e::node::NodeFixture;
 use decdn_e2e::poll;
 use decdn_e2e::time;
-use jsonrpsee::http_client::HttpClient;
+use jsonrpsee_http_client::HttpClient;
 
 const MIB: usize = 1024 * 1024;
 

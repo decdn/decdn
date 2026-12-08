@@ -37,8 +37,8 @@
 //! |---|---|---|
 //! | `s3` | on | `S3Origin` and the AWS SDK it links |
 //!
-//! With `default-features = false` the crate links no AWS SDK and no
-//! `aws-lc`, so a binary that only stores and serves blobs stays small.
+//! With `default-features = false` the crate links no AWS SDK, so a
+//! binary that only stores and serves blobs stays small.
 //!
 //! [ADR 040]: https://github.com/decdn/decdn/blob/main/adr/040-cache-policy.md
 //! [PoC/production seams]: https://github.com/decdn/decdn/blob/main/adr/appendix-poc-production-seams.md

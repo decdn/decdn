@@ -83,7 +83,14 @@ decdn-node = { path = "crates/node", version = "0.3.1" }
 # that count, about 2.4 MiB of full-size packets. Upgrades are deliberate:
 # `cargo update -p iroh` moves iroh and its noq crates together, iroh-blobs
 # moves on its own, and each new baseline is recorded in ADR 000.
-iroh = "1.5"
+# Its default features with `tls-aws-lc-rs` in place of `tls-ring`: iroh prefers
+# ring wherever both are on, and the workspace links one TLS backend, aws-lc-rs.
+iroh = { version = "1.5", default-features = false, features = [
+    "metrics",
+    "fast-apple-datapath",
+    "portmapper",
+    "tls-aws-lc-rs",
+] }
 # No default features: the `rpc` default links `irpc`'s remote transport and
 # `rcgen`, and nothing here serves the store over RPC.
 iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }
@@ -162,9 +169,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 self-replace = "1"
 
 # Blockchain / EVM
-# `default-features = false` drops alloy's `reqwest-rustls-tls`, which turns on
-# reqwest's `rustls` feature and with it aws-lc-rs. The client graph links one
-# TLS backend, ring (#2454); `reqwest` below picks it up.
+# `default-features = false` drops alloy's `reqwest-rustls-tls`: the workspace
+# picks the TLS backend, and `reqwest` below picks it up.
 alloy = { version = "2", default-features = false, features = [
     "std",
     "reqwest",
@@ -241,25 +247,24 @@ blake3 = "1"
 syn = { version = "3", default-features = false, features = ["full", "parsing", "visit"] }
 
 # HTTP client (cache-origin backend, CLI probes, alloy's JSON-RPC transport).
-# `rustls-no-provider`, not `rustls`: the latter compiles in aws-lc-rs. reqwest
-# then panics in `Client::build` until a process-wide rustls provider is
-# installed — `decdn_common::tls::install_crypto_provider` installs ring.
+# `rustls-no-provider`: the `rustls` entry below picks the provider. reqwest
+# panics in `Client::build` until a process-wide one is installed —
+# `decdn_common::tls::install_crypto_provider` installs aws-lc-rs.
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",
     "stream",
     "json",
 ] }
-# TLS for the reqwest clients above: ring, the provider iroh's QUIC stack
-# already links. `default-features = false`, because rustls's default is
-# aws-lc-rs.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+# TLS for the reqwest clients above: aws-lc-rs, the provider iroh's QUIC stack
+# links. Every TLS client in the workspace runs on it, and
+# `check_crate_edges.py` keeps ring, a second crypto library, out of the client
+# closures.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging", "tls12"] }
 
 # AWS SDK (used by the S3 cache-origin backend, #437). All four crates carry
 # `default-features = false` so the workspace stays on one rustls (0.23); the
 # SDK's stock rustls 0.21 path is fully suppressed by these flags. Its HTTP
-# client binds aws-lc-rs (`rustls-aws-lc`): the daemon's one use of aws-lc.
-# Every other TLS client, the client SDK and the CLI included, runs on ring
-# (#2454), and `check_crate_edges.py` keeps aws-lc out of the client closures.
+# client binds aws-lc-rs (`rustls-aws-lc`), the workspace's one TLS backend.
 #
 # The production binary `decdn-node` ships hyper-1 only — `cargo tree
 # -p decdn-node -e normal` shows one `hyper` (1.x), one `h2` (0.4), one
@@ -383,7 +388,11 @@ socket2 = "0.6"
 # Admin JSON-RPC surface (appendix-local-admin-http.md)
 # The server half is a `decdn-node` feature, not a workspace one: the client
 # SDK and the CLI only call the admin RPC (#2454).
-jsonrpsee = { version = "0.26", features = ["http-client", "macros"] }
+jsonrpsee = { version = "0.26", features = ["client-core", "macros"] }
+# Named directly, not through jsonrpsee's `http-client` feature, which turns on
+# this crate's `tls` default and with it ring. The admin RPC is plain HTTP on
+# loopback, so its client needs no TLS.
+jsonrpsee-http-client = { version = "0.26", default-features = false }
 
 # Embedded persistent KV (used by `node` to fence voucher replay across
 # restarts — issue #527 / ADR 003 §Off-chain voucher state persistence).
