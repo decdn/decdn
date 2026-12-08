@@ -22,7 +22,7 @@ Two passes:
 * **Closure**, over one `cargo tree -p <crate>` per FOOTPRINT_GUARDED crate —
   the `decdn-cli` binary and the `decdn-client` SDK it builds on. Their
   transitive normal and build dependencies must not include the blob store,
-  the AWS SDK, the aws-lc crypto library, the JSON-RPC server or the grant
+  the AWS SDK, the ring crypto library, the JSON-RPC server or the grant
   libraries, HPKE and ML-DSA (MUST_NOT_LINK), except what MAY_LINK grants one of them: the SDK keeps each
   download in the blob store, so it and the crates built on it may link it.
   The direct table cannot see this: `cli → cache` is allowed, so `cache`'s S3
@@ -33,7 +33,7 @@ Two passes:
 
   The closure is resolved per crate, never from `cargo metadata`: metadata
   resolves features once for the whole workspace, so the daemon's own
-  aws-lc (its S3 client) and JSON-RPC server would show up in every crate's
+  AWS SDK (its S3 client) and JSON-RPC server would show up in every crate's
   closure. `cargo tree -p` resolves features the way `cargo build -p` and
   `cargo install` do — the way release.yml builds each binary. It runs with
   `--all-features`, because `cargo install decdn-cli --features x` would
@@ -99,8 +99,8 @@ SINKS = frozenset({"decdn-cli", "decdn-e2e"})
 # The client SDK is AWS-free (#578, #1150): it links no S3 SDK, so a crate
 # built on `decdn-client` inherits none. It links the blob store, a download's
 # resumable store (#2881), and so does the CLI built on it, whose gateway cache
-# is the blob store too. Both link one TLS backend, ring, and no JSON-RPC
-# server (#2454): aws-lc is a second crypto library and a C build on every
+# is the blob store too. Both link one TLS backend, aws-lc, and no JSON-RPC
+# server (#2454): ring is a second crypto library and a C build on every
 # client target, and only the daemon serves the admin RPC. Neither links hpke
 # or ml-dsa: `decdn-seal` builds them only under its `grant` feature, for an
 # application's key server, and a client opens sealed blobs with epoch keys
@@ -117,11 +117,11 @@ MUST_NOT_LINK = frozenset(
         "hpke",
         "ml-dsa",
         "jsonrpsee-server",
+        "ring",
     }
 )
-# By prefix: the AWS SDK's service and smithy crates, and aws-lc (`aws-lc-rs`,
-# `aws-lc-sys`, `aws-lc-fips-sys`).
-MUST_NOT_LINK_PREFIXES = ("aws-sdk-", "aws-smithy-", "aws-lc-")
+# By prefix: the AWS SDK's service and smithy crates.
+MUST_NOT_LINK_PREFIXES = ("aws-sdk-", "aws-smithy-")
 # What a guarded crate may link despite MUST_NOT_LINK: the blob store, which
 # the client SDK keeps each download in and the crates built on it inherit.
 MAY_LINK: dict[str, frozenset[str]] = {
@@ -273,7 +273,7 @@ def check_closure(root: str, tree: str) -> list[str]:
             errors.append(
                 f"{root} links {name} via " + " ← ".join(path) + " — only the client SDK, "
                 "the CLI and the crates built on the SDK link the blob store (#2881), none "
-                "links the AWS SDK (#578), none links aws-lc or a JSON-RPC server "
+                "links the AWS SDK (#578), none links ring or a JSON-RPC server "
                 "(#2454), and none links hpke or ml-dsa (the `decdn-seal` `grant` feature); the edge "
                 "that introduced it must go"
             )

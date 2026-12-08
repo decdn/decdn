@@ -73,7 +73,7 @@ use decdn_common::config::{
 };
 use decdn_incentive::eth_identity;
 use decdn_node::runtime::{LogLevelSetter, RuntimeReloadState};
-use jsonrpsee::http_client::HttpClientBuilder;
+use jsonrpsee_http_client::HttpClientBuilder;
 
 // Test-only chain id in the gitignored `deployments/31337[67]*.json` band so the
 // forge-script manifest never collides with a real chain's manifest (or the

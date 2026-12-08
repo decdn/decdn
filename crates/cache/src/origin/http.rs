@@ -116,9 +116,10 @@ impl HttpOrigin {
         //
         // The workspace builds reqwest with `rustls-no-provider`, so
         // `build` panics without a process-wide rustls provider. Install
-        // ring, as `decdn_common::tls::install_crypto_provider` does (this
-        // crate does not depend on `decdn-common`); a no-op once installed.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // aws-lc-rs, as `decdn_common::tls::install_crypto_provider` does
+        // (this crate does not depend on `decdn-common`); a no-op once
+        // installed.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(user_agent)

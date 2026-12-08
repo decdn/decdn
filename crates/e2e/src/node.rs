@@ -24,7 +24,7 @@ use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_common::admin::{AdminRpcClient, BindingStatus, HealthResponse};
 use decdn_common::identity;
-use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
 
 use crate::chain::{ChainFixture, ContractAddrs};
 use crate::ports::{PortReservation, UdpPortClaim};
