@@ -233,7 +233,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Bundle + origin-import manifest tooling (issue #391):
 # walkdir for stable directory traversal, globset for `--exclude` patterns,
 # blake3 direct so the publisher CLI doesn't have to pull iroh-blobs.
-walkdir = "2"
+walkdir = "3"
 # Sans-IO S3 request signing for `decdn origin index`/`bundle` against a bucket:
 # it yields presigned URLs the CLI sends with `reqwest`, and parses list XML.
 # `default-features = false` keeps the crate to HMAC/SHA-2 (`rustcrypto`) and the
@@ -270,8 +270,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # -p decdn-node -e normal` shows one `hyper` (1.x), one `h2` (0.4), one
 # `socket2` (0.6), one `http` (1.x) and one rustls (0.23). The test build
 # (`aws-smithy-mocks` + `aws-sdk-s3/test-util` in `crates/cache`) adds no
-# legacy hyper; its one extra version is an `http 0.2` that
-# `aws-smithy-mocks` pulls in through `aws-smithy-protocol-test`.
+# second version of any of them.
 #
 # `aws-config` keeps the standard credential-chain pieces (env / profile /
 # IMDS / SSO / credentials_process) so operators get the AWS-CLI-equivalent
@@ -343,8 +342,8 @@ alloy-json-rpc = "2"
 # test sets `RUSTC_BOOTSTRAP=1` to unlock the rustdoc-JSON flag; see
 # crates/protocol/tests/public_api.rs); `insta` snapshots the rendered surface.
 # Used only by the feature-gated `public_api` test target, which stays out of
-# the default workspace run. The `public-api` minor (0.52 → rustdoc-types 0.59,
-# format 59) must parse the rustdoc-JSON our stable toolchain emits (format 61).
+# the default workspace run. The `public-api` minor (0.53 → rustdoc-types 0.61,
+# format 61) must parse the rustdoc-JSON our stable toolchain emits (format 61).
 # It does not check `format_version`; the passing snapshot is the only check.
 public-api = "0.53"
 rustdoc-json = "0.9"

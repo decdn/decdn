@@ -1,5 +1,8 @@
 [advisories]
 version = 2
+# Report an unmaintained crate anywhere in the graph, not only a direct
+# dependency, which is the `cargo deny` default from 0.22 on.
+unmaintained = "all"
 # Transitive advisories suppressed with justification. Most are RUSTSEC
 # "unmaintained" informational notices (not memory-safety / soundness
 # vulnerabilities): a build-time-only proc-macro, a platform-conditional dep, or
@@ -20,24 +23,21 @@ ignore = [
     # atomic-polyfill v1.x: unmaintained (RustSec: repo archived/deprecated; upstream
     # suggests portable-atomic). Platform-conditional dep — not compiled on our
     # default linux x86_64 / aarch64 targets; only appears under `cargo tree --target
-    # all` via heapless 0.7 -> postcard. No fixed release exists. Re-evaluate when
-    # postcard bumps to a heapless 0.8+ that drops atomic-polyfill.
+    # all` via heapless 0.7 -> postcard, whose default `heapless-cas` feature
+    # iroh-blobs and iroh-tickets turn on. No fixed release exists. Re-evaluate when
+    # both take postcard without default features, or postcard's default moves to a
+    # heapless that drops atomic-polyfill.
     "RUSTSEC-2023-0089",
     # paste v1.0.x: unmaintained (RustSec: author archived the repo; suggested
     # replacement pastey). Build-time proc-macro only, no runtime code. Transitive
-    # via alloy-primitives -> alloy. No fixed release exists. Re-evaluate when
-    # alloy-primitives drops paste (tracked upstream in the alloy-rs/core repo).
+    # via alloy-primitives and syn-solidity -> alloy. No fixed release exists.
+    # Re-evaluate when both drop paste (tracked upstream in the alloy-rs/core repo).
     "RUSTSEC-2024-0436",
     # chrono v0.4.x: unmaintained (RustSec: no active maintainer; suggested
     # replacements jiff / time). No fixed release exists. Transitive via
-    # iroh-blobs, which already sits at its latest release. Re-evaluate when
-    # iroh-blobs drops chrono.
+    # iroh-blobs, and via netwatch -> iroh; both sit at their latest release.
+    # Re-evaluate when both drop chrono.
     "RUSTSEC-2026-0543",
-    # pin-utils v0.1.1: unmaintained (RustSec: repo archived). Platform-conditional
-    # dep: wasmtimer -> alloy-contract -> alloy pulls it for wasm targets only, so
-    # it is not compiled on our linux x86_64 / aarch64 targets. No fixed release
-    # exists. Re-evaluate when wasmtimer drops pin-utils.
-    "RUSTSEC-2026-0441",
     # crypto-bigint v0.5.5: timing variability in operations meant to be
     # constant-time. The fix ships only in the 0.7 line. Transitive via
     # elliptic-curve / k256 0.13 -> alloy-signer, alloy-signer-local,
@@ -48,17 +48,6 @@ ignore = [
     # ignore as soon as alloy moves to k256 0.14 (elliptic-curve 0.14 /
     # crypto-bigint 0.7).
     "RUSTSEC-2026-0387",
-    # NOTE: the quick-xml DoS ignores (RUSTSEC-2026-0194 O(N^2) duplicate-attribute
-    # check + RUSTSEC-2026-0195 unbounded NsReader namespace allocation) were dropped
-    # (#1056) when `plist 1.10` pulled the fixed `quick-xml 0.41.0` — netdev's
-    # `plist ^1.8` requirement (macOS/iOS-only) accepts 1.10, bringing the chain
-    # quick-xml -> plist -> netdev -> netwatch -> iroh to 0.41.
-    # `cargo deny check advisories` flags either ID as "advisory-not-detected" if re-added.
-    # NOTE: the hickory-proto / hickory-net DNS DoS ignores
-    # (RUSTSEC-2026-0119 + 0120) were dropped when iroh 1.0 pulled the
-    # fixed hickory 0.26.1 (iroh 0.98 had exact-pinned the vulnerable
-    # =0.26.0-beta.4). `cargo deny check advisories` flags either as
-    # "advisory-not-detected" if re-added.
 ]
 
 [licenses]
@@ -75,8 +64,6 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
-    "OpenSSL",
     "Zlib",
     "BSL-1.0",
     "CC0-1.0",
