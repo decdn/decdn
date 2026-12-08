@@ -379,9 +379,8 @@ pub struct CacheConfig {
     /// per-MB units as the wire `StreamResponse.rate_per_mb`. Absent / `0` =
     /// unlimited. Bounds what this node, as a BUYER on a cache-miss pull, will
     /// accept a provider to quote — on top of the always-applied bound to the
-    /// rate the chosen candidate quoted at discovery. This is a buyer-side ceiling; the node never bounds its own
-    /// sell rate (a rate below the on-chain delivery floor still sells and
-    /// settles, with only its vote-weight byte credit clamped at redemption).
+    /// rate the chosen candidate quoted at discovery. This is a buyer-side
+    /// ceiling; the node never bounds its own sell rate.
     pub max_rate_per_mb: Option<u64>,
     /// Single origin backend for cache pull-through (#437). Absent =>
     /// no origin (unless [`Self::origins`] is set); the node serves only
