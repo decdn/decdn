@@ -7693,7 +7693,7 @@ async fn a_pull_stopped_at_a_split_pays_within_one_window_and_the_lane_pulls_on(
 }
 
 /// A leg whose end is lowered to a split reads up to the split without a
-/// stall, and the lane pays for less than one chunk group past it. The split's
+/// stall, and the lane pays for less than two chunk groups past it. The split's
 /// wire ends a few KiB past a 1 MiB chunk boundary, so a pull that paid exactly
 /// up to it would leave the node less credit than one frame, and both sides
 /// would wait. A leg that read past the split before the end was lowered still
@@ -7761,8 +7761,8 @@ async fn a_pull_with_a_lowered_end_reads_to_the_split_without_a_stall() -> anyho
     let wire = ledger.wire_bytes();
     let paid = ledger.paid_bytes();
     anyhow::ensure!(
-        wire < wire_split + group && paid < U256::from(wire_split + group),
-        "the leg takes in and pays for less than one group past the split's wire \
+        wire <= wire_split + 2 * group && paid <= U256::from(wire_split + 2 * group),
+        "the leg takes in and pays for at most two groups past the split's wire \
          {wire_split}: {wire} wire, {paid} paid"
     );
 

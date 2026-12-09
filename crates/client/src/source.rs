@@ -140,7 +140,7 @@ pub trait BlobSource: Send + Sync {
     /// credential swap lowers while the leg streams. `range` is the range
     /// `reader` was opened for and `total_bytes` the blob size its header
     /// signs. Once the end is lowered, a paid pull pays nothing new past it
-    /// but one chunk group of credit ([`crate::UpstreamPull::stop_at`]), so a
+    /// but two chunk groups of credit ([`crate::UpstreamPull::stop_at`]), so a
     /// stealer does not pay a second time for the tail. Credit the pull paid
     /// before the end was lowered stays paid. An unpaid source pays nothing
     /// ahead and ignores the call. A wrapper forwards it to the source it

@@ -99,12 +99,12 @@
 //!   the victim's end to `split`, both under the `Work` lock. The split lies at
 //!   least `MIN_VICTIM_KEEP` past the victim's verified frontier, durable or
 //!   not. From then on the victim's pull pays ahead no further than `split`,
-//!   apart from one chunk group of credit. Its leg stops on its open stream
+//!   apart from two chunk groups of credit. Its leg stops on its open stream
 //!   once its verified prefix reaches `split` ([`fill_gap`]), closes the
 //!   stream with no further voucher, and ends its unit as complete, with
 //!   nothing to re-queue. So the stolen tail is fetched (and paid for) by ONE
-//!   source, apart from the credit the victim paid before the steal and that
-//!   one chunk group, and the victim opens no new stream for the part it
+//!   source, apart from the credit the victim paid before the steal and
+//!   those two chunk groups, and the victim opens no new stream for the part it
 //!   keeps.
 //! - **Yield.** Under consumption pacing, a lane parked on the consumer
 //!   while an earlier range waits gives its range back ([`yield_to_front`]):
@@ -570,7 +570,7 @@ struct Unit {
     progress: UnitProgress,
     /// The unit's end: `u64::MAX` until a steal lowers it to its split, or a
     /// credential swap retires the unit ([`WorkerCredential`]). The unit's leg
-    /// then pays ahead no further than it, apart from one chunk group of
+    /// then pays ahead no further than it, apart from two chunk groups of
     /// credit, and stops there on its open stream ([`fill_gap`]). Shared with
     /// the leg's pull, which reads it as it pays.
     stop_at: Arc<AtomicU64>,
@@ -2532,7 +2532,7 @@ impl<'a> WorkerCredential<'a> {
     /// Retire `unit` at its next voucher boundary once the worker is
     /// [`Self::retired`]: lower its end to the chunk group its frontier reaches, at or
     /// past `start`. The leg in flight pays ahead no further than that end,
-    /// apart from one chunk group of credit, and stops there on its open
+    /// apart from two chunk groups of credit, and stops there on its open
     /// stream ([`crate::BlobSource::stop_at`], [`crate::BlobSource::stop`]).
     /// Never completes.
     async fn retire_on_swap<S>(self, lane: &StreamCandidate<S>, unit: &Unit, start: u64) {

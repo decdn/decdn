@@ -3336,9 +3336,9 @@ impl UpstreamPull {
     /// Serve a prefix of this pull's range alone, `prefix_wire` bytes of its
     /// wire: a caller that decodes a shorter range from the same start reads
     /// its encoding from this stream. The pull pays ahead only up to the
-    /// prefix's end, apart from one chunk group of credit
+    /// prefix's end, apart from two chunk groups of credit
     /// ([`Self::pay_end_now`]), so the node, which sends only what payment
-    /// covers, sends at most that group past it. [`Self::finish`] then stops
+    /// covers, sends at most those groups past it. [`Self::finish`] then stops
     /// the pull ([`Self::stop`]) instead of draining it to its own end.
     pub(crate) fn narrow(&mut self, prefix_wire: u64) {
         self.narrowed = true;
@@ -3348,7 +3348,7 @@ impl UpstreamPull {
     /// Cap the pull's pay-ahead at `end`, a content offset a steal or a
     /// credential swap lowers while the pull streams. `range` is the pull's
     /// range and `total_bytes` the blob size its wire encodes. Once the end
-    /// is lowered, the pull pays nothing new past its wire but one chunk group
+    /// is lowered, the pull pays nothing new past its wire but two chunk groups
     /// of credit ([`Self::pay_end_now`]). The node sends only what payment
     /// covers, so it stops there too. Credit the pull paid before the end was
     /// lowered stays paid, and the node can still send that far.
@@ -3369,24 +3369,28 @@ impl UpstreamPull {
     /// The wire byte the pull pays ahead up to now: [`Self::pay_end`], capped
     /// at the wire of a lowered end ([`Self::stop_at`]).
     ///
-    /// A cap below the stream's own end keeps at least one chunk group of
-    /// credit past the bytes received. The node sends no frame smaller than
-    /// one chunk group except the stream's last, so with less credit it waits
-    /// for payment while the decoder waits for bytes. The floor also lets a
-    /// leg that received up to or past a lowered end read the item in flight:
-    /// the ingest checks the end only after it verifies an item, so it can
-    /// read one more before it stops. The pull pays at most one chunk group
-    /// past the cap.
+    /// The node sends no frame smaller than one chunk group except the
+    /// stream's last. Below the stream's own end, credit short of one group
+    /// leaves the node waiting for payment while the decoder waits for bytes.
+    /// So once the cap would leave less than one group and the stream holds
+    /// less than one group, the pull pays up to two groups past the bytes it
+    /// received. The second group keeps it from signing again on every small
+    /// frame: each such payment is a closing voucher that folds the chain.
+    /// The same floor lets a leg that received up to or past a lowered end
+    /// read the item in flight: the ingest checks the end only after it
+    /// verifies an item, so it can read one more before it stops. The pull
+    /// pays at most two chunk groups past the cap.
     fn pay_end_now(&self) -> u64 {
         let end = self.pay_end.min(self.stop_wire());
         if end >= self.expected_wire_bytes {
             return end;
         }
-        end.max(
-            self.cumulative
-                .saturating_add(decdn_bao_range::CHUNK_GROUP_BYTES),
-        )
-        .min(self.expected_wire_bytes)
+        let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+        if end.saturating_sub(self.cumulative) >= group || self.held() >= group {
+            return end;
+        }
+        end.max(self.cumulative.saturating_add(2 * group))
+            .min(self.expected_wire_bytes)
     }
 
     /// The wire of the content end a steal or a credential swap lowers

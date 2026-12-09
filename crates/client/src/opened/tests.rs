@@ -367,9 +367,10 @@ async fn a_one_shot_dial_beside_a_pooled_connection_answers() -> anyhow::Result<
 }
 
 /// A pull whose end a steal lowers asks to pay ahead only up to the split.
-/// Near the split it keeps one chunk group of credit past the bytes it
-/// received, so the node can always cut a frame and a leg that received up to
-/// or past the split reads the item in flight.
+/// Near the split, with less than one chunk group held, it pays up to two
+/// groups past the bytes it received, so the node can always cut a frame and
+/// a leg that received up to or past the split reads the item in flight. It
+/// never pays past the stream's own end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -424,28 +425,38 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
         wire_to(2 * group)?
     );
 
-    // Less than one group short of the split: one group of credit, so the
+    // Less than one group short of the split: two groups of credit, so the
     // node can cut a frame.
     pull.cumulative = wire_to(2 * group)? - 1024;
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == group,
-        "a leg near the split keeps one group of credit: {:?}",
+        paid(pull.pay_ahead_due()) == 2 * group,
+        "a leg near the split keeps credit for a frame: {:?}",
         pull.pay_ahead_due()
     );
 
     // Received exactly up to the split: the ingest may read one more item.
     pull.cumulative = wire_to(2 * group)?;
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == group,
-        "a leg at the split pays for one more group: {:?}",
+        paid(pull.pay_ahead_due()) == 2 * group,
+        "a leg at the split pays for one more frame: {:?}",
         pull.pay_ahead_due()
     );
+
+    // Credit of one group or more already lets the node cut a frame: the
+    // pull signs nothing more.
+    pull.paid = pull.cumulative + group;
+    anyhow::ensure!(
+        pull.pay_ahead_due() == (0, 0),
+        "a leg holding one group pays nothing more: {:?}",
+        pull.pay_ahead_due()
+    );
+    pull.paid = 0;
 
     // Received past a split lowered below its frontier.
     end.fetch_min(group, Ordering::SeqCst);
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == group,
-        "a leg past the split pays for one more group: {:?}",
+        paid(pull.pay_ahead_due()) == 2 * group,
+        "a leg past the split pays for one more frame: {:?}",
         pull.pay_ahead_due()
     );
 
@@ -457,9 +468,36 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
         pull.pay_ahead_due()
     );
     drop(pull);
+    ep.close().await;
+    Ok(())
+}
 
-    // A split at the range's start still lets the leg read its first item,
-    // and a range that starts past the blob's start maps the split from there.
+/// A split at the range's start still lets the leg read its first item, and a
+/// range that starts past the blob's start maps a split from its own start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stolen_pull_maps_the_split_from_its_own_start() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let blob = blob();
+    let total = u64::try_from(blob.len())?;
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let node = FakeNode::spawn(
+        Answer::Serve {
+            blob: blob.clone(),
+            rate: 7,
+        },
+        domain(),
+    )
+    .await?;
+    let (ep, conns) = client().await?;
+    let ctx = ctx(1);
+    let deadlines = PullDeadlines::new(OPEN, OPEN, 0)?;
+    let paid = |due: (u64, u64)| {
+        due.0
+            .saturating_mul(decdn_protocol::CHUNK_BYTES)
+            .saturating_add(due.1)
+    };
+
     let tail = decdn_bao_range::align_range(group, 0, total)?;
     let tail_wire_to = |end: u64| -> anyhow::Result<u64> {
         Ok(decdn_bao_range::align_range(group, end - group, total)?.wire_len())
@@ -469,8 +507,8 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
     let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
     pull.stop_at(Arc::clone(&end), &tail, total);
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == group,
-        "a split at the start pays for the first group: {:?}",
+        paid(pull.pay_ahead_due()) == 2 * group,
+        "a split at the start pays for the first frame: {:?}",
         pull.pay_ahead_due()
     );
     end.store(3 * group, Ordering::SeqCst);
