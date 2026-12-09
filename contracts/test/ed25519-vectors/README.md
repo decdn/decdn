@@ -47,9 +47,9 @@ populated by a normal workspace build — no network fetch required.
 | Crate | Pin | Role |
 |---|---|---|
 | `ed25519-dalek` | `=3.0.0` | `verify_strict` — the parity bar |
-| `curve25519-dalek` | `=5.0.0` | `EIGHT_TORSION`, point decompression |
+| `curve25519-dalek` | `=5.1.0` | `EIGHT_TORSION`, point decompression |
 | `hex` | `=0.4.3` | encoding only |
-| `sha3` | `=0.10.8` | keccak256 for the `registerNode` digest (section 4) |
+| `sha3` | `=0.12.0` | keccak256 for the `registerNode` digest (section 4) |
 
 Bumping a pin is a deliberate act: update the `=` pins here **and** in the
 node's `ed25519-dalek` (root `Cargo.toml`) together — the pin-parity guard fails
