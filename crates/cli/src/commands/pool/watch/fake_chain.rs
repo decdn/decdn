@@ -1,4 +1,4 @@
-//! Test doubles for `decdn sponsor`: an in-memory [`PoolChain`] and a log
+//! Test doubles for the pool keeper: an in-memory [`PoolChain`] and a log
 //! capture.
 
 #![allow(
@@ -16,8 +16,8 @@ use alloy::primitives::{Address, B256, TxHash};
 use async_trait::async_trait;
 use decdn_client::buyer_pool::{AllowanceShortfall, PoolNotOpen, TopUpUnconfirmed};
 
+use super::chain::{PoolChain, TxState};
 use super::money::MicroUsdc;
-use super::pool::{PoolChain, TxState};
 
 /// The RPC URL `FakePool` failures name, with an API key in its path, so
 /// tests can assert it never reaches a log line.

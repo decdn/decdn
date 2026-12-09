@@ -23,38 +23,9 @@ pub struct SponsorArgs {
     pub token_file: Option<PathBuf>,
 
     /// The pool the capabilities spend from (0x-prefixed 32-byte `poolId`).
-    /// The keystore must own it.
+    /// The keystore must own it or be one of its issuers.
     #[arg(long, value_name = "0xHASH", env = "DECDN_SPONSOR_POOL_ID")]
     pub pool_id: String,
-
-    /// Top the pool up from the keystore's wallet whenever its remaining
-    /// balance drops below this, in micro-USDC. Without it, nothing tops
-    /// the pool up.
-    #[arg(
-        long,
-        value_name = "MICRO_USDC",
-        requires = "refill_micro_usdc",
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub low_water_micro_usdc: Option<u64>,
-
-    /// Amount each top-up adds, in micro-USDC.
-    #[arg(
-        long,
-        value_name = "MICRO_USDC",
-        requires = "low_water_micro_usdc",
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub refill_micro_usdc: Option<u64>,
-
-    /// How often the pool balance is checked for a top-up, in seconds.
-    #[arg(
-        long,
-        value_name = "SECS",
-        default_value_t = 3600,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub watch_interval_secs: u64,
 
     /// Chain coordinates, the `PaymentPool` contract and the pool owner's
     /// keystore.

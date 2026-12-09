@@ -248,3 +248,41 @@ async fn treasury_provider_sends_an_estimate_with_headroom() {
         vec![decdn_incentive::tx::with_headroom(estimate)]
     );
 }
+
+/// A `topUp` whose receipt never arrives returns at
+/// [`RECEIPT_TIMEOUT`] as [`TopUpUnconfirmed`] naming the tx, which the
+/// keeper holds on, rather than waiting forever and holding a stop request
+/// with it.
+#[tokio::test(start_paused = true)]
+async fn a_top_up_whose_receipt_never_arrives_lapses_unconfirmed() {
+    use alloy::sol_types::SolValue as _;
+    use decdn_incentive::test_rpc::{SCRIPTED_NONCE, SCRIPTED_TX, ScriptedRpc};
+
+    // The one `eth_call` is the allowance read: already enough, so no approve.
+    let provider = ScriptedRpc::parked_receipt()
+        .answering_calls([alloy::primitives::Bytes::from(U256::MAX.abi_encode())])
+        .provider()
+        .erased();
+    let pool = ChainPool {
+        contract: PaymentPool::new(Address::repeat_byte(0x01), provider.clone()),
+        provider,
+        owner: Address::repeat_byte(0x22),
+        token: Address::repeat_byte(0x02),
+        payment_pool: Address::repeat_byte(0x01),
+    };
+    let err = tokio::time::timeout(
+        RECEIPT_TIMEOUT * 2,
+        pool.top_up(B256::repeat_byte(0x33), MicroUsdc(1_000)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TopUpUnconfirmed>(),
+        Some(&TopUpUnconfirmed {
+            tx: Some(SCRIPTED_TX),
+            nonce: SCRIPTED_NONCE,
+        }),
+        "{err:#}"
+    );
+}

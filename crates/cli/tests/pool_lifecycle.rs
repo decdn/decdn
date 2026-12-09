@@ -57,19 +57,28 @@ fn chain_args(dir: &Path) -> PoolChainArgs {
 
 #[tokio::test]
 async fn top_up_with_unparseable_pool_id_errors_before_touching_chain() {
-    let dir = data_dir();
-    let cfg = empty_config(dir.path());
-    let args = PoolArgs {
-        command: PoolCommand::TopUp(PoolTopUpArgs {
-            pool_id: "not-a-pool-id".to_string(),
-            amount_micro_usdc: 1_000_000,
-            chain: chain_args(dir.path()),
-        }),
-    };
-    let err = pool_dispatch(&args, Some(&cfg))
-        .await
-        .expect_err("an unparseable --pool-id must error before touching chain");
-    assert!(err.to_string().contains("invalid --pool-id"), "{err}");
+    for watch in [false, true] {
+        let dir = data_dir();
+        let cfg = empty_config(dir.path());
+        let args = PoolArgs {
+            command: PoolCommand::TopUp(PoolTopUpArgs {
+                pool_id: "not-a-pool-id".to_string(),
+                amount_micro_usdc: 1_000_000,
+                watch,
+                low_water_micro_usdc: watch.then_some(1),
+                interval_secs: 3600,
+                metrics_listen: None,
+                chain: chain_args(dir.path()),
+            }),
+        };
+        let err = pool_dispatch(&args, Some(&cfg))
+            .await
+            .expect_err("an unparseable --pool-id must error before touching chain");
+        assert!(
+            err.to_string().contains("invalid --pool-id"),
+            "watch {watch}: {err}"
+        );
+    }
 }
 
 #[tokio::test]

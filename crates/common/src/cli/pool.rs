@@ -4,7 +4,8 @@
 //! `PaymentPool` deposit and pays for delivery from it, the `pool` subcommands
 //! manage that deposit directly. `list` is a read-only dump of the
 //! tracked buyer pools and their per-lane voucher watermark; `open` escrows a
-//! fresh deposit (`openPool`); `top-up` adds funds to a pool the caller owns;
+//! fresh deposit (`openPool`); `top-up` adds funds to a pool the caller owns,
+//! once or, with `--watch`, whenever its balance runs low;
 //! `close` starts the on-chain grace-window close (`closePool`); `reclaim`
 //! refunds the residual once that window has elapsed (`reclaim`, callable by
 //! anyone); `assign` issues an owner-signed spending capability delegating a
@@ -165,9 +166,46 @@ pub struct PoolTopUpArgs {
     #[arg(long, value_name = "0xHASH")]
     pub pool_id: String,
 
-    /// Amount to add, in micro-USDC (USDC base units).
-    #[arg(long, value_name = "MICRO_USDC")]
+    /// Amount to add, in micro-USDC (USDC base units). With `--watch`, the
+    /// amount each top-up adds.
+    #[arg(
+        long,
+        value_name = "MICRO_USDC",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     pub amount_micro_usdc: u64,
+
+    /// Keep running, and top the pool up by `--amount-micro-usdc` whenever
+    /// its remaining balance is below `--low-water-micro-usdc`. The keystore
+    /// must own the pool or be one of its issuers. Stops on Ctrl-C or
+    /// SIGTERM.
+    #[arg(long, requires = "low_water_micro_usdc")]
+    pub watch: bool,
+
+    /// With `--watch`: top up once the pool's remaining balance drops below
+    /// this, in micro-USDC.
+    #[arg(
+        long,
+        value_name = "MICRO_USDC",
+        requires = "watch",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub low_water_micro_usdc: Option<u64>,
+
+    /// With `--watch`: how often the pool's balance is checked, in seconds.
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "watch",
+        default_value_t = 3600,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub interval_secs: u64,
+
+    /// With `--watch`: serve Prometheus metrics at `/metrics` on this
+    /// address. Keep it on loopback or a private network.
+    #[arg(long, value_name = "ADDR", requires = "watch")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
 
     /// Shared chain + store coordinates.
     #[command(flatten)]

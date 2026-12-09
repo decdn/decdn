@@ -30,9 +30,9 @@ use decdn_client::buyer_pool::{AllowanceShortfall, PoolNotOpen, TopUpUnconfirmed
 use decdn_common::redact::sanitize_err_chain;
 use tokio_util::sync::CancellationToken;
 
+use super::chain::{PoolChain, TxState};
 use super::clock::{Clock, SystemClock};
 use super::money::MicroUsdc;
-use super::pool::{PoolChain, TxState};
 
 /// When to top the pool up, and by how much.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

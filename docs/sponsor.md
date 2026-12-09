@@ -48,8 +48,9 @@ To keep the owner key cold (a hardware wallet or a Safe), give `decdn sponsor`
 its own hot key and make it an issuer once from the owner:
 `decdn pool set-issuer --pool-id 0x… --issuer 0x<sponsor key address>`. An
 issuer signs capabilities and nothing else; closing and reclaiming the pool stay
-with the owner. Anyone can top up an open pool, so the keeper tops it up from
-the sponsor key's own USDC. To rotate the sponsor key, `set-issuer` the new key,
+with the owner. Anyone can top up an open pool, so
+[`decdn pool top-up --watch`](#keep-the-pool-topped-up) can refill it from the
+sponsor key's own USDC. To rotate the sponsor key, `set-issuer` the new key,
 restart `decdn sponsor` on it, then `decdn pool revoke-issuer` the old one.
 Nodes refuse a capability from a revoked key as soon as they read the
 revocation. Capabilities they took before it stay redeemable for the pool's
@@ -65,9 +66,6 @@ The `decdn` container image runs it too: `docker run ghcr.io/decdn/decdn sponsor
 | `--listen` | `127.0.0.1:8090` | Address the API listens on |
 | `--token-file` (`DECDN_SPONSOR_TOKEN_FILE`) | `<data-dir>/sponsor/token` | Bearer token, created if missing |
 | `--pool-id` (`DECDN_SPONSOR_POOL_ID`) | required | The pool capabilities spend from |
-| `--low-water-micro-usdc` | off | Top the pool up below this balance |
-| `--refill-micro-usdc` | off | Amount each top-up adds |
-| `--watch-interval-secs` | `3600` | How often the keeper checks the balance |
 
 ## The API
 
@@ -107,24 +105,49 @@ The user's client then pulls with the token: `decdn get <uri> --capability
 no rate limiting, TLS, CORS or gating: run it on loopback or a private network,
 behind your backend and whatever proxy that backend already uses. Anyone who
 reaches it with the token can spend the pool, so the pool's balance, plus what
-the keeper can still add, is what a leaked token can lose. Keep the pool small
-and let the keeper refill it if you want that bound tight.
+the refill can still add, is what a leaked token can lose. Keep the pool small
+and let `decdn pool top-up --watch` refill it if you want that bound tight.
 
-## The keeper
-
-With `--low-water-micro-usdc` and `--refill-micro-usdc`, a keeper checks the
-pool's balance every `--watch-interval-secs` and, below the low-water mark,
-tops it up by the refill from the keystore's wallet. A top-up it could not
-confirm holds further top-ups until its nonce is settled on-chain, so a refill
-is never escrowed twice. The keeper's view is in `/metrics`:
+`GET /metrics` counts what the signer did:
 
 | Metric | Meaning |
 |---|---|
 | `decdn_sponsor_capabilities_issued_total` | Capabilities handed out |
 | `decdn_sponsor_request_errors_total{code}` | Requests answered with an error |
-| `decdn_sponsor_pool_remaining_micro_usdc` | Balance at the last read |
-| `decdn_sponsor_pool_last_check_unix` | Last successful balance read |
-| `decdn_sponsor_pool_last_topup_unix` | Last successful top-up |
-| `decdn_sponsor_pool_topups_total` | Successful top-ups |
-| `decdn_sponsor_pool_keeper_failures_total` | Failed reads and top-ups |
-| `decdn_sponsor_pool_topup_unconfirmed_since_unix` | A held top-up's start time, 0 when none |
+
+## Keep the pool topped up
+
+`decdn pool top-up --watch` checks the pool's remaining balance every
+`--interval-secs` and, below `--low-water-micro-usdc`, tops it up by
+`--amount-micro-usdc` from the keystore's wallet. The keystore must own the
+pool or be one of its issuers, so the sponsor key can run it. Give that key
+only the USDC you are willing to refill with.
+
+```bash
+DECDN_KEYSTORE_PASSWORD_FILE=/run/secrets/keystore-password \
+decdn pool top-up --pool-id 0x… --keystore /path/to/keystore.json \
+  --watch --low-water-micro-usdc 5000000 --amount-micro-usdc 20000000 \
+  --metrics-listen 127.0.0.1:9091
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--amount-micro-usdc` | required | Amount each top-up adds |
+| `--low-water-micro-usdc` | required | Top the pool up below this balance |
+| `--interval-secs` | `3600` | How often the balance is checked |
+| `--metrics-listen` | off | Serve `GET /metrics` on this address |
+
+It stops on Ctrl-C or SIGTERM; a top-up already sent runs to its end first.
+A top-up it could not confirm holds further top-ups until its nonce is settled
+on-chain, so a refill is never escrowed twice. The hold lives in memory: do
+not restart the keeper while `decdn_pool_keeper_topup_unconfirmed_since_unix`
+is not 0. Its view is in `/metrics`:
+
+| Metric | Meaning |
+|---|---|
+| `decdn_pool_keeper_remaining_micro_usdc` | Balance at the last read |
+| `decdn_pool_keeper_last_check_unix` | Last successful balance read |
+| `decdn_pool_keeper_last_topup_unix` | Last successful top-up |
+| `decdn_pool_keeper_topups_total` | Successful top-ups |
+| `decdn_pool_keeper_failures_total` | Failed reads and top-ups |
+| `decdn_pool_keeper_topup_unconfirmed_since_unix` | A held top-up's start time, 0 when none |

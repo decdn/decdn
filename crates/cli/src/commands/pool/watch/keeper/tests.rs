@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use alloy::primitives::Address;
 
 use super::super::clock::FixedClock;
-use super::super::fake_pool::{
+use super::super::fake_chain::{
     CapturedLog, FAKE_RESENT_TOPUP_TX, FAKE_TOPUP_TX, FakePool, ResendFailure,
 };
 use super::*;

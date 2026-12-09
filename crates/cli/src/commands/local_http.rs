@@ -2,15 +2,20 @@
 //! token their operator routes ask for, the `Host` names they answer, and the
 //! plain responses they build.
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Full};
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Incoming};
 use hyper::header::HeaderMap;
-use hyper::{Response, StatusCode, header};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode, header};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::TcpListener;
 
 /// The request header carrying a loopback server's token.
 pub(crate) const TOKEN_HEADER: &str = "x-decdn-token";
@@ -119,6 +124,46 @@ pub(crate) fn typed(
         header::HeaderValue::from_static(content_type),
     );
     response
+}
+
+/// Accept HTTP/1 connections on `listener` and answer every request with
+/// `handle`, until `stop` resolves. A connection that fails is logged at
+/// debug and dropped; only a failed accept ends the loop with an error.
+///
+/// # Errors
+///
+/// Accepting a connection fails.
+pub(crate) async fn serve<H, F>(
+    listener: &TcpListener,
+    handle: H,
+    stop: impl Future<Output = ()>,
+) -> anyhow::Result<()>
+where
+    H: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    F: Future<Output = Response<Body>> + Send + 'static,
+{
+    tokio::pin!(stop);
+    loop {
+        let (stream, _) = tokio::select! {
+            accepted = listener.accept() => accepted.context("accept a connection")?,
+            () = &mut stop => return Ok(()),
+        };
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let response = handle(req);
+                async move { Ok::<_, Infallible>(response.await) }
+            });
+            if let Err(e) = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10))
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                tracing::debug!(error = %e, "local HTTP connection ended");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
