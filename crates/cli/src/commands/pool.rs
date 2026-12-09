@@ -1680,18 +1680,18 @@ fn format_expiry(expiry: u64, now: u64) -> String {
     format!("Unix {expiry} (in {days}d {hours}h {mins}m)")
 }
 
-/// `decdn pool assign`: issue an owner-signed spending capability delegating a
-/// bounded spend on a pool the caller owns to a delegate `--signer` key, and
-/// print the `dcap1:` token to hand to that delegated client (ADR 003
-/// §Capability delegation).
+/// `decdn pool assign`: sign a spending capability that delegates a bounded
+/// spend on a pool to a delegate `--signer` key, and print the `dcap1:` token
+/// to hand to that delegated client (ADR 003 §Capability delegation). The
+/// keystore owns the pool or is one of its issuers.
 ///
-/// The capability is signed offline with the owner keystore against the pool's
+/// The capability is signed offline with that keystore against the pool's
 /// EIP-712 domain (`PaymentPool` address + chain id). Offline issuance is valid,
-/// so an unreachable RPC only warns — the node is the one that enforces the
-/// owner signature against the pool's on-chain owner at redemption time. An
-/// owner read that *succeeds* is different evidence: a pool's owner is fixed at
-/// open, so a different owner — or no such pool — proves the token is already
-/// dead, and no token is printed.
+/// so an unreachable RPC only warns — the node is the one that checks the
+/// signer against the pool's on-chain owner and issuers at redemption time. A
+/// read that *succeeds* is different evidence: a pool's owner is fixed at open,
+/// so another owner, with this keystore not an issuer, or no such pool, proves
+/// the token is already dead, and no token is printed.
 async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
     let chain = resolve_chain(&args.chain, &file)?;
@@ -1766,7 +1766,7 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
         args.cap_micro_usdc
     );
     println!("expiry:       {}", format_expiry(expiry, now));
-    println!("owner:        {recovered} (recovered from the signature)");
+    println!("signed by:    {recovered} (recovered from the signature)");
     println!("Token (give this to the delegated client):");
     println!("{token}");
     let scope = if args.any_namespace {
@@ -1806,14 +1806,15 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
 /// `decdn pool assign … > delegate.token` writes a file that looks valid and is
 /// not, and nothing downstream finds out until a delegate's first voucher
 /// bounces. A read that could not be performed proves nothing: offline issuance
-/// is valid by design (`Assign` is signed entirely from the owner keystore), and
-/// the serving node enforces the owner signature at redemption regardless — so
-/// that leg degrades to a warning.
+/// is valid by design (`Assign` is signed entirely from the keystore), and the
+/// serving node checks the signer at redemption regardless — so that leg
+/// degrades to a warning.
 ///
 /// # Errors
 ///
-/// Errors when the read succeeded and the pool is not owned by `expected` —
-/// including a pool that does not exist on this contract.
+/// Errors when the read succeeded and the pool is not owned by `expected` and
+/// `expected` is not one of its issuers — including a pool that does not exist
+/// on this contract.
 async fn ensure_on_chain_owner<P>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     pool_id: PoolId,

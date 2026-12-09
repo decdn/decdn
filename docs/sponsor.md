@@ -25,14 +25,16 @@ deposit. A node registers it on-chain the first time it redeems a voucher from
 `S`. A later capability for the same key raises the registered cap and expiry
 to the larger of each field, and what the key has spent stays
 ([ADR 003 § Capability delegation](../adr/003-payments.md#capability-delegation)).
-So your backend renews a key by signing a bigger capability for it.
+So your backend renews a key with a capability that raises its cap or its
+expiry and lowers neither. The cap is cumulative: it counts what the key has
+already spent, so to let a key spend $1 more, sign its old cap plus $1.
 
 ## Set up the pool
 
 1. Make a wallet for the pool owner (`decdn key-gen`), fund it with gas and
    USDC, and open the pool once with `decdn pool open`. Note the pool id.
-2. Give your backend its own hot key, and make it an issuer once from the
-   owner: `decdn pool set-issuer --pool-id 0x… --issuer 0x<backend key address>`.
+2. Give your backend its own hot key, a secp256k1 EOA, and make it an issuer
+   once from the owner: `decdn pool set-issuer --pool-id 0x… --issuer 0x<backend key address>`.
    An issuer signs capabilities and nothing else. Closing and reclaiming the
    pool stay with the owner, whose key can stay cold (a hardware wallet or a
    Safe).
@@ -47,7 +49,8 @@ it stay redeemable for the pool's dispute window.
 Your backend decides who gets a capability, and for how much and how long.
 Sign it for the address of the app's download key:
 
-- **Rust**, with `decdn-incentive`:
+- **Rust**, with `decdn-incentive` (`Capability::sign_async` for a remote
+  signer such as a KMS):
 
   ```rust
   use decdn_incentive::{Capability, CapabilityGrant, voucher_domain};
@@ -65,10 +68,14 @@ Sign it for the address of the app's download key:
   ```
 
 - **Other languages**: sign the `Capability` struct under the `PaymentPool`
-  domain with any EIP-712 signer. The `dcap1:` wrapper around that signature is
-  the postcard encoding of `CapabilityGrant`, which only `decdn-incentive`
-  writes. [#3147](https://github.com/decdn/decdn/issues/3147) tracks a fixed
-  byte layout for it.
+  domain with any EIP-712 signer. The contract checks the signature with
+  `ecrecover`, so the key must be an EOA, and the signature must be low-`s`:
+  normalize it when your signer, such as a KMS, does not. The token is
+  `dcap1:` followed by the base64url, without padding, of the postcard
+  encoding of `CapabilityGrant`, which carries the 65-byte `r‖s‖v` signature.
+  Only `decdn-incentive` writes that encoding.
+  [#3147](https://github.com/decdn/decdn/issues/3147) tracks a fixed byte
+  layout for it.
 
 `spending_cap` is in micro-USDC (`1000000` is $1). `expiry` is a Unix time in
 seconds.
@@ -78,21 +85,26 @@ seconds.
 The app pays with its download key and the token:
 
 - **CLI**: `decdn get <uri> --capability <token> --keystore <download key>`.
-- **App bindings** (`decdn-ffi`, for Kotlin, Swift and Python): `Client.get(uri,
-  out, key, capability, listener)`. The listener's `running_low` hears once of
-  each capability that runs low. The app then asks your backend for a new one
-  and hands it to `Download.swap(key, capability)`. The download goes on under
-  it, with no byte fetched or paid twice
+- **App bindings** (`decdn-ffi`, for Kotlin, Swift and Python, generated from
+  the built library as its crate docs show): `Client.get(uri, out, key,
+  capability, listener)`. The listener's `running_low` hears once of each
+  capability that runs low, while the download goes on. The app then asks
+  your backend for a new one and hands it to `Download.swap(key, capability)`.
+  The download goes on under it, with no byte fetched or paid twice
   ([ADR 039 § Client SDK funding signal](../adr/039-multi-source-parallel-fetch.md#client-sdk-funding-signal)).
-  With no swap within a minute, the download fails, and the same `get` later
-  resumes from what reached the disk.
+  Once nothing is left to pay with, the download waits a minute for a swap,
+  then fails with `NewCapability`. When the capability still covers the work
+  but the pool cannot pay, it fails at once with `PublisherPool`: keep the
+  pool topped up. Either way, the same `get` later resumes from what reached
+  the disk.
 
 How long a download key lives, and whether it survives a restart, is the app's
 choice. A new key needs a new capability.
 
 For downloads with no app of your own, [decdn/onramp](https://github.com/decdn/onramp)
-is a reference onramp to fork: a gate page and the `decdn.sh` / `decdn.ps1`
-installers.
+is a reference onramp: a gate page and the `decdn.sh` / `decdn.ps1` installers.
+It still asks a separate signer service for its capabilities, and needs its
+in-process signer before it runs on a `decdn` release without that service.
 
 ## What your backend owns
 
@@ -143,7 +155,21 @@ error when its keeper task fails, and when it stops while a top-up is held
 (the error names its transaction) or abandoned: check the wallet's latest
 transactions on-chain before starting it again.
 
-The `decdn` container image runs it too: `docker run ghcr.io/decdn/decdn pool top-up …`.
+The `decdn` container image runs it too. Mount the keystore and its password
+(the image runs as uid 1000, so that user must be able to read them), publish
+the metrics port, and give it the stop timeout:
+
+```bash
+docker run -d --stop-timeout 360 \
+  -v /srv/decdn/keystore.json:/run/secrets/keystore.json:ro \
+  -v /srv/decdn/keystore-password:/run/secrets/keystore-password:ro \
+  -e DECDN_KEYSTORE_PASSWORD_FILE=/run/secrets/keystore-password \
+  -p 127.0.0.1:9091:9091 \
+  ghcr.io/decdn/decdn pool top-up --pool-id 0x… \
+    --keystore /run/secrets/keystore.json \
+    --watch --low-water-micro-usdc 5000000 --amount-micro-usdc 20000000 \
+    --metrics-listen 0.0.0.0:9091
+```
 
 With `--metrics-listen`, its view is at `GET /metrics`:
 

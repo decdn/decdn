@@ -2,7 +2,7 @@ use hyper::StatusCode;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{allowed_hosts, serve, text, token_matches};
+use super::{allowed_hosts, load_or_create_token, serve, text, token_matches};
 
 #[test]
 fn allowed_hosts_name_the_listen_port_under_every_loopback_name() {
@@ -21,6 +21,45 @@ fn token_matches_only_the_exact_token() {
     assert!(!token_matches(&token, &"ac".repeat(32)));
     assert!(!token_matches(&token, &token[..63]));
     assert!(!token_matches(&token, ""));
+}
+
+/// A token is made once and read back on every later start, trimmed, so a
+/// bookmarked page keeps working across restarts.
+#[test]
+fn load_or_create_token_keeps_the_token_across_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    let made = load_or_create_token(&path).unwrap();
+    assert_eq!(made.len(), 64);
+    assert!(made.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(load_or_create_token(&path).unwrap(), made);
+
+    let own = "cd".repeat(32);
+    std::fs::write(&path, format!("  {own}\n")).unwrap();
+    assert_eq!(load_or_create_token(&path).unwrap(), own);
+}
+
+/// A file that does not hold a token is refused, not replaced.
+#[test]
+fn load_or_create_token_refuses_a_file_that_is_not_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    std::fs::write(&path, "not-hex").unwrap();
+    let err = load_or_create_token(&path).unwrap_err().to_string();
+    assert!(err.contains("is not a decdn token"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-hex");
+}
+
+/// A token it makes is readable by its owner only.
+#[cfg(unix)]
+#[test]
+fn load_or_create_token_makes_the_file_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    load_or_create_token(&path).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// Send `request` on a fresh connection to `addr` and return the whole

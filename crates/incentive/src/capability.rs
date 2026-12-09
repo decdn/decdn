@@ -78,8 +78,10 @@ impl Capability {
         self.to_sol().eip712_signing_hash(domain)
     }
 
-    /// Sign the capability with the pool owner's `signer` for the given EIP-712
-    /// `domain`.
+    /// Sign the capability with a local `signer`, the pool's owner or one of
+    /// its issuers, for the given EIP-712 `domain`. A remote signer such as a
+    /// KMS goes through [`Self::sign_async`], which normalizes the signature
+    /// to low-`s`.
     ///
     /// # Errors
     ///

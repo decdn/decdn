@@ -92,14 +92,14 @@ pub enum PoolCommand {
     /// elapsed (`reclaim`; callable by anyone, but only the owner receives
     /// funds).
     Reclaim(PoolReclaimArgs),
-    /// Issue an owner-signed spending capability delegating a bounded spend on
-    /// a pool the caller owns to a delegate `--signer` key, and print the
-    /// `dcap1:` token to hand to that delegated client (ADR 003 §Capability
-    /// delegation). Offline-capable: only the owner keystore is required to
-    /// sign. An owner check that cannot be performed warns and issues the
-    /// token anyway. An owner check that reaches the chain and finds a
-    /// different owner, or no such pool, fails the command, because that
-    /// token would be rejected at redemption.
+    /// Sign a spending capability that delegates a bounded spend on a pool to
+    /// a delegate `--signer` key, and print the `dcap1:` token to hand to that
+    /// delegated client (ADR 003 §Capability delegation). The keystore must
+    /// own the pool or be one of its issuers. Offline-capable: only that
+    /// keystore is required to sign. A check that cannot reach the chain warns
+    /// and issues the token anyway. A check that reaches the chain and finds
+    /// another owner, with this keystore not an issuer, or no such pool, fails
+    /// the command, because that token would be rejected at redemption.
     Assign(PoolAssignArgs),
 }
 
@@ -135,7 +135,7 @@ pub struct PoolAssignArgs {
 
     /// Limit the capability, on a `decdn gateway`, to this namespace's
     /// content (repeatable). The command then also signs a scope with the
-    /// pool owner's keystore and prints the `PUT /_capability` body that
+    /// same keystore and prints the `PUT /_capability` body that
     /// registers the capability with it.
     #[arg(long = "namespace", value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
     pub namespaces: Vec<u64>,

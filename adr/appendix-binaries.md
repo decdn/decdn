@@ -167,8 +167,8 @@ first and refuses a `decdn` binary that holds it.
     An operator uses `docker exec <container> decdn node …` to reach
     the loopback admin port.
   - `decdn` runs the CLI only. Publishers and clients use it. A
-    publisher who pays for their users' downloads runs
-    `decdn pool top-up --watch` from it.
+    publisher who pays for their users' downloads can run the pool
+    keeper (`decdn pool top-up --watch`) from it.
 
   Each image copies its binaries out of the Linux release archives.
   It does not compile from source. Each binary in an image is

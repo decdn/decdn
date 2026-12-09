@@ -21,7 +21,8 @@
 //! read in its send hook. A provider without the layer reports every
 //! transport failure of a send as "nothing sent", which lets a caller re-send
 //! a transaction the node may hold; the builders in `decdn-client`, the node
-//! and the pool keeper (`decdn pool top-up --watch`) each carry it, and a test per builder guards that.
+//! and the pool keeper (`decdn pool top-up --watch`) each carry it, and a
+//! test per builder guards that.
 //!
 //! The layer marks every send entry point alloy's `FillProvider` forwards:
 //! `send_transaction` (the `CallBuilder::send()` path), `send_transaction_sync`,

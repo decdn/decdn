@@ -158,8 +158,8 @@ pub enum Command {
     /// --unseal` and `seal open` open a blob from its start, so a participant
     /// who may read epoch N needs the keys of epochs 0 to N.
     Seal(SealArgs),
-    /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
-    /// `reclaim`, `assign`).
+    /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`,
+    /// `set-issuer`, `revoke-issuer`, `close`, `reclaim`, `assign`).
     Pool(PoolArgs),
     /// Publisher control plane: create namespaces, and seat or unseat
     /// authorized origins on-chain (issues #1029 / #1491).
