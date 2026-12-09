@@ -563,10 +563,7 @@ contract DecdnGovernorSensitiveTest is Test {
         _assertState(p, IGovernor.ProposalState.Canceled);
 
         vm.warp(gov.proposalEta(p.id));
-        bytes32 allowed = bytes32(
-            (uint256(1) << uint8(IGovernor.ProposalState.Succeeded))
-                | (uint256(1) << uint8(IGovernor.ProposalState.Queued))
-        );
+        bytes32 allowed = bytes32(uint256(1) << uint8(IGovernor.ProposalState.Queued));
         vm.expectRevert(
             abi.encodeWithSelector(
                 IGovernor.GovernorUnexpectedProposalState.selector, p.id, IGovernor.ProposalState.Canceled, allowed

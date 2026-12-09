@@ -10,8 +10,8 @@
   },
   "lib/openzeppelin-contracts": {
     "tag": {
-      "name": "v5.1.0",
-      "rev": "69c8def5f222ff96f2b5beff05dfba996368aa79"
+      "name": "v5.7.0",
+      "rev": "cab19933c33c2ad1d4c7a84864a3601dddfd16f3"
     }
   }
 }
