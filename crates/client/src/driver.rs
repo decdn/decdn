@@ -833,9 +833,10 @@ pub(crate) async fn fill_gap<St, S, P>(
     downstream: Option<&(dyn Fn() -> DownstreamFrontier + Send + Sync)>,
     pool: Option<&SharedPool<'_>>,
     // Multi-source only: an end a steal lowers to its split while the gap
-    // runs. The gap ends there, and a leg in flight stops there on its open
-    // stream ([`BlobSource::stop`]) rather than reading on to its range's end.
-    stop_at: Option<&std::sync::atomic::AtomicU64>,
+    // runs. The gap ends there, a leg in flight pays ahead only up to it
+    // ([`BlobSource::stop_at`]), and the leg stops there on its open stream
+    // ([`BlobSource::stop`]) rather than reading on to its range's end.
+    stop_at: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> anyhow::Result<()>
 where
     St: IngestStore,
@@ -1137,7 +1138,17 @@ where
                 // One paid leg: open -> stream into the store -> drain the pull.
                 let generation_at_open = ledger.generation();
                 let leg: anyhow::Result<()> = match source.open(hash, aligned.clone()).await {
-                    Ok((header, reader)) => {
+                    Ok((header, mut reader)) => {
+                        // The leg pays ahead only up to the end a steal
+                        // lowers, so the stealer alone pays for the tail.
+                        if let Some(end) = stop_at {
+                            source.stop_at(
+                                &mut reader,
+                                std::sync::Arc::clone(end),
+                                &aligned,
+                                header.total_bytes,
+                            );
+                        }
                         // A paid open verified the header's size proof: the
                         // size is the blob's, and the planner works to it.
                         if let Some(size) = header.proven_size(hash) {
@@ -1160,7 +1171,7 @@ where
                                 reader,
                                 Some(&reporter),
                                 header.total_bytes,
-                                stop_at,
+                                stop_at.map(|end| &**end),
                             )
                             .await
                         {
@@ -1171,11 +1182,12 @@ where
                                 // enforces wire-byte completeness.
                                 source.finish(reader).await.map(|_vp| ())
                             }
-                            // A steal lowered the end to a split this leg reached:
-                            // pay for the verified bytes and close the stream. The
-                            // paid and delivered frontiers now reach the split, the
-                            // gap's end, so the next pass ends the gap without a
-                            // new leg.
+                            // A steal lowered the end to a split this leg reached.
+                            // The leg paid ahead only up to the split, so the stop
+                            // closes the stream with no further voucher. The
+                            // delivered frontier now reaches the split, the gap's
+                            // end, so the next pass ends the gap without a new
+                            // leg.
                             Ok((reader, IngestEnd::Stopped)) => {
                                 source.stop(reader).await.map(|_vp| ())
                             }

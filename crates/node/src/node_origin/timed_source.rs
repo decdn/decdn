@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -126,6 +127,17 @@ impl<S: BlobSource> BlobSource for TimedSource<S> {
 
     fn narrow(&self, reader: &mut Self::Reader, range: &AlignedRange) -> bool {
         self.inner.narrow(&mut reader.inner, range)
+    }
+
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.inner
+            .stop_at(&mut reader.inner, end, range, total_bytes);
     }
 
     fn is_current(&self, reader: &Self::Reader) -> bool {

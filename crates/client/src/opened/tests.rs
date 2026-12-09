@@ -355,6 +355,90 @@ async fn a_one_shot_dial_beside_a_pooled_connection_answers() -> anyhow::Result<
     Ok(())
 }
 
+/// A pull whose end a steal lowers pays ahead only up to the split: the node,
+/// which sends only what payment covers, sends nothing the stealer pays for
+/// again. A leg that received past the split before the steal, or whose split
+/// lies at its start, pays for one more chunk group so it can read the item
+/// in flight, and no further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let blob = blob();
+    let total = u64::try_from(blob.len())?;
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let node = FakeNode::spawn(
+        Answer::Serve {
+            blob: blob.clone(),
+            rate: 7,
+        },
+        domain(),
+    )
+    .await?;
+    let (ep, conns) = client().await?;
+    let ctx = ctx(1);
+    let deadlines = PullDeadlines::new(OPEN, OPEN, 0)?;
+    let paid = |due: (u64, u64)| {
+        due.0
+            .saturating_mul(decdn_protocol::CHUNK_BYTES)
+            .saturating_add(due.1)
+    };
+    let range = decdn_bao_range::align_range(0, 0, total)?;
+    let wire_to = |end: u64| -> anyhow::Result<u64> {
+        Ok(decdn_bao_range::align_range(0, end, total)?.wire_len())
+    };
+
+    let end = Arc::new(AtomicU64::new(u64::MAX));
+    let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
+    let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    pull.stop_at(Arc::clone(&end), &range, total);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == range.wire_len(),
+        "a pull no steal has lowered pays for its whole range: {:?}",
+        pull.pay_ahead_due()
+    );
+
+    end.fetch_min(2 * group, Ordering::SeqCst);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == wire_to(2 * group)?,
+        "a stolen pull pays up to the split alone: {:?} for {}",
+        pull.pay_ahead_due(),
+        wire_to(2 * group)?
+    );
+
+    end.fetch_min(group, Ordering::SeqCst);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == wire_to(group)?,
+        "the cap follows a lower split: {:?} for {}",
+        pull.pay_ahead_due(),
+        wire_to(group)?
+    );
+
+    // The leg received two groups before it saw the split at one: it pays
+    // for the group after its received frontier alone.
+    pull.cumulative = wire_to(2 * group)?;
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == wire_to(3 * group)? - wire_to(2 * group)?,
+        "a leg past the split pays for one more group: {:?}",
+        pull.pay_ahead_due()
+    );
+    drop(pull);
+
+    // A split at the range's start still lets the leg read its first item.
+    let end = Arc::new(AtomicU64::new(0));
+    let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
+    let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
+    pull.stop_at(end, &range, total);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == wire_to(group)?,
+        "a split at the start pays for the first group: {:?}",
+        pull.pay_ahead_due()
+    );
+    drop(pull);
+    ep.close().await;
+    Ok(())
+}
+
 /// A narrowed pull pays ahead only up to the end of the prefix it serves: the
 /// node, which sends only what payment covers, then sends nothing past it.
 /// The pull it narrows would pay for its whole range.

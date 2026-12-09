@@ -25,6 +25,7 @@
 //! self-owned pool's `PoolFunder`, the node's `NodeFunder`) rather than the loop naming a
 //! contract instance directly.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -101,11 +102,11 @@ pub trait BlobSource: Send + Sync {
     fn finish(&self, reader: Self::Reader) -> SourceFuture<'_, VoucherProgress>;
 
     /// Consume a reader whose ingest stopped before the end of its range
-    /// ([`IngestEnd::Stopped`]): pay for every wire byte the pull received,
-    /// then close the pull's transport (its stream, or its one-shot
-    /// connection), and return the voucher watermark for the driver to
-    /// persist. A steal that takes the tail of the range stops the pull this
-    /// way at the split. An unpaid source returns
+    /// ([`IngestEnd::Stopped`]): close the pull's transport (its stream, or
+    /// its one-shot connection) with no further voucher, and return the
+    /// voucher watermark for the driver to persist. A steal that takes the
+    /// tail of the range stops the pull this way at the split, where its
+    /// pay-ahead ends ([`Self::stop_at`]). An unpaid source returns
     /// [`VoucherProgress::default`].
     ///
     /// # Errors
@@ -134,6 +135,21 @@ pub trait BlobSource: Send + Sync {
     /// `false` when the reader cannot, and the caller closes it.
     fn narrow(&self, _reader: &mut Self::Reader, _range: &AlignedRange) -> bool {
         false
+    }
+
+    /// Cap `reader`'s pay-ahead at `end`, a content offset a steal lowers to
+    /// its split while the leg streams. `range` is the range `reader` was
+    /// opened for and `total_bytes` the blob size its header signs. The pull
+    /// then pays only up to the split, so the source sends nothing past it
+    /// for the stealer to pay for again. The default does nothing: an unpaid
+    /// source pays nothing ahead.
+    fn stop_at(
+        &self,
+        _reader: &mut Self::Reader,
+        _end: Arc<AtomicU64>,
+        _range: &AlignedRange,
+        _total_bytes: u64,
+    ) {
     }
 
     /// Whether `reader`, opened ahead of its drive, still pays as a fresh open
@@ -600,6 +616,16 @@ impl BlobSource for PeerSource<'_> {
         true
     }
 
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        reader.stop_at(end, range, total_bytes);
+    }
+
     fn is_current(&self, reader: &Self::Reader) -> bool {
         self.ctx.lock().is_ok_and(|ctx| reader.presented(&ctx))
     }
@@ -820,6 +846,16 @@ impl<S: BlobSource> BlobSource for PrimedSource<S> {
 
     fn narrow(&self, reader: &mut Self::Reader, range: &AlignedRange) -> bool {
         self.inner.narrow(reader, range)
+    }
+
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.inner.stop_at(reader, end, range, total_bytes);
     }
 
     fn is_current(&self, reader: &Self::Reader) -> bool {

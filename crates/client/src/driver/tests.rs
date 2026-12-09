@@ -2154,7 +2154,7 @@ async fn fill_gap_stops_its_leg_at_a_lowered_end() {
     let pacer = BudgetPacer::new();
     let ctx = Arc::new(Mutex::new(healthy_ctx()));
     let mut counters = super::DriveCounters::new();
-    let stop_at = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let stop_at = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let fill = super::fill_gap(
         &store,
         &source,

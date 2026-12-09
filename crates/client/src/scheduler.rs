@@ -568,8 +568,9 @@ struct Unit {
     /// which [`fill_gap`] writes.
     progress: UnitProgress,
     /// The unit's end: `u64::MAX` until a steal lowers it to its split. The
-    /// unit's leg then stops there on its open stream ([`fill_gap`]).
-    stop_at: AtomicU64,
+    /// unit's leg pays ahead only up to it and stops there on its open stream
+    /// ([`fill_gap`]). Shared with the leg's pull, which reads it as it pays.
+    stop_at: Arc<AtomicU64>,
     /// Nanoseconds the unit spent parked on the consumer after its first
     /// verified byte, over the parks that have ended ([`ParkedWait`]).
     parked: AtomicU64,
@@ -584,7 +585,7 @@ impl Unit {
     fn new() -> Self {
         Self {
             progress: UnitProgress::default(),
-            stop_at: AtomicU64::new(u64::MAX),
+            stop_at: Arc::new(AtomicU64::new(u64::MAX)),
             parked: AtomicU64::new(0),
             park_open_at: AtomicU64::new(u64::MAX),
         }

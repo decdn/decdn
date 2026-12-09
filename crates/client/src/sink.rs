@@ -68,6 +68,17 @@ impl PullReader {
         self.pull.narrow(prefix_wire);
     }
 
+    /// Cap the pull's pay-ahead at `end`, the content end a steal lowers to
+    /// its split ([`UpstreamPull::stop_at`]).
+    pub(crate) fn stop_at(
+        &mut self,
+        end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        range: &decdn_bao_range::AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.pull.stop_at(end, range, total_bytes);
+    }
+
     /// Whether the pull's open presented the capability `ctx` holds.
     pub(crate) fn presented(&self, ctx: &PoolContext) -> bool {
         self.pull.ctx.capability == ctx.capability
