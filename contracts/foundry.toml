@@ -28,6 +28,12 @@ optimizer = true
 optimizer_runs = 200
 via_ir = false
 
+# A test's calls share one EVM context, so a gas figure a test pins is the cost
+# of the call alone. Under `isolate` (the forge default) each top-level call is
+# its own transaction: the figure then includes the base transaction cost, and
+# the call moves the test contract's nonce.
+isolate = false
+
 # `script/DeployProtocol.s.sol` writes the deploy manifest to
 # `deployments/<chainId>.json` so downstream tooling (Arbiscan verification,
 # website address injection, ops dashboards) has a deterministic source of
@@ -73,6 +79,25 @@ number_underscore = "thousands"
 # Tests don't need to assert the return.
 #
 # Suppressing globally avoids ~60 per-line waivers across src/ and test/.
-exclude_lints = ["unsafe-typecast", "erc20-unchecked-transfer"]
+#
+# `environment-read-across-mutation` warns that the via-IR optimizer may reuse a
+# `block.timestamp` read across `vm.warp`. `via_ir` is off in every profile.
+#
+# The rest are lints that Slither also runs. Slither is the CI gate for them
+# (`fail_on: medium`), and each reviewed site carries a `slither-disable`
+# comment, which forge does not read. They misfire here on the reentrancy
+# guard's own status slot, on calls into a linked library, and on a local that
+# assembly assigns.
+exclude_lints = [
+    "unsafe-typecast",
+    "erc20-unchecked-transfer",
+    "environment-read-across-mutation",
+    "calls-loop",
+    "missing-events-access-control",
+    "reentrancy-events",
+    "reentrancy-no-eth",
+    "require-revert-in-loop",
+    "uninitialized-local",
+]
 
 # Issue: https://github.com/decdn/decdn/issues/452 — full 14-contract surface.

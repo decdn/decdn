@@ -714,7 +714,7 @@ jobs:
   # The contracts pipeline mirrors the Rust split (one concern per job).
   # All jobs gate on `needs.changes.outputs.solidity` and are accepted
   # via ci-success allowed-skips when no contracts/ paths changed.
-  # Foundry is pinned to a concrete release tag (v1.7.1) for reproducibility.
+  # Foundry is pinned to a concrete release tag (v1.10.1) for reproducibility.
 
   solidity-fmt:
     name: solidity fmt
@@ -730,7 +730,7 @@ jobs:
           persist-credentials: false
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
-          version: v1.7.1
+          version: v1.10.1
       - run: forge fmt --check
 
   # Ed25519 differential-vector freshness guard (issue #1008). The on-chain
@@ -769,7 +769,7 @@ jobs:
       # the bare toolchain (not ./.github/actions/foundry-setup) is enough.
       - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
-          version: v1.7.1
+          version: v1.10.1
       # Freshness: regenerating must reproduce the committed vectors.
       - name: Regenerate vectors
         run: cargo run --locked --manifest-path contracts/test/ed25519-vectors/Cargo.toml -- --write
