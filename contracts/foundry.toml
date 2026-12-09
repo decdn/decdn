@@ -6,7 +6,7 @@
 #   fuzz     — nightly / on-demand heavy fuzz on math-bearing contracts
 #   coverage — forge coverage (optimizer off for accurate source mapping)
 #
-# OZ v5.1 requires ^0.8.20. Pinning solc to a specific stable so audit diffs
+# OZ v5.7 requires ^0.8.24. Pinning solc to a specific stable so audit diffs
 # stay stable across machines; bump deliberately.
 
 [profile.default]

@@ -341,7 +341,7 @@ contract DecdnGovernor is Governor, GovernorCountingSimple {
     }
 
     /// @notice Disabled. A proposal acts through the Timelock only.
-    function relay(address, uint256, bytes calldata) external payable override onlyGovernance {
+    function relay(address, uint256, bytes calldata) public payable override onlyGovernance {
         revert RelayDisabled();
     }
 
