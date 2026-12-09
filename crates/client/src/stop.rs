@@ -81,8 +81,9 @@ impl Default for ProgressClock {
 ///
 /// A bundle pull also halts it: once one entry ends the pull, every sibling
 /// entry's fetch stops at its next wait or loop pass and lets its lane builds
-/// drain, rather than being dropped in the middle of one. A recovery step in
-/// progress runs to its outcome first. A clone shares the halt, which holds
+/// drain, rather than being dropped in the middle of one. A funding step in
+/// progress runs to its outcome first; the wait for a swapped credential ends
+/// at once. A clone shares the halt, which holds
 /// for one pass of the pull.
 #[derive(Debug, Clone)]
 pub struct StopPolicy {

@@ -42,6 +42,7 @@ pub decdn_client::bundle::BundleOutcome::report: decdn_client::bundle::BundleRep
 pub struct decdn_client::bundle::BundlePuller
 impl decdn_client::bundle::BundlePuller
 pub fn decdn_client::bundle::BundlePuller::builder(decdn_client::session::ChainConfig, decdn_client::session::PullSite, iroh::endpoint::Endpoint, alloc::sync::Arc<dyn decdn_incentive::buyer_pool::BuyerPoolStore>, decdn_client::bundle::Funding, decdn_client::session::DiscoveryOptions, decdn_client::bundle::NodeSelection) -> decdn_client::bundle::BundlePullerBuilder
+pub async fn decdn_client::bundle::BundlePuller::fetch_blob(&mut self, [u8; 32], &std::path::Path, core::option::Option<&decdn_client::ProgressCallback>, &tokio_util::sync::cancellation_token::CancellationToken) -> decdn_client::bundle::BundleEnd
 pub async fn decdn_client::bundle::BundlePuller::fetch_manifest(&mut self, [u8; 32], &std::path::Path, bool) -> anyhow::Result<decdn_client::bundle::BundleManifest>
 pub async fn decdn_client::bundle::BundlePuller::finish(self)
 pub fn decdn_client::bundle::BundlePuller::funding_shortfall(&self) -> core::option::Option<alloc::string::String>

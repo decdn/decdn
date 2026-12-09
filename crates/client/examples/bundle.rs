@@ -15,10 +15,10 @@
 //!
 //! When the pull signals that the capability runs low, the
 //! example loads the next one from `DECDN_KEYSTORE_NEXT` and
-//! `DECDN_CAPABILITY_NEXT`, where an application would ask its sponsor
-//! gateway, and swaps it in. It names the same key with larger terms, or a new
-//! key. The pull goes on under it at the next voucher boundary. Without a next credential, a pull the capability cannot
-//! finish ends with [`BundleEnd::FundingNeeded`].
+//! `DECDN_CAPABILITY_NEXT`, where an application would ask the pool owner's
+//! backend, and swaps it in. It names the same key with larger terms, or a new
+//! key. The pull goes on under it at the next voucher boundary. Without a next
+//! credential, a pull the capability cannot finish ends with [`BundleEnd::FundingNeeded`].
 
 use std::convert::Infallible;
 use std::path::PathBuf;

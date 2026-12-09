@@ -48,7 +48,9 @@ use reqwest::StatusCode;
 use crate::chain::ChainFixture;
 use crate::cli::{decdn_command, ensure_decdn_cli_built};
 use crate::node::NodeFixture;
-use crate::pool_owner::{PoolOwner, chain_flags, node_flags, private_tempdir, register_capability};
+use crate::pool_owner::{
+    CAP_MICRO_USDC, PoolOwner, chain_flags, node_flags, private_tempdir, register_capability,
+};
 use crate::ports::PortReservation;
 
 mod junit;
@@ -746,7 +748,7 @@ async fn loopback<S: Suite>(suite: &S) -> anyhow::Result<()> {
         .to_owned();
     let mut capabilities = Vec::with_capacity(owners.len());
     for owner in &owners {
-        capabilities.push(owner.assign(&chain, &delegate).await?);
+        capabilities.push(owner.assign(&chain, &delegate, CAP_MICRO_USDC).await?);
     }
 
     let grants: Vec<&str> = capabilities.iter().map(String::as_str).collect();

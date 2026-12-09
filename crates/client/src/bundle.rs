@@ -54,8 +54,8 @@ use crate::session::{
 use crate::stream_cap::LaneStreamCap;
 use crate::uri::DecdnUri;
 use crate::{
-    Connections, CredentialSlot, FundingNeeded, PeerHealth, PoolReplaced, ProgressClock, RunDemand,
-    StopPolicy,
+    Connections, CredentialSlot, FundingNeeded, PeerHealth, PoolReplaced, ProgressCallback,
+    ProgressClock, RunDemand, StopPolicy,
 };
 
 mod engine;
@@ -962,6 +962,29 @@ impl BundlePuller {
             self.ctx.run_store.pull_settled();
         }
         outcome
+    }
+
+    /// Fetch the blob `hash` to the file `dest`, which needs no manifest.
+    /// `on_progress` gets the bytes verified so far and the blob's size
+    /// ([`ProgressCallback`]).
+    ///
+    /// The bytes gather in a store beside `dest` (`<dest>.decdn`), which a
+    /// later fetch to the same `dest` resumes, as `decdn get` does, and which
+    /// is removed once the blob is whole. A `dest` that already holds the blob
+    /// is left as it is. Any other file there is replaced.
+    ///
+    /// A fired `cancel` ends the fetch [`BundleEnd::Interrupted`] with its
+    /// store closed, so another fetch can resume it at once. A fetch that does
+    /// not stop within 40 s is dropped. A blob that lands first is
+    /// [`BundleEnd::Complete`].
+    pub async fn fetch_blob(
+        &mut self,
+        hash: [u8; 32],
+        dest: &Path,
+        on_progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> BundleEnd {
+        Box::pin(self.ctx.fetch_blob(hash, dest, on_progress, cancel)).await
     }
 
     /// Every pool replacement this puller's funding recovery steps made, in

@@ -32,7 +32,7 @@ pub fn ensure_decdn_cli_built() -> anyhow::Result<()> {
 /// The `target/<profile>` directory cargo leaves built binaries in, found from
 /// the current test executable, which it keeps under
 /// `target/<profile>/build/<package>/<hash>/`.
-pub(crate) fn profile_dir() -> anyhow::Result<PathBuf> {
+pub fn profile_dir() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("current_exe")?;
     exe.ancestors()
         .find(|dir| dir.ends_with("build"))

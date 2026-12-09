@@ -1502,6 +1502,44 @@ fn cannot_pay(state: &BuyerPoolState, shortfall: &str) -> anyhow::Error {
     ))
 }
 
+/// `opened`, the open of a pool of `owner` at `deposit`. One that failed is a
+/// [`NoAffordableSource`] when the wallet holds too little USDC for the deposit
+/// or no ETH for gas, as [`cannot_pay`] has it for a top-up.
+async fn explain_failed_open<P, T>(
+    rpc: &P,
+    token: Address,
+    owner: Address,
+    deposit: U256,
+    opened: anyhow::Result<T>,
+) -> anyhow::Result<T>
+where
+    P: alloy::providers::Provider + Clone,
+{
+    let err = match opened {
+        Ok(opened) => return Ok(opened),
+        Err(err) => err,
+    };
+    // Each is an answer of its own, and no wallet balance explains it.
+    if crate::fault::escrow_untracked(&err) || err.downcast_ref::<FetchEnded>().is_some() {
+        return Err(err);
+    }
+    let usdc = decdn_incentive::Erc20::new(token, rpc.clone());
+    let lacks = match usdc.balanceOf(owner).call().await {
+        Ok(balance) if balance < deposit => {
+            format!("{balance} µUSDC, less than the {deposit} µUSDC a new pool deposits")
+        }
+        Ok(_) | Err(_) => match rpc.get_balance(owner).await {
+            Ok(wei) if wei.is_zero() => "no ETH to pay for gas".to_owned(),
+            Ok(_) | Err(_) => return Err(err),
+        },
+    };
+    Err(err
+        .context(NoAffordableSource {
+            deposit: U256::ZERO,
+        })
+        .context(format!("wallet {owner} holds {lacks}; fund the wallet")))
+}
+
 /// Record the pool `opened` bought in `store`, then resolve its escrow on the
 /// run's handle. The deposit is escrowed on-chain, so a failed record leaves
 /// it untracked (reconcile against the tx), held on the handle.
@@ -1875,20 +1913,24 @@ where
     // `max_approve` opts into an unlimited standing allowance; otherwise approve
     // exactly the deposit being escrowed.
     let approve_amount = if max_approve { None } else { Some(deposit) };
-    let nonce_floor =
-        ensure_allowance(rpc, token, self_address, payment_pool_addr, approve_amount).await?;
-    refuse_after_end(Some(ended))?;
-    let (opened, unrecorded) = open_pool(
-        contract,
-        deployment,
-        token,
-        self_address,
-        deposit,
-        Some(funding.escrows()),
-        Some(RECEIPT_TIMEOUT),
-        nonce_floor,
-    )
-    .await?;
+    let opening = async {
+        let nonce_floor =
+            ensure_allowance(rpc, token, self_address, payment_pool_addr, approve_amount).await?;
+        refuse_after_end(Some(ended))?;
+        open_pool(
+            contract,
+            deployment,
+            token,
+            self_address,
+            deposit,
+            Some(funding.escrows()),
+            Some(RECEIPT_TIMEOUT),
+            nonce_floor,
+        )
+        .await
+    };
+    let (opened, unrecorded) =
+        explain_failed_open(rpc, token, self_address, deposit, opening.await).await?;
     record_opened(store, &opened, unrecorded)?;
     // A fresh pool has spent nothing on any lane.
     let spend = LaneSpend {

@@ -2033,6 +2033,55 @@ async fn lane_build_open_on(
     err
 }
 
+/// An `openPool` that fails before its send, then the wallet's USDC balance
+/// and its ETH balance as they are read. Returns the open's error.
+async fn failed_open_with_wallet(usdc: u64, wei: u64) -> anyhow::Error {
+    let dir = tempfile::tempdir().unwrap();
+    let store = client_store(&dir);
+    let signer = Arc::new(PrivateKeySigner::random());
+    let word = |value: u64| Some(Bytes::from(U256::from(value).abi_encode()));
+    let calls = vec![
+        Some(TOKEN.abi_encode().into()),
+        Some(U256::MAX.abi_encode().into()),
+        None,
+        word(usdc),
+        word(wei),
+    ];
+    let funding = RunFunding::default();
+    run_in(&store, &signer, ChainAdoption::Refused, calls, &funding)
+        .await
+        .0
+        .expect_err("the open fails")
+}
+
+/// A wallet that cannot pay for the pool ends the command, and says so: no
+/// retry of the lane build helps.
+#[tokio::test]
+async fn an_open_the_wallet_cannot_pay_for_is_fatal() {
+    for (usdc, wei, lacks) in [(WORKING - 1, 1, "USDC"), (WORKING, 0, "ETH")] {
+        let err = failed_open_with_wallet(usdc, wei).await;
+        assert!(format!("{err:#}").contains(lacks), "{err:#}");
+        let built = anyhow::Error::new(crate::fault::LaneBuildFault(err));
+        assert_eq!(
+            crate::fault::classify(&built),
+            crate::Fault::Fatal(crate::FatalScope::Command),
+            "{built:#}"
+        );
+    }
+}
+
+/// Any other failed open is retried.
+#[tokio::test]
+async fn an_open_the_wallet_can_pay_for_is_retried() {
+    let err = failed_open_with_wallet(WORKING, 1).await;
+    let built = anyhow::Error::new(crate::fault::LaneBuildFault(err));
+    assert_eq!(
+        crate::fault::classify(&built),
+        crate::Fault::Transient,
+        "{built:#}"
+    );
+}
+
 /// A lane build that opens the run's pool holds the `openPool` in the run's
 /// handle, so a command that drops the build can still name it (#2418). The
 /// provider is filler-free and send-leg-marked, so the empty queue fails the

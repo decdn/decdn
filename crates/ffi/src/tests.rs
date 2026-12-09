@@ -1,0 +1,530 @@
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use alloy::primitives::{Address, B256};
+use decdn_client::FundingEvent;
+use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
+use decdn_client::buyer_pool::UnconfirmedEscrows;
+use decdn_incentive::{Capability, operator_registry_domain};
+use tokio::sync::watch;
+
+use super::worker::{ended, refuse_foreign, tell_running_low};
+use super::*;
+
+const URI: &str = "decdn:1111111111111111111111111111111111111111111111111111111111111111";
+const KEY: [u8; 32] = [7; 32];
+
+/// How long a step may take that waits for nothing.
+const SOON: Duration = Duration::from_secs(20);
+
+fn config(dir: &tempfile::TempDir) -> ClientConfig {
+    ClientConfig {
+        data_dir: dir.path().join("client").display().to_string(),
+        governance_rpc_url: "http://127.0.0.1:1".to_owned(),
+        governance_chain_id: 1,
+        operator_registry: "0x1111111111111111111111111111111111111111".to_owned(),
+        payment_rpc_url: "http://127.0.0.1:2".to_owned(),
+        payment_chain_id: 2,
+        payment_pool: "0x2222222222222222222222222222222222222222".to_owned(),
+        relay_urls: vec!["https://relay.example".to_owned()],
+        max_rate_per_mb: 25,
+        deposit: None,
+    }
+}
+
+/// [`config`] with both chains at an RPC that answers nothing: a download
+/// waits on it. Keep the listener.
+fn config_stuck(dir: &tempfile::TempDir) -> (ClientConfig, TcpListener) {
+    let rpc = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", rpc.local_addr().unwrap());
+    let config = ClientConfig {
+        governance_rpc_url: url.clone(),
+        payment_rpc_url: url,
+        ..config(dir)
+    };
+    (config, rpc)
+}
+
+/// The terms of a [`token`].
+const CAP: u64 = 1_000;
+const EXPIRY: u64 = 10_000_000_000;
+
+/// A `dcap1:` token for `key`.
+fn token(key: &[u8; 32]) -> String {
+    token_for(key, CAP, EXPIRY)
+}
+
+/// [`token`] on other terms.
+fn token_for(key: &[u8; 32], spending_cap: u64, expiry: u64) -> String {
+    let owner = PrivateKeySigner::random();
+    let signed = Capability {
+        signer: PrivateKeySigner::from_slice(key).unwrap().address(),
+        spending_cap,
+        pool_id: B256::repeat_byte(0x11),
+        expiry,
+    }
+    .sign(&owner, &operator_registry_domain(1, Address::ZERO))
+    .unwrap();
+    CapabilityGrant::from_signed_capability(&signed).to_token()
+}
+
+async fn soon<T>(step: impl Future<Output = T>) -> T {
+    tokio::time::timeout(SOON, step).await.expect("in time")
+}
+
+/// The two chains are alike, so a swap would show only as a failed payment.
+#[test]
+fn each_setting_reaches_its_own_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let parsed = Settings::try_from(config(&dir)).unwrap();
+    assert_eq!(parsed.data_dir, dir.path().join("client"));
+    let governance = &parsed.chain.governance;
+    assert_eq!(governance.rpc_url, "http://127.0.0.1:1");
+    assert_eq!(governance.chain_id, 1);
+    assert_eq!(governance.operator_registry, Address::repeat_byte(0x11));
+    assert_eq!(parsed.pool.chain_id, 2);
+    assert_eq!(parsed.pool.payment_pool, Address::repeat_byte(0x22));
+    let pool = parsed.chain.pool(parsed.pool).unwrap();
+    assert_eq!(pool.rpc_url, "http://127.0.0.1:2");
+    assert_eq!(parsed.relays.len(), 1);
+    assert_eq!(parsed.max_rate_per_mb, 25);
+    assert_eq!(parsed.deposit, U256::from(10_000_000));
+
+    let deposit = Some(3);
+    let parsed = Settings::try_from(ClientConfig {
+        deposit,
+        ..config(&dir)
+    });
+    assert_eq!(parsed.unwrap().deposit, U256::from(3));
+}
+
+#[test]
+fn a_malformed_setting_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = || "nonsense".to_owned();
+    let mut cases = [
+        ("operator_registry", config(&dir)),
+        ("payment_pool", config(&dir)),
+        ("relay_urls", config(&dir)),
+        ("deposit", config(&dir)),
+    ];
+    cases[0].1.operator_registry = bad();
+    cases[1].1.payment_pool = bad();
+    cases[2].1.relay_urls = vec![bad()];
+    cases[3].1.deposit = Some(0);
+    for (setting, config) in cases {
+        let err = Settings::try_from(config).unwrap_err();
+        assert!(
+            matches!(err, GetError::InvalidArgument { .. }),
+            "{setting}: {err:?}"
+        );
+        assert!(err.to_string().contains(setting), "{setting}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_argument_is_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let get = |uri: &str, key: &[u8], capability: Option<String>| {
+        Arc::clone(&client)
+            .get(uri, "out".to_owned(), key, capability, None)
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+    };
+    let err = get("https://example.com", &KEY, None);
+    assert!(err.contains("uri"), "{err}");
+    let err = get(URI, b"short", None);
+    assert!(err.contains("key"), "{err}");
+    let err = get(URI, &KEY, Some("nonsense".to_owned()));
+    assert!(err.contains("capability"), "{err}");
+    let err = get(URI, &KEY, Some(token(&[8; 32])));
+    assert!(err.contains("capability"), "another key's: {err}");
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_data_directory_serves_one_client_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let second = soon(Client::open(config(&dir))).await;
+    assert_eq!(second.map(drop).unwrap_err(), GetError::Busy);
+    soon(client.shutdown()).await;
+    let third = soon(Client::open(config(&dir))).await.unwrap();
+    soon(third.shutdown()).await;
+}
+
+/// A client nothing names any more lets go of its data directory.
+#[tokio::test]
+async fn a_released_client_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let done = client.done.clone();
+    drop(client);
+    soon(done.cancelled()).await;
+    soon(Client::open(config(&dir))).await.unwrap();
+}
+
+/// A garbage collector releases a client nothing names any more, also while
+/// the application awaits its download.
+#[tokio::test]
+async fn a_download_outlives_the_applications_reference_to_its_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let out = dir.path().join("out").display().to_string();
+    let download = client.get(URI, out, &KEY, None, None).unwrap();
+    // The RPC refuses it: the download ran.
+    let err = soon(download.wait()).await.unwrap_err();
+    assert!(matches!(err, GetError::Other { .. }), "{err:?}");
+}
+
+/// A client whose worker died has cancelled nothing: the application that
+/// takes it for a cancel would start the download again, and again.
+#[tokio::test]
+async fn a_download_of_a_client_that_died_is_not_cancelled() {
+    let (jobs, queue) = mpsc::unbounded_channel();
+    drop(queue);
+    let (closed, done) = (CancellationToken::new(), CancellationToken::new());
+    let client = Arc::new(Client {
+        jobs,
+        _on_drop: closed.clone().drop_guard(),
+        closed,
+        done,
+    });
+    let download = client.get(URI, "out".to_owned(), &KEY, None, None).unwrap();
+    let err = soon(download.wait()).await.unwrap_err();
+    assert!(matches!(err, GetError::Other { .. }), "{err:?}");
+}
+
+/// A garbage collector releases a download nothing names any more.
+#[tokio::test]
+async fn a_released_download_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = || {
+        let out = dir.path().join("out").display().to_string();
+        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+    };
+    let (running, queued) = (get(), get());
+    for download in [queued, running] {
+        let state = Arc::clone(&download.state);
+        drop(download);
+        assert_eq!(soon(state.ended()).await, Err(GetError::Cancelled));
+    }
+    client.shutdown().await;
+}
+
+/// Downloads run one after another. A queued one is cancelled at once, and a
+/// running one as soon as it stops.
+#[tokio::test]
+async fn a_cancel_ends_a_queued_and_a_running_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = || {
+        let out = dir.path().join("out").display().to_string();
+        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+    };
+    let (running, queued) = (get(), get());
+    let still = tokio::time::timeout(Duration::from_millis(100), running.wait()).await;
+    assert!(still.is_err(), "it runs");
+    queued.cancel();
+    // One that had started would take its time to stop.
+    let now = std::future::ready(());
+    tokio::select! {
+        biased;
+        ended = queued.wait() => assert_eq!(ended, Err(GetError::Cancelled)),
+        () = now => panic!("the other one runs beside it"),
+    }
+    let still = tokio::time::timeout(Duration::from_millis(100), running.wait()).await;
+    assert!(still.is_err(), "it runs on");
+    running.cancel();
+    assert_eq!(soon(running.wait()).await, Err(GetError::Cancelled));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_cancels_every_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = || {
+        let out = dir.path().join("out").display().to_string();
+        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+    };
+    let downloads = [get(), get()];
+    soon(client.shutdown()).await;
+    for download in downloads.into_iter().chain([get()]) {
+        assert_eq!(soon(download.wait()).await, Err(GetError::Cancelled));
+    }
+}
+
+#[tokio::test]
+async fn only_a_download_with_a_capability_takes_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |capability| {
+        Arc::clone(&client)
+            .get(URI, "out".to_owned(), &KEY, capability, None)
+            .unwrap()
+    };
+    let new_key = [9; 32];
+    let own = get(None);
+    assert!(own.swap(&KEY, &token(&KEY)).is_err());
+    let delegated = get(Some(token(&KEY)));
+    delegated.swap(&new_key, &token(&new_key)).unwrap();
+    assert!(
+        delegated.swap(&KEY, &token(&new_key)).is_err(),
+        "another key's"
+    );
+    let Payer::Capability(slot) = &delegated.payer else {
+        panic!("a capability pays")
+    };
+    let expected = PrivateKeySigner::from_slice(&new_key).unwrap().address();
+    assert_eq!(slot.current().signer.address(), expected);
+
+    // The node keeps the terms it has, and the download would ask again.
+    let terms = |cap, expiry| token_for(&new_key, cap, expiry);
+    for (cap, expiry) in [(CAP, EXPIRY), (CAP - 1, EXPIRY + 1), (CAP + 1, EXPIRY - 1)] {
+        let err = delegated.swap(&new_key, &terms(cap, expiry)).unwrap_err();
+        assert!(
+            matches!(err, GetError::InvalidArgument { .. }),
+            "{cap}, {expiry}: {err:?}"
+        );
+    }
+    delegated.swap(&new_key, &terms(CAP + 1, EXPIRY)).unwrap();
+    delegated
+        .swap(&new_key, &terms(CAP + 1, EXPIRY + 1))
+        .unwrap();
+
+    client.shutdown().await;
+    assert_eq!(soon(delegated.wait()).await, Err(GetError::Cancelled));
+    let late = delegated.swap(&new_key, &terms(CAP + 9, EXPIRY + 9));
+    assert!(late.is_err(), "nothing pays with it any more");
+}
+
+#[test]
+fn a_download_reports_its_bytes() {
+    let state = State::new(CancellationToken::new());
+    let progress = |received, total| Progress { received, total };
+    assert_eq!(state.progress(), progress(0, None));
+    state.plan(Some(100));
+    state.delivered("a", 10);
+    state.delivered("b", 5);
+    state.delivered("a", 20);
+    assert_eq!(state.progress(), progress(25, Some(100)));
+    state.delivered("b", 500);
+    assert_eq!(state.progress(), progress(100, Some(100)), "never past it");
+    // Files that were in place report nothing.
+    let state = State::new(CancellationToken::new());
+    state.plan(Some(100));
+    state.end(Ok(()));
+    assert_eq!(state.progress(), progress(100, Some(100)));
+}
+
+#[test]
+fn an_application_can_tell_the_errors_apart() {
+    use decdn_client::buyer_pool::{OpenUnconfirmed, TopUpUnconfirmed, WalletShortfall};
+    use decdn_client::fault::LaneBuildFault;
+    use decdn_client::{CapabilityCause, FundingNeeded, GaveUp, NoAffordableSource};
+    let pool = B256::ZERO;
+    let of = |needed: FundingNeeded| GetError::of(&anyhow::anyhow!("refused").context(needed));
+    let err = of(FundingNeeded::NewCapability {
+        pool,
+        cause: CapabilityCause::CapSpent,
+    });
+    assert!(matches!(err, GetError::NewCapability { .. }), "{err:?}");
+    let err = of(FundingNeeded::PublisherPool { pool });
+    assert!(matches!(err, GetError::PublisherPool { .. }), "{err:?}");
+    // What fails as a download builds a payment lane is inside another error.
+    let of = |err: fn() -> anyhow::Error| {
+        let in_lane = anyhow::Error::new(LaneBuildFault(err()));
+        [err(), err().context("the pull stopped"), in_lane].map(|err| GetError::of(&err))
+    };
+    for err in of(|| {
+        NoAffordableSource {
+            deposit: U256::ZERO,
+        }
+        .into()
+    })
+    .into_iter()
+    .chain(of(|| WalletShortfall.into()))
+    {
+        assert!(matches!(err, GetError::OwnFunds { .. }), "{err:?}");
+    }
+    for err in of(|| OpenUnconfirmed { tx: None, nonce: 1 }.into())
+        .into_iter()
+        .chain(of(|| TopUpUnconfirmed { tx: None, nonce: 1 }.into()))
+    {
+        assert!(
+            matches!(err, GetError::DepositUnconfirmed { .. }),
+            "{err:?}"
+        );
+    }
+    let idle = Duration::from_mins(10);
+    let err = GetError::of(&anyhow::Error::new(GaveUp { idle }).context("the pull stopped"));
+    assert!(matches!(err, GetError::NoProgress { .. }), "{err:?}");
+    let err = GetError::of(&anyhow::anyhow!("http://user:secret@rpc.example failed"));
+    assert!(matches!(err, GetError::Other { .. }), "{err:?}");
+    assert!(!err.to_string().contains("secret"), "{err}");
+}
+
+/// A pull that ended, but left files out, did not succeed.
+#[test]
+fn a_download_succeeds_with_every_file() {
+    let ended = |end, failures| ended(end, failures, &UnconfirmedEscrows::default());
+    assert_eq!(ended(BundleEnd::Complete, vec![]), Ok(()));
+    let files = vec![FileFailure {
+        path: "a".to_owned(),
+        reason: "no".to_owned(),
+    }];
+    let failed = Err(GetError::Files {
+        files: files.clone(),
+    });
+    assert_eq!(ended(BundleEnd::Complete, files), failed);
+    let cancelled = ended(BundleEnd::Interrupted, vec![]);
+    assert_eq!(cancelled, Err(GetError::Cancelled));
+}
+
+/// A bundle of one file `a` with the content `content`.
+fn bundle_of(content: &[u8]) -> BundleManifest {
+    let hash = *blake3::hash(content).as_bytes();
+    BundleManifest::new([1; 32], vec![ManifestEntry::new("a", hash, None)])
+}
+
+/// A file from elsewhere is not replaced. One that a killed download landed
+/// and did not record is the download's own.
+#[test]
+fn a_file_from_elsewhere_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let out: &Path = dir.path();
+    refuse_foreign(&bundle_of(b"new"), out).unwrap();
+    std::fs::write(out.join("a"), "mine").unwrap();
+    let err = refuse_foreign(&bundle_of(b"new"), out).unwrap_err();
+    assert!(
+        err.to_string().contains(out.join("a").to_str().unwrap()),
+        "{err}"
+    );
+    refuse_foreign(&bundle_of(b"mine"), out).unwrap();
+}
+
+/// Counts its calls, and runs `on_call` in each.
+struct Counter<F> {
+    calls: AtomicU64,
+    on_call: F,
+}
+
+impl<F: Fn() -> Result<(), ListenerError> + Send + Sync> FundingListener for Counter<F> {
+    fn running_low(&self, _event: RunningLow) -> Result<(), ListenerError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        (self.on_call)()
+    }
+}
+
+fn low(headroom: u64) -> FundingEvent {
+    FundingEvent::RunningLow {
+        headroom: U256::from(headroom),
+        projected_need: U256::from(1_000),
+        expires_at: 5,
+    }
+}
+
+/// A download reports its headroom again and again as it shrinks. The
+/// application hears of each capability once, also when its call takes a while
+/// and fails.
+#[tokio::test(start_paused = true)]
+async fn a_capability_that_runs_low_is_reported_once() {
+    let (events, signal) = watch::channel(None);
+    let generation = Arc::new(AtomicU64::new(0));
+    let listener = Arc::new(Counter {
+        calls: AtomicU64::new(0),
+        on_call: || {
+            Err(ListenerError::Failed {
+                reason: "no backend".to_owned(),
+            })
+        },
+    });
+    let told = {
+        let generation = Arc::clone(&generation);
+        tell_running_low(
+            signal,
+            move || generation.load(Ordering::SeqCst),
+            listener.clone(),
+        )
+    };
+    let download = async {
+        let shrink = async || {
+            for headroom in (0..20).rev() {
+                events.send_replace(Some(low(headroom)));
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 0, "nothing is low");
+        shrink().await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
+        // A new capability, which the download judges a moment later.
+        generation.store(1, Ordering::SeqCst);
+        events.send_replace(Some(low(77)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        events.send_replace(None);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 1, "it covers");
+        shrink().await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 2, "it ran low too");
+    };
+    tokio::select! {
+        () = download => {}
+        never = told => match never {},
+    }
+}
+
+/// The signal a swap leaves behind is of the capability before it.
+#[tokio::test(start_paused = true)]
+async fn a_swap_inside_the_call_is_not_reported_as_low() {
+    let (events, signal) = watch::channel(Some(low(5)));
+    let events = Arc::new(events);
+    let generation = Arc::new(AtomicU64::new(0));
+    let listener = {
+        let (events, generation) = (Arc::clone(&events), Arc::clone(&generation));
+        Arc::new(Counter {
+            calls: AtomicU64::new(0),
+            on_call: move || {
+                if generation.load(Ordering::SeqCst) == 0 {
+                    // The download goes on under the old one during the call.
+                    events.send_replace(Some(low(4)));
+                    generation.store(1, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        })
+    };
+    let told = tell_running_low(
+        signal,
+        move || generation.load(Ordering::SeqCst),
+        listener.clone(),
+    );
+    let download = async {
+        // The download sees the swap half a second after the call.
+        while listener.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        events.send_replace(None);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
+        // The new one runs low in its turn.
+        events.send_replace(Some(low(3)));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    tokio::select! {
+        () = download => {}
+        never = told => match never {},
+    }
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 2);
+}

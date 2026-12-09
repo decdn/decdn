@@ -172,7 +172,7 @@ write with `.github/scripts/check-workflow-hardening.sh`. The workflow:
 2. imports `KEYS` **from `origin/main`** and refuses the tag if it is not signed
    by a key published there, or if it no longer points at the commit that
    triggered the run;
-3. checks all eleven crate versions match the tag;
+3. checks all thirteen crate versions match the tag;
 4. re-runs `cargo fmt`, `clippy` and the test suite; then
    `cargo publish --workspace --dry-run`, which packages and verify-builds
    every crate. That runs here, before the draft exists, because a packaging
@@ -395,7 +395,7 @@ and no override carries a `signing` table of its own.
 ## Publishing to crates.io
 
 [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
-uploads the ten publishable crates. Once the release is out of draft,
+uploads the eleven publishable crates. Once the release is out of draft,
 `sign-release.sh` dispatches it on `main` with the tag as its input, using your
 `gh` login. No crates.io token exists outside the run: crates.io [trusted publishing](https://crates.io/docs/trusted-publishing)
 trades the job's GitHub OIDC token for a crates.io token that lasts 30 minutes,
@@ -415,9 +415,9 @@ since the workflow is what holds the crates.io token:
 `main` itself is guarded by the `Protect Main` ruleset, which org admins
 bypass.
 
-`decdn-e2e` (test fixtures) is `publish = false` and cargo skips it. The
-workspace has eleven members, and the CI version check covers all eleven —
-only the upload is ten.
+`decdn-e2e` (test fixtures) and `decdn-ffi` (app bindings) are
+`publish = false` and cargo skips them. The workspace has thirteen members, and
+the CI version check covers all thirteen — only the upload is eleven.
 
 The `prepare` job uploads nothing. It:
 

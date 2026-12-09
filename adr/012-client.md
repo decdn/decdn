@@ -18,13 +18,15 @@ This ADR consolidates all client-specific behavior into one canonical specificat
 
 ### Scope
 
-This ADR targets **desktop and server clients** — POSIX or Windows hosts with filesystem access, a long-lived process, and the ability to run a QUIC stack and an Ethereum wallet (EOA or Safe):
+The **reference client** runs on a desktop or a server — a POSIX or Windows host with filesystem access, a long-lived process, and the ability to run a QUIC stack and an Ethereum wallet (EOA or Safe):
 
 - A writable home directory for `~/.decdn/` keys, peer cache, and download state.
 - Direct UDP socket access for iroh QUIC and iroh-relay traversal.
 - Either an OS keychain (production) or a local encrypted keystore file (PoC) for Ethereum key storage.
 
-**Mobile clients (iOS, Android) and web clients (browser) are out of scope.** They require fundamentally different choices for key custody (platform secure enclave / WalletConnect rather than filesystem keystore), transport (WebTransport rather than raw QUIC; no UDP on browsers), and storage (platform sandbox rather than `~/.decdn/`). The voucher-signing UX (a hot EOA signing at delivery speed, per [ADR 003 § PaymentPool](003-payments.md#paymentpool)) and the bootstrap procedure (registry RPC) both assume desktop-class capabilities.
+**An application that embeds the client SDK is in scope, on a desktop, a server or a phone (iOS, Android).** The application supplies an Ethereum key and a directory for the client state. The key and file locations in this ADR do not apply to it. The key is a hot EOA. Under a capability from a pool owner, the key signs the vouchers ([ADR 003 § PaymentPool](003-payments.md#paymentpool)). Without a capability, the key owns the pool, and the client derives the voucher signer from it ([Ethereum Key](#ethereum-key-secp256k1)).
+
+**Web clients (browser) are out of scope.** A web page cannot open a UDP socket, and the client SDK does not support a relay-only transport.
 
 ### Client Roles and Capabilities
 

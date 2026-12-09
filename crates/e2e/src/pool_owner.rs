@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use alloy::primitives::{B256, U256};
+use alloy::primitives::{Address, B256, U256};
 use anyhow::Context;
 use decdn_cache::Hash;
 use decdn_incentive::eth_identity;
@@ -32,6 +32,8 @@ const KEYSTORE_PASSWORD: &str = "pool-owner-e2e-password";
 pub struct PoolOwner {
     dir: tempfile::TempDir,
     keystore: PathBuf,
+    /// The owner's address.
+    pub address: Address,
     /// The pool the owner opened.
     pub pool_id: B256,
 }
@@ -77,19 +79,26 @@ impl PoolOwner {
         let owner = Self {
             dir,
             keystore,
+            address: owner,
             pool_id,
         };
         owner.warm_up(chain, node, warm).await?;
         Ok(owner)
     }
 
-    /// The `dcap1:` capability this owner issues `signer` from its pool.
+    /// The `dcap1:` capability this owner issues `signer` from its pool, capped
+    /// at `cap_micro_usdc`.
     ///
     /// # Errors
     ///
     /// `decdn pool assign` fails or prints no capability.
-    pub async fn assign(&self, chain: &ChainFixture, signer: &str) -> anyhow::Result<String> {
-        let assigned = self.pool_assign(chain, signer, &[]).await?;
+    pub async fn assign(
+        &self,
+        chain: &ChainFixture,
+        signer: &str,
+        cap_micro_usdc: u64,
+    ) -> anyhow::Result<String> {
+        let assigned = self.pool_assign(chain, signer, cap_micro_usdc, &[]).await?;
         assigned
             .lines()
             .map(str::trim)
@@ -119,7 +128,9 @@ impl PoolOwner {
                 .flat_map(|ns| ["--namespace".to_owned(), ns.to_string()])
                 .collect()
         };
-        let assigned = self.pool_assign(chain, signer, &scope).await?;
+        let assigned = self
+            .pool_assign(chain, signer, CAP_MICRO_USDC, &scope)
+            .await?;
         assigned
             .lines()
             .map(str::trim)
@@ -128,12 +139,13 @@ impl PoolOwner {
             .with_context(|| format!("the registration body in `pool assign` output for {signer}"))
     }
 
-    /// `decdn pool assign` from this owner's pool to `signer`, with `extra`
-    /// flags: its stdout.
+    /// `decdn pool assign` from this owner's pool to `signer`, capped at
+    /// `cap_micro_usdc`, with `extra` flags: its stdout.
     async fn pool_assign(
         &self,
         chain: &ChainFixture,
         signer: &str,
+        cap_micro_usdc: u64,
         extra: &[String],
     ) -> anyhow::Result<String> {
         decdn_ok(
@@ -147,7 +159,7 @@ impl PoolOwner {
                     "--signer",
                     signer,
                     "--cap-micro-usdc",
-                    &CAP_MICRO_USDC.to_string(),
+                    &cap_micro_usdc.to_string(),
                     "--expiry-secs",
                     "3600",
                 ]),

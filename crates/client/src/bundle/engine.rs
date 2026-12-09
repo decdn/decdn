@@ -1272,11 +1272,65 @@ fn pass_stop(stopped: Option<anyhow::Error>, halted: bool) -> Option<anyhow::Err
 }
 
 /// How long [`run_groups`] waits for the items still in flight once one ends
-/// the run: one lane-build drain ([`BUILD_DRAIN`]) plus 10 s for an item to
-/// reach it. A recovery step in progress when the halt lands runs first, and
-/// can outlast the bound.
+/// the run, and [`halt_on_cancel`] for a cancelled blob: one lane-build drain
+/// ([`BUILD_DRAIN`]) plus 10 s for an item to reach it. A funding step in
+/// progress when the halt lands runs first, and can outlast the bound.
 const GROUP_DRAIN: std::time::Duration =
     BUILD_DRAIN.saturating_add(std::time::Duration::from_secs(10));
+
+/// Run a blob's `fetch`, which stops on `stop`, until it ends or `cancel`
+/// fires. `None` is a cancelled fetch.
+///
+/// A cancel halts the fetch and waits up to [`GROUP_DRAIN`] for it to end: a
+/// fetch that ends by itself closes its store, so the next one can open it at
+/// once, and one that lands its blob meanwhile has landed it.
+async fn halt_on_cancel(
+    cancel: &CancellationToken,
+    stop: &StopPolicy,
+    fetch: impl Future<Output = anyhow::Result<()>>,
+) -> Option<anyhow::Result<()>> {
+    let mut fetch = std::pin::pin!(fetch);
+    tokio::select! {
+        biased;
+        ended = &mut fetch => return Some(ended),
+        () = cancel.cancelled() => stop.halt(),
+    }
+    match tokio::time::timeout(GROUP_DRAIN, fetch).await {
+        Ok(Ok(())) => Some(Ok(())),
+        Ok(Err(err)) => {
+            tracing::debug!(error = %sanitize_err_chain(&err), "a cancelled blob fetch ended");
+            None
+        }
+        Err(_elapsed) => {
+            tracing::warn!("a cancelled blob fetch did not end in time and was dropped");
+            None
+        }
+    }
+}
+
+/// Whether the file `dest` already holds the blob `hash`, whose bytes are
+/// `progress` then.
+async fn blob_landed(hash: [u8; 32], dest: &Path, progress: Option<&ProgressCallback>) -> bool {
+    let own_dir = crate::ranged_store::store_dir_for(dest).ok();
+    let landed = crate::downloader::landed(dest, hash, own_dir.as_deref()).await;
+    if landed
+        && let Some(progress) = progress
+        && let Ok(file) = tokio::fs::metadata(dest).await
+    {
+        progress(file.len(), file.len());
+    }
+    landed
+}
+
+/// The pool replacement that ended a blob's fetch with `err`, when the fetch
+/// runs again against the new pool: the first on a payment pool, with no
+/// `rerun` on it yet.
+fn blob_rerun(err: &anyhow::Error, rerun: Option<PoolReplaced>) -> Option<PoolReplaced> {
+    match rerun {
+        Some(_) => None,
+        None => err.downcast_ref::<PoolReplaced>().copied(),
+    }
+}
 
 /// The run's jobs cap ([`PullCtx::gate`]): one permit per hash group at work.
 /// The semaphore is fair, so groups take their permits in start order.
@@ -1974,6 +2028,127 @@ impl<P: Provider + Clone> PullCtx<P> {
                 )));
             }
         }
+    }
+
+    /// Fetch the blob `hash` to the file `dest`, and say how it ended.
+    ///
+    /// The fetch runs one pass per pool that a holder is routed to, as
+    /// [`Self::fetch_manifest_bytes`] does, and runs once more against a pool
+    /// a funding recovery step opened, as [`Self::pool_pass`] does. Its bytes
+    /// land in a store of its own beside `dest`, which every pass resumes.
+    pub(super) async fn fetch_blob(
+        &mut self,
+        hash: [u8; 32],
+        dest: &Path,
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> BundleEnd {
+        self.restart_passes();
+        // The time since an earlier fetch of this puller is no lack of
+        // progress.
+        self.stop.clock.tick();
+        let mut rerun = None;
+        // Before any node is asked, which can open a pool.
+        let landed = cancel.run_until_cancelled(blob_landed(hash, dest, progress));
+        let ended = match landed.await {
+            None => None,
+            Some(true) => Some(Ok(())),
+            Some(false) => loop {
+                let pass = &mut self.pass;
+                leave_carried_replacement(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+                let ended = self.fetch_blob_once(hash, dest, progress, cancel).await;
+                let Some(Err(err)) = &ended else {
+                    break ended;
+                };
+                if let Some(new) = blob_rerun(err, rerun) {
+                    if let Some(observer) = &self.observer {
+                        observer.pool_replaced(&new);
+                    }
+                    let pass = &mut self.pass;
+                    start_pass_on_new_pool(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+                    rerun = Some(new);
+                    continue;
+                }
+                match cancel.run_until_cancelled(self.next_blob_pool(err)).await {
+                    None => break None,
+                    Some(true) => rerun = None,
+                    Some(false) => break ended,
+                }
+            },
+        };
+        if let (Some(Ok(())), Some(evidence)) = (&ended, &self.evidence) {
+            match tokio::fs::metadata(dest).await {
+                Ok(file) => evidence.note_landed(hash, file.len()),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "{} landed but its size is unknown; the receipt leaves it out",
+                    blake3::Hash::from_bytes(hash).to_hex()
+                ),
+            }
+        }
+        pull_end(
+            ended.is_none(),
+            ended.and_then(Result::err),
+            rerun,
+            self.escrows.pending(),
+            self.escrows.untracked(),
+        )
+    }
+
+    /// Move a blob fetch that ended with `err` on to the next pool a holder is
+    /// routed to. `false` when there is none, or it cannot be used.
+    async fn next_blob_pool(&mut self, err: &anyhow::Error) -> bool {
+        let Some(next) = self.passes.next() else {
+            return false;
+        };
+        tracing::info!(
+            failed_pool = %self.pass.pool.deployment.pool_account(),
+            next_pool = %next.pool_account(),
+            error = %sanitize_err_chain(err),
+            "the blob fetch on this payment pool ended; it goes on with the nodes that take \
+             payment through the next pool"
+        );
+        match self.switch_pool(next).await {
+            Ok(()) => true,
+            Err(switch) => {
+                tracing::warn!(
+                    error = %sanitize_err_chain(&switch),
+                    "the next payment pool cannot be used"
+                );
+                false
+            }
+        }
+    }
+
+    /// One attempt of [`Self::fetch_blob`] on the current pool. `None` is a
+    /// cancelled one: before its store opens it is dropped where it is, and
+    /// from then on it is halted ([`halt_on_cancel`]).
+    async fn fetch_blob_once(
+        &self,
+        hash: [u8; 32],
+        dest: &Path,
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> Option<anyhow::Result<()>> {
+        let found = async {
+            let slot = FetchSlot::acquire(&self.gate).await?;
+            anyhow::Ok((slot, self.entry_targets(hash).await?))
+        };
+        let (_slot, targets) = match cancel.run_until_cancelled(found).await? {
+            Ok(found) => found,
+            Err(err) => return Some(Err(err)),
+        };
+        // A halt a pull left set, by a caller that dropped it mid-drain, does
+        // not stop this fetch.
+        let stop = self.stop.next_pass();
+        let fetch = self.acquire_entry(
+            &targets,
+            (hash, dest, None),
+            progress,
+            &stop,
+            self.max_blob_bytes,
+        );
+        halt_on_cancel(cancel, &stop, fetch).await
     }
 
     /// Pull every entry of `manifest` into `out_root`, and say how it ended.

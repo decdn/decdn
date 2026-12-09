@@ -28,8 +28,8 @@ use crate::PoolContext;
 /// How long a delegated fetch, at the exhausted candidate set, waits for the
 /// application to swap in a new credential before it ends with
 /// [`FundingNeeded::NewCapability`]. One minute is time for an application to
-/// ask a sponsor gateway for a fresh capability; a fetch with no one to ask sets
-/// a zero wait ([`CredentialSlot::with_swap_wait`]).
+/// ask the pool owner's backend for a fresh capability; a fetch with no one to
+/// ask sets a zero wait ([`CredentialSlot::with_swap_wait`]).
 pub const CREDENTIAL_SWAP_WAIT: Duration = Duration::from_mins(1);
 
 /// The node's capability-expiry margin at the default redeem interval: inside
@@ -199,6 +199,8 @@ impl CredentialSlot {
             current.generation = current.generation.saturating_add(1);
             current.credential = credential;
         });
+        // The signal is of the credential before this one.
+        self.report(None);
         Ok(())
     }
 
@@ -286,8 +288,9 @@ impl CredentialSlot {
 #[non_exhaustive]
 pub enum FundingEvent {
     /// The capability is about to stop paying: its headroom is short of the
-    /// remaining work plus one credit window, or its expiry is inside the
-    /// node's expiry margin. The application swaps in a new credential.
+    /// remaining work plus one credit window, its expiry is inside the node's
+    /// expiry margin, or the nodes refuse it. The application swaps in a new
+    /// credential.
     RunningLow {
         /// The capability's spending cap less every voucher signed under its
         /// key: earlier fetches' recorded spend and this fetch's, in
@@ -485,11 +488,22 @@ impl CredentialView {
     /// The running-low signal, or `None` while the capability covers the
     /// work.
     pub(crate) fn event(&self) -> Option<FundingEvent> {
-        (self.short() || self.expiring).then_some(FundingEvent::RunningLow {
+        (self.short() || self.expiring).then(|| self.running_low())
+    }
+
+    /// The signal of a fetch at its exhausted set, which waits for a new
+    /// capability when [`Self::funding_cause`] names a `cause`: the wait asks
+    /// for one, also when nodes refuse a capability that covers the work.
+    pub(crate) fn wait_event(&self, cause: Option<CapabilityCause>) -> Option<FundingEvent> {
+        self.event().or(cause.map(|_| self.running_low()))
+    }
+
+    const fn running_low(&self) -> FundingEvent {
+        FundingEvent::RunningLow {
             headroom: self.headroom,
             projected_need: self.projected_need,
             expires_at: self.expires_at,
-        })
+        }
     }
 
     /// Why the capability no longer pays, from the local view: expiry first,

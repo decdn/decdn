@@ -19,6 +19,7 @@ members = [
     "crates/common",
     "crates/client",
     "crates/cli",
+    "crates/ffi",
     "crates/e2e",
 ]
 exclude = ["contracts"]
@@ -229,6 +230,9 @@ zeroize = "1"
 # their caller stops waiting.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+
+# Kotlin, Swift and Python bindings (`crates/ffi`).
+uniffi = "0.33"
 
 # Bundle + origin-import manifest tooling (issue #391):
 # walkdir for stable directory traversal, globset for `--exclude` patterns,
