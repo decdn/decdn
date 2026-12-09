@@ -22,7 +22,7 @@ runs:
   steps:
     - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
       with:
-        version: v1.7.1
+        version: v1.10.1
 
     # solc binaries are profile-independent (same pinned 0.8.28 regardless of
     # optimizer settings), so a single key serves every job. Keyed on

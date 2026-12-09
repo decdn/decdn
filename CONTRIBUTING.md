@@ -12,7 +12,7 @@ deCDN builds with a native toolchain and works with any editor. Install the prer
 | `cargo-nextest` | the test runner this repo and CI use instead of `cargo test` | `cargo install --locked cargo-nextest` |
 | `cargo-deny` | license + advisory audit; both a pre-commit hook and a CI check; findings warn and never block, but a run that checked nothing fails | `cargo install --locked cargo-deny` |
 | [pre-commit](https://pre-commit.com/) | runs the commit- and push-stage hooks | `pipx install pre-commit` |
-| [Foundry](https://book.getfoundry.sh) (`forge`, `anvil`) | contract build/test/fmt hooks and the Anvil e2e journeys; CI pins `v1.7.1` | `curl -L https://foundry.paradigm.xyz \| bash` then `foundryup -i v1.7.1` |
+| [Foundry](https://book.getfoundry.sh) (`forge`, `anvil`) | contract build/test/fmt hooks and the Anvil e2e journeys; CI pins `v1.10.1` | `curl -L https://foundry.paradigm.xyz \| bash` then `foundryup -i v1.10.1` |
 | A C compiler (`cc`) + `make` | `aws-lc-sys` compiles C sources during `cargo build`, and rustc needs `cc` to link; `make` also drives the `adr-book-list` and `adr-ref-hygiene` hooks via `make -C adr` | system package manager (`build-essential` on Debian/Ubuntu); `cmake` is optional but lets `aws-lc-sys` skip its slower cc-only fallback |
 | [`gh`](https://cli.github.com/) | issue and PR workflow | system package manager |
 
@@ -47,7 +47,7 @@ rustc --version            # 1.99.1
 cargo nextest --version
 cargo deny --version
 pre-commit --version
-forge --version            # 1.7.1
+forge --version            # 1.10.1
 anvil --version            # the e2e journeys need it
 ```
 
@@ -281,7 +281,7 @@ commit runs here only when a decdn PR moves its pin.
 
 ## Solidity development
 
-Contracts live in `contracts/` and use [Foundry](https://book.getfoundry.sh). CI pins Foundry to `v1.7.1`; install a matching local toolchain via [`foundryup`](https://book.getfoundry.sh/getting-started/installation).
+Contracts live in `contracts/` and use [Foundry](https://book.getfoundry.sh). CI pins Foundry to `v1.10.1`; install a matching local toolchain via [`foundryup`](https://book.getfoundry.sh/getting-started/installation).
 
 **Common commands (run from `contracts/`):**
 

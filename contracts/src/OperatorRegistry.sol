@@ -600,6 +600,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         uint64 epoch = _epoch();
         if (a.since != 0) {
             // The current epoch is paid; tenure restarts with it.
+            // forge-lint: disable-next-line(block-timestamp)
             if (a.since <= epoch) {
                 // The capacity paid for the current epoch stays in the network
                 // sum, and neither address counts it for weight, so one
@@ -679,9 +680,11 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         `k` first, so the step applies from the next epoch.
     function scaleK(uint256 bps, uint64 epoch) external onlyRole(GOVERNANCE_ROLE) {
         uint64 cur = _epoch();
+        // forge-lint: disable-next-line(block-timestamp)
         if (epoch != cur) revert WrongEpoch(epoch, cur);
         _appendThrough(cur);
         uint256 oldK = k;
+        // forge-lint: disable-next-line(block-timestamp)
         if (_kEpoch != cur) {
             _kEpoch = cur;
             _kAtEpochStart = oldK;
@@ -770,6 +773,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         // slither-disable-next-line incorrect-equality
         if (a.since == 0) return 0;
         uint64 cur = _epoch();
+        // forge-lint: disable-next-line(block-timestamp)
         if (cur > a.paidThrough && _lapseEpoch(a, cur, _indexView()) != 0) return 0;
         return a.since;
     }
@@ -795,6 +799,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice The burn per Mbps for the current epoch, in TOKEN-wei.
     function currentRate() external view returns (uint256) {
         uint64 cur = _epoch();
+        // forge-lint: disable-next-line(block-timestamp)
         if (cur < startEpoch) return _rate();
         IndexView memory v = _indexView();
         return _cumAt(cur, v) - _cumAt(cur - 1, v);
