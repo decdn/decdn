@@ -1095,12 +1095,12 @@ These are governance-chain (L1) gas units. Operators also need gas on each payme
 
 | Operation | Estimated Gas |
 | --- | --- |
-| `registerNode()` | ~650k–1.15M gas |
+| `registerNode()` | ~600k gas |
 | `updateMultiaddrs()` | ~60k gas |
 | `deregisterNode()` | ~80k gas |
-| `reclaimNodeId()` | ~600k–1.1M gas |
+| `reclaimNodeId()` | ~320k gas |
 
-`registerNode` and `reclaimNodeId` include ~500k–1M gas for on-chain ed25519 signature verification (Solidity library) — a one-time cost per node lifetime. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total); larger payloads increase storage gas proportionally.
+`registerNode` and `reclaimNodeId` include ~220k gas for on-chain ed25519 signature verification (Solidity library) — a one-time cost per node lifetime. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total); larger payloads increase storage gas proportionally.
 
 #### Client Query Patterns
 
@@ -1114,7 +1114,7 @@ Three tiers, from simplest to most scalable:
 
 #### NodeId Ownership Verification
 
-`registerNode` requires an ed25519 signature proving the caller controls the private key corresponding to `nodeId`. Without this proof, an attacker could front-run legitimate registrations by calling `registerNode` with someone else's NodeId — the attacker gains no traffic (cannot complete iroh QUIC handshakes with that identity), but under the one-to-one uniqueness constraint the legitimate owner is permanently blocked from registering. Even with the ed25519 verification overhead, the total `registerNode` cost (about 1M gas, with no deposit required) is low enough that squatting remains a cheap griefing/DoS vector without the ownership proof.
+`registerNode` requires an ed25519 signature proving the caller controls the private key corresponding to `nodeId`. Without this proof, an attacker could front-run legitimate registrations by calling `registerNode` with someone else's NodeId — the attacker gains no traffic (cannot complete iroh QUIC handshakes with that identity), but under the one-to-one uniqueness constraint the legitimate owner is permanently blocked from registering. Even with the ed25519 verification overhead, the total `registerNode` cost (about 600k gas, with no deposit required) is low enough that squatting remains a cheap griefing/DoS vector without the ownership proof.
 
 **Note:** The Ethereum key consents to the binding when it sends the transaction, because `registerNode` binds `msg.sender`. That consent does not prove ownership of the ed25519 NodeId. The ed25519 signature proves ownership and prevents NodeId squatting.
 
@@ -1133,7 +1133,7 @@ Where `registrationNonce` is a per-`nodeId` counter. Every call that verifies an
 
 ##### On-chain verification
 
-EVM has no native ed25519 precompile, and no such precompile is deployed on the governance chain (see [Appendix: Governance Chain and Payment Chain Admission](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission)). Verification runs behind the `IEd25519Verifier` interface, implemented by a well-audited Solidity ed25519 library — the Smoo.th Crypto Lib EIP-6565 verifier — which performs the full RFC 8032 check (including in-EVM SHA-512, since no precompile is available) at strict-verification parity with `ed25519-dalek::verify_strict`, the check deCDN nodes run off-chain. A verifier more permissive than dalek would let an attacker bind a NodeId with a signature the network itself rejects, so parity is the security bar. This adds ~500k–1M gas to `registerNode`, a one-time cost per node lifetime — see [§ Gas Costs](#gas-costs).
+EVM has no native ed25519 precompile, and no such precompile is deployed on the governance chain (see [Appendix: Governance Chain and Payment Chain Admission](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission)). Verification runs behind the `IEd25519Verifier` interface, implemented by a Solidity ed25519 library — the Smoo.th Crypto Lib EIP-6565 verifier — which performs the full RFC 8032 check (including in-EVM SHA-512, since no precompile is available) at strict-verification parity with `ed25519-dalek::verify_strict`, the check deCDN nodes run off-chain. A verifier more permissive than dalek would let an attacker bind a NodeId with a signature the network itself rejects, so parity is the security bar. The upstream audits and formal proofs do not cover the curve engine and the SHA-512 of the pinned library version. Verification adds ~220k gas to `registerNode`, a one-time cost per node lifetime — see [§ Gas Costs](#gas-costs).
 
 ##### Reclaim flow
 

@@ -10,7 +10,7 @@ pragma solidity 0.8.28;
 ///         operator self-attestation flow).
 /// @dev    The implementation is a separate audit boundary; swap it out if
 ///         RIP-6565 / a ed25519 precompile ever lands on Arbitrum. Until then
-///         the production implementation (`Ed25519Verifier`) wraps the audited
+///         the production implementation (`Ed25519Verifier`) wraps the
 ///         Smoo.th Crypto Lib EIP-6565 verifier, pinned as a git submodule
 ///         at `lib/crypto-lib`. Tests use a stub from
 ///         `test/mocks/MockEd25519Verifier.sol`.

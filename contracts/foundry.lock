@@ -1,6 +1,6 @@
 {
   "lib/crypto-lib": {
-    "rev": "d714e9824e2e2e44be3c8fd498e0de651ddc9425"
+    "rev": "5d261bd33446a6eb974f4478e36ff7dacf924120"
   },
   "lib/forge-std": {
     "tag": {
