@@ -865,6 +865,55 @@ async fn an_unreachable_rpc_warns_and_still_issues() {
         .expect("offline issuance is valid by design — an unreachable RPC must not fail it");
 }
 
+/// `isIssuer`'s answer.
+fn is_issuer(answer: bool) -> alloy::primitives::Bytes {
+    use alloy::sol_types::SolCall;
+
+    PaymentPool::isIssuerCall::abi_encode_returns(&answer).into()
+}
+
+/// An issuer of a pool it does not own signs capabilities for it, so `assign`
+/// issues the token.
+#[tokio::test]
+async fn an_issuer_of_the_pool_may_assign() {
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&pool_in(addr(0xbb), PaymentPool::Status::Open));
+    asserter.push_success(&is_issuer(true));
+
+    ensure_on_chain_owner(&pool_on(asserter), a_pool(), addr(0xaa))
+        .await
+        .expect("an issuer's capability registers at redemption");
+}
+
+/// A key that neither owns the pool nor issues for it signs a token that is
+/// rejected at redemption, so none is issued.
+#[tokio::test]
+async fn a_key_that_is_not_an_issuer_may_not_assign() {
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&pool_in(addr(0xbb), PaymentPool::Status::Open));
+    asserter.push_success(&is_issuer(false));
+
+    let err = ensure_on_chain_owner(&pool_on(asserter), a_pool(), addr(0xaa))
+        .await
+        .expect_err("a stranger's capability must not be issued");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("no token was issued"), "{msg}");
+}
+
+/// The owner read proves another owner. An `isIssuer` read that fails proves
+/// nothing either way, so that owner verdict stands and no token is issued.
+#[tokio::test]
+async fn a_failed_issuer_read_keeps_the_owner_verdict() {
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&pool_in(addr(0xbb), PaymentPool::Status::Open));
+
+    let err = ensure_on_chain_owner(&pool_on(asserter), a_pool(), addr(0xaa))
+        .await
+        .expect_err("an unread issuer status must not issue a token");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("no token was issued"), "{msg}");
+}
+
 /// A `PaymentPool` on a filler-free provider whose RPC calls `asserter` answers
 /// in order; a call past the queue fails in transport. The provider carries
 /// the send-leg marker, as `decdn_client::provider::build_provider` does, so

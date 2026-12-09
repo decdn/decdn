@@ -111,7 +111,6 @@ async fn run() -> anyhow::Result<()> {
         Command::Origin(args) => commands::origin::origin_dispatch(&args).await,
         Command::Seal(args) => commands::seal::seal_dispatch(&args).await,
         Command::Pool(args) => commands::pool::pool_dispatch(&args, config_path.as_deref()).await,
-        Command::Sponsor(args) => commands::sponsor::sponsor(&args, config_path.as_deref()).await,
         Command::Publish(args) => {
             commands::publish::publish_dispatch(&args, config_path.as_deref()).await
         }

@@ -2,8 +2,7 @@
 //! It reads the pool's remaining balance, tops the pool up from the treasury
 //! (the hot wallet the keystore unlocks, the pool's owner or one of its
 //! issuers), and reads the pool's owner, which, with [`ChainPool::is_issuer`],
-//! is checked once at startup against a mistyped pool id. `decdn sponsor`
-//! uses only that owner-or-issuer check. It also reads where a broadcast
+//! is checked once at startup against a mistyped pool id. It also reads where a broadcast
 //! transaction stands and the treasury's confirmed and pending nonces, and
 //! re-sends a `topUp` at a given nonce, which the keeper uses to settle a
 //! top-up it could not confirm. `ChainPool` backs it in production; tests use
@@ -129,8 +128,7 @@ where
 }
 
 /// The `PaymentPool` reads and writes the pool keeper makes, as the
-/// treasury. `decdn sponsor` uses only [`PoolChain::pool_owner`], through
-/// [`ensure_owner_or_issuer`](super::ensure_owner_or_issuer). [`ChainPool`] is the on-chain implementation.
+/// treasury. [`ChainPool`] is the on-chain implementation.
 #[async_trait]
 pub(crate) trait PoolChain: Send + Sync {
     /// The pool's still-payable balance (`deposit - totalRedeemed`).

@@ -16,9 +16,6 @@
 //! `--log-level` or `RUST_LOG` asks otherwise (see `main`). It stops with an
 //! error when the keeper task ends on its own, or when a top-up it could not
 //! confirm is still held: a restart forgets the hold.
-//!
-//! `decdn sponsor` reuses its chain connection, its owner-or-issuer check,
-//! its clock and [`MicroUsdc`].
 
 mod chain;
 mod clock;
@@ -43,13 +40,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use self::chain::ChainPool;
-use self::chain::PoolChain;
-#[cfg(test)]
-pub(crate) use self::clock::FixedClock;
-pub(crate) use self::clock::{Clock, SystemClock};
+use self::chain::{ChainPool, PoolChain};
 use self::keeper::{KeeperConfig, KeeperStatus};
-pub(crate) use self::money::MicroUsdc;
+use self::money::MicroUsdc;
 use super::super::interrupt::stop_signal;
 use super::super::local_http::{Body, serve, text, typed};
 use super::{ensure_owned, load_buyer_signer, parse_pool_id, resolve_verified_chain};
@@ -214,7 +207,7 @@ fn metrics_route(method: &Method, path: &str, status: &KeeperStatus) -> hyper::R
 /// # Errors
 ///
 /// A chain read fails, or `wallet` is neither the owner nor an issuer.
-pub(crate) async fn ensure_owner_or_issuer(
+async fn ensure_owner_or_issuer(
     pool: &ChainPool,
     pool_id: B256,
     wallet: Address,

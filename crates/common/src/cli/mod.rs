@@ -23,7 +23,6 @@ pub mod run;
 pub mod seal;
 pub mod self_update;
 pub mod setup;
-pub mod sponsor;
 pub mod whoami;
 
 pub use common::{
@@ -58,7 +57,6 @@ pub use run::RunArgs;
 pub use seal::{DeriveArgs, OpenArgs, SealArgs, SealCommand};
 pub use self_update::SelfUpdateArgs;
 pub use setup::SetupArgs;
-pub use sponsor::SponsorArgs;
 pub use whoami::WhoamiArgs;
 
 use std::path::PathBuf;
@@ -160,14 +158,9 @@ pub enum Command {
     /// --unseal` and `seal open` open a blob from its start, so a participant
     /// who may read epoch N needs the keys of epochs 0 to N.
     Seal(SealArgs),
-    /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
-    /// `reclaim`, `assign`).
+    /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`,
+    /// `set-issuer`, `revoke-issuer`, `close`, `reclaim`, `assign`).
     Pool(PoolArgs),
-    /// Sign capabilities on a pool this keystore owns or is an issuer of,
-    /// over HTTP, for a backend holding the bearer token.
-    /// An internal service: run it beside that backend, never on the public
-    /// internet.
-    Sponsor(Box<SponsorArgs>),
     /// Publisher control plane: create namespaces, and seat or unseat
     /// authorized origins on-chain (issues #1029 / #1491).
     /// Content is bound to a namespace off-chain at fetch time, so there is no

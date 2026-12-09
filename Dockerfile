@@ -5,7 +5,7 @@
 #     an operator can run `docker exec <container> decdn node status` against the
 #     daemon's local admin RPC.
 #   * `decdn`: the CLI only, for publishers and clients (`decdn get`,
-#     `decdn publish …`, `decdn sponsor`).
+#     `decdn publish …`, `decdn pool …`).
 #
 # `.github/workflows/release.yml` builds every target once in `build-binaries`,
 # then the `docker` job unpacks the Linux release archives into dist/<arch>/ and
@@ -64,9 +64,9 @@ WORKDIR /home/decdn
 VOLUME ["/home/decdn/.decdn"]
 
 # The CLI dials out, so it exposes no port; a public gateway
-# (`decdn gateway --public-url … --listen 0.0.0.0:<port>`) or a capability
-# signer (`decdn sponsor --listen 0.0.0.0:<port>`) publishes the port it is
-# given. `CMD ["--help"]` makes a bare `docker run <image>` print usage and
+# (`decdn gateway --public-url … --listen 0.0.0.0:<port>`) or the pool keeper
+# (`decdn pool top-up --watch --metrics-listen 0.0.0.0:<port>`) publishes the
+# port it is given. `CMD ["--help"]` makes a bare `docker run <image>` print usage and
 # exit 0; any arguments replace it (`docker run <image> get decdn:<hash> -o <path>`).
 ENTRYPOINT ["decdn"]
 CMD ["--help"]

@@ -12,15 +12,15 @@
 //! the `PaymentPool` as `verifyingContract`, so a scope signed for one
 //! deployment means nothing on another. The record names the delegate key and
 //! the pool of one capability, so it binds to that capability alone. The
-//! gateway takes a scope whose signature recovers the pool's on-chain owner,
-//! the same owner the capability's own signature must recover. On a public
+//! gateway takes a scope whose signature recovers the key that signed the
+//! capability: the pool's on-chain owner or one of its issuers. On a public
 //! gateway, a scoped capability pays only for the requests a namespace
 //! pointer serves: a request on `<ns>.<host>` for the pointer's own bundle.
 //! The pointer is signed by the namespace's owner, so a stranger can make the
 //! capability pay only for content its owner chose to serve. On a loopback
 //! gateway, only the local user's own clients reach it, so the namespace a
 //! request's `decdn:` URI names selects it. `decdn pool assign --namespace`
-//! signs one with the pool owner's keystore.
+//! signs one with the keystore that signs the capability.
 //!
 //! A registration names its [`Scope`] explicitly: a signed scope, or `"any"`
 //! for a capability that pays for any request.

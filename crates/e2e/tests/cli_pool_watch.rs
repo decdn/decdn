@@ -1,6 +1,7 @@
 //! Live anvil-backed e2e for `decdn pool top-up --watch`: a keystore that
-//! neither owns the pool nor is one of its issuers is refused, and so is a
-//! metrics address already taken, each before any transaction; once the owner
+//! neither owns the pool nor is one of its issuers is refused, the owner's
+//! keystore passes that check, and a metrics address already taken is
+//! refused, each before any transaction; once the owner
 //! makes it an issuer, it tops a pool below low water up from its own wallet,
 //! reports the top-up on `/metrics`, and exits cleanly on SIGTERM. Without
 //! `--metrics-listen` it keeps running, logs its top-up at `info` with no
@@ -124,8 +125,9 @@ async fn run() -> anyhow::Result<()> {
     ensure_decdn_cli_built()?;
     let chain = ChainFixture::launch().await?;
 
-    let (owner_home, owner_keystore, owner) = keystore_home()?;
-    let owner = owner.address();
+    let (owner_home, owner_keystore, owner_signer) = keystore_home()?;
+    let owner = owner_signer.address();
+    let owner_rpc = chain.provider_for(&owner_signer);
     chain.fund_eth(owner, 100).await?;
     chain.mint_usdc(owner, U256::from(OPEN_DEPOSIT)).await?;
     let owner_argv = chain_argv(&chain, owner_home.path(), &owner_keystore);
@@ -174,6 +176,29 @@ async fn run() -> anyhow::Result<()> {
         issuer_rpc.get_transaction_count(issuer).await? == 0,
         "a refused keeper must send nothing"
     );
+
+    // The owner passes the owner-or-issuer check. A metrics address already
+    // taken stops its keeper at the next step, before any transaction.
+    let owner_nonce = owner_rpc.get_transaction_count(owner).await?;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let refused = decdn_command(owner_home.path(), KEYSTORE_PASSWORD)?
+        .args(watch_argv(&pool_id))
+        .args(["--metrics-listen", &taken.local_addr()?.to_string()])
+        .args(&owner_argv)
+        .stdout(Stdio::null())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    anyhow::ensure!(!refused.status.success(), "a taken port must fail");
+    anyhow::ensure!(stderr.contains("bind"), "{stderr}");
+    anyhow::ensure!(
+        !stderr.contains("not an issuer"),
+        "the owner must pass the owner-or-issuer check: {stderr}"
+    );
+    anyhow::ensure!(
+        owner_rpc.get_transaction_count(owner).await? == owner_nonce,
+        "a keeper that cannot bind must send nothing"
+    );
+    drop(taken);
 
     let set = decdn_command(owner_home.path(), KEYSTORE_PASSWORD)?
         .args(["pool", "set-issuer", "--pool-id", &pool_id])
