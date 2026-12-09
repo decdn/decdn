@@ -1,6 +1,7 @@
-//! What the `decdn` servers that answer on a loopback address share: the
-//! token their operator routes ask for, the `Host` names they answer, and the
-//! plain responses they build.
+//! What the `decdn` servers that answer on a loopback or private address
+//! share: the token their operator routes ask for, the `Host` names they
+//! answer, the plain responses they build, and the accept loop they run
+//! ([`serve`]).
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -126,27 +127,43 @@ pub(crate) fn typed(
     response
 }
 
+/// How long [`serve`] waits after an accept error that is not one
+/// connection's own fault (out of file descriptors, out of memory) before it
+/// accepts again.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
 /// Accept HTTP/1 connections on `listener` and answer every request with
-/// `handle`, until `stop` resolves. A connection that fails is logged at
-/// debug and dropped; only a failed accept ends the loop with an error.
+/// `handle`, until `stop` resolves. Each connection runs on its own task; one
+/// that sends no complete header within 10 s, or fails, is dropped and logged
+/// at debug. Connections already accepted are not awaited when `stop`
+/// resolves.
 ///
-/// # Errors
-///
-/// Accepting a connection fails.
-pub(crate) async fn serve<H, F>(
-    listener: &TcpListener,
-    handle: H,
-    stop: impl Future<Output = ()>,
-) -> anyhow::Result<()>
+/// A failed accept never ends the loop. One connection's failure (reset or
+/// aborted before it was accepted) is skipped. Any other (out of file
+/// descriptors, out of memory) is logged at error, and the loop accepts again
+/// after [`ACCEPT_RETRY`], so a service the listener only reports on keeps
+/// running.
+pub(crate) async fn serve<H, F>(listener: &TcpListener, handle: H, stop: impl Future<Output = ()>)
 where
     H: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
     F: Future<Output = Response<Body>> + Send + 'static,
 {
     tokio::pin!(stop);
     loop {
-        let (stream, _) = tokio::select! {
-            accepted = listener.accept() => accepted.context("accept a connection")?,
-            () = &mut stop => return Ok(()),
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            () = &mut stop => return,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(e) if connection_error(&e) => continue,
+            Err(e) => {
+                tracing::error!(error = %e, "accept a connection failed; retrying");
+                tokio::select! {
+                    () = tokio::time::sleep(ACCEPT_RETRY) => continue,
+                    () = &mut stop => return,
+                }
+            }
         };
         let handle = handle.clone();
         tokio::spawn(async move {
@@ -164,6 +181,18 @@ where
             }
         });
     }
+}
+
+/// Whether an accept error is one connection's own failure, which the next
+/// accept does not repeat.
+fn connection_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    )
 }
 
 #[cfg(test)]

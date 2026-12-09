@@ -158,6 +158,17 @@ fn pool_top_up_watch_flags_go_together() {
         "a 0 low-water mark is refused"
     );
     assert!(
+        parse(&[
+            "--watch",
+            "--low-water-micro-usdc",
+            "7",
+            "--interval-secs",
+            "0"
+        ])
+        .is_err(),
+        "a 0 interval is refused: the keeper's timer panics on one"
+    );
+    assert!(
         Cli::try_parse_from([
             "decdn",
             "pool",

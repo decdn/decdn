@@ -73,12 +73,12 @@ async fn run() -> anyhow::Result<()> {
     };
 
     // Opt-in only: with no `-v`, `--log-level` or `RUST_LOG` this is a no-op and
-    // the CLI stays a clean terminal UI. Installed before dispatch so it covers
-    // every subcommand.
-    decdn_cli::logging::init(decdn_cli::logging::requested_level(
-        cli.log_level,
-        cli.verbose,
-    ));
+    // the CLI stays a clean terminal UI, unless the command runs unattended.
+    // Installed before dispatch so it covers every subcommand.
+    decdn_cli::logging::init(
+        decdn_cli::logging::requested_level(cli.log_level, cli.verbose)
+            .or(decdn_cli::logging::unattended_level(&cli.command)),
+    );
 
     let config_path = cli.config.map(|p| cli::common::expand_tilde(&p));
 

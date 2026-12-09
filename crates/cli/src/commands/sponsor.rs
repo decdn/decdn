@@ -1,11 +1,12 @@
 //! `decdn sponsor`: sign capabilities on a pool this keystore owns or is an
-//! issuer of, over HTTP, for callers holding a bearer token. `decdn pool
-//! top-up --watch` keeps the pool topped up.
+//! issuer of, over HTTP, for callers holding a bearer token. Topping the pool
+//! up is a separate process: `decdn pool top-up --watch`.
 //!
 //! It is an internal service. The caller is a backend that decides who gets
 //! a capability; the proxy in front of that backend owns rate limits, TLS and
 //! request filtering. `decdn sponsor` signs whatever terms the caller asks
-//! for, so the pool deposit is the bound on what a leaked token can spend.
+//! for, so the pool's remaining balance, plus whatever refills it, bounds what
+//! a leaked token can spend.
 //! A capability for a signer the pool already registered raises its terms to
 //! the larger of each field (ADR 003 § Capability delegation).
 
@@ -27,14 +28,15 @@ use super::local_http::{load_or_create_token, private_dir, serve};
 use super::pool::watch::{ChainPool, ensure_owner_or_issuer};
 use super::pool::{load_buyer_signer, parse_pool_id, resolve_verified_chain};
 
-/// Run `decdn sponsor` until Ctrl-C.
+/// Run `decdn sponsor` until Ctrl-C or SIGTERM.
 ///
 /// # Errors
 ///
-/// The chain coordinates do not resolve, the RPC serves another chain, the
-/// keystore does not unlock, it neither owns the pool nor is an issuer of it,
-/// the token file is
-/// unusable, or the listen address cannot be bound.
+/// The config file does not load, the chain coordinates do not resolve, the
+/// RPC serves another chain, the `--pool-id` is malformed, the keystore does
+/// not unlock, the `PaymentPool`'s `usdc()` cannot be read, the keystore neither owns the
+/// pool nor is an issuer of it, the token file is unusable, or the listen
+/// address cannot be bound.
 pub async fn sponsor(args: &SponsorArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
     let chain = resolve_verified_chain(&args.chain, &file).await?;
@@ -78,5 +80,6 @@ pub async fn sponsor(args: &SponsorArgs, config_path: Option<&Path>) -> anyhow::
         },
         stop_signal(),
     )
-    .await
+    .await;
+    Ok(())
 }

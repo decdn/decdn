@@ -2,8 +2,9 @@
 //!
 //! One `PaymentPool` deposit fans out to every provider its owner pays
 //! (ADR 003) — there is no per-provider pool. `open` escrows a fresh deposit,
-//! `top-up` adds funds to a pool the caller owns (once, or with `--watch`
-//! whenever its balance runs low), `close` starts the
+//! `top-up` adds funds once to a pool the caller owns (or, with `--watch`,
+//! whenever the balance of a pool the caller owns or is an issuer of runs
+//! low), `close` starts the
 //! grace-window close, and `reclaim` refunds the residual once that window has
 //! elapsed. `list` is a read-only dump of the tracked buyer pools and
 //! their per-lane voucher watermark.

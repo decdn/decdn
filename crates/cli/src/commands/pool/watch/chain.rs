@@ -1,11 +1,13 @@
-//! `PoolChain`: the on-chain `PaymentPool` operations the pool keeper and
-//! `decdn sponsor` need. It reads the pool's remaining balance, tops the pool
-//! up from the treasury (the hot wallet the keystore unlocks, the pool's owner
-//! or one of its issuers), and reads the pool's owner (a boot-time sanity
-//! check). It also reads where a broadcast transaction stands and the
-//! treasury's confirmed and pending nonces, and re-sends a `topUp` at a given
-//! nonce, which the keeper uses to settle a top-up it could not confirm.
-//! `ChainPool` backs it in production; tests use `fake_chain::FakePool`.
+//! `PoolChain`: the on-chain `PaymentPool` operations the pool keeper needs.
+//! It reads the pool's remaining balance, tops the pool up from the treasury
+//! (the hot wallet the keystore unlocks, the pool's owner or one of its
+//! issuers), and reads the pool's owner, which, with [`ChainPool::is_issuer`],
+//! is checked once at startup against a mistyped pool id. `decdn sponsor`
+//! uses only that owner-or-issuer check. It also reads where a broadcast
+//! transaction stands and the treasury's confirmed and pending nonces, and
+//! re-sends a `topUp` at a given nonce, which the keeper uses to settle a
+//! top-up it could not confirm. `ChainPool` backs it in production; tests use
+//! `fake_chain::FakePool`.
 
 use alloy::consensus::Transaction as _;
 use alloy::network::{EthereumWallet, TxSigner};
@@ -126,8 +128,9 @@ where
         .erased()
 }
 
-/// The `PaymentPool` reads and writes the pool keeper and `decdn sponsor`
-/// make, as the treasury. [`ChainPool`] is the on-chain implementation.
+/// The `PaymentPool` reads and writes the pool keeper makes, as the
+/// treasury. `decdn sponsor` uses only [`PoolChain::pool_owner`], through
+/// [`ensure_owner_or_issuer`](super::ensure_owner_or_issuer). [`ChainPool`] is the on-chain implementation.
 #[async_trait]
 pub(crate) trait PoolChain: Send + Sync {
     /// The pool's still-payable balance (`deposit - totalRedeemed`).
@@ -137,8 +140,9 @@ pub(crate) trait PoolChain: Send + Sync {
     /// credited amount.
     async fn top_up(&self, pool_id: B256, additional: MicroUsdc) -> anyhow::Result<MicroUsdc>;
 
-    /// The pool's on-chain `owner` (used once at boot to confirm this wallet
-    /// owns the configured pool).
+    /// The pool's on-chain `owner`, read once at startup by
+    /// [`ensure_owner_or_issuer`](super::ensure_owner_or_issuer) to confirm
+    /// this wallet owns the pool or is one of its issuers.
     async fn pool_owner(&self, pool_id: B256) -> anyhow::Result<Address>;
 
     /// Where the transaction `tx` stands.

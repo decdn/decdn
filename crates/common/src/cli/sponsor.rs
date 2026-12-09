@@ -7,8 +7,8 @@ use clap::Args;
 
 use super::PoolChainArgs;
 
-/// Sign capabilities on a pool this keystore owns, over HTTP, for callers
-/// holding its bearer token.
+/// Sign capabilities on a pool this keystore owns or is an issuer of, over
+/// HTTP, for callers holding its bearer token.
 #[derive(Args, Debug)]
 pub struct SponsorArgs {
     /// Address the HTTP API listens on. Keep it on loopback or a private
@@ -27,8 +27,8 @@ pub struct SponsorArgs {
     #[arg(long, value_name = "0xHASH", env = "DECDN_SPONSOR_POOL_ID")]
     pub pool_id: String,
 
-    /// Chain coordinates, the `PaymentPool` contract and the pool owner's
-    /// keystore.
+    /// Chain coordinates, the `PaymentPool` contract and the keystore that
+    /// owns the pool or is one of its issuers.
     #[command(flatten)]
     pub chain: PoolChainArgs,
 }

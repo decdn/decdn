@@ -11,7 +11,8 @@
 //! `-v`/`-vv`/`-vvv`, `--log-level`, or the `RUST_LOG` environment variable.
 //! `RUST_LOG` wins (the same precedence the daemon uses), then `--log-level`,
 //! then the `-v` count ([`requested_level`]). With none of them set the CLI
-//! installs no subscriber and stays silent.
+//! installs no subscriber and stays silent, except for a command that runs
+//! unattended ([`unattended_level`]), whose log is its only report.
 //!
 //! # Progress-bar coexistence
 //!
@@ -26,6 +27,7 @@
 use std::sync::OnceLock;
 
 use decdn_common::cli::common::LogLevel;
+use decdn_common::cli::{Command, PoolArgs, PoolCommand};
 
 /// The process-global [`indicatif::MultiProgress`] that log output and the
 /// fetch progress bar share, set once by [`init`] when — and only when — a
@@ -44,6 +46,20 @@ pub const fn requested_level(log_level: Option<LogLevel>, verbose: u8) -> Option
         1 => Some(LogLevel::Info),
         2 => Some(LogLevel::Debug),
         _ => Some(LogLevel::Trace),
+    }
+}
+
+/// The level a command logs at when the command line asks for none: `info`
+/// for one that runs unattended, `decdn pool top-up --watch`, whose warnings
+/// and errors are the only report of a failing top-up; `None`, silent, for
+/// every other command.
+#[must_use]
+pub const fn unattended_level(command: &Command) -> Option<LogLevel> {
+    match command {
+        Command::Pool(PoolArgs {
+            command: PoolCommand::TopUp(top_up),
+        }) if top_up.watch => Some(LogLevel::Info),
+        _ => None,
     }
 }
 

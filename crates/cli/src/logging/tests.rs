@@ -71,3 +71,30 @@ fn rust_log_wins_over_verbose_count() {
 fn malformed_rust_log_without_level_falls_back_to_info() {
     assert_eq!(malformed_rust_log_fallback(None), LogLevel::Info);
 }
+
+/// `pool top-up --watch` logs at `info` with no level asked for; the one-shot
+/// `pool top-up` and other commands stay silent.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn only_an_unattended_command_logs_by_default() {
+    use clap::Parser as _;
+    use decdn_common::cli::Cli;
+    let level = |argv: &[&str]| {
+        let mut full = vec!["decdn"];
+        full.extend_from_slice(argv);
+        unattended_level(&Cli::try_parse_from(full).unwrap().command)
+    };
+    let top_up = [
+        "pool",
+        "top-up",
+        "--pool-id",
+        "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "--amount-micro-usdc",
+        "5",
+    ];
+    let mut watch = top_up.to_vec();
+    watch.extend_from_slice(&["--watch", "--low-water-micro-usdc", "7"]);
+    assert_eq!(level(&watch), Some(LogLevel::Info));
+    assert_eq!(level(&top_up), None);
+    assert_eq!(level(&["whoami"]), None);
+}

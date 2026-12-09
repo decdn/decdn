@@ -4,8 +4,9 @@
 //! `PaymentPool` deposit and pays for delivery from it, the `pool` subcommands
 //! manage that deposit directly. `list` is a read-only dump of the
 //! tracked buyer pools and their per-lane voucher watermark; `open` escrows a
-//! fresh deposit (`openPool`); `top-up` adds funds to a pool the caller owns,
-//! once or, with `--watch`, whenever its balance runs low;
+//! fresh deposit (`openPool`); `top-up` adds funds once to a pool the caller
+//! owns or, with `--watch`, whenever the balance of a pool the caller owns or
+//! is an issuer of runs low;
 //! `close` starts the on-chain grace-window close (`closePool`); `reclaim`
 //! refunds the residual once that window has elapsed (`reclaim`, callable by
 //! anyone); `assign` issues an owner-signed spending capability delegating a
@@ -69,7 +70,9 @@ pub enum PoolCommand {
     /// USDC (`openPool`). The pool fans out to every provider paid from it
     /// (ADR 003) — there is no per-provider open.
     Open(PoolOpenArgs),
-    /// Add funds to a pool the caller owns (`topUp`).
+    /// Add funds to a pool the caller owns (`topUp`); with `--watch`, keep
+    /// running and top up a pool the caller owns or is an issuer of whenever
+    /// its balance runs low.
     TopUp(PoolTopUpArgs),
     /// Name a key that may sign capabilities for a pool the caller owns
     /// (`setIssuer`). An issuer signs capabilities and nothing else: closing,
