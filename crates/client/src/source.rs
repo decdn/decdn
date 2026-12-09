@@ -111,8 +111,7 @@ pub trait BlobSource: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A rejection the source already sent, or a closing payment that fails
-    /// on our side ([`crate::UpstreamPull::stop`]).
+    /// A rejection the source already sent ([`crate::UpstreamPull::stop`]).
     fn stop(&self, reader: Self::Reader) -> SourceFuture<'_, VoucherProgress>;
 
     /// The buyer's cap on bytes held for one blob (#1895). The driver cuts each
@@ -137,20 +136,22 @@ pub trait BlobSource: Send + Sync {
         false
     }
 
-    /// Cap `reader`'s pay-ahead at `end`, a content offset a steal lowers to
-    /// its split while the leg streams. `range` is the range `reader` was
-    /// opened for and `total_bytes` the blob size its header signs. The pull
-    /// then pays only up to the split, so the source sends nothing past it
-    /// for the stealer to pay for again. The default does nothing: an unpaid
-    /// source pays nothing ahead.
+    /// Cap `reader`'s pay-ahead at `end`, a content offset a steal or a
+    /// credential swap lowers while the leg streams. `range` is the range
+    /// `reader` was opened for and `total_bytes` the blob size its header
+    /// signs. Once the end is lowered, a paid pull pays nothing new past it
+    /// but one chunk group of credit ([`crate::UpstreamPull::stop_at`]), so a
+    /// stealer does not pay a second time for the tail. Credit the pull paid
+    /// before the end was lowered stays paid. An unpaid source pays nothing
+    /// ahead and ignores the call. A wrapper forwards it to the source it
+    /// wraps.
     fn stop_at(
         &self,
-        _reader: &mut Self::Reader,
-        _end: Arc<AtomicU64>,
-        _range: &AlignedRange,
-        _total_bytes: u64,
-    ) {
-    }
+        reader: &mut Self::Reader,
+        end: Arc<AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    );
 
     /// Whether `reader`, opened ahead of its drive, still pays as a fresh open
     /// would. `false` when the lane's capability has changed since: the peer
@@ -957,6 +958,10 @@ mod doubles {
         /// driver pulled ONLY the gaps of `missing_ranges` and never a held
         /// range.
         opened: Arc<Mutex<Vec<(u64, u64)>>>,
+        /// Every [`super::BlobSource::stop_at`] call, in call order, as
+        /// `(fetch_start, fetch_end, total_bytes, end)`, so a test can check the
+        /// driver hands each leg the unit's own end.
+        stop_ats: Arc<Mutex<Vec<StopAtCall>>>,
         /// Total WIRE bytes this source's readers actually delivered (summed
         /// across every reader). Unlike [`opened`](Self::opened) — which records
         /// the requested `fetch_len` at `open` time, before a byte streams —
@@ -1039,6 +1044,7 @@ mod doubles {
                 fault_gates: Vec::new(),
                 timeline: Arc::new(Mutex::new(Vec::new())),
                 opened: Arc::new(Mutex::new(Vec::new())),
+                stop_ats: Arc::new(Mutex::new(Vec::new())),
                 delivered: Arc::new(AtomicU64::new(0)),
                 gate: None,
                 first_read_stall: None,
@@ -1261,6 +1267,13 @@ mod doubles {
         }
 
         #[cfg(test)]
+        /// Every `stop_at` call this source took, in call order.
+        #[must_use]
+        pub(crate) fn stop_ats(&self) -> Vec<StopAtCall> {
+            self.stop_ats.lock().map_or_default(|calls| calls.clone())
+        }
+
+        #[cfg(test)]
         /// Total content bytes opened across every `open` call (the sum of each
         /// opened range's `fetch_len`). Equals the gap bytes, NOT the whole blob,
         /// when the driver skips held ranges.
@@ -1470,7 +1483,7 @@ mod doubles {
         fn stop(&self, reader: Self::Reader) -> SourceFuture<'_, VoucherProgress> {
             Box::pin(async move {
                 self.stops.fetch_add(1, Ordering::SeqCst);
-                // A stopped pull pays for the wire it received, not the range.
+                // The mock bills a stopped pull for the wire it delivered.
                 let wire = reader.wire_len.saturating_sub(reader.wire.len() as u64);
                 self.settle(&reader, wire).await
             })
@@ -1484,7 +1497,24 @@ mod doubles {
             reader.narrowed = true;
             true
         }
+
+        // The mock pays nothing ahead: it records the call alone.
+        fn stop_at(
+            &self,
+            _reader: &mut Self::Reader,
+            end: Arc<std::sync::atomic::AtomicU64>,
+            range: &AlignedRange,
+            total_bytes: u64,
+        ) {
+            if let Ok(mut calls) = self.stop_ats.lock() {
+                calls.push((range.fetch_start(), range.fetch_end(), total_bytes, end));
+            }
+        }
     }
+
+    /// One [`ScriptedSource`] `stop_at` call: `(fetch_start, fetch_end,
+    /// total_bytes, end)`.
+    pub(crate) type StopAtCall = (u64, u64, u64, Arc<std::sync::atomic::AtomicU64>);
 
     /// The reader a [`ScriptedSource`] yields: a fixed wire buffer, optionally
     /// holding a parked typed fault. Mirrors the production `PullReader`'s two

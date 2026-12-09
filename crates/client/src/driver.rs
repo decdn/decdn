@@ -832,8 +832,9 @@ pub(crate) async fn fill_gap<St, S, P>(
     pacing_wait: Option<&dyn PacingWait>,
     downstream: Option<&(dyn Fn() -> DownstreamFrontier + Send + Sync)>,
     pool: Option<&SharedPool<'_>>,
-    // Multi-source only: an end a steal lowers to its split while the gap
-    // runs. The gap ends there, a leg in flight pays ahead only up to it
+    // Multi-source only: an end a steal lowers to its split, or a credential
+    // swap lowers to retire the unit, while the gap runs. The gap ends there,
+    // a leg in flight pays ahead no further than it but one chunk group
     // ([`BlobSource::stop_at`]), and the leg stops there on its open stream
     // ([`BlobSource::stop`]) rather than reading on to its range's end.
     stop_at: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
@@ -1139,8 +1140,8 @@ where
                 let generation_at_open = ledger.generation();
                 let leg: anyhow::Result<()> = match source.open(hash, aligned.clone()).await {
                     Ok((header, mut reader)) => {
-                        // The leg pays ahead only up to the end a steal
-                        // lowers, so the stealer alone pays for the tail.
+                        // Once a steal lowers the end, the leg pays nothing
+                        // new past it but one chunk group of credit.
                         if let Some(end) = stop_at {
                             source.stop_at(
                                 &mut reader,
@@ -1183,8 +1184,8 @@ where
                                 source.finish(reader).await.map(|_vp| ())
                             }
                             // A steal lowered the end to a split this leg reached.
-                            // The leg paid ahead only up to the split, so the stop
-                            // closes the stream with no further voucher. The
+                            // The leg pays nothing new past a lowered end, so the
+                            // stop closes the stream with no further voucher. The
                             // delivered frontier now reaches the split, the gap's
                             // end, so the next pass ends the gap without a new
                             // leg.

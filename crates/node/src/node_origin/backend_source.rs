@@ -103,6 +103,16 @@ impl BackendSource {
 impl BlobSource for BackendSource {
     type Reader = BackendReader;
 
+    // The origin is unpaid: it pays nothing ahead.
+    fn stop_at(
+        &self,
+        _reader: &mut Self::Reader,
+        _end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        _range: &AlignedRange,
+        _total_bytes: u64,
+    ) {
+    }
+
     fn open(
         &self,
         hash: [u8; 32],

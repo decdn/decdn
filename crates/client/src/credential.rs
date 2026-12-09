@@ -106,9 +106,9 @@ struct SlotInner {
 ///
 /// A source provider reads [`Self::current`] when it builds a lane, and puts
 /// its key and capability in the lane's [`PoolContext`]. After a
-/// [`Self::swap`], the fetch ends every live stream at its next
-/// voucher boundary, paid for what it received, and opens new ones under the
-/// new credential.
+/// [`Self::swap`], the fetch ends every live stream at its next chunk-group
+/// boundary, where its pay-ahead stops, and opens new ones under the new
+/// credential.
 ///
 /// The new capability names the same signer key or a new one. A capability for
 /// the same key must lower neither the cap nor the expiry of the one before it:

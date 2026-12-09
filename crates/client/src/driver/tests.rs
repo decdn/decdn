@@ -491,6 +491,16 @@ struct CountedOpens {
 impl BlobSource for CountedOpens {
     type Reader = <ScriptedSource as BlobSource>::Reader;
 
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<std::sync::atomic::AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.inner.stop_at(reader, end, range, total_bytes);
+    }
+
     fn open(
         &self,
         hash: [u8; 32],
@@ -939,6 +949,18 @@ struct FailFirstOpen {
 impl BlobSource for FailFirstOpen {
     type Reader = MaybeFaultReader;
 
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<std::sync::atomic::AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        if let MaybeFaultReader::Real(r) = reader {
+            self.inner.stop_at(r, end, range, total_bytes);
+        }
+    }
+
     fn open(
         &self,
         hash: [u8; 32],
@@ -1011,6 +1033,18 @@ impl FaultingOpens {
 
 impl BlobSource for FaultingOpens {
     type Reader = MaybeFaultReader;
+
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<std::sync::atomic::AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        if let MaybeFaultReader::Real(r) = reader {
+            self.inner.stop_at(r, end, range, total_bytes);
+        }
+    }
 
     fn open(
         &self,
@@ -1503,6 +1537,16 @@ struct RefuseFirstOpenShortDeposit {
 impl BlobSource for RefuseFirstOpenShortDeposit {
     type Reader = <ScriptedSource as BlobSource>::Reader;
 
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<std::sync::atomic::AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.inner.stop_at(reader, end, range, total_bytes);
+    }
+
     fn open(
         &self,
         hash: [u8; 32],
@@ -1967,6 +2011,16 @@ struct HalfPaySource {
 impl BlobSource for HalfPaySource {
     type Reader = crate::source::ScriptedReader;
 
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: Arc<std::sync::atomic::AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.inner.stop_at(reader, end, range, total_bytes);
+    }
+
     fn open(
         &self,
         hash: [u8; 32],
@@ -2138,8 +2192,9 @@ async fn in_band_demand_converges_when_upstream_payment_lags_delivery() {
 }
 
 /// A steal lowers the gap's end while its leg streams: the leg stops at
-/// the split on its one stream, pays for the wire it read, and the gap
-/// ends there with no second leg.
+/// the split on its one stream, and the gap ends there with no second leg.
+/// The driver hands the leg the unit's own end through every wrapper, so a
+/// paid pull caps its pay-ahead at the split ([`crate::BlobSource::stop_at`]).
 #[tokio::test]
 async fn fill_gap_stops_its_leg_at_a_lowered_end() {
     let total = 8 * GROUP;
@@ -2151,13 +2206,15 @@ async fn fill_gap_stops_its_leg_at_a_lowered_end() {
         .expect("source")
         .gated_on(held)
         .paying(Arc::clone(&ledger));
+    let primed = crate::source::PrimedSource::new(source);
+    let source = primed.inner();
     let pacer = BudgetPacer::new();
     let ctx = Arc::new(Mutex::new(healthy_ctx()));
     let mut counters = super::DriveCounters::new();
     let stop_at = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let fill = super::fill_gap(
         &store,
-        &source,
+        &primed,
         &pacer,
         &ctx,
         &ledger,
@@ -2203,7 +2260,15 @@ async fn fill_gap_stops_its_leg_at_a_lowered_end() {
     assert_eq!(
         ledger.committed().bytes,
         U256::from(kept.wire_len()),
-        "the stopped leg pays for the wire up to the split"
+        "the mock bills the stopped leg for the wire up to the split"
+    );
+    let calls = source.stop_ats();
+    assert_eq!(calls.len(), 1, "the driver caps the one leg it opens");
+    let (fetch_start, fetch_end, claimed, end) = calls.first().expect("one call");
+    assert_eq!((*fetch_start, *fetch_end, *claimed), (0, total, total));
+    assert!(
+        Arc::ptr_eq(end, &stop_at),
+        "the leg reads the unit's own end, not a copy"
     );
 }
 

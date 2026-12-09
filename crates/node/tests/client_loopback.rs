@@ -7692,6 +7692,106 @@ async fn a_pull_stopped_at_a_split_pays_within_one_window_and_the_lane_pulls_on(
     Ok(())
 }
 
+/// A leg whose end is lowered to a split reads up to the split without a
+/// stall, and the lane pays for less than one chunk group past it. The split's
+/// wire ends a few KiB past a 1 MiB chunk boundary, so a pull that paid exactly
+/// up to it would leave the node less credit than one frame, and both sides
+/// would wait. A leg that read past the split before the end was lowered still
+/// reads its next group.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_with_a_lowered_end_reads_to_the_split_without_a_stall() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use decdn_client::PeerSource;
+    use decdn_client::source::BlobSource as _;
+
+    let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+    let mib: u64 = 1024 * 1024;
+    let payload = vec![0x4Bu8; 8 * 1024 * 1024];
+    let total = u64::try_from(payload.len())?;
+    let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
+    let (store, signer, deposit) = seeded_store()?;
+    let (target, server_eth, server_ep, server_task) =
+        spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
+
+    let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
+    let ctx = pool_context(&client_ep, signer, deposit);
+    let ledger = Arc::new(ctx.new_ledger());
+    let stream_dom = stream_domain();
+    let source = PeerSource::new(
+        &client_ep,
+        target,
+        Arc::new(std::sync::Mutex::new(ctx)),
+        Arc::clone(&ledger),
+        &stream_dom,
+        server_eth.address(),
+        decdn_protocol::client::NO_NAMESPACE,
+        0,
+        decdn_client::RateCeiling::new(u64::MAX),
+        PullDeadlines::new(Duration::from_secs(10), Duration::from_secs(10), 0)?,
+        None,
+    );
+
+    // A split ahead of the leg, whose wire ends past a chunk boundary by less
+    // than one group.
+    let split = 2 * mib;
+    let wire_split = support::bao_wire_len(total, 0, split);
+    let past_chunk = wire_split % decdn_protocol::CHUNK_BYTES;
+    anyhow::ensure!(
+        past_chunk > 0 && past_chunk < group,
+        "the split's wire ends {past_chunk} bytes past a chunk boundary"
+    );
+    let range = decdn_bao_range::align_range(0, 4 * mib, total)?;
+    let wire_len = support::bao_wire_len(total, 0, 4 * mib);
+    let end = Arc::new(AtomicU64::new(split));
+    let (header, mut reader) = source.open(*hash.as_bytes(), range.clone()).await?;
+    source.stop_at(&mut reader, Arc::clone(&end), &range, header.total_bytes);
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_groups(&mut reader, wire_len, wire_split),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the leg stalled before the split's wire {wire_split}"))??;
+    anyhow::ensure!(
+        read >= wire_split,
+        "the leg ended at {read}, before {wire_split}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    source.stop(reader).await?;
+    let wire = ledger.wire_bytes();
+    let paid = ledger.paid_bytes();
+    anyhow::ensure!(
+        wire < wire_split + group && paid < U256::from(wire_split + group),
+        "the leg takes in and pays for less than one group past the split's wire \
+         {wire_split}: {wire} wire, {paid} paid"
+    );
+
+    // A leg that read past the split before the end was lowered reads its
+    // next group, then stops.
+    let range = decdn_bao_range::align_range(4 * mib, 4 * mib, total)?;
+    let wire_len = support::bao_wire_len(total, 4 * mib, 4 * mib);
+    let end = Arc::new(AtomicU64::new(u64::MAX));
+    let (header, mut reader) = source.open(*hash.as_bytes(), range.clone()).await?;
+    source.stop_at(&mut reader, Arc::clone(&end), &range, header.total_bytes);
+    let read = read_groups(&mut reader, wire_len, mib).await?;
+    end.store(4 * mib + mib / 2, Ordering::SeqCst);
+    let more = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_groups(&mut reader, wire_len - read, group),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the leg stalled past the lowered end at {read}"))??;
+    anyhow::ensure!(
+        more >= group,
+        "the leg read {more} bytes past {read}, not one group"
+    );
+    source.stop(reader).await?;
+
+    drop(source);
+    shutdown([server_task], [&client_ep, &server_ep]).await?;
+    Ok(())
+}
+
 /// The per-stream bound on a GAP-scoped leg (`byte_len > 0`), the shape the
 /// gap-driven driver opens through `PeerSource`. One stream carries at most the
 /// cap's worth of content from its own offset, so (a) a leg that starts past the

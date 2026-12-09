@@ -588,7 +588,7 @@ struct LaneWatermark {
 /// armed-above-committed: a cancelled or stalled leg drops its `fill_gap`
 /// future wherever it is parked, including inside the voucher exchange that
 /// `issue` deliberately arms before sending, and a leg stopped at a steal
-/// split keeps a closing voucher that failed to send armed. Settling that lane at `committed` on the
+/// split can leave a pay-ahead voucher that failed to send armed. Settling that lane at `committed` on the
 /// fetch's `Ok` persists a cumulative BELOW what the node can redeem, and the
 /// next fetch on that lane signs a cumulative the upstream already holds —
 /// rejected as a regression.

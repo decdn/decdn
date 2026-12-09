@@ -50,6 +50,17 @@ async fn open_on(
     ctx: &PoolContext,
     hash: [u8; 32],
 ) -> anyhow::Result<OpenedStream> {
+    open_on_at(node, conns, ctx, hash, 0).await
+}
+
+/// [`open_on`] for the blob's tail from `offset`.
+async fn open_on_at(
+    node: &FakeNode,
+    conns: &Connections,
+    ctx: &PoolContext,
+    hash: [u8; 32],
+    offset: u64,
+) -> anyhow::Result<OpenedStream> {
     discovery_open(
         conns,
         &node.addr,
@@ -58,7 +69,7 @@ async fn open_on(
         &domain(),
         hash,
         decdn_protocol::client::NO_NAMESPACE,
-        (0, 0),
+        (offset, 0),
         OPEN,
     )
     .await
@@ -355,11 +366,10 @@ async fn a_one_shot_dial_beside_a_pooled_connection_answers() -> anyhow::Result<
     Ok(())
 }
 
-/// A pull whose end a steal lowers pays ahead only up to the split: the node,
-/// which sends only what payment covers, sends nothing the stealer pays for
-/// again. A leg that received past the split before the steal, or whose split
-/// lies at its start, pays for one more chunk group so it can read the item
-/// in flight, and no further.
+/// A pull whose end a steal lowers asks to pay ahead only up to the split.
+/// Near the split it keeps one chunk group of credit past the bytes it
+/// received, so the node can always cut a frame and a leg that received up to
+/// or past the split reads the item in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -398,41 +408,77 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
         pull.pay_ahead_due()
     );
 
+    end.fetch_min(3 * group, Ordering::SeqCst);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == wire_to(3 * group)?,
+        "a stolen pull pays up to the split alone: {:?} for {}",
+        pull.pay_ahead_due(),
+        wire_to(3 * group)?
+    );
+
     end.fetch_min(2 * group, Ordering::SeqCst);
     anyhow::ensure!(
         paid(pull.pay_ahead_due()) == wire_to(2 * group)?,
-        "a stolen pull pays up to the split alone: {:?} for {}",
+        "the cap follows a lower split: {:?} for {}",
         pull.pay_ahead_due(),
         wire_to(2 * group)?
     );
 
-    end.fetch_min(group, Ordering::SeqCst);
+    // Less than one group short of the split: one group of credit, so the
+    // node can cut a frame.
+    pull.cumulative = wire_to(2 * group)? - 1024;
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == wire_to(group)?,
-        "the cap follows a lower split: {:?} for {}",
-        pull.pay_ahead_due(),
-        wire_to(group)?
+        paid(pull.pay_ahead_due()) == group,
+        "a leg near the split keeps one group of credit: {:?}",
+        pull.pay_ahead_due()
     );
 
-    // The leg received two groups before it saw the split at one: it pays
-    // for the group after its received frontier alone.
+    // Received exactly up to the split: the ingest may read one more item.
     pull.cumulative = wire_to(2 * group)?;
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == wire_to(3 * group)? - wire_to(2 * group)?,
+        paid(pull.pay_ahead_due()) == group,
+        "a leg at the split pays for one more group: {:?}",
+        pull.pay_ahead_due()
+    );
+
+    // Received past a split lowered below its frontier.
+    end.fetch_min(group, Ordering::SeqCst);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == group,
         "a leg past the split pays for one more group: {:?}",
+        pull.pay_ahead_due()
+    );
+
+    // The floor never pays past the stream's own end.
+    pull.cumulative = range.wire_len() - 1024;
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == 1024,
+        "the floor stops at the stream's end: {:?}",
         pull.pay_ahead_due()
     );
     drop(pull);
 
-    // A split at the range's start still lets the leg read its first item.
-    let end = Arc::new(AtomicU64::new(0));
-    let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
+    // A split at the range's start still lets the leg read its first item,
+    // and a range that starts past the blob's start maps the split from there.
+    let tail = decdn_bao_range::align_range(group, 0, total)?;
+    let tail_wire_to = |end: u64| -> anyhow::Result<u64> {
+        Ok(decdn_bao_range::align_range(group, end - group, total)?.wire_len())
+    };
+    let end = Arc::new(AtomicU64::new(group));
+    let opened = open_on_at(&node, &conns, &ctx, hash_of(&blob), group).await?;
     let (_, mut pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
-    pull.stop_at(end, &range, total);
+    pull.stop_at(Arc::clone(&end), &tail, total);
     anyhow::ensure!(
-        paid(pull.pay_ahead_due()) == wire_to(group)?,
+        paid(pull.pay_ahead_due()) == group,
         "a split at the start pays for the first group: {:?}",
         pull.pay_ahead_due()
+    );
+    end.store(3 * group, Ordering::SeqCst);
+    anyhow::ensure!(
+        paid(pull.pay_ahead_due()) == tail_wire_to(3 * group)?,
+        "a split past a later start pays for that start's wire: {:?} for {}",
+        pull.pay_ahead_due(),
+        tail_wire_to(3 * group)?
     );
     drop(pull);
     ep.close().await;

@@ -98,12 +98,13 @@
 //!   `Work::pick` trims the victim's assignment to `[start, split)` and lowers
 //!   the victim's end to `split`, both under the `Work` lock. The split lies at
 //!   least `MIN_VICTIM_KEEP` past the victim's verified frontier, durable or
-//!   not. The victim's leg stops on its open stream once its verified prefix
-//!   reaches `split` ([`fill_gap`]): it pays for every byte it verified,
-//!   closes the stream, and ends its unit as complete, with nothing to
-//!   re-queue. So the stolen tail is fetched (and paid for) by ONE source,
-//!   apart from the frames past the split the victim's stream already carried
-//!   when it stopped, and the victim opens no new stream for the part it
+//!   not. From then on the victim's pull pays ahead no further than `split`,
+//!   apart from one chunk group of credit. Its leg stops on its open stream
+//!   once its verified prefix reaches `split` ([`fill_gap`]), closes the
+//!   stream with no further voucher, and ends its unit as complete, with
+//!   nothing to re-queue. So the stolen tail is fetched (and paid for) by ONE
+//!   source, apart from the credit the victim paid before the steal and that
+//!   one chunk group, and the victim opens no new stream for the part it
 //!   keeps.
 //! - **Yield.** Under consumption pacing, a lane parked on the consumer
 //!   while an earlier range waits gives its range back ([`yield_to_front`]):
@@ -567,9 +568,11 @@ struct Unit {
     /// The unit's verified bytes, verified frontier and first-byte time,
     /// which [`fill_gap`] writes.
     progress: UnitProgress,
-    /// The unit's end: `u64::MAX` until a steal lowers it to its split. The
-    /// unit's leg pays ahead only up to it and stops there on its open stream
-    /// ([`fill_gap`]). Shared with the leg's pull, which reads it as it pays.
+    /// The unit's end: `u64::MAX` until a steal lowers it to its split, or a
+    /// credential swap retires the unit ([`WorkerCredential`]). The unit's leg
+    /// then pays ahead no further than it, apart from one chunk group of
+    /// credit, and stops there on its open stream ([`fill_gap`]). Shared with
+    /// the leg's pull, which reads it as it pays.
     stop_at: Arc<AtomicU64>,
     /// Nanoseconds the unit spent parked on the consumer after its first
     /// verified byte, over the parks that have ended ([`ParkedWait`]).
@@ -2528,8 +2531,10 @@ impl<'a> WorkerCredential<'a> {
 
     /// Retire `unit` at its next voucher boundary once the worker is
     /// [`Self::retired`]: lower its end to the chunk group its frontier reaches, at or
-    /// past `start`. The leg in flight stops there on its open stream, paid for
-    /// what it received ([`crate::BlobSource::stop`]). Never completes.
+    /// past `start`. The leg in flight pays ahead no further than that end,
+    /// apart from one chunk group of credit, and stops there on its open
+    /// stream ([`crate::BlobSource::stop_at`], [`crate::BlobSource::stop`]).
+    /// Never completes.
     async fn retire_on_swap<S>(self, lane: &StreamCandidate<S>, unit: &Unit, start: u64) {
         if let Some(slot) = self.slot {
             if !self.retired(lane) {

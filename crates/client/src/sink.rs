@@ -68,8 +68,8 @@ impl PullReader {
         self.pull.narrow(prefix_wire);
     }
 
-    /// Cap the pull's pay-ahead at `end`, the content end a steal lowers to
-    /// its split ([`UpstreamPull::stop_at`]).
+    /// Cap the pull's pay-ahead at `end`, the content end a steal or a
+    /// credential swap lowers ([`UpstreamPull::stop_at`]).
     pub(crate) fn stop_at(
         &mut self,
         end: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -103,7 +103,7 @@ impl PullReader {
     /// silently: a caller only calls this after the decode loop reached a clean
     /// end (`Done`, or stopped at a steal's split). The decoder checked every
     /// item it read on the way there, so every consumed byte is reported
-    /// verified, and `finish`/`stop` pay for it.
+    /// verified, which feeds the node's verified count.
     pub(crate) fn into_inner(mut self) -> UpstreamPull {
         self.pull.mark_verified(self.consumed);
         self.pull

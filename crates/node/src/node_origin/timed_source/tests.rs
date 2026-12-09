@@ -68,10 +68,12 @@ async fn a_fixed_size_read_records_the_first_bytes() {
     assert!(count_is(&metrics, 1));
 }
 
-/// A source whose upstream offers `attestation` on every leg.
+/// A source whose upstream offers `attestation` on every leg, and records the
+/// last end a caller capped a leg at ([`BlobSource::stop_at`]).
 struct Offering<S> {
     inner: S,
     attestation: decdn_protocol::OriginAttestation,
+    capped_at: std::sync::Mutex<Option<Arc<AtomicU64>>>,
 }
 
 impl<S: BlobSource> BlobSource for Offering<S> {
@@ -100,6 +102,40 @@ impl<S: BlobSource> BlobSource for Offering<S> {
     fn max_blob_size_bytes(&self) -> u64 {
         self.inner.max_blob_size_bytes()
     }
+
+    fn stop_at(
+        &self,
+        reader: &mut Self::Reader,
+        end: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        range: &AlignedRange,
+        total_bytes: u64,
+    ) {
+        *self.capped_at.lock().unwrap() = Some(Arc::clone(&end));
+        self.inner.stop_at(reader, end, range, total_bytes);
+    }
+}
+
+/// A timed leg hands the end a steal lowers to the source it wraps, so a paid
+/// pull under it caps its pay-ahead there.
+#[tokio::test]
+async fn a_timed_leg_forwards_its_lowered_end() {
+    let inner = ScriptedSource::new(vec![7u8; 4 * 1024]).unwrap();
+    let root = inner.root();
+    let range = align_range(0, 0, 4 * 1024).unwrap();
+    let source = TimedSource::new(
+        Offering {
+            inner,
+            attestation: crate::dht::attestation::test_support::attest(root),
+            capped_at: std::sync::Mutex::new(None),
+        },
+        Arc::new(Metrics::new()),
+        None,
+    );
+    let (header, mut reader) = source.open(root, range.clone()).await.unwrap();
+    let end = Arc::new(AtomicU64::new(0));
+    source.stop_at(&mut reader, Arc::clone(&end), &range, header.total_bytes);
+    let capped = source.inner.capped_at.lock().unwrap().clone();
+    assert!(capped.is_some_and(|capped| Arc::ptr_eq(&capped, &end)));
 }
 
 /// A leg keeps the attestation its upstream offers once it verifies, and
@@ -117,6 +153,7 @@ async fn a_leg_keeps_the_attestation_its_upstream_offers() {
         Offering {
             inner,
             attestation: offered.clone(),
+            capped_at: std::sync::Mutex::new(None),
         },
         Arc::new(Metrics::new()),
         Some(Arc::clone(&attestations)),
@@ -134,6 +171,7 @@ async fn a_leg_keeps_the_attestation_its_upstream_offers() {
         Offering {
             inner,
             attestation: attest([9; 32]),
+            capped_at: std::sync::Mutex::new(None),
         },
         Arc::new(Metrics::new()),
         Some(Arc::clone(&stale)),
