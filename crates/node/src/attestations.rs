@@ -176,8 +176,7 @@ impl Attestations {
         };
         let held = dir
             .as_deref()
-            .map(|dir| load_dir(dir, &verifier))
-            .unwrap_or_default();
+            .map_or_default(|dir| load_dir(dir, &verifier));
         Self::with(verifier, held, dir, origin)
     }
 

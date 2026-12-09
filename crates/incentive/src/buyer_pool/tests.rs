@@ -565,11 +565,7 @@ fn pools_response_ids_parse_back() {
         skipped: vec![skipped],
     });
 
-    let id = resp
-        .pools
-        .first()
-        .map(|p| p.pool_id.clone())
-        .unwrap_or_default();
+    let id = resp.pools.first().map_or_default(|p| p.pool_id.clone());
     assert_eq!(PoolId::from_str(&id).ok(), Some(tracked));
     let id = resp.skipped.first().cloned().unwrap_or_default();
     assert_eq!(PoolId::from_str(&id).ok(), Some(skipped));
@@ -601,8 +597,7 @@ fn pools_response_sorts_pools_and_lanes() {
     let providers: Vec<_> = resp
         .pools
         .first()
-        .map(|p| p.lanes.iter().map(|l| l.provider.clone()).collect())
-        .unwrap_or_default();
+        .map_or_default(|p| p.lanes.iter().map(|l| l.provider.clone()).collect());
     assert_eq!(
         providers,
         vec![first.provider.to_string(), later.provider.to_string()]

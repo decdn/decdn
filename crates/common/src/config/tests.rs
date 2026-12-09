@@ -6117,8 +6117,7 @@ fn blockchain_toml_body(
     rpc_watchdog_interval_sec: Option<u64>,
 ) -> String {
     let watchdog = rpc_watchdog_interval_sec
-        .map(|value| format!("rpc_watchdog_interval_sec = {value}\n"))
-        .unwrap_or_default();
+        .map_or_default(|value| format!("rpc_watchdog_interval_sec = {value}\n"));
     format!(
         r#"
 [blockchain]

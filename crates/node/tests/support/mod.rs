@@ -1097,8 +1097,7 @@ where
         let fields = span
             .extensions_mut()
             .remove::<OpenFields>()
-            .map(|open| open.0)
-            .unwrap_or_default();
+            .map_or_default(|open| open.0);
         let captured = CapturedSpan {
             name: span.name(),
             fields,

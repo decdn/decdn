@@ -45,8 +45,7 @@ fn read_lock(path: &PathBuf) -> toml::Table {
 fn packages(lock: &toml::Table) -> &[toml::Value] {
     lock.get("package")
         .and_then(toml::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
 }
 
 fn pkg_field<'a>(pkg: &'a toml::Value, key: &str) -> Option<&'a str> {

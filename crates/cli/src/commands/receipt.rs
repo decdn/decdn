@@ -433,8 +433,7 @@ fn check_chain_against(
         ));
     }
     let known_pools = payment_chain
-        .map(|p| p.payment_pools.as_slice())
-        .unwrap_or_default()
+        .map_or_default(|p| p.payment_pools.as_slice())
         .iter()
         .map(|pool| {
             pool.parse::<Address>().with_context(|| {

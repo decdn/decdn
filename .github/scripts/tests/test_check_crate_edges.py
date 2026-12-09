@@ -34,7 +34,7 @@ GRAPH: dict[str, list[str]] = {
     "decdn-bao-range": [],
     "decdn-seal": [],
     "decdn-common": ["decdn-config-types", "decdn-protocol"],
-    "decdn-reputation": ["decdn-protocol"],
+    "decdn-reputation": [],
     "decdn-incentive": ["decdn-common", "decdn-protocol"],
     "decdn-cache": ["decdn-bao-range", "decdn-config-types", "decdn-protocol"],
     "decdn-client": [

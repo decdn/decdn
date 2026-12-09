@@ -5259,10 +5259,7 @@ async fn acquire_capped(
     u64,
 )> {
     let (sources, provider) = honest_lanes(data, &[0xA1])?;
-    let root = sources
-        .first()
-        .map(ScriptedSource::root)
-        .unwrap_or_default();
+    let root = sources.first().map_or_default(ScriptedSource::root);
     let (store, dir) = fresh_store(root, claim);
     let totals: Arc<Mutex<Vec<u64>>> = Arc::default();
     let seen = Arc::clone(&totals);
@@ -5284,7 +5281,7 @@ async fn acquire_capped(
         },
     )
     .await;
-    let totals = totals.lock().map(|t| t.clone()).unwrap_or_default();
+    let totals = totals.lock().map_or_default(|t| t.clone());
     let opened = sources.first().map_or(0, ScriptedSource::opened_bytes);
     Ok((result, totals, store, dir, opened))
 }
@@ -5572,7 +5569,7 @@ impl WidenCount {
 
     /// Each `grow` call's kind and whether it granted, in call order.
     fn calls(&self) -> Vec<(super::GrowFor, bool)> {
-        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+        self.calls.lock().map_or_default(|c| c.clone())
     }
 
     /// Count one `grow` call of `kind` that granted a stream or not.
@@ -6137,11 +6134,7 @@ async fn a_fault_on_an_extra_stream_does_not_cool_the_node() -> anyhow::Result<(
         count.granted(),
         "every grant came back, the refused one included"
     );
-    let faulted = provider
-        .faulted
-        .lock()
-        .map(|f| f.clone())
-        .unwrap_or_default();
+    let faulted = provider.faulted.lock().map_or_default(|f| f.clone());
     assert!(
         !faulted.contains(&Address::repeat_byte(0xB2)),
         "the refused extra stream must not cool B: {faulted:?}"
@@ -6163,15 +6156,11 @@ async fn open_when(ready: impl Fn() -> bool, gate: &tokio::sync::watch::Sender<b
 
 /// How many times `provider` recorded a fault for the node `byte` names.
 fn faults_of(provider: &FaultLog<'_>, byte: u8) -> usize {
-    provider
-        .faulted
-        .lock()
-        .map(|f| {
-            f.iter()
-                .filter(|&&p| p == Address::repeat_byte(byte))
-                .count()
-        })
-        .unwrap_or_default()
+    provider.faulted.lock().map_or_default(|f| {
+        f.iter()
+            .filter(|&&p| p == Address::repeat_byte(byte))
+            .count()
+    })
 }
 
 /// Acquire over `provider` while `release` opens the scenario's gates in

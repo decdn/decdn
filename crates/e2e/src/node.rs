@@ -924,8 +924,7 @@ impl NodeFixture {
             }
             let value = line
                 .rsplit_once(char::is_whitespace)
-                .map(|(_, v)| v)
-                .unwrap_or_default();
+                .map_or_default(|(_, v)| v);
             // Counters render as bare integers; tolerate a `.0`-style fraction
             // by taking the integer part rather than pulling in float parsing.
             let integer_part = value.split('.').next().unwrap_or_default();
@@ -982,18 +981,14 @@ impl NodeFixture {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Ok(Some(status)) = child.try_wait() {
-                    let cause = last_err
-                        .map(|e| format!(" (last probe error: {e})"))
-                        .unwrap_or_default();
+                    let cause = last_err.map_or_default(|e| format!(" (last probe error: {e})"));
                     anyhow::bail!(
                         "decdn-node exited prematurely before becoming healthy: {status}{cause}"
                     );
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                let cause = last_err
-                    .map(|e| format!(" (last probe error: {e})"))
-                    .unwrap_or_default();
+                let cause = last_err.map_or_default(|e| format!(" (last probe error: {e})"));
                 anyhow::bail!(
                     "admin RPC at {} not healthy within {timeout:?}{cause}",
                     self.admin_url
@@ -1517,13 +1512,7 @@ fn decdn_node_bin() -> anyhow::Result<PathBuf> {
         // CLI treats every user-supplied path.
         decdn_common::cli::common::expand_tilde(std::path::Path::new(p))
     } else {
-        let exe = std::env::current_exe().context("current_exe")?;
-        // .../target/<profile>/deps/<test-bin>  → .../target/<profile>/decdn-node
-        let profile_dir = exe
-            .parent()
-            .and_then(|deps| deps.parent())
-            .context("resolve target profile dir")?;
-        profile_dir.join(if cfg!(windows) {
+        crate::cli::profile_dir()?.join(if cfg!(windows) {
             "decdn-node.exe"
         } else {
             "decdn-node"

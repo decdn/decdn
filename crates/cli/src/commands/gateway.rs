@@ -511,8 +511,7 @@ fn announce(gateway: &Gateway) {
                 .public
                 .as_ref()
                 .and_then(|p| p.namespace)
-                .map(|ns| format!(" (namespace {ns} on the bare host)"))
-                .unwrap_or_default();
+                .map_or_default(|ns| format!(" (namespace {ns} on the bare host)"));
             println!(
                 "decdn gateway serving {origin}{serves} on {} (Ctrl-C to stop)",
                 gateway.listen
@@ -615,7 +614,7 @@ fn registry_address(
 /// listener's own loopback names is refused, so a page whose name was
 /// rebound to this address reads nothing.
 async fn serve_metrics(gateway: Arc<Gateway>, listener: TcpListener) {
-    let hosts = Arc::new(listener.local_addr().map(allowed_hosts).unwrap_or_default());
+    let hosts = Arc::new(listener.local_addr().map_or_default(allowed_hosts));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;

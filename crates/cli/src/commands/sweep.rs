@@ -310,11 +310,7 @@ impl SweepLine {
             let skipped: Vec<String> = skipped.iter().map(ToString::to_string).collect();
             format!(" skipped={}", skipped.join(","))
         };
-        let tx = self
-            .tx
-            .as_deref()
-            .map(|tx| format!(" tx={tx}"))
-            .unwrap_or_default();
+        let tx = self.tx.as_deref().map_or_default(|tx| format!(" tx={tx}"));
         let error = self.error.as_deref().unwrap_or("unknown error");
         let base = format!("pool={}{batch}{skipped}{tx}", self.pool);
         let head = match self.outcome {
@@ -756,16 +752,13 @@ impl ReceiveLine {
         let tx = self
             .receive_tx
             .as_deref()
-            .map(|tx| format!(" receive_tx={tx}"))
-            .unwrap_or_default();
+            .map_or_default(|tx| format!(" receive_tx={tx}"));
         let batch = self
             .batch_operators
-            .map(|n| format!(" batch_operators={n}"))
-            .unwrap_or_default();
+            .map_or_default(|n| format!(" batch_operators={n}"));
         let share = self
             .share_micro_usdc
-            .map(|micro| format!(" share_usdc={}", format_usdc(micro)))
-            .unwrap_or_default();
+            .map_or_default(|micro| format!(" share_usdc={}", format_usdc(micro)));
         format!(
             "pool={} sweep_tx={} outcome={}{batch}{share}{tx}",
             self.pool, self.sweep_tx, self.outcome

@@ -30,8 +30,7 @@ pub(super) fn page(site: &Site, host: &str) -> hyper::Response<Body> {
     let hash = alloy::hex::encode(site.hash);
     let namespace = site
         .namespace
-        .map(|ns| format!("<dt>Namespace</dt><dd><code>{ns}</code></dd>"))
-        .unwrap_or_default();
+        .map_or_default(|ns| format!("<dt>Namespace</dt><dd><code>{ns}</code></dd>"));
     let page = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" \
          content=\"width=device-width\"><title>Open this decdn site?</title><style>\

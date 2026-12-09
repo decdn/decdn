@@ -300,8 +300,7 @@ async fn from_origin(deps: &NodeOriginDeps, due: &RefreshDue) -> bool {
         .attestations
         .verifier()
         .recover(due.hash, &due.attestation)
-        .map(|signer| deps.origin_directory.origin_nodes(&[signer]))
-        .unwrap_or_default();
+        .map_or_default(|signer| deps.origin_directory.origin_nodes(&[signer]));
     let origins = fallback_origins(deps, namespace, &attesting, None).await;
     if origins.is_empty() {
         return false;

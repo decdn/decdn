@@ -52,8 +52,7 @@ async fn a_missing_payment_pool_fails_the_self_check_at_once() {
     )
     .await
     .err()
-    .map(|e| format!("{e:#}"))
-    .unwrap_or_default();
+    .map_or_default(|e| format!("{e:#}"));
 
     assert!(err.contains("not retried"), "{err}");
     assert_eq!(boot_retries(&metrics), 0);

@@ -84,8 +84,7 @@ impl Sources {
                 dir: targets
                     .pulls_dir
                     .as_ref()
-                    .map(|d| d.display().to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|d| d.display().to_string()),
                 ..PullsSection::default()
             }),
             gateway: RwLock::new(GatewaySection {

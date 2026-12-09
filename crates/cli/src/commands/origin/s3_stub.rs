@@ -50,8 +50,7 @@ pub(crate) async fn serve(handler: Handler) -> (url::Url, Arc<Mutex<Vec<Seen>>>)
                         let body = body
                             .collect()
                             .await
-                            .map(http_body_util::Collected::to_bytes)
-                            .unwrap_or_default();
+                            .map_or_default(http_body_util::Collected::to_bytes);
                         let seen = Seen {
                             method: parts.method.to_string(),
                             path: parts.uri.path().to_owned(),
@@ -167,8 +166,7 @@ pub(crate) fn bucket_handler(objects: Objects) -> Handler {
                     .query
                     .split('&')
                     .find_map(|kv| kv.strip_prefix("prefix="))
-                    .map(percent_decode)
-                    .unwrap_or_default();
+                    .map_or_default(percent_decode);
                 let entries: Vec<(String, String, u64)> = map
                     .iter()
                     .filter(|(k, _)| k.starts_with(&prefix))
