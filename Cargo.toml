@@ -85,7 +85,7 @@ decdn-node = { path = "crates/node", version = "0.3.1" }
 # moves on its own, and each new baseline is recorded in ADR 000.
 # Its default features with `tls-aws-lc-rs` in place of `tls-ring`: iroh prefers
 # ring wherever both are on, and the workspace links one TLS backend, aws-lc-rs.
-iroh = { version = "1.5", default-features = false, features = [
+iroh = { version = "1.6", default-features = false, features = [
     "metrics",
     "fast-apple-datapath",
     "portmapper",
@@ -105,7 +105,7 @@ iroh-metrics = "1"
 # rest of the iroh ecosystem (ADR 000); its floor matches iroh's, for the
 # receive-buffer fix noted on `iroh` above. `default-features = false` mirrors
 # iroh's own dependency on it.
-noq-proto = { version = "1.5", default-features = false }
+noq-proto = { version = "1.6", default-features = false }
 # bao verified-range codec (#823). Pinned to the version `iroh-blobs` 0.105
 # carries transitively (0.17) so the on-disk outboard / interleaved-stream
 # encoding the cache produces is byte-identical to what `import_bao_bytes`
