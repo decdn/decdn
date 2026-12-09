@@ -21,7 +21,7 @@ export default defineConfig({
     assetsInlineLimit: 1 << 20,
     rollupOptions: {
       output: {
-        inlineDynamicImports: true,
+        codeSplitting: false,
         entryFileNames: "app.js",
         assetFileNames: "app[extname]",
       },
