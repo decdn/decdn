@@ -1272,9 +1272,9 @@ fn pass_stop(stopped: Option<anyhow::Error>, halted: bool) -> Option<anyhow::Err
 }
 
 /// How long [`run_groups`] waits for the items still in flight once one ends
-/// the run: one lane-build drain ([`BUILD_DRAIN`]) plus 10 s for an item to
-/// reach it. A recovery step in progress when the halt lands runs first, and
-/// can outlast the bound.
+/// the run, and [`halt_on_cancel`] for a cancelled blob: one lane-build drain
+/// ([`BUILD_DRAIN`]) plus 10 s for an item to reach it. A funding step in
+/// progress when the halt lands runs first, and can outlast the bound.
 const GROUP_DRAIN: std::time::Duration =
     BUILD_DRAIN.saturating_add(std::time::Duration::from_secs(10));
 
@@ -1306,6 +1306,20 @@ async fn halt_on_cancel(
             None
         }
     }
+}
+
+/// Whether the file `dest` already holds the blob `hash`, whose bytes are
+/// `progress` then.
+async fn blob_landed(hash: [u8; 32], dest: &Path, progress: Option<&ProgressCallback>) -> bool {
+    let own_dir = crate::ranged_store::store_dir_for(dest).ok();
+    let landed = crate::downloader::landed(dest, hash, own_dir.as_deref()).await;
+    if landed
+        && let Some(progress) = progress
+        && let Ok(file) = tokio::fs::metadata(dest).await
+    {
+        progress(file.len(), file.len());
+    }
+    landed
 }
 
 /// The pool replacement that ended a blob's fetch with `err`, when the fetch
@@ -2034,27 +2048,33 @@ impl<P: Provider + Clone> PullCtx<P> {
         // progress.
         self.stop.clock.tick();
         let mut rerun = None;
-        let ended = loop {
-            let pass = &mut self.pass;
-            leave_carried_replacement(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
-            let ended = self.fetch_blob_once(hash, dest, progress, cancel).await;
-            let Some(Err(err)) = &ended else {
-                break ended;
-            };
-            if let Some(new) = blob_rerun(err, rerun) {
-                if let Some(observer) = &self.observer {
-                    observer.pool_replaced(&new);
-                }
+        // Before any node is asked, which can open a pool.
+        let landed = cancel.run_until_cancelled(blob_landed(hash, dest, progress));
+        let ended = match landed.await {
+            None => None,
+            Some(true) => Some(Ok(())),
+            Some(false) => loop {
                 let pass = &mut self.pass;
-                start_pass_on_new_pool(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
-                rerun = Some(new);
-                continue;
-            }
-            match cancel.run_until_cancelled(self.next_blob_pool(err)).await {
-                None => break None,
-                Some(true) => rerun = None,
-                Some(false) => break ended,
-            }
+                leave_carried_replacement(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+                let ended = self.fetch_blob_once(hash, dest, progress, cancel).await;
+                let Some(Err(err)) = &ended else {
+                    break ended;
+                };
+                if let Some(new) = blob_rerun(err, rerun) {
+                    if let Some(observer) = &self.observer {
+                        observer.pool_replaced(&new);
+                    }
+                    let pass = &mut self.pass;
+                    start_pass_on_new_pool(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+                    rerun = Some(new);
+                    continue;
+                }
+                match cancel.run_until_cancelled(self.next_blob_pool(err)).await {
+                    None => break None,
+                    Some(true) => rerun = None,
+                    Some(false) => break ended,
+                }
+            },
         };
         if let (Some(Ok(())), Some(evidence)) = (&ended, &self.evidence) {
             match tokio::fs::metadata(dest).await {

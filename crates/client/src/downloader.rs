@@ -426,10 +426,7 @@ where
                 .await
                 .map_err(|e| anyhow::anyhow!("create download dir {}: {e}", parent.display()))?;
         }
-        if dest_holds(target.dest, target.hash).await {
-            if let Some(dir) = &own_dir {
-                remove_leftover_store(dir).await;
-            }
+        if landed(target.dest, target.hash, own_dir.as_deref()).await {
             return Ok(());
         }
         let mut sources = SourceSet::new(
@@ -616,6 +613,16 @@ async fn checked_export(target: &DownloadTarget<'_>) -> Pass {
         tracing::warn!(error = %e, "removing a file that failed its hash");
     }
     Pass::Drifted
+}
+
+/// Whether `dest` already holds the blob `hash`. The store in `own_dir` that
+/// an earlier run landed it from is removed.
+pub(crate) async fn landed(dest: &Path, hash: [u8; 32], own_dir: Option<&Path>) -> bool {
+    let held = dest_holds(dest, hash).await;
+    if held && let Some(dir) = own_dir {
+        remove_leftover_store(dir).await;
+    }
+    held
 }
 
 /// The bytes [`dest_holds`] reads at once: large enough that hashing each

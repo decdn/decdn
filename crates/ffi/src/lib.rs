@@ -23,10 +23,11 @@ use decdn_client::CredentialSlot;
 use decdn_client::session::{ChainConfig, GovernanceChain, PaymentPoolChain};
 use decdn_client::uri::DecdnUri;
 use decdn_common::config::DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC;
-use decdn_incentive::{CapabilityGrant, Deployment, SignedCapability};
+use decdn_incentive::{Capability, CapabilityGrant, Deployment, SignedCapability};
 use tokio::sync::mpsc;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+mod deposits;
 mod state;
 mod worker;
 
@@ -39,9 +40,10 @@ uniffi::setup_scaffolding!();
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ClientConfig {
     /// The directory of the client's payment records. Let the client create
-    /// it, and keep nothing else there. Keep it for as long as a key pays:
-    /// the nodes refuse payments that go back on recorded ones, so a lost or
-    /// copied directory spoils the key's payments.
+    /// it, and keep nothing else there. Keep it for as long as a key pays: it
+    /// records what each key has spent, and without it a capability that runs
+    /// low can go unnoticed. Never use a copy of it: the nodes refuse payments
+    /// that go back on recorded ones.
     pub data_dir: String,
     /// The JSON-RPC endpoint of the chain the nodes are registered on.
     pub governance_rpc_url: String,
@@ -62,7 +64,8 @@ pub struct ClientConfig {
     #[uniffi(default = 0)]
     pub max_rate_per_mb: u64,
     /// What a download without a capability deposits into its key's pool, in
-    /// micro-USDC. `None` is 10 USDC.
+    /// micro-USDC. `None` is 10 USDC. It tops the pool up to this as it spends,
+    /// so this limits no download's cost.
     #[uniffi(default = None)]
     pub deposit: Option<u64>,
 }
@@ -87,6 +90,9 @@ impl TryFrom<ClientConfig> for Settings {
             }],
         )
         .map_err(|err| GetError::other(&err))?;
+        if config.deposit == Some(0) {
+            return Err(invalid("deposit", "a pool takes no deposit of 0"));
+        }
         Ok(Self {
             chain,
             pool,
@@ -113,7 +119,7 @@ fn parse<T: FromStr<Err: Display>>(setting: &str, text: &str) -> Result<T, GetEr
 
 /// The error of a `setting` that is wrong because of `why`.
 fn invalid(setting: &str, why: impl Display) -> GetError {
-    GetError::Other {
+    GetError::InvalidArgument {
         reason: format!("{setting}: {why}"),
     }
 }
@@ -140,6 +146,12 @@ pub enum GetError {
     /// resumes it.
     #[error("the download was cancelled")]
     Cancelled,
+    /// A setting or an argument is wrong. The same call fails again.
+    #[error("{reason}")]
+    InvalidArgument {
+        /// Which one, and why.
+        reason: String,
+    },
     /// Another client is using the data directory.
     #[error("another client is using this data directory")]
     Busy,
@@ -150,11 +162,35 @@ pub enum GetError {
         /// What the nodes refused.
         reason: String,
     },
-    /// The publisher's pool is out of funds: no new capability helps until the
-    /// publisher tops it up.
+    /// The nodes refuse the publisher's pool, although the capability covers
+    /// the download: the pool is short of funds or closed, or another client
+    /// of the key spent the capability. The publisher tops the pool up, or
+    /// issues a new capability.
     #[error("{reason}")]
     PublisherPool {
         /// What the nodes refused.
+        reason: String,
+    },
+    /// The key's own USDC does not pay: it holds too little for the deposit, it
+    /// has no ETH for the gas, or the nodes refuse its pool.
+    #[error("{reason}")]
+    OwnFunds {
+        /// What the key lacks.
+        reason: String,
+    },
+    /// No byte arrived for 10 minutes, as when no node has the content.
+    /// Starting the download again resumes it.
+    #[error("{reason}")]
+    NoProgress {
+        /// What went wrong.
+        reason: String,
+    },
+    /// A deposit of the key's own USDC was sent, and it is not known to have
+    /// arrived. The key's next download waits for it, up to a minute, before
+    /// it deposits again. A client opened anew does not know of it.
+    #[error("{reason}")]
+    DepositUnconfirmed {
+        /// The deposit.
         reason: String,
     },
     /// These files failed, and every other file is in place. Starting the
@@ -186,7 +222,9 @@ pub struct FileFailure {
 pub struct RunningLow {
     /// What it can still pay, in micro-USDC.
     pub headroom: u64,
-    /// What the rest of the download costs, in micro-USDC.
+    /// What the rest of the download costs, at the highest price of a node, in
+    /// micro-USDC. A new capability must cover more: payment runs a little
+    /// ahead of delivery.
     pub projected_need: u64,
     /// When it expires, in Unix seconds.
     pub expires_at: u64,
@@ -213,8 +251,9 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for ListenerError {
 /// Hears that a download's capability runs low. The application implements it.
 #[uniffi::export(with_foreign)]
 pub trait FundingListener: Send + Sync {
-    /// The capability runs low. Get a larger one from the publisher's backend
-    /// and hand it to [`Download::swap`], here or later.
+    /// The capability's cap or time runs out, or the nodes refuse it. Get one
+    /// with a higher cap and a later expiry from the publisher's backend, and
+    /// hand it to [`Download::swap`], here or later.
     ///
     /// It is called once for each capability, on a thread of its own. The
     /// download goes on meanwhile. Once nothing is left to pay with, it waits a
@@ -227,9 +266,10 @@ pub trait FundingListener: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct Progress {
     /// The verified bytes. Those of a bundle's files that were already in
-    /// place count once the download succeeds.
+    /// place count once the download succeeds, if `total` is known.
     pub received: u64,
-    /// The bytes of the whole download, once known.
+    /// The bytes of the whole download, once known. A bundle's are the sizes
+    /// its manifest declares, if it does.
     pub total: Option<u64>,
 }
 
@@ -269,8 +309,9 @@ impl Client {
     ///
     /// A blob lands at the file `out`, and replaces one that is there. A
     /// bundle, or one file of a bundle, lands in the directory `out` at its
-    /// path in the bundle. It keeps hidden state there, and fails before it
-    /// replaces a file that did not come from a bundle.
+    /// path in the bundle. It keeps hidden state there, and replaces the files
+    /// of another bundle, such as an older version. It fails before it replaces
+    /// a file that did not come from a bundle, or that changed since.
     ///
     /// `key` is the secp256k1 private key that pays, 32 bytes. `capability` is
     /// the publisher's `dcap1:` token for that key. Without one, the download
@@ -315,8 +356,8 @@ impl Client {
         }))
     }
 
-    /// Cancel every download and stop. Once this returns, another client can
-    /// open the data directory.
+    /// Cancel every download and stop, which can take up to a minute. Once this
+    /// returns, another client can open the data directory.
     pub async fn shutdown(&self) {
         self.closed.cancel();
         self.done.cancelled().await;
@@ -357,16 +398,18 @@ impl Download {
     /// The download's result, once it ends. Cancelling the wait leaves the
     /// download running: [`Self::cancel`] stops it.
     ///
-    /// A download fails after 10 minutes without a new byte, as when no node
-    /// has its content, and those started after it wait until then.
+    /// A download fails with [`GetError::NoProgress`] after 10 minutes without
+    /// a new byte, as when no node has its content, and those started after it
+    /// wait until then.
     pub async fn wait(&self) -> Result<(), GetError> {
         self.state.ended().await
     }
 
     /// Pay with `capability` for `key` from now on. A capability for the same
-    /// key must lower neither the cap nor the expiry of the one before it, and
-    /// what the key has spent counts against its cap. Fails for a download
-    /// without a capability, which pays by itself.
+    /// key must raise the cap or the expiry of the one before it, and lower
+    /// neither. What the key has spent counts against its cap. Fails for a
+    /// download that has ended, and for one without a capability, which pays by
+    /// itself.
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
         let Payer::Capability(slot) = &self.payer else {
             return Err(invalid(
@@ -374,7 +417,24 @@ impl Download {
                 "this download pays from its key's own pool",
             ));
         };
-        slot.swap(parse_key(key)?, parse_capability(capability)?)
+        if self.state.is_over() {
+            return Err(GetError::Other {
+                reason: "the download has ended: start it again with the capability".to_owned(),
+            });
+        }
+        let (key, capability) = (parse_key(key)?, parse_capability(capability)?);
+        let (old, new) = (slot.current().capability.capability, &capability.capability);
+        if (old.signer, old.pool_id) == (new.signer, new.pool_id) {
+            let terms = |of: &Capability| (of.spending_cap, of.expiry);
+            let lowers = new.spending_cap < old.spending_cap || new.expiry < old.expiry;
+            if lowers || terms(new) == terms(&old) {
+                return Err(invalid(
+                    "capability",
+                    "it must raise the cap or the expiry of the one before it, and lower neither",
+                ));
+            }
+        }
+        slot.swap(key, capability)
             .map_err(|e| invalid("capability", e))
     }
 }

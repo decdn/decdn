@@ -219,6 +219,25 @@ fn the_funding_signal_publishes_on_change() {
     assert!(!events.has_changed().expect("open"));
 }
 
+/// The signal is of the credential it was judged on, so a swap clears it. A
+/// refused swap does not.
+#[test]
+fn a_swap_clears_the_funding_signal() {
+    let cred = credential(100, FAR);
+    let slot = CredentialSlot::new(cred.signer, cred.capability).unwrap();
+    let low = Some(FundingEvent::RunningLow {
+        headroom: U256::from(1),
+        projected_need: U256::from(2),
+        expires_at: FAR,
+    });
+    slot.report(low);
+    let (new, other) = (credential(200, FAR), credential(200, FAR));
+    assert!(slot.swap(new.signer.clone(), other.capability).is_err());
+    assert_eq!(*slot.funding_events().borrow(), low);
+    slot.swap(new.signer, new.capability).unwrap();
+    assert_eq!(*slot.funding_events().borrow(), None);
+}
+
 /// One rule names why a delegated fetch needs a new capability, for the first
 /// open and the acquire loop alike: expiry, then a spent cap (a cap with
 /// nothing left is spent even before any work is priced), then a refusal of a

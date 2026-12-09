@@ -519,6 +519,12 @@ async fn a_delegated_first_open_ends_with_a_typed_funding_needed() -> anyhow::Re
             "{err:#}"
         );
         assert!(funder.calls().is_empty(), "a delegate tops nothing up");
+        let asks = matches!(expected, crate::FundingNeeded::NewCapability { .. });
+        assert_eq!(
+            slot.funding_events().borrow().is_some(),
+            asks,
+            "it asks for the capability it waits for"
+        );
     }
     Ok(())
 }

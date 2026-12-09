@@ -17,6 +17,8 @@ SETTINGS = json.loads(sys.argv[1])
 SCRATCH = Path(SETTINGS["scratch"])
 SMALL, LARGE = SETTINGS["blobs"]["small"], SETTINGS["blobs"]["large"]
 UNREAD, BUNDLE = SETTINGS["blobs"]["unread"], SETTINGS["bundle"]
+# The bundle with another blob at `a/small.bin`.
+WARM, NEXT_BUNDLE = SETTINGS["blobs"]["warm"], SETTINGS["next_bundle"]
 CLIENT = SCRATCH / "client"
 
 # What the node charges for a MiB, in micro-USDC.
@@ -31,6 +33,7 @@ class Key:
         key = SETTINGS["keys"][name]
         self.bytes = bytes.fromhex(key["key"].removeprefix("0x"))
         self.short, self.ample = key.get("short"), key.get("ample")
+        self.address = key["address"]
 
 
 MAIN = Key("main")
@@ -101,8 +104,10 @@ async def a_blob_downloads_to_a_file(client):
     assert (progress.received, progress.total) == (size, size), progress
     assert [path.name for path in out.parent.iterdir()] == ["small.bin"]
     # It is there already.
-    await client.get(SMALL["uri"], str(out), MAIN.bytes, MAIN.ample).wait()
+    download = client.get(SMALL["uri"], str(out), MAIN.bytes, MAIN.ample)
+    await download.wait()
     check_file(out, SMALL)
+    assert download.progress() == progress, download.progress()
 
 
 async def a_bundle_downloads_whole_or_one_file_of_it(client):
@@ -122,6 +127,36 @@ async def a_bundle_downloads_whole_or_one_file_of_it(client):
         decdn.GetError.Other, client.get(uri, str(one), MAIN.bytes, MAIN.ample).wait()
     )
     assert "b/small.bin" in error.reason, error
+
+
+async def a_bundle_replaces_only_files_of_a_bundle(client):
+    out = SCRATCH / "replace"
+    get = lambda bundle: client.get(bundle["uri"], str(out), MAIN.bytes, MAIN.ample).wait()
+    out.mkdir()
+    (out / "large.bin").write_bytes(b"mine")
+    error = await raises(decdn.GetError.Other, get(BUNDLE))
+    assert "large.bin" in error.reason, error
+    assert (out / "large.bin").read_bytes() == b"mine"
+    assert not (out / "a").exists()
+
+    (out / "large.bin").unlink()
+    await get(BUNDLE)
+    check_file(out / "a" / "small.bin", SMALL)
+    # A new version of it.
+    await get(NEXT_BUNDLE)
+    check_file(out / "a" / "small.bin", WARM)
+    check_file(out / "large.bin", LARGE)
+
+
+async def a_file_that_fails_is_named(client):
+    out = SCRATCH / "failed"
+    out.mkdir()
+    # A directory cannot be where a file is.
+    (out / "a").write_bytes(b"")
+    download = client.get(BUNDLE["uri"], str(out), MAIN.bytes, MAIN.ample)
+    error = await raises(decdn.GetError.Files, download.wait())
+    assert [file.path for file in error.files] == ["a/small.bin"], error.files
+    check_file(out / "large.bin", LARGE)
 
 
 async def a_download_carries_the_namespace_of_its_uri(client):
@@ -190,6 +225,40 @@ async def a_download_cancelled_while_it_waits_for_a_swap_resumes(client):
     check_file(out, LARGE)
 
 
+async def a_cancel_in_the_middle_of_a_deposit_names_it(client):
+    """The manifest is the first thing a bundle pays for, so its fetch opens
+    the key's pool."""
+    key, out = Key("own"), SCRATCH / "deposit"
+    rpc("evm_setAutomine", False)
+    try:
+        download = client.get(BUNDLE["uri"], str(out / "bundle"), key.bytes)
+        # The pool may spend the key's USDC, and then it does.
+        await sends(key, 1)
+        rpc("evm_mine")
+        await sends(key, 2)
+        download.cancel()
+        error = await raises(decdn.GetError.DepositUnconfirmed, download.wait())
+        assert "openPool" in error.reason, error
+        # It is nothing to a download that someone else pays for.
+        await client.get(SMALL["uri"], str(out / "small.bin"), MAIN.bytes, MAIN.ample).wait()
+    finally:
+        rpc("evm_setAutomine", True)
+        rpc("evm_mine")
+
+
+async def sends(key, count):
+    """`key` has sent `count` transactions."""
+    while int(rpc("eth_getTransactionCount", key.address, "pending"), 16) < count:
+        await asyncio.sleep(0.1)
+
+
+async def a_key_that_cannot_pay_is_told_so(client):
+    key = Key("broke")
+    download = client.get(SMALL["uri"], str(SCRATCH / "broke.bin"), key.bytes)
+    error = await raises(decdn.GetError.OwnFunds, download.wait())
+    assert key.address.lower() in error.reason.lower(), error
+
+
 async def a_key_pays_for_itself(client):
     key, out = Key("own"), SCRATCH / "own.bin"
     while True:
@@ -197,14 +266,14 @@ async def a_key_pays_for_itself(client):
         try:
             await download.wait()
             break
-        except decdn.GetError as error:
+        except decdn.GetError.OwnFunds as error:
             # The node takes a while to see the new pool.
             print(f"  {error!r}", flush=True)
             await asyncio.sleep(1)
     check_file(out, SMALL)
     try:
         download.swap(MAIN.bytes, MAIN.ample)
-    except decdn.GetError.Other:
+    except decdn.GetError.InvalidArgument:
         return
     raise AssertionError("it has no capability to swap")
 
@@ -218,6 +287,9 @@ async def a_client_pays_no_more_than_its_limit(_client):
     client = await open_client(out / "client", max_rate_per_mb=RATE - 1)
     key = Key("waiting")
     await finds_no_node(client.get(SMALL["uri"], str(out / "dear.bin"), key.bytes, key.ample))
+    await client.shutdown()
+    client = await open_client(out / "client", max_rate_per_mb=RATE)
+    await client.get(SMALL["uri"], str(out / "cheap.bin"), key.bytes, key.ample).wait()
     await client.shutdown()
 
 
@@ -260,11 +332,16 @@ async def main():
         for part in [
             a_blob_downloads_to_a_file,
             a_bundle_downloads_whole_or_one_file_of_it,
+            a_bundle_replaces_only_files_of_a_bundle,
+            a_file_that_fails_is_named,
             a_download_carries_the_namespace_of_its_uri,
             a_cancelled_download_resumes_at_once,
             a_capability_that_runs_low_is_raised,
             a_capability_that_runs_low_is_replaced_by_another_keys,
             a_download_cancelled_while_it_waits_for_a_swap_resumes,
+            a_key_that_cannot_pay_is_told_so,
+            # The next part finds the pool, and deposits nothing more.
+            a_cancel_in_the_middle_of_a_deposit_names_it,
             a_key_pays_for_itself,
             a_data_directory_serves_one_client_at_a_time,
             a_client_pays_no_more_than_its_limit,

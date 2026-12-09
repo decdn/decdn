@@ -10,15 +10,22 @@ use std::time::Duration;
 
 use alloy::primitives::U256;
 use alloy::signers::local::PrivateKeySigner;
+use anyhow::Context as _;
 use decdn_client::bundle::{
-    BundleEnd, BundleManifest, BundlePuller, Funding, foreign_paths, select_nodes,
+    BundleEnd, BundleManifest, BundlePuller, ForeignReason, Funding, foreign_paths, select_nodes,
 };
-use decdn_client::buyer_pool::UnconfirmedEscrows;
+use decdn_client::buyer_pool::{
+    EscrowUntracked, OpenUnconfirmed, TopUpUnconfirmed, UnconfirmedEscrows, WalletShortfall,
+};
+use decdn_client::fault::LaneBuildFault;
+use decdn_client::provider::build_read_provider;
 use decdn_client::session::{
     ChainAdoption, ChainConfig, DepositPolicy, DiscoveryOptions, PoolOpen, PullSite,
 };
 use decdn_client::uri::{DecdnUri, UriTarget};
-use decdn_client::{CredentialSlot, FundingEvent, FundingNeeded, endpoint};
+use decdn_client::{
+    CredentialSlot, FundingEvent, FundingNeeded, GaveUp, NoAffordableSource, endpoint,
+};
 use decdn_common::config::ResolvedDiscovery;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::buyer_pool_redb::RedbBuyerPoolStore;
@@ -27,6 +34,7 @@ use iroh::{Endpoint, RelayUrl};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::deposits::{Counts, Deposits};
 use crate::state::{Observer, State};
 use crate::{FileFailure, FundingListener, GetError, RunningLow};
 
@@ -62,7 +70,8 @@ pub(crate) enum Payer {
     Own(Arc<PrivateKeySigner>),
 }
 
-/// One download of the queue. One that is dropped unfinished is cancelled.
+/// One download of the queue. One that is dropped unfinished was cancelled, or
+/// its worker died.
 pub(crate) struct Job {
     pub(crate) uri: DecdnUri,
     pub(crate) out: PathBuf,
@@ -73,7 +82,13 @@ pub(crate) struct Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.state.end(Err(GetError::Cancelled));
+        self.state.end(Err(if self.state.cancel.is_cancelled() {
+            GetError::Cancelled
+        } else {
+            GetError::Other {
+                reason: "the client stopped by a fault of its own: open another".to_owned(),
+            }
+        }));
     }
 }
 
@@ -145,9 +160,7 @@ struct Worker {
     settings: Settings,
     endpoint: Endpoint,
     store: Arc<dyn BuyerPoolStore>,
-    /// One handle for every download: a deposit that one of them left
-    /// unconfirmed stops the next from sending another.
-    escrows: UnconfirmedEscrows,
+    deposits: Deposits,
 }
 
 impl Worker {
@@ -163,7 +176,7 @@ impl Worker {
             settings,
             endpoint,
             store: Arc::new(store),
-            escrows: UnconfirmedEscrows::default(),
+            deposits: Deposits::default(),
         })
     }
 
@@ -177,13 +190,17 @@ impl Worker {
     }
 
     async fn download(&self, job: &Job) -> Result<(), GetError> {
+        let ready = async {
+            self.settle(&job.payer).await?;
+            self.puller(job).await.map_err(|err| GetError::of(&err))
+        };
         let mut puller = job
             .state
             .cancel
-            .run_until_cancelled(self.puller(job))
+            .run_until_cancelled(ready)
             .await
-            .ok_or(GetError::Cancelled)?
-            .map_err(|err| GetError::of(&err))?;
+            .ok_or(GetError::Cancelled)??;
+        let escrows = puller.unconfirmed_escrows().clone();
         let result = {
             let fetch = self.fetch(&mut puller, job);
             match (&job.payer, &job.listener) {
@@ -202,7 +219,24 @@ impl Worker {
             }
         };
         puller.finish().await;
+        if let Payer::Own(key) = &job.payer {
+            self.deposits.hold(key.address(), escrows.pending());
+        }
         result
+    }
+
+    /// Wait until no earlier deposit of `payer` is in the way of a new one.
+    async fn settle(&self, payer: &Payer) -> Result<(), GetError> {
+        let Payer::Own(key) = payer else {
+            return Ok(());
+        };
+        let owner = key.address();
+        let counts = async || {
+            let chain = self.settings.chain.pool(self.settings.pool);
+            let chain = chain.context("the payment pool is not configured")?;
+            Counts::read(&build_read_provider(&chain.rpc_url)?, owner).await
+        };
+        self.deposits.settle(owner, counts).await
     }
 
     async fn puller(&self, job: &Job) -> anyhow::Result<BundlePuller> {
@@ -245,13 +279,13 @@ impl Worker {
         .namespace(job.uri.namespace)
         .max_rate_per_mb(settings.max_rate_per_mb)
         .observer(Arc::new(Observer(Arc::clone(&job.state))))
-        .unconfirmed_escrows(self.escrows.clone())
         .build()
         .await
     }
 
     async fn fetch(&self, puller: &mut BundlePuller, job: &Job) -> Result<(), GetError> {
         let cancel = &job.state.cancel;
+        let escrows = puller.unconfirmed_escrows().clone();
         let (hash, out) = (job.uri.hash, job.out.as_path());
         let entry = match &job.uri.target {
             UriTarget::Blob => {
@@ -261,7 +295,7 @@ impl Worker {
                     state.delivered("", received);
                 };
                 let end = puller.fetch_blob(hash, out, Some(&progress), cancel).await;
-                return self.ended(end, Vec::new());
+                return ended(end, Vec::new(), &escrows);
             }
             UriTarget::Bundle => None,
             UriTarget::BundleEntry(path) => Some(path),
@@ -271,11 +305,13 @@ impl Worker {
                 });
             }
         };
-        let mut manifest = cancel
+        let fetched = cancel
             .run_until_cancelled(puller.fetch_manifest(hash, out, true))
-            .await
-            .ok_or(GetError::Cancelled)?
-            .map_err(|err| GetError::of(&err))?;
+            .await;
+        let mut manifest = match fetched {
+            None => return ended(BundleEnd::Interrupted, Vec::new(), &escrows),
+            Some(manifest) => manifest.map_err(|err| GetError::of(&err))?,
+        };
         if let Some(path) = entry {
             manifest.entries.retain(|entry| entry.path == *path);
             if manifest.entries.is_empty() {
@@ -295,55 +331,63 @@ impl Worker {
                 reason: failure.error,
             })
             .collect();
-        self.ended(outcome.end, failures)
+        ended(outcome.end, failures, &escrows)
     }
+}
 
-    /// What a pull that ended with `end` gives the application. A cancel that
-    /// left a deposit unconfirmed names it: nothing else does.
-    fn ended(&self, end: BundleEnd, failures: Vec<FileFailure>) -> Result<(), GetError> {
-        match end {
-            BundleEnd::Complete if failures.is_empty() => Ok(()),
-            BundleEnd::Complete => Err(GetError::Files { files: failures }),
-            BundleEnd::Interrupted => {
-                let pending = self.escrows.pending();
-                let untracked = self.escrows.untracked();
-                let held: Vec<String> = pending
-                    .iter()
-                    .map(ToString::to_string)
-                    .chain(untracked.iter().map(ToString::to_string))
-                    .collect();
-                if held.is_empty() {
-                    return Err(GetError::Cancelled);
-                }
-                Err(GetError::Other {
-                    reason: format!("cancelled in the middle of a deposit: {}", held.join("; ")),
-                })
+/// What a pull that ended with `end` gives the application. A cancel that left
+/// a deposit unconfirmed names it, by the pull's `escrows`: nothing else does.
+pub(crate) fn ended(
+    end: BundleEnd,
+    failures: Vec<FileFailure>,
+    escrows: &UnconfirmedEscrows,
+) -> Result<(), GetError> {
+    match end {
+        BundleEnd::Complete if failures.is_empty() => Ok(()),
+        BundleEnd::Complete => Err(GetError::Files { files: failures }),
+        BundleEnd::Interrupted => {
+            let (pending, untracked) = (escrows.pending(), escrows.untracked());
+            let held: Vec<String> = pending
+                .iter()
+                .map(ToString::to_string)
+                .chain(untracked.iter().map(ToString::to_string))
+                .collect();
+            if held.is_empty() {
+                return Err(GetError::Cancelled);
             }
-            BundleEnd::FundingNeeded { error, .. } | BundleEnd::Stopped(error) => {
-                Err(GetError::of(&error))
-            }
-            end => Err(GetError::Other {
-                reason: format!("the download ended: {end:?}"),
-            }),
+            Err(GetError::DepositUnconfirmed {
+                reason: format!("cancelled in the middle of a deposit: {}", held.join("; ")),
+            })
         }
+        BundleEnd::FundingNeeded { error, .. } | BundleEnd::Stopped(error) => {
+            Err(GetError::of(&error))
+        }
+        end => Err(GetError::Other {
+            reason: format!("the download ended: {end:?}"),
+        }),
     }
 }
 
 /// Refuse a pull of `manifest` into `out` that would replace a file from
-/// elsewhere. A file with the entry's own bytes is the pull's: a process that
-/// is killed leaves files it landed and did not record.
+/// elsewhere. A file that a pull of another bundle put there, such as an older
+/// version of this one, is not. Nor is one with the entry's own bytes: a
+/// process that is killed leaves files it landed and did not record.
 pub(crate) fn refuse_foreign(manifest: &BundleManifest, out: &Path) -> Result<(), GetError> {
     let foreign = foreign_paths(manifest, out).into_iter().find(|found| {
-        !manifest
-            .entries
-            .iter()
-            .any(|entry| entry.path == found.path && holds(&out.join(&entry.path), entry.hash))
+        let from_bundle = matches!(found.reason, ForeignReason::OtherSource(_));
+        let landed = || {
+            manifest
+                .entries
+                .iter()
+                .any(|entry| entry.path == found.path && holds(&out.join(&entry.path), entry.hash))
+        };
+        !from_bundle && !landed()
     });
     match foreign {
         None => Ok(()),
         Some(found) => Err(GetError::Other {
             reason: format!(
-                "{} is in the way: it is not from this bundle",
+                "{} is in the way: it did not come from a bundle, or it changed since",
                 out.join(found.path).display()
             ),
         }),
@@ -423,12 +467,35 @@ impl GetError {
         }
     }
 
+    /// `err` about a deposit that may or may not mine.
+    pub(crate) fn unconfirmed(err: &anyhow::Error) -> Self {
+        Self::DepositUnconfirmed {
+            reason: decdn_common::redact::sanitize_err_chain(err),
+        }
+    }
+
     /// `err`, which ended a download.
     pub(crate) fn of(err: &anyhow::Error) -> Self {
         let reason = decdn_common::redact::sanitize_err_chain(err);
+        // It hides the error that failed the lane.
+        let err = match err.downcast_ref::<LaneBuildFault>() {
+            Some(LaneBuildFault(inner)) => inner,
+            None => err,
+        };
+        let is_unconfirmed = err.downcast_ref::<OpenUnconfirmed>().is_some()
+            || err.downcast_ref::<TopUpUnconfirmed>().is_some()
+            || err.downcast_ref::<EscrowUntracked>().is_some();
+        let is_short = err.downcast_ref::<NoAffordableSource>().is_some()
+            || err.downcast_ref::<WalletShortfall>().is_some();
+        // A deposit comes first: a retry can send another.
+        if is_unconfirmed {
+            return Self::DepositUnconfirmed { reason };
+        }
         match err.downcast_ref::<FundingNeeded>() {
             Some(FundingNeeded::NewCapability { .. }) => Self::NewCapability { reason },
             Some(FundingNeeded::PublisherPool { .. }) => Self::PublisherPool { reason },
+            _ if is_short => Self::OwnFunds { reason },
+            _ if err.downcast_ref::<GaveUp>().is_some() => Self::NoProgress { reason },
             _ => Self::Other { reason },
         }
     }

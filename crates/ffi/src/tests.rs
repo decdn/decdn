@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use decdn_client::FundingEvent;
-use decdn_client::bundle::{BundleManifest, ManifestEntry};
+use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
+use decdn_client::buyer_pool::UnconfirmedEscrows;
 use decdn_incentive::{Capability, operator_registry_domain};
 use tokio::sync::watch;
 
-use super::worker::{refuse_foreign, tell_running_low};
+use super::worker::{ended, refuse_foreign, tell_running_low};
 use super::*;
 
 const URI: &str = "decdn:1111111111111111111111111111111111111111111111111111111111111111";
@@ -46,14 +47,23 @@ fn config_stuck(dir: &tempfile::TempDir) -> (ClientConfig, TcpListener) {
     (config, rpc)
 }
 
+/// The terms of a [`token`].
+const CAP: u64 = 1_000;
+const EXPIRY: u64 = 10_000_000_000;
+
 /// A `dcap1:` token for `key`.
 fn token(key: &[u8; 32]) -> String {
+    token_for(key, CAP, EXPIRY)
+}
+
+/// [`token`] on other terms.
+fn token_for(key: &[u8; 32], spending_cap: u64, expiry: u64) -> String {
     let owner = PrivateKeySigner::random();
     let signed = Capability {
         signer: PrivateKeySigner::from_slice(key).unwrap().address(),
-        spending_cap: 1_000,
+        spending_cap,
         pool_id: B256::repeat_byte(0x11),
-        expiry: u64::MAX,
+        expiry,
     }
     .sign(&owner, &operator_registry_domain(1, Address::ZERO))
     .unwrap();
@@ -98,12 +108,18 @@ fn a_malformed_setting_is_named() {
         ("operator_registry", config(&dir)),
         ("payment_pool", config(&dir)),
         ("relay_urls", config(&dir)),
+        ("deposit", config(&dir)),
     ];
     cases[0].1.operator_registry = bad();
     cases[1].1.payment_pool = bad();
     cases[2].1.relay_urls = vec![bad()];
+    cases[3].1.deposit = Some(0);
     for (setting, config) in cases {
         let err = Settings::try_from(config).unwrap_err();
+        assert!(
+            matches!(err, GetError::InvalidArgument { .. }),
+            "{setting}: {err:?}"
+        );
         assert!(err.to_string().contains(setting), "{setting}: {err}");
     }
 }
@@ -165,6 +181,43 @@ async fn a_download_outlives_the_applications_reference_to_its_client() {
     assert!(matches!(err, GetError::Other { .. }), "{err:?}");
 }
 
+/// A client whose worker died has cancelled nothing: the application that
+/// takes it for a cancel would start the download again, and again.
+#[tokio::test]
+async fn a_download_of_a_client_that_died_is_not_cancelled() {
+    let (jobs, queue) = mpsc::unbounded_channel();
+    drop(queue);
+    let (closed, done) = (CancellationToken::new(), CancellationToken::new());
+    let client = Arc::new(Client {
+        jobs,
+        _on_drop: closed.clone().drop_guard(),
+        closed,
+        done,
+    });
+    let download = client.get(URI, "out".to_owned(), &KEY, None, None).unwrap();
+    let err = soon(download.wait()).await.unwrap_err();
+    assert!(matches!(err, GetError::Other { .. }), "{err:?}");
+}
+
+/// A garbage collector releases a download nothing names any more.
+#[tokio::test]
+async fn a_released_download_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = || {
+        let out = dir.path().join("out").display().to_string();
+        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+    };
+    let (running, queued) = (get(), get());
+    for download in [queued, running] {
+        let state = Arc::clone(&download.state);
+        drop(download);
+        assert_eq!(soon(state.ended()).await, Err(GetError::Cancelled));
+    }
+    client.shutdown().await;
+}
+
 /// Downloads run one after another. A queued one is cancelled at once, and a
 /// running one as soon as it stops.
 #[tokio::test]
@@ -177,10 +230,18 @@ async fn a_cancel_ends_a_queued_and_a_running_download() {
         Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
     };
     let (running, queued) = (get(), get());
-    queued.cancel();
-    assert_eq!(soon(queued.wait()).await, Err(GetError::Cancelled));
     let still = tokio::time::timeout(Duration::from_millis(100), running.wait()).await;
-    assert!(still.is_err(), "the other one runs on");
+    assert!(still.is_err(), "it runs");
+    queued.cancel();
+    // One that had started would take its time to stop.
+    let now = std::future::ready(());
+    tokio::select! {
+        biased;
+        ended = queued.wait() => assert_eq!(ended, Err(GetError::Cancelled)),
+        () = now => panic!("the other one runs beside it"),
+    }
+    let still = tokio::time::timeout(Duration::from_millis(100), running.wait()).await;
+    assert!(still.is_err(), "it runs on");
     running.cancel();
     assert_eq!(soon(running.wait()).await, Err(GetError::Cancelled));
     client.shutdown().await;
@@ -226,7 +287,25 @@ async fn only_a_download_with_a_capability_takes_another() {
     };
     let expected = PrivateKeySigner::from_slice(&new_key).unwrap().address();
     assert_eq!(slot.current().signer.address(), expected);
+
+    // The node keeps the terms it has, and the download would ask again.
+    let terms = |cap, expiry| token_for(&new_key, cap, expiry);
+    for (cap, expiry) in [(CAP, EXPIRY), (CAP - 1, EXPIRY + 1), (CAP + 1, EXPIRY - 1)] {
+        let err = delegated.swap(&new_key, &terms(cap, expiry)).unwrap_err();
+        assert!(
+            matches!(err, GetError::InvalidArgument { .. }),
+            "{cap}, {expiry}: {err:?}"
+        );
+    }
+    delegated.swap(&new_key, &terms(CAP + 1, EXPIRY)).unwrap();
+    delegated
+        .swap(&new_key, &terms(CAP + 1, EXPIRY + 1))
+        .unwrap();
+
     client.shutdown().await;
+    assert_eq!(soon(delegated.wait()).await, Err(GetError::Cancelled));
+    let late = delegated.swap(&new_key, &terms(CAP + 9, EXPIRY + 9));
+    assert!(late.is_err(), "nothing pays with it any more");
 }
 
 #[test]
@@ -250,7 +329,9 @@ fn a_download_reports_its_bytes() {
 
 #[test]
 fn an_application_can_tell_the_errors_apart() {
-    use decdn_client::{CapabilityCause, FundingNeeded};
+    use decdn_client::buyer_pool::{OpenUnconfirmed, TopUpUnconfirmed, WalletShortfall};
+    use decdn_client::fault::LaneBuildFault;
+    use decdn_client::{CapabilityCause, FundingNeeded, GaveUp, NoAffordableSource};
     let pool = B256::ZERO;
     let of = |needed: FundingNeeded| GetError::of(&anyhow::anyhow!("refused").context(needed));
     let err = of(FundingNeeded::NewCapability {
@@ -260,9 +341,54 @@ fn an_application_can_tell_the_errors_apart() {
     assert!(matches!(err, GetError::NewCapability { .. }), "{err:?}");
     let err = of(FundingNeeded::PublisherPool { pool });
     assert!(matches!(err, GetError::PublisherPool { .. }), "{err:?}");
+    // What fails as a download builds a payment lane is inside another error.
+    let of = |err: fn() -> anyhow::Error| {
+        let in_lane = anyhow::Error::new(LaneBuildFault(err()));
+        [err(), err().context("the pull stopped"), in_lane].map(|err| GetError::of(&err))
+    };
+    for err in of(|| {
+        NoAffordableSource {
+            deposit: U256::ZERO,
+        }
+        .into()
+    })
+    .into_iter()
+    .chain(of(|| WalletShortfall.into()))
+    {
+        assert!(matches!(err, GetError::OwnFunds { .. }), "{err:?}");
+    }
+    for err in of(|| OpenUnconfirmed { tx: None, nonce: 1 }.into())
+        .into_iter()
+        .chain(of(|| TopUpUnconfirmed { tx: None, nonce: 1 }.into()))
+    {
+        assert!(
+            matches!(err, GetError::DepositUnconfirmed { .. }),
+            "{err:?}"
+        );
+    }
+    let idle = Duration::from_mins(10);
+    let err = GetError::of(&anyhow::Error::new(GaveUp { idle }).context("the pull stopped"));
+    assert!(matches!(err, GetError::NoProgress { .. }), "{err:?}");
     let err = GetError::of(&anyhow::anyhow!("http://user:secret@rpc.example failed"));
     assert!(matches!(err, GetError::Other { .. }), "{err:?}");
     assert!(!err.to_string().contains("secret"), "{err}");
+}
+
+/// A pull that ended, but left files out, did not succeed.
+#[test]
+fn a_download_succeeds_with_every_file() {
+    let ended = |end, failures| ended(end, failures, &UnconfirmedEscrows::default());
+    assert_eq!(ended(BundleEnd::Complete, vec![]), Ok(()));
+    let files = vec![FileFailure {
+        path: "a".to_owned(),
+        reason: "no".to_owned(),
+    }];
+    let failed = Err(GetError::Files {
+        files: files.clone(),
+    });
+    assert_eq!(ended(BundleEnd::Complete, files), failed);
+    let cancelled = ended(BundleEnd::Interrupted, vec![]);
+    assert_eq!(cancelled, Err(GetError::Cancelled));
 }
 
 /// A bundle of one file `a` with the content `content`.
@@ -369,9 +495,11 @@ async fn a_swap_inside_the_call_is_not_reported_as_low() {
         Arc::new(Counter {
             calls: AtomicU64::new(0),
             on_call: move || {
-                // The download goes on under the old one during the call.
-                events.send_replace(Some(low(4)));
-                generation.fetch_add(1, Ordering::SeqCst);
+                if generation.load(Ordering::SeqCst) == 0 {
+                    // The download goes on under the old one during the call.
+                    events.send_replace(Some(low(4)));
+                    generation.store(1, Ordering::SeqCst);
+                }
                 Ok(())
             },
         })
@@ -389,10 +517,14 @@ async fn a_swap_inside_the_call_is_not_reported_as_low() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         events.send_replace(None);
         tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
+        // The new one runs low in its turn.
+        events.send_replace(Some(low(3)));
+        tokio::time::sleep(Duration::from_secs(5)).await;
     };
     tokio::select! {
         () = download => {}
         never = told => match never {},
     }
-    assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 2);
 }

@@ -1065,6 +1065,29 @@ async fn a_blob_fetch_ends_with_its_own_error() {
     assert!(!stop.is_halted());
 }
 
+/// A blob that is in place is whole: it needs no node, its progress is all of
+/// it, and the store it landed from goes.
+#[tokio::test]
+async fn a_blob_in_place_is_landed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (dest, store) = (dir.path().join("a"), dir.path().join("a.decdn"));
+    std::fs::create_dir(&store)?;
+    std::fs::write(&dest, b"other")?;
+    let hash = *blake3::hash(b"content").as_bytes();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress = {
+        let seen = Arc::clone(&seen);
+        move |received, total| seen.lock().unwrap().push((received, total))
+    };
+    assert!(!blob_landed(hash, &dest, Some(&progress)).await);
+    assert!(store.exists(), "a fetch resumes from it");
+    std::fs::write(&dest, b"content")?;
+    assert!(blob_landed(hash, &dest, Some(&progress)).await);
+    assert!(!store.exists());
+    assert_eq!(*seen.lock().unwrap(), [(7, 7)]);
+    Ok(())
+}
+
 /// A blob fetch runs again against a pool a recovery step opened, once on
 /// each payment pool: a second replacement ends that pool's attempts.
 #[test]

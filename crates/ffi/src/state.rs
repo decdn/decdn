@@ -70,6 +70,11 @@ impl State {
         });
     }
 
+    /// Whether the download has ended.
+    pub(crate) fn is_over(&self) -> bool {
+        self.now.borrow().result.is_some()
+    }
+
     /// The result, once the download ends.
     pub(crate) async fn ended(&self) -> Result<(), GetError> {
         let mut now = self.now.subscribe();

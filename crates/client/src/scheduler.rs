@@ -3742,9 +3742,10 @@ where
                             quotes,
                         )
                         .await?;
-                        slot.report(view.event());
+                        let cause = view.funding_cause(capability_refused);
+                        slot.report(view.wait_event(cause));
                         let pool = slot.pool_id();
-                        let Some(cause) = view.funding_cause(capability_refused) else {
+                        let Some(cause) = cause else {
                             return Err(err.context(FundingNeeded::PublisherPool { pool }));
                         };
                         // The wait sends nothing on-chain, so a halt ends it.

@@ -7760,6 +7760,37 @@ async fn no_swap_inside_the_wait_ends_needing_a_new_capability() -> anyhow::Resu
     Ok(())
 }
 
+/// A capability that nodes refuse although it covers the work by the local
+/// records, as when the key has spent it elsewhere, waits for a swap too. The
+/// fetch asks for it.
+#[tokio::test(start_paused = true)]
+async fn a_refused_capability_asks_for_the_swap_it_waits_for() -> anyhow::Result<()> {
+    let source = ScriptedSource::new(blob(1024 * 1024))?.with_fault_after(0, cap_rejection);
+    let (root, total) = (source.root(), source.total_bytes());
+    let (store, _dir) = fresh_store(root, total);
+    let slot = slot_for(&delegate(u64::MAX), Duration::from_secs(10));
+    let mut events = slot.funding_events();
+    let provider = SlotSources::new(&slot, source);
+
+    let err = acquire_delegated(&store, &provider, root)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("must stop"))?;
+    assert_eq!(
+        err.downcast_ref::<crate::FundingNeeded>(),
+        Some(&crate::FundingNeeded::NewCapability {
+            pool: B256::repeat_byte(0x11),
+            cause: crate::CapabilityCause::Refused,
+        }),
+        "{err:#}"
+    );
+    assert_matches!(
+        *events.borrow_and_update(),
+        Some(crate::FundingEvent::RunningLow { .. })
+    );
+    Ok(())
+}
+
 /// Nodes that refuse the pool's funding while the capability still covers
 /// the work end the fetch at once with `PublisherPool`: only the pool owner
 /// can help, so the fetch waits for no swap.

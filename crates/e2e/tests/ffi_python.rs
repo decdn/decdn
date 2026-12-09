@@ -50,23 +50,42 @@ async fn run() -> anyhow::Result<()> {
     let chain = ChainFixture::launch().await?;
     let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 32 * MIB));
     let unread = blob(4, MIB);
-    let bundle = serde_json::json!({
-        "version": 1,
-        "entries": [
-            {"path": "a/small.bin", "hash": blake3::hash(&small).to_hex().as_str()},
-            {"path": "large.bin", "hash": blake3::hash(&large).to_hex().as_str()},
-        ],
-    })
-    .to_string();
-    let served = [&warm, &small, &large, &unread, bundle.as_bytes()];
+    let bundle_of = |small: &[u8]| {
+        serde_json::json!({
+            "version": 1,
+            "entries": [
+                {"path": "a/small.bin", "hash": blake3::hash(small).to_hex().as_str()},
+                {"path": "large.bin", "hash": blake3::hash(&large).to_hex().as_str()},
+            ],
+        })
+        .to_string()
+    };
+    let (bundle, next_bundle) = (bundle_of(&small), bundle_of(&warm));
+    let served = [
+        &warm,
+        &small,
+        &large,
+        &unread,
+        bundle.as_bytes(),
+        next_bundle.as_bytes(),
+    ];
     let (node, hashes) = NodeFixture::launch_with_blobs(&chain, "US", &served).await?;
-    let [warm_hash, small_hash, large_hash, unread_hash, bundle_hash] = hashes.as_slice() else {
+    let [
+        warm_hash,
+        small_hash,
+        large_hash,
+        unread_hash,
+        bundle_hash,
+        next_bundle_hash,
+    ] = hashes.as_slice()
+    else {
         anyhow::bail!("one hash per blob, not {hashes:?}")
     };
     let owner = PoolOwner::open(&chain, &node, warm_hash).await?;
 
     let mut blobs = serde_json::Map::new();
     for (name, hash, bytes) in [
+        ("warm", warm_hash, &warm),
         ("small", small_hash, &small),
         ("large", large_hash, &large),
         ("unread", unread_hash, &unread),
@@ -80,25 +99,8 @@ async fn run() -> anyhow::Result<()> {
         );
     }
 
-    // Each key with the capabilities its publisher issues it: one that runs out
-    // early, and one that does not.
-    let mut keys = serde_json::Map::new();
-    for name in ["main", "raised", "replaced", "waiting"] {
-        let key = PrivateKeySigner::random();
-        let signer = key.address().to_string();
-        let short = owner.assign(&chain, &signer, SHORT_CAP_MICRO_USDC).await?;
-        let ample = owner.assign(&chain, &signer, CAP_MICRO_USDC).await?;
-        keys.insert(
-            name.to_owned(),
-            serde_json::json!({"key": key.to_bytes(), "short": short, "ample": ample}),
-        );
-    }
     let own = PrivateKeySigner::random();
-    chain.fund_eth(own.address(), 1).await?;
-    chain
-        .mint_usdc(own.address(), U256::from(OWN_MICRO_USDC))
-        .await?;
-    keys.insert("own".to_owned(), serde_json::json!({"key": own.to_bytes()}));
+    let keys = keys(&chain, &owner, &own).await?;
 
     let close_pool = PaymentPool::closePoolCall {
         poolId: owner.pool_id,
@@ -117,6 +119,7 @@ async fn run() -> anyhow::Result<()> {
         "keys": keys,
         "blobs": blobs,
         "bundle": {"uri": format!("decdn:{}/", bundle_hash.to_hex())},
+        "next_bundle": {"uri": format!("decdn:{}/", next_bundle_hash.to_hex())},
         "close_pool": {
             "from": owner.address.to_string(),
             "to": chain.addrs().payment_pool.to_string(),
@@ -142,6 +145,44 @@ async fn run() -> anyhow::Result<()> {
         "the self-funded key deposited what it was told to"
     );
     Ok(())
+}
+
+/// The application's keys, by name.
+async fn keys(
+    chain: &ChainFixture,
+    owner: &PoolOwner,
+    own: &PrivateKeySigner,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    // Each key with the capabilities its publisher issues it: one that runs out
+    // early, and one that does not.
+    let mut keys = serde_json::Map::new();
+    for name in ["main", "raised", "replaced", "waiting"] {
+        let key = PrivateKeySigner::random();
+        let signer = key.address().to_string();
+        let short = owner.assign(chain, &signer, SHORT_CAP_MICRO_USDC).await?;
+        let ample = owner.assign(chain, &signer, CAP_MICRO_USDC).await?;
+        keys.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "key": key.to_bytes(),
+                "address": signer,
+                "short": short,
+                "ample": ample,
+            }),
+        );
+    }
+    // Two that pay for themselves, and only `own` can.
+    chain.fund_eth(own.address(), 1).await?;
+    chain
+        .mint_usdc(own.address(), U256::from(OWN_MICRO_USDC))
+        .await?;
+    for (name, key) in [("own", own), ("broke", &PrivateKeySigner::random())] {
+        keys.insert(
+            name.to_owned(),
+            serde_json::json!({"key": key.to_bytes(), "address": key.address().to_string()}),
+        );
+    }
+    Ok(keys)
 }
 
 /// `len` bytes that differ by `seed` and repeat nowhere a chunk could.

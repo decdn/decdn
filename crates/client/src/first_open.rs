@@ -406,8 +406,8 @@ impl<'a> Delegate<'a> {
             &QuoteMax::default(),
             unix_now(),
         );
-        slot.report(view.event());
         let cause = view.funding_cause(self.capability_refused);
+        slot.report(view.wait_event(cause));
         let pool = slot.pool_id();
         let Some(cause) = cause else {
             return Err(exhausted.context(FundingNeeded::PublisherPool { pool }));

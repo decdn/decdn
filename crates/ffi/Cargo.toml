@@ -9,7 +9,7 @@ publish = false
 
 [lib]
 # `cdylib` is what Kotlin, Swift and Python load, and what `uniffi-bindgen`
-# reads the bindings out of. `lib` is what this crate's own tests link.
+# reads the bindings out of.
 crate-type = ["lib", "cdylib"]
 
 [features]

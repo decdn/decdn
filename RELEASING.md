@@ -395,7 +395,7 @@ and no override carries a `signing` table of its own.
 ## Publishing to crates.io
 
 [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
-uploads the ten publishable crates. Once the release is out of draft,
+uploads the eleven publishable crates. Once the release is out of draft,
 `sign-release.sh` dispatches it on `main` with the tag as its input, using your
 `gh` login. No crates.io token exists outside the run: crates.io [trusted publishing](https://crates.io/docs/trusted-publishing)
 trades the job's GitHub OIDC token for a crates.io token that lasts 30 minutes,
