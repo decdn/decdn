@@ -12,8 +12,7 @@ fn sock(port: u16) -> SocketAddr {
 fn lookup_addrs(dir: &DialAddrDirectory, pk: PublicKey) -> Vec<SocketAddr> {
     dir.lookup()
         .get_endpoint_info(pk)
-        .map(|info| info.to_endpoint_addr().ip_addrs().copied().collect())
-        .unwrap_or_default()
+        .map_or_default(|info| info.to_endpoint_addr().ip_addrs().copied().collect())
 }
 
 #[test]

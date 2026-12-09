@@ -41,7 +41,7 @@ license = "MIT OR Apache-2.0"
 # `toolchain:` input of every `dtolnay/rust-toolchain` step are compared
 # byte-for-byte by check_toolchain_pin.py, so they move together or the
 # `packaging` job says which one did not.
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 repository = "https://github.com/decdn/decdn"
 homepage = "https://decdn.org"
 keywords = ["decdn", "cdn", "p2p", "iroh", "blake3"]

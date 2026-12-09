@@ -2226,8 +2226,7 @@ pub fn resolve_origins_into(
                 "cache.origin",
                 resolve_origin(single).context("invalid cache.origin"),
             )
-            .map(|o| vec![o])
-            .unwrap_or_default(),
+            .map_or_default(|o| vec![o]),
         (None, Some(list)) => {
             if !bag.check(
                 !list.is_empty(),
@@ -2270,10 +2269,7 @@ fn origin_identity_key(origin: &crate::config::ResolvedOrigin) -> String {
             "s3|{}|{}|{}|{}",
             s3.bucket,
             s3.region,
-            s3.endpoint_url
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            s3.endpoint_url.as_ref().map_or_default(ToString::to_string),
             s3.prefix,
         ),
     }

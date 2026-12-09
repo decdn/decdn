@@ -1158,7 +1158,7 @@ mod doubles {
         /// range is ever opened, so no held byte is ever re-pulled or re-paid.
         #[must_use]
         pub(crate) fn opened_ranges(&self) -> Vec<(u64, u64)> {
-            self.opened.lock().map(|o| o.clone()).unwrap_or_default()
+            self.opened.lock().map_or_default(|o| o.clone())
         }
 
         #[cfg(test)]
@@ -1221,7 +1221,7 @@ mod doubles {
         /// (see `timeline`).
         #[must_use]
         pub(crate) fn timeline(&self) -> Vec<LegTimes> {
-            self.timeline.lock().map(|t| t.clone()).unwrap_or_default()
+            self.timeline.lock().map_or_default(|t| t.clone())
         }
 
         #[cfg(test)]
@@ -1609,7 +1609,7 @@ mod doubles {
         /// [`Funder::recover`](super::Funder::recover), in call order.
         #[must_use]
         pub fn calls(&self) -> Vec<U256> {
-            self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+            self.calls.lock().map_or_default(|c| c.clone())
         }
     }
 

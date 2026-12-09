@@ -282,7 +282,7 @@ async fn listener_fails_closed_when_watcher_drops_readiness() {
 /// `cargo nextest`) share the process and would race on shared
 /// `cache_dir` state inside `CacheEngine::open_full`.
 fn cfg_with_origin(origin: Option<ResolvedOrigin>) -> (tempfile::TempDir, ResolvedConfig) {
-    cfg_with_origins(origin.map(|o| vec![o]).unwrap_or_default())
+    cfg_with_origins(origin.map_or_default(|o| vec![o]))
 }
 
 #[allow(clippy::too_many_lines)] // exhaustive ResolvedConfig test builder

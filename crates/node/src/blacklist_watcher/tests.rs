@@ -151,16 +151,13 @@ impl BlacklistReads for FakeChain {
 
     async fn tag_page(&self, region: B256, offset: u64, limit: u64, _at: u64) -> Result<Vec<B256>> {
         Ok(self.read("tag_page", |s| {
-            s.lists
-                .get(&region)
-                .map(|v| {
-                    v.iter()
-                        .skip(idx(offset))
-                        .take(idx(limit))
-                        .copied()
-                        .collect()
-                })
-                .unwrap_or_default()
+            s.lists.get(&region).map_or_default(|v| {
+                v.iter()
+                    .skip(idx(offset))
+                    .take(idx(limit))
+                    .copied()
+                    .collect()
+            })
         }))
     }
 

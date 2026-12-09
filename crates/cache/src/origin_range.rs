@@ -524,7 +524,7 @@ impl AsyncSliceReader for OriginWindowReader {
             out.get_or_insert_with(BytesMut::new)
                 .extend_from_slice(&piece);
         }
-        Ok(out.map(BytesMut::freeze).unwrap_or_default())
+        Ok(out.map_or_default(BytesMut::freeze))
     }
 
     async fn size(&mut self) -> io::Result<u64> {

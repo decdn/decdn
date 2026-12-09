@@ -29,6 +29,18 @@ pub fn ensure_decdn_cli_built() -> anyhow::Result<()> {
     decdn_cli_bin().map(|_| ())
 }
 
+/// The `target/<profile>` directory cargo leaves built binaries in, found from
+/// the current test executable, which it keeps under
+/// `target/<profile>/build/<package>/<hash>/`.
+pub(crate) fn profile_dir() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("current_exe")?;
+    exe.ancestors()
+        .find(|dir| dir.ends_with("build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .with_context(|| format!("no cargo `build` directory above {}", exe.display()))
+}
+
 /// Locate the built `decdn` CLI binary relative to the current test executable
 /// (`target/<profile>/decdn`), falling back to `DECDN_CLI_BIN`. The sibling of
 /// [`crate::node`]'s private `decdn_node_bin`.
@@ -40,13 +52,7 @@ fn decdn_cli_bin() -> anyhow::Result<PathBuf> {
         // us literally, since only unquoted tildes are expanded by the shell.
         decdn_common::cli::common::expand_tilde(Path::new(p))
     } else {
-        let exe = std::env::current_exe().context("current_exe")?;
-        // .../target/<profile>/deps/<test-bin>  → .../target/<profile>/decdn
-        let profile_dir = exe
-            .parent()
-            .and_then(|deps| deps.parent())
-            .context("resolve target profile dir")?;
-        profile_dir.join(if cfg!(windows) { "decdn.exe" } else { "decdn" })
+        profile_dir()?.join(if cfg!(windows) { "decdn.exe" } else { "decdn" })
     };
     // Check both branches: an unvalidated `DECDN_CLI_BIN` would defer a stale
     // path to a bare "No such file or directory" at spawn time, naming neither

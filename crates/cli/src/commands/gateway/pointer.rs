@@ -307,8 +307,7 @@ impl Pointers {
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         let mut high_water = live
             .get(&pointer.namespace)
-            .map(|r| r.high_water.clone())
-            .unwrap_or_default();
+            .map_or_default(|r| r.high_water.clone());
         if let Some(current) = high_water.get(&signer).copied()
             && pointer.seq <= current
         {

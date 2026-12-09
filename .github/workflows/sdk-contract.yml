@@ -67,7 +67,7 @@ jobs:
       - uses: ./.github/actions/free-disk-space
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
       - name: Install mold linker
         uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
         with:
@@ -144,7 +144,7 @@ jobs:
       - uses: ./.github/actions/free-disk-space
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
       - name: Install mold linker
         uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
         with:

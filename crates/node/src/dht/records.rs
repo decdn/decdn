@@ -346,20 +346,17 @@ impl RecordStore {
     ) -> Vec<Provider> {
         // Scrub expired entries for this hash before returning.
         self.scrub_hash_expired(hash, now_us);
-        self.by_hash
-            .get(hash)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|e| valid(&e.attestation, &e.signer))
-                    .map(|e| Provider {
-                        node: e.holder,
-                        coverage: e.coverage.clone(),
-                        attestation: e.attestation.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.by_hash.get(hash).map_or_default(|entries| {
+            entries
+                .iter()
+                .filter(|e| valid(&e.attestation, &e.signer))
+                .map(|e| Provider {
+                    node: e.holder,
+                    coverage: e.coverage.clone(),
+                    attestation: e.attestation.clone(),
+                })
+                .collect()
+        })
     }
 
     /// Periodic GC sweep — drops every expired record across the store.

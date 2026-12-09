@@ -211,8 +211,7 @@ async fn a_stalled_provider_bounds_the_owner_read() {
     let err = bounded("admin getPool", source.owner(pool(1)))
         .await
         .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default();
+        .map_or_default(|e| format!("{e:#}"));
     assert!(err.contains("admin getPool timed out after"), "{err}");
 
     let resolver = PoolOwners::new(

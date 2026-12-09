@@ -180,8 +180,7 @@ impl SeatedOrigins for SeatedOriginSet {
             .unwrap_or_else(PoisonError::into_inner)
             .by_namespace
             .get(&namespace)
-            .map(|operators| operators.iter().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|operators| operators.iter().copied().collect());
         if operators.is_empty() {
             self.on_miss.request();
         }

@@ -190,7 +190,6 @@ sha2 = { workspace = true }
 semver = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
-self-replace = { workspace = true }
 
 # `decdn whoami` holds the resolved keystore password in a `Zeroizing<String>`
 # (the type `eth_identity::read_password` returns) so it is scrubbed on drop.
@@ -199,6 +198,8 @@ zeroize = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # Windows release archives are `.zip`.
 zip = { workspace = true }
+# Windows cannot rename over a running executable.
+self-replace = { workspace = true }
 
 [dev-dependencies]
 decdn-incentive = { workspace = true, features = ["redb", "test-util"] }

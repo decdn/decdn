@@ -308,10 +308,7 @@ async fn a_source_fault_cools_the_source_and_reports_it() {
         set.next_to_start(now + COOL_BASE, U256::ZERO, &HashSet::new())
             .is_some()
     );
-    assert_eq!(
-        p.faults.lock().map(|f| f.clone()).unwrap_or_default(),
-        vec![A]
-    );
+    assert_eq!(p.faults.lock().map_or_default(|f| f.clone()), vec![A]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1734,14 +1731,14 @@ async fn a_timestamp_refusal_after_bytes_landed_is_an_ordinary_source_fault() {
         Fault::Source
     );
     assert_eq!(
-        p.faults.lock().map(|f| f.clone()).unwrap_or_default(),
+        p.faults.lock().map_or_default(|f| f.clone()),
         vec![A],
         "a forged mid-range 0x04 stamps the source failed"
     );
     // At admission (nothing landed) the same code is a decline: no stamp.
     set.record_fault(B, &skewed, Some(block0()), now, U256::ZERO);
     assert_eq!(
-        p.faults.lock().map(|f| f.clone()).unwrap_or_default(),
+        p.faults.lock().map_or_default(|f| f.clone()),
         vec![A],
         "an admission-time 0x04 declines without a stamp"
     );
