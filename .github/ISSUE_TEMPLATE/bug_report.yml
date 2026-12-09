@@ -21,7 +21,6 @@ body:
         - cache (engine, origin pull-through, GC)
         - payments (pools, vouchers, redeem, deposits)
         - contracts (Solidity)
-        - sponsor (decdn sponsor capability signer)
         - protocol (wire format, ALPNs, discovery, probe)
         - docs / ADRs
         - CI / tooling / release

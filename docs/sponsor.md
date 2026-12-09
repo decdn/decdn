@@ -1,129 +1,114 @@
-# `decdn sponsor`
+# Pay for your users' downloads
 
-`decdn sponsor` lets a publisher pay for its users' downloads. It holds a key
-that owns a `PaymentPool` or is an *issuer* of one, and signs *capabilities* for
-the users' download keys over a small HTTP API. Your backend decides who gets
-one; `decdn sponsor` signs.
+A publisher pays for its users' downloads from a `PaymentPool` it owns. Each
+user's app holds its own download key. Your backend signs a *capability* for
+that key, and the app pays nodes with vouchers the key signs. No deCDN service
+runs between your backend and the app.
 
 ```text
- user's app or installer           your backend                    decdn sponsor          chain
-┌──────────────────────┐  your   ┌──────────────────┐  bearer   ┌──────────────────┐
-│ throwaway key        │ ──API─▶ │ checks the user, │ ─token──▶ │ signs a dcap1:   │ ──▶ PaymentPool
-│ decdn get            │ ◀───── │ asks for a token │ ◀──────── │ capability       │     (your pool)
-└──────────┬───────────┘ token   └──────────────────┘           └──────────────────┘
-           │ pays nodes with vouchers the throwaway key signs
-           ▼
-      deCDN nodes
+ user's app                       your backend                        chain
+┌──────────────────────┐  your   ┌───────────────────────────┐
+│ its own download key │ ──API─▶ │ checks the user, signs a  │
+│ decdn get / bindings │ ◀────── │ dcap1: capability for the │      PaymentPool
+└──────────┬───────────┘ token   │ app's key (issuer key)    │      (your pool)
+           │                     └───────────────────────────┘          ▲
+           │ pays nodes with vouchers the download key signs            │
+           ▼                                                            │
+      deCDN nodes ─────────────── redeem the vouchers ─────────────────┘
 ```
 
-A capability is an EIP-712 grant the pool owner or an issuer signs: "key `S` may spend up to
-`cap` from pool `P` until `expiry`", serialized as a `dcap1:` token. Signing one
-costs no transaction and locks no deposit. A node registers it on-chain the
-first time it redeems a voucher from `S`; a later capability for the same key
-raises the registered cap and expiry to the larger of each field
+A capability is an EIP-712 grant that the pool owner or an issuer signs: "key
+`S` may spend up to `cap` from pool `P` until `expiry`"
+([ADR 003 § EIP-712 Voucher Signature](../adr/003-payments.md#eip-712-voucher-signature)).
+The `dcap1:` token carries it. Signing one costs no transaction and locks no
+deposit. A node registers it on-chain the first time it redeems a voucher from
+`S`. A later capability for the same key raises the registered cap and expiry
+to the larger of each field, and what the key has spent stays
 ([ADR 003 § Capability delegation](../adr/003-payments.md#capability-delegation)).
+So your backend renews a key by signing a bigger capability for it.
 
-For downloads with no app of your own, [decdn/onramp](https://github.com/decdn/onramp)
-is a reference onramp to fork: a gate page, the `decdn.sh` / `decdn.ps1`
-installers, and the hand-off to `decdn sponsor`.
-
-## Run it
+## Set up the pool
 
 1. Make a wallet for the pool owner (`decdn key-gen`), fund it with gas and
    USDC, and open the pool once with `decdn pool open`. Note the pool id.
-2. Start the signer next to your backend:
+2. Give your backend its own hot key, and make it an issuer once from the
+   owner: `decdn pool set-issuer --pool-id 0x… --issuer 0x<backend key address>`.
+   An issuer signs capabilities and nothing else. Closing and reclaiming the
+   pool stay with the owner, whose key can stay cold (a hardware wallet or a
+   Safe).
 
-   ```bash
-   DECDN_KEYSTORE_PASSWORD_FILE=/run/secrets/keystore-password \
-   decdn sponsor --pool-id 0x… --keystore /path/to/keystore.json
-   ```
+To rotate the backend key, `set-issuer` the new key, move your backend to it,
+then `decdn pool revoke-issuer` the old one. Nodes refuse a capability from a
+revoked key as soon as they read the revocation. Capabilities they took before
+it stay redeemable for the pool's dispute window.
 
-   It checks that the RPC serves the pool's chain and that the keystore owns
-   the pool or is an issuer of it, then listens on `127.0.0.1:8090`. The chain
-   flags are the ones every `decdn pool` command takes (`--pool`,
-   `--pool-rpc-url`, …, or the config file); without them it uses the built-in
-   testnet.
+## Sign a capability
 
-To keep the owner key cold (a hardware wallet or a Safe), give `decdn sponsor`
-its own hot key and make it an issuer once from the owner:
-`decdn pool set-issuer --pool-id 0x… --issuer 0x<sponsor key address>`. An
-issuer signs capabilities and nothing else; closing and reclaiming the pool stay
-with the owner. Anyone can top up an open pool, so
-[`decdn pool top-up --watch`](#keep-the-pool-topped-up) can refill it from the
-sponsor key's own USDC. To rotate the sponsor key, `set-issuer` the new key,
-restart `decdn sponsor` on it, then `decdn pool revoke-issuer` the old one.
-Nodes refuse a capability from a revoked key as soon as they read the
-revocation. Capabilities they took before it stay redeemable for the pool's
-dispute window.
-3. Read the bearer token from `<data-dir>/sponsor/token` (created on first
-   start, owner-only), or pass `--token-file` with your own 64-hex-character
-   token. Give it to your backend.
+Your backend decides who gets a capability, and for how much and how long.
+Sign it for the address of the app's download key:
 
-The `decdn` container image runs it too: `docker run ghcr.io/decdn/decdn sponsor …`.
+- **Rust**, with `decdn-incentive`:
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--listen` | `127.0.0.1:8090` | Address the API listens on |
-| `--token-file` (`DECDN_SPONSOR_TOKEN_FILE`) | `<data-dir>/sponsor/token` | Bearer token, created if missing |
-| `--pool-id` (`DECDN_SPONSOR_POOL_ID`) | required | The pool capabilities spend from |
+  ```rust
+  use decdn_incentive::{Capability, CapabilityGrant, voucher_domain};
 
-## The API
+  let signed = Capability { signer, spending_cap, pool_id, expiry }
+      .sign(&issuer_key, &voucher_domain(chain_id, payment_pool))?;
+  let token = CapabilityGrant::from_signed_capability(&signed).to_token();
+  ```
 
-Every `/v1` route needs `Authorization: Bearer <token>`.
+- **CLI**, with the owner or issuer keystore:
 
-| Route | Request | Success |
-|---|---|---|
-| `POST /v1/capabilities` | `{"signer": "0x…", "spending_cap": u64, "ttl_secs": u64}` | `200 {"token": "dcap1:…", "spending_cap": u64, "expiry": u64}` |
-| `GET /v1/info` | | `200 {"chain_id": u64, "payment_pool": "0x…"}` |
-| `GET /healthz` | | `200 {"ok": true}`, no token |
-| `GET /metrics` | | Prometheus text, no token |
+  ```bash
+  decdn pool assign --pool-id 0x… --signer 0x<download key address> \
+    --cap-micro-usdc 1000000 --expiry-secs 86400
+  ```
 
-`spending_cap` is in micro-USDC (`1000000` is $1). `ttl_secs` counts from the
-moment of signing. Errors are `{"error": "<code>"}`:
+- **Other languages**: sign the `Capability` struct under the `PaymentPool`
+  domain with any EIP-712 signer. The `dcap1:` wrapper around that signature is
+  the postcard encoding of `CapabilityGrant`, which only `decdn-incentive`
+  writes. [#3147](https://github.com/decdn/decdn/issues/3147) tracks a fixed
+  byte layout for it.
 
-| Status | `error` | When |
-|---|---|---|
-| 400 | `bad_request` | a malformed body or signer |
-| 400 | `zero` | a cap or TTL of 0 |
-| 401 | `unauthorized` | a missing or wrong token |
-| 404 | `not_found` | no such route |
-| 500 | `internal` | signing failed |
+`spending_cap` is in micro-USDC (`1000000` is $1). `expiry` is a Unix time in
+seconds.
 
-```bash
-curl -fsS -X POST http://127.0.0.1:8090/v1/capabilities \
-  -H "Authorization: Bearer $(cat ~/.decdn/client/sponsor/token)" \
-  -H 'content-type: application/json' \
-  -d '{"signer":"0x…","spending_cap":1000000,"ttl_secs":86400}'
-```
+## Download with it
 
-The user's client then pulls with the token: `decdn get <uri> --capability
-<token> --keystore <their key>`, or the same through the client SDK.
+The app pays with its download key and the token:
 
-## What it protects, and what it leaves to you
+- **CLI**: `decdn get <uri> --capability <token> --keystore <download key>`.
+- **App bindings** (`decdn-ffi`, for Kotlin, Swift and Python): `Client.get(uri,
+  out, key, capability, listener)`. The listener's `running_low` hears once of
+  each capability that runs low. The app then asks your backend for a new one
+  and hands it to `Download.swap(key, capability)`. The download goes on under
+  it, with no byte fetched or paid twice
+  ([ADR 039 § Client SDK funding signal](../adr/039-multi-source-parallel-fetch.md#client-sdk-funding-signal)).
+  With no swap within a minute, the download fails, and the same `get` later
+  resumes from what reached the disk.
 
-`decdn sponsor` signs whatever terms a caller with the token asks for. It does
-no rate limiting, TLS, CORS or gating: run it on loopback or a private network,
-behind your backend and whatever proxy that backend already uses. Anyone who
-reaches it with the token can spend the pool, so the pool's balance, plus what
-`decdn pool top-up --watch` can still add from its wallet, is what a leaked
-token can lose. Keep the pool small and let that refill it if you want that
-bound tight.
+How long a download key lives, and whether it survives a restart, is the app's
+choice. A new key needs a new capability.
 
-## Metrics
+For downloads with no app of your own, [decdn/onramp](https://github.com/decdn/onramp)
+is a reference onramp to fork: a gate page and the `decdn.sh` / `decdn.ps1`
+installers.
 
-`GET /metrics` counts what the signer did:
+## What your backend owns
 
-| Metric | Meaning |
-|---|---|
-| `decdn_sponsor_capabilities_issued_total` | Capabilities handed out |
-| `decdn_sponsor_request_errors_total{code}` | Requests answered with an error |
+deCDN checks only the signatures. Your backend owns who gets a capability,
+rate limits, and the cap and lifetime it signs. If the issuer key leaks, the
+loss is at most the pool's balance plus what
+[`decdn pool top-up --watch`](#keep-the-pool-topped-up) can still add from its
+wallet. Keep the pool small, and let the keeper refill it, to keep that bound
+tight.
 
 ## Keep the pool topped up
 
 `decdn pool top-up --watch`, the keeper, checks the pool's remaining balance
 every `--interval-secs` and, below `--low-water-micro-usdc`, tops it up by
 `--amount-micro-usdc` from the keystore's wallet. The keystore must own the
-pool or be one of its issuers, so the sponsor key can run it. Give that key
+pool or be one of its issuers, so the issuer key can run it. Give that key
 only the USDC you are willing to refill with. What it adds belongs to the
 pool: `reclaim` refunds the unspent rest to the pool's owner, not to the key
 that topped it up.
@@ -157,6 +142,8 @@ seconds can kill it between the approve and the `topUp`. It exits with an
 error when its keeper task fails, and when it stops while a top-up is held
 (the error names its transaction) or abandoned: check the wallet's latest
 transactions on-chain before starting it again.
+
+The `decdn` container image runs it too: `docker run ghcr.io/decdn/decdn pool top-up …`.
 
 With `--metrics-listen`, its view is at `GET /metrics`:
 

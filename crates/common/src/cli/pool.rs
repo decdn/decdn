@@ -106,8 +106,9 @@ pub enum PoolCommand {
 /// `decdn pool assign` flags.
 #[derive(Args, Debug)]
 pub struct PoolAssignArgs {
-    /// The pool to delegate spend on (0x-prefixed 32-byte `poolId`). The caller
-    /// must own it — the capability is signed with the owner keystore.
+    /// The pool to delegate spend on (0x-prefixed 32-byte `poolId`). The
+    /// keystore that signs the capability must own the pool or be one of its
+    /// issuers.
     #[arg(long, value_name = "0xHASH")]
     pub pool_id: String,
 

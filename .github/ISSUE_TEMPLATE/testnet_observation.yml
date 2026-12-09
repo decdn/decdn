@@ -17,7 +17,6 @@ body:
         - node operator
         - client (pulling with `decdn get` or through the gateway)
         - publisher (origin index or sponsored downloads)
-        - sponsor operator (running `decdn sponsor`)
     validations:
       required: true
   - type: input

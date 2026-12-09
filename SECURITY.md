@@ -102,7 +102,7 @@ Each release publishes two images:
 | Image | Default command | Contents | Digest file |
 |-------|-----------------|----------|-------------|
 | `decdn/decdn-node` | `decdn-node run` | the daemon, plus the `decdn` CLI for `docker exec` admin | `decdn-node-image-digest.txt` |
-| `decdn/decdn` | `decdn --help` | the CLI only, `decdn sponsor` included | `decdn-image-digest.txt` |
+| `decdn/decdn` | `decdn --help` | the CLI only | `decdn-image-digest.txt` |
 
 GPG has no native OCI-image signature, so the release publishes each pinned
 image digest and a detached signature over it. Confirm the signature, then pull

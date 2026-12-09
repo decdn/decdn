@@ -74,9 +74,8 @@ resumes. A sponsor pays for the transfer, so you need no wallet, keys, or accoun
 Later, `decdn self-update` moves the installed binary to the latest signed release.
 
 The [catalogue on decdn.org](https://decdn.org/#try) lists more seeded content. To pay for
-your own users' downloads the same way, run [`decdn sponsor`](docs/sponsor.md) beside your
-backend, and put [the onramp](https://github.com/decdn/onramp), or your own gate, in front
-of it.
+your own users' downloads the same way, [sign capabilities in your backend](docs/sponsor.md),
+and fork [the onramp](https://github.com/decdn/onramp) or put your own gate in front of it.
 
 ## ✨ Features
 
@@ -389,8 +388,7 @@ subcommand, `run`; **`decdn`** is every command a human types. Run
 | `probe` | Open one unpaid `cdn/client/v1` stream to a node and print its signed answer: the quote, the proven size and the coverage |
 | `get` | Paid pull over `cdn/client/v1` of what a `decdn:` URI names: a blob, a directory bundle, or one file of a bundle ([appendix](adr/appendix-bundles.md)); `--dry-run` prices it from the rates the nodes sign, before any paid byte |
 | `receipt {verify,settle}` | Check the pull receipt `get --receipt` wrote, offline; add the on-chain redemptions that settle it ([appendix](adr/appendix-pull-receipts.md#appendix-pull-receipts)) |
-| `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up` (`--watch` keeps refilling a pool that runs low, [docs](docs/sponsor.md#keep-the-pool-topped-up)), `close`, `reclaim`, `assign` |
-| `sponsor` | Sign capabilities on a pool you own or issue for over HTTP, for your backend to hand to its users ([docs](docs/sponsor.md)) |
+| `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up` (`--watch` keeps refilling a pool that runs low, [docs](docs/sponsor.md#keep-the-pool-topped-up)), `close`, `reclaim`, `assign` (sign a capability for another key, [docs](docs/sponsor.md#sign-a-capability)) |
 | `publish {…}` | Publisher control plane: `namespace create`; seat and unseat authorized origins with `assign` and `revoke` |
 | `seal`, `seal {key-gen,derive,open}` | Encrypt a file into a sealed blob, whose keys the publisher holds; make a master key, derive the key of one epoch, or decrypt a sealed blob on disk. `get --unseal` fetches and opens one ([overview](adr/architecture.md#sealed-content)) |
 | `origin {import}` | Write local content into a local filesystem origin store, offline and config-free |
@@ -482,7 +480,7 @@ how they interact.
 | Operating a node | [Operator runbook](docs/runbook.md), [key rotation](adr/appendix-operator-key-rotation.md), [upgrade path](adr/appendix-operator-upgrade-path.md) |
 | Monitoring | [Dashboards and alert rules](https://github.com/decdn/devops/tree/main/charts/decdn-node/files/monitoring) (in `decdn/devops`); [metric surface](adr/appendix-observability.md) |
 | Contracts | [`contracts/README.md`](contracts/README.md) |
-| Sponsored downloads | [`docs/sponsor.md`](docs/sponsor.md): the capability signer; [decdn/onramp](https://github.com/decdn/onramp): the gate page and the `decdn.sh` / `decdn.ps1` installers |
+| Sponsored downloads | [`docs/sponsor.md`](docs/sponsor.md): sign capabilities in your backend; [decdn/onramp](https://github.com/decdn/onramp): the gate page and the `decdn.sh` / `decdn.ps1` installers |
 | Releases | [RELEASING.md](RELEASING.md): cutting, signing, and publishing a release |
 
 ## 🤝 Contributing

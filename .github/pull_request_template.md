@@ -11,7 +11,7 @@ Closes #
 ## Breaking
 
 <!-- Delete this section if nothing breaks. Pre-mainnet, a breaking change is fine: name what breaks
-     (wire / postcard, config, contract ABI, storage layout, `decdn sponsor` API) and what
+     (wire / postcard, config, contract ABI, storage layout) and what
      an operator or a running download sees. Put `!` after the type in the PR title (or a `BREAKING CHANGE:`
      footer in the squash body): git-cliff files it under Breaking in the changelog and the release notes. -->
 

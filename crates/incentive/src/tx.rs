@@ -212,7 +212,7 @@ impl SendOutcome {
 ///   or sent, so re-running is safe.
 ///
 /// The sending providers all carry the layer (`decdn_client::provider::build_provider`,
-/// the node's wallet providers, `decdn sponsor`'s treasury provider). A provider
+/// the node's wallet providers, the pool keeper's treasury provider). A provider
 /// without it reports every transport failure as "nothing sent", so a
 /// provider handed to a sender in this crate, `decdn-client`, or the node's
 /// redeemer and reclaim sweep must install it.
