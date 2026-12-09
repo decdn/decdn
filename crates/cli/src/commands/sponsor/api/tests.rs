@@ -9,7 +9,7 @@ use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::commands::sponsor::clock::FixedClock;
+use crate::commands::pool::watch::FixedClock;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SIGNER: &str = "0x00000000000000000000000000000000000000aa";
@@ -189,8 +189,5 @@ async fn metrics_count_issues_and_errors_without_a_token() {
         text.contains("decdn_sponsor_request_errors_total{code=\"unauthorized\"} 1"),
         "{text}"
     );
-    assert!(
-        text.contains("decdn_sponsor_pool_remaining_micro_usdc 0"),
-        "{text}"
-    );
+    assert!(!text.contains("decdn_sponsor_pool_"), "{text}");
 }

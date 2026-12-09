@@ -22,11 +22,9 @@ use http_body_util::{BodyExt as _, Limited};
 use hyper::{Method, Request, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
-use super::clock::{Clock, SystemClock};
-use super::keeper::KeeperStatus;
 use super::metrics::Metrics;
-use super::money::MicroUsdc;
 use crate::commands::local_http::{Body, json, token_matches, typed};
+use crate::commands::pool::watch::{Clock, MicroUsdc, SystemClock};
 
 /// The largest request body read, in bytes.
 const MAX_BODY: usize = 16 * 1024;
@@ -108,7 +106,6 @@ pub(crate) struct Sponsor {
     token: String,
     clock: Arc<dyn Clock>,
     metrics: Metrics,
-    keeper: Arc<KeeperStatus>,
 }
 
 // By hand: the signer holds a key and the token is a secret.
@@ -144,7 +141,6 @@ impl Sponsor {
             token,
             clock: Arc::new(SystemClock),
             metrics: Metrics::default(),
-            keeper: Arc::default(),
         }
     }
 
@@ -153,11 +149,6 @@ impl Sponsor {
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
-    }
-
-    /// The status the pool keeper publishes and `GET /metrics` reads.
-    pub(crate) fn keeper_status(&self) -> Arc<KeeperStatus> {
-        Arc::clone(&self.keeper)
     }
 
     /// Answer one request.
@@ -172,7 +163,7 @@ impl Sponsor {
             (&Method::GET, "/healthz") => json(StatusCode::OK, &serde_json::json!({ "ok": true })),
             (&Method::GET, "/metrics") => typed(
                 StatusCode::OK,
-                self.metrics.render(&self.keeper.snapshot()),
+                self.metrics.render(),
                 "text/plain; version=0.0.4; charset=utf-8",
             ),
             (&Method::GET, "/v1/info") => match self.authorize(&req) {

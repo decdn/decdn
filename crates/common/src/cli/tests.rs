@@ -85,3 +85,100 @@ fn json_requested_sees_the_flag_at_every_depth() {
         assert!(!json_requested(&matches), "{argv:?} did not ask for JSON");
     }
 }
+
+/// `decdn pool top-up`: the one-shot form parses as before, `--watch` needs
+/// a low-water mark, the watch-only flags need `--watch`, and neither amount
+/// may be 0.
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn pool_top_up_watch_flags_go_together() {
+    const POOL: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    let parse = |extra: &[&str]| {
+        let mut argv = vec![
+            "decdn",
+            "pool",
+            "top-up",
+            "--pool-id",
+            POOL,
+            "--amount-micro-usdc",
+            "5",
+        ];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv).map(|cli| match cli.command {
+            Command::Pool(PoolArgs {
+                command: PoolCommand::TopUp(top_up),
+            }) => top_up,
+            other => panic!("parsed as {other:?}"),
+        })
+    };
+
+    let once = parse(&[]).unwrap();
+    assert!(!once.watch);
+    assert_eq!(once.amount_micro_usdc, 5);
+    assert_eq!(once.low_water_micro_usdc, None);
+    assert_eq!(once.metrics_listen, None);
+
+    let watch = parse(&[
+        "--watch",
+        "--low-water-micro-usdc",
+        "7",
+        "--interval-secs",
+        "60",
+        "--metrics-listen",
+        "127.0.0.1:9091",
+    ])
+    .unwrap();
+    assert!(watch.watch);
+    assert_eq!(watch.low_water_micro_usdc, Some(7));
+    assert_eq!(watch.interval_secs, 60);
+    assert_eq!(
+        watch.metrics_listen,
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9091)))
+    );
+    assert_eq!(
+        parse(&["--watch", "--low-water-micro-usdc", "7"])
+            .unwrap()
+            .interval_secs,
+        3600
+    );
+
+    assert!(
+        parse(&["--watch"]).is_err(),
+        "--watch needs a low-water mark"
+    );
+    for watch_only in [
+        &["--low-water-micro-usdc", "7"][..],
+        &["--interval-secs", "60"][..],
+        &["--metrics-listen", "127.0.0.1:9091"][..],
+    ] {
+        assert!(parse(watch_only).is_err(), "{watch_only:?} needs --watch");
+    }
+    assert!(
+        parse(&["--watch", "--low-water-micro-usdc", "0"]).is_err(),
+        "a 0 low-water mark is refused"
+    );
+    assert!(
+        parse(&[
+            "--watch",
+            "--low-water-micro-usdc",
+            "7",
+            "--interval-secs",
+            "0"
+        ])
+        .is_err(),
+        "a 0 interval is refused: the keeper's timer panics on one"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "decdn",
+            "pool",
+            "top-up",
+            "--pool-id",
+            POOL,
+            "--amount-micro-usdc",
+            "0",
+        ])
+        .is_err(),
+        "a 0 amount is refused"
+    );
+}

@@ -1,7 +1,6 @@
 //! Live anvil-backed e2e for `decdn sponsor`: it unlocks the pool owner's
-//! keystore, passes the owner check, tops a pool below low water up, signs a
-//! capability as the owner, reports both on `/metrics`, and exits cleanly on
-//! SIGTERM.
+//! keystore, passes the owner check, signs a capability as the owner, reports
+//! it on `/metrics`, and exits cleanly on SIGTERM.
 //!
 //! ```bash
 //! cargo build -p decdn-cli
@@ -28,10 +27,7 @@ use decdn_incentive::{CapabilityGrant, eth_identity, voucher_domain};
 
 const KEYSTORE_PASSWORD: &str = "cli-sponsor-e2e-password";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-/// Opened below the keeper's low-water mark, so its first check tops it up.
 const OPEN_DEPOSIT: u64 = 1_000_000;
-const LOW_WATER: u64 = 2_000_000;
-const REFILL: u64 = 3_000_000;
 const OVERALL_TIMEOUT: Duration = decdn_e2e::timeout::STANDARD;
 
 /// The `decdn sponsor` process, killed and reaped if the test ends before it
@@ -48,7 +44,7 @@ impl Drop for Sponsor {
 }
 
 #[tokio::test]
-async fn sponsor_signs_tops_up_and_shuts_down() -> anyhow::Result<()> {
+async fn sponsor_signs_and_shuts_down() -> anyhow::Result<()> {
     tokio::time::timeout(OVERALL_TIMEOUT, run())
         .await
         .context("decdn sponsor e2e exceeded the overall timeout")?
@@ -79,9 +75,7 @@ async fn run() -> anyhow::Result<()> {
     let keystore = eth_identity::keystore_path(home.path());
     let owner = eth_identity::load_signer(&keystore, KEYSTORE_PASSWORD)?.address();
     chain.fund_eth(owner, 100).await?;
-    chain
-        .mint_usdc(owner, U256::from(OPEN_DEPOSIT + 10 * REFILL))
-        .await?;
+    chain.mint_usdc(owner, U256::from(OPEN_DEPOSIT)).await?;
 
     let pool_addr = chain.addrs().payment_pool;
     let pool = format!("eip155:{}:{pool_addr:#x}", chain.chain_id());
@@ -127,36 +121,22 @@ async fn run() -> anyhow::Result<()> {
             .args(["sponsor", "--pool-id", &pool_id])
             .args(["--listen", &reservation.addr().to_string()])
             .args(["--token-file", &token_file.display().to_string()])
-            .args(["--low-water-micro-usdc", &LOW_WATER.to_string()])
-            .args(["--refill-micro-usdc", &REFILL.to_string()])
             .args(&chain_argv)
             .stdout(Stdio::null())
             .spawn()?,
     ));
     let pid = sponsor.0.as_ref().map(std::process::Child::id).unwrap();
 
-    // Up, and the keeper's first check has topped the pool up.
-    let mut text = String::new();
+    // Up.
+    let mut up = false;
     for _ in 0..300 {
-        if let Ok(t) = metrics(&base).await {
-            text = t;
-            if text.contains("decdn_sponsor_pool_topups_total 1") {
-                break;
-            }
+        if metrics(&base).await.is_ok() {
+            up = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    anyhow::ensure!(
-        text.contains("decdn_sponsor_pool_topups_total 1"),
-        "the keeper never topped the pool up: {text}"
-    );
-    anyhow::ensure!(
-        text.contains(&format!(
-            "decdn_sponsor_pool_remaining_micro_usdc {}",
-            OPEN_DEPOSIT + REFILL
-        )),
-        "{text}"
-    );
+    anyhow::ensure!(up, "decdn sponsor never answered /metrics");
 
     // A capability, signed by the owner for the pool.
     let delegate = "0x00000000000000000000000000000000000000aa";

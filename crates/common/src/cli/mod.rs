@@ -163,8 +163,8 @@ pub enum Command {
     /// Client-side payment-pool lifecycle (`list`, `open`, `top-up`, `close`,
     /// `reclaim`, `assign`).
     Pool(PoolArgs),
-    /// Sign capabilities on a pool this keystore owns, over HTTP, for a
-    /// backend holding the bearer token; optionally keep the pool topped up.
+    /// Sign capabilities on a pool this keystore owns or is an issuer of,
+    /// over HTTP, for a backend holding the bearer token.
     /// An internal service: run it beside that backend, never on the public
     /// internet.
     Sponsor(Box<SponsorArgs>),

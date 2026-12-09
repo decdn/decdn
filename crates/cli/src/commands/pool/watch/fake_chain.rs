@@ -1,4 +1,4 @@
-//! Test doubles for `decdn sponsor`: an in-memory [`PoolChain`] and a log
+//! Test doubles for the pool keeper: an in-memory [`PoolChain`] and a log
 //! capture.
 
 #![allow(
@@ -16,8 +16,8 @@ use alloy::primitives::{Address, B256, TxHash};
 use async_trait::async_trait;
 use decdn_client::buyer_pool::{AllowanceShortfall, PoolNotOpen, TopUpUnconfirmed};
 
+use super::chain::{PoolChain, TxState};
 use super::money::MicroUsdc;
-use super::pool::{PoolChain, TxState};
 
 /// The RPC URL `FakePool` failures name, with an API key in its path, so
 /// tests can assert it never reaches a log line.
@@ -54,6 +54,7 @@ pub(crate) struct FakePool {
     remaining: Mutex<MicroUsdc>,
     fail_remaining: AtomicBool,
     fail_top_up: AtomicBool,
+    close: AtomicBool,
     unconfirm_top_up: AtomicBool,
     lose_top_up_submit: AtomicBool,
     fail_tx_reads: AtomicBool,
@@ -78,6 +79,7 @@ impl FakePool {
             remaining: Mutex::new(MicroUsdc(remaining)),
             fail_remaining: AtomicBool::new(false),
             fail_top_up: AtomicBool::new(false),
+            close: AtomicBool::new(false),
             unconfirm_top_up: AtomicBool::new(false),
             lose_top_up_submit: AtomicBool::new(false),
             fail_tx_reads: AtomicBool::new(false),
@@ -100,6 +102,12 @@ impl FakePool {
     /// Make every `top_up` fail (an out-of-funds funding wallet).
     pub(crate) fn fail_top_ups(&self, fail: bool) {
         self.fail_top_up.store(fail, Ordering::SeqCst);
+    }
+
+    /// Make every `top_up` revert as on a closed pool: the error carries
+    /// decdn's `PoolNotOpen`.
+    pub(crate) fn close(&self, closed: bool) {
+        self.close.store(closed, Ordering::SeqCst);
     }
 
     /// Make every `top_up` broadcast [`FAKE_TOPUP_TX`] but fail to read its
@@ -202,6 +210,13 @@ impl PoolChain for FakePool {
                         tx: Some(FAKE_TOPUP_TX),
                         nonce,
                     }),
+            );
+        }
+        if self.close.load(Ordering::SeqCst) {
+            return Err(
+                anyhow::anyhow!("server returned an error response: execution reverted")
+                    .context("submit topUp")
+                    .context(PoolNotOpen),
             );
         }
         anyhow::ensure!(

@@ -1,5 +1,5 @@
-//! Wall-clock time, behind a trait so `decdn sponsor` can be tested at a
-//! fixed time.
+//! Wall-clock time, behind a trait so the pool keeper and `decdn sponsor`
+//! can be tested at a fixed time.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};

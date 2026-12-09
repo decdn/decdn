@@ -1,6 +1,6 @@
 //! The pool keeper: every tick, read the pool's remaining balance and, if it
-//! is below the low-water mark, top it up from the treasury by the refill
-//! amount. Its progress is published in [`KeeperStatus`] for metrics.
+//! is below the low-water mark, top it up from the treasury (the wallet the
+//! keystore unlocks, see [`super::chain`]) by the refill amount. Its progress is published in [`KeeperStatus`] for metrics.
 //!
 //! A `topUp` that may have been broadcast without the keeper seeing it mine
 //! can still mine, and a second one would escrow the refill twice. The keeper
@@ -19,7 +19,8 @@
 //! holds a transaction at the nonce, or an earlier nonce is unfilled, the
 //! hold lasts until the nonce is used, the top-up has a receipt, or the nonce
 //! becomes vacant and the keeper re-sends. The hold is kept in memory, so a
-//! restart clears it.
+//! restart clears it; [`run`] returns a hold still set when it stops, for the
+//! caller to report.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,9 +31,9 @@ use decdn_client::buyer_pool::{AllowanceShortfall, PoolNotOpen, TopUpUnconfirmed
 use decdn_common::redact::sanitize_err_chain;
 use tokio_util::sync::CancellationToken;
 
+use super::chain::{PoolChain, TxState};
 use super::clock::{Clock, SystemClock};
 use super::money::MicroUsdc;
-use super::pool::{PoolChain, TxState};
 
 /// When to top the pool up, and by how much.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,14 +108,15 @@ pub(super) fn needs_refill(remaining: MicroUsdc, low_water: MicroUsdc) -> bool {
 /// Run the keeper until `shutdown` is cancelled, checking first right away.
 /// A failed tick is logged, counted, and retried next interval; the loop
 /// never exits on its own. An unconfirmed top-up is the exception: no top-up
-/// is sent until it is settled (see the module docs).
+/// is sent until it is settled (see the module docs). Returns the hold still
+/// set when it stops: a top-up that may yet mine.
 pub(super) async fn run(
     pool: Arc<dyn PoolChain>,
     pool_id: B256,
     cfg: KeeperConfig,
     status: Arc<KeeperStatus>,
     shutdown: CancellationToken,
-) {
+) -> Option<Unconfirmed> {
     let mut tick = tokio::time::interval(cfg.interval);
     let mut unconfirmed = None;
     loop {
@@ -122,7 +124,7 @@ pub(super) async fn run(
         // than start another sweep.
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => return,
+            () = shutdown.cancelled() => return unconfirmed,
             _ = tick.tick() => {}
         }
         // A top-up already sent is allowed to finish: cancelling between
@@ -143,7 +145,7 @@ pub(super) async fn run(
 /// read. It may still mine, so no other top-up is sent until it is settled
 /// (decdn/sponsord#40).
 #[derive(Clone, Debug)]
-struct Unconfirmed {
+pub(super) struct Unconfirmed {
     /// The latest `topUp` sent at the nonce; `None` when its submit returned
     /// no tx hash (the send request failed in transport, or the node gave an
     /// answer `decdn_incentive::tx::send_broadcast_unknown` reads as
@@ -164,6 +166,20 @@ struct Unconfirmed {
 
 /// How many earlier hashes a hold keeps; a re-send past that drops the oldest.
 const MAX_EARLIER_TXS: usize = 8;
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "topUp at nonce {}", self.nonce)?;
+        match self.tx {
+            Some(tx) => write!(f, " (tx {tx}")?,
+            None => f.write_str(" (no tx hash known")?,
+        }
+        for tx in &self.earlier {
+            write!(f, ", earlier tx {tx}")?;
+        }
+        f.write_str(")")
+    }
+}
 
 impl Unconfirmed {
     /// Make `tx` the latest send at the nonce; the one it replaces joins
@@ -256,6 +272,13 @@ async fn sweep(
                     "pool top-up unconfirmed; holding further top-ups until it has a \
                      receipt, its nonce is used, or the keeper re-sends it at a vacant \
                      nonce: {}",
+                    sanitize_err_chain(&e)
+                );
+            } else if e.downcast_ref::<PoolNotOpen>().is_some() {
+                tracing::error!(
+                    pool = %pool_id,
+                    "pool top-up refused: the pool is not open and accepts no funds; stop \
+                     the keeper or point it at an open pool: {}",
                     sanitize_err_chain(&e)
                 );
             } else {

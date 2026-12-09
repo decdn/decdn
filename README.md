@@ -389,8 +389,8 @@ subcommand, `run`; **`decdn`** is every command a human types. Run
 | `probe` | Open one unpaid `cdn/client/v1` stream to a node and print its signed answer: the quote, the proven size and the coverage |
 | `get` | Paid pull over `cdn/client/v1` of what a `decdn:` URI names: a blob, a directory bundle, or one file of a bundle ([appendix](adr/appendix-bundles.md)); `--dry-run` prices it from the rates the nodes sign, before any paid byte |
 | `receipt {verify,settle}` | Check the pull receipt `get --receipt` wrote, offline; add the on-chain redemptions that settle it ([appendix](adr/appendix-pull-receipts.md#appendix-pull-receipts)) |
-| `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up`, `close`, `reclaim`, `assign` |
-| `sponsor` | Sign capabilities on a pool you own over HTTP, for your backend to hand to its users ([docs](docs/sponsor.md)) |
+| `pool {…}` | Client payment-pool lifecycle: `list`, `open`, `top-up` (`--watch` keeps refilling a pool that runs low, [docs](docs/sponsor.md#keep-the-pool-topped-up)), `close`, `reclaim`, `assign` |
+| `sponsor` | Sign capabilities on a pool you own or issue for over HTTP, for your backend to hand to its users ([docs](docs/sponsor.md)) |
 | `publish {…}` | Publisher control plane: `namespace create`; seat and unseat authorized origins with `assign` and `revoke` |
 | `seal`, `seal {key-gen,derive,open}` | Encrypt a file into a sealed blob, whose keys the publisher holds; make a master key, derive the key of one epoch, or decrypt a sealed blob on disk. `get --unseal` fetches and opens one ([overview](adr/architecture.md#sealed-content)) |
 | `origin {import}` | Write local content into a local filesystem origin store, offline and config-free |

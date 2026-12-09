@@ -1,11 +1,13 @@
-//! `PoolChain`: the on-chain `PaymentPool` operations `decdn sponsor` needs.
+//! `PoolChain`: the on-chain `PaymentPool` operations the pool keeper needs.
 //! It reads the pool's remaining balance, tops the pool up from the treasury
-//! (the hot wallet that owns the pool), and reads the pool's owner (a
-//! boot-time sanity check). It also reads where a broadcast transaction
-//! stands and the treasury's confirmed and pending nonces, and re-sends a
-//! `topUp` at a given nonce, which the keeper uses to settle a top-up it
-//! could not confirm. `ChainPool` backs it in production; tests use
-//! `fake_pool::FakePool`.
+//! (the hot wallet the keystore unlocks, the pool's owner or one of its
+//! issuers), and reads the pool's owner, which, with [`ChainPool::is_issuer`],
+//! is checked once at startup against a mistyped pool id. `decdn sponsor`
+//! uses only that owner-or-issuer check. It also reads where a broadcast
+//! transaction stands and the treasury's confirmed and pending nonces, and
+//! re-sends a `topUp` at a given nonce, which the keeper uses to settle a
+//! top-up it could not confirm. `ChainPool` backs it in production; tests use
+//! `fake_chain::FakePool`.
 
 use alloy::consensus::Transaction as _;
 use alloy::network::{EthereumWallet, TxSigner};
@@ -18,6 +20,7 @@ use decdn_client::buyer_pool::{
 use decdn_common::redact::strip_urls;
 use decdn_incentive::Deployment;
 use decdn_incentive::payment_pool::PaymentPool;
+use decdn_incentive::tx::RECEIPT_TIMEOUT;
 
 use super::money::MicroUsdc;
 
@@ -125,8 +128,9 @@ where
         .erased()
 }
 
-/// The `PaymentPool` reads and writes `decdn sponsor` and its keeper make, as
-/// the treasury. [`ChainPool`] is the on-chain implementation.
+/// The `PaymentPool` reads and writes the pool keeper makes, as the
+/// treasury. `decdn sponsor` uses only [`PoolChain::pool_owner`], through
+/// [`ensure_owner_or_issuer`](super::ensure_owner_or_issuer). [`ChainPool`] is the on-chain implementation.
 #[async_trait]
 pub(crate) trait PoolChain: Send + Sync {
     /// The pool's still-payable balance (`deposit - totalRedeemed`).
@@ -136,8 +140,9 @@ pub(crate) trait PoolChain: Send + Sync {
     /// credited amount.
     async fn top_up(&self, pool_id: B256, additional: MicroUsdc) -> anyhow::Result<MicroUsdc>;
 
-    /// The pool's on-chain `owner` (used once at boot to confirm this wallet
-    /// owns the configured pool).
+    /// The pool's on-chain `owner`, read once at startup by
+    /// [`ensure_owner_or_issuer`](super::ensure_owner_or_issuer) to confirm
+    /// this wallet owns the pool or is one of its issuers.
     async fn pool_owner(&self, pool_id: B256) -> anyhow::Result<Address>;
 
     /// Where the transaction `tx` stands.
@@ -173,7 +178,7 @@ pub(crate) trait PoolChain: Send + Sync {
 
 /// The `PaymentPool` contract, read through and paid into by the treasury
 /// wallet.
-pub(super) struct ChainPool {
+pub(crate) struct ChainPool {
     contract: PaymentPool::PaymentPoolInstance<DynProvider>,
     provider: DynProvider,
     owner: Address,
@@ -202,7 +207,7 @@ impl ChainPool {
     ///
     /// A malformed `rpc_url`, an `rpc_url` that serves another chain, or the
     /// chain id or `usdc()` read fails.
-    pub(super) async fn connect<S>(
+    pub(crate) async fn connect<S>(
         rpc_url: &str,
         deployment: Deployment,
         signer: S,
@@ -284,21 +289,22 @@ impl PoolChain for ChainPool {
         )
         .await
         .map_err(|e| redacted_top_up("approve the top-up".to_owned(), &e))?;
-        // No escrow handle and no receipt bound: the daemon keeps no local pool
-        // record for decdn to reconcile, and the keeper holds further top-ups
-        // on decdn's own `TopUpUnconfirmed` when the receipt read fails.
+        // No escrow handle: the keeper keeps no local pool record to
+        // reconcile, and holds further top-ups on the `TopUpUnconfirmed` a
+        // failed or lapsed receipt read carries. The receipt wait is bounded,
+        // so a receipt that never arrives cannot hold a stop request forever.
         let (topped, unrecorded) = top_up(
             &self.contract,
             self.owner,
             pool_id,
             amount,
             None,
-            None,
+            Some(RECEIPT_TIMEOUT),
             nonce_floor,
         )
         .await
         .map_err(|e| redacted_top_up(format!("top up {pool_id}"), &e))?;
-        // The credit is reported to the keeper, which is this daemon's record.
+        // The credit is reported to the keeper, which is the only record.
         unrecorded.recorded();
         Ok(MicroUsdc(
             u64::try_from(topped.credited).unwrap_or(u64::MAX),

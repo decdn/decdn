@@ -2,7 +2,9 @@
 //!
 //! One `PaymentPool` deposit fans out to every provider its owner pays
 //! (ADR 003) — there is no per-provider pool. `open` escrows a fresh deposit,
-//! `top-up` adds funds to a pool the caller owns, `close` starts the
+//! `top-up` adds funds once to a pool the caller owns (or, with `--watch`,
+//! whenever the balance of a pool the caller owns or is an issuer of runs
+//! low), `close` starts the
 //! grace-window close, and `reclaim` refunds the residual once that window has
 //! elapsed. `list` is a read-only dump of the tracked buyer pools and
 //! their per-lane voucher watermark.
@@ -46,6 +48,8 @@ use super::chain_ctx;
 use super::gateway::scope::{Scope, SignedScope, scope_domain};
 use super::interrupt::{Interrupt, Interrupted, name_held_escrows};
 use super::node::format_usdc;
+
+pub(super) mod watch;
 
 /// Dispatch `decdn pool <subcommand>`.
 pub async fn pool_dispatch(args: &cli::PoolArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -309,8 +313,12 @@ struct PoolOpenJson {
     pool_id: String,
 }
 
-/// `decdn pool top-up`: add funds to a pool the caller owns (`topUp`).
+/// `decdn pool top-up`: add funds to a pool the caller owns (`topUp`), or
+/// with `--watch`, run the pool keeper ([`watch`]).
 async fn top_up_cmd(args: &cli::PoolTopUpArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
+    if args.watch {
+        return watch::watch_cmd(args, config_path).await;
+    }
     let file = load_file_config(config_path)?;
     let data_dir = resolve_data_dir(args.chain.data_dir.as_deref(), &file)?;
     let store = open_client_store_for_escrow(&data_dir, "top up a pool")?;

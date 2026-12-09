@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use alloy::primitives::Address;
 
 use super::super::clock::FixedClock;
-use super::super::fake_pool::{
+use super::super::fake_chain::{
     CapturedLog, FAKE_RESENT_TOPUP_TX, FAKE_TOPUP_TX, FakePool, ResendFailure,
 };
 use super::*;
@@ -734,7 +734,7 @@ async fn run_keeps_the_hold_across_ticks() {
     tokio::time::sleep(CFG.interval).await;
     assert_eq!(pool.top_up_calls(), 2);
     shutdown.cancel();
-    task.await.unwrap();
+    assert!(task.await.unwrap().is_none(), "no hold is left");
 }
 
 #[tokio::test(start_paused = true)]
@@ -764,8 +764,81 @@ async fn run_checks_at_once_and_stops_on_shutdown() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(status.snapshot().remaining, MicroUsdc(50_000_000));
     shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(1), task)
+    let held = tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .expect("keeper stops on shutdown")
         .unwrap();
+    assert!(held.is_none(), "{held:?}");
+}
+
+/// A keeper stopped while a top-up is held returns the hold, so the command
+/// can name the `topUp` that may still mine: a restart would forget it.
+#[tokio::test(start_paused = true)]
+async fn run_returns_the_hold_it_stops_with() {
+    let pool = Arc::new(FakePool::new(Address::repeat_byte(1), 0));
+    pool.unconfirm_top_ups(true);
+    // The node's mempool holds a transaction at the top-up's nonce 0.
+    pool.set_pending_tx_count(1);
+    let status = Arc::new(KeeperStatus::default());
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(run(
+        pool.clone(),
+        TEST_POOL_ID,
+        CFG,
+        status.clone(),
+        shutdown.clone(),
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(status.snapshot().topup_unconfirmed_since_unix, 0);
+    shutdown.cancel();
+    let held = task.await.unwrap().expect("the hold is returned");
+    assert_eq!(
+        held.to_string(),
+        format!("topUp at nonce 0 (tx {FAKE_TOPUP_TX})")
+    );
+}
+
+/// A hold names every send at its nonce, and says when no hash is known.
+#[test]
+fn a_hold_names_its_nonce_and_every_send() {
+    let mut held = Unconfirmed {
+        tx: None,
+        earlier: Vec::new(),
+        nonce: 7,
+        since_unix: 1,
+    };
+    assert_eq!(held.to_string(), "topUp at nonce 7 (no tx hash known)");
+    held.record_resend(FAKE_TOPUP_TX);
+    held.record_resend(FAKE_RESENT_TOPUP_TX);
+    assert_eq!(
+        held.to_string(),
+        format!("topUp at nonce 7 (tx {FAKE_RESENT_TOPUP_TX}, earlier tx {FAKE_TOPUP_TX})")
+    );
+}
+
+/// A closed pool refuses every top-up. The keeper says so at error level,
+/// with what to do, rather than as a passing failure.
+#[tokio::test]
+async fn a_closed_pool_is_reported_as_closed() {
+    let pool = FakePool::new(Address::repeat_byte(1), 0);
+    pool.close(true);
+    let status = KeeperStatus::default();
+    let log = CapturedLog::default();
+    {
+        let _guard = log.install();
+        sweep(
+            &pool,
+            TEST_POOL_ID,
+            &CFG,
+            &status,
+            &FixedClock::new(1),
+            &mut None,
+        )
+        .await;
+    }
+    assert_eq!(status.snapshot().failures, 1);
+    let text = log.text();
+    assert!(text.contains("ERROR"), "{text}");
+    assert!(text.contains("the pool is not open"), "{text}");
+    assert!(!text.contains("pool top-up failed"), "{text}");
 }
