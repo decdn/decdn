@@ -416,7 +416,7 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
     let blob = blob();
     let total = u64::try_from(blob.len())?;
     let group = decdn_bao_range::CHUNK_GROUP_BYTES;
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -519,7 +519,7 @@ async fn a_stolen_pull_maps_the_split_from_its_own_start() -> anyhow::Result<()>
     let blob = blob();
     let total = u64::try_from(blob.len())?;
     let group = decdn_bao_range::CHUNK_GROUP_BYTES;
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,

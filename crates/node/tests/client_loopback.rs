@@ -7673,7 +7673,7 @@ async fn a_stolen_leg_pays_to_the_split_and_the_stealer_pays_for_the_tail() -> a
     let total = u64::try_from(payload.len())?;
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7686,7 +7686,6 @@ async fn a_stolen_leg_pays_to_the_split_and_the_stealer_pays_for_the_tail() -> a
         Arc::new(std::sync::Mutex::new(ctx)),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
         decdn_client::RateCeiling::new(u64::MAX),
