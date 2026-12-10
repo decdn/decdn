@@ -151,9 +151,16 @@ A top-up it could not confirm holds further top-ups until its nonce is settled
 on-chain, so a refill is never escrowed twice. The hold lives in memory, so a
 restart forgets it.
 
+Every chain request it makes ends within ten seconds, so an RPC that stops
+answering fails the check, which is logged, counted in
+`decdn_pool_keeper_failures_total` and tried again at the next interval. A
+`topUp` whose send request gets no answer may still have been broadcast, so
+it is held like any other top-up it could not confirm.
+
 It stops on Ctrl-C or SIGTERM. A top-up already sent runs to its end first,
-which takes at most about six minutes (an approve and a `topUp`, each waiting
-up to three minutes for its receipt); a second Ctrl-C or SIGTERM abandons the
+which takes at most about eight minutes (an approve and a `topUp`, each waiting
+up to three minutes for its receipt, and each of their other chain requests
+up to ten seconds); a second Ctrl-C or SIGTERM abandons the
 wait. Give its supervisor a stop timeout that long: Docker's default of ten
 seconds can kill it between the approve and the `topUp`. It exits with an
 error when its keeper task fails, and when it stops while a top-up is held
@@ -165,7 +172,7 @@ The `decdn` container image runs it too. Mount the keystore and its password
 the metrics port, and give it the stop timeout:
 
 ```bash
-docker run -d --stop-timeout 360 \
+docker run -d --stop-timeout 480 \
   -v /srv/decdn/keystore.json:/run/secrets/keystore.json:ro \
   -v /srv/decdn/keystore-password:/run/secrets/keystore-password:ro \
   -e DECDN_KEYSTORE_PASSWORD_FILE=/run/secrets/keystore-password \

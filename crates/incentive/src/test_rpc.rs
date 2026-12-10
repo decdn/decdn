@@ -14,7 +14,7 @@
 
 mod http_stub;
 
-pub use http_stub::GasStub;
+pub use http_stub::{GasStub, StubScript};
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};

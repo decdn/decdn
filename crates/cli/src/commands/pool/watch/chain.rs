@@ -12,6 +12,7 @@ use alloy::consensus::Transaction as _;
 use alloy::network::{EthereumWallet, TxSigner};
 use alloy::primitives::{Address, B256, Signature, TxHash, U256};
 use alloy::providers::{DynProvider, Provider, ProviderBuilder};
+use alloy::rpc::client::ClientBuilder;
 use async_trait::async_trait;
 use decdn_client::buyer_pool::{
     AllowanceShortfall, PoolNotOpen, TopUpUnconfirmed, ensure_allowance, top_up,
@@ -20,6 +21,7 @@ use decdn_common::redact::strip_urls;
 use decdn_incentive::Deployment;
 use decdn_incentive::payment_pool::PaymentPool;
 use decdn_incentive::tx::RECEIPT_TIMEOUT;
+use std::time::Duration;
 
 use super::money::MicroUsdc;
 
@@ -94,8 +96,18 @@ pub(super) enum TxState {
     Unknown,
 }
 
+/// The bound on each JSON-RPC request the treasury provider makes, as the
+/// node bounds its chain reads (#2271). alloy's HTTP transport sets none, so
+/// without it an RPC that accepts a request and never answers holds a sweep,
+/// and a stop request with it, for ever.
+pub(super) const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A provider that sends as `signer` over `url`, signing every transaction
-/// for chain `chain_id` whatever the RPC reports. Each transaction's nonce is
+/// for chain `chain_id` whatever the RPC reports. Each request it makes ends
+/// within `request_timeout`: every read, the reads inside a send, the send
+/// itself and each receipt poll. A send request that times out may still
+/// have been broadcast, so the send-leg marker below reads it as unknown, and
+/// the keeper holds its `topUp` as unconfirmed. Each transaction's nonce is
 /// the node's pending count for the treasury, read when it is sent, rather
 /// than alloy's default cached count, which never re-syncs: after a dropped
 /// transaction it would leave every later one queued behind the unused
@@ -106,25 +118,35 @@ pub(super) enum TxState {
 /// unconfirmed, one whose chain reads failed is not. Its gas filler sends an
 /// estimate with headroom on top, so a call whose path costs more in the
 /// block it mines in than at the estimate still fits (#2730).
+///
+/// # Errors
+///
+/// The HTTP client cannot be built.
 fn treasury_provider<S>(
     url: alloy::transports::http::reqwest::Url,
     chain_id: u64,
     signer: S,
-) -> DynProvider
+    request_timeout: Duration,
+) -> anyhow::Result<DynProvider>
 where
     S: TxSigner<Signature> + Send + Sync + 'static,
 {
-    // reqwest is built with `rustls-no-provider` workspace-wide, and alloy's
-    // HTTP transport builds a `reqwest::Client` here whatever the URL scheme.
+    // reqwest is built with `rustls-no-provider` workspace-wide, and the
+    // client is built here whatever the URL scheme.
     decdn_common::tls::install_crypto_provider();
-    ProviderBuilder::default()
+    let http = alloy::transports::http::reqwest::Client::builder()
+        .timeout(request_timeout)
+        .build()
+        .map_err(|e| anyhow::anyhow!("build the RPC HTTP client: {}", redacted(&e)))?;
+    let client = ClientBuilder::default().http_with_client(http, url);
+    Ok(ProviderBuilder::default()
         .layer(decdn_incentive::tx::SendLegLayer)
         .filler(decdn_incentive::tx::GasHeadroomFiller::default())
         .with_simple_nonce_management()
         .with_chain_id(chain_id)
         .wallet(EthereumWallet::new(signer))
-        .connect_http(url)
-        .erased()
+        .connect_client(client)
+        .erased())
 }
 
 /// The `PaymentPool` reads and writes the pool keeper makes, as the
@@ -233,7 +255,7 @@ impl ChainPool {
             format!("payment pool {}", deployment.pool_account()),
         )
         .await?;
-        let provider = treasury_provider(url, chain_id, signer);
+        let provider = treasury_provider(url, chain_id, signer, RPC_REQUEST_TIMEOUT)?;
         let contract = PaymentPool::new(payment_pool, provider.clone());
         let token = contract
             .usdc()
