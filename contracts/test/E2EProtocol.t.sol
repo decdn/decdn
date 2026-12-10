@@ -10,7 +10,6 @@ import { PaymentPool } from "../src/PaymentPool.sol";
 import { PaymentPoolBase } from "../src/PaymentPoolBase.sol";
 import { IMessageTransmitterV2, ITokenMessengerV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
-import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 contract E2EUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") {
@@ -29,8 +28,7 @@ contract E2EUSDC is ERC20 {
 ///        sweep the protocol share through CCTP → `CctpSweepReceiver` deposits
 ///        it into `FeeRouter` → the whole fee to the fee recipient, and
 ///        vote weight that comes from declared capacity alone.
-/// @dev   Runs the real `_runFullDeploy` pipeline (mock ed25519 verifier +
-///        mock USDC) with `LoopbackCctp` as the governance chain's CCTP, and a
+/// @dev   Runs the real `_runFullDeploy` pipeline (mock USDC) with `LoopbackCctp` as the governance chain's CCTP, and a
 ///        `PaymentPool` on the same chain that sweeps into the deployed
 ///        receiver. The operator joins `OperatorRegistry` the real way: a TOKEN
 ///        deposit plus a node registration, effective from the next epoch. The
@@ -80,7 +78,6 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         cctp = new LoopbackCctp(0);
         cfg = DeployConfig({
             usdc: usdc,
-            ed25519Verifier: new MockEd25519Verifier(),
             deployer: address(this),
             emergencyMultisig: emergencyMultisig,
             foundation: address(0xF0F0),
@@ -223,8 +220,7 @@ contract E2EProtocolTest is Test, BaseProtocolDeploy {
         d.operatorRegistry.declareMbps(DECLARED_MBPS);
         assertTrue(d.token.approve(address(d.operatorRegistry), amount), "approve registry");
         d.operatorRegistry.fund(op, amount);
-        d.operatorRegistry
-            .registerNode(bytes32(uint256(uint160(op))), "", "", d.operatorRegistry.currentTermsHash(), "");
+        d.operatorRegistry.registerNode(bytes32(uint256(uint160(op))), "", "", d.operatorRegistry.currentTermsHash());
         vm.stopPrank();
     }
 

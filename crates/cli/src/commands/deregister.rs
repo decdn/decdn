@@ -8,10 +8,8 @@
 //! decdn node deregister  ->  decdn node deposit withdraw
 //! ```
 //!
-//! The call also bumps `registrationNonce[nodeId]`, which invalidates any
-//! registration signature already signed against the old nonce. Re-entry is a
-//! fresh `decdn node register`; a deposit that covers one epoch joins again
-//! from the next epoch.
+//! Re-entry is a fresh `decdn node register`; a deposit that covers one epoch
+//! joins again from the next epoch.
 //!
 //! The pre-flight read is registry membership (`getNodeByAddress`), the flag
 //! `deregisterNode` gates on, so an operator that is not registered hears so
@@ -188,11 +186,7 @@ pub(crate) fn write_disclosure(w: &mut dyn io::Write, plan: &Plan) -> io::Result
          `decdn node deposit withdraw`.",
         plan.deposit_before,
     )?;
-    writeln!(
-        w,
-        "Re-entry is a fresh `decdn node register`: this bumps the registration nonce, \
-         invalidating any registration signature already produced."
-    )
+    writeln!(w, "Re-entry is a fresh `decdn node register`.")
 }
 
 /// The post-deregistration pointer to the withdrawal, or `None` when no

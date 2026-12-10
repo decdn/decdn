@@ -11,7 +11,6 @@ import { TimelockController } from "@openzeppelin/contracts/governance/TimelockC
 
 import { BaseProtocolDeploy } from "../script/BaseProtocolDeploy.s.sol";
 import { TransitionToGovernor } from "../script/TransitionToGovernor.s.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { FeeRouter } from "../src/FeeRouter.sol";
 import { IFeeRouter } from "../src/interfaces/IFeeRouter.sol";
@@ -22,8 +21,6 @@ import { BetaToken } from "../src/BetaToken.sol";
 import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { PublisherRegistry } from "../src/PublisherRegistry.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
-
-import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 /// @dev Stand-in for the ADR 009 5-of-9 bootstrap-governance multisig. It must hold
 ///      code: `_deployGovernor` rejects an EOA with `BootstrapMultisigNotAContract`,
@@ -82,11 +79,9 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     function _testConfig() internal returns (DeployConfig memory) {
         DeployUSDC usdc = new DeployUSDC();
-        MockEd25519Verifier ed = new MockEd25519Verifier();
         LoopbackCctp cctp = new LoopbackCctp(0);
         return DeployConfig({
             usdc: usdc,
-            ed25519Verifier: ed,
             deployer: address(this),
             emergencyMultisig: emergencyMultisig,
             foundation: foundation,
@@ -1268,12 +1263,6 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         DeployConfig memory bad = _testConfig();
         bad.usdc = IERC20(address(0));
         _expectZeroAddressRevert(bad, "usdc");
-    }
-
-    function test_deployTargets_revertsOnZeroEd25519Verifier() public {
-        DeployConfig memory bad = _testConfig();
-        bad.ed25519Verifier = IEd25519Verifier(address(0));
-        _expectZeroAddressRevert(bad, "ed25519Verifier");
     }
 
     function test_deployTargets_revertsOnZeroDeployer() public {

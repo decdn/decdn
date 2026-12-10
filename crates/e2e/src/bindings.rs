@@ -77,8 +77,7 @@ alloy::sol! {
             bytes32 nodeId,
             bytes multiaddrs,
             string regionHint,
-            bytes32 termsHash,
-            bytes ed25519Signature
+            bytes32 termsHash
         ) external;
         // Participates in the current epoch: registered, with a deposit that
         // covers this epoch's burn.
@@ -97,13 +96,10 @@ alloy::sol! {
             string regionHint;
         }
         function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
-        function registrationNonce(bytes32 nodeId) external view returns (uint64);
-        // Key-rotation surface (#1034, G-NODE-07). The two raw mappings are
-        // what the journey asserts on, and they are read directly rather than
-        // through `nodeIdOf`/`isActiveNode` because a rotation swaps the binding
-        // alone — an assertion routed through a liveness-aware helper would not
-        // be testing the binding.
-        function nodeIdToAddress(bytes32 nodeId) external view returns (address);
+        // Key-rotation surface (#1034, G-NODE-07). The raw claim is what the
+        // journey asserts on, read directly rather than through `nodeIdOf`
+        // because a rotation swaps the claim alone. An assertion routed
+        // through a liveness-aware helper would not be testing the claim.
         function addressToNodeId(address operator) external view returns (bytes32);
         function deregisterNode() external;
         function updateRegion(string newRegion) external;
@@ -127,9 +123,6 @@ alloy::sol! {
         // selector, and so `crate::assert::expect_revert_anyhow` can match on
         // `E::SELECTOR`, compiler-checked against the ABI instead of a
         // hand-copied hex literal.
-        /// Someone else's address already owns this node id: the one-to-one
-        /// binding rule. `currentOwner` names the operator that holds it.
-        error NodeIdAlreadyBound(address currentOwner);
         /// The address moved its registration away and can never register
         /// again.
         error AddressMigrated(address operator);

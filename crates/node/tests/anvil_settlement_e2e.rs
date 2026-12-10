@@ -31,9 +31,8 @@
 //!    DeployProtocol.s.sol` and the `PaymentPool` via `DeployPaymentPool.s.sol`
 //!    (reading the deployed addresses from the `deployments/<chainId>.json` and
 //!    `deployments/<chainId>-payment.json` manifests).
-//! 2. Activate the node operator on-chain: `stake` + `registerNode` (the iroh
-//!    ed25519 node key signs the ownership proof the production `Ed25519Verifier`
-//!    checks; the eth key signs the EIP-712 binding).
+//! 2. Activate the node operator on-chain: `fund` + `registerNode` (the eth
+//!    key sends the transaction and claims the iroh node key's id).
 //! 3. Bring up the seller settlement service in-process
 //!    ([`PoolSettlementService::bootstrap`] + a [`PersistentPoolStateStore`] + a
 //!    [`ClientHandler`] wired with a chain `pool_view`; the owner-signed
@@ -421,8 +420,7 @@ alloy::sol! {
             bytes32 nodeId,
             bytes multiaddrs,
             string regionHint,
-            bytes32 termsHash,
-            bytes ed25519Signature
+            bytes32 termsHash
         ) external;
         function isActive(address operator) external view returns (bool);
     }
@@ -634,17 +632,6 @@ async fn run_e2e() -> anyhow::Result<()> {
     // Acceptance).
     let terms_hash = registry.currentTermsHash().call().await?;
     let bind_domain = operator_registry_domain(CHAIN_ID, operator_registry);
-    // Ed25519 ownership proof: iroh key over the production ownership digest
-    // at registrationNonce 0 — PureEdDSA, verified by the production
-    // Ed25519Verifier (dalek verify_strict parity).
-    let digest = decdn_incentive::node_register::ownership_message_digest(
-        operator_registry,
-        node_id,
-        node_addr,
-        CHAIN_ID,
-        0,
-    );
-    let ed_sig = node_iroh_sk.sign(digest.as_slice()).to_bytes().to_vec();
 
     registry
         .registerNode(
@@ -652,7 +639,6 @@ async fn run_e2e() -> anyhow::Result<()> {
             Bytes::from_static(b"/ip4/127.0.0.1/udp/4242/quic-v1"),
             "us-east-1".to_string(),
             terms_hash,
-            Bytes::from(ed_sig),
         )
         .send()
         .await?

@@ -10,14 +10,12 @@ import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { Token } from "../src/Token.sol";
 
-import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
-
 /// @notice Drives one `OperatorRegistry` through random sequences of
 ///         self-funds, third-party funds, withdrawals, declarations, rejoins,
-///         re-registrations, NodeId rotations and reclaims, deregistrations,
-///         migrations, pokes, `k` and floor steps, and time. Each operator is
-///         a lineage: the addresses it moves through by `migrate`, newest
-///         last.
+///         re-registrations, NodeId rotations and shared NodeId claims,
+///         deregistrations, migrations, pokes, `k` and floor steps, and time.
+///         Each operator is a lineage: the addresses it moves through by
+///         `migrate`, newest last.
 /// @dev    After every action the handler reads the uncapped weight
 ///         (`weight`) each address holds for the current and the last fully
 ///         elapsed epoch, and keeps the largest it saw per address and epoch.
@@ -74,7 +72,7 @@ contract RegistryCapacityHandler is Test {
     uint256 public migrations;
     uint256 public rejoins;
     uint256 public reregistrations;
-    uint256 public reclaims;
+    uint256 public sharedClaims;
     uint256 public kSteps;
 
     modifier observed() {
@@ -210,25 +208,25 @@ contract RegistryCapacityHandler is Test {
     }
 
     /// @notice Register an unregistered lineage head again, which may start a
-    ///         run. It registers under the NodeId it holds; when a reclaim took
-    ///         that NodeId, or one time in three, it first binds a fresh one
-    ///         with `bindNodeId`. A registered head reverts.
+    ///         run. It registers under the NodeId it claims; one time in three
+    ///         it first claims a fresh one with `bindNodeId`. A registered
+    ///         head reverts.
     function reregister(uint256 seed) external observed {
         (, address op) = _head(seed);
         bytes32 nodeId = registry.addressToNodeId(op);
         if (registry.isRegistered(op)) {
             vm.expectRevert(OperatorRegistry.NodeAlreadyRegistered.selector);
             vm.prank(op);
-            registry.registerNode(nodeId, hex"", "", TERMS_HASH, hex"01");
+            registry.registerNode(nodeId, hex"", "", TERMS_HASH);
             return;
         }
-        if (nodeId == bytes32(0) || uint256(keccak256(abi.encode(seed))) % 3 == 0) {
+        if (uint256(keccak256(abi.encode(seed))) % 3 == 0) {
             nodeId = keccak256(abi.encode(op, ++_nodeNonce));
             vm.prank(op);
-            registry.bindNodeId(nodeId, hex"01");
+            registry.bindNodeId(nodeId);
         }
         vm.prank(op);
-        registry.registerNode(nodeId, hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(nodeId, hex"", "", TERMS_HASH);
         reregistrations++;
     }
 
@@ -257,18 +255,16 @@ contract RegistryCapacityHandler is Test {
         }
     }
 
-    /// @notice Take back the NodeId the head of lineage `targetSeed` holds,
-    ///         as the head of lineage `seed`, which may be the same address.
-    ///         A registered holder leaves the registry and its run ends; an
-    ///         unregistered holder only loses its NodeId.
-    function reclaim(uint256 seed, uint256 targetSeed) external observed {
+    /// @notice Claim the NodeId the head of lineage `targetSeed` claims, as
+    ///         the head of lineage `seed`, which may be the same address. The
+    ///         claim leaves both heads' registrations and runs as they were.
+    function shareClaim(uint256 seed, uint256 targetSeed) external observed {
         (, address op) = _head(seed);
         (, address holder) = _head(targetSeed);
         bytes32 nodeId = registry.addressToNodeId(holder);
-        if (nodeId == bytes32(0)) return;
         vm.prank(op);
-        registry.reclaimNodeId(nodeId, hex"01");
-        reclaims++;
+        registry.bindNodeId(nodeId);
+        sharedClaims++;
     }
 
     /// @notice Settle a subset of every address the handler knows, picked by
@@ -413,7 +409,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         token = new Token(admin);
-        registry = new OperatorRegistry(token, new MockEd25519Verifier(), admin, K, TERMS_HASH);
+        registry = new OperatorRegistry(token, admin, K, TERMS_HASH);
         address[] memory none = new address[](0);
         governor = new DecdnGovernor(registry, new TimelockController(0, none, none, address(this)));
 
@@ -440,7 +436,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         token.approve(address(registry), type(uint256).max);
         registry.declareMbps(100);
         registry.fund(op, 1000e18);
-        registry.registerNode(keccak256(abi.encode(op)), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(keccak256(abi.encode(op)), hex"", "", TERMS_HASH);
         vm.stopPrank();
     }
 
@@ -586,9 +582,8 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         assertFalse(handler.ghostThirdPartyStartedRun(), "a third-party fund started a run");
     }
 
-    /// @notice An unregistered address holds no run: deregistration and a
-    ///         reclaim end the run, and a migration moves it to the new
-    ///         address.
+    /// @notice An unregistered address holds no run: deregistration ends the
+    ///         run, and a migration moves it to the new address.
     function invariant_unregisteredHoldsNoRun() public view {
         _assertGhosts();
         uint256 n = handler.lineageCount();
@@ -649,7 +644,7 @@ contract OperatorRegistryCapacityInvariantTest is Test {
         console2.log("migrations", handler.migrations());
         console2.log("rejoins", handler.rejoins());
         console2.log("reregistrations", handler.reregistrations());
-        console2.log("reclaims", handler.reclaims());
+        console2.log("sharedClaims", handler.sharedClaims());
         console2.log("kSteps", handler.kSteps());
     }
 }

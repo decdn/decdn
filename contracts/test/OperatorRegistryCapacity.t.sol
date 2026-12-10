@@ -172,17 +172,6 @@ contract OperatorRegistryCapacityTest is OperatorRegistryFixture {
         assertEq(_total(e0 + 1), 0);
     }
 
-    function test_reclaimNodeId_removesHolderCapacity() public {
-        address op = _onboard("a", 200, 1000e18);
-        address taker = _newOp("taker");
-        _warpEpochs(1);
-        uint64 cur = _ep();
-        vm.prank(taker);
-        registry.reclaimNodeId(_nodeId(op), hex"01");
-        assertEq(_total(cur), 200);
-        assertEq(_total(cur + 1), 0);
-    }
-
     function test_rejoin_afterLapseAddsCapacityBack() public {
         address op = _onboard("a", 100, 350e18);
         _warpEpochs(10);

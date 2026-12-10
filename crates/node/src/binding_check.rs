@@ -1,7 +1,7 @@
 //! Startup self-check: is the local iroh key the one bound on-chain? (#1034)
 //!
 //! Peers and clients resolve a serving node to its operator through the
-//! on-chain *binding* (`OperatorRegistry.nodeIdToAddress`), not the key the daemon
+//! on-chain *claim* (`OperatorRegistry.addressToNodeId`), not the key the daemon
 //! happens to serve under. A node whose `node.secret` was replaced without a
 //! matching `bindNodeId` therefore serves under an id no client can tie to an
 //! operator. Nothing else in the runtime notices: the node is healthy, its

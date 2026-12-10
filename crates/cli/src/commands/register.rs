@@ -3,18 +3,18 @@
 //! Unlike the other `node` subcommands (which talk to a running node's
 //! loopback admin RPC), this performs the on-chain operator-registration
 //! step of onboarding: it loads the local iroh node key and Ethereum keystore,
-//! reads the nodeId's registration nonce, builds the ed25519 ownership
-//! signature locally, and submits `OperatorRegistry.registerNode` from the
-//! operator's Ethereum key.
+//! and submits `OperatorRegistry.registerNode` from the operator's Ethereum
+//! key, claiming the node key's node id. The claim needs no signature from the
+//! node key: the transaction sender is the only party that consents to it.
 //!
 //! Registration needs no deposit. When the operator's deposit already covers
 //! one epoch's burn (`decdn node deposit fund`), the registration also joins
 //! the node from the next epoch. `--dry-run` builds
-//! and prints everything but does not submit. It still reads the chain: the
+//! and prints everything but does not submit. It still reads the chain's
 //! `maxMultiaddrSize` ceiling, so an oversized multiaddr set fails a dry run as
-//! it would a live one, and the nonce the signature depends on.
+//! it would a live one.
 //!
-//! The signing + submit path is factored into `submit_registration` so
+//! The submit path is factored into `submit_registration` so
 //! `decdn setup` (#933) can drive registration with the same already-loaded
 //! signer + provider it used to declare and fund, decrypting the keystore
 //! once.
@@ -218,15 +218,12 @@ pub(crate) struct RegisterOutcome {
     pub(crate) chain_id: u64,
     pub(crate) operator_registry: Address,
     pub(crate) region: String,
-    pub(crate) registration_nonce: u64,
     pub(crate) multiaddr_count: usize,
-    pub(crate) ed25519_sig: Vec<u8>,
     pub(crate) tx: Option<B256>,
 }
 
-/// Build the ownership signature and submit `registerNode` (ADR 019) against
-/// an already-built `provider` and `signer`. `dry_run` reads the chain for the
-/// nonce the signature depends on but does not submit. Shared by `run` and
+/// Submit `registerNode` (ADR 019) against an already-built `provider` and
+/// `signer`. `dry_run` builds the outcome but does not submit. Shared by `run` and
 /// `decdn setup` so the keystore is decrypted once across declare, fund and
 /// register.
 /// Callers check `multiaddrs` with [`ensure_multiaddrs_fit`] before any
@@ -266,31 +263,10 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
     let operator = signer.address();
     let registry = OperatorRegistry::new(registry_addr, provider);
 
-    // The nonce feeds the ownership digest, so it is read even on a dry run.
-    let registration_nonce: u64 = registry
-        .registrationNonce(node_id)
-        .call()
-        .await
-        .with_context(|| {
-            format!("failed to read registrationNonce from OperatorRegistry at {registry_addr}")
-        })?;
-
     // ADR 019 § Terms Acceptance — `terms_hash` is the accepted (and staleness-
     // checked) `currentTermsHash` the caller obtained via `terms::ensure_accepted`.
     // The operator's transaction carries it, and the on-chain contract enforces
     // `termsHash == currentTermsHash`.
-
-    // ed25519 ownership signature (iroh node key) over the contract's
-    // ownership digest.
-    let digest = node_register::ownership_message_digest(
-        registry_addr,
-        node_id,
-        operator,
-        chain_id,
-        registration_nonce,
-    );
-    let ed25519_sig = node_secret.sign(digest.as_slice()).to_bytes().to_vec();
-
     let packed_multiaddrs = node_register::pack_multiaddrs(multiaddrs)?;
 
     let mut outcome = RegisterOutcome {
@@ -299,9 +275,7 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
         chain_id,
         operator_registry: registry_addr,
         region: region.to_string(),
-        registration_nonce,
         multiaddr_count: multiaddrs.len(),
-        ed25519_sig: ed25519_sig.clone(),
         tx: None,
     };
 
@@ -324,12 +298,11 @@ pub(crate) async fn submit_registration<P: Provider + Clone>(
             Bytes::from(packed_multiaddrs),
             region.to_string(),
             terms_hash,
-            Bytes::from(ed25519_sig),
         ),
         "registerNode",
         Some(
-            "most likely the node is already registered, the nodeId/address is already \
-             bound, the terms hash is stale, or the ownership signature was rejected",
+            "most likely the node is already registered, the address already claims a \
+             different nodeId, or the terms hash is stale",
         ),
         tx_slot,
     )
@@ -355,9 +328,7 @@ pub(crate) fn write_outcome(
             "chain_id": o.chain_id,
             "operator_registry": format!("{:#x}", o.operator_registry),
             "region": o.region,
-            "registration_nonce": o.registration_nonce,
             "multiaddrs": o.multiaddr_count,
-            "ed25519_sig": format!("0x{}", alloy::hex::encode(&o.ed25519_sig)),
         });
         return writeln!(w, "{value}");
     }
@@ -366,9 +337,7 @@ pub(crate) fn write_outcome(
     writeln!(w, "chain_id={}", o.chain_id)?;
     writeln!(w, "operator_registry={:#x}", o.operator_registry)?;
     writeln!(w, "region={}", o.region)?;
-    writeln!(w, "registration_nonce={}", o.registration_nonce)?;
     writeln!(w, "multiaddrs={}", o.multiaddr_count)?;
-    writeln!(w, "ed25519_sig=0x{}", alloy::hex::encode(&o.ed25519_sig))?;
     match o.tx {
         Some(h) => writeln!(w, "submitted=true tx={h:#x}"),
         None => writeln!(w, "submitted=false dry_run=true"),

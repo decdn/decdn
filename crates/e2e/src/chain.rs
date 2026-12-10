@@ -692,21 +692,16 @@ impl ChainFixture {
     /// Submit `registerNode` for `operator` with fully valid signatures, and
     /// surface a revert instead of hiding it.
     ///
-    /// The signing half of [`Self::enrol_operator`], split out so a journey
-    /// can drive `registerNode` on its own terms: as an arbitrary signer, with
-    /// or without a deposit, or against a node id someone else already owns
-    /// (#1030). `enrol_operator` is built on it, so the two can never disagree
-    /// about how a registration is signed.
+    /// The registration half of [`Self::enrol_operator`], split out so a
+    /// journey can drive `registerNode` on its own terms: as an arbitrary
+    /// signer, with or without a deposit, or claiming a node id another
+    /// address already claims (#1030). `enrol_operator` is built on it, so the
+    /// two can never disagree about how a registration is sent.
     ///
     /// Funds nothing: the caller sets up the on-chain preconditions it wants
     /// to test. Registration needs no deposit; a deposit that covers one epoch
-    /// also joins the operator from the next epoch.
-    ///
-    /// **The signature is always real.** The ed25519 ownership proof is made
-    /// with `node_secret` over the production digest at a freshly-read nonce,
-    /// and `operator` sends the transaction. A negative built on this therefore
-    /// proves the guard it names fired — not that a malformed signature was
-    /// rejected first.
+    /// also joins the operator from the next epoch. `operator` sends the
+    /// transaction and claims `node_secret`'s node id.
     ///
     /// The error is the `anyhow`-wrapped `alloy::contract::Error`, so
     /// [`crate::assert::expect_revert_anyhow`] can downcast it and match the
@@ -718,18 +713,9 @@ impl ChainFixture {
         region: &str,
         multiaddr: &str,
     ) -> anyhow::Result<()> {
-        let op_addr = operator.address();
         let node_id = B256::from_slice(node_secret.public().as_bytes());
         let op_provider = self.provider_for(operator);
         let registry = OperatorRegistry::new(self.addrs.operator_registry, &op_provider);
-
-        // The nonce feeds the ownership digest (fresh nodeId → 0, but read it
-        // so a re-onboard converges rather than signing a stale nonce).
-        let registration_nonce = registry
-            .registrationNonce(node_id)
-            .call()
-            .await
-            .context("read registrationNonce")?;
 
         // ADR 019 § Terms Acceptance — registration names the on-chain
         // `currentTermsHash`; read it back so this matches whatever genesis
@@ -740,14 +726,6 @@ impl ChainFixture {
             .await
             .context("read currentTermsHash")?;
 
-        let digest = node_register::ownership_message_digest(
-            self.addrs.operator_registry,
-            node_id,
-            op_addr,
-            self.chain_id,
-            registration_nonce,
-        );
-        let ed_sig = node_secret.sign(digest.as_slice()).to_bytes().to_vec();
         let packed_multiaddrs =
             node_register::pack_multiaddrs(&[multiaddr.to_string()]).context("pack multiaddrs")?;
 
@@ -757,7 +735,6 @@ impl ChainFixture {
                 Bytes::from(packed_multiaddrs),
                 region.to_string(),
                 terms_hash,
-                Bytes::from(ed_sig),
             )
             .send()
             .await
@@ -797,29 +774,17 @@ impl ChainFixture {
             .context("mint node-buyer USDC")
     }
 
-    /// The node id `operator` is bound to, or `B256::ZERO` when unbound.
+    /// The node id `operator` claims, or `B256::ZERO` when it claims none.
     ///
     /// Reads `addressToNodeId` rather than `nodeIdOf`, deliberately: the raw
-    /// binding is what a rotation swaps. `nodeIdOf` returns the same id but
-    /// pairs it with a liveness flag that has nothing to do with the binding.
+    /// claim is what a rotation swaps. `nodeIdOf` returns the same id but
+    /// pairs it with a liveness flag that has nothing to do with the claim.
     pub async fn node_id_of(&self, operator: Address) -> anyhow::Result<B256> {
         OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
             .addressToNodeId(operator)
             .call()
             .await
             .context("read addressToNodeId")
-    }
-
-    /// The operator a node id is bound to, or `Address::ZERO` when the id is
-    /// unbound. The inverse of [`Self::node_id_of`]: after a rotation the
-    /// retired id reads back as `Address::ZERO`, which is what proves
-    /// `bindNodeId` cleared the old mapping rather than merely adding a new one.
-    pub async fn operator_of_node_id(&self, node_id: B256) -> anyhow::Result<Address> {
-        OperatorRegistry::new(self.addrs.operator_registry, &self.admin)
-            .nodeIdToAddress(node_id)
-            .call()
-            .await
-            .context("read nodeIdToAddress")
     }
 
     /// First epoch of `operator`'s current run, or 0 while none runs: the

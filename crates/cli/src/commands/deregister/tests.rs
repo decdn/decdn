@@ -53,7 +53,7 @@ fn disclosure_names_the_deposit_and_the_withdrawal() {
     assert!(s.contains("5000 base units"), "{s}");
     assert!(s.contains("stays in the registry"), "{s}");
     assert!(s.contains("decdn node deposit withdraw"), "{s}");
-    assert!(s.contains("registration nonce"), "{s}");
+    assert!(s.contains("decdn node register"), "{s}");
 }
 
 #[test]

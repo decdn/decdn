@@ -34,7 +34,7 @@ pre-commit install --hook-type pre-commit --hook-type pre-push
 cargo build
 ```
 
-`--recurse-submodules` matters: `contracts/lib/` is three git submodules (forge-std, openzeppelin-contracts, crypto-lib), and every `forge` command fails without them. An existing clone catches up with `git submodule update --init --recursive`.
+`--recurse-submodules` matters: `contracts/lib/` is two git submodules (forge-std, openzeppelin-contracts), and every `forge` command fails without them. An existing clone catches up with `git submodule update --init --recursive`.
 
 Both hook types matter too: `.pre-commit-config.yaml` sets no `default_install_hook_types`, so a bare `pre-commit install` wires the commit stage only and the `forge build` / `forge test` push gates never fire.
 

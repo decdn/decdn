@@ -16,7 +16,6 @@ import { DecdnGovernor } from "../src/DecdnGovernor.sol";
 import { CctpSweepReceiver } from "../src/CctpSweepReceiver.sol";
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 
 /// @dev The one `FeeRouter` read the manifest writer makes: the wired fee
 ///      recipient, recorded under `externalDeps.feeRecipient`.
@@ -34,11 +33,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     using stdJson for string;
 
     address internal constant TEST_USDC = address(0xa55D);
-    // Manifest sentinel for the script-deployed verifier. `run()` deploys the
-    // production `Ed25519Verifier` itself (#669), so `_readConfig` leaves
-    // `cfg.ed25519Verifier` zero and the manifest writer is fed the deployed
-    // address directly.
-    address internal constant TEST_ED25519 = address(0xeD25);
     address internal constant TEST_MULTISIG = address(0xC0DE);
     address internal constant TEST_FOUNDATION = address(0xF0F0);
     address internal constant TEST_INITIAL_HOLDER = address(0xbEEF);
@@ -100,9 +94,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     function test_readConfig_appliesDefaultsForOptionalVars() public view {
         DeployConfig memory cfg = this.externalReadConfig();
         assertEq(address(cfg.usdc), TEST_USDC, "usdc");
-        // `_readConfig` does not resolve the verifier — `run()` deploys it
-        // in-broadcast (#669), so the config field is left zero here.
-        assertEq(address(cfg.ed25519Verifier), address(0), "ed25519 resolved at deploy time");
         assertEq(cfg.emergencyMultisig, TEST_MULTISIG, "multisig");
         assertEq(cfg.initialTokenHolder, TEST_INITIAL_HOLDER, "holder");
         assertEq(cfg.initialVetter, TEST_VETTER, "initialVetter");
@@ -174,9 +165,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     function test_writeManifest_writesAllAddresses() public {
         _cleanupManifest(CHAIN_ID_WRITE);
         DeployConfig memory cfg = this.externalReadConfig();
-        // `run()` populates this from the in-broadcast deploy; mimic it so the
-        // manifest writer has a non-zero verifier address to record.
-        cfg.ed25519Verifier = IEd25519Verifier(TEST_ED25519);
         Deployment memory d = _stubDeployment();
         vm.chainId(CHAIN_ID_WRITE);
 
@@ -194,8 +182,6 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
         assertFalse(vm.keyExistsJson(json, ".contracts.PaymentPool"), "no pool on the governance chain");
         assertEq(json.readAddress(".contracts.OriginAssignment"), address(0x0B), "OriginAssignment");
         assertEq(json.readAddress(".contracts.ManualVettingPolicy"), address(0x0C), "ManualVettingPolicy");
-        // The verifier is script-deployed (#669), so it lives under `contracts`.
-        assertEq(json.readAddress(".contracts.Ed25519Verifier"), TEST_ED25519, "ed25519");
 
         assertEq(json.readAddress(".externalDeps.usdc"), TEST_USDC, "usdc");
         assertEq(json.readAddress(".externalDeps.emergencyMultisig"), TEST_MULTISIG, "multisig");

@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import { Pausable } from "@openzeppelin/contracts/utils/Pausable.sol";
 
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 
 import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
@@ -80,7 +79,6 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertFalse(registry.isRegistered(from));
         assertTrue(registry.isRegistered(to));
         assertEq(registry.migratedTo(from), to);
-        assertEq(registry.nodeIdToAddress(nodeId), to);
         assertEq(registry.addressToNodeId(to), nodeId);
         assertEq(registry.addressToNodeId(from), bytes32(0));
         assertEq(registry.nodeIdBoundEpoch(to), e0, "the bind epoch carries over");
@@ -175,7 +173,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
         vm.prank(from);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
-        registry.registerNode(keccak256("fresh"), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(keccak256("fresh"), hex"", "", TERMS_HASH);
 
         vm.prank(admin);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
@@ -183,12 +181,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
 
         vm.prank(from);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
-        registry.bindNodeId(keccak256("fresh"), hex"01");
-
-        bytes32 movedNodeId = registry.addressToNodeId(to);
-        vm.prank(from);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
-        registry.reclaimNodeId(movedNodeId, hex"01");
+        registry.bindNodeId(keccak256("fresh"));
 
         vm.prank(from);
         vm.expectRevert(OperatorRegistry.NodeNotActive.selector);
@@ -229,7 +222,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         // An address holding a NodeId without a registration.
         address binder = makeAddr("binder");
         vm.prank(binder);
-        registry.bindNodeId(keccak256("binder-node"), hex"01");
+        registry.bindNodeId(keccak256("binder-node"));
         vm.prank(from);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MigrationTargetUsed.selector, binder));
         registry.migrate(binder, hex"");
@@ -277,75 +270,6 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         assertFalse(registry.isParticipating(from, cur));
         assertFalse(registry.isParticipating(to, cur));
         assertEq(registry.declaredMbpsAtEpoch(third, cur + 1), 250, "the run carries its capacity forward");
-    }
-
-    /// The ownership message `sender` signs for `nodeId` at its current nonce.
-    function _ownershipMessage(bytes32 nodeId, address sender) internal view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked(
-                registry.NODE_ID_OWNERSHIP_TAG(),
-                address(registry),
-                nodeId,
-                sender,
-                block.chainid,
-                registry.registrationNonce(nodeId)
-            )
-        );
-    }
-
-    /// The move uses up the NodeId's registration nonce, so the ownership
-    /// signature the old address registered with opens nothing afterwards.
-    function test_migrate_bumpsRegistrationNonce() public {
-        bytes32 nodeId = _nodeId(from);
-        uint64 nonce = registry.registrationNonce(nodeId);
-        _migrate();
-        assertEq(registry.registrationNonce(nodeId), nonce + 1);
-    }
-
-    /// The old address replays the signature it registered with. The verifier
-    /// accepts that one message only. The registry refuses the old address
-    /// before it checks the signature.
-    function test_migrate_oldAddressCannotReclaimWithItsRegistrationSignature() public {
-        bytes32 nodeId = _nodeId(from);
-        bytes memory registrationSig = hex"01";
-        bytes32 registeredMessage = _ownershipMessage(nodeId, from);
-        _migrate();
-
-        verifier.setAccept(false);
-        vm.mockCall(
-            address(verifier),
-            abi.encodeCall(IEd25519Verifier.verify, (nodeId, registeredMessage, registrationSig)),
-            abi.encode(true)
-        );
-        vm.prank(from);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressMigrated.selector, from));
-        registry.reclaimNodeId(nodeId, registrationSig);
-
-        assertTrue(registry.isRegistered(to));
-        assertEq(registry.nodeIdToAddress(nodeId), to);
-    }
-
-    /// The move kills every ownership signature at the old nonce, including one
-    /// made for an address other than the old holder.
-    function test_migrate_killsOutstandingOwnershipSignatureForAnotherAddress() public {
-        bytes32 nodeId = _nodeId(from);
-        address holder = makeAddr("holder");
-        bytes memory staleSig = hex"02";
-        bytes32 staleMessage = _ownershipMessage(nodeId, holder);
-        _migrate();
-
-        verifier.setAccept(false);
-        vm.mockCall(
-            address(verifier),
-            abi.encodeCall(IEd25519Verifier.verify, (nodeId, staleMessage, staleSig)),
-            abi.encode(true)
-        );
-        vm.prank(holder);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.reclaimNodeId(nodeId, staleSig);
-
-        assertEq(registry.nodeIdToAddress(nodeId), to);
-        assertTrue(registry.isRegistered(to));
     }
 
     /// A deposit someone funded to the target joins the moved deposit, so
@@ -424,7 +348,7 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         registry.migrate(address(wallet), hex"");
         assertTrue(registry.isRegistered(address(wallet)));
         assertEq(_deposit(address(wallet)), 1000e18);
-        assertEq(registry.nodeIdToAddress(_nodeId(from)), address(wallet));
+        assertEq(registry.addressToNodeId(address(wallet)), _nodeId(from));
     }
 
     function test_migrate_pausedReverts() public {
@@ -442,9 +366,9 @@ contract OperatorRegistryMigrateTest is OperatorRegistryFixture {
         _warpEpochs(1);
         bytes32 rotated = keccak256("rotated");
         vm.prank(to);
-        registry.bindNodeId(rotated, hex"01");
+        registry.bindNodeId(rotated);
         assertEq(registry.nodeIdBoundEpoch(to), _ep());
-        assertEq(registry.nodeIdToAddress(_nodeId(from)), address(0));
+        assertEq(registry.addressToNodeId(to), rotated);
         assertEq(registry.getNodeByAddress(to).nodeId, rotated);
     }
 

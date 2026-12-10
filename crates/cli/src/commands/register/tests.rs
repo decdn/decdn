@@ -136,21 +136,19 @@ fn sample_outcome(tx: Option<B256>) -> RegisterOutcome {
         chain_id: 31337,
         operator_registry: Address::repeat_byte(0x01),
         region: "DE".to_string(),
-        registration_nonce: 0,
         multiaddr_count: 1,
-        ed25519_sig: vec![0x22; 64],
         tx,
     }
 }
 
 #[test]
-fn dry_run_output_has_signatures() {
+fn dry_run_output_names_the_claim() {
     let o = sample_outcome(None);
     let mut buf = Vec::new();
     write_outcome(&mut buf, &o, false).unwrap();
     let s = String::from_utf8(buf).unwrap();
     assert!(s.contains("submitted=false dry_run=true"), "{s}");
-    assert!(s.contains("ed25519_sig=0x2222"), "{s}");
+    assert!(s.contains("node_id=0xabab"), "{s}");
     assert!(s.contains("region=DE"), "{s}");
 }
 

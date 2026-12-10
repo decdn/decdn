@@ -210,14 +210,12 @@ fn dry_run_acquire_creates_no_data_dir() {
     assert!(matches!(key, NewKey::Preview(_)));
 }
 
-/// Same guarantee restated at the type level: a preview can sign (the
-/// receipt needs a real ownership proof) but must refuse to commit,
-/// because nothing should ever call `commit` on one.
+/// Same guarantee restated at the type level: a preview names a real key
+/// but must refuse to commit, because nothing should ever call `commit` on
+/// one.
 #[test]
 fn preview_key_refuses_to_commit() {
     let mut key = NewKey::Preview(Box::new(identity::fresh_secret_key()));
-    // Signing must still work — a dry run's printed signatures are real.
-    let _ = key.sign(b"digest");
     key.commit().expect_err("a preview must never be committed");
 }
 
@@ -242,8 +240,6 @@ fn plan(generated: bool, active: bool) -> Plan {
         active,
         new_node_id: B256::repeat_byte(0x22),
         generated,
-        registration_nonce: 0,
-        ed25519_sig: vec![0xBB; 64],
     }
 }
 
@@ -390,7 +386,7 @@ fn a_failed_real_run_flags_its_key_as_not_persisted() {
 }
 
 #[test]
-fn json_carries_both_ids_and_both_signatures() {
+fn json_carries_both_ids() {
     let tx = B256::repeat_byte(0xAB);
     let s = rendered(&plan(true, true), true, Some(&tx), false);
     let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
@@ -409,12 +405,6 @@ fn json_carries_both_ids_and_both_signatures() {
     assert_eq!(
         v.get("new_node_id").and_then(serde_json::Value::as_str),
         Some(format!("{:#x}", B256::repeat_byte(0x22)).as_str())
-    );
-    assert!(
-        v.get("ed25519_sig")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| s.starts_with("0xbbbb")),
-        "{s}"
     );
     assert_eq!(
         v.get("bind_tx").and_then(serde_json::Value::as_str),

@@ -127,9 +127,9 @@ pub enum NodeCommand {
     /// bytes served (`decdn_bytes_served_total`).
     Top(TopArgs),
     /// Register this node on-chain via `OperatorRegistry.registerNode` (ADR 019
-    /// § Step 2.3). Loads the local iroh node key and Ethereum keystore,
-    /// builds the ed25519 ownership signature locally, and submits the
-    /// registration transaction. This
+    /// § Step 2.3). Loads the local iroh node key and Ethereum keystore and
+    /// submits the registration transaction, which claims the node key's
+    /// node id for the operator address. This
     /// is the only `node` subcommand that talks to the chain rather than a
     /// running node's admin RPC.
     ///
@@ -922,14 +922,11 @@ pub struct PokeArgs {
 /// § Node Registry, #1359).
 ///
 /// Flagless beyond the confirmation gate: `deregisterNode()` takes no
-/// arguments and needs no signature, unlike [`RegisterArgs`], which builds
-/// the ed25519 ownership signature, so the operator signer is the whole
-/// input. Deregistration is a single transaction that either applies or
-/// reverts `NodeNotActive`.
+/// arguments, so the operator signer is the whole input. Deregistration is a
+/// single transaction that either applies or reverts `NodeNotActive`.
 ///
-/// It carries a `--yes` gate because it ends the operator's run and bumps
-/// `registrationNonce[nodeId]`, which invalidates any registration signature
-/// already produced. The deposit stays in the registry, withdrawable.
+/// It carries a `--yes` gate because it ends the operator's run. The deposit
+/// stays in the registry, withdrawable.
 #[derive(Args, Debug)]
 pub struct DeregisterArgs {
     /// Skip the interactive confirmation. Required from a non-interactive

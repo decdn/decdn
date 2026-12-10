@@ -20,8 +20,6 @@ import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
 import { LoopbackCctp } from "../testnet/LoopbackCctp.sol";
 
-import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
-
 contract LifecycleUSDC is ERC20 {
     constructor() ERC20("USDC", "USDC") {
         _mint(msg.sender, 1_000_000_000e6);
@@ -88,7 +86,6 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
     LifecycleUSDC internal usdc;
     IERC20 internal token;
-    MockEd25519Verifier internal ed25519;
     OperatorRegistry internal operatorRegistry;
     FeeRouter internal router;
     ContentBlacklist internal blacklist;
@@ -121,12 +118,10 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
 
     function setUp() public {
         usdc = new LifecycleUSDC();
-        ed25519 = new MockEd25519Verifier();
         LoopbackCctp cctp = new LoopbackCctp(0);
 
         DeployConfig memory cfg = DeployConfig({
             usdc: usdc,
-            ed25519Verifier: ed25519,
             deployer: address(this),
             emergencyMultisig: multisig,
             foundation: foundation,
@@ -170,7 +165,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
             operatorRegistry.fund(ops[i], OPERATOR_DEPOSIT);
             bytes32 nodeId = bytes32(uint256(uint160(ops[i])));
             vm.prank(ops[i]);
-            operatorRegistry.registerNode(nodeId, hex"", "DE", TERMS_HASH, hex"01");
+            operatorRegistry.registerNode(nodeId, hex"", "DE", TERMS_HASH);
             assertEq(operatorRegistry.participatingSince(ops[i]), 1, "operator does not join next epoch");
         }
 
@@ -305,7 +300,7 @@ contract GovernanceLifecycleTest is Test, BaseProtocolDeploy {
         token.approve(address(operatorRegistry), type(uint256).max);
         operatorRegistry.fund(newcomer, OPERATOR_DEPOSIT);
         vm.prank(newcomer);
-        operatorRegistry.registerNode(bytes32(uint256(uint160(newcomer))), hex"", "DE", TERMS_HASH, hex"01");
+        operatorRegistry.registerNode(bytes32(uint256(uint160(newcomer))), hex"", "DE", TERMS_HASH);
 
         assertEq(gov.getVotes(voter1, snap), weightBefore, "weight is fixed at the snapshot");
         assertEq(gov.quorum(snap), quorumBefore, "quorum is fixed at the snapshot");

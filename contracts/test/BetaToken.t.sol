@@ -6,8 +6,6 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import { BetaToken } from "../src/BetaToken.sol";
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
-import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 contract BetaTokenTest is Test {
     BetaToken internal beta;
@@ -238,19 +236,16 @@ contract BetaTokenTest is Test {
         uint64 epochLength = 7 days;
         vm.warp(uint256(epochLength) * 100 + 1);
 
-        MockEd25519Verifier verifier = new MockEd25519Verifier();
         bytes32 terms = keccak256("terms");
         // k = 1e-9: with a 1B supply one Mbps burns 1 TOKEN per epoch.
-        OperatorRegistry reg = new OperatorRegistry(
-            IERC20(address(beta)), IEd25519Verifier(address(verifier)), address(this), 1e9, terms
-        );
+        OperatorRegistry reg = new OperatorRegistry(IERC20(address(beta)), address(this), 1e9, terms);
 
         vm.prank(distributor);
         beta.setRegistry(address(reg));
         _send(distributor, opA, 1000e18);
 
         vm.startPrank(opA);
-        reg.registerNode(keccak256("node-a"), hex"01", "eu", terms, hex"00");
+        reg.registerNode(keccak256("node-a"), hex"01", "eu", terms);
         assertTrue(reg.isRegistered(opA), "registered with no deposit");
         beta.approve(address(reg), type(uint256).max);
         reg.fund(opA, 1000e18);
@@ -275,11 +270,8 @@ contract BetaTokenTest is Test {
     /// to an outsider reverts in the token and leaves the deposit in place.
     function test_e2e_withdrawToUnlistedReverts() public {
         vm.warp(7 days * 100 + 1);
-        MockEd25519Verifier verifier = new MockEd25519Verifier();
         bytes32 terms = keccak256("terms");
-        OperatorRegistry reg = new OperatorRegistry(
-            IERC20(address(beta)), IEd25519Verifier(address(verifier)), address(this), 1e9, terms
-        );
+        OperatorRegistry reg = new OperatorRegistry(IERC20(address(beta)), address(this), 1e9, terms);
         vm.prank(distributor);
         beta.setRegistry(address(reg));
         _send(distributor, opA, 50e18);
