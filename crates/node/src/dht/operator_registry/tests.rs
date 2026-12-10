@@ -267,8 +267,9 @@ fn snapshot_of(ids: &[u8]) -> RegistrySnapshot {
         snap.operator_to_node.insert(addr(id), nid(id));
         snap.regions.insert(nid(id), "DE".to_owned());
         snap.participation.insert(
-            nid(id),
+            addr(id),
             Participation {
+                active: true,
                 since: u64::from(id),
                 bound_epoch: u64::from(id) + 100,
             },
@@ -418,25 +419,30 @@ async fn an_unknown_node_pulls_a_rate_limited_refresh() {
 
 const W: u64 = EPOCH_LENGTH_SECS;
 
-/// The page's parallel `since[]` and `boundEpoch[]` land in the participation
-/// map for every registered node, participating or not.
-#[tokio::test]
-async fn a_page_fills_the_participation_map() {
-    let asserter = Asserter::new();
-    let info = |byte: u8| OperatorRegistry::NodeInfo {
-        nodeId: B256::repeat_byte(byte),
-        ethAddress: Address::repeat_byte(byte),
+/// One registry row: `operator` claims `node`, with an optional region hint
+/// and packed multiaddrs.
+fn row(node: u8, operator: u8, region: &str, multiaddrs: Bytes) -> OperatorRegistry::NodeInfo {
+    OperatorRegistry::NodeInfo {
+        nodeId: B256::repeat_byte(node),
+        ethAddress: Address::repeat_byte(operator),
         active: true,
-        multiaddrs: Bytes::new(),
-        regionHint: String::new(),
-    };
-    let page = vec![info(1), info(2)];
-    let active = vec![true, false];
-    let since: Vec<u64> = vec![5, 0];
-    let bound: Vec<u64> = vec![3, 4];
+        multiaddrs,
+        regionHint: region.to_owned(),
+    }
+}
+
+/// Read one page of `rows` (with its parallel `active[]`, `since[]` and
+/// `boundEpoch[]`) through [`bootstrap_registry`] over a mocked provider.
+async fn snapshot_from_page(
+    rows: Vec<OperatorRegistry::NodeInfo>,
+    active: Vec<bool>,
+    since: Vec<u64>,
+    bound: Vec<u64>,
+) -> RegistrySnapshot {
+    let asserter = Asserter::new();
     asserter.push_success(&Bytes::from(
         OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&(
-            page, active, since, bound,
+            rows, active, since, bound,
         )),
     ));
     let empty: (
@@ -449,30 +455,112 @@ async fn a_page_fills_the_participation_map() {
         OperatorRegistry::getRegisteredNodesCall::abi_encode_returns_tuple(&empty),
     ));
     let provider = ProviderBuilder::new().connect_mocked_client(asserter);
-
-    let snap = bootstrap_registry(
+    bootstrap_registry(
         &OperatorRegistry::new(Address::repeat_byte(0x11), provider),
         BlockId::latest(),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// The page's parallel `active[]`, `since[]` and `boundEpoch[]` land in the
+/// participation map for every registered operator, participating or not.
+#[tokio::test]
+async fn a_page_fills_the_participation_map() {
+    let snap = snapshot_from_page(
+        vec![row(1, 1, "", Bytes::new()), row(2, 2, "", Bytes::new())],
+        vec![true, false],
+        vec![5, 0],
+        vec![3, 4],
+    )
+    .await;
 
     assert_eq!(snap.active, HashSet::from([nid(1)]));
     assert_eq!(
-        snap.participation.get(&nid(1)),
+        snap.participation.get(&addr(1)),
         Some(&Participation {
+            active: true,
             since: 5,
             bound_epoch: 3
         })
     );
     assert_eq!(
-        snap.participation.get(&nid(2)),
+        snap.participation.get(&addr(2)),
         Some(&Participation {
+            active: false,
             since: 0,
             bound_epoch: 4
         })
     );
     assert_eq!(snap.operator_to_node.len(), 2);
+}
+
+/// Two addresses claim one `NodeId` and only the second participates: the
+/// `NodeId` is active, each address keeps its own participation and reverse
+/// entry, and neither row hides the other.
+#[tokio::test]
+async fn a_node_id_two_addresses_claim_is_active_when_either_participates() {
+    let snap = snapshot_from_page(
+        vec![row(7, 1, "", Bytes::new()), row(7, 2, "", Bytes::new())],
+        vec![false, true],
+        vec![0, 4],
+        vec![2, 3],
+    )
+    .await;
+
+    assert_eq!(snap.active, HashSet::from([nid(7)]));
+    assert_eq!(
+        snap.participation.get(&addr(1)).map(|p| p.active),
+        Some(false)
+    );
+    assert_eq!(
+        snap.participation.get(&addr(2)).map(|p| p.active),
+        Some(true)
+    );
+    assert_eq!(snap.operator_to_node.get(&addr(1)), Some(&nid(7)));
+    assert_eq!(snap.operator_to_node.get(&addr(2)), Some(&nid(7)));
+
+    // The order of the rows does not matter.
+    let swapped = snapshot_from_page(
+        vec![row(7, 2, "", Bytes::new()), row(7, 1, "", Bytes::new())],
+        vec![true, false],
+        vec![4, 0],
+        vec![3, 2],
+    )
+    .await;
+    assert_eq!(swapped.active, HashSet::from([nid(7)]));
+}
+
+/// A shared `NodeId` dials on the union of its claimants' addresses, and
+/// keeps a region only while its claimants agree on it.
+#[tokio::test]
+async fn a_shared_node_id_unions_dial_addrs_and_drops_a_split_region() {
+    let a: std::net::SocketAddr = "192.0.2.1:4433".parse().unwrap();
+    let b: std::net::SocketAddr = "192.0.2.2:4433".parse().unwrap();
+    let packed = |socks: &[std::net::SocketAddr]| {
+        let addrs: Vec<String> = socks
+            .iter()
+            .map(|s| format!("/ip4/{}/udp/{}/quic-v1", s.ip(), s.port()))
+            .collect();
+        Bytes::from(decdn_incentive::node_register::pack_multiaddrs(&addrs).unwrap())
+    };
+    let snap = snapshot_from_page(
+        vec![
+            row(7, 1, "DE", packed(&[a])),
+            row(7, 2, "DE", packed(&[a, b])),
+            row(8, 3, "DE", Bytes::new()),
+            row(8, 4, "US", Bytes::new()),
+            row(8, 5, "DE", Bytes::new()),
+        ],
+        vec![true; 5],
+        vec![1; 5],
+        vec![1; 5],
+    )
+    .await;
+
+    assert_eq!(snap.dial_addrs.get(&nid(7)), Some(&vec![a, b]));
+    assert_eq!(snap.regions.get(&nid(7)).map(String::as_str), Some("DE"));
+    assert_eq!(snap.regions.get(&nid(8)), None, "claimants disagree");
 }
 
 /// The handles expose the participation map, and a re-read replaces it.
@@ -485,8 +573,9 @@ async fn the_participation_map_follows_each_read() {
         snapshot_of(&[1, 2]),
     );
     assert_eq!(
-        handles.participation.read().unwrap().get(&nid(2)),
+        handles.participation.read().unwrap().get(&addr(2)),
         Some(&Participation {
+            active: true,
             since: 2,
             bound_epoch: 102
         })
@@ -494,7 +583,7 @@ async fn the_participation_map_follows_each_read() {
     sync.refresh().await;
     let map = handles.participation.read().unwrap();
     assert_eq!(map.len(), 1);
-    assert_eq!(map.get(&nid(3)).map(|p| p.since), Some(3));
+    assert_eq!(map.get(&addr(3)).map(|p| p.since), Some(3));
 }
 
 #[test]
@@ -660,6 +749,47 @@ fn gauge(metrics: &Metrics, name: &str) -> Option<String> {
         .find_map(|l| l.strip_prefix(&format!("{name} ")).map(str::to_owned))
 }
 
+/// The own operator's participation is its own address's run, not that of
+/// another address claiming the same `NodeId`.
+#[tokio::test]
+async fn the_own_operator_check_reads_its_own_run_on_a_shared_node_id() {
+    let metrics = Arc::new(Metrics::new());
+    let reads = StubReads::new(Err("unused"));
+    reads.set_deposit(0, 10, 30);
+    let mut shared = snapshot_of(&[1]);
+    // addr(2) claims nid(1) and participates; addr(1), the own operator, does not.
+    shared.operator_to_node.insert(addr(2), nid(1));
+    shared.participation.insert(
+        addr(1),
+        Participation {
+            active: false,
+            since: 0,
+            bound_epoch: 1,
+        },
+    );
+    shared.participation.insert(
+        addr(2),
+        Participation {
+            active: true,
+            since: 1,
+            bound_epoch: 1,
+        },
+    );
+    let (_handles, sync, _trigger) = assemble(
+        reads,
+        false,
+        Some(own(addr(1), Arc::new(crate::dht::SeatedOriginSet::new()))),
+        Arc::clone(&metrics),
+        7,
+        shared,
+    );
+    sync.check_own_operator(7).await;
+    assert_eq!(
+        gauge(&metrics, "decdn_operator_participating").as_deref(),
+        Some("0")
+    );
+}
+
 /// Each read publishes the own operator's epochs and participation.
 #[tokio::test]
 async fn the_own_operator_check_publishes_its_gauges() {
@@ -687,6 +817,9 @@ async fn the_own_operator_check_publishes_its_gauges() {
     // The operator stays registered but leaves the participating set.
     let mut lapsed = snapshot_of(&[1]);
     lapsed.active.clear();
+    if let Some(run) = lapsed.participation.get_mut(&addr(1)) {
+        run.active = false;
+    }
     assert!(sync.install(8, None, lapsed));
     sync.reads.set_deposit(100, 10, 30);
     sync.check_own_operator(8).await;
@@ -714,7 +847,9 @@ async fn an_origin_with_no_run_reads_an_unbounded_deposit() {
     )]));
     let mut no_run = snapshot_of(&[1]);
     no_run.active.clear();
-    no_run.participation.clear();
+    no_run
+        .participation
+        .insert(addr(1), Participation::default());
     let (_handles, sync, _trigger) = assemble(
         reads,
         false,

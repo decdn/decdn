@@ -5,7 +5,7 @@
 //! the operator reverse map (`operator address → NodeId`), and the
 //! [`DialAddrDirectory`] (`NodeId → registry multiaddrs`, as iroh direct-dial
 //! addresses) all derive from one paginated `getRegisteredNodes` read at a
-//! pinned block, beside the per-node participation history
+//! pinned block, beside the per-operator participation history
 //! ([`Participation`]). The node re-reads that snapshot every
 //! `REGISTRY_REFRESH_INTERVAL`, and early when the participating set or the
 //! attestation check meets a node or operator it does not hold, at most once
@@ -42,6 +42,18 @@
 //! history and the dial-address directory are unfiltered: a lapsed operator
 //! or an origin does not participate but is still registered and payable,
 //! and participation is applied at read time via the shared `ParticipatingSet`.
+//!
+//! # Shared claims
+//!
+//! A `NodeId` is its operator address's claim, and several addresses may
+//! claim one `NodeId` (ADR 003 § Node Registry). Every projection keyed by
+//! `NodeId` therefore folds the rows of all its claimants. A `NodeId` is
+//! active when any claimant participates. Its dial addresses are the union of
+//! its claimants' addresses: iroh authenticates the key on every dial, so an
+//! address a claimant publishes for a node it does not run only loses the path
+//! race. Its region is the one region its claimants publish, and no region
+//! when two claimants publish different ones. Projections keyed by operator
+//! address (the reverse map, participation) hold one row per address.
 //!
 //! # Fatality
 //!
@@ -140,9 +152,10 @@ pub struct RegistryHandles {
     /// `NodeId → registry-published direct dial addresses`, always built. The
     /// runtime adds its [`DialAddrDirectory::lookup`] to the node's endpoint.
     pub dial_addrs: DialAddrDirectory,
-    /// `NodeId → participation history` for every registered node, always
-    /// built. Node-side admission policy reads it; the protocol sets no wait.
-    pub participation: Arc<RwLock<HashMap<NodeId, Participation>>>,
+    /// `operator address → participation history` for every registered
+    /// operator, always built. Node-side admission policy reads it; the
+    /// protocol sets no wait.
+    pub participation: Arc<RwLock<HashMap<Address, Participation>>>,
     /// Asks the refresh loop for an early re-read, rate limited like a
     /// participating-set miss. The attestation check pulls it when a seated signer has no
     /// binding.
@@ -153,17 +166,20 @@ pub struct RegistryHandles {
     pub(crate) refresh: RefreshTask,
 }
 
-/// A registered node's participation history, from the parallel `since[]`
-/// and `boundEpoch[]` arrays of `getRegisteredNodes`.
+/// A registered operator's participation, from the parallel `active[]`,
+/// `since[]` and `boundEpoch[]` arrays of `getRegisteredNodes`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Participation {
+    /// `isActive(operator)`: registered, with a deposit that covers this
+    /// epoch's burn.
+    pub active: bool,
     /// `participatingSince(operator)`: the first epoch of the operator's
     /// current run, or `0` while it has none (never funded, lapsed, left, or
     /// an origin). An epoch after the current one names a run that starts
     /// then.
     pub since: u64,
-    /// `nodeIdBoundEpoch(operator)`: the epoch the operator's current
-    /// `NodeId` was bound to it.
+    /// `nodeIdBoundEpoch(operator)`: the epoch the operator claimed its
+    /// current `NodeId`.
     pub bound_epoch: u64,
 }
 
@@ -298,18 +314,60 @@ pub(crate) trait RegistryChainReads: Send + Sync {
 /// The registry projections one `getRegisteredNodes` read derives.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RegistrySnapshot {
-    /// `isActive`-filtered membership.
+    /// `NodeId`s with at least one `isActive` claimant.
     pub(crate) active: HashSet<NodeId>,
-    /// `NodeId → participation history`, unfiltered.
-    pub(crate) participation: HashMap<NodeId, Participation>,
+    /// `operator address → participation`, unfiltered.
+    pub(crate) participation: HashMap<Address, Participation>,
     /// `NodeId → operator address`, unfiltered.
     pub(crate) bindings: HashMap<NodeId, Address>,
     /// `operator address → NodeId`, the inverse of `bindings`.
     pub(crate) operator_to_node: HashMap<Address, NodeId>,
-    /// `NodeId → canonical regionHint`; an empty or invalid hint has no entry.
+    /// `NodeId → canonical regionHint`; an empty or invalid hint has no
+    /// entry, and neither has a `NodeId` whose claimants publish different
+    /// regions.
     pub(crate) regions: HashMap<NodeId, String>,
-    /// `NodeId → decoded registry multiaddrs`; a node with none has no entry.
+    /// `NodeId → decoded registry multiaddrs`, the union over its claimants;
+    /// a node with none has no entry.
     pub(crate) dial_addrs: HashMap<NodeId, Vec<SocketAddr>>,
+}
+
+impl RegistrySnapshot {
+    /// Fold one `getRegisteredNodes` row into every projection (see the
+    /// module's § Shared claims).
+    fn add_row(
+        &mut self,
+        node: &OperatorRegistry::NodeInfo,
+        participation: Participation,
+        split_regions: &mut HashSet<NodeId>,
+    ) {
+        let node_id = NodeId::from_bytes(node.nodeId.0);
+        self.participation.insert(node.ethAddress, participation);
+        self.bindings.insert(node_id, node.ethAddress);
+        self.operator_to_node.insert(node.ethAddress, node_id);
+        if let Some(region) = canonical_region(&node.regionHint)
+            && !split_regions.contains(&node_id)
+        {
+            match self.regions.get(&node_id) {
+                None => {
+                    self.regions.insert(node_id, region);
+                }
+                Some(held) if *held != region => {
+                    self.regions.remove(&node_id);
+                    split_regions.insert(node_id);
+                }
+                Some(_) => {}
+            }
+        }
+        for sock in decode_dial_addrs(&node.multiaddrs) {
+            let dial = self.dial_addrs.entry(node_id).or_default();
+            if !dial.contains(&sock) {
+                dial.push(sock);
+            }
+        }
+        if participation.active {
+            self.active.insert(node_id);
+        }
+    }
 }
 
 /// Production [`RegistryChainReads`] over the live contract.
@@ -395,7 +453,7 @@ pub(crate) struct RegistrySync<R> {
     pub(crate) bindings: Option<Arc<RwLock<HashMap<NodeId, Address>>>>,
     pub(crate) regions: Arc<RwLock<HashMap<NodeId, String>>>,
     pub(crate) operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
-    pub(crate) participation: Arc<RwLock<HashMap<NodeId, Participation>>>,
+    pub(crate) participation: Arc<RwLock<HashMap<Address, Participation>>>,
     pub(crate) dial_addrs: DialAddrDirectory,
     pub(crate) metrics: Arc<Metrics>,
     /// The node's own operator, checked on each read; `None` checks nothing.
@@ -535,19 +593,17 @@ impl<R: RegistryChainReads> RegistrySync<R> {
         let Some(own) = &self.own else {
             return;
         };
-        let Some(node) = with_read(&self.operator_to_node, "chain operator reverse map", |m| {
+        // Read by address, not by `NodeId`: another address may claim this
+        // node's `NodeId`, and its run is not this operator's.
+        let Some(own_run) = with_read(&self.participation, "chain participation map", |m| {
             m.get(&own.address).copied()
         }) else {
             self.metrics.operator_participating(false);
             return;
         };
-        let participating = with_read(&self.active, "chain participating set", |s| {
-            s.contains(&node)
-        });
+        let participating = own_run.active;
         self.metrics.operator_participating(participating);
-        let since = with_read(&self.participation, "chain participation map", |m| {
-            m.get(&node).map_or(0, |p| p.since)
-        });
+        let since = own_run.since;
         let reading = match self.reads.deposit(own.address, at).await {
             Ok(reading) => reading,
             Err(err) => {
@@ -633,6 +689,7 @@ where
     P: Provider + Clone,
 {
     let mut snap = RegistrySnapshot::default();
+    let mut split_regions = HashSet::new();
     let mut offset = 0u64;
     loop {
         let resp = timed(
@@ -670,22 +727,13 @@ where
             .iter()
             .zip(resp.active.iter())
             .zip(resp.since.iter().zip(resp.boundEpoch.iter()));
-        for ((node, &is_active), (&since, &bound_epoch)) in rows {
-            let node_id = NodeId::from_bytes(node.nodeId.0);
-            snap.participation
-                .insert(node_id, Participation { since, bound_epoch });
-            snap.bindings.insert(node_id, node.ethAddress);
-            snap.operator_to_node.insert(node.ethAddress, node_id);
-            if let Some(region) = canonical_region(&node.regionHint) {
-                snap.regions.insert(node_id, region);
-            }
-            let dial = decode_dial_addrs(&node.multiaddrs);
-            if !dial.is_empty() {
-                snap.dial_addrs.insert(node_id, dial);
-            }
-            if is_active {
-                snap.active.insert(node_id);
-            }
+        for ((node, &active), (&since, &bound_epoch)) in rows {
+            let participation = Participation {
+                active,
+                since,
+                bound_epoch,
+            };
+            snap.add_row(node, participation, &mut split_regions);
         }
         offset = offset.saturating_add(page_len);
     }
