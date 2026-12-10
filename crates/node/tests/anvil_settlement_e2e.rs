@@ -549,8 +549,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     .expect("anvil RPC never came up");
 
     // ---- 2. Identities. The node holds two keys: an iroh ed25519 key (its
-    // NodeId + the registration ownership proof) and an eth key (deposit,
-    // registration sender, and the redemption-tx signer). The `client` account is
+    // NodeId) and an eth key (deposit, registration sender that claims the
+    // NodeId, and the redemption-tx signer). The `client` account is
     // the seller-path buyer that opens a pool and pays the node.
     let node_iroh_sk = fresh_key();
     let node_id = B256::from(*node_iroh_sk.public().as_bytes());

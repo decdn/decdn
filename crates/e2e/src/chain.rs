@@ -401,8 +401,8 @@ impl ChainFixture {
         self.url.as_str().trim_end_matches('/').to_string()
     }
 
-    /// Per-fixture chain id (anvil `--chain-id`); also the EIP-712 / ed25519
-    /// domain chain id every signature in this fixture is bound to.
+    /// Per-fixture chain id (anvil `--chain-id`); also the EIP-712 domain
+    /// chain id every signature in this fixture is bound to.
     #[must_use]
     pub const fn chain_id(&self) -> u64 {
         self.chain_id
