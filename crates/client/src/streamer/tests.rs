@@ -810,6 +810,16 @@ impl TamperTailSource {
 impl BlobSource for TamperTailSource {
     type Reader = Bytes;
 
+    // An unpaid source pays nothing ahead.
+    fn stop_at(
+        &self,
+        _reader: &mut Self::Reader,
+        _end: Arc<std::sync::atomic::AtomicU64>,
+        _range: &AlignedRange,
+        _total_bytes: u64,
+    ) {
+    }
+
     fn open(
         &self,
         hash: [u8; 32],

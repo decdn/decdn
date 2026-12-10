@@ -330,6 +330,7 @@ impl OpenedStream {
             opened_at: tokio::time::Instant::now(),
             narrowed: false,
             pay_end: expected_wire_bytes,
+            stop: None,
         };
         Ok((header, pull))
     }

@@ -3026,7 +3026,42 @@ pub struct UpstreamPull {
     narrowed: bool,
     /// The wire byte the pull pays ahead up to: [`Self::expected_wire_bytes`],
     /// or the end of the prefix a narrowed pull serves.
+    /// [`Self::pay_end_now`] caps it further at a lowered end
+    /// ([`Self::stop_at`]).
     pay_end: u64,
+    /// The end a steal or a credential swap lowers while the pull streams
+    /// ([`Self::stop_at`]).
+    stop: Option<PayStop>,
+}
+
+/// A content end a steal or a credential swap can lower while a pull
+/// streams, and the range the pull's wire encodes ([`UpstreamPull::stop_at`]).
+#[derive(Debug)]
+struct PayStop {
+    /// The content offset the leg ends at: `u64::MAX` until a steal lowers it
+    /// to its split or a credential swap retires the leg.
+    end: Arc<std::sync::atomic::AtomicU64>,
+    /// The first content byte of the pull's range.
+    fetch_start: u64,
+    /// The end of the pull's range, in content bytes.
+    fetch_end: u64,
+    /// The blob size the pull's wire encodes.
+    total_bytes: u64,
+}
+
+impl PayStop {
+    /// The wire size of content `[fetch_start, end)` on this pull's stream.
+    /// `None` only when `fetch_start` lies past the blob, which an opened
+    /// pull's proven size rules out; the caller then leaves the pay-ahead
+    /// uncapped.
+    fn wire_to(&self, end: u64) -> Option<u64> {
+        if end <= self.fetch_start {
+            return Some(0);
+        }
+        align_range_clamped(self.fetch_start, end - self.fetch_start, self.total_bytes)
+            .ok()
+            .map(|range| range.wire_len())
+    }
 }
 
 impl std::fmt::Debug for UpstreamPull {
@@ -3301,12 +3336,77 @@ impl UpstreamPull {
     /// Serve a prefix of this pull's range alone, `prefix_wire` bytes of its
     /// wire: a caller that decodes a shorter range from the same start reads
     /// its encoding from this stream. The pull pays ahead only up to the
-    /// prefix's end, so the node, which sends only what payment covers, sends
-    /// nothing past it. [`Self::finish`] then stops the pull ([`Self::stop`])
-    /// instead of draining it to its own end.
+    /// prefix's end, apart from up to two chunk groups past the bytes it
+    /// received ([`Self::pay_end_now`]), so the node, which sends only what
+    /// payment covers, sends at most that credit past it. [`Self::finish`] then stops
+    /// the pull ([`Self::stop`]) instead of draining it to its own end.
     pub(crate) fn narrow(&mut self, prefix_wire: u64) {
         self.narrowed = true;
         self.pay_end = self.pay_end.min(prefix_wire);
+    }
+
+    /// Cap the pull's pay-ahead at `end`, a content offset a steal or a
+    /// credential swap lowers while the pull streams. `range` is the pull's
+    /// range and `total_bytes` the blob size its wire encodes. Once the end
+    /// is lowered, the pull pays nothing new past its wire, apart from up to
+    /// two chunk groups past the bytes it received ([`Self::pay_end_now`]).
+    /// The node sends only what payment covers, so it stops there too. Credit
+    /// the pull paid before the end was lowered stays paid, and the node can
+    /// still send that far.
+    pub(crate) fn stop_at(
+        &mut self,
+        end: Arc<std::sync::atomic::AtomicU64>,
+        range: &decdn_bao_range::AlignedRange,
+        total_bytes: u64,
+    ) {
+        self.stop = Some(PayStop {
+            end,
+            fetch_start: range.fetch_start(),
+            fetch_end: range.fetch_end(),
+            total_bytes,
+        });
+    }
+
+    /// The wire byte the pull pays ahead up to now: [`Self::pay_end`], capped
+    /// at the wire of a lowered end ([`Self::stop_at`]).
+    ///
+    /// The node sends no frame smaller than one chunk group except the
+    /// stream's last. Below the stream's own end, credit short of one group
+    /// leaves the node waiting for payment while the decoder waits for bytes.
+    /// So once the cap would leave less than one group and the stream holds
+    /// less than one group, the pull pays up to two groups past the bytes it
+    /// received. The second group keeps it from signing again on every small
+    /// frame: each such payment is a closing voucher that folds the chain.
+    /// The same floor lets a leg that received up to or past a lowered end
+    /// read the item in flight: the ingest checks the end only after it
+    /// verifies an item, so it can read one more before it stops. Past the
+    /// cap, the pull pays at most two chunk groups past the bytes it received.
+    fn pay_end_now(&self) -> u64 {
+        let end = self.pay_end.min(self.stop_wire());
+        if end >= self.expected_wire_bytes {
+            return end;
+        }
+        let group = decdn_bao_range::CHUNK_GROUP_BYTES;
+        if end.saturating_sub(self.cumulative) >= group || self.held() >= group {
+            return end;
+        }
+        end.max(self.cumulative.saturating_add(2 * group))
+            .min(self.expected_wire_bytes)
+    }
+
+    /// The wire of the content end a steal or a credential swap lowers
+    /// ([`Self::stop_at`]); `u64::MAX` while nothing caps the pull.
+    fn stop_wire(&self) -> u64 {
+        let Some(stop) = &self.stop else {
+            return u64::MAX;
+        };
+        // `SeqCst`, as the steal that lowers the end and the ingest that reads
+        // it.
+        let end = stop.end.load(std::sync::atomic::Ordering::SeqCst);
+        if end >= stop.fetch_end {
+            return u64::MAX;
+        }
+        stop.wire_to(end).unwrap_or(u64::MAX)
     }
 
     /// Wire bytes this stream will deliver: the bao-encoded size of the
@@ -3401,8 +3501,8 @@ impl UpstreamPull {
     /// What payment this stream owes the node before it can send more, as
     /// `(whole chunks, closing residual bytes)`: the payer window toward the
     /// node ([`payer_window::PayAheadPolicy::window_bytes`]) against the bytes
-    /// this stream has left to receive and what it has paid and not received
-    /// ([`payer_window::due`]).
+    /// this stream has left to receive up to [`Self::pay_end_now`] and what it
+    /// has paid and not received ([`payer_window::due`]).
     ///
     /// A capability near its expiry drains: the payer stops paying ahead, so
     /// nothing is signed past the node's expiry margin.
@@ -3426,7 +3526,7 @@ impl UpstreamPull {
         let held = self.held();
         payer_window::due(
             trust.window_bytes(self.rate_per_mb),
-            self.pay_end.saturating_sub(self.cumulative),
+            self.pay_end_now().saturating_sub(self.cumulative),
             held,
             payer_window::room(trust.cap_room_bytes(self.rate_per_mb), held),
         )

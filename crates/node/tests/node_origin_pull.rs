@@ -8930,6 +8930,9 @@ async fn serve_wire_paced(
         .map_err(|e| anyhow::anyhow!("write end: {e}"))?;
     let _ = send.finish();
     let _ = send.stopped().await;
+    // Keep the receive side open until the payer closes it, as a node does: a
+    // payer that pays ahead can still send proofs after the last frame.
+    while read_proof(&mut recv).await.is_ok() {}
     Ok(())
 }
 
