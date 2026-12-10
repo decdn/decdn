@@ -25,6 +25,8 @@ The protocol's economic model is defined by the following sections.
 
 **Supply.** 1,000,000,000 TOKEN at genesis. TOKEN is an `ERC20` with `ERC20Burnable` and `ERC20Permit`. The genesis mint is the only mint. Operators burn TOKEN from their deposits each epoch, so `totalSupply` only falls ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)).
 
+**Distribution.** The genesis mint goes to fixed-schedule vesting contracts and to genesis-liquid recipients. The split between allocation groups is a business decision outside this ADR. No allocation group is a protocol mechanism: the protocol pays no TOKEN to publishers, clients or integrators, and no TOKEN amount depends on fees or traffic.
+
 #### Vesting releases liquid TOKEN
 
 Vesting contracts release TOKEN unlocked into the recipient's wallet. Funding a deposit in `OperatorRegistry` is opt-in and needs a running node. A recipient that does not operate holds liquid TOKEN. It has no yield path and no governance weight (see [§ Governance](#governance)). Passive holding earns nothing.
@@ -84,29 +86,9 @@ Each redemption splits in two steps. The split runs on two chains ([ADR 016 § D
 
 ### Recognizing testnet operators
 
-There is **no dedicated on-chain credit and no earmarked allocation** for testnet operators. The protocol has no on-chain operator grant. Any retroactive recognition of verified testnet contribution is a **discretionary off-chain Treasury TGE-unlock distribution**: liquid TOKEN on a cliff/linear schedule that the Treasury allocation's holder sets, with **no protocol contract surface**. This keeps the contract set smaller and avoids on-chain grant/vest interactions. Off-chain USDC infrastructure subsidies carry early-operator unit economics ([§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc)).
+There is **no dedicated on-chain credit and no earmarked allocation** for testnet operators. The protocol has no on-chain operator grant. Any retroactive recognition of verified testnet contribution is a **discretionary off-chain distribution** from a genesis allocation: liquid TOKEN on a cliff/linear schedule that the allocation's holder sets, with **no protocol contract surface**. This keeps the contract set smaller and avoids on-chain grant/vest interactions. Off-chain USDC infrastructure subsidies carry early-operator unit economics ([§ Bootstrap mechanism — pre-seed USDC](#bootstrap-mechanism--pre-seed-usdc)).
 
 **Howey framing.** A discretionary off-chain distribution for prior verifiable work (testnet) is distinct from ongoing service emission. The work that earned it is complete at TGE, and recipients receive liquid TOKEN, not a protocol-mediated yield. Its shape matches a founding-contributor grant.
-
-### App Incentives
-
-App Incentives (19% / 190M TOKEN) funds demand-side adoption: publishers serving content via deCDN and apps that integrate deCDN as their CDN backend. It is a customer-acquisition incentive aimed at consumers of the service, not at TOKEN holders. Publisher Rebates are the volume-scaling demand lever.
-
-**Distribution mechanism.** 20% unlocked at TGE, then 48-month linear (monthly) into a dedicated Timelock-controlled multisig (separate wallet from operational Treasury for accounting cleanliness). No on-chain contract; both sub-programs are Treasury-multisig-administered.
-
-**Sub-programs (governance norm, not on-chain enforced).** The 15/4 split below is a DAO-rebalanceable norm within the 19% envelope.
-
-1. **Publisher Rebates (~15pp / 150M TOKEN indicative).** Quarterly TOKEN rebate to enrolled publishers whose USDC fee contributions exceed a minimum threshold. Mechanism:
-   - Publishers enroll by signing a rebate-program agreement from their vetted publisher wallet.
-   - Each quarter, Treasury multisig audits the USDC fees attributed to each enrolled publisher using the `Deposited` events of `FeeRouter` and the pool settlement records.
-   - Rebate paid in TOKEN, denominated as a DAO-tunable fraction of the publisher's quarterly USDC fee contribution.
-   - Indicative quarterly budget: (190M × 15/19) / 16 quarters ≈ 9.375M / quarter; unused budget rolls forward.
-
-2. **Integration Grants (~4pp / 40M TOKEN indicative).** Milestone-based lump-sum grants to projects integrating deCDN as their CDN backend. Targets: CMS plugins, framework adapters, hosting platforms, language SDKs beyond Rust. Per-project ceiling is DAO-tunable; indicative range 50K–500K TOKEN.
-
-**Howey framing.** Publisher Rebates are TOKEN-denominated discounts to paying customers — analogous to airline frequent-flyer miles or AWS cloud credits, not investment contracts. Integration Grants are milestone-based work-for-hire payouts. Neither is conditional on the recipient holding TOKEN; neither generates an expectation of profit from "the efforts of others."
-
-**Constraints.** Co-marketing spend (case studies, conferences, advertising) is funded from a separate marketing budget, not from App Incentives.
 
 ### Governance
 
@@ -247,5 +229,4 @@ Parameter setters on `FeeRouter`, `OperatorRegistry` and `DecdnGovernor` are rol
 
 ## Deferred & Open
 
-1. **App Incentives 15/4 split governance.** The publisher-rebate / integration-grant split (150M / 40M indicative) is a governance norm, not on-chain enforced. Confirm DAO can rebalance within the 19% envelope without requiring an ADR amendment.
-2. **Cross-chain TOKEN holders.** TOKEN may be bridged. A bridged holder must bring TOKEN back to the governance chain to fund a deposit. This is consistent with operator-only governance but worth being explicit about. It is most relevant for any holder cohort distributed without an operating expectation (for example, public-sale buyers).
+1. **Cross-chain TOKEN holders.** TOKEN may be bridged. A bridged holder must bring TOKEN back to the governance chain to fund a deposit. This is consistent with operator-only governance but worth being explicit about. It is most relevant for any holder cohort distributed without an operating expectation (for example, public-sale buyers).
