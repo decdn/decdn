@@ -12277,9 +12277,9 @@ impl PoolOpener for FundingOpener {
 
 /// Serve the blob the request names, from `blobs`, honouring the request's
 /// `byte_offset`, and REFUSE any proof the shared deposit cannot cover. Like an
-/// honest node (ADR 003 § Credit Window), it sends a frame only when the
-/// stream's own credit covers it, and reads proofs while the credit falls
-/// short. Credit belongs to the stream: each accepted proof claims its share of
+/// honest node (ADR 003 § Credit Window), it sends only what the stream's own
+/// credit covers, sizing each frame to that credit, and reads proofs once the
+/// credit runs out. Credit belongs to the stream: each accepted proof claims its share of
 /// the lane's payment for the stream that carries it, so a sibling stream on
 /// the lane cannot spend it.
 ///
@@ -12323,11 +12323,9 @@ async fn serve_with_deposit_ceiling(
     // (#1602). Zero for every test but the delivery-speed regression.
     //
     // The completing leg is the one served once a top-up has raised the shared escrow
-    // above its initial ceiling (`top_up_pool_by` raises `deposit` here). Keying on the
-    // raised ceiling — not on `req.byte_offset` — is deliberate: the buyer re-requests
-    // the whole blob at `byte_offset == 0` and lets its ranged store dedupe the prefix,
-    // so a `byte_offset > 0` gate never fires on this path and the throttle would be
-    // inert.
+    // above its initial ceiling (`top_up_pool_by` raises `deposit` here). The gate keys
+    // on the raised ceiling, not on `req.byte_offset`, so it throttles the post-top-up
+    // leg itself, wherever in the blob that leg resumes.
     // `resume_delay.is_zero()` first so the common (un-throttled) case short-circuits
     // before taking the ceiling lock.
     if !resume_delay.is_zero() && read_deposit(deposit)? > initial_ceiling {
