@@ -122,9 +122,9 @@ pub struct PoolAssignArgs {
     pub cap_micro_usdc: u64,
 
     /// Capability lifetime in seconds from now — the absolute Unix expiry is
-    /// `now + this`. `now` is the chain head's time, or the local clock when
-    /// the RPC cannot be read. Mutually exclusive with `--expiry-at`; exactly
-    /// one is required.
+    /// `now + this`. `now` is the chain head's time, or the local clock under
+    /// `--offline` or when the RPC cannot be read. Mutually exclusive with
+    /// `--expiry-at`; exactly one is required.
     #[arg(long, value_name = "SECS", conflicts_with = "expiry_at")]
     pub expiry_secs: Option<u64>,
 
@@ -145,6 +145,13 @@ pub struct PoolAssignArgs {
     /// reaches the gateway can then spend its cap on any content.
     #[arg(long, conflicts_with = "namespaces")]
     pub any_namespace: bool,
+
+    /// Sign without reading the chain: no check that the keystore owns the
+    /// pool or is an active issuer of it, and the local clock for `now`. The
+    /// node is then the only check, at redemption. Use it with no network,
+    /// or to sign with a key whose `set-issuer` has not landed yet.
+    #[arg(long)]
+    pub offline: bool,
 
     /// Shared chain + store coordinates.
     #[command(flatten)]
