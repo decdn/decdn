@@ -23,7 +23,7 @@ use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use crate::discovery::{self, NodeCandidate};
 use crate::session::{ChainConfig, DiscoveryOptions, ProxyWarmingParams, PullSite};
 use crate::targets::{
-    Dropouts, OpenOutcome, OpenSpec, candidate_target, classify_open, failover_order,
+    Dropouts, OpenOutcome, OpenSpec, Sample, candidate_target, classify_open, failover_order,
     no_serve_target_error, open_at, pinned_target, spawn_harvest,
 };
 use crate::{Connections, PoolContext};
@@ -137,7 +137,7 @@ impl HashCensus {
             } else {
                 non_holders.push(discovery::WarmingCandidate {
                     node_id: answer.candidate.node_id,
-                    eth_address: answer.candidate.eth_address,
+                    operator: answer.candidate.operator,
                     rtt_ms: answer.rtt_ms,
                     multiaddrs: answer.candidate.multiaddrs.clone(),
                     payment_pools: answer.payment_pools.clone(),
@@ -299,7 +299,7 @@ pub async fn census(
                 // node's permit: a node refuses one more than 30 s from its
                 // clock, and a census can run longer. The open bounds its own
                 // dial and exchange.
-                let res = open_at(target, cand, spec, stream_dom, hash).await;
+                let res = open_at(target, spec, stream_dom, hash).await;
                 let (outcome, stream) = classify_open(cand, res, 0);
                 if let Some(stream) = stream {
                     stream.cancel();
@@ -367,8 +367,8 @@ pub(crate) fn tally(
             continue;
         };
         match outcome {
-            OpenOutcome::Holder(holder, (_, _, rate_per_mb)) => entry.answers.push(NodeAnswer {
-                candidate,
+            OpenOutcome::Holder(holder, (_, _, rate_per_mb, _)) => entry.answers.push(NodeAnswer {
+                candidate: holder.candidate,
                 rtt_ms: holder.rtt_ms,
                 rate_per_mb,
                 has_blob: true,
@@ -376,9 +376,12 @@ pub(crate) fn tally(
                 coverage: holder.coverage,
                 payment_pools: holder.payment_pools,
             }),
-            OpenOutcome::NonHolder(warming, (_, _, rate_per_mb)) => {
+            OpenOutcome::NonHolder(warming, (_, _, rate_per_mb, _)) => {
                 entry.answers.push(NodeAnswer {
-                    candidate,
+                    candidate: NodeCandidate {
+                        operator: warming.operator,
+                        ..candidate
+                    },
                     rtt_ms: warming.rtt_ms,
                     rate_per_mb,
                     has_blob: false,
@@ -405,32 +408,36 @@ pub(crate) fn tally(
 
 impl Census {
     /// One peer-store sample per answering node, `(node_id, rtt_ms,
-    /// rate_per_mb)`, with the lowest RTT the node answered at.
-    fn samples(&self) -> Vec<(PublicKey, f64, u64)> {
+    /// rate_per_mb, operator)`, with the lowest RTT the node answered at.
+    fn samples(&self) -> Vec<Sample> {
         let mut best = HashMap::new();
         keep_nearest(
             &mut best,
-            self.hashes
-                .iter()
-                .flat_map(|h| &h.answers)
-                .map(|a| (a.candidate.node_id, a.rtt_ms, a.rate_per_mb)),
+            self.hashes.iter().flat_map(|h| &h.answers).map(|a| {
+                (
+                    a.candidate.node_id,
+                    a.rtt_ms,
+                    a.rate_per_mb,
+                    a.candidate.operator,
+                )
+            }),
         );
         best.into_iter()
-            .map(|(node_id, (rtt, rate))| (node_id, rtt, rate))
+            .map(|(node_id, (rtt, rate, operator))| (node_id, rtt, rate, operator))
             .collect()
     }
 }
 
-/// Fold `(node_id, rtt_ms, rate_per_mb)` samples into `best`, keeping each
-/// node's sample at the lowest RTT it answered at.
+/// Fold `(node_id, rtt_ms, rate_per_mb, operator)` samples into `best`,
+/// keeping each node's sample at the lowest RTT it answered at.
 pub(crate) fn keep_nearest(
-    best: &mut HashMap<PublicKey, (f64, u64)>,
-    samples: impl IntoIterator<Item = (PublicKey, f64, u64)>,
+    best: &mut HashMap<PublicKey, (f64, u64, Address)>,
+    samples: impl IntoIterator<Item = Sample>,
 ) {
-    for (node_id, rtt_ms, rate) in samples {
-        let slot = best.entry(node_id).or_insert((rtt_ms, rate));
+    for (node_id, rtt_ms, rate, operator) in samples {
+        let slot = best.entry(node_id).or_insert((rtt_ms, rate, operator));
         if rtt_ms < slot.0 {
-            *slot = (rtt_ms, rate);
+            *slot = (rtt_ms, rate, operator);
         }
     }
 }
@@ -543,21 +550,25 @@ pub struct RateHint {
     pub rate_per_mb: u64,
 }
 
-/// A node's `(rtt_ms, rate_per_mb)` as the peer store last recorded them,
-/// with an unknown latency as infinite, or `None` when the store knows no
-/// rate for it or its last failure still suppresses it.
+/// A node's `(rtt_ms, rate_per_mb, operator)` as the peer store last
+/// recorded them, with an unknown latency as infinite, or `None` when the
+/// store knows no rate or operator for it or its last failure still
+/// suppresses it.
 pub(crate) fn store_rate(
     store: &crate::PeerStore,
     node_id: &PublicKey,
     now_secs: u64,
-) -> Option<(f64, u64)> {
+) -> Option<(f64, u64, Address)> {
     let record = store.get(node_id)?;
-    if record.failure_suppressed(now_secs, &crate::StoreConfig::default()) {
+    if record.operator.is_zero()
+        || record.failure_suppressed(now_secs, &crate::StoreConfig::default())
+    {
         return None;
     }
     Some((
         record.latency_ms.unwrap_or(f64::INFINITY),
         record.rate_per_mb?,
+        record.operator,
     ))
 }
 

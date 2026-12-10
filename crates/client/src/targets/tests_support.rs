@@ -8,13 +8,13 @@ pub(crate) fn node_key(seed: u8) -> PublicKey {
     iroh::SecretKey::from_bytes(&[seed; 32]).public()
 }
 
-/// A verified holder of the whole blob at `rtt_ms`, quoting 1 per MiB, paid at the address
-/// `seed` repeated.
+/// A verified holder of the whole blob at `rtt_ms`, quoting 1 per MiB, whose
+/// answer recovered to the address `seed` repeated.
 pub(crate) fn holder(seed: u8, rtt_ms: f64) -> discovery::DiscoveredHolder {
     discovery::DiscoveredHolder {
         candidate: NodeCandidate {
             node_id: node_key(seed),
-            eth_address: Address::repeat_byte(seed),
+            operator: Address::repeat_byte(seed),
             region_hint: None,
             multiaddrs: Bytes::new(),
         },
@@ -35,7 +35,10 @@ pub(crate) fn two_holder_targets() -> (ResolvedTargets, NodeCandidate, NodeCandi
     b.coverage = decdn_protocol::Coverage::from_block_indices(4, [2, 3].into_iter());
     let (node_a, node_b) = (a.candidate.clone(), b.candidate.clone());
     // Distinct rates, so a test that keys a rate to the wrong node fails.
-    let samples = vec![(node_a.node_id, a.rtt_ms, 3), (node_b.node_id, b.rtt_ms, 9)];
+    let samples = vec![
+        (node_a.node_id, a.rtt_ms, 3, node_a.operator),
+        (node_b.node_id, b.rtt_ms, 9, node_b.operator),
+    ];
     // In answer order: the nearer holder answered first.
     let ordered = super::failover_order(
         &[a, b],

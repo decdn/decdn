@@ -325,7 +325,6 @@ async fn a_leg_that_times_out_unpins_its_connection() {
         std::sync::Arc::new(std::sync::Mutex::new(ctx)),
         ledger,
         &stream_dom,
-        Address::repeat_byte(0xB0),
         [0u8; 32],
         0,
         crate::RateCeiling::new(0),
@@ -520,7 +519,7 @@ fn pooled_source<'a>(
     stream_dom: &'a alloy::dyn_abi::Eip712Domain,
     connections: &super::Connections,
 ) -> crate::PeerSource<'a> {
-    use alloy::primitives::{Address, U256};
+    use alloy::primitives::U256;
 
     let ctx = crate::source::ctx_with(0xB0, U256::from(1_000_000u64));
     let ledger = std::sync::Arc::new(ctx.new_ledger());
@@ -530,7 +529,6 @@ fn pooled_source<'a>(
         std::sync::Arc::new(std::sync::Mutex::new(ctx)),
         ledger,
         stream_dom,
-        Address::repeat_byte(0xB0),
         [0u8; 32],
         0,
         crate::RateCeiling::new(0),

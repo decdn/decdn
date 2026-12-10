@@ -6,7 +6,7 @@ fn sample_record() -> PeerRecord {
     let node_id = secret.public();
     PeerRecord {
         node_id,
-        eth_address: Address::repeat_byte(0xAB),
+        operator: Address::repeat_byte(0xAB),
         region_hint: Region::parse("US"),
         multiaddrs: Bytes::new(),
         identity_seen_at_secs: 1_000,
@@ -55,14 +55,14 @@ fn the_track_record_round_trips_through_the_store_by_operator_address() {
     store.write(&rec).unwrap();
 
     let windows = PayerWindows::new(PayAheadPolicy::new());
-    let node = windows.node(rec.eth_address);
+    let node = windows.node(rec.operator);
     node.note_verified(7 << 20);
     node.write_off(3);
     store.save_windows(&windows).unwrap();
 
     let fresh = PayerWindows::new(PayAheadPolicy::new());
     store.seed_windows(&fresh);
-    let node = fresh.node(rec.eth_address);
+    let node = fresh.node(rec.operator);
     assert_eq!((node.verified(), node.lost()), (7 << 20, 3));
 }
 
@@ -81,9 +81,9 @@ fn concurrent_runs_add_their_progress_rather_than_overwrite_it() {
     let second = PayerWindows::new(PayAheadPolicy::new());
     store.seed_windows(&first);
     store.seed_windows(&second);
-    first.node(rec.eth_address).note_verified(5);
-    first.node(rec.eth_address).write_off(2);
-    second.node(rec.eth_address).note_verified(7);
+    first.node(rec.operator).note_verified(5);
+    first.node(rec.operator).write_off(2);
+    second.node(rec.operator).note_verified(7);
     store.save_windows(&first).unwrap();
     store.save_windows(&second).unwrap();
     // A second save of a run stores nothing twice.
@@ -91,7 +91,7 @@ fn concurrent_runs_add_their_progress_rather_than_overwrite_it() {
 
     let fresh = PayerWindows::new(PayAheadPolicy::new());
     store.seed_windows(&fresh);
-    let node = fresh.node(rec.eth_address);
+    let node = fresh.node(rec.operator);
     assert_eq!((node.verified(), node.lost()), (12, 2));
 }
 
@@ -104,14 +104,14 @@ fn progress_for_an_operator_with_no_record_waits_for_a_later_save() {
     let rec = sample_record();
 
     let windows = PayerWindows::new(PayAheadPolicy::new());
-    windows.node(rec.eth_address).note_verified(9);
+    windows.node(rec.operator).note_verified(9);
     store.save_windows(&windows).unwrap();
     store.write(&rec).unwrap();
     store.save_windows(&windows).unwrap();
 
     let fresh = PayerWindows::new(PayAheadPolicy::new());
     store.seed_windows(&fresh);
-    assert_eq!(fresh.node(rec.eth_address).verified(), 9);
+    assert_eq!(fresh.node(rec.operator).verified(), 9);
 }
 
 #[test]
@@ -172,10 +172,16 @@ fn key(b: u8) -> PublicKey {
     iroh::SecretKey::from_bytes(&[b; 32]).public()
 }
 
+/// The operator node `b`'s answers recover to.
+fn op(b: u8) -> Address {
+    Address::repeat_byte(b)
+}
+
+/// Node `b` as a registry row lists it: no operator.
 fn candidate(b: u8) -> NodeCandidate {
     NodeCandidate {
         node_id: key(b),
-        eth_address: Address::repeat_byte(b),
+        operator: Address::ZERO,
         region_hint: Region::parse("US"),
         multiaddrs: Bytes::new(),
     }
@@ -189,9 +195,36 @@ fn upsert_then_get_roundtrips_identity() -> anyhow::Result<()> {
     let got = store
         .get(&key(1))
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
-    assert_eq!(got.eth_address, Address::repeat_byte(1));
+    assert_eq!(
+        got.operator,
+        Address::ZERO,
+        "a registry row names no operator"
+    );
     assert_eq!(got.identity_seen_at_secs, 5_000);
     assert_eq!(got.latency_ms, None);
+    Ok(())
+}
+
+/// The operator comes from the node's answers: a sample records it, and a
+/// later registry read keeps it, whatever address the row was claimed by.
+#[test]
+fn the_operator_follows_answers_not_registry_rows() -> anyhow::Result<()> {
+    let cfg = StoreConfig::default();
+    let dir = tempdir()?;
+    let store = PeerStore::open(dir.path());
+    store.upsert_identity(&candidate(1), 5_000)?;
+    store.record_sample(&key(1), 30.0, 7, op(9), 5_100, &cfg)?;
+    store.upsert_identity(&candidate(1), 5_200)?;
+    let got = store
+        .get(&key(1))
+        .ok_or_else(|| anyhow::anyhow!("missing"))?;
+    assert_eq!(got.operator, op(9));
+    // A node whose operator changed answers under the new one.
+    store.record_sample(&key(1), 30.0, 7, op(8), 5_300, &cfg)?;
+    let got = store
+        .get(&key(1))
+        .ok_or_else(|| anyhow::anyhow!("missing"))?;
+    assert_eq!(got.operator, op(8));
     Ok(())
 }
 
@@ -229,7 +262,7 @@ fn record_sample_preserves_cached_multiaddrs() -> anyhow::Result<()> {
     let cand = candidate_with_addr(6, "/ip4/198.51.100.7/udp/5000/quic-v1")?;
     store.upsert_identity(&cand, 5_000)?;
     // A later stats-only update must not clear the cached addresses.
-    store.record_sample(&key(6), 30.0, 7, 5_100, &cfg)?;
+    store.record_sample(&key(6), 30.0, 7, op(6), 5_100, &cfg)?;
     let got = store
         .get(&key(6))
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
@@ -243,14 +276,15 @@ fn sample_preserves_identity_and_folds_latency() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let store = PeerStore::open(dir.path());
     store.upsert_identity(&candidate(2), 5_000)?;
-    store.record_sample(&key(2), 30.0, 7, 5_100, &cfg)?;
+    store.record_sample(&key(2), 30.0, 7, op(2), 5_100, &cfg)?;
     let got = store
         .get(&key(2))
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
     assert_eq!(got.latency_ms, Some(30.0));
     assert_eq!(got.rate_per_mb, Some(7));
     assert_eq!(got.last_sampled_at_secs, Some(5_100));
-    assert_eq!(got.eth_address, Address::repeat_byte(2)); // identity intact
+    assert_eq!(got.operator, op(2));
+    assert_eq!(got.identity_seen_at_secs, 5_000); // identity intact
     Ok(())
 }
 
@@ -267,7 +301,7 @@ fn failure_then_success_clears_stamp() -> anyhow::Result<()> {
             .and_then(|r| r.last_failure_at_secs)
             .is_some()
     );
-    store.record_sample(&key(3), 25.0, 3, 6_100, &cfg)?;
+    store.record_sample(&key(3), 25.0, 3, op(3), 6_100, &cfg)?;
     assert!(
         store
             .get(&key(3))
@@ -286,7 +320,7 @@ fn record_open_files_rate_and_clears_failure_without_touching_latency() -> anyho
     let dir = tempdir()?;
     let store = PeerStore::open(dir.path());
     store.upsert_identity(&candidate(5), 5_000)?;
-    store.record_sample(&key(5), 57.0, 3, 5_100, &cfg)?;
+    store.record_sample(&key(5), 57.0, 3, op(5), 5_100, &cfg)?;
     store.record_failure(&key(5), 5_200)?;
     store.record_open(&key(5), 9)?;
     let got = store
@@ -314,7 +348,7 @@ fn concurrent_opens_never_drop_a_discovery_sample() -> anyhow::Result<()> {
         for _ in 0..WRITERS {
             scope.spawn(|| {
                 for _ in 0..ROUNDS {
-                    let _ = store.record_sample(&key(7), 50.0, 1, 5_100, &cfg);
+                    let _ = store.record_sample(&key(7), 50.0, 1, op(7), 5_100, &cfg);
                 }
             });
             scope.spawn(|| {
@@ -372,8 +406,8 @@ fn successive_samples_fold_by_ewma() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let store = PeerStore::open(dir.path());
     store.upsert_identity(&candidate(1), 1_000)?;
-    store.record_sample(&key(1), 200.0, 5, 1_000, &cfg)?;
-    store.record_sample(&key(1), 20.0, 5, 1_100, &cfg)?;
+    store.record_sample(&key(1), 200.0, 5, op(1), 1_000, &cfg)?;
+    store.record_sample(&key(1), 20.0, 5, op(1), 1_100, &cfg)?;
     let r = store
         .get(&key(1))
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
@@ -393,7 +427,7 @@ fn cap_evicts_least_recently_sampled() -> anyhow::Result<()> {
     let store = PeerStore::open(dir.path());
     for b in 1u8..=3 {
         store.upsert_identity(&candidate(b), 1_000_000)?;
-        store.record_sample(&key(b), 10.0, 1, 1_000_000 + u64::from(b), &cfg)?;
+        store.record_sample(&key(b), 10.0, 1, op(b), 1_000_000 + u64::from(b), &cfg)?;
     }
     store.prune_and_cap(1_000_100, &cfg)?;
     assert_eq!(store.load_all().len(), 2);

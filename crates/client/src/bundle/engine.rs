@@ -87,7 +87,7 @@ use crate::stop::Halted;
 use crate::stream_cap::LaneStreamCap;
 use crate::targets::{
     OpenOpts, OpenSpec, Registry, ResolvedTargets, holders_or_none, identity_fresh_candidates,
-    now_secs, open_and_order, open_pinned, pinned_targets, read_registry,
+    now_secs, open_and_order, open_pinned, read_registry,
 };
 use crate::{
     Connections, CredentialSlot, DownloadTarget, Downloader, FundingNeeded, LaneLedgers,
@@ -750,21 +750,21 @@ impl Registry {
     }
 }
 
-/// The rates of `nodes`, nearest first: each node's `(rtt_ms, rate_per_mb)`
-/// sample from this run, else its peer-store rate and latency
-/// ([`crate::quote::store_rate`]). A node with no known rate, or whose last
-/// failure still suppresses it, is left out; one with no known RTT sorts
-/// last.
+/// The rates of `nodes`, nearest first: each node's `(rtt_ms, rate_per_mb,
+/// operator)` sample from this run, else its peer-store rate, latency and
+/// operator ([`crate::quote::store_rate`]). A node with no known rate, or
+/// whose last failure still suppresses it, is left out; one with no known RTT
+/// sorts last.
 pub(super) fn rate_hints_of(
-    nodes: &[(PublicKey, Address)],
-    samples: &HashMap<PublicKey, (f64, u64)>,
+    nodes: &[PublicKey],
+    samples: &HashMap<PublicKey, (f64, u64, Address)>,
     store: &crate::PeerStore,
     now_secs: u64,
 ) -> Vec<crate::quote::RateHint> {
     let mut known: Vec<(f64, crate::quote::RateHint)> = nodes
         .iter()
-        .filter_map(|&(node_id, provider)| {
-            let (rtt_ms, rate_per_mb) = samples
+        .filter_map(|&node_id| {
+            let (rtt_ms, rate_per_mb, provider) = samples
                 .get(&node_id)
                 .copied()
                 .or_else(|| crate::quote::store_rate(store, &node_id, now_secs))?;
@@ -1539,9 +1539,10 @@ pub(super) struct PullCtx<P: Provider + Clone> {
     /// Where every lane keeps the signed messages a pull receipt holds;
     /// `None` keeps nothing.
     pub(super) evidence: Option<Arc<ReceiptEvidence>>,
-    /// `(rtt_ms, rate_per_mb)` of each node the run's discovery rounds heard
-    /// from, at its lowest RTT ([`super::BundlePuller::rate_hints`]).
-    pub(super) rate_samples: std::sync::Mutex<HashMap<PublicKey, (f64, u64)>>,
+    /// `(rtt_ms, rate_per_mb, operator)` of each node the run's discovery
+    /// rounds heard from, at its lowest RTT
+    /// ([`super::BundlePuller::rate_hints`]).
+    pub(super) rate_samples: std::sync::Mutex<HashMap<PublicKey, (f64, u64, Address)>>,
     /// The one store every entry and the manifest fetch keep their verified
     /// bytes in ([`RunStore`]).
     pub(super) run_store: RunStore,
@@ -1673,20 +1674,9 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// [`Self::entry_targets`] before a failure is sorted into a configuration
     /// fault or an empty start.
     async fn resolve_entry_targets(&self, hash: [u8; 32]) -> anyhow::Result<ResolvedTargets> {
-        let ctx = match (self.discovery_ctx().await, &self.nodes.selection) {
-            (Ok(ctx), _) => ctx,
-            // A pinned node is the entry's only holder whatever its open
-            // says, so a pool the opens cannot name costs only the size
-            // hint: the lane opens its own first leg.
-            (Err(err), Selection::Pinned(pinned)) => {
-                tracing::warn!(
-                    error = %sanitize_err_chain(&err),
-                    "the pinned node is not opened before its lane"
-                );
-                return Ok(pinned_targets(pinned.node_id, pinned.provider));
-            }
-            (Err(err), Selection::Registry(_)) => return Err(err),
-        };
+        // Every holder, a pinned one too, is opened first: its answer names
+        // the operator its lane pays.
+        let ctx = self.discovery_ctx().await?;
         let spec = OpenSpec {
             conns: &self.connections,
             ctx: &ctx,
@@ -1749,9 +1739,9 @@ impl<P: Provider + Clone> PullCtx<P> {
         })
     }
 
-    /// Keep each `(node_id, rtt_ms, rate_per_mb)` sample, at the lowest RTT
-    /// a node answered at.
-    fn record_rates(&self, samples: &[(PublicKey, f64, u64)]) {
+    /// Keep each `(node_id, rtt_ms, rate_per_mb, operator)` sample, at the
+    /// lowest RTT a node answered at.
+    fn record_rates(&self, samples: &[crate::targets::Sample]) {
         let mut kept = self
             .rate_samples
             .lock()
@@ -1762,12 +1752,12 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// The rates of the run's nodes, nearest first ([`rate_hints_of`]): the
     /// pinned node, or every registry node the region allowlist keeps.
     pub(super) fn rate_hints(&self) -> Vec<crate::quote::RateHint> {
-        let nodes: Vec<(PublicKey, Address)> = match &self.nodes.selection {
-            Selection::Pinned(pinned) => vec![(pinned.node_id, pinned.provider)],
+        let nodes: Vec<PublicKey> = match &self.nodes.selection {
+            Selection::Pinned(pinned) => vec![pinned.node_id],
             Selection::Registry(registry) => registry
                 .allowed(&self.site, usize::MAX)
                 .iter()
-                .map(|c| (c.node_id, c.eth_address))
+                .map(|c| c.node_id)
                 .collect(),
         };
         let samples = self

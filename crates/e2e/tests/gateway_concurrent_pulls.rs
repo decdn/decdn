@@ -328,8 +328,6 @@ fn node_flags(chain: &ChainFixture, node: &NodeFixture) -> Vec<String> {
         node.node_id().to_string(),
         "--addr".into(),
         format!("127.0.0.1:{}", node.bind_port()),
-        "--provider-address".into(),
-        format!("{}", node.operator_addr()),
         "--operator-registry-address".into(),
         format!("{}", chain.addrs().operator_registry),
     ]

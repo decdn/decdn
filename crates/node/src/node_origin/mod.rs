@@ -76,8 +76,8 @@ use crate::buyer_pool::{OpenReported, PoolOpenPending, PoolOpener};
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use crate::dht::{
-    CachedCandidate, CandidateCache, LookupConfig, NegativeCandidateCache, NodeAddressResolver,
-    OriginDirectory, ParticipatingSet,
+    CachedCandidate, CandidateCache, LookupConfig, NegativeCandidateCache, OriginDirectory,
+    ParticipatingSet,
 };
 use crate::metrics::Metrics;
 use crate::selection::{
@@ -645,8 +645,6 @@ pub struct NodeOriginDeps {
     /// and the supplement when a ranged pull's discovered holders do not span the
     /// blob.
     pub origin_directory: Arc<dyn OriginDirectory>,
-    /// Resolves a provider `NodeId` to its registered operator Ethereum address.
-    pub addr_resolver: Arc<dyn NodeAddressResolver>,
     /// Buyer-side payment-pool service (opens/reuses this node's pool and pins a lane per
     /// provider).
     pub buyer: Arc<dyn PoolOpener>,
@@ -989,7 +987,7 @@ enum OpenDrop {
     RateLimited,
     /// The peer refused the open's timestamp with `APP_ERR_TIMESTAMP_SKEW`.
     TimestampRejected,
-    /// The peer has no resolvable operator address, or its id does not decode.
+    /// The peer's id does not decode to a key to dial.
     NoAddress,
     /// The answer failed verification: its shape, its echoed fields, its
     /// `operator_sig` recovery, its size proof, or its coverage.
@@ -1284,6 +1282,7 @@ fn cache_holders(deps: &NodeOriginDeps, target: DhtHash, ranked: &[Candidate]) {
             .iter()
             .map(|c| CachedCandidate {
                 node_id: DhtNodeId::from_bytes(c.node_id),
+                operator: c.operator,
                 rate_per_mb: c.rate_per_mb,
                 rtt_ms: c.rtt_ms,
                 coverage: c.coverage.clone(),
@@ -1474,16 +1473,15 @@ pub(super) fn lead_then_rank(
     std::iter::once(lead).chain(rank(candidates)).collect()
 }
 
-/// One discovery open of `spec` on `pk`, its answer's `operator_sig` recovering to
-/// the peer's operator address `provider_addr`, the whole open under
-/// [`OPEN_CEILING`]. A span the peer cannot serve as asked — past the blob's
+/// One discovery open of `spec` on `pk`, the whole open under
+/// [`OPEN_CEILING`]. Its answer names the operator its `operator_sig`
+/// recovers to ([`decdn_client::OpenedStream::operator`]). A span the peer cannot serve as asked — past the blob's
 /// end, or refused `Declined` — is asked once more as the whole blob, so a
 /// holder of a shorter blob still answers as one. `None` when the ceiling
 /// elapsed.
 async fn discovery_answer(
     deps: &NodeOriginDeps,
     pk: PublicKey,
-    provider_addr: Address,
     hash_bytes: [u8; 32],
     spec: &OpenSpec,
 ) -> Option<anyhow::Result<decdn_client::OpenedStream>> {
@@ -1492,7 +1490,6 @@ async fn discovery_answer(
         decdn_client::discovery_open(
             &deps.connections,
             &target,
-            provider_addr,
             &spec.ctx,
             &deps.stream_domain,
             hash_bytes,
@@ -1570,15 +1567,7 @@ async fn open_candidate(
         // implies upstream state corruption — skip rather than panic.
         return Err(OpenDrop::NoAddress);
     };
-    // The answer's `operator_sig` must recover to the peer's registered operator
-    // address (ADR 005 § Signer binding). Selection reads the answer's
-    // quote and then PAYS the winner, so an unrecovered signature would let a
-    // node win on a rate it never committed to.
-    let Some(provider_addr) = deps.addr_resolver.address_of(&peer) else {
-        debug!("node-origin: discovered peer has no resolvable operator address; skipping");
-        return Err(OpenDrop::NoAddress);
-    };
-    let Some(answer) = discovery_answer(deps, pk, provider_addr, hash_bytes, spec).await else {
+    let Some(answer) = discovery_answer(deps, pk, hash_bytes, spec).await else {
         debug!(
             peer = %pk,
             ceiling = ?OPEN_CEILING,
@@ -1635,7 +1624,6 @@ async fn open_candidate(
             // reached for this interaction (ADR 008 §Local Score).
             debug!(
                 peer = %pk,
-                %provider_addr,
                 error = %format_args!("{err:#}"),
                 "node-origin: discovery open failed; scoring provider unreachable"
             );
@@ -1643,6 +1631,10 @@ async fn open_candidate(
             return Err(OpenDrop::Unreachable);
         }
     };
+    // The lane that pays for a pull from this peer pays the operator its
+    // signed answer recovered to (ADR 005 § Signer binding), and the paid
+    // open's answer must recover to the same address before any voucher.
+    let operator = opened.operator();
     // The peer answers whatever pool the open names, and lists the pools it
     // accepts. A peer whose list does not route it to the buyer pool would
     // refuse that pool at admission, so it is dropped here (ADR 005 § Payment
@@ -1695,7 +1687,7 @@ async fn open_candidate(
             DhtHash::from_bytes(hash_bytes),
             REFUSAL_SUPPRESSION_TTL,
         );
-        debug!(%provider_addr, rate_per_mb, max_rate, "node-origin: discovered holder quotes above max_rate_per_mb; excluding it");
+        debug!(%operator, rate_per_mb, max_rate, "node-origin: discovered holder quotes above max_rate_per_mb; excluding it");
         return Err(OpenDrop::OverCeiling);
     }
     let Some((rtt_ms, direct)) = opened.rtt() else {
@@ -1717,6 +1709,7 @@ async fn open_candidate(
     score_open_latency(deps, pk, &region, rtt, direct);
     let candidate = Candidate {
         node_id: *peer.as_bytes(),
+        operator,
         rate_per_mb,
         rtt_ms: rtt,
         reputation: peer_reputation(deps, pk),
@@ -1789,10 +1782,9 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         // ADR 001 §Candidate cache: "verify the selected node_id is still active in
         // the local registry cache" before opening `cdn/client/v1`. The cold path
         // applies this inside `find_providers` (`filter_participating`); the hit
-        // path bypasses `find_providers`, so re-apply it here. `addr_resolver` is
-        // NOT this guard — the address binding survives a lapse (only
-        // deregistration clears it), which would otherwise let a node that lapsed inside the
-        // TTL win a paid pull the cold path denies (#1223).
+        // path bypasses `find_providers`, so re-apply it here. Without it, a node
+        // that lapsed inside the TTL would win a paid pull the cold path denies
+        // (#1223).
         //
         // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that
         // does not participate is skipped here and falls through to the cold path,
@@ -1821,6 +1813,7 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         // blob happens to be requested. Popularity is not guilt.
         candidates.push(Candidate {
             node_id: *provider.node_id.as_bytes(),
+            operator: provider.operator,
             rate_per_mb: provider.rate_per_mb,
             rtt_ms: provider.rtt_ms,
             reputation: peer_reputation(deps, pk),

@@ -717,10 +717,8 @@ pub(crate) fn print_estimate(
 ///
 /// # Errors
 ///
-/// A fault the real run fails on the same way: a flag combination clap
-/// cannot express (a `--provider-address` without `--node-id`), a malformed
-/// `--node-id` or `--provider-address`, both checked before any chain is
-/// resolved, or nodes that answered but whose answer signatures did not
+/// A fault the real run fails on the same way: a malformed `--node-id`,
+/// checked before any chain is resolved, or nodes that answered but whose answer signatures did not
 /// recover to their operators ([`ResolveConfigFault`]), because the
 /// configured chain is not theirs. When `required`, any other quote failure
 /// too. Otherwise a keystore that does not unlock, or any other quote
@@ -732,7 +730,6 @@ pub(crate) async fn dry_run_quote(
     namespace: Option<u64>,
     (host, required): (Option<&QuoteHost>, bool),
 ) -> anyhow::Result<Result<QuoteView, String>> {
-    common.validate()?;
     fetch::discovery_options(common)?;
     let quoted = match host {
         Some(host) => host.price(common, plan, namespace).await,

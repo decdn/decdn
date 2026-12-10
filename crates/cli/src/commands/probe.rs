@@ -39,6 +39,9 @@ pub(crate) struct ProbeAnswer {
     pub(crate) rtt_ms: f64,
     /// The answer's `operator_sig`.
     pub(crate) operator_sig: Vec<u8>,
+    /// The operator `operator_sig` recovers to: the address a lane on the
+    /// node pays.
+    pub(crate) operator: alloy::primitives::Address,
 }
 
 impl ProbeAnswer {
@@ -55,6 +58,7 @@ impl ProbeAnswer {
             timestamp_us: resp.body.timestamp_us,
             rtt_ms: opened.rtt().map_or(0.0, |(ms, _)| ms),
             operator_sig: resp.operator_sig.clone(),
+            operator: opened.operator(),
         }
     }
 }
@@ -68,9 +72,10 @@ impl ProbeAnswer {
 /// it may look upstream first. The keystore unlocks and the pool is
 /// named as for `decdn get` (`Payer::discovery_ctx`); no voucher is sent and
 /// no transaction. The answer is verified before it prints: its `operator_sig`
-/// must recover to `--provider-address` (ADR 005 § Signer binding), its echoed hash and
-/// timestamp must match the request, a size it states must carry its proof,
-/// and its coverage must agree with its signed `ok`.
+/// must recover to an address, which prints as the operator a lane on the node
+/// pays (ADR 005 § Signer binding), its echoed hash and timestamp must match
+/// the request, a size it states must carry its proof, and its coverage must
+/// agree with its signed `ok`.
 ///
 /// # Errors
 ///
@@ -107,7 +112,6 @@ pub async fn probe(
         let opened = decdn_client::discovery_open(
             host.connections(),
             &target,
-            pinned.provider,
             &ctx,
             &stream_dom,
             hash,
@@ -140,7 +144,6 @@ pub async fn probe(
 pub(crate) fn fetch_args(args: &cli::ProbeArgs) -> anyhow::Result<cli::ClientFetchArgs> {
     let mut common = fetch::default_fetch_args()?;
     common.node_id = Some(args.node_id.clone());
-    common.provider_address = Some(args.provider_address.clone());
     common.addr = args.addr;
     common.relay_url.clone_from(&args.relay_url);
     common.governance.clone_from(&args.governance);
@@ -184,6 +187,7 @@ pub(crate) fn write_probe_answer(
             "timestamp_us": answer.timestamp_us,
             "rtt_ms": rtt_ms_quantized,
             "operator_sig": operator_sig_hex,
+            "operator": answer.operator.to_string(),
         });
         writeln!(w, "{output}")
     } else {
@@ -197,7 +201,8 @@ pub(crate) fn write_probe_answer(
         writeln!(w, "coverage_blocks: {}", answer.coverage_blocks)?;
         writeln!(w, "timestamp_us:    {} (echoed ok)", answer.timestamp_us)?;
         writeln!(w, "rtt:             {:.3} ms", answer.rtt_ms)?;
-        writeln!(w, "operator_sig:    {operator_sig_hex}")
+        writeln!(w, "operator_sig:    {operator_sig_hex}")?;
+        writeln!(w, "operator:        {}", answer.operator)
     }
 }
 

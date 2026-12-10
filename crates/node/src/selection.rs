@@ -158,6 +158,10 @@ const TIE_THRESHOLD: f64 = 0.01;
 pub struct Candidate {
     /// Iroh `NodeId` (Ed25519 public key) of the candidate.
     pub node_id: [u8; 32],
+    /// The operator address its answer's `operator_sig` recovered to: the
+    /// provider a lane pays for a pull from this candidate (ADR 005 § Signer
+    /// binding). A paid open re-verifies it before any voucher.
+    pub operator: alloy::primitives::Address,
     /// Quoted price in token base units per MB: the `rate_per_mb` the
     /// candidate signed on its answer to a discovery open
     /// (`decdn_protocol::client::StreamResponseBody::rate_per_mb`).

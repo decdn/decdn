@@ -1089,13 +1089,13 @@ impl NodeOrigin {
         let Ok(pk) = PublicKey::from_bytes(&candidate.node_id) else {
             return Err(HandshakeFault::clean("no_address"));
         };
-        let Some(provider_addr) = deps
-            .addr_resolver
-            .address_of(&DhtNodeId::from_bytes(candidate.node_id))
-        else {
-            debug!("node-origin: pull-leg candidate has no resolvable operator address; skipping");
+        // The lane pays the operator the candidate's signed answer recovered
+        // to; the paid open re-verifies it before any voucher.
+        let provider_addr = candidate.operator;
+        if provider_addr == Address::ZERO {
+            debug!("node-origin: pull-leg candidate has no answered operator; skipping");
             return Err(HandshakeFault::clean("no_address"));
-        };
+        }
         // ADR 041 buy-side gate: refuse a candidate quoting above this node's buy
         // ceiling BEFORE opening or reusing the pool. A skip folds into the walk as
         // `BelowMargin`.
@@ -1156,7 +1156,6 @@ impl NodeOrigin {
             Arc::new(std::sync::Mutex::new(ctx.clone())),
             Arc::clone(&ledger),
             &deps.stream_domain,
-            provider_addr,
             namespace_bytes,
             deps.config.max_blob_size_bytes,
             rate_ceiling,

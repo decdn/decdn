@@ -502,7 +502,7 @@ async fn run_fetch_until_ready(data_dir: &std::path::Path, args: &[String]) -> a
 }
 
 /// The `decdn get` argv (after the `get` subcommand) to pull `hash` via
-/// AUTO-DISCOVERY — deliberately no `--node-id`/`--addr`/`--provider-address`,
+/// AUTO-DISCOVERY — deliberately no `--node-id`/`--addr`,
 /// since the peer store only ever gets populated (and consulted) on the
 /// auto-discovery path (`discover_provider`); the pinned `--node-id` path never
 /// touches it.

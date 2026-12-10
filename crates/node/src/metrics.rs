@@ -962,14 +962,6 @@ pub struct DecdnMetrics {
     /// split at the end of the tick, so the two can differ between ticks and
     /// while the watcher is in backoff.
     pub participating_set_unknown_region: Gauge,
-    /// `decdn_node_address_directory_size` (#831): current count of cached
-    /// `NodeId → operator address` bindings the node-to-node pull path resolves
-    /// against ([`crate::dht::node_address::ChainNodeAddressDirectory`]).
-    /// Sampled on every `NodeRegistered` / `NodeDeregistered` the watcher
-    /// applies. A binding the watcher misses (drift window) means the
-    /// orchestrator cannot pay that provider and skips it, so a collapsed or
-    /// frozen count here directly caps reachable upstream providers.
-    pub node_address_directory_size: Gauge,
     /// `decdn_node_pull_attempts_total` (#831): node-to-node cache-miss pull
     /// orchestrations that found ≥1 candidate provider to try. Denominator for
     /// the success/corruption/unreachable rates below.
@@ -2857,11 +2849,6 @@ recorders! {
     /// cached view — which under a watcher outage is exactly the (possibly
     /// stale) set that admission decisions read.
     participating_set_count(count: usize) => participating_set_count.set(sat(count));
-
-    /// Publish the current cached `NodeId → operator address` binding count
-    /// (#831). Sampled on every binding change the node-address watcher applies,
-    /// so it tracks the cached view the pull path resolves against.
-    node_address_directory_size(count: usize) => node_address_directory_size.set(sat(count));
 
     /// A node-to-node pull orchestration found ≥1 candidate and is attempting a
     /// fill (#831).

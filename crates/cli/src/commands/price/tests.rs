@@ -13,7 +13,7 @@ const GB: u64 = 1_000_000_000;
 fn node(seed: u8) -> NodeCandidate {
     NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(seed),
+        operator: Address::repeat_byte(seed),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     }
@@ -404,14 +404,12 @@ fn amounts_show_two_significant_figures_at_least() {
 }
 
 /// A dry run rejects flags the real run rejects before any quote set-up,
-/// with or without a chain configured: a dangling `--provider-address`, and
-/// a malformed `--node-id`.
+/// with or without a chain configured: a malformed `--node-id`.
 #[tokio::test]
 async fn a_dry_run_quote_rejects_bad_pin_flags_first() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
     std::fs::write(&config, "").unwrap();
-    let provider = "0x0000000000000000000000000000000000000001";
     let parse = |extra: &[&str]| {
         let argv = ["decdn:00", "--dry-run"]
             .into_iter()
@@ -419,16 +417,7 @@ async fn a_dry_run_quote_rejects_bad_pin_flags_first() {
             .collect::<Vec<_>>();
         get_args(&argv).common
     };
-    for (extra, want) in [
-        (
-            vec!["--provider-address", provider],
-            "--provider-address requires --node-id",
-        ),
-        (
-            vec!["--node-id", "garbage", "--provider-address", provider],
-            "invalid --node-id",
-        ),
-    ] {
+    for (extra, want) in [(vec!["--node-id", "garbage"], "invalid --node-id")] {
         let common = parse(&extra);
         let err = dry_run_quote(
             &common,

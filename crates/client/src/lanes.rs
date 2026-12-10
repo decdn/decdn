@@ -405,7 +405,6 @@ where
         target,
         Arc::clone(&ctx),
         Arc::clone(&ledger),
-        provider,
         rate_ceiling,
     );
     if let Some(marks) = deps.marks {
@@ -422,8 +421,8 @@ where
     })
 }
 
-/// `provider`'s lane source at `target`, paying through `ctx` and `ledger`,
-/// refusing a stream quote above `rate_ceiling`.
+/// The lane source at `target`, paying `ctx`'s provider through `ctx` and
+/// `ledger`, refusing a stream quote above `rate_ceiling`.
 /// Every open takes a stream on the command's connection to `target`
 /// ([`LaneDeps::connections`]).
 fn lane_source<'a, P>(
@@ -431,7 +430,6 @@ fn lane_source<'a, P>(
     target: EndpointAddr,
     ctx: Arc<Mutex<PoolContext>>,
     ledger: Arc<PoolLedger>,
-    provider: Address,
     rate_ceiling: RateCeiling,
 ) -> PeerSource<'a> {
     PeerSource::new(
@@ -440,7 +438,6 @@ fn lane_source<'a, P>(
         ctx,
         ledger,
         deps.stream_dom,
-        provider,
         deps.namespace_id,
         deps.max_blob_bytes,
         rate_ceiling,

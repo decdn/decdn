@@ -26,8 +26,7 @@ pub fn parse_address(value: &str, label: &str) -> anyhow::Result<Address> {
 /// Use this for **every contract address** parsed from a flag/config: the CLI's
 /// `resolve` / `fetch` / `pool` / `setup` sites (#1153/#1213), the daemon's
 /// runtime bring-up sites (#1219), and the swap-venue addresses in
-/// `decdn-incentive` (#1213). Account/EOA addresses (`--provider-address`,
-/// `operator`) deliberately stay on [`parse_address`] — the "never a real
+/// `decdn-incentive` (#1213). Account/EOA addresses (`operator`) deliberately stay on [`parse_address`] — the "never a real
 /// deployment" rationale is contract-specific.
 pub fn parse_nonzero_address(value: &str, label: &str) -> anyhow::Result<Address> {
     let addr = parse_address(value, label)?;

@@ -11,6 +11,7 @@ fn fixture(ok: bool, total_bytes: Option<u64>) -> ProbeAnswer {
         timestamp_us: 1_700_000_000_000_000,
         rtt_ms: 12.5,
         operator_sig: vec![0xCD; OPERATOR_SIG_LEN],
+        operator: alloy::primitives::Address::repeat_byte(0x42),
     }
 }
 
@@ -25,9 +26,18 @@ fn json_output_keys_and_types() {
     let obj = parsed.as_object().expect("top level must be an object");
     assert_eq!(
         obj.len(),
-        8,
-        "eight keys: hash/ok/rate_per_mb/total_bytes/coverage_blocks/timestamp_us/rtt_ms/\
-         operator_sig"
+        9,
+        "nine keys: hash/ok/rate_per_mb/total_bytes/coverage_blocks/timestamp_us/rtt_ms/\
+         operator_sig/operator"
+    );
+    assert_eq!(
+        obj["operator"].as_str(),
+        Some(
+            alloy::primitives::Address::repeat_byte(0x42)
+                .to_string()
+                .as_str()
+        ),
+        "the recovered operator, checksummed hex"
     );
     assert_eq!(obj["hash"].as_str().map(str::len), Some(64));
     assert_eq!(obj["ok"].as_bool(), Some(true));
@@ -85,7 +95,7 @@ fn json_output_is_single_line() {
     );
 }
 
-/// Pretty output emits eight labelled lines in a stable order — operator
+/// Pretty output emits nine labelled lines in a stable order: operator
 /// scripts grep for `ok:` / `rtt:` etc. without `--json`.
 #[test]
 fn pretty_output_emits_labelled_lines_in_stable_order() {
@@ -95,7 +105,7 @@ fn pretty_output_emits_labelled_lines_in_stable_order() {
     write_probe_answer(&mut buf, &answer, false).unwrap();
     let text = std::str::from_utf8(&buf).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 8);
+    assert_eq!(lines.len(), 9);
     assert!(lines[0].starts_with("hash:"));
     assert!(lines[1].starts_with("ok:"));
     assert!(lines[2].starts_with("rate_per_mb:"));
@@ -104,8 +114,9 @@ fn pretty_output_emits_labelled_lines_in_stable_order() {
     assert!(lines[5].starts_with("timestamp_us:"));
     assert!(lines[6].starts_with("rtt:"));
     assert!(lines[7].starts_with("operator_sig:"));
+    assert!(lines[8].starts_with("operator:"));
     // Every value starts at column 17, so the rows read as one aligned table.
-    for line in lines.iter().take(8) {
+    for line in &lines {
         let value_at_17 = line.get(..17).is_some_and(|label| label.ends_with(' '))
             && line.get(17..).is_some_and(|value| !value.starts_with(' '));
         assert!(value_at_17, "value must start at column 17: {line:?}");
@@ -132,27 +143,22 @@ fn parse_hash_rejects_wrong_length() {
     assert!(parse_hash(&"ab".repeat(33)).is_err());
 }
 
-/// `decdn probe` takes only the flags it uses: `--node-id` and
-/// `--provider-address` are required, `--timeout-ms` is the open's bound, and
-/// a `decdn get` flag it has no use for does not parse.
+/// `decdn probe` takes only the flags it uses: `--node-id` is required,
+/// `--timeout-ms` is the open's bound, and a `decdn get` flag it has no use
+/// for does not parse.
 #[test]
 fn probe_flags_are_its_own() {
     use clap::Parser as _;
     let hash = "ab".repeat(32);
     let parse = |argv: &[&str]| decdn_common::cli::Cli::try_parse_from(argv);
     assert!(parse(&["decdn", "probe", "--hash", &hash]).is_err());
-    assert!(parse(&["decdn", "probe", "--node-id", "x", "--hash", &hash]).is_err());
-    let base = [
-        "decdn",
-        "probe",
-        "--node-id",
-        "x",
+    let base = ["decdn", "probe", "--node-id", "x", "--hash", &hash];
+    for unused in [
+        "--max-sources",
+        "--max-rate-per-mb",
+        "--give-up-after-secs",
         "--provider-address",
-        "0x1",
-        "--hash",
-        &hash,
-    ];
-    for unused in ["--max-sources", "--max-rate-per-mb", "--give-up-after-secs"] {
+    ] {
         let mut argv = base.to_vec();
         argv.extend([unused, "4"]);
         assert!(parse(&argv).is_err(), "{unused} is not a probe flag");
@@ -176,8 +182,6 @@ fn probe_fetch_args_carry_its_flags_and_default_the_rest() {
         "probe",
         "--node-id",
         "nodeid",
-        "--provider-address",
-        "0x0000000000000000000000000000000000000042",
         "--hash",
         &hash,
         "--addr",
@@ -199,10 +203,6 @@ fn probe_fetch_args_carry_its_flags_and_default_the_rest() {
     };
     let common = fetch_args(&args).unwrap();
     assert_eq!(common.node_id.as_deref(), Some("nodeid"));
-    assert_eq!(
-        common.provider_address.as_deref(),
-        Some("0x0000000000000000000000000000000000000042")
-    );
     assert_eq!(common.addr, Some("127.0.0.1:4433".parse().unwrap()));
     assert_eq!(
         common.governance.governance_rpc_url.as_deref(),
@@ -223,5 +223,4 @@ fn probe_fetch_args_carry_its_flags_and_default_the_rest() {
     assert_eq!(common.capability.as_deref(), Some("dcap1:x"));
     assert_eq!(common.data_dir, None);
     assert_eq!(common.max_sources, 4);
-    common.validate().unwrap();
 }

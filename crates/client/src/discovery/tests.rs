@@ -23,7 +23,9 @@ fn candidate_carries_registry_multiaddrs_for_dialing() {
         ])
         .unwrap(),
     );
-    let cand = candidate_from(&info, true).expect("active candidate");
+    let cand = candidate_from(&info, true)
+        .expect("active candidate")
+        .candidate;
     assert_eq!(
         cand.dial_addrs(),
         vec!["203.0.113.10:4433".parse().unwrap()]
@@ -40,7 +42,9 @@ fn with_dial_addrs_attaches_registry_address_to_target() {
         ])
         .unwrap(),
     );
-    let cand = candidate_from(&info, true).expect("active candidate");
+    let cand = candidate_from(&info, true)
+        .expect("active candidate")
+        .candidate;
     let target = with_dial_addrs(iroh::EndpointAddr::new(cand.node_id), &cand);
     let want: std::net::SocketAddr = "198.51.100.7:5000".parse().unwrap();
     assert!(
@@ -77,12 +81,45 @@ fn excludes_stale_active_node_when_isactive_false() {
     );
 }
 
+/// A registry row names its claimant and the node's region, and leaves the
+/// operator a lane pays to the node's answer.
 #[test]
-fn carries_eth_address_and_region() {
+fn carries_claimant_and_region_but_no_operator() {
     let key = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
     let c = candidate_from(&node_info(*key.as_bytes(), true), true).unwrap();
-    assert_eq!(c.eth_address, Address::repeat_byte(0xab));
-    assert_eq!(c.region_hint, Region::parse("US"));
+    assert_eq!(c.claimant, Address::repeat_byte(0xab));
+    assert_eq!(c.candidate.operator, Address::ZERO);
+    assert_eq!(c.candidate.region_hint, Region::parse("US"));
+}
+
+/// Several addresses claiming one `NodeId` make one candidate: the node is
+/// one dial target whoever claims it, and a region its claimants disagree on
+/// is dropped.
+#[test]
+fn claims_of_one_node_make_one_candidate() {
+    let key = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+    let other = iroh::SecretKey::from_bytes(&[10u8; 32]).public();
+    let mut second = node_info(*key.as_bytes(), true);
+    second.ethAddress = Address::repeat_byte(0xcd);
+    second.regionHint = "DE".to_string();
+    let claims = [
+        node_info(*key.as_bytes(), true),
+        node_info(*other.as_bytes(), true),
+        second,
+    ]
+    .iter()
+    .filter_map(|info| candidate_from(info, true))
+    .collect::<Vec<_>>();
+    assert_eq!(claims.len(), 3);
+    let out = candidates_of(claims);
+    let ids: Vec<_> = out.iter().map(|c| c.node_id).collect();
+    assert_eq!(ids, vec![key, other]);
+    assert_eq!(
+        out[0].region_hint, None,
+        "the claimants disagree on the region"
+    );
+    assert_eq!(out[1].region_hint, Region::parse("US"));
+    assert!(out.iter().all(|c| c.operator.is_zero()));
 }
 
 /// An unrecognized on-chain hint must cost the node its locality bonus, not
@@ -94,8 +131,8 @@ fn an_unparseable_region_keeps_the_candidate_with_no_region() {
     let mut info = node_info(*key.as_bytes(), true);
     info.regionHint = "not-a-region".to_string();
     let c = candidate_from(&info, true).unwrap();
-    assert_eq!(c.region_hint, None, "unparseable, not rejected");
-    assert_eq!(c.eth_address, Address::repeat_byte(0xab));
+    assert_eq!(c.candidate.region_hint, None, "unparseable, not rejected");
+    assert_eq!(c.claimant, Address::repeat_byte(0xab));
 }
 
 /// `region` is parsed, not stored raw, so a fixture written with stray case
@@ -104,7 +141,7 @@ fn an_unparseable_region_keeps_the_candidate_with_no_region() {
 fn candidate(seed: u8, region: &str) -> NodeCandidate {
     NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(seed),
+        operator: Address::repeat_byte(seed),
         region_hint: Region::parse(region),
         multiaddrs: Bytes::new(),
     }
@@ -140,13 +177,13 @@ fn select_puts_same_region_first_and_caps_at_k() {
         let out = select_candidates(cands.clone(), Some("US"), 3);
         assert_eq!(out.len(), 3, "capped at k");
         // Both US entries come first, in either order.
-        let first_two: HashSet<Address> = out[..2].iter().map(|c| c.eth_address).collect();
+        let first_two: HashSet<Address> = out[..2].iter().map(|c| c.operator).collect();
         assert_eq!(
             first_two, us,
             "same-region candidates fill the leading slots"
         );
         assert!(
-            de.contains(&out[2].eth_address),
+            de.contains(&out[2].operator),
             "the last slot is a DE candidate"
         );
     }
@@ -165,7 +202,7 @@ fn select_samples_within_an_oversized_region_group() {
     for _ in 0..SHUFFLE_RUNS {
         let out = select_candidates(cands.clone(), Some("US"), 10);
         assert_eq!(out.len(), 10, "capped at k");
-        let mut ids: Vec<Address> = out.iter().map(|c| c.eth_address).collect();
+        let mut ids: Vec<Address> = out.iter().map(|c| c.operator).collect();
         assert!(
             ids.iter().all(|a| us.contains(a)),
             "a non-US candidate was picked while US candidates remained"
@@ -195,9 +232,9 @@ fn select_keeps_region_first_while_sampling_the_rest() {
     for _ in 0..SHUFFLE_RUNS {
         let out = select_candidates(cands.clone(), Some("US"), 5);
         assert_eq!(out.len(), 5, "capped at k");
-        let lead: HashSet<Address> = out[..3].iter().map(|c| c.eth_address).collect();
+        let lead: HashSet<Address> = out[..3].iter().map(|c| c.operator).collect();
         assert_eq!(lead, us, "all same-region candidates lead");
-        let tail: Vec<Address> = out[3..].iter().map(|c| c.eth_address).collect();
+        let tail: Vec<Address> = out[3..].iter().map(|c| c.operator).collect();
         assert!(
             tail.iter().all(|a| de.contains(a)),
             "the tail is drawn from the rest"
@@ -253,7 +290,7 @@ fn select_without_region_is_a_random_sample_capped_at_k() {
     //   draws a single-region set with p ≈ 0.033, so 16 in a row ≈ 1.6e-24.
     let mut cands: Vec<NodeCandidate> = (1u8..=10).map(|s| candidate(s, "US")).collect();
     cands.extend((11u8..=20).map(|s| candidate(s, "DE")));
-    let canonical: HashSet<Address> = cands.iter().map(|c| c.eth_address).collect();
+    let canonical: HashSet<Address> = cands.iter().map(|c| c.operator).collect();
     let us: HashSet<Address> = (1u8..=10).map(Address::repeat_byte).collect();
     // No region, a blank one, and an unrecognized code all skip the region
     // sort rather than sorting against a value that means nothing.
@@ -265,7 +302,7 @@ fn select_without_region_is_a_random_sample_capped_at_k() {
         for _ in 0..SHUFFLE_RUNS {
             let out = select_candidates(cands.clone(), region, SELECT_K);
             assert_eq!(out.len(), SELECT_K, "capped at k");
-            let ids: Vec<Address> = out.iter().map(|c| c.eth_address).collect();
+            let ids: Vec<Address> = out.iter().map(|c| c.operator).collect();
             assert!(
                 ids.iter().all(|a| canonical.contains(a)),
                 "selection invented candidates not in the input"
@@ -311,8 +348,8 @@ fn select_never_promotes_an_unparseable_region() {
     let cands = vec![candidate(1, "nonsense"), candidate(2, "US")];
     for _ in 0..SHUFFLE_RUNS {
         let out = select_candidates(cands.clone(), Some("US"), 5);
-        assert_eq!(out[0].eth_address, Address::repeat_byte(2));
-        assert_eq!(out[1].eth_address, Address::repeat_byte(1));
+        assert_eq!(out[0].operator, Address::repeat_byte(2));
+        assert_eq!(out[1].operator, Address::repeat_byte(1));
     }
 }
 
@@ -327,10 +364,10 @@ fn region_allowlist_filters_present_regions_only() {
     let allow = [Region::parse("US").expect("valid")];
     let out =
         select_candidates_filtered(vec![us.clone(), de.clone(), none.clone()], None, 10, &allow);
-    let addrs: Vec<_> = out.iter().map(|c| c.eth_address).collect();
-    assert!(addrs.contains(&us.eth_address));
-    assert!(addrs.contains(&none.eth_address));
-    assert!(!addrs.contains(&de.eth_address));
+    let addrs: Vec<_> = out.iter().map(|c| c.operator).collect();
+    assert!(addrs.contains(&us.operator));
+    assert!(addrs.contains(&none.operator));
+    assert!(!addrs.contains(&de.operator));
 }
 
 /// An empty allowlist is a no-op: every candidate survives, regardless of
@@ -364,10 +401,10 @@ fn addr(seed: u8) -> Address {
 /// from `candidate(seed, region)` above because `admit_sources` tests need
 /// the node id and operator address to vary independently (several nodes
 /// under the same operator).
-fn cand(node_id: PublicKey, eth_address: Address, region: Option<&str>) -> NodeCandidate {
+fn cand(node_id: PublicKey, operator: Address, region: Option<&str>) -> NodeCandidate {
     NodeCandidate {
         node_id,
-        eth_address,
+        operator,
         region_hint: region.and_then(Region::parse),
         multiaddrs: Bytes::new(),
     }
@@ -426,8 +463,24 @@ fn admit_sources_leaves_slots_empty_rather_than_repeating() {
     ];
     let out = admit_sources(ranked, 4);
     assert_eq!(
-        out.iter().map(|c| c.eth_address).collect::<Vec<_>>(),
+        out.iter().map(|c| c.operator).collect::<Vec<_>>(),
         vec![addr(1), addr(2)]
+    );
+}
+
+/// A candidate whose node has not answered names no operator, so it has no
+/// provider to pay and is not admitted.
+#[test]
+fn admit_sources_leaves_out_a_node_with_no_operator() {
+    let ranked = vec![
+        cand(pk(1), Address::ZERO, None),
+        cand(pk(2), addr(2), None),
+        cand(pk(3), Address::ZERO, None),
+    ];
+    let out = admit_sources(ranked, 3);
+    assert_eq!(
+        out.iter().map(|c| c.node_id).collect::<Vec<_>>(),
+        vec![pk(2)]
     );
 }
 
@@ -746,6 +799,15 @@ fn seed_store(data_dir: &Path, peers: &[NodeCandidate], now: u64) {
     }
 }
 
+/// Node `seed` as a registry row lists it: no operator, which only the
+/// node's answer names.
+fn row(seed: u8, region: &str) -> NodeCandidate {
+    NodeCandidate {
+        operator: Address::ZERO,
+        ..candidate(seed, region)
+    }
+}
+
 /// The identities the store at `data_dir` currently holds, projected back
 /// to [`NodeCandidate`]s (order-independent — callers compare as sets).
 fn store_candidates(data_dir: &Path) -> Vec<NodeCandidate> {
@@ -759,7 +821,7 @@ fn store_candidates(data_dir: &Path) -> Vec<NodeCandidate> {
 #[test]
 fn successful_read_persists_identities_and_warns_about_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let peers = vec![candidate(5, "FR")];
+    let peers = vec![row(5, "FR")];
     let out = resolve_bootstrap(Ok(peers.clone()), dir.path()).unwrap();
     assert!(out.warning().is_none(), "a healthy bootstrap is quiet");
     assert_eq!(out.into_peers(), peers);
@@ -769,7 +831,7 @@ fn successful_read_persists_identities_and_warns_about_nothing() {
 #[test]
 fn registry_failure_falls_back_to_the_store() {
     let dir = tempfile::tempdir().unwrap();
-    let peers = vec![candidate(3, "US"), candidate(4, "DE")];
+    let peers = vec![row(3, "US"), row(4, "DE")];
     seed_store(dir.path(), &peers, now_secs());
 
     let out = resolve_bootstrap(Err(anyhow::anyhow!("rpc down")), dir.path()).unwrap();
@@ -801,11 +863,7 @@ fn registry_failure_warning_reports_identity_staleness() {
     let dir = tempfile::tempdir().unwrap();
     let now = now_secs();
     let stale_secs = 3 * 3_600; // 3 hours old
-    seed_store(
-        dir.path(),
-        &[candidate(9, "JP")],
-        now.saturating_sub(stale_secs),
-    );
+    seed_store(dir.path(), &[row(9, "JP")], now.saturating_sub(stale_secs));
 
     let out = resolve_bootstrap(Err(anyhow::anyhow!("rpc down")), dir.path()).unwrap();
     let warning = out.warning().unwrap();
@@ -828,14 +886,14 @@ fn registry_failure_excludes_prunable_identities_from_the_fallback() {
     // "just now" and not.
     store
         .upsert_identity(
-            &candidate(1, "DE"),
+            &row(1, "DE"),
             now.saturating_sub(cfg.identity_prune_secs + 1),
         )
         .unwrap();
-    store.upsert_identity(&candidate(2, "DE"), now).unwrap();
+    store.upsert_identity(&row(2, "DE"), now).unwrap();
 
     let out = resolve_bootstrap(Err(anyhow::anyhow!("rpc down")), dir.path()).unwrap();
-    assert_eq!(out.into_peers(), vec![candidate(2, "DE")]);
+    assert_eq!(out.into_peers(), vec![row(2, "DE")]);
 }
 
 /// The `--timeout-ms` bound must not cost a client its outage protection
@@ -851,7 +909,7 @@ fn registry_failure_excludes_prunable_identities_from_the_fallback() {
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_registry_read_still_falls_back_to_the_store() {
     let dir = tempfile::tempdir().unwrap();
-    let peers = vec![candidate(7, "US")];
+    let peers = vec![row(7, "US")];
     seed_store(dir.path(), &peers, now_secs());
 
     // A listener that is never accepted: the kernel completes the
@@ -915,7 +973,7 @@ fn an_empty_store_adds_nothing_to_the_error() {
 #[test]
 fn an_empty_registry_read_leaves_a_populated_store_intact() {
     let dir = tempfile::tempdir().unwrap();
-    let peers = vec![candidate(6, "US")];
+    let peers = vec![row(6, "US")];
     seed_store(dir.path(), &peers, now_secs());
     assert!(
         resolve_bootstrap(Ok(Vec::new()), dir.path())
@@ -934,7 +992,7 @@ fn an_empty_registry_read_does_not_prune_a_stale_identity() {
     // emptied registry is not a reason to discard the last known-good
     // identities, so the stale entry must survive untouched.
     let dir = tempfile::tempdir().unwrap();
-    let peers = vec![candidate(7, "DE")];
+    let peers = vec![row(7, "DE")];
     let stale_seen_at = now_secs()
         .saturating_sub(crate::peer_store::IDENTITY_PRUNE_SECS)
         .saturating_sub(1);
@@ -957,7 +1015,7 @@ fn an_empty_registry_read_does_not_prune_a_stale_identity() {
 fn warming(seed: u8, rtt_ms: f64) -> WarmingCandidate {
     WarmingCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(seed),
+        operator: Address::repeat_byte(seed),
         rtt_ms,
         multiaddrs: Bytes::new(),
         payment_pools: None,
@@ -987,8 +1045,8 @@ fn proxy_warming_picks_qualifying_candidates_nearest_first() {
     let cands = vec![warming(1, 80.0), warming(2, 290.0), warming(3, 30.0)];
     let order = proxy_warming_order(300.0, 100.0, 20.0, &cands);
     assert_eq!(order.len(), 2);
-    assert_eq!(order[0].eth_address, Address::repeat_byte(3)); // 30ms first
-    assert_eq!(order[1].eth_address, Address::repeat_byte(1)); // then 80ms
+    assert_eq!(order[0].operator, Address::repeat_byte(3)); // 30ms first
+    assert_eq!(order[1].operator, Address::repeat_byte(1)); // then 80ms
 }
 
 /// A NaN best-holder RTT must fail closed (route direct) rather than sneak
@@ -1012,5 +1070,5 @@ fn non_finite_candidate_rtt_is_filtered_out() {
     let cands = vec![warming(1, f64::NAN), warming(2, 30.0)];
     let order = proxy_warming_order(300.0, 100.0, 20.0, &cands);
     assert_eq!(order.len(), 1);
-    assert_eq!(order[0].eth_address, Address::repeat_byte(2));
+    assert_eq!(order[0].operator, Address::repeat_byte(2));
 }

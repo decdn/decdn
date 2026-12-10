@@ -16,7 +16,7 @@ use jsonrpsee::core::client::Error as JsonRpcClientError;
 use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
 use serde::Serialize;
 
-use decdn_client::discovery::{self, NodeCandidate};
+use decdn_client::discovery::{self, NodeClaim};
 use decdn_common::admin::{
     AdminRpcClient, BindingStatus, DrainRequest, DrainResponse, EarningsPeriod, EarningsRequest,
     EarningsResponse, EvictRequest, EvictResponse, HealthResponse, LaneSnapshot, LanesResponse,
@@ -1434,11 +1434,13 @@ fn format_interval(secs: u64) -> String {
 
 /// `decdn node lookup` — client-side discovery of active nodes via
 /// `OperatorRegistry.getRegisteredNodes` (#1481). The listing loads no keystore:
-/// [`discovery::active_nodes`] builds its own signer-less read-only provider,
+/// [`discovery::active_claims`] builds its own signer-less read-only provider,
 /// so `chain_ctx::resolve`'s `keystore`/`data_dir` outputs are unused here.
 ///
-/// Filters (`--node-id`, `--region`) are applied by the pure, network-free
-/// `filter_candidates`, and the candidates are printed as listed.
+/// Each row is one registry claim: a node id and the operator address that
+/// claims it, so a node several addresses claim lists once per claim. Filters
+/// (`--node-id`, `--region`) are applied by the pure, network-free
+/// `filter_candidates`, and the claims are printed as listed.
 pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_config(config_path)?.file;
@@ -1461,7 +1463,7 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
         })
         .transpose()?;
 
-    let candidates = discovery::active_nodes(&resolved.rpc_url, resolved.operator_registry_address)
+    let claims = discovery::active_claims(&resolved.rpc_url, resolved.operator_registry_address)
         .await
         .with_context(|| {
             format!(
@@ -1469,7 +1471,7 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
                 resolved.operator_registry_address
             )
         })?;
-    let rows = filter_candidates(candidates, node_id, region);
+    let rows = filter_candidates(claims, node_id, region);
 
     let mut out = io::stdout().lock();
     if args.chain.common.json {
@@ -1483,20 +1485,20 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
     Ok(())
 }
 
-/// Network-free filter over active-node candidates: exact `node_id` match
+/// Network-free filter over active registry claims: exact `node_id` match
 /// and/or exact `region` match. `None` on either axis means "no filter on
-/// that axis" — with both `None` every candidate passes through unchanged.
+/// that axis": with both `None` every claim passes through unchanged.
 /// Kept pure and separate from [`lookup`] so it is unit-testable without a
 /// chain or network (#1481).
 fn filter_candidates(
-    candidates: Vec<NodeCandidate>,
+    claims: Vec<NodeClaim>,
     node_id: Option<PublicKey>,
     region: Option<Region>,
-) -> Vec<NodeCandidate> {
-    candidates
+) -> Vec<NodeClaim> {
+    claims
         .into_iter()
-        .filter(|c| node_id.is_none_or(|id| c.node_id == id))
-        .filter(|c| region.is_none_or(|r| c.region_hint == Some(r)))
+        .filter(|c| node_id.is_none_or(|id| c.candidate.node_id == id))
+        .filter(|c| region.is_none_or(|r| c.candidate.region_hint == Some(r)))
         .collect()
 }
 
@@ -1509,25 +1511,27 @@ fn node_id_hex(node_id: &PublicKey) -> String {
 /// Write the `decdn node lookup` result as a human table. Pure (`&mut impl
 /// Write`) so the layout is unit-testable without a chain or network,
 /// mirroring [`write_lanes_table`].
-fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeCandidate]) -> io::Result<()> {
+fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeClaim]) -> io::Result<()> {
     writeln!(w, "nodes={}", rows.len())?;
     if rows.is_empty() {
         return writeln!(w, "(no matching active nodes)");
     }
     writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
     for r in rows {
-        let node_preview = short_node_id(&node_id_hex(&r.node_id));
+        let node_preview = short_node_id(&node_id_hex(&r.candidate.node_id));
         let region = r
+            .candidate
             .region_hint
             .map_or_else(|| "?".to_string(), |x| x.to_string());
-        writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.eth_address)?;
+        writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.claimant)?;
     }
     Ok(())
 }
 
-/// `--json` array element for `decdn node lookup` — mirrors the
+/// `--json` array element for `decdn node lookup`: mirrors the
 /// `lane list --json` convention (stable string encoding, one Serialize
-/// view per row). `node_id`/`eth_address` are `0x…` hex strings;
+/// view per row). `node_id`/`eth_address` are `0x…` hex strings, and
+/// `eth_address` is the registry address that claims the node;
 /// `region_hint` is `null` for a node with no (or unparseable) region hint.
 #[derive(Serialize)]
 struct LookupJson {
@@ -1536,12 +1540,12 @@ struct LookupJson {
     region_hint: Option<String>,
 }
 
-impl From<&NodeCandidate> for LookupJson {
-    fn from(r: &NodeCandidate) -> Self {
+impl From<&NodeClaim> for LookupJson {
+    fn from(r: &NodeClaim) -> Self {
         Self {
-            node_id: node_id_hex(&r.node_id),
-            eth_address: r.eth_address.to_string(),
-            region_hint: r.region_hint.map(|region| region.to_string()),
+            node_id: node_id_hex(&r.candidate.node_id),
+            eth_address: r.claimant.to_string(),
+            region_hint: r.candidate.region_hint.map(|region| region.to_string()),
         }
     }
 }

@@ -1049,12 +1049,15 @@ fn write_dry_run_human_renders_multi_origin_kinds_in_declared_order() -> anyhow:
 
 /// `filter_candidates` (#1481): network-free filtering behind `decdn node
 /// lookup`, unit-tested without a chain or network per the task brief.
-fn lookup_candidate(seed: u8, region: &str) -> decdn_client::discovery::NodeCandidate {
-    decdn_client::discovery::NodeCandidate {
-        node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: alloy::primitives::Address::repeat_byte(seed),
-        region_hint: decdn_protocol::Region::parse(region),
-        multiaddrs: alloy::primitives::Bytes::new(),
+fn lookup_candidate(seed: u8, region: &str) -> decdn_client::discovery::NodeClaim {
+    decdn_client::discovery::NodeClaim {
+        candidate: decdn_client::discovery::NodeCandidate {
+            node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
+            operator: alloy::primitives::Address::ZERO,
+            region_hint: decdn_protocol::Region::parse(region),
+            multiaddrs: alloy::primitives::Bytes::new(),
+        },
+        claimant: alloy::primitives::Address::repeat_byte(seed),
     }
 }
 
@@ -1069,8 +1072,21 @@ fn filter_candidates_no_filter_returns_all() {
 fn filter_candidates_exact_node_id_match() {
     let a = lookup_candidate(1, "US");
     let b = lookup_candidate(2, "EU");
-    let out = filter_candidates(vec![a.clone(), b], Some(a.node_id), None);
+    let out = filter_candidates(vec![a.clone(), b], Some(a.candidate.node_id), None);
     assert_eq!(out, vec![a]);
+}
+
+/// The listing prints the registry address that claims each node, one row
+/// per claim.
+#[test]
+fn the_lookup_table_prints_each_claimant() {
+    let mut buf = Vec::new();
+    write_lookup_table(&mut buf, &[lookup_candidate(7, "US")]).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains(&alloy::primitives::Address::repeat_byte(7).to_string()),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1092,7 +1108,7 @@ fn filter_candidates_node_id_and_region_combine() {
     let b = lookup_candidate(2, "US");
     let out = filter_candidates(
         vec![a.clone(), b],
-        Some(a.node_id),
+        Some(a.candidate.node_id),
         decdn_protocol::Region::parse("US"),
     );
     assert_eq!(out, vec![a]);

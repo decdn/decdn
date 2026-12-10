@@ -257,9 +257,9 @@ fn log_open_result(
     }
 }
 
-/// A peer-store sample: `(node_id, rtt_ms, rate_per_mb)` of one verified
-/// answer.
-pub(crate) type Sample = (PublicKey, f64, u64);
+/// A peer-store sample: `(node_id, rtt_ms, rate_per_mb, operator)` of one
+/// verified answer, `operator` the address its `operator_sig` recovered to.
+pub(crate) type Sample = (PublicKey, f64, u64, Address);
 
 /// One asked candidate, verified and classified ([`classify_open`]).
 pub(crate) enum OpenOutcome {
@@ -277,8 +277,9 @@ pub(crate) enum OpenOutcome {
     /// (`APP_ERR_TIMESTAMP_SKEW`): its clock and this machine's differ by more
     /// than 30 seconds.
     ClockSkewed,
-    /// The answer did not verify: its `operator_sig` did not recover to the
-    /// candidate's operator, or its coverage disagreed with its signed `ok`.
+    /// The answer did not verify: its `operator_sig` did not recover, an
+    /// echoed field or its size proof was wrong, or its coverage disagreed
+    /// with its signed `ok`.
     Unverifiable,
     /// The answer was verified but unusable: a size with no valid proof, or a
     /// refusal class discovery cannot act on.
@@ -531,7 +532,7 @@ fn warming_candidate(
 ) -> discovery::WarmingCandidate {
     discovery::WarmingCandidate {
         node_id: cand.node_id,
-        eth_address: cand.eth_address,
+        operator: cand.operator,
         rtt_ms,
         multiaddrs: cand.multiaddrs.clone(),
         payment_pools,
@@ -552,14 +553,13 @@ pub(crate) async fn open_candidate(
     hash: [u8; 32],
 ) -> anyhow::Result<OpenedStream> {
     let target = candidate_target(cand, relay);
-    open_at(&target, cand, spec, stream_domain, hash).await
+    open_at(&target, spec, stream_domain, hash).await
 }
 
 /// [`open_candidate`] at a dial `target` the caller built, such as a pinned
 /// node's with its `--addr`.
 pub(crate) async fn open_at(
     target: &EndpointAddr,
-    cand: &NodeCandidate,
     spec: OpenSpec<'_>,
     stream_domain: &alloy::sol_types::Eip712Domain,
     hash: [u8; 32],
@@ -568,7 +568,6 @@ pub(crate) async fn open_at(
         crate::discovery_open(
             spec.conns,
             target,
-            cand.eth_address,
             spec.ctx,
             stream_domain,
             hash,
@@ -596,7 +595,10 @@ pub(crate) async fn open_at(
 }
 
 /// Classify `cand`'s discovery open result `res`. The answer was verified
-/// before `res` holds it (ADR 005 § Signer binding); a verification fault is
+/// before `res` holds it (ADR 005 § Signer binding), and the candidate an
+/// outcome carries holds the operator the answer recovered to
+/// ([`NodeCandidate::operator`]): the provider its lane pays. A verification
+/// fault is
 /// [`OpenOutcome::Unverifiable`], requester-local policy with no reputation
 /// effect, because an answer that does not verify attributes nothing to
 /// anyone. A signed `NotFound` with a non-empty coverage is a partial holder
@@ -635,8 +637,13 @@ pub(crate) fn classify_open(
         opened.cancel();
         return (OpenOutcome::Unreachable, None);
     };
+    // The node's operator is whoever signed the answer.
+    let cand = &NodeCandidate {
+        operator: opened.operator(),
+        ..cand.clone()
+    };
     let rate_per_mb = opened.rate_per_mb();
-    let sample = (cand.node_id, rtt_ms, rate_per_mb);
+    let sample = (cand.node_id, rtt_ms, rate_per_mb, cand.operator);
     let over_ceiling = max_rate_per_mb > 0 && rate_per_mb > max_rate_per_mb;
     let payment_pools = opened.ext().payment_pools.clone();
     if !opened.served() {
@@ -710,8 +717,9 @@ pub(crate) fn classify_open(
 /// node that misses answers with its upstream's proven size, or a signed
 /// `NotFound` when it finds none. Every answer is
 /// verified before it can influence the order: value invariants, echoed-field
-/// correlation, `operator_sig` recovery to the candidate's on-chain operator
-/// address (ADR 005 § Signer binding), and the coverage against the signed `ok`. A
+/// correlation, `operator_sig` recovery to the node's operator address, which
+/// the lane then pays (ADR 005 § Signer binding), and the coverage against the
+/// signed `ok`. A
 /// candidate whose answer fails is dropped, exactly as for a timeout; it is
 /// requester-local policy and never scored against the peer. A holder that
 /// quotes above `spec.max_rate_per_mb` is dropped too.
@@ -985,7 +993,7 @@ pub(crate) fn failover_order(
             .iter()
             .map(|c| NodeCandidate {
                 node_id: c.node_id,
-                eth_address: c.eth_address,
+                operator: c.operator,
                 // As for a proxy lead: `region_hint` never rides along on a
                 // candidate the client assembled from measured RTTs alone.
                 region_hint: None,
@@ -1024,7 +1032,7 @@ pub(crate) fn failover_order(
         .map(|nearest| (nearest.node_id, nearest.rtt_ms, best_holder_rtt));
     let proxies = proxy_order.iter().map(|proxy| NodeCandidate {
         node_id: proxy.node_id,
-        eth_address: proxy.eth_address,
+        operator: proxy.operator,
         // Region deliberately dropped rather than carried over: ADR 037
         // §"Ranking key is measured RTT only" forbids region from influencing
         // warming, and `region_hint` is only ever read by `select_candidates`'
@@ -1162,9 +1170,10 @@ fn store_fast_path(
     // Require BOTH a fresh, unsuppressed latency sample AND a non-prunable
     // identity — symmetric with `resolve_bootstrap`'s outage-fallback filter. A
     // stats-only placeholder that `record_sample` created for an unknown peer
-    // carries `eth_address: Address::ZERO` and `identity_seen_at_secs == 0`, so
-    // it is always `identity_prunable` and can never project a `0x0` payment
-    // lane into a fetch here.
+    // carries `identity_seen_at_secs == 0`, so it is always
+    // `identity_prunable`. A record whose node never answered holds no
+    // operator, and `admit_sources` leaves it out: no `0x0` payment lane is
+    // ever projected into a fetch here.
     let mut fresh: Vec<_> = store
         .load_all()
         .into_iter()
@@ -1350,13 +1359,13 @@ pub(crate) fn select_up_to(
 
 /// Persist a discovery session's identity + answer stats off the fetch's
 /// critical path: `upsert_identity` for every registry candidate (whether or
-/// not it was asked), `record_sample` for each answer's triple, then
+/// not it was asked), `record_sample` for each answer's [`Sample`], then
 /// `prune_and_cap` to bound store growth. Never awaited on the fetch path —
 /// the returned handle exists so tests can await it for determinism.
 pub(crate) fn spawn_harvest(
     data_dir: &Path,
     registry: Vec<NodeCandidate>,
-    samples: Vec<(PublicKey, f64, u64)>,
+    samples: Vec<Sample>,
 ) -> tokio::task::JoinHandle<()> {
     let dir = data_dir.to_path_buf();
     tokio::spawn(async move {
@@ -1382,7 +1391,7 @@ struct HarvestTally {
 fn harvest(
     store: &crate::PeerStore,
     registry: &[NodeCandidate],
-    samples: Vec<(PublicKey, f64, u64)>,
+    samples: Vec<Sample>,
     now: u64,
     cfg: &crate::StoreConfig,
 ) -> HarvestTally {
@@ -1404,8 +1413,8 @@ fn harvest(
             store.upsert_identity(cand, now),
         );
     }
-    for (node_id, rtt_ms, rate) in samples {
-        let written = store.record_sample(&node_id, rtt_ms, rate, now, cfg);
+    for (node_id, rtt_ms, rate, operator) in samples {
+        let written = store.record_sample(&node_id, rtt_ms, rate, operator, now, cfg);
         file(&node_id, "an answer sample", written);
     }
     if let Err(e) = store.prune_and_cap(now, cfg) {
@@ -1430,8 +1439,8 @@ pub fn now_secs() -> u64 {
 }
 
 /// A holder resolution that only the user's configuration can fix: a missing
-/// `operator_registry_address`, a malformed `--node-id` or `--provider-address`,
-/// or answers whose signatures do not recover to their operators.
+/// `operator_registry_address`, a malformed `--node-id`, or answers whose
+/// signatures do not recover.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ResolveConfigFault(pub String);
@@ -1481,8 +1490,8 @@ pub struct ResolvedTargets {
     /// there (as everywhere else) reads as "no measured coverage", a full
     /// holder.
     pub(crate) coverage_by_node: HashMap<PublicKey, decdn_protocol::Coverage>,
-    /// `(node_id, rtt_ms, rate_per_mb)` for each node whose answer verified
-    /// in this round, the RTT read as the answer arrived.
+    /// `(node_id, rtt_ms, rate_per_mb, operator)` for each node whose answer
+    /// verified in this round, the RTT read as the answer arrived.
     pub(crate) samples: Vec<Sample>,
     /// Each verified answer's sample with the connection it came on. The
     /// fetch reads each connection's path RTT again once its lanes have run,
@@ -1546,10 +1555,10 @@ impl ResolvedTargets {
         )
     }
 
-    /// Each candidate's signed per-MiB rate, in failover order: the rate its
-    /// answer in this resolve signed, else the rate the peer store last
-    /// recorded for it ([`crate::quote::store_rate`]). A candidate with
-    /// neither is left out. `decdn get` prints its estimate from these
+    /// Each candidate's signed per-MiB rate and operator, in failover order:
+    /// the ones its answer in this resolve signed, else the ones the peer
+    /// store last recorded for it ([`crate::quote::store_rate`]). A candidate
+    /// with neither is left out. `decdn get` prints its estimate from these
     /// before the pull starts (#2600).
     #[doc(hidden)]
     #[must_use]
@@ -1557,16 +1566,17 @@ impl ResolvedTargets {
         self.candidates
             .iter()
             .filter_map(|c| {
-                let answered = self
+                let (rate_per_mb, provider) = self
                     .samples
                     .iter()
-                    .find(|(node_id, _, _)| *node_id == c.node_id)
-                    .map(|&(_, _, rate)| rate);
-                let rate_per_mb = answered.or_else(|| {
-                    crate::quote::store_rate(store, &c.node_id, now_secs()).map(|(_, rate)| rate)
-                })?;
+                    .find(|(node_id, _, _, _)| *node_id == c.node_id)
+                    .map(|&(_, _, rate, operator)| (rate, operator))
+                    .or_else(|| {
+                        crate::quote::store_rate(store, &c.node_id, now_secs())
+                            .map(|(_, rate, operator)| (rate, operator))
+                    })?;
                 Some(crate::quote::RateHint {
-                    provider: c.eth_address,
+                    provider,
                     rate_per_mb,
                 })
             })
@@ -1574,15 +1584,14 @@ impl ResolvedTargets {
     }
 }
 
-/// The one holder of a pinned `--node-id` at `provider`, with no size.
-/// A fetch that knows the blob's size ([`OpenOpts::known_size`]) takes that
-/// as its first size; any other fetch takes one from an open of the node
-/// ([`open_pinned`]).
-pub(crate) fn pinned_targets(node_id: PublicKey, provider: Address) -> ResolvedTargets {
+/// The one candidate of a pinned `--node-id` whose answer recovered to
+/// `operator` (`Address::ZERO` when no answer verified, which makes no
+/// holder), with no size. [`open_pinned`] fills in the size its open proves.
+pub(crate) fn pinned_targets(node_id: PublicKey, operator: Address) -> ResolvedTargets {
     ResolvedTargets {
         candidates: vec![NodeCandidate {
             node_id,
-            eth_address: provider,
+            operator,
             region_hint: None,
             // A `--node-id`-pinned target takes its direct address from
             // `--addr` at the dial site, not from the registry.
@@ -1603,8 +1612,8 @@ pub(crate) fn pinned_targets(node_id: PublicKey, provider: Address) -> ResolvedT
 
 /// Resolve the holders to fetch from (#1174): the pinned node as the one
 /// holder, with the size its open proves as the fetch's size, or
-/// auto-discovery (#936) when nothing is pinned (deriving each provider from
-/// its node's registry entry), in failover order. The acquire loop stripes
+/// auto-discovery (#936) when nothing is pinned, in failover order. Each
+/// holder's provider is the operator its node's answer recovered to. The acquire loop stripes
 /// across them; a set that goes stale is refreshed by a later discovery with
 /// [`DiscoveryOptions::rediscover`] forced, which reads the registry rather
 /// than the peer store. `open` says where the round's start is recorded and
@@ -1621,19 +1630,20 @@ pub async fn resolve_target_node(
     hash: [u8; 32],
     open: OpenOpts<'_>,
 ) -> anyhow::Result<ResolvedTargets> {
-    // The pinned open reads a proven size and is no reachability pre-check: a
-    // failed open ends nothing, and a known size needs no open. The endpoint
-    // is discovery-enabled, so a node id resolves through its discovery and
+    // The pinned open names the operator the node's lane pays and reads a
+    // proven size; it is no reachability pre-check: a failed open ends
+    // nothing, and a rediscovery asks the node again. The endpoint is
+    // discovery-enabled, so a node id resolves through its discovery and
     // default relays even with no direct address or configured relay. A
     // pinned node is its own only holder: a fault cools it and the fetch
     // waits for it to return.
     if let Some(pinned) = opts.pinned {
-        if let Some(size) = open.known_size {
-            let mut targets = pinned_targets(pinned.node_id, pinned.provider);
-            targets.size_hint = Some(size);
-            return Ok(targets);
+        let known = open.known_size;
+        let mut targets = open_pinned(chain, relays.first().cloned(), pinned, hash, open).await;
+        if targets.size_hint.is_none() {
+            targets.size_hint = known;
         }
-        return Ok(open_pinned(chain, relays.first().cloned(), pinned, hash, open).await);
+        return Ok(targets);
     }
 
     chain.verify().await?;
@@ -1658,7 +1668,7 @@ pub async fn resolve_target_node(
                 "  * {} / {} / {}",
                 c.region_hint.as_ref().map_or("??", |r| r.as_str()),
                 node_id_tail(&c.node_id),
-                short_address(&c.eth_address),
+                short_address(&c.operator),
             );
         }
     }
@@ -1695,7 +1705,7 @@ pub(crate) fn pinned_target(
 ) -> (NodeCandidate, EndpointAddr) {
     let cand = NodeCandidate {
         node_id: pinned.node_id,
-        eth_address: pinned.provider,
+        operator: Address::ZERO,
         region_hint: None,
         multiaddrs: Bytes::new(),
     };
@@ -1707,11 +1717,12 @@ pub(crate) fn pinned_target(
 }
 
 /// The pinned node as its own only holder, opened for the fetch's first leg
-/// (`open.spec.span`): the size its answer proves is the
-/// fetch's size, and its stream is the first leg's, which the fetch adopts.
-/// An open that fails, that does not verify, or that the node refuses leaves
-/// the size to the lane's own open: the node stays the fetch's only holder
-/// either way.
+/// (`open.spec.span`): the operator its answer recovers to is the provider
+/// its lane pays, the size its answer proves is the fetch's size, and its
+/// stream is the first leg's, which the fetch adopts. An answer the node
+/// refuses still names the operator, and the lane asks the node again. An
+/// open that fails or does not verify names no operator, so it makes no
+/// holder: the fetch's next rediscovery opens the node again.
 pub(crate) async fn open_pinned(
     chain: &ChainConfig,
     relay: Option<RelayUrl>,
@@ -1731,7 +1742,6 @@ pub(crate) async fn open_pinned(
     let res = crate::discovery_open(
         open.spec.conns,
         &target,
-        cand.eth_address,
         open.spec.ctx,
         &stream_dom,
         hash,
@@ -1748,7 +1758,12 @@ pub(crate) async fn open_pinned(
             "the pinned node did not serve this blob at its open; the lane asks it again"
         );
     }
-    let mut targets = pinned_targets(pinned.node_id, pinned.provider);
+    let operator = match &outcome {
+        OpenOutcome::Holder(holder, _) => holder.candidate.operator,
+        OpenOutcome::NonHolder(candidate, _) => candidate.operator,
+        _ => Address::ZERO,
+    };
+    let mut targets = pinned_targets(pinned.node_id, operator);
     targets.size_hint = answered_size_hint(&outcome);
     if let Some(opened) = opened {
         targets.opened = OpenedSlot::new(HashMap::from([(pinned.node_id, opened)]));

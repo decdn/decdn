@@ -809,17 +809,9 @@ pub(crate) async fn bundle_pull(
         dest.path != Path::new("-"),
         "`-o -` (stdout) does not take a bundle pull"
     );
-    // Validate the flag combination first — BEFORE the dry-run short-circuit — so a
-    // bad combo (e.g. `--provider-address` without `--node-id`) or an unusable
-    // timeout pair is rejected even for `--dry-run`. This rule does not run at
-    // parse time, so `bundle_pull` calls it BEFORE the dry-run short-circuit. It
-    // is cheap and side-effect-free.
-    args.common.validate()?;
-
-    // Compile the entry selection BEFORE the dry-run short-circuit — same
-    // rationale as `validate()`: a malformed glob is rejected before any
-    // network, chain, or keystore work, and `--dry-run` reflects the filtered
-    // plan too.
+    // Compile the entry selection BEFORE the dry-run short-circuit: a malformed
+    // glob is rejected before any network, chain, or keystore work, and
+    // `--dry-run` reflects the filtered plan too.
     let entry = match &uri.target {
         UriTarget::BundleEntry(path) => Some(path.clone()),
         _ => None,
@@ -1503,7 +1495,7 @@ fn json_plan(out: &str, entries: &[ManifestEntry]) -> serde_json::Value {
 /// file the pull may replace ([`refuse_foreign`]), as a real run does. A
 /// quote that fails prints a warning, and `quote: null` with its
 /// `quote_error` under `--json`, except a fault the real run fails on too (an
-/// invalid or malformed `--node-id`/`--provider-address`, or answer
+/// invalid or malformed `--node-id`, or answer
 /// signatures that do not recover to their operators), which fails the dry
 /// run, and any failure under `--fetch-manifest` ([`price::dry_run_quote`]).
 async fn dry_run(
@@ -1514,7 +1506,7 @@ async fn dry_run(
     config_path: Option<&Path>,
 ) -> anyhow::Result<()> {
     // Parse the discovery pins first, as the quote does: a malformed
-    // `--node-id` or `--provider-address` fails every dry run, with or
+    // `--node-id` fails every dry run, with or
     // without a cached manifest, before any network or keystore.
     fetch::discovery_options(&args.common)?;
     let Some((manifest, host)) =

@@ -34,7 +34,7 @@ use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
     Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
-    now_secs, pinned_targets, resolve_target_node, spawn_harvest,
+    now_secs, open_pinned, resolve_target_node, spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
@@ -372,8 +372,8 @@ where
             let Some(node_id) = self.lock_nodes().get(&holder.provider).map(|n| n.node_id) else {
                 continue;
             };
-            if let Some(&(_, _, rate_per_mb)) =
-                targets.samples.iter().find(|(id, _, _)| *id == node_id)
+            if let Some(&(_, _, rate_per_mb, _)) =
+                targets.samples.iter().find(|(id, _, _, _)| *id == node_id)
             {
                 self.rate_ceiling(holder.provider).note_quote(rate_per_mb);
             }
@@ -763,12 +763,12 @@ where
         }
         let samples = answers
             .into_iter()
-            .map(|((node_id, rtt_ms, rate_per_mb), conn)| {
+            .map(|((node_id, rtt_ms, rate_per_mb, operator), conn)| {
                 let rtt_ms = conn
                     .as_ref()
                     .and_then(crate::opened::path_rtt_ms)
                     .unwrap_or(rtt_ms);
-                (node_id, rtt_ms, rate_per_mb)
+                (node_id, rtt_ms, rate_per_mb, operator)
             })
             .collect();
         drop(spawn_harvest(&self.deps.site.data_dir, Vec::new(), samples));
@@ -1017,10 +1017,30 @@ where
 
     fn discover(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
         Box::pin(async move {
-            // A pinned node is the only holder a rediscovery can find, and only
-            // the fetch's first size reads an answer's size, so it opens nothing.
+            // A pinned node is the only holder a rediscovery can find. It is
+            // asked again: its answer names the operator its lane pays.
             if let Some(pinned) = self.discovery.pinned {
-                return Ok(self.holders_from(&pinned_targets(pinned.node_id, pinned.provider)));
+                let ctx = self.discovery_ctx().await?;
+                let open = OpenOpts {
+                    marks: None,
+                    known_size: None,
+                    spec: OpenSpec {
+                        conns: self.deps.connections,
+                        ctx: &ctx,
+                        namespace_id: self.deps.namespace_id,
+                        span: (0, 0),
+                        max_rate_per_mb: self.deps.max_rate_per_mb,
+                    },
+                };
+                let targets = open_pinned(
+                    self.deps.chain,
+                    self.relays.first().cloned(),
+                    pinned,
+                    hash,
+                    open,
+                )
+                .await;
+                return Ok(self.holders_from(&targets));
             }
             // A fresh look: skip the peer store's fast path. The round
             // returns at its first holder that serves the blob, and its
@@ -1219,10 +1239,11 @@ pub(crate) fn late_join(
 }
 
 /// The [`Holder`] for a late `join`, its node indexed in `nodes` for
-/// `connect`, or `None` when `nodes` already has a node of the join's
-/// operator: one node per operator, and the node the set already has answered
-/// first, as in [`holders_from`]. A holder carries its answered coverage; a
-/// warming proxy carries none and is not a discovered holder.
+/// `connect`, or `None` when `nodes` already has a node of the operator the
+/// join's answer recovered to: one node per operator, and the node the set
+/// already has answered first, as in [`holders_from`]. A holder carries its
+/// answered coverage; a warming proxy carries none and is not a discovered
+/// holder.
 pub(crate) fn admit_late(
     nodes: &mut HashMap<Address, NodeCandidate>,
     join: LateJoin,
@@ -1230,7 +1251,7 @@ pub(crate) fn admit_late(
     let (candidate, holder) = match join {
         LateJoin::Holder(discovered) => {
             let holder = Holder {
-                provider: discovered.candidate.eth_address,
+                provider: discovered.candidate.operator,
                 coverage: Some(discovered.coverage),
                 rank: discovered.rtt_ms,
                 discovered_holder: true,
@@ -1239,30 +1260,33 @@ pub(crate) fn admit_late(
         }
         LateJoin::Proxy(proxy) => {
             let holder = Holder {
-                provider: proxy.eth_address,
+                provider: proxy.operator,
                 coverage: None,
                 rank: proxy.rtt_ms,
                 discovered_holder: false,
             };
             let candidate = NodeCandidate {
                 node_id: proxy.node_id,
-                eth_address: proxy.eth_address,
+                operator: proxy.operator,
                 region_hint: None,
                 multiaddrs: proxy.multiaddrs,
             };
             (candidate, holder)
         }
     };
-    if nodes.contains_key(&candidate.eth_address) {
+    if candidate.operator.is_zero() || nodes.contains_key(&candidate.operator) {
         return None;
     }
-    nodes.insert(candidate.eth_address, candidate);
+    nodes.insert(candidate.operator, candidate);
     Some(holder)
 }
 
 /// The holders `targets` names, in its order, one per operator: a candidate
-/// whose on-chain provider already has a holder is skipped, so the higher
-/// ranked node wins (the rule of [`crate::discovery::admit_sources`]).
+/// whose answer recovered to an operator that already has a holder is
+/// skipped, so the higher ranked node wins (the rule of
+/// [`crate::discovery::admit_sources`]). A candidate whose node has not
+/// answered names no operator (`Address::ZERO`) and is no holder: a lane pays
+/// only an operator a verified answer recovered to.
 /// Each holder carries its answered coverage (`None`, a full holder, when
 /// nothing was measured) and its measured RTT, or its rank in the order when
 /// it was not asked. A candidate with measured coverage, and a pinned
@@ -1287,7 +1311,7 @@ pub(crate) fn holders_from(
     let rtt: HashMap<_, f64> = targets
         .samples
         .iter()
-        .map(|&(node_id, rtt_ms, _)| (node_id, rtt_ms))
+        .map(|&(node_id, rtt_ms, _, _)| (node_id, rtt_ms))
         .collect();
     let rtt_of = |rank: usize, candidate: &NodeCandidate| {
         rtt.get(&candidate.node_id)
@@ -1306,7 +1330,8 @@ pub(crate) fn holders_from(
         .next_up();
     let mut holders: Vec<Holder> = Vec::with_capacity(targets.candidates.len());
     for (rank, candidate) in targets.candidates.iter().enumerate() {
-        if holders.iter().any(|h| h.provider == candidate.eth_address) {
+        if candidate.operator.is_zero() || holders.iter().any(|h| h.provider == candidate.operator)
+        {
             continue;
         }
         let coverage = targets.coverage_by_node.get(&candidate.node_id).cloned();
@@ -1317,12 +1342,12 @@ pub(crate) fn holders_from(
                 rtt_of(rank, candidate).max(served_floor)
             };
         holders.push(Holder {
-            provider: candidate.eth_address,
+            provider: candidate.operator,
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
             rank: rtt_ms,
         });
-        nodes.insert(candidate.eth_address, candidate.clone());
+        nodes.insert(candidate.operator, candidate.clone());
     }
     holders
 }

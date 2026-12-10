@@ -263,16 +263,8 @@ fn blob_quotes(j: &Journey) -> anyhow::Result<()> {
 
     // (3) A pinned node is opened alone.
     let node_id = j.cheap.node_id().to_string();
-    let provider = j.cheap.operator_addr().to_string();
     let addr = format!("127.0.0.1:{}", j.cheap.bind_port());
-    let pinned = j.blob_quote(&[
-        "--node-id",
-        &node_id,
-        "--provider-address",
-        &provider,
-        "--addr",
-        &addr,
-    ])?;
+    let pinned = j.blob_quote(&["--node-id", &node_id, "--addr", &addr])?;
     assert_eq!(pinned["nodes_opened"], 1, "{pinned}");
     assert_eq!(pinned["rate_max_per_mib"], CHEAP_RATE, "{pinned}");
 

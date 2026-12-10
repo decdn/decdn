@@ -16,7 +16,6 @@ fn common() -> cli::ClientFetchArgs {
         rediscover: false,
         addr: None,
         relay_url: None,
-        provider_address: Some("0x0000000000000000000000000000000000000001".into()),
         governance: cli::GovernanceChainArgs::default(),
         payment: cli::PoolSelectArgs::default(),
         operator_registry_address: None,

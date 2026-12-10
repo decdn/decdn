@@ -222,9 +222,11 @@ impl<'a> NodeSources<'a> {
     }
 
     /// Admit `candidates` as holders, ranked after the holders already
-    /// admitted, and return the [`Holder`] of each one admitted. A candidate
-    /// with no operator address, the requester, a provider already admitted,
-    /// and one quoting above this node's buy ceiling (ADR 041) are left out.
+    /// admitted, and return the [`Holder`] of each one admitted. Holders are
+    /// keyed by the operator each answer recovered to, so two nodes of one
+    /// operator make one holder. A candidate with no answered operator, the
+    /// requester, a provider already admitted, and one quoting above this
+    /// node's buy ceiling (ADR 041) are left out.
     fn admit(&self, candidates: impl IntoIterator<Item = Candidate>) -> Vec<Holder> {
         let heat = heat_of(self.deps, self.hash_bytes);
         let mut holders = self.lock_holders();
@@ -238,14 +240,11 @@ impl<'a> NodeSources<'a> {
             let Ok(pk) = PublicKey::from_bytes(&candidate.node_id) else {
                 continue;
             };
-            let Some(provider) = self
-                .deps
-                .addr_resolver
-                .address_of(&DhtNodeId::from_bytes(candidate.node_id))
-            else {
-                debug!(peer = %pk, "node-origin: a pull holder has no resolvable operator address");
+            let provider = candidate.operator;
+            if provider == Address::ZERO {
+                debug!(peer = %pk, "node-origin: a pull holder has no answered operator");
                 continue;
-            };
+            }
             if holders.contains_key(&provider) {
                 continue;
             }
@@ -377,7 +376,6 @@ impl<'a> NodeSources<'a> {
             Arc::clone(&ctx),
             Arc::clone(&ledger),
             &self.deps.stream_domain,
-            provider,
             self.namespace_id,
             self.deps.config.max_blob_size_bytes,
             rate_ceiling,
@@ -740,7 +738,7 @@ pub(crate) async fn run_pull_leg(
         let first = candidates.remove(ix);
         candidates.insert(0, first);
     }
-    let primed_node = primed_holder.and(candidates.first().map(|c| c.node_id));
+    let primed_operator = primed_holder.and(candidates.first().map(|c| c.operator));
     let holders = sources.admit(candidates);
 
     // The plan never reaches past the request's end, past the bytes the node
@@ -752,11 +750,10 @@ pub(crate) async fn run_pull_leg(
 
     // The handshake's pull is parked only when it is the pull's own first leg:
     // a store that holds part of the range cuts another one.
-    if let (Some(primed), Some(node_id)) = (primed, primed_node) {
-        let provider = deps
-            .addr_resolver
-            .address_of(&DhtNodeId::from_bytes(node_id))
-            .filter(|provider| holders.iter().any(|h| h.provider == *provider));
+    if let (Some(primed), Some(operator)) = (primed, primed_operator) {
+        let provider = Some(operator).filter(|provider| {
+            *provider != Address::ZERO && holders.iter().any(|h| h.provider == *provider)
+        });
         let first = primed
             .opens_first(
                 &admit_store,

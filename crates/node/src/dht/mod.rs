@@ -17,7 +17,6 @@ pub mod client;
 pub mod dial_addrs;
 pub mod lookup;
 pub mod negative_cache;
-pub mod node_address;
 pub mod operator_registry;
 pub mod origin;
 pub mod participating_set;
@@ -35,9 +34,6 @@ pub use chain_origin_directory::ChainOriginDirectory;
 pub use chain_participating_set::ChainParticipatingSet;
 pub use lookup::{Lookup, LookupConfig, find_providers};
 pub use negative_cache::NegativeCandidateCache;
-#[cfg(any(test, feature = "test-support"))]
-pub use node_address::StaticNodeAddressDirectory;
-pub use node_address::{ChainNodeAddressDirectory, NodeAddressResolver};
 #[cfg(any(test, feature = "test-support"))]
 pub use origin::StaticOriginDirectory;
 pub use origin::{EmptyOriginDirectory, OriginDirectory};

@@ -216,9 +216,9 @@ pub enum NodeCommand {
     /// submitting.
     UpdateRegion(UpdateRegionArgs),
     /// Unpaid client-side discovery of active nodes via
-    /// `OperatorRegistry.getRegisteredNodes` (#1481). Maps node-ids/regions to
-    /// operator Ethereum addresses — the input `decdn get
-    /// --provider-address` needs — without spending anything: the listing
+    /// `OperatorRegistry.getRegisteredNodes` (#1481). Lists each active
+    /// registry row: the node id, the operator address that claims it, and its
+    /// region, without spending anything: the listing
     /// builds a signer-less read-only provider and loads no keystore, unlike
     /// every other on-chain `node` subcommand above.
     ///

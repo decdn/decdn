@@ -40,6 +40,19 @@ use crate::{
 #[error("the node's answer did not verify")]
 pub struct UnverifiedAnswer;
 
+/// A stream whose answer another operator signed than the one its lane pays.
+/// A lane binds the operator a node's earlier answer recovered to; a node
+/// whose operator changed since answers under the new one, and its stream is
+/// not adopted on the old lane.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the answer is signed by operator {signed}, not by the lane's provider {lane}")]
+pub struct OperatorMismatch {
+    /// The provider the lane pays.
+    pub lane: Address,
+    /// The operator the answer's `operator_sig` recovers to.
+    pub signed: Address,
+}
+
 /// One `cdn/client/v1` stream with its verified answer and no voucher sent.
 ///
 /// The node holds the stream open, and pins its blob, until the first voucher
@@ -57,6 +70,9 @@ pub struct OpenedStream {
     pub(crate) resp_ext: StreamResponseExt,
     /// The blob size the answer proves; `None` for a refusal.
     pub(crate) proven_size: Option<ProvenSize>,
+    /// The address the answer's `operator_sig` recovers to: the only provider
+    /// a lane may pay on this stream.
+    pub(crate) operator: Address,
     pub(crate) hash: [u8; 32],
     pub(crate) byte_offset: u64,
     pub(crate) byte_len: u64,
@@ -97,10 +113,18 @@ impl OpenedStream {
         self.conn.remote_id()
     }
 
-    /// The node's signed answer, verified against its operator address.
+    /// The node's signed answer, its signer recovered as [`Self::operator`].
     #[must_use]
     pub const fn response(&self) -> &StreamResponse {
         &self.resp
+    }
+
+    /// The operator address the answer's `operator_sig` recovers to, on the
+    /// connection whose handshake authenticated [`Self::peer`]. A lane that
+    /// adopts the stream pays this address (ADR 005 § Signer binding).
+    #[must_use]
+    pub const fn operator(&self) -> Address {
+        self.operator
     }
 
     /// The answer's unsigned extension: the size proof, the refusal class,
@@ -162,12 +186,14 @@ impl OpenedStream {
         self.answered_at
     }
 
-    /// Whether `ctx` can pay this stream: the request named `ctx`'s pool on
-    /// `ctx`'s `PaymentPool` contract, bound `ctx`'s signer and presented
-    /// `ctx`'s capability, and the node holds the stream for that lane alone.
+    /// Whether `ctx` can pay this stream: `ctx`'s provider is the operator
+    /// that signed the answer, the request named `ctx`'s pool on `ctx`'s
+    /// `PaymentPool` contract, bound `ctx`'s signer and presented `ctx`'s
+    /// capability, and the node holds the stream for that lane alone.
     #[must_use]
     pub fn paid_by(&self, ctx: &PoolContext) -> bool {
-        self.pool_id == ctx.pool_id
+        self.operator == ctx.provider
+            && self.pool_id == ctx.pool_id
             && self.signer == ctx.client_signer.address()
             && self.capability == ctx.capability
             && crate::payment_pool(&ctx.voucher_domain).is_ok_and(|pool| pool == self.payment_pool)
@@ -233,6 +259,13 @@ impl OpenedStream {
         rate_ceiling: &RateCeiling,
         deadlines: PullDeadlines,
     ) -> anyhow::Result<(UpstreamPullHeader, UpstreamPull)> {
+        // A lane pays only the operator that signed the answer.
+        if self.operator != ctx.provider {
+            return Err(anyhow::Error::new(OperatorMismatch {
+                lane: ctx.provider,
+                signed: self.operator,
+            }));
+        }
         anyhow::ensure!(
             self.paid_by(ctx),
             "the stream was opened for pool {}, signer {} and capability {:?}, not the lane's \
@@ -365,8 +398,6 @@ fn throughput_floor(
 pub(crate) struct OpenArgs<'a> {
     pub(crate) ctx: &'a PoolContext,
     pub(crate) stream_domain: &'a Eip712Domain,
-    /// The operator address the answer's `operator_sig` must recover to.
-    pub(crate) expected_signer: Address,
     pub(crate) hash: [u8; 32],
     pub(crate) namespace_id: [u8; 32],
     pub(crate) byte_offset: u64,
@@ -398,13 +429,12 @@ pub(crate) async fn open_answer(
         &resp,
         &resp_ext,
         args.stream_domain,
-        args.expected_signer,
         args.hash,
         args.timestamp_us,
         args.byte_offset,
         args.byte_len,
     );
-    let proven_size = match verified {
+    let (proven_size, operator) = match verified {
         Ok(proven) => proven,
         Err(err) if tag_unverified && !crate::is_range_past_end(&err) => {
             return Err(err.context(UnverifiedAnswer));
@@ -423,6 +453,7 @@ pub(crate) async fn open_answer(
         resp,
         resp_ext,
         proven_size,
+        operator,
         hash: args.hash,
         byte_offset: args.byte_offset,
         byte_len: args.byte_len,
@@ -565,7 +596,6 @@ async fn open_on_warm(
 pub async fn discovery_open(
     conns: &Connections,
     target: &EndpointAddr,
-    expected_signer: Address,
     ctx: &PoolContext,
     stream_domain: &Eip712Domain,
     hash: [u8; 32],
@@ -576,7 +606,6 @@ pub async fn discovery_open(
     let args = OpenArgs {
         ctx,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset: span.0,

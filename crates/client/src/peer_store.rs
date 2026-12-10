@@ -57,14 +57,17 @@ impl Default for StoreConfig {
     }
 }
 
-/// Everything the client knows about one peer: identity (registry-fed) and
-/// stats (fed by discovery answers and stream opens), aging on separate clocks.
+/// Everything the client knows about one peer: identity (registry-fed),
+/// the operator its answers recover to, and stats (fed by discovery answers
+/// and stream opens), aging on separate clocks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRecord {
     /// iroh endpoint id — the record's key and filename.
     pub node_id: PublicKey,
-    /// The node's Ethereum address, used to open/verify its payment lane.
-    pub eth_address: Address,
+    /// The operator address the node's latest verified answer recovered to:
+    /// the provider its payment lane pays. `Address::ZERO` until the node has
+    /// answered; a registry read never sets it.
+    pub operator: Address,
     /// The node's self-attested region (ADR 030), or `None` when unset/invalid.
     pub region_hint: Option<Region>,
     /// The node's registry-published, packed `multiaddrs` field, refreshed on
@@ -96,14 +99,14 @@ pub struct PeerRecord {
     /// Seconds since the Unix epoch of the most recent failure, if any.
     pub last_failure_at_secs: Option<u64>,
     /// Bytes this payer has verified from the node operator at
-    /// [`Self::eth_address`]. It sizes the payer's credit window toward that
-    /// operator ([`crate::payer_window`]). The count follows the registered operator
+    /// [`Self::operator`]. It sizes the payer's credit window toward that
+    /// operator ([`crate::payer_window`]). The count follows the operator
     /// address, not the iroh endpoint id, and never ages out: a record that
     /// holds it is exempt from identity pruning. Required: a record without it
     /// fails to decode rather than silently resetting the operator's history.
     pub verified_bytes: u64,
     /// Paid bytes this payer has written off at the operator at
-    /// [`Self::eth_address`]. Each one cancels `loss_weight` verified bytes when
+    /// [`Self::operator`]. Each one cancels `loss_weight` verified bytes when
     /// the window is sized. Exempt from pruning, and required, like
     /// [`Self::verified_bytes`].
     pub lost_bytes: u64,
@@ -169,7 +172,7 @@ impl PeerRecord {
     pub fn as_candidate(&self) -> NodeCandidate {
         NodeCandidate {
             node_id: self.node_id,
-            eth_address: self.eth_address,
+            operator: self.operator,
             region_hint: self.region_hint,
             multiaddrs: self.multiaddrs.clone(),
         }
@@ -308,12 +311,14 @@ impl PeerStore {
         Ok(())
     }
 
-    /// Refresh identity, preserving existing stats.
+    /// Refresh identity, preserving existing stats and the operator the node's
+    /// answers recovered to: a registry row names a claimant, never the
+    /// operator a lane pays.
     pub fn upsert_identity(&self, cand: &NodeCandidate, now_secs: u64) -> anyhow::Result<()> {
         let _guard = mutation_guard();
         let mut rec = self.get(&cand.node_id).unwrap_or(PeerRecord {
             node_id: cand.node_id,
-            eth_address: cand.eth_address,
+            operator: Address::ZERO,
             region_hint: cand.region_hint,
             multiaddrs: cand.multiaddrs.clone(),
             identity_seen_at_secs: now_secs,
@@ -325,7 +330,6 @@ impl PeerStore {
             verified_bytes: 0,
             lost_bytes: 0,
         });
-        rec.eth_address = cand.eth_address;
         rec.region_hint = cand.region_hint;
         // Addresses ride the identity clock: refreshed on every registry read so
         // the cache tracks the latest published `multiaddrs`.
@@ -334,19 +338,22 @@ impl PeerStore {
         self.write(&rec)
     }
 
-    /// Fold a path RTT sample, set price, stamp freshness, and clear any failure.
+    /// Fold a path RTT sample, set price, stamp freshness, clear any failure,
+    /// and record `operator`, the address the sampled answer's `operator_sig`
+    /// recovered to.
     pub fn record_sample(
         &self,
         node_id: &PublicKey,
         latency_ms: f64,
         rate_per_mb: u64,
+        operator: Address,
         now_secs: u64,
         cfg: &StoreConfig,
     ) -> anyhow::Result<()> {
         let _guard = mutation_guard();
         let mut rec = self.get(node_id).unwrap_or(PeerRecord {
             node_id: *node_id,
-            eth_address: Address::ZERO,
+            operator: Address::ZERO,
             region_hint: None,
             multiaddrs: Bytes::new(),
             identity_seen_at_secs: 0,
@@ -359,6 +366,7 @@ impl PeerStore {
             lost_bytes: 0,
         });
         rec.fold_latency(latency_ms, cfg.ewma_alpha);
+        rec.operator = operator;
         rec.rate_per_mb = Some(rate_per_mb);
         rec.last_sampled_at_secs = Some(now_secs);
         rec.last_failure_at_secs = None;
@@ -392,16 +400,16 @@ impl PeerStore {
     }
 
     /// Seed `windows` with every operator's persisted track record. Records that
-    /// share one operator address add up: the track record follows the registered
+    /// share one operator address add up: the track record follows the operator
     /// address, not the endpoint id.
     pub fn seed_windows(&self, windows: &crate::payer_window::PayerWindows) {
         let mut by_operator: std::collections::HashMap<Address, (u64, u64)> =
             std::collections::HashMap::new();
         for rec in self.load_all() {
-            if rec.eth_address.is_zero() || !rec.holds_pay_ahead_history() {
+            if rec.operator.is_zero() || !rec.holds_pay_ahead_history() {
                 continue;
             }
-            let entry = by_operator.entry(rec.eth_address).or_default();
+            let entry = by_operator.entry(rec.operator).or_default();
             entry.0 = entry.0.saturating_add(rec.verified_bytes);
             entry.1 = entry.1.saturating_add(rec.lost_bytes);
         }
@@ -435,7 +443,7 @@ impl PeerStore {
                 }
                 return Err(e);
             }
-            if !records.iter().any(|r| r.eth_address == address) {
+            if !records.iter().any(|r| r.operator == address) {
                 windows.return_unsaved(address, verified, lost);
             }
         }
@@ -452,10 +460,8 @@ impl PeerStore {
         verified: u64,
         lost: u64,
     ) -> anyhow::Result<()> {
-        let mut matching: Vec<&PeerRecord> = records
-            .iter()
-            .filter(|r| r.eth_address == address)
-            .collect();
+        let mut matching: Vec<&PeerRecord> =
+            records.iter().filter(|r| r.operator == address).collect();
         matching.sort_by_key(|r| r.node_id.to_string());
         let Some(first) = matching.first() else {
             return Ok(());

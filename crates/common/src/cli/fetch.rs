@@ -47,16 +47,14 @@ fn parse_region_flag(raw: &str) -> Result<String, String> {
 /// Reachability and the required chain coordinates are validated at runtime
 /// rather than by clap, because the relay (`network.relay_urls`, #935) and the
 /// chain coordinates (`[blockchain]`) can come from config, which clap cannot
-/// see. `--node-id` requires `--provider-address` at the clap layer; the reverse
-/// pairing (`--provider-address` needs `--node-id`) is enforced in `validate()`.
-/// `--addr` requires `--node-id` at the clap layer.
+/// see. `--addr` requires `--node-id` at the clap layer.
 #[derive(Debug, Clone, Args)]
 pub struct ClientFetchArgs {
     /// Target node id (iroh `EndpointId`, z-base32). Omit it to auto-discover:
     /// the active node set is read from `OperatorRegistry`, the region-nearest
-    /// candidates opened, and one that holds the blob picked (#936). When set,
-    /// `--provider-address` is required (they pair).
-    #[arg(long, value_name = "ID", requires = "provider_address")]
+    /// candidates opened, and one that holds the blob picked (#936). Either
+    /// way, a node's lane pays the operator its signed answer recovers to.
+    #[arg(long, value_name = "ID")]
     pub node_id: Option<String>,
 
     /// Ignore the persisted peer store for selection this run and discover
@@ -74,18 +72,6 @@ pub struct ClientFetchArgs {
     /// `network.relay_urls` from config when set (#935).
     #[arg(long, value_name = "URL")]
     pub relay_url: Option<String>,
-
-    /// The delivering node's Ethereum address (0x-prefixed hex). The caller's
-    /// pool lane for this provider is opened/reused against it, and the
-    /// response `operator_sig` must recover to it (ADR 005 § Signer binding); a
-    /// mismatch aborts
-    /// the pull. Omit it when auto-discovering (no `--node-id`): it is derived
-    /// from the selected node's registry entry.
-    ///
-    /// Requires `--node-id` (enforced in `validate()`, not by clap) — on its
-    /// own it names no node to dial.
-    #[arg(long, value_name = "0xADDR")]
-    pub provider_address: Option<String>,
 
     /// The governance chain: its RPC endpoint (registry reads) and chain id
     /// (the stream signature domain).
@@ -299,23 +285,6 @@ impl ClientFetchArgs {
             Some(secs) => Some(Duration::from_secs(secs)),
             None => None,
         }
-    }
-
-    /// Reject a flag combination clap cannot express.
-    ///
-    /// # Errors
-    ///
-    /// When `--provider-address` is set without `--node-id`.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        // `--provider-address` is the delivering node's address on the
-        // explicit-node path, where it pairs with `--node-id`. Standing alone it
-        // names no node to dial, so it is meaningless.
-        anyhow::ensure!(
-            self.provider_address.is_none() || self.node_id.is_some(),
-            "--provider-address requires --node-id (the delivering node to dial); alone it \
-             names no node",
-        );
-        Ok(())
     }
 
     /// The `dcap1:` capability token this fetch adopts, if any: the inline

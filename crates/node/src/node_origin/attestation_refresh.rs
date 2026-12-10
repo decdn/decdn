@@ -313,11 +313,7 @@ async fn from_origin(deps: &NodeOriginDeps, due: &RefreshDue) -> bool {
         let Ok(pk) = PublicKey::from_bytes(origin.as_bytes()) else {
             continue;
         };
-        let Some(provider_addr) = deps.addr_resolver.address_of(&origin) else {
-            continue;
-        };
-        let Some(Ok(opened)) = discovery_answer(deps, pk, provider_addr, due.hash, &spec).await
-        else {
+        let Some(Ok(opened)) = discovery_answer(deps, pk, due.hash, &spec).await else {
             continue;
         };
         let offered = opened

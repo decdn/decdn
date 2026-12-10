@@ -45,8 +45,7 @@ use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use decdn_node::dht::{
     CachedCandidate, CandidateCache, ConfigParticipatingSet, NegativeCandidateCache,
-    NodeAddressResolver, OriginDirectory, ParticipatingSet, StaticNodeAddressDirectory,
-    StaticOriginDirectory,
+    OriginDirectory, ParticipatingSet, StaticOriginDirectory,
 };
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
@@ -820,7 +819,7 @@ async fn build_origin_with_discovery(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     discovery: FixtureDiscovery,
-    addr_map: HashMap<DhtNodeId, Address>,
+    _addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
     max_blob_size_bytes: u64,
@@ -873,8 +872,6 @@ async fn build_origin_with_discovery(
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(directory))
             as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -969,6 +966,8 @@ async fn build_origin_seeded_ranking(
             .iter()
             .map(|&(node_id, rate_per_mb)| CachedCandidate {
                 node_id,
+                // The operator the node's earlier answer recovered to.
+                operator: addr_map.get(&node_id).copied().unwrap_or_default(),
                 rate_per_mb,
                 // Identical across candidates: the ranker's RTT term must not vary,
                 // or a loaded runner's live-open jitter reappears through the cache.
@@ -1012,7 +1011,7 @@ async fn build_origin_multi_hash(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: &[DhtNodeId],
-    addr_map: HashMap<DhtNodeId, Address>,
+    _addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
@@ -1048,8 +1047,6 @@ async fn build_origin_multi_hash(
         )) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -1558,7 +1555,7 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
+    let (providers, _addr_map) =
         one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
 
     // Deferred-initialisation pattern (see `node_origin` module docs): the
@@ -1598,8 +1595,6 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
             as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -10619,7 +10614,7 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let (providers, addr_map) = one_provider(a_dht, a_eth.address());
+    let (providers, _addr_map) = one_provider(a_dht, a_eth.address());
 
     let recorded: Arc<Mutex<Vec<ProgressEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let buyer = Arc::new(StubOpener {
@@ -10655,8 +10650,6 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
             (U256::ZERO, providers.clone()),
             (U256::ZERO, providers),
         ]))) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -11974,8 +11967,6 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
         participating_set: Arc::clone(&mutable_set) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::clone(&mutable_dir) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -13503,7 +13494,7 @@ async fn build_origin_economics(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
+    _addr_map: HashMap<DhtNodeId, Address>,
     serve_economics: Arc<dyn decdn_node::serve_economics::ServeEconomicsPolicy>,
     operator_bps: u16,
     sell_rate_base: u64,
@@ -13535,8 +13526,6 @@ async fn build_origin_economics(
         participating_set: Arc::new(participants) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -13794,7 +13783,6 @@ async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
         target_b,
         &ctx_client_to_b,
         &stream_domain(),
-        b_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -14031,7 +14019,6 @@ async fn attack_b_attempt(
                 target_b,
                 &ctx,
                 &stream_domain(),
-                b_eth.address(),
                 *hash.as_bytes(),
                 0,
                 now_us().saturating_add(i as u64),
@@ -14975,6 +14962,15 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
     let d_dht = DhtNodeId::from_bytes(*fresh_key().public().as_bytes());
     let opened = |node_id: DhtNodeId, coverage: Coverage| CachedCandidate {
         node_id,
+        // The operator the node's earlier answer recovered to; the dead peer
+        // never answered.
+        operator: if node_id == p_dht {
+            p_eth
+        } else if node_id == o_dht {
+            o_eth
+        } else {
+            Address::ZERO
+        },
         rate_per_mb: RATE,
         rtt_ms: 1,
         coverage,
@@ -15467,6 +15463,8 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     let first_coverage = Coverage::from_block_indices(2, case.first_blocks.iter().copied());
     let opened = |node_id: DhtNodeId, coverage: Coverage, rtt_ms: u32| CachedCandidate {
         node_id,
+        // The operator the node's earlier answer recovered to.
+        operator: if node_id == f_dht { f_eth } else { o_eth },
         rate_per_mb: RATE,
         rtt_ms,
         coverage,

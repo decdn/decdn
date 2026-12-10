@@ -811,6 +811,7 @@ fn a_reputation_penalty_names_the_peer_and_its_new_score() -> anyhow::Result<()>
 fn holder(coverage: Coverage, total_bytes_hint: Option<u64>) -> Candidate {
     Candidate {
         node_id: [0; 32],
+        operator: Address::ZERO,
         rate_per_mb: 1,
         rtt_ms: 1,
         reputation: 1.0,

@@ -236,6 +236,7 @@ fn score_handles_max_inputs_without_overflow() {
 fn make_candidate(node_id: u8, rate: u64, rtt: u32, rep: f32) -> Candidate {
     Candidate {
         node_id: [node_id; 32],
+        operator: alloy::primitives::Address::repeat_byte(node_id),
         rate_per_mb: rate,
         rtt_ms: rtt,
         reputation: rep,

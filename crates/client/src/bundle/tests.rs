@@ -1,14 +1,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use alloy::primitives::Address;
-
 use super::*;
 
 fn pinned(b: u8) -> PinnedNode {
     PinnedNode {
         node_id: iroh::SecretKey::from_bytes(&[b; 32]).public(),
-        provider: Address::repeat_byte(b),
         addr: Some(SocketAddr::from(([127, 0, 0, b], 4000))),
     }
 }

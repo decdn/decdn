@@ -13,7 +13,7 @@ async fn an_open_and_a_later_fault_from_two_entries_land_in_order() -> anyhow::R
     crate::PeerStore::open(dir.path()).upsert_identity(
         &crate::discovery::NodeCandidate {
             node_id,
-            eth_address: Address::repeat_byte(3),
+            operator: Address::repeat_byte(3),
             region_hint: None,
             multiaddrs: alloy::primitives::Bytes::new(),
         },
@@ -116,12 +116,40 @@ fn no_stream() -> std::collections::HashSet<iroh::PublicKey> {
     std::collections::HashSet::new()
 }
 
+/// A node that has not answered names no operator, so it makes no holder:
+/// a lane pays only an operator a verified answer recovered to.
+#[test]
+fn a_node_with_no_answered_operator_is_no_holder() {
+    let node = |seed: u8, operator: Address| crate::discovery::NodeCandidate {
+        node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
+        operator,
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    let targets = crate::targets::ResolvedTargets {
+        candidates: vec![node(1, Address::ZERO), node(2, Address::repeat_byte(2))],
+        coverage_by_node: std::collections::HashMap::new(),
+        samples: Vec::new(),
+        answers: Vec::new(),
+        pinned: true,
+        size_hint: None,
+        late: crate::targets::LateSlot::default(),
+        opened: crate::targets::OpenedSlot::default(),
+        pool_hints: std::collections::HashMap::new(),
+    };
+    let mut nodes = std::collections::HashMap::new();
+    let holders = holders_from(&targets, &no_stream(), &mut nodes);
+    let providers: Vec<_> = holders.iter().map(|h| h.provider).collect();
+    assert_eq!(providers, vec![Address::repeat_byte(2)]);
+    assert!(!nodes.contains_key(&Address::ZERO));
+}
+
 /// Two nodes of one operator yield one holder: the nearer one by rank.
 #[test]
 fn one_operator_yields_one_holder_the_nearer_by_rank() {
     let node = |seed: u8| crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(0xAA),
+        operator: Address::repeat_byte(0xAA),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
@@ -160,12 +188,12 @@ fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
     assert!(
         holders
             .iter()
-            .any(|h| h.provider == a.eth_address && h.rank > 0.0)
+            .any(|h| h.provider == a.operator && h.rank > 0.0)
     );
-    assert!(nodes.contains_key(&b.eth_address));
+    assert!(nodes.contains_key(&b.operator));
     let a_holder = holders
         .iter()
-        .find(|h| h.provider == a.eth_address)
+        .find(|h| h.provider == a.operator)
         .map(|h| h.coverage.clone());
     assert_eq!(
         a_holder,
@@ -183,7 +211,7 @@ fn holders_carry_coverage_and_rtt_and_index_their_nodes() {
 fn a_holder_with_a_stream_starts_first() {
     let node = |seed: u8| crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(seed),
+        operator: Address::repeat_byte(seed),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
@@ -191,9 +219,9 @@ fn a_holder_with_a_stream_starts_first() {
     let covered = decdn_protocol::Coverage::full(4);
     let targets = crate::targets::ResolvedTargets {
         samples: vec![
-            (served.node_id, 15.0, 1),
-            (partial.node_id, 5.0, 9),
-            (proxy.node_id, 2.0, 9),
+            (served.node_id, 15.0, 1, served.operator),
+            (partial.node_id, 5.0, 9, partial.operator),
+            (proxy.node_id, 2.0, 9, proxy.operator),
         ],
         candidates: vec![proxy.clone(), partial.clone(), served.clone()],
         coverage_by_node: std::collections::HashMap::from([
@@ -210,7 +238,7 @@ fn a_holder_with_a_stream_starts_first() {
     let rtt_of = |holders: &[crate::Holder], who: &crate::discovery::NodeCandidate| {
         holders
             .iter()
-            .find(|h| h.provider == who.eth_address)
+            .find(|h| h.provider == who.operator)
             .map(|h| h.rank)
     };
     let holders = holders_from(
@@ -253,12 +281,12 @@ fn late_non_holder(seed: u8, rtt_ms: f64) -> crate::targets::OpenOutcome {
     crate::targets::OpenOutcome::NonHolder(
         crate::discovery::WarmingCandidate {
             node_id,
-            eth_address: Address::repeat_byte(seed),
+            operator: Address::repeat_byte(seed),
             rtt_ms,
             multiaddrs: alloy::primitives::Bytes::new(),
             payment_pools: None,
         },
-        (node_id, rtt_ms, 1),
+        (node_id, rtt_ms, 1, Address::repeat_byte(seed)),
     )
 }
 
@@ -268,7 +296,7 @@ fn late_holder(seed: u8, rtt_ms: f64) -> crate::targets::OpenOutcome {
         crate::discovery::DiscoveredHolder {
             candidate: crate::discovery::NodeCandidate {
                 node_id,
-                eth_address: Address::repeat_byte(seed),
+                operator: Address::repeat_byte(seed),
                 region_hint: None,
                 multiaddrs: alloy::primitives::Bytes::new(),
             },
@@ -278,7 +306,7 @@ fn late_holder(seed: u8, rtt_ms: f64) -> crate::targets::OpenOutcome {
             coverage: decdn_protocol::Coverage::full(4),
             payment_pools: None,
         },
-        (node_id, rtt_ms, 1),
+        (node_id, rtt_ms, 1, Address::repeat_byte(seed)),
     )
 }
 
@@ -310,11 +338,11 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
     use super::{LateJoin, admit_late};
     let near = crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[9; 32]).public(),
-        eth_address: Address::repeat_byte(4),
+        operator: Address::repeat_byte(4),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
-    let mut nodes = std::collections::HashMap::from([(near.eth_address, near.clone())]);
+    let mut nodes = std::collections::HashMap::from([(near.operator, near.clone())]);
     let mut best = 200.0_f64;
 
     let Some(LateJoin::Holder(same_operator)) =
@@ -323,7 +351,7 @@ fn a_late_node_joins_only_for_a_new_operator() -> anyhow::Result<()> {
         anyhow::bail!("a late holder joins");
     };
     assert!(admit_late(&mut nodes, LateJoin::Holder(same_operator)).is_none());
-    assert_eq!(nodes.get(&near.eth_address), Some(&near));
+    assert_eq!(nodes.get(&near.operator), Some(&near));
 
     let Some(LateJoin::Holder(other)) =
         super::late_join(late_holder(6, 180.0), &mut best, warming(true))
@@ -361,12 +389,12 @@ fn late_join_ignores_failed_outcomes() {
 fn a_rediscovery_refreshes_an_operators_node() {
     let node = |seed: u8| crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(0xAA),
+        operator: Address::repeat_byte(0xAA),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
     let targets = |n: crate::discovery::NodeCandidate| crate::targets::ResolvedTargets {
-        samples: vec![(n.node_id, 1.0, 4)],
+        samples: vec![(n.node_id, 1.0, 4, n.operator)],
         candidates: vec![n],
         coverage_by_node: std::collections::HashMap::new(),
         answers: Vec::new(),
@@ -843,7 +871,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
 
     let node = |seed: u8| crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: Address::repeat_byte(seed),
+        operator: Address::repeat_byte(seed),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
@@ -919,11 +947,11 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
     // the first configured pool.
     assert_eq!(
         providers_in_pass(&pool_a)?,
-        vec![on_a.eth_address, no_hint.eth_address]
+        vec![on_a.operator, no_hint.operator]
     );
     // Pass B: the holder routed to B alone.
     assert_eq!(passes.next(), Some(pool_b.deployment));
-    assert_eq!(providers_in_pass(&pool_b)?, vec![on_b.eth_address]);
+    assert_eq!(providers_in_pass(&pool_b)?, vec![on_b.operator]);
     assert_eq!(passes.next(), None);
     ep.close().await;
     Ok(())
@@ -1648,14 +1676,14 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
     let sources = fx.sources(&deps);
     let candidate = crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
-        eth_address: Address::repeat_byte(5),
+        operator: Address::repeat_byte(5),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![candidate.clone()],
         coverage_by_node: std::collections::HashMap::new(),
-        samples: vec![(candidate.node_id, 10.0, 7)],
+        samples: vec![(candidate.node_id, 10.0, 7, candidate.operator)],
         answers: Vec::new(),
         pinned: false,
         size_hint: None,
@@ -1712,14 +1740,14 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
     let sources = fx.sources(&deps);
     let candidate = crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
-        eth_address: provider,
+        operator: provider,
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![candidate.clone()],
         coverage_by_node: std::collections::HashMap::new(),
-        samples: vec![(candidate.node_id, 10.0, 7)],
+        samples: vec![(candidate.node_id, 10.0, 7, candidate.operator)],
         answers: Vec::new(),
         pinned: false,
         size_hint: None,
@@ -1773,7 +1801,6 @@ async fn a_first_claim_counts_what_the_run_spent_at_other_nodes() -> anyhow::Res
     // The fetch knows this one node, and looks for no other.
     fx.discovery.pinned = Some(crate::session::PinnedNode {
         node_id: node.addr.id,
-        provider: node.operator_address(),
         addr: None,
     });
     let slot = fx.slot.clone().with_swap_wait(std::time::Duration::ZERO);
@@ -1890,14 +1917,14 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
     );
     let candidate = crate::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[5; 32]).public(),
-        eth_address: provider,
+        operator: provider,
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     };
     let targets = crate::targets::ResolvedTargets {
         candidates: vec![candidate.clone()],
         coverage_by_node: std::collections::HashMap::new(),
-        samples: vec![(candidate.node_id, 10.0, 7)],
+        samples: vec![(candidate.node_id, 10.0, 7, candidate.operator)],
         answers: Vec::new(),
         pinned: false,
         size_hint: None,

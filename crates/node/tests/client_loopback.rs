@@ -358,7 +358,6 @@ async fn client_delivery_roundtrip_advances_lane_state() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -464,7 +463,6 @@ async fn free_peer_gets_a_zero_quote_and_pays_nothing() -> anyhow::Result<()> {
             target.clone(),
             &ctx,
             &domain,
-            server_eth.address(),
             *hash.as_bytes(),
             0,
             now_us(),
@@ -547,7 +545,6 @@ async fn two_hashes_reuse_one_warm_connection() -> anyhow::Result<()> {
         &warm,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash_a.as_bytes(),
         0,
         now_us(),
@@ -574,7 +571,6 @@ async fn two_hashes_reuse_one_warm_connection() -> anyhow::Result<()> {
         &warm,
         &ctx_b,
         &stream_domain(),
-        server_eth.address(),
         *hash_b.as_bytes(),
         0,
         now_us(),
@@ -659,7 +655,6 @@ async fn peer_source_legs_share_one_connection_across_a_refusal() -> anyhow::Res
         Arc::clone(&ctx),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
         decdn_client::RateCeiling::new(u64::MAX),
@@ -792,7 +787,6 @@ async fn drive_scattered_as_a_restarted_payer() -> anyhow::Result<()> {
         Arc::clone(&ctx),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
         decdn_client::RateCeiling::new(u64::MAX),
@@ -907,21 +901,19 @@ async fn restarted_sub_chunk_transfer(earlier: u64) -> anyhow::Result<()> {
     let payload = vec![0x3Cu8; 256 * 1024];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
 
     let fetch = |ctx: PoolContext, timestamp_us: u64, budget: Duration| {
         let target = target.clone();
         let client_ep = &client_ep;
-        let server = server_eth.address();
         async move {
             stream_fetch(
                 client_ep,
                 target,
                 &ctx,
                 &stream_domain(),
-                server,
                 *hash.as_bytes(),
                 0,
                 timestamp_us,
@@ -3166,7 +3158,6 @@ async fn empty_blob_delivery(max_blob_size_bytes: u64) -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -3278,7 +3269,6 @@ async fn tracked_watermark_survives_post_ack_error() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -3417,7 +3407,6 @@ async fn accepted_voucher_advances_lane_activity_clock() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3495,7 +3484,6 @@ async fn client_reused_lane_resumes() -> anyhow::Result<()> {
         target.clone(),
         &ctx1,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3529,7 +3517,6 @@ async fn client_reused_lane_resumes() -> anyhow::Result<()> {
         target,
         &ctx2,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3619,7 +3606,6 @@ async fn client_restart_with_stale_watermark_heals_and_resumes() -> anyhow::Resu
         target.clone(),
         &ctx1,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3655,7 +3641,6 @@ async fn client_restart_with_stale_watermark_heals_and_resumes() -> anyhow::Resu
         target,
         &ctx2,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3733,7 +3718,6 @@ async fn client_ahead_of_the_node_rebases_and_resumes() -> anyhow::Result<()> {
         target.clone(),
         &ctx1,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3757,7 +3741,6 @@ async fn client_ahead_of_the_node_rebases_and_resumes() -> anyhow::Result<()> {
         target,
         &ctx2,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -3890,7 +3873,6 @@ async fn a_restarted_payer_beside_a_live_sibling_heals_below_the_anchor() -> any
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -4026,7 +4008,6 @@ async fn resume_under_a_live_chain(above_anchor: u64) -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -4112,7 +4093,6 @@ async fn an_unadopted_chain_past_the_bundle_is_retired_and_the_pull_completes() 
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -4201,7 +4181,6 @@ async fn an_amount_regression_on_a_trailing_reveal_heals_and_the_pull_completes(
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -4252,7 +4231,7 @@ async fn a_process_that_exits_before_its_last_persist_heals_in_one_rejection() -
     let payload_b: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 241) as u8).collect();
     let (cache, hash_a, hash_b, _cache_tmp) = cache_with_two_blobs(&payload_a, &payload_b).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let sd = stream_domain();
@@ -4269,7 +4248,6 @@ async fn a_process_that_exits_before_its_last_persist_heals_in_one_rejection() -
             &ctx,
             &ledger,
             &sd,
-            server_eth.address(),
             *hash.as_bytes(),
             0,
             ts,
@@ -4306,7 +4284,6 @@ async fn a_process_that_exits_before_its_last_persist_heals_in_one_rejection() -
         target,
         &next,
         &sd,
-        server_eth.address(),
         *hash_a.as_bytes(),
         0,
         now_us(),
@@ -4393,7 +4370,6 @@ async fn client_byte_offset_returns_suffix_multi_group() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         offset,
         now_us(),
@@ -4483,7 +4459,6 @@ async fn client_byte_offset_returns_suffix() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         offset,
         now_us(),
@@ -4934,7 +4909,7 @@ async fn client_sub_interval_blob_serves_below_one_interval_cost() -> anyhow::Re
         decdn_incentive::LaneChain::NONE,
     ))?;
     let store_dyn: Arc<dyn PoolStateStore> = store.clone();
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, store_dyn, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -4944,7 +4919,6 @@ async fn client_sub_interval_blob_serves_below_one_interval_cost() -> anyhow::Re
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -5225,7 +5199,6 @@ async fn client_store_record_failure_aborts_the_stream() -> anyhow::Result<()> {
             target,
             &ctx,
             &stream_domain(),
-            server_eth.address(),
             *hash.as_bytes(),
             0,
             now_us(),
@@ -5305,7 +5278,6 @@ async fn fetch_on_a_lane_expiring_at(
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -6581,7 +6553,6 @@ async fn a_mid_stream_pool_exhausted_keeps_the_proofs_the_node_accepted() -> any
             &ctx,
             &ledger,
             &sd,
-            operator_addr(),
             *hash.as_bytes(),
             0,
             ts,
@@ -6748,7 +6719,6 @@ async fn a_pool_exhausted_between_root_voucher_and_reveal_resumes_without_heal()
             &ctx,
             &ledger,
             &sd,
-            operator_addr(),
             *hash.as_bytes(),
             0,
             ts,
@@ -6834,7 +6804,6 @@ async fn a_payer_that_leaves_mid_stream_books_no_loss_and_the_lane_resumes() -> 
         &ctx,
         Arc::clone(&ledger),
         &sd,
-        operator_addr(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -6883,7 +6852,6 @@ async fn a_payer_that_leaves_mid_stream_books_no_loss_and_the_lane_resumes() -> 
         &ctx,
         &ledger,
         &sd,
-        operator_addr(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -6935,7 +6903,6 @@ async fn a_mere_disconnect_is_not_a_write_off() -> anyhow::Result<()> {
         &ctx,
         Arc::clone(&ledger),
         &sd,
-        operator_addr(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -6968,7 +6935,6 @@ async fn a_mere_disconnect_is_not_a_write_off() -> anyhow::Result<()> {
         &ctx,
         &ledger,
         &sd,
-        operator_addr(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -7420,7 +7386,7 @@ async fn buyer_refuses_an_oversized_small_blob_without_paying() -> anyhow::Resul
     let (store, signer, deposit) = seeded_store()?;
     // The server has no size ceiling — it honestly serves all 64 KiB; the
     // ceiling under test is the buyer's `max_blob_size_bytes`.
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7433,7 +7399,6 @@ async fn buyer_refuses_an_oversized_small_blob_without_paying() -> anyhow::Resul
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -7472,7 +7437,7 @@ async fn buyer_rejects_over_ceiling_rate() -> anyhow::Result<()> {
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
     // Server quotes RATE_PER_MB (10); no size ceiling.
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7485,7 +7450,6 @@ async fn buyer_rejects_over_ceiling_rate() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -7533,7 +7497,7 @@ async fn buyer_accepts_blob_at_exact_ceiling() -> anyhow::Result<()> {
     let payload = vec![0x5Au8; 3 * 16 * 1024 + 123];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7545,7 +7509,6 @@ async fn buyer_accepts_blob_at_exact_ceiling() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -7606,7 +7569,7 @@ async fn a_pull_stopped_at_a_split_pays_within_one_window_and_the_lane_pulls_on(
     let total = u64::try_from(payload.len())?;
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7619,7 +7582,6 @@ async fn a_pull_stopped_at_a_split_pays_within_one_window_and_the_lane_pulls_on(
         Arc::new(std::sync::Mutex::new(ctx)),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
         decdn_client::RateCeiling::new(u64::MAX),
@@ -7809,7 +7771,7 @@ async fn gap_scoped_leg_bounds_its_received_bytes_by_the_cap_from_its_own_offset
     let total = u64::try_from(payload.len())?;
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7824,7 +7786,6 @@ async fn gap_scoped_leg_bounds_its_received_bytes_by_the_cap_from_its_own_offset
         Arc::new(std::sync::Mutex::new(ctx)),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         ceiling,
         decdn_client::RateCeiling::new(u64::MAX),
@@ -7886,7 +7847,7 @@ async fn buyer_accepts_rate_at_exact_ceiling() -> anyhow::Result<()> {
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
     // Server quotes RATE_PER_MB; buyer ceiling set to EXACTLY RATE_PER_MB.
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7897,7 +7858,6 @@ async fn buyer_accepts_rate_at_exact_ceiling() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -7930,7 +7890,7 @@ async fn progress_callback_reports_monotonic_delivery() -> anyhow::Result<()> {
     let payload = vec![0xABu8; 256 * 1024];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -7950,7 +7910,6 @@ async fn progress_callback_reports_monotonic_delivery() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -8041,7 +8000,7 @@ async fn denylisted_hash_is_refused_even_when_held() -> anyhow::Result<()> {
     );
 
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -8051,7 +8010,6 @@ async fn denylisted_hash_is_refused_even_when_held() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -8134,7 +8092,7 @@ async fn denied_country_is_refused_until_the_filter_is_removed() -> anyhow::Resu
     let payload = b"content for a client in a denied country".to_vec();
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics, limiter) =
+    let (target, _server_eth, server_ep, server_task, metrics, limiter) =
         spawn_geo_server(cache, store, "KP", None, &["KP"]).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -8146,7 +8104,6 @@ async fn denied_country_is_refused_until_the_filter_is_removed() -> anyhow::Resu
             target.clone(),
             &ctx,
             &domain,
-            server_eth.address(),
             *hash.as_bytes(),
             0,
             now_us(),
@@ -8188,7 +8145,7 @@ async fn client_outside_the_denied_countries_is_served() -> anyhow::Result<()> {
     let payload = b"content for a client in an allowed country".to_vec();
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics, _limiter) =
+    let (target, _server_eth, server_ep, server_task, metrics, _limiter) =
         spawn_geo_server(cache, store, "DE", None, &["KP", "IR"]).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -8198,7 +8155,6 @@ async fn client_outside_the_denied_countries_is_served() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -8227,7 +8183,7 @@ async fn denied_subdivision_is_refused_and_the_rest_of_the_country_is_served() -
     for (subdivision, served) in [("43", false), ("30", true)] {
         let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
         let (store, signer, deposit) = seeded_store()?;
-        let (target, server_eth, server_ep, server_task, metrics, _limiter) =
+        let (target, _server_eth, server_ep, server_task, metrics, _limiter) =
             spawn_geo_server(cache, store, "UA", Some(subdivision), &["UA-43"]).await?;
 
         let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -8237,7 +8193,6 @@ async fn denied_subdivision_is_refused_and_the_rest_of_the_country_is_served() -
             target,
             &ctx,
             &stream_domain(),
-            server_eth.address(),
             *hash.as_bytes(),
             0,
             now_us(),
@@ -8289,7 +8244,7 @@ async fn regionally_listed_hash_is_refused_as_declined() -> anyhow::Result<()> {
     anyhow::ensure!(!cache.is_denied(hash), "not on the LOCAL list");
 
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -8299,7 +8254,6 @@ async fn regionally_listed_hash_is_refused_as_declined() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -8354,13 +8308,12 @@ async fn takedown_mid_stream_terminates_the_delivery() -> anyhow::Result<()> {
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
     let deny_cache = cache.clone();
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let ctx = pool_context(&client_ep, signer, deposit);
     let fetch_ep = client_ep.clone();
-    let server_addr = server_eth.address();
     let hash_bytes = *hash.as_bytes();
     let fetch = tokio::spawn(async move {
         stream_fetch(
@@ -8368,7 +8321,6 @@ async fn takedown_mid_stream_terminates_the_delivery() -> anyhow::Result<()> {
             target,
             &ctx,
             &stream_domain(),
-            server_addr,
             hash_bytes,
             0,
             now_us(),
@@ -8464,7 +8416,6 @@ async fn unseating_the_attesting_origin_mid_stream_terminates_the_delivery() -> 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let ctx = pool_context(&client_ep, signer, deposit);
     let fetch_ep = client_ep.clone();
-    let server_addr = server_eth.address();
     let hash_bytes = *hash.as_bytes();
     let fetch = tokio::spawn(async move {
         stream_fetch(
@@ -8472,7 +8423,6 @@ async fn unseating_the_attesting_origin_mid_stream_terminates_the_delivery() -> 
             target,
             &ctx,
             &stream_domain(),
-            server_addr,
             hash_bytes,
             0,
             now_us(),
@@ -8521,7 +8471,7 @@ async fn client_withdrawn_blob_is_refused() -> anyhow::Result<()> {
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     cache.evict(hash).await?; // logically gone: has() now false, is_evicted() true.
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, store, RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -8531,7 +8481,6 @@ async fn client_withdrawn_blob_is_refused() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -8940,7 +8889,7 @@ async fn a_stale_stream_on_a_warm_connection_is_typed_and_refused_alone() -> any
     let payload = b"one warm connection, three streams".to_vec();
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let warm = WarmConnection::connect(&client_ep, target, Duration::from_secs(20), None).await?;
@@ -8955,13 +8904,11 @@ async fn a_stale_stream_on_a_warm_connection_is_typed_and_refused_alone() -> any
     };
     let fetch = |ctx: PoolContext, timestamp_us: u64| {
         let warm = &warm;
-        let expected = server_eth.address();
         async move {
             stream_fetch_on(
                 warm,
                 &ctx,
                 &stream_domain(),
-                expected,
                 *hash.as_bytes(),
                 0,
                 timestamp_us,
@@ -9154,7 +9101,7 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
     let payload_b = vec![0xA5u8; 8192];
     let (cache, hash_a, hash_b, _cache_tmp) = cache_with_two_blobs(&payload_a, &payload_b).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task) =
+    let (target, _server_eth, server_ep, server_task) =
         spawn_handler_server(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9162,7 +9109,6 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
     // shared across both concurrent pulls via `Arc`.
     let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
     let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
-    let server_addr = server_eth.address();
     let sd = stream_domain();
     let (ra, rb) = tokio::join!(
         stream_fetch_shared(
@@ -9171,7 +9117,6 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
             &ctx,
             &ledger,
             &sd,
-            server_addr,
             *hash_a.as_bytes(),
             0,
             now_us(),
@@ -9185,7 +9130,6 @@ async fn client_concurrent_same_lane_both_succeed() -> anyhow::Result<()> {
             &ctx,
             &ledger,
             &sd,
-            server_addr,
             *hash_b.as_bytes(),
             0,
             now_us(),
@@ -9267,13 +9211,12 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
         .collect();
     let (cache, hash_a, hash_b, _cache_tmp) = cache_with_two_blobs(&payload_a, &payload_b).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let ctx = pool_context(&client_ep, Arc::clone(&signer), deposit);
     let ledger = Arc::new(PoolLedger::new(Cumulative::default()));
-    let server_addr = server_eth.address();
     let sd = stream_domain();
     for round in 0..2u64 {
         let (ra, rb) = tokio::join!(
@@ -9283,7 +9226,6 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
                 &ctx,
                 &ledger,
                 &sd,
-                server_addr,
                 *hash_a.as_bytes(),
                 0,
                 now_us() + round,
@@ -9297,7 +9239,6 @@ async fn honest_concurrent_rollovers_draw_no_voucher_rejection() -> anyhow::Resu
                 &ctx,
                 &ledger,
                 &sd,
-                server_addr,
                 *hash_b.as_bytes(),
                 0,
                 // +1 keeps the two arms' timestamps distinct even when the
@@ -9346,7 +9287,7 @@ async fn a_sub_chunk_stream_on_a_live_chain_sends_only_its_closing_voucher() -> 
     let small = vec![0x4Du8; 400_000];
     let (cache, big_hash, small_hash, _cache_tmp) = cache_with_two_blobs(&big, &small).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, metrics) =
+    let (target, _server_eth, server_ep, server_task, metrics) =
         spawn_handler_server_with_metrics(cache, Arc::clone(&store), RATE_PER_MB, 16).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9360,7 +9301,6 @@ async fn a_sub_chunk_stream_on_a_live_chain_sends_only_its_closing_voucher() -> 
             &ctx,
             &ledger,
             &sd,
-            server_eth.address(),
             *hash.as_bytes(),
             0,
             request_id,
@@ -9456,7 +9396,6 @@ async fn client_not_found_is_refused() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         [0x42u8; 32], // a hash the node does not hold
         0,
         now_us(),
@@ -9720,7 +9659,7 @@ async fn origin_only_node_fault_is_internal_error_not_signed_not_found() -> anyh
     anyhow::ensure!(!cache.has(hash).await?, "cache store must start empty");
 
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_origin_only_server_with_metrics(cache, Arc::clone(&store)).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9731,7 +9670,6 @@ async fn origin_only_node_fault_is_internal_error_not_signed_not_found() -> anyh
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -9864,7 +9802,7 @@ async fn origin_only_node_declines_a_foreign_hash() -> anyhow::Result<()> {
     let foreign_hash = decdn_cache::Hash::from([0x9Au8; 32]);
 
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_origin_only_server_with_metrics(cache, Arc::clone(&store)).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9875,7 +9813,6 @@ async fn origin_only_node_declines_a_foreign_hash() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *foreign_hash.as_bytes(),
         0,
         now_us(),
@@ -9902,7 +9839,7 @@ async fn origin_only_node_serves_its_own_backend_hash() -> anyhow::Result<()> {
     let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, _metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, _metrics) =
         spawn_origin_only_server_with_metrics(cache, Arc::clone(&store)).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9913,7 +9850,6 @@ async fn origin_only_node_serves_its_own_backend_hash() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -9939,7 +9875,7 @@ async fn origin_only_node_declines_a_foreign_blob_already_in_cache() -> anyhow::
     let (cache, foreign_hash, _origin_tmp, _cache_tmp) =
         cache_with_foreign_blob_imported(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_origin_only_server_with_metrics(cache, Arc::clone(&store)).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9950,7 +9886,6 @@ async fn origin_only_node_declines_a_foreign_blob_already_in_cache() -> anyhow::
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *foreign_hash.as_bytes(),
         0,
         now_us(),
@@ -9974,7 +9909,7 @@ async fn bound_client_fetch_triggers_reactive_origin_pull_through() -> anyhow::R
     let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_pull_through_server(cache, Arc::clone(&store)).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -9988,7 +9923,6 @@ async fn bound_client_fetch_triggers_reactive_origin_pull_through() -> anyhow::R
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10083,7 +10017,6 @@ async fn own_namespace_miss_ignores_serve_economics_gate() -> anyhow::Result<()>
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10186,7 +10119,6 @@ async fn a_completed_serve_credits_the_source_through_the_background_aggregator(
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10229,7 +10161,7 @@ async fn unbound_client_fetch_is_refused_on_origin_only_blob() -> anyhow::Result
     let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, _metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, _metrics) =
         spawn_pull_through_server(cache, Arc::clone(&store)).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10241,7 +10173,6 @@ async fn unbound_client_fetch_is_refused_on_origin_only_blob() -> anyhow::Result
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10278,7 +10209,7 @@ async fn own_origin_serves_with_node_to_node_off() -> anyhow::Result<()> {
     let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::None).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10289,7 +10220,6 @@ async fn own_origin_serves_with_node_to_node_off() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10319,7 +10249,7 @@ async fn own_origin_preferred_over_peer_window_path() -> anyhow::Result<()> {
     let (cache, hash, cache_metrics, _origin_tmp, _cache_tmp) =
         empty_cache_with_fs_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, _metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, _metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::Window).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10330,7 +10260,6 @@ async fn own_origin_preferred_over_peer_window_path() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10376,7 +10305,7 @@ async fn own_origin_absence_is_clean_cache_miss() -> anyhow::Result<()> {
     )
     .await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::None).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10387,7 +10316,6 @@ async fn own_origin_absence_is_clean_cache_miss() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10471,7 +10399,7 @@ async fn a_miss_with_no_pull_through_refuses_on_a_throttled_line() -> anyhow::Re
     )
     .await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::None).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10484,7 +10412,6 @@ async fn a_miss_with_no_pull_through_refuses_on_a_throttled_line() -> anyhow::Re
             target.clone(),
             &ctx,
             &stream_domain(),
-            server_eth_addr,
             *hash.as_bytes(),
             0,
             now_us(),
@@ -10547,7 +10474,7 @@ async fn lane_registered_mid_request_skips_the_own_origin_spine() -> anyhow::Res
     let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
     let signer = Arc::new(PrivateKeySigner::random());
     let deposit = U256::from(10_000_000u64);
-    let (target, server_eth_addr, server_ep, server_task, metrics, handler) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics, handler) =
         spawn_fault_server_with_handler(cache, store, FaultTiers::None).await?;
     handler.register_lane_after_next_resolution(
         loopback_deployment(),
@@ -10563,7 +10490,6 @@ async fn lane_registered_mid_request_skips_the_own_origin_spine() -> anyhow::Res
             target.clone(),
             &ctx,
             &stream_dom,
-            server_eth_addr,
             *hash.as_bytes(),
             0,
             now_us(),
@@ -10853,7 +10779,7 @@ async fn own_origin_fault_is_internal_error_not_signed_not_found() -> anyhow::Re
     let payload = vec![0x7Eu8; 64 * 1024];
     let (cache, hash, origin_hits, _cache_tmp) = empty_cache_with_failing_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::None).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10864,7 +10790,6 @@ async fn own_origin_fault_is_internal_error_not_signed_not_found() -> anyhow::Re
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -10914,7 +10839,7 @@ async fn own_origin_fault_survives_fallthrough_to_the_window_tier() -> anyhow::R
     let payload = vec![0x3Du8; 64 * 1024];
     let (cache, hash, origin_hits, _cache_tmp) = empty_cache_with_failing_origin(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth_addr, server_ep, server_task, metrics) =
+    let (target, _server_eth_addr, server_ep, server_task, metrics) =
         spawn_fault_server(cache, Arc::clone(&store), FaultTiers::Window).await?;
 
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
@@ -10925,7 +10850,6 @@ async fn own_origin_fault_survives_fallthrough_to_the_window_tier() -> anyhow::R
         target,
         &ctx,
         &stream_domain(),
-        server_eth_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -12486,7 +12410,7 @@ async fn client_rejects_a_server_that_oversends_past_the_promised_length() -> an
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -12509,7 +12433,6 @@ async fn client_rejects_a_server_that_oversends_past_the_promised_length() -> an
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -12542,7 +12465,7 @@ async fn a_zero_byte_stream_end_against_held_credit_is_written_off() -> anyhow::
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     // ZERO wire frames: the server signs an honest response, reads the opening
     // voucher, and ends the stream having delivered nothing.
@@ -12575,7 +12498,6 @@ async fn a_zero_byte_stream_end_against_held_credit_is_written_off() -> anyhow::
         &ctx,
         &ledger,
         &sd,
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -12631,7 +12553,7 @@ async fn a_partial_delivery_before_an_early_stream_end_writes_off_the_unverified
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -12657,7 +12579,6 @@ async fn a_partial_delivery_before_an_early_stream_end_writes_off_the_unverified
         &ctx,
         &ledger,
         &sd,
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -12708,7 +12629,7 @@ async fn a_stop_counts_the_frames_it_reads_past_the_split_as_wire_bytes() -> any
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let (acked_tx, acked_rx) = tokio::sync::oneshot::channel();
     let server_task = {
@@ -12744,7 +12665,6 @@ async fn a_stop_counts_the_frames_it_reads_past_the_split_as_wire_bytes() -> any
         Arc::new(std::sync::Mutex::new(ctx)),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
         decdn_client::RateCeiling::new(u64::MAX),
@@ -12795,7 +12715,7 @@ async fn client_rejects_a_frame_that_straddles_the_promised_length() -> anyhow::
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -12819,7 +12739,6 @@ async fn client_rejects_a_frame_that_straddles_the_promised_length() -> anyhow::
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -12868,7 +12787,7 @@ async fn client_rejects_hash_mismatched_bytes() -> anyhow::Result<()> {
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -12891,7 +12810,6 @@ async fn client_rejects_hash_mismatched_bytes() -> anyhow::Result<()> {
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *wanted_hash.as_bytes(),
         0,
         now_us(),
@@ -12919,7 +12837,7 @@ async fn client_rejects_an_empty_claim_for_a_non_empty_hash() -> anyhow::Result<
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     // No wire at all and an honest-looking `total_bytes = 0`: `WrongBytes` then
     // just tolerates the buyer's abort and sends `StreamEnd`.
@@ -12944,7 +12862,6 @@ async fn client_rejects_an_empty_claim_for_a_non_empty_hash() -> anyhow::Result<
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *wanted_hash.as_bytes(),
         0,
         now_us(),
@@ -12973,7 +12890,7 @@ async fn fetch_inflated_garbage(frame: usize) -> anyhow::Result<(anyhow::Error, 
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -12999,7 +12916,6 @@ async fn fetch_inflated_garbage(frame: usize) -> anyhow::Result<(anyhow::Error, 
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -13052,7 +12968,7 @@ async fn client_refuses_an_oversized_stream_response_on_its_prefix() -> anyhow::
     let hash = support::register_payload(b"a blob behind an oversized response");
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -13077,7 +12993,6 @@ async fn client_refuses_an_oversized_stream_response_on_its_prefix() -> anyhow::
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -13182,7 +13097,7 @@ async fn client_pays_for_an_honest_prefix_and_stops_at_the_first_bad_group() -> 
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_lying_server(
         server_ep.clone(),
@@ -13206,7 +13121,6 @@ async fn client_pays_for_an_honest_prefix_and_stops_at_the_first_bad_group() -> 
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
@@ -13630,7 +13544,7 @@ async fn client_surfaces_typed_rejection_when_its_send_is_stopped_before_the_clo
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_stop_send_server(
         server_ep.clone(),
@@ -13652,7 +13566,6 @@ async fn client_surfaces_typed_rejection_when_its_send_is_stopped_before_the_clo
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -13680,7 +13593,7 @@ async fn fetch_with_frames_in_flight(signal: StopThenSignal) -> anyhow::Result<a
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let server_task = spawn_stop_send_server(
         server_ep.clone(),
@@ -13702,7 +13615,6 @@ async fn fetch_with_frames_in_flight(signal: StopThenSignal) -> anyhow::Result<a
         target,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -13828,7 +13740,7 @@ async fn drive_against_stop_send_server(
 
     let server_sk = fresh_key();
     let server_id = server_sk.public();
-    let server_eth = Arc::new(PrivateKeySigner::random());
+    let server_eth = operator_signer();
     let (server_ep, server_addr) = local_endpoint(server_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let accepted = Arc::new(AtomicUsize::new(0));
     let server_task = spawn_stop_send_server_counting(
@@ -13865,7 +13777,6 @@ async fn drive_against_stop_send_server(
         Arc::clone(&ctx),
         Arc::clone(&ledger),
         &stream_dom,
-        server_eth.address(),
         decdn_protocol::client::NO_NAMESPACE,
         0,
         decdn_client::RateCeiling::new(u64::MAX),
@@ -14435,7 +14346,7 @@ async fn a_discovery_open_past_the_end_asks_for_the_whole_blob() -> anyhow::Resu
     let payload = vec![0x7Cu8; 64 * 1024];
     let (cache, hash, _cache_tmp) = cache_with_blob(&payload).await?;
     let (store, signer, deposit) = seeded_store()?;
-    let (target, server_eth, server_ep, server_task, _metrics) =
+    let (target, _server_eth, server_ep, server_task, _metrics) =
         spawn_open_server(cache, store, None, 16).await?;
     let (client_ep, _) = local_endpoint(fresh_key(), vec![]).await?;
     let ctx = pool_context(&client_ep, signer, deposit);
@@ -14451,7 +14362,7 @@ async fn a_discovery_open_past_the_end_asks_for_the_whole_blob() -> anyhow::Resu
     )])?;
     let candidate = decdn_client::discovery::NodeCandidate {
         node_id: target.id,
-        eth_address: server_eth.address(),
+        operator: alloy::primitives::Address::ZERO,
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::from(multiaddrs),
     };
@@ -15321,7 +15232,6 @@ async fn unpaid_opens_take_no_shed_slot() -> anyhow::Result<()> {
         &warm,
         &ctx,
         &stream_domain(),
-        server_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
