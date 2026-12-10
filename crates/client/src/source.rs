@@ -139,12 +139,12 @@ pub trait BlobSource: Send + Sync {
     /// Cap `reader`'s pay-ahead at `end`, a content offset a steal or a
     /// credential swap lowers while the leg streams. `range` is the range
     /// `reader` was opened for and `total_bytes` the blob size its header
-    /// signs. Once the end is lowered, a paid pull pays nothing new past it
-    /// but two chunk groups of credit ([`crate::UpstreamPull::stop_at`]), so a
-    /// stealer does not pay a second time for the tail. Credit the pull paid
-    /// before the end was lowered stays paid. An unpaid source pays nothing
-    /// ahead and ignores the call. A wrapper forwards it to the source it
-    /// wraps.
+    /// signs. Once the end is lowered, a paid pull pays nothing new past it,
+    /// apart from up to two chunk groups past the bytes it received
+    /// ([`crate::UpstreamPull::stop_at`]), so a stealer does not pay a second
+    /// time for the tail. Credit the pull paid before the end was lowered
+    /// stays paid. An unpaid source pays nothing ahead and ignores the call.
+    /// A wrapper forwards it to the source it wraps.
     fn stop_at(
         &self,
         reader: &mut Self::Reader,

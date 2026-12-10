@@ -3336,9 +3336,9 @@ impl UpstreamPull {
     /// Serve a prefix of this pull's range alone, `prefix_wire` bytes of its
     /// wire: a caller that decodes a shorter range from the same start reads
     /// its encoding from this stream. The pull pays ahead only up to the
-    /// prefix's end, apart from two chunk groups of credit
-    /// ([`Self::pay_end_now`]), so the node, which sends only what payment
-    /// covers, sends at most those groups past it. [`Self::finish`] then stops
+    /// prefix's end, apart from up to two chunk groups past the bytes it
+    /// received ([`Self::pay_end_now`]), so the node, which sends only what
+    /// payment covers, sends at most that credit past it. [`Self::finish`] then stops
     /// the pull ([`Self::stop`]) instead of draining it to its own end.
     pub(crate) fn narrow(&mut self, prefix_wire: u64) {
         self.narrowed = true;
@@ -3348,10 +3348,11 @@ impl UpstreamPull {
     /// Cap the pull's pay-ahead at `end`, a content offset a steal or a
     /// credential swap lowers while the pull streams. `range` is the pull's
     /// range and `total_bytes` the blob size its wire encodes. Once the end
-    /// is lowered, the pull pays nothing new past its wire but two chunk groups
-    /// of credit ([`Self::pay_end_now`]). The node sends only what payment
-    /// covers, so it stops there too. Credit the pull paid before the end was
-    /// lowered stays paid, and the node can still send that far.
+    /// is lowered, the pull pays nothing new past its wire, apart from up to
+    /// two chunk groups past the bytes it received ([`Self::pay_end_now`]).
+    /// The node sends only what payment covers, so it stops there too. Credit
+    /// the pull paid before the end was lowered stays paid, and the node can
+    /// still send that far.
     pub(crate) fn stop_at(
         &mut self,
         end: Arc<std::sync::atomic::AtomicU64>,
@@ -3378,8 +3379,8 @@ impl UpstreamPull {
     /// frame: each such payment is a closing voucher that folds the chain.
     /// The same floor lets a leg that received up to or past a lowered end
     /// read the item in flight: the ingest checks the end only after it
-    /// verifies an item, so it can read one more before it stops. The pull
-    /// pays at most two chunk groups past the cap.
+    /// verifies an item, so it can read one more before it stops. Past the
+    /// cap, the pull pays at most two chunk groups past the bytes it received.
     fn pay_end_now(&self) -> u64 {
         let end = self.pay_end.min(self.stop_wire());
         if end >= self.expected_wire_bytes {

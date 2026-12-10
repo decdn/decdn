@@ -477,9 +477,11 @@ does not verify. Examples are frames past a steal split
 ([ADR 039 § Dynamic segmentation and tail-stealing](039-multi-source-parallel-fetch.md#dynamic-segmentation-and-tail-stealing))
 and frames past the verified bytes of a stream that faults. The client paid
 ahead for these frames, within its credit window
-([ADR 038 § Payment metering](038-bao-verified-range-streaming.md#payment-metering)). A leg that ends early can also leave
-verified bytes unpaid. A voucher from before the pull can confirm during
-the pull. Thus `paid_bytes` is not always less than `wire_bytes`.
+([ADR 038 § Payment metering](038-bao-verified-range-streaming.md#payment-metering)).
+A stream that ends early leaves no delivered byte unpaid
+([ADR 003 § Funding recovery](003-payments.md#funding-recovery)). `paid_bytes` can exceed `wire_bytes` for two
+reasons. A stream that ends early leaves credit that it paid ahead and never
+received. A voucher from before the pull can confirm during the pull.
 
 The report shows `downloaded X (paid P) → reconstructed Y`. When
 `downloaded` and `reconstructed` are equal, the report omits the

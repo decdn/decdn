@@ -834,9 +834,10 @@ pub(crate) async fn fill_gap<St, S, P>(
     pool: Option<&SharedPool<'_>>,
     // Multi-source only: an end a steal lowers to its split, or a credential
     // swap lowers to retire the unit, while the gap runs. The gap ends there,
-    // a leg in flight pays ahead no further than it but two chunk groups
-    // ([`BlobSource::stop_at`]), and the leg stops there on its open stream
-    // ([`BlobSource::stop`]) rather than reading on to its range's end.
+    // a leg in flight pays ahead no further than it, apart from up to two
+    // chunk groups past the bytes it received ([`BlobSource::stop_at`]), and
+    // the leg stops there on its open stream ([`BlobSource::stop`]) rather
+    // than reading on to its range's end.
     stop_at: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> anyhow::Result<()>
 where
@@ -1141,7 +1142,8 @@ where
                 let leg: anyhow::Result<()> = match source.open(hash, aligned.clone()).await {
                     Ok((header, mut reader)) => {
                         // Once a steal lowers the end, the leg pays nothing
-                        // new past it but two chunk groups of credit.
+                        // new past it, apart from up to two chunk groups past the
+                        // bytes it received.
                         if let Some(end) = stop_at {
                             source.stop_at(
                                 &mut reader,
