@@ -166,8 +166,8 @@ Numeric per-ADR index.
 - An origin registers with no deposit, never participates and never burns; it serves only the namespaces that seat it
 - The fee path is immutable: `PaymentPool.sweepRecipient` → `CctpSweepReceiver.feeRouter` → `FeeRouter`. Each pool pays `operatorBps` (9000 at launch) to the operator, and `FeeRouter` pays the whole swept fee to the fee recipient in the same call and holds no USDC
 - A proposal that changes the fee recipient or who may act on the protocol is sensitive: two thirds of the votes cast, votes for of 20% of the network capacity total, and a 7-day Timelock delay ([ADR 009 § Sensitive proposals](009-governance.md#sensitive-proposals))
-- A node cannot register without binding — `registerNode` atomically writes the NodeId-to-address mapping for `msg.sender`, so every signed response of an active node is attributable to its operator address
-- A node cannot register a NodeId it does not control — `registerNode` verifies an ed25519 signature proving ownership of the NodeId's private key, preventing squatting ([ADR 003 § NodeId Ownership Verification](003-payments.md#nodeid-ownership-verification))
+- A signed response is attributable without a chain read: the requester pays the address that `operator_sig` recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding))
+- A NodeId claim needs no key proof. A claimant without the NodeId key gets no traffic, no payment and no DHT record under that NodeId, because the iroh handshake authenticates the key ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims))
 - A payment pool amortizes on-chain costs across every node and signer it backs; per-MB payments are off-chain vouchers, redeemed per node
 - Safety bounds on all governable parameters are hardcoded — governance cannot set `k` to zero or move it by more than one step per epoch (see [ADR 009](009-governance.md#adr-009-governance-model))
 - An honest node serves a hash only under a live origin attestation, so a publisher's withdrawal reaches it within the attestation TTL (see [ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation))

@@ -102,7 +102,7 @@ This score orders a node's upstream candidates on its cache-miss pull leg — th
 
 ### On-chain Registration
 
-Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in `OperatorRegistry`, the on-chain contract holding `NodeId → (Ethereum address, multiaddrs, region, active flag)`. The contract surface (`NodeInfo` struct, `registerNode` with atomic NodeId↔Ethereum binding and ed25519 ownership proof, `updateMultiaddrs`, `deregisterNode`, `reclaimNodeId`, events, gas costs) is specified in [ADR 003 § Node Registry](003-payments.md#node-registry). Nodes and clients build their peer view from this registry on startup (see [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) and [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure)).
+Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in `OperatorRegistry`, the on-chain contract holding `Ethereum address → (NodeId claim, multiaddrs, region, active flag)`. The contract surface (`NodeInfo` struct, `registerNode` with its NodeId claim, `updateMultiaddrs`, `deregisterNode`, events, gas costs) is specified in [ADR 003 § Node Registry](003-payments.md#node-registry). Nodes and clients build their peer view from this registry on startup (see [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) and [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure)).
 
 ## Consequences
 
@@ -115,7 +115,7 @@ Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in
 - The candidate cache prevents redundant discovery rounds for popular content within a 30-second window
 - Once a node in a region caches a blob, other regional nodes pull from it at competitive rates rather than origin-backed prices — popular content gets cheaper as it spreads
 - The flat mesh is simple to reason about and easy to test at small scale
-- NodeId squatting is prevented by on-chain ed25519 ownership proof — an attacker cannot register a NodeId they do not control, and a legitimate owner can reclaim a squatted NodeId
+- A NodeId claim needs no on-chain key proof. A claimant without the NodeId key gets no traffic, no payment and no DHT record under that NodeId, because the iroh handshake authenticates the key and requesters pay the recovered `operator_sig` signer ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims))
 
 ### Negative
 

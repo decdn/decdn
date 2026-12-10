@@ -9,7 +9,7 @@ A node operator routinely holds two keys:
 | Key | Curve / scheme | Purpose | Where it lives |
 |-----|----------------|---------|----------------|
 | **iroh node-key** | Ed25519 | Wire identity (`NodeId`); authenticates the iroh QUIC handshake ([ADR 005](005-protocol.md#adr-005-wire-protocol)). `StreamResponse` body attribution is `operator_sig` — see [ADR 005 § Signer binding](005-protocol.md#signer-binding). | iroh keystore on the signing host |
-| **Ethereum signing key** | secp256k1 | On-chain identity for the TOKEN deposit, pool ops, voucher receipt. Sends the binding transactions as `msg.sender` ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)) **and** signs `operator_sig` on every `StreamResponse` ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). | EVM keystore (EOA) — the default and the only form requesters can verify off-chain — **or** a Safe owner key, if the operator chose a Safe (cold paths only; see [§ EOA → Safe migration (one-time, optional)](#eoa--safe-migration-one-time-optional)) |
+| **Ethereum signing key** | secp256k1 | On-chain identity for the TOKEN deposit, pool ops, voucher receipt. Sends the NodeId claim transactions as `msg.sender` ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)) **and** signs `operator_sig` on every `StreamResponse` ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). | EVM keystore (EOA) — the default and the only form requesters can verify off-chain — **or** a Safe owner key, if the operator chose a Safe (cold paths only; see [§ EOA → Safe migration (one-time, optional)](#eoa--safe-migration-one-time-optional)) |
 
 A node whose serving identity is a smart account — a Safe custodying funds while a hot key signs `operator_sig` — is unimplemented ([ADR 024 § Unimplemented — Operator Custody While Serving](024-account-abstraction.md#unimplemented--operator-custody-while-serving)). There is no third operator key and no procedure to rotate one.
 
@@ -43,9 +43,9 @@ Each path is one on-chain transaction. If both keys must rotate, run the two pat
 
 ## iroh node-key rotation only
 
-**API used:** `OperatorRegistry.bindNodeId(newNodeId, ed25519Signature)` ([ADR 003 § NodeId-to-Ethereum Binding](003-payments.md#nodeid-to-ethereum-binding)).
+**API used:** `OperatorRegistry.bindNodeId(newNodeId)` ([ADR 003 § Rebinding](003-payments.md#rebinding)).
 
-`bindNodeId` is rebind-only. It deletes the old `nodeId → ethAddress` mapping and writes the new one in one transaction. The Ethereum address does not change. The registry records the current epoch as the new bind epoch and emits `NodeIdBound(ethAddress, nodeId, boundEpoch)` ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)).
+`bindNodeId` replaces the address's NodeId claim in one transaction. The Ethereum address does not change. The registry records the current epoch as the new bind epoch and emits `NodeIdBound(ethAddress, nodeId, boundEpoch)` ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)).
 
 ### What carries over
 
@@ -67,13 +67,11 @@ Each path is one on-chain transaction. If both keys must rotate, run the two pat
 
 ### Procedure
 
-`decdn node rotate-key --key iroh` performs steps 1, 4, 5, and 6 as one command. It generates the key, builds the ownership signature, submits `bindNodeId`, and installs the new key. It does the steps in that order on purpose: it replaces `node.secret` only after the transaction confirms and emits `NodeIdBound`. A failed transaction therefore leaves the old key in place. The reverse order can leave the node with a key that no binding names, and peers drop every answer such a node signs.
+`decdn node rotate-key --key iroh` performs steps 1, 4, and 5 as one command. It generates the key, submits `bindNodeId`, and installs the new key. It does the steps in that order on purpose: it replaces `node.secret` only after the transaction confirms and emits `NodeIdBound`. A failed transaction therefore leaves the old key in place. The reverse order can leave the node with a key that no participating address claims, and the DHT does not admit such a node.
 
-The command does not drain, stop, or restart the node. The iroh key is not hot-reloadable, and the command must also work when the daemon is down. Do steps 2, 3, 7, and 8 yourself.
+The command does not drain, stop, or restart the node. The iroh key is not hot-reloadable, and the command must also work when the daemon is down. Do steps 2, 3, 6, and 7 yourself.
 
-Use `--dry-run` to print the signature and its nonce. A dry run writes no file and sends no transaction. It also creates no directory. The node id it prints belongs to a key that the dry run discards. Do not record that id as the next identity of the node. The receipt marks it `preview_key=true`. With `--bind-existing` the printed id is the key already at `node.secret`, and the receipt marks `preview_key=false`.
-
-The printed signature is not usable by another person. The ed25519 proof puts `msg.sender` in its preimage. A different submitter is a different `msg.sender`, so the proof fails and `bindNodeId` reverts `InvalidEd25519Signature`.
+Use `--dry-run` to print the node id the command would bind. A dry run writes no file and sends no transaction. It also creates no directory. The node id it prints belongs to a key that the dry run discards. Do not record that id as the next identity of the node. The receipt marks it `preview_key=true`. With `--bind-existing` the printed id is the key already at `node.secret`, and the receipt marks `preview_key=false`.
 
 Use `--bind-existing` to bind the key that is already at `node.secret`. This repairs a node whose key was replaced by hand. It is also the rollback lever in [§ Failure modes and rollback](#failure-modes-and-rollback).
 
@@ -83,22 +81,20 @@ Use `--bind-existing` to bind the key that is already at `node.secret`. This rep
 
    The gauge counts unpaid discovery opens too. Rotating before it reaches zero ends the open streams of requesters that were about to pay on them — an availability/reputation ding with those requesters. See [ADR 005 § Unpaid streams](005-protocol.md#unpaid-streams).
 3. **Stop** the node process.
-4. **Build the signature `bindNodeId` requires.** It is the ed25519 ownership proof, signed with the **new** iroh ed25519 private key, proving control of the NodeId being bound — `ed25519Signature = ed25519_sign(newIrohKey, keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(registry), newNodeId, ethAddress, block.chainid, registrationNonce[newNodeId])))` (see [ADR 003 § NodeId Ownership Verification](003-payments.md#nodeid-ownership-verification) for the exact preimage). Signing over `newNodeId` alone builds the wrong digest and reverts with `InvalidEd25519Signature`. The `ethAddress` in the preimage is the `msg.sender` of the submit in step 5.
-5. **Submit** `OperatorRegistry.bindNodeId(newNodeId, ed25519Signature)`. The transaction must originate from the same Ethereum address that owns the existing binding. Wait one block confirmation and verify the `NodeIdBound` event.
-6. **Update** the node config to point at the new keystore; replace the iroh keystore file at the configured path.
-7. **Restart** the node, confirm:
+4. **Submit** `OperatorRegistry.bindNodeId(newNodeId)`. The transaction must originate from the operator's Ethereum address. Wait one block confirmation and verify the `NodeIdBound` event.
+5. **Update** the node config to point at the new keystore; replace the iroh keystore file at the configured path.
+6. **Restart** the node, confirm:
    - `admin_v1_health` answers, with `registry_active` true
    - `decdn_node_uptime_seconds` advancing
    - Peers reach the node at the new NodeId once their registry view reflects the `NodeIdBound` event
-8. **Un-drain** — accept inbound connections again.
-9. **Archive** the old iroh keystore offline. Retention is forensic-only: no protocol flow reads the old iroh key after `bindNodeId`. Holding it is harmless.
+7. **Un-drain** — accept inbound connections again.
+8. **Archive** the old iroh keystore offline. Retention is forensic-only: no protocol flow reads the old iroh key after `bindNodeId`. Holding it is harmless.
 
 ### Failure modes
 
 | Symptom | Likely cause | Recovery |
 |---------|--------------|----------|
-| `bindNodeId` reverts `"NodeId bound to another address"` | A separate operator already registered `newNodeId` | Generate a different keypair and retry. The ed25519 ownership proof prevents squatting, but a pre-existing binding by a different *legitimate* owner is a hard collision. |
-| `bindNodeId` reverts `InvalidEd25519Signature` | `registrationNonce[newNodeId]` advanced or the ownership digest mis-built | Re-read the on-chain nonce, re-sign, resubmit |
+| `bindNodeId` reverts `AddressMigrated` or `EnforcedPause` | The operator address migrated away, or the registry is paused | Rotate from the address the migration names, or wait for the pause to end |
 | Requesters report open streams cut at the rotation | Inbound streams not drained before stop | Availability/reputation ding only — the requesters go to other nodes. Wait for `decdn_streams_active{direction="inbound"} == 0` before the stop next rotation |
 
 ## Ethereum signing-key rotation only
@@ -172,7 +168,7 @@ Exception: **emergency compromise of the Ethereum key.** Run [§ Ethereum signin
 |----------|-----------|----------|
 | `bindNodeId` succeeded but node won't restart | `decdn_node_uptime_seconds` reset, `admin_v1_health` unreachable | Restore the old keystore from its `node.secret.bak.<ts>` archive, then run `decdn node rotate-key --key iroh --bind-existing` to bind it again from the same Ethereum key. Restart |
 | `bindNodeId` was sent, but the command could not confirm the binding moved (no receipt read within the 3-minute bound, an unreadable receipt, or a receipt with no decodable `NodeIdBound`) | The command exits non-zero and reports `parked_key=<path>`; `submitted=unknown` means the transaction may still be in the mempool | The new key is preserved at `node.secret.pending.<node_id>` and is NOT installed. Check the transaction. If it confirmed, move that file over `node.secret` — the rotation is then complete and needs no second transaction. If it did not, delete the file and re-run. The error names which of the two is more likely: an ABI-drift diagnosis means the binding probably DID move |
-| Node key replaced with no on-chain rebinding | `decdn node health` reports `binding=mismatch`, and the daemon logs a WARN at start. Peers resolve the node's operator through the binding, so they drop every answer it signs | Bind the key on disk with `decdn node rotate-key --key iroh --bind-existing`, or restore the key the binding names. Restart, then confirm `binding=bound` |
+| Node key replaced with no on-chain rebinding | `decdn node health` reports `binding=mismatch`, and the daemon logs a WARN at start. No participating address claims the served NodeId, so the DHT does not admit the node | Bind the key on disk with `decdn node rotate-key --key iroh --bind-existing`, or restore the key the binding names. Restart, then confirm `binding=bound` |
 | `migrate` reverts `MigrationTargetUsed` | The new address registered, holds a NodeId, or migrated before | Generate a fresh keystore and re-run. A used address can never be a target |
 | `migrate` reverts `InvalidAcceptance` | The acceptance was signed by a different key, or over a stale digest (the terms hash changed between signing and sending) | Re-run the command. It signs a fresh digest with the new keystore |
 | Migration sent, but the command did not confirm it | The command exits non-zero | Check the transaction, then re-run the command. It reads the chain: a landed migration reports `phase=complete`, otherwise it sends again |
@@ -186,8 +182,8 @@ Exception: **emergency compromise of the Ethereum key.** Run [§ Ethereum signin
 
 ## Cross-ADR Impact
 
-- [ADR 001 — On-chain registry, `registerNode`, NodeId ownership verification](001-network.md#adr-001-network-topology-and-peer-mesh)
-- [ADR 003 — `bindNodeId` rebinding, `nodeIdToAddress`](003-payments.md#nodeid-to-ethereum-binding)
+- [ADR 001 — On-chain registry, `registerNode`](001-network.md#adr-001-network-topology-and-peer-mesh)
+- [ADR 003 — `bindNodeId` rebinding, NodeId claims](003-payments.md#nodeid-to-ethereum-binding)
 - [ADR 005 — Unpaid streams (drain prerequisite)](005-protocol.md#unpaid-streams)
 - [ADR 008 — Local per-peer reputation](008-reputation.md#adr-008-reputation-system)
 - [ADR 012 — Client iroh-key rotation analogue](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model)

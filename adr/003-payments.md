@@ -874,7 +874,7 @@ Conservation and split invariants live with the `FeeRouter` in [ADR 026 § Fee s
 **Node-to-node cache-miss paid pulls use the same redemption path as client-to-node redemptions.** When node B pulls a blob from origin-backed node A and pays from its own pool, node A's redemption has no node-aware branch. The operator share is paid at once and the protocol share accrues. Uniform treatment keeps the contract surface minimal: a self-paid pool pays the protocol share on every cycle.
 
 - Node-to-node bytes accrue in the same `pending` ledger. They give no vote weight.
-- A pool is node-to-node when both the `owner` and the redeeming `provider` addresses have a registered NodeId binding (see [NodeId-to-Ethereum Binding](#nodeid-to-ethereum-binding)). That test is a governance-chain read. Nodes use it only as policy for **admission priority** ([§ Admission and Priority](#admission-and-priority)). The payment chain never reads it.
+- A pool is node-to-node when both the `owner` and the redeeming `provider` addresses are registered and claim a NodeId (see [NodeId-to-Ethereum Binding](#nodeid-to-ethereum-binding)). That test is a governance-chain read. Nodes use it only as policy for **admission priority** ([§ Admission and Priority](#admission-and-priority)). The payment chain never reads it.
 - Redemption and sweep events are public, so node-to-node payment patterns are observable on-chain by anyone.
 
 #### Redemption sequence
@@ -1008,9 +1008,9 @@ The on-chain node registry is part of the `OperatorRegistry` contract, which als
 
 ```solidity
 struct NodeInfo {
-    bytes32 nodeId;              // iroh NodeId (ed25519 public key, 32 bytes)
-    address ethAddress;          // Ethereum address for payment pools (20 bytes)
-    bool    active;              // false after deregistration or reclaim displacement (1 byte)
+    bytes32 nodeId;              // the NodeId this address claims (32 bytes)
+    address ethAddress;          // the operator address (20 bytes)
+    bool    active;              // false after deregistration (1 byte)
     bytes   multiaddrs;          // packed QUIC multiaddrs (length-prefixed entries)
     string  regionHint;          // ISO 3166-1 alpha-2 code (self-reported, unverified)
 }
@@ -1029,8 +1029,7 @@ function registerNode(
     bytes32 nodeId,
     bytes calldata multiaddrs,
     string calldata regionHint,
-    bytes32 termsHash,                // must equal currentTermsHash (ADR 019 § Terms Acceptance)
-    bytes calldata ed25519Signature   // proves caller controls nodeId's ed25519 private key
+    bytes32 termsHash                 // must equal currentTermsHash (ADR 019 § Terms Acceptance)
 ) external;
 
 function updateMultiaddrs(bytes calldata multiaddrs) external;
@@ -1040,15 +1039,8 @@ function deregisterNode() external;
 // Region self-attestation (ADR 030 § Region update): length-checked, no cooldown
 function updateRegion(string calldata newRegion) external;
 
-// NodeId reclaim (production — legitimate owner reclaims a squatted NodeId)
-function reclaimNodeId(
-    bytes32 nodeId,
-    bytes calldata ed25519Signature
-) external;
-
 // Views
 function getNodeByAddress(address ethAddress) external view returns (NodeInfo memory);
-function isActiveNode(bytes32 nodeId) external view returns (bool);
 function getRegisteredNodeCount() external view returns (uint256);
 function getRegisteredNodes(uint256 offset, uint256 limit)
     external view returns (
@@ -1059,30 +1051,25 @@ function getRegisteredNodes(uint256 offset, uint256 limit)
     );
 function isRegistered(address operator) external view returns (bool);
 
-// State — per-nodeId nonce for ed25519 registration replay protection
-mapping(bytes32 => uint64) public registrationNonce;
-
 // Events
 event NodeRegistered(
     bytes32 indexed nodeId,
     address indexed ethAddress,
     bytes multiaddrs,
-    string regionHint,
-    uint64 registrationNonce
+    string regionHint
 );
 event NodeMultiaddrUpdated(bytes32 indexed nodeId, bytes multiaddrs);
 event NodeDeregistered(bytes32 indexed nodeId);
 event RegionUpdated(bytes32 indexed nodeId, string oldRegion, string newRegion);
-event NodeIdReclaimed(bytes32 indexed nodeId, address indexed previousOwner);
 ```
 
-`registerNode` emits both `NodeRegistered` and `NodeIdBound` ([§ On-Chain Registration](#on-chain-registration)) — the latter ensures off-chain indexers tracking the authoritative `nodeIdToAddress` mapping see initial registrations alongside rebindings.
+`registerNode` emits both `NodeRegistered` and `NodeIdBound` ([§ On-Chain Registration](#on-chain-registration)). An indexer that tracks the `addressToNodeId` claims therefore sees each initial claim and each later claim.
 
 #### Constraints
 
-- **One-to-one mapping.** Each `nodeId` maps to exactly one `ethAddress` and vice versa. Enforced with `require(nodeByAddress[msg.sender].nodeId == bytes32(0))` and `require(nodes[nodeId].ethAddress == address(0))`, where `bytes32(0)` is the sentinel for "unregistered". This enforces a one-deposit-per-node invariant.
-- **`registerNode` rejects `nodeId == bytes32(0)`** (reserved as the unregistered sentinel). It binds `msg.sender` to `nodeId` — the caller's Ethereum address becomes `ethAddress`. This binding is on-chain and distinct from the ephemeral per-session `NodeId`-to-address binding in [§ Off-Chain (Ephemeral) Binding for Clients](#off-chain-ephemeral-binding-for-clients). `deregisterNode` does not clear `nodeIdToAddress`; only a rebind through `bindNodeId` or a `reclaimNodeId` clears it. The function performs one signature verification: the `ed25519Signature` parameter proves ownership of the NodeId's ed25519 private key — see [§ NodeId Ownership Verification](#nodeid-ownership-verification) below. `msg.sender` authenticates the Ethereum key, and the transaction carries `termsHash`, which records the operator's terms acceptance ([ADR 019 § Step 2.3 — Register node](019-node-onboarding.md#step-23--register-node)). `registerNode` then atomically writes the `nodeIdToAddress`/`addressToNodeId` mappings. There is no window in which a node is active in the mesh without a verifiable binding. The separate `OperatorRegistry.bindNodeId()` function in [§ On-Chain Registration](#on-chain-registration) remains available for rebinding (key rotation) after initial registration.
-- **`deregisterNode` ends the run and keeps the deposit.** It sets `active = false`, removes the operator from the registered set, and increments `registrationNonce[nodeId]` to invalidate any previously issued ed25519 registration signatures for this NodeId. It settles the operator's charges and ends its run of participation (`Left`). The settled deposit stays withdrawable. A full exit is `deregisterNode` followed by `withdraw(type(uint256).max, to)` ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). A pause never blocks either call.
+- **One claim per address.** Each address claims at most one `nodeId`. `registerNode` reverts `AddressAlreadyBound` when the caller claims a different `nodeId`. Several addresses can claim the same `nodeId` ([§ NodeId Claims](#nodeid-claims)).
+- **`registerNode` rejects `nodeId == bytes32(0)`** (reserved as the "no claim" sentinel). It records the `nodeId` as the claim of `msg.sender`, and the caller's address becomes `ethAddress`. This claim is on-chain and distinct from the ephemeral per-session binding in [§ Off-Chain (Ephemeral) Binding for Clients](#off-chain-ephemeral-binding-for-clients). `deregisterNode` keeps the claim. Only `bindNodeId` or `migrate` changes it. `msg.sender` authenticates the Ethereum key. The transaction carries `termsHash`, which records the operator's terms acceptance ([ADR 019 § Step 2.3 — Register node](019-node-onboarding.md#step-23--register-node)). `registerNode` writes the claim in the same transaction that registers the node. The separate `OperatorRegistry.bindNodeId()` function in [§ On-Chain Registration](#on-chain-registration) changes the claim after registration (key rotation).
+- **`deregisterNode` ends the run and keeps the deposit.** It sets `active = false` and removes the operator from the registered set. It settles the operator's charges and ends its run of participation (`Left`). The settled deposit stays withdrawable. A full exit is `deregisterNode` followed by `withdraw(type(uint256).max, to)` ([ADR 042 § The deposit](042-participation-and-capacity-burn.md#the-deposit)). A pause never blocks either call.
 - **Tenure follows participation.** `participatingSince(operator)` returns the first epoch of the operator's current run. It anchors the operator's `age_ramp` governance weight. A lapse, a deregistration or a `migrate` restarts it ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 #### Multiaddr Update Policy
@@ -1095,12 +1082,11 @@ These are governance-chain (L1) gas units. Operators also need gas on each payme
 
 | Operation | Estimated Gas |
 | --- | --- |
-| `registerNode()` | ~650k–1.15M gas |
+| `registerNode()` | ~320k–360k gas |
 | `updateMultiaddrs()` | ~60k gas |
 | `deregisterNode()` | ~80k gas |
-| `reclaimNodeId()` | ~600k–1.1M gas |
 
-`registerNode` and `reclaimNodeId` include ~500k–1M gas for on-chain ed25519 signature verification (Solidity library) — a one-time cost per node lifetime. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total); larger payloads increase storage gas proportionally.
+The `registerNode` range is the Foundry gas report of the `OperatorRegistry` test suite. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total). Larger payloads increase storage gas proportionally.
 
 #### Client Query Patterns
 
@@ -1112,32 +1098,17 @@ Three tiers, from simplest to most scalable:
 
 3. **Subgraph (future production).** A Graph Protocol subgraph indexing registry events for complex queries (nodes by region, active node count over time, churn analysis).
 
-#### NodeId Ownership Verification
+#### NodeId Claims
 
-`registerNode` requires an ed25519 signature proving the caller controls the private key corresponding to `nodeId`. Without this proof, an attacker could front-run legitimate registrations by calling `registerNode` with someone else's NodeId — the attacker gains no traffic (cannot complete iroh QUIC handshakes with that identity), but under the one-to-one uniqueness constraint the legitimate owner is permanently blocked from registering. Even with the ed25519 verification overhead, the total `registerNode` cost (about 1M gas, with no deposit required) is low enough that squatting remains a cheap griefing/DoS vector without the ownership proof.
+A NodeId is a 32-byte key identity. Today it is the raw Ed25519 iroh public key. A longer future key is hashed to 32 bytes. The registry stores the NodeId as an operator address's claim. The registry checks no proof that the address controls the NodeId key. `msg.sender` consents to its own claim when it sends the transaction.
 
-**Note:** The Ethereum key consents to the binding when it sends the transaction, because `registerNode` binds `msg.sender`. That consent does not prove ownership of the ed25519 NodeId. The ed25519 signature proves ownership and prevents NodeId squatting.
+Several addresses can claim one NodeId. A claim gives an address nothing that the NodeId key holder has:
 
-##### Signed message
+- **No traffic.** A peer dials a NodeId over iroh. The QUIC handshake authenticates the NodeId key. A claimant without the key cannot complete that handshake.
+- **No payment.** A requester pays the address that the `StreamResponse` `operator_sig` recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). No requester looks up a payee by NodeId.
+- **No DHT admission for itself.** A STORE names a holder that equals the handshake-authenticated NodeId ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). A claimant without the key cannot store under that NodeId.
 
-The `ed25519Signature` parameter is an ed25519 signature over:
-
-```
-ed25519_sign(private_key, keccak256(abi.encodePacked(
-    NODE_ID_OWNERSHIP_TAG,   // keccak256("decdn.OperatorRegistry.nodeIdOwnership")
-    address(registry),       // the OperatorRegistry that verifies it
-    nodeId, msg.sender, block.chainid, registrationNonce[nodeId])))
-```
-
-Where `registrationNonce` is a per-`nodeId` counter. Every call that verifies an ownership signature (`registerNode`, `bindNodeId`, `reclaimNodeId`) increments it, so each signature works once. `deregisterNode` and `migrate` also increment it, and `bindNodeId` increments it for the NodeId it releases. The tag separates this message from any other message the NodeId key signs. The registry address and `block.chainid` bind the signature to one deployment on one chain, so a redeploy that restarts the nonces does not accept an old signature.
-
-##### On-chain verification
-
-EVM has no native ed25519 precompile, and no such precompile is deployed on the governance chain (see [Appendix: Governance Chain and Payment Chain Admission](appendix-l2-deployment.md#appendix-governance-chain-and-payment-chain-admission)). Verification runs behind the `IEd25519Verifier` interface, implemented by a well-audited Solidity ed25519 library — the Smoo.th Crypto Lib EIP-6565 verifier — which performs the full RFC 8032 check (including in-EVM SHA-512, since no precompile is available) at strict-verification parity with `ed25519-dalek::verify_strict`, the check deCDN nodes run off-chain. A verifier more permissive than dalek would let an attacker bind a NodeId with a signature the network itself rejects, so parity is the security bar. This adds ~500k–1M gas to `registerNode`, a one-time cost per node lifetime — see [§ Gas Costs](#gas-costs).
-
-##### Reclaim flow
-
-If a NodeId was squatted (e.g., during a transition period or via a contract bug), the legitimate ed25519 key holder calls `reclaimNodeId(nodeId, ed25519Signature)`. This verifies the ed25519 signature over the ownership message ([§ Signed message](#signed-message)), deactivates the current holder's node if the reclaimed NodeId was its bound id (clearing the active flag, removing it from the registered set and ending its run of participation; its settled deposit stays withdrawable, as with `deregisterNode`), clears the NodeId↔address mappings (and zeroes the holder's now-stale `NodeInfo.nodeId` so the read views stay consistent with the cleared binding), increments `registrationNonce[nodeId]`, and emits `NodeIdReclaimed`. The caller can then call `registerNode` under their own address. An address that migrated away cannot reclaim. The call reverts `AddressMigrated` ([ADR 042 § Migrate](042-participation-and-capacity-burn.md#migrate)). Reclaim does not require the caller to hold a deposit. It only proves ed25519 key ownership and clears the squatter's binding. `reclaimNodeId` is the sole reclaim mechanism: there is no admin override. Reclaim authority is gated entirely by ed25519 wire-key ownership (the iroh NodeId private key), distinct from the secp256k1 `StreamResponse` signature ([ADR 005 § Signer binding](005-protocol.md#signer-binding)) and from the Ethereum key that sends a binding transaction ([§ NodeId-to-Ethereum Binding](#nodeid-to-ethereum-binding)).
+The participating set is the set of NodeIds that at least one participating address claims. So the DHT admits a NodeId for the price of one burn, whoever pays it ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Registry dial addresses for a NodeId are the union over its claimants. iroh authenticates the key, so a bad address only loses the path race. A node keeps a region hint for a NodeId only when its claimants agree.
 
 ## Admission and Priority
 
@@ -1148,7 +1119,7 @@ Node admission and queueing policy — how a node decides which requests to serv
 
 ## NodeId-to-Ethereum Binding
 
-The protocol requires a verifiable mapping between iroh NodeIds (ed25519 public keys) and Ethereum addresses (secp256k1-derived). This binding is used for pool and lane association and to attribute signed responses to a node ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). Two checks protect this mapping. The Ethereum key holder consents to the association by sending the binding transaction: the contract binds `msg.sender` and no other address. The `ed25519Signature` ([§ NodeId Ownership Verification](#nodeid-ownership-verification)) proves the NodeId's private key holder authorized the binding. This prevents NodeId squatting.
+An operator address claims one NodeId on-chain ([§ NodeId Claims](#nodeid-claims)). The claim tells the DHT which NodeIds participate, and it carries the dial addresses and region hint for the NodeId. Attribution does not use the claim. A requester attributes a signed response to the address that its `operator_sig` recovers to, on the connection whose handshake authenticates the NodeId ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). The Ethereum key holder consents to its claim by sending the transaction: the contract records the claim for `msg.sender` and no other address.
 
 ### Binding Message Format
 
@@ -1166,17 +1137,14 @@ On-chain binding takes no EIP-712 signature. `msg.sender` authenticates the Ethe
 
 ### On-Chain Registration
 
-Node registration and NodeId binding are atomic. `OperatorRegistry.registerNode()` ([§ Node Registry](#node-registry)) accepts a `termsHash` parameter and an `ed25519Signature` parameter proving ownership of the NodeId's ed25519 private key (see [§ NodeId Ownership Verification](#nodeid-ownership-verification)). It requires `termsHash == currentTermsHash`, verifies the ed25519 signature, writes the `nodeIdToAddress`/`addressToNodeId` mappings, and emits `TermsAccepted(nodeId, termsHash, timestamp)` in the same transaction that adds the node to the mesh. This eliminates the window in which a node could be active without a binding that attributes its signed responses.
+Node registration and the NodeId claim are one transaction. `OperatorRegistry.registerNode()` ([§ Node Registry](#node-registry)) takes a `termsHash` parameter. It requires `termsHash == currentTermsHash`, writes the `addressToNodeId` claim, and emits `TermsAccepted(nodeId, termsHash, timestamp)` in the same transaction that adds the node to the mesh.
 
-The standalone `OperatorRegistry.bindNodeId()` function below remains available for **rebinding only** (key rotation after initial registration). It is not needed at initial registration time.
+The standalone `OperatorRegistry.bindNodeId()` function below changes the claim after registration (key rotation). Initial registration does not need it.
 
-**Canonical source of truth:** The `nodeIdToAddress` / `addressToNodeId` mappings — written atomically by `registerNode` at initial registration and by `bindNodeId` on rebinding — are the authoritative source for payment attribution and response attribution. `NodeInfo.ethAddress` in [§ Data Structure](#data-structure) is always `msg.sender`, so the two are consistent by construction under the one-to-one constraint. If the implementation stores both, `NodeInfo.ethAddress` MUST equal `nodeIdToAddress[nodeId]` at all times.
-
-This creates an authoritative, publicly queryable mapping:
+The `addressToNodeId` claims are publicly queryable:
 
 ```solidity
 // OperatorRegistry additions
-mapping(bytes32 => address) public nodeIdToAddress;
 mapping(address => bytes32) public addressToNodeId;
 // The epoch the operator's current NodeId was bound (ADR 042 § NodeId bind epoch)
 mapping(address => uint64) public nodeIdBoundEpoch;
@@ -1198,42 +1166,15 @@ function isActive(address operator) external view returns (bool);
 // Authority](011-content-takedown.md#origin-assignment-authority).
 function isRegistered(address operator) external view returns (bool);
 
-// Intended for rebinding (key rotation) only — initial binding is performed
-// atomically inside registerNode(). Like registerNode, bindNodeId requires
-// an ed25519 proof of the new NodeId's ownership. Without it, a rebinding
-// would re-open the squatting vector that registerNode's ed25519 check closes
-// (an attacker could bind an unbound NodeId they don't own, blocking the
-// legitimate owner's registerNode). With the proof required on every binding
-// path, no NodeId can be bound without proving ownership, so squatting is
-// impossible and reclaimNodeId is a defense-in-depth backstop (for buggy
-// bindings) rather than a routine remedy. Calling this before registerNode is
-// permitted but only records a binding without registration or participation.
-function bindNodeId(bytes32 nodeId, bytes calldata ed25519Signature) external {
-    // Prove ownership of the new NodeId's ed25519 key (same message preimage
-    // as registerNode; see § NodeId Ownership Verification).
-    bytes32 ed25519Msg = keccak256(abi.encodePacked(
-        NODE_ID_OWNERSHIP_TAG, address(this), nodeId, msg.sender, block.chainid, registrationNonce[nodeId]));
-    require(ed25519Verify(nodeId, ed25519Msg, ed25519Signature), "invalid ed25519 signature");
-    registrationNonce[nodeId] += 1; // the signature works once
-
-    // Reject if nodeId is already bound to a different address
-    address existingOwner = nodeIdToAddress[nodeId];
-    require(existingOwner == address(0) || existingOwner == msg.sender, "NodeId bound to another address");
-
-    // Clear caller's previous binding if rotating to a different NodeId, and
-    // bump its registrationNonce so any pre-rotation ed25519 signature for the
-    // released NodeId is invalidated (mirrors deregisterNode: every binding
-    // exit requires a fresh ownership proof to re-bind).
-    bytes32 oldNodeId = addressToNodeId[msg.sender];
-    if (oldNodeId != bytes32(0) && oldNodeId != nodeId) {
-        delete nodeIdToAddress[oldNodeId];
-        registrationNonce[oldNodeId] += 1;
-    }
+// Replaces the caller's claim (key rotation). registerNode() makes the
+// initial claim. A call before registerNode records a claim without
+// registration or participation. Other addresses may claim the same NodeId.
+function bindNodeId(bytes32 nodeId) external {
+    require(nodeId != bytes32(0), "zero NodeId");
+    require(migratedTo[msg.sender] == address(0), "address migrated");
 
     // A new NodeId records its bind epoch (ADR 042 § NodeId bind epoch).
-    if (oldNodeId != nodeId) nodeIdBoundEpoch[msg.sender] = currentEpoch();
-
-    nodeIdToAddress[nodeId] = msg.sender;
+    if (addressToNodeId[msg.sender] != nodeId) nodeIdBoundEpoch[msg.sender] = currentEpoch();
     addressToNodeId[msg.sender] = nodeId;
 
     // Keep the registration record consistent for a registered node.
@@ -1242,10 +1183,6 @@ function bindNodeId(bytes32 nodeId, bytes calldata ed25519Signature) external {
     }
 
     emit NodeIdBound(msg.sender, nodeId, nodeIdBoundEpoch[msg.sender]);
-}
-
-function resolveNodeId(bytes32 nodeId) external view returns (address) {
-    return nodeIdToAddress[nodeId];
 }
 ```
 
@@ -1257,12 +1194,12 @@ Clients without on-chain registration MAY include a signed binding in their `Str
 
 | Role | On-chain binding required? | Rationale |
 | --- | --- | --- |
-| Node (registered) | **Yes** — `registerNode` binds `msg.sender` atomically and checks `ed25519Signature` (proves NodeId ownership) | Signed responses are attributed through the on-chain NodeId→address mapping; atomic binding eliminates gap; ed25519 proof prevents NodeId squatting |
+| Node (registered) | **Yes**: `registerNode` records the claim of `msg.sender` | The claim admits the NodeId to the DHT and publishes its dial addresses. Attribution uses the recovered `operator_sig` signer. |
 | Client (opening a pool) | No — the pool `owner` and voucher `signer` fields are Ethereum addresses directly | Pool operations use Ethereum addresses, not NodeIds |
 
 ### Rebinding
 
-A node or client can rebind their Ethereum address to a new NodeId by calling `bindNodeId`. The old NodeId→address mapping is deleted. This supports key rotation scenarios (e.g., compromised iroh key). Initial binding is handled atomically by `registerNode` and does not require a separate `bindNodeId` call.
+An operator address replaces its claim with a new NodeId by calling `bindNodeId`. The address then claims only the new NodeId. This supports key rotation (for example, a compromised iroh key). `registerNode` makes the initial claim, so registration needs no separate `bindNodeId` call.
 
 ## Decimal Handling
 

@@ -92,12 +92,11 @@ The deposit earns nothing and gives no vote. Each epoch the registry burns that 
 
 #### Step 2.3 — Register node
 
-Call `OperatorRegistry.registerNode(nodeId, multiaddrs, regionHint, termsHash, ed25519Signature)` from the operator's Ethereum address.
+Call `OperatorRegistry.registerNode(nodeId, multiaddrs, regionHint, termsHash)` from the operator's Ethereum address.
 
 This single transaction atomically:
 
-- Requires `termsHash == currentTermsHash` and establishes the `nodeId → ethAddress` mapping for response attribution and payment attribution, with `ethAddress = msg.sender`. The operator's transaction carries `termsHash`, so it records the operator's terms acceptance ([§ Operator Safety Obligations](#operator-safety-obligations)).
-- Verifies the `ed25519Signature` over the ownership message below, proving the operator controls the iroh private key (prevents NodeId squatting), and increments `registrationNonce[nodeId]` so the signature works once. (`ethAddress` is `msg.sender` and `chainId` is `block.chainid` on-chain; this ADR uses operator-perspective names for consistency with the signing pseudo-code below.)
+- Requires `termsHash == currentTermsHash` and records `nodeId` as the claim of `msg.sender` ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)). The operator's transaction carries `termsHash`, so it records the operator's terms acceptance ([§ Operator Safety Obligations](#operator-safety-obligations)).
 - Records `NodeInfo` and sets `active = true` in the registry. When the NodeId is new to the address, it records the current epoch as the NodeId bind epoch ([ADR 042 § NodeId bind epoch](042-participation-and-capacity-burn.md#nodeid-bind-epoch)).
 - Joins the operator from the next epoch when its deposit covers one epoch at the current rate. The join fixes the operator's floor and starts its tenure ([ADR 042 § Participation](042-participation-and-capacity-burn.md#participation)). A node registered without such a deposit joins later through its own `fund` or through `rejoin()`.
 - Emits `TermsAccepted(nodeId, termsHash, timestamp)`.
@@ -110,19 +109,9 @@ This single transaction atomically:
 
 See [NAT and Multiaddr Handling](#nat-and-multiaddr-handling) below.
 
-**Constructing the signature:**
+`decdn node register` prints the parameters and submits the transaction. The Ethereum key signs only the transaction. The iroh key signs nothing. That transaction carries `termsHash`, so registration records the operator's acceptance of the current operator terms — see [§ Operator Safety Obligations](#operator-safety-obligations). `registerNode` requires `termsHash == currentTermsHash` and emits `TermsAccepted(nodeId, termsHash, timestamp)` ([ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). Rebinding a NodeId later (`bindNodeId`, key rotation) carries no `termsHash`.
 
-```
-ed25519Signature = ed25519 sign(nodePrivKey,
-                    keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, registryAddress,
-                                               nodeId, ethAddress, chainId, registrationNonce[nodeId])))
-```
-
-[ADR 003 § Signed message](003-payments.md#signed-message) defines each field.
-
-The `decdn` CLI builds it (`decdn node register` prints the required parameters, signs locally, submits the transaction). The Ethereum key signs only the transaction. That transaction carries `termsHash`, so registration records the operator's acceptance of the current operator terms — see [§ Operator Safety Obligations](#operator-safety-obligations). `registerNode` requires `termsHash == currentTermsHash` and emits `TermsAccepted(nodeId, termsHash, timestamp)` ([ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). Rebinding a NodeId later (`bindNodeId`, key rotation) carries no `termsHash`.
-
-**Gas:** about 1M governance-chain gas (includes on-chain ed25519 verification via Solidity library; one-time per node lifetime).
+**Gas:** about 320k–360k governance-chain gas ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
 
 **Emitted events:** `NodeRegistered`, `NodeIdBound(ethAddress, nodeId, boundEpoch)`, and `Joined` when the deposit covers an epoch. Off-chain indexers and other nodes' registry caches pick them up from the governance chain.
 
@@ -195,7 +184,7 @@ After Phase 3, the node can accept connections immediately, even before its run 
 
 | # | Check | How to verify |
 |---|-------|---------------|
-| 1 | Node participates in the current epoch | `OperatorRegistry.isActiveNode(nodeId)` returns `true` |
+| 1 | Node participates in the current epoch | `OperatorRegistry.nodeIdOf(operator)` returns the node's `nodeId` and `active == true` |
 | 2 | Notice lists synced | The initial notice-list snapshot and its enforcement pass completed |
 | 3 | QUIC listener open | `iroh::Endpoint` bound and listening on configured port(s) |
 | 4 | Reachability known | The bring-up reachability log line reports the public address as registered, or reports the node as behind NAT. `decdn_node_public_address` carries the same result. |
@@ -266,17 +255,15 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 `deregisterNode` (`decdn node deregister`) ends the operator's run and its floor. The deposit stays in the registry, settled through the current epoch, and the operator withdraws it with `decdn node deposit withdraw`. A pause never blocks `deregisterNode` or `withdraw` ([ADR 042 § Pause](042-participation-and-capacity-burn.md#pause)).
 
-A node that deregistered must re-onboard. The flow is identical to initial onboarding with three differences:
+A node that deregistered must re-onboard. The flow is identical to initial onboarding with two differences:
 
 1. **Tenure restarts.** The new run starts in the epoch after the re-registration, and `participatingSince` moves to it. The `age_ramp` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)) restarts with it. The join takes the live `minDeclaredMbps` as the new floor ([ADR 042 § The floor](042-participation-and-capacity-burn.md#the-floor)).
 
-2. **`registrationNonce` is incremented.** On deregistration, `registrationNonce[nodeId]` is incremented. The operator must sign a fresh `ed25519Signature` with the new nonce before calling `registerNode` again.
-
-3. **The deposit and declaration stay.** The declared capacity survives deregistration. A deposit left in the registry that covers one epoch at the current rate rejoins the operator through `registerNode`. Otherwise the operator funds it first (Step 2.2).
+2. **The deposit and declaration stay.** The declared capacity survives deregistration. A deposit left in the registry that covers one epoch at the current rate rejoins the operator through `registerNode`. Otherwise the operator funds it first (Step 2.2).
 
 A lapse is different from a deregistration. A lapsed operator stays registered but out of the participating set, also when the rate later falls. It comes back only through its own `fund` or `rejoin()` (`decdn node deposit fund` from the operator's key, or `decdn node deposit rejoin`), from the next epoch, with a new tenure ([ADR 042 § Lapse](042-participation-and-capacity-burn.md#lapse)).
 
-If the node's iroh identity was replaced (key rotation), use `OperatorRegistry.bindNodeId()` after re-registration to associate the new `nodeId` with the same `ethAddress` (see [ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). The old `nodeId` mapping is cleared.
+The address keeps its NodeId claim through deregistration. If the node's iroh identity changed (key rotation), call `OperatorRegistry.bindNodeId()` with the new `nodeId` before `registerNode`. Otherwise `registerNode` reverts `AddressAlreadyBound` ([ADR 003 § Rebinding](003-payments.md#rebinding)). The address then claims only the new NodeId.
 
 ### Operator Safety Obligations
 
