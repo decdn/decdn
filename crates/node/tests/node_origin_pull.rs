@@ -8759,9 +8759,10 @@ struct ScriptedLane {
     anchor_bytes: u64,
     /// The lane-cumulative wire bytes the proofs so far pay for.
     paid_bytes: u64,
-    /// The lane-cumulative wire bytes sent against that payment, across every
-    /// stream on the lane. `paid_bytes − sent_bytes` is the lane's credit.
-    sent_bytes: u64,
+    /// The lane-cumulative wire bytes of that payment some stream has claimed.
+    /// `paid_bytes − claimed_bytes` is what a stream's next proof can still
+    /// draw (ADR 003 § Credit Window).
+    claimed_bytes: u64,
 }
 
 impl ScriptedLane {
@@ -8823,9 +8824,13 @@ impl ScriptedLane {
         self.claim() > before
     }
 
-    /// The wire bytes the lane has paid for and not yet sent.
-    const fn credit_bytes(self) -> u64 {
-        self.paid_bytes.saturating_sub(self.sent_bytes)
+    /// Claim up to `want` bytes of the lane's payment for one stream, and
+    /// return the bytes granted: never more than the lane has paid and no
+    /// stream has claimed, as the node's `LaneDeliveryState::claim` does.
+    fn claim_for_stream(&mut self, want: u64) -> u64 {
+        let granted = want.min(self.paid_bytes.saturating_sub(self.claimed_bytes));
+        self.claimed_bytes = self.claimed_bytes.saturating_add(granted);
+        granted
     }
 }
 
@@ -12270,10 +12275,13 @@ impl PoolOpener for FundingOpener {
     }
 }
 
-/// Serve the blob the request names, from `blobs`, against the lane's credit,
-/// honouring the request's `byte_offset`, and REFUSE any proof the shared deposit cannot cover. Like an
-/// honest node (ADR 003 § Credit Window), it sends a frame only when the lane's
-/// paid credit covers it, and reads proofs while the credit falls short.
+/// Serve the blob the request names, from `blobs`, honouring the request's
+/// `byte_offset`, and REFUSE any proof the shared deposit cannot cover. Like an
+/// honest node (ADR 003 § Credit Window), it sends a frame only when the
+/// stream's own credit covers it, and reads proofs while the credit falls
+/// short. Credit belongs to the stream: each accepted proof claims its share of
+/// the lane's payment for the stream that carries it, so a sibling stream on
+/// the lane cannot spend it.
 ///
 /// The upstream half of the recovery-top-up round trip, and the only fixture in this
 /// file that can produce a mid-blob `Unfunded`: `serve_then_reject_voucher`
@@ -12331,8 +12339,8 @@ async fn serve_with_deposit_ceiling(
     } else {
         Cow::Owned(honest_bao_wire_from(payload, req.byte_offset)?)
     };
-    // Proofs arrive on their own reader task, so a wait for one can also wake on a
-    // sibling stream's credit without losing a half-read frame.
+    // Proofs arrive on their own reader task, so the wait for one can time out
+    // without losing a half-read frame.
     let (proof_tx, mut proofs) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok(proof) = read_proof(&mut recv).await {
@@ -12344,42 +12352,35 @@ async fn serve_with_deposit_ceiling(
     // The root this stream's reveals are checked against: set by each voucher the
     // stream carries, not by the lane, which a sibling stream can roll.
     let mut stream_root: Option<B256> = None;
+    // The wire bytes this stream's own proofs have claimed and it has not sent.
+    let mut credit: u64 = 0;
     let mut wire_pos: usize = 0;
     while wire_pos < wire.len() {
         let remaining = wire.len() - wire_pos;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut credited_nothing: u8 = 0;
-        let len = loop {
-            {
-                let mut lane = lane
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("scripted lane lock poisoned"))?;
-                let credit = usize::try_from(lane.credit_bytes()).unwrap_or(usize::MAX);
-                if credit > 0 {
-                    let len = WIRE_FRAME.min(remaining).min(credit);
-                    lane.sent_bytes = lane.sent_bytes.saturating_add(len as u64);
-                    break len;
-                }
-            }
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "deposit-capped upstream: no credit for 15 s"
-            );
-            let proof = match tokio::time::timeout(Duration::from_millis(20), proofs.recv()).await {
-                // A sibling stream's proof may have raised the lane's credit.
-                Err(_elapsed) => continue,
+        while credit == 0 {
+            let proof = match tokio::time::timeout_at(deadline, proofs.recv()).await {
+                Err(_elapsed) => anyhow::bail!("deposit-capped upstream: no credit for 15 s"),
                 // The payer left.
                 Ok(None) => return Ok(()),
                 Ok(Some(proof)) => proof,
             };
-            if let Some(reason) = apply_capped_proof(lane, deposit, &proof, &mut stream_root)? {
-                write_rejection(&mut send, reason).await?;
-                // Hold the stream until the buyer reads the rejection frame, so it
-                // sees the frame rather than a reset (which would score as
-                // unreachable).
-                let _ = send.finish();
-                let _ = send.stopped().await;
-                return Ok(());
+            let granted = match apply_capped_proof(lane, deposit, &proof, &mut stream_root)? {
+                Ok(granted) => granted,
+                Err(reason) => {
+                    write_rejection(&mut send, reason).await?;
+                    // Hold the stream until the buyer reads the rejection frame, so
+                    // it sees the frame rather than a reset (which would score as
+                    // unreachable).
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                    return Ok(());
+                }
+            };
+            credit = granted;
+            if granted > 0 {
+                break;
             }
             credited_nothing = credited_nothing.saturating_add(1);
             if credited_nothing > 8 {
@@ -12388,7 +12389,11 @@ async fn serve_with_deposit_ceiling(
                 let _ = send.stopped().await;
                 return Ok(());
             }
-        };
+        }
+        let len = WIRE_FRAME
+            .min(remaining)
+            .min(usize::try_from(credit).unwrap_or(usize::MAX));
+        credit = credit.saturating_sub(len as u64);
         let chunk = wire
             .get(wire_pos..wire_pos + len)
             .ok_or_else(|| anyhow::anyhow!("frame past the wire"))?;
@@ -12412,8 +12417,10 @@ async fn serve_with_deposit_ceiling(
 /// `PaymentPool` would: the CUMULATIVE claim is what the deposit has to cover, so
 /// a proof whose claim passes the deposit is refused `SpendingCapExhausted` and
 /// leaves the lane as it found it. A reveal on a stream with no anchor is refused
-/// `UnanchoredPreimage`. Returns the refusal, or `None` when the proof is
-/// accepted.
+/// `UnanchoredPreimage`. Returns the refusal, or, when the proof is accepted,
+/// the wire bytes it claims for the stream that carries it: a voucher's
+/// `stream_bytes`, or one chunk for a reveal, within what the lane has paid
+/// and no stream has claimed.
 ///
 /// A real node attaches no watermark bundle when it holds no prior accepted
 /// voucher to echo, which keeps the watermark heal out of the way. A bundle that
@@ -12424,10 +12431,10 @@ fn apply_capped_proof(
     deposit: &SharedDeposit,
     proof: &ClientMessage,
     stream_root: &mut Option<B256>,
-) -> Result<Option<VoucherRejectReason>> {
+) -> Result<Result<u64, VoucherRejectReason>> {
     // A reveal on an unanchored stream has no chain to belong to.
     if matches!(proof, ClientMessage::ChunkPreimage(_)) && stream_root.is_none() {
-        return Ok(Some(VoucherRejectReason::UnanchoredPreimage));
+        return Ok(Err(VoucherRejectReason::UnanchoredPreimage));
     }
     // Evaluate against a COPY first, so a refused proof leaves the lane as it
     // found it. One lock spans the evaluation and the store, so a sibling
@@ -12440,9 +12447,14 @@ fn apply_capped_proof(
     // The deposit has to cover the CHAIN-EXTENDED claim, not just the signed
     // anchor — a reveal spends real money without a signature.
     if candidate.claim() > read_deposit(deposit)? {
-        return Ok(Some(VoucherRejectReason::SpendingCapExhausted));
+        return Ok(Err(VoucherRejectReason::SpendingCapExhausted));
     }
     *lane = candidate;
+    let share = match proof {
+        ClientMessage::Voucher(v) => v.stream_bytes,
+        _ => CHUNK_BYTES,
+    };
+    let granted = lane.claim_for_stream(share);
     // Only an accepted voucher re-anchors the stream, as in the node. A sealed
     // voucher (`chain_root == 0`) meters nothing, so it clears the anchor, as
     // `StreamAnchor::adopt` does.
@@ -12450,7 +12462,7 @@ fn apply_capped_proof(
         let root = B256::from(v.chain_root);
         *stream_root = (!root.is_zero()).then_some(root);
     }
-    Ok(None)
+    Ok(Ok(granted))
 }
 
 /// Refuse the stream's last proof with `reason` and no watermark bundle.
@@ -12540,7 +12552,8 @@ fn spawn_deposit_capped_server(
     // ONE lane, shared by every stream this upstream serves — which is what a
     // lane is: `(pool_id, signer, provider)`, not `(…, stream)`. Concurrent
     // pulls to one provider share a chain and a claim, so a per-stream view
-    // would let each one spend the whole deposit independently.
+    // would let each one spend the whole deposit independently. Only the
+    // credit each proof claims is per stream (`serve_with_deposit_ceiling`).
     let lane: Arc<Mutex<ScriptedLane>> = Arc::new(Mutex::new(ScriptedLane::default()));
     tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
