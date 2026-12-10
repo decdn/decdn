@@ -67,6 +67,11 @@ Sign it for the address of the app's download key:
     --cap-micro-usdc 1000000 --expiry-secs 86400
   ```
 
+  It reads the chain first and prints no token when the keystore is neither
+  the owner nor an active issuer of the pool. `--offline` skips that read,
+  for a machine with no network or a key whose `set-issuer` has not landed
+  yet.
+
 - **Other languages**: sign the `Capability` struct under the `PaymentPool`
   domain with any EIP-712 signer. The contract checks the signature with
   `ecrecover`, so the key must be an EOA, and the signature must be low-`s`:

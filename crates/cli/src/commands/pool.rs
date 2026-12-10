@@ -1683,22 +1683,28 @@ fn format_expiry(expiry: u64, now: u64) -> String {
 /// `decdn pool assign`: sign a spending capability that delegates a bounded
 /// spend on a pool to a delegate `--signer` key, and print the `dcap1:` token
 /// to hand to that delegated client (ADR 003 §Capability delegation). The
-/// keystore owns the pool or is one of its issuers.
+/// keystore owns the pool or is one of its active issuers.
 ///
 /// The capability is signed offline with that keystore against the pool's
 /// EIP-712 domain (`PaymentPool` address + chain id). Offline issuance is valid,
 /// so an unreachable RPC only warns — the node is the one that checks the
 /// signer against the pool's on-chain owner and issuers at redemption time. A
 /// read that *succeeds* is different evidence: a pool's owner is fixed at open,
-/// so another owner, with this keystore not an issuer, or no such pool, proves
-/// the token is already dead, and no token is printed.
+/// so another owner, with this keystore not an active issuer, or no such pool,
+/// proves the token is already dead, and no token is printed. `--offline`
+/// skips every read: the local clock gives `now`, and the node is the only
+/// check.
 async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyhow::Result<()> {
     let file = load_file_config(config_path)?;
     let chain = resolve_chain(&args.chain, &file)?;
     let pool_id = parse_pool_id(&args.pool_id)?;
     let signer_addr = super::chain_ctx::parse_nonzero_address(&args.signer, "--signer")?;
 
-    let now = issuance_now(&chain.rpc_url, HEAD_READ_TIMEOUT).await?;
+    let now = if args.offline {
+        unix_now()?
+    } else {
+        issuance_now(&chain.rpc_url, HEAD_READ_TIMEOUT).await?
+    };
     let expiry = resolve_expiry(now, args.expiry_secs, args.expiry_at)?;
     if expires_within_default_node_margin(expiry, now) {
         eprintln!(
@@ -1738,24 +1744,28 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
     // `ensure_on_chain_owner`.
     // An RPC that answers for another chain is evidence too: the owner read
     // there would look at some other contract, so it fails like a mismatched
-    // owner.
-    let served = tokio::time::timeout(HEAD_READ_TIMEOUT, provider::served_chain_id(&chain.rpc_url))
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {HEAD_READ_TIMEOUT:?}")));
-    match served.and_then(|served| {
-        provider::chain_id_matches(chain.chain_id, served, &chain.deployment().pool_account())?;
-        provider::build_provider(&chain.rpc_url, chain.chain_id, &owner_signer)
-    }) {
-        Ok(rpc) => {
-            let contract = PaymentPool::new(chain.payment_pool, rpc);
-            ensure_on_chain_owner(&contract, pool_id, owner).await?;
+    // owner. `--offline` skips the check, and the node is the only judge.
+    if !args.offline {
+        let served =
+            tokio::time::timeout(HEAD_READ_TIMEOUT, provider::served_chain_id(&chain.rpc_url))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {HEAD_READ_TIMEOUT:?}")));
+        match served.and_then(|served| {
+            provider::chain_id_matches(chain.chain_id, served, &chain.deployment().pool_account())?;
+            provider::build_provider(&chain.rpc_url, chain.chain_id, &owner_signer)
+        }) {
+            Ok(rpc) => {
+                let contract = PaymentPool::new(chain.payment_pool, rpc);
+                ensure_on_chain_owner(&contract, pool_id, owner).await?;
+            }
+            Err(e) if e.is::<provider::ChainMismatch>() => return Err(e),
+            Err(e) => eprintln!(
+                "warning: could not reach the RPC to check the on-chain owner of pool \
+                 {pool_id} ({}); issuing anyway — the node verifies the owner signature at \
+                 redemption",
+                sanitize_err_chain(&e)
+            ),
         }
-        Err(e) if e.is::<provider::ChainMismatch>() => return Err(e),
-        Err(e) => eprintln!(
-            "warning: could not reach the RPC to check the on-chain owner of pool \
-             {pool_id} ({}); issuing anyway — the node verifies the owner signature at redemption",
-            sanitize_err_chain(&e)
-        ),
     }
 
     println!("pool:         {pool_id}");
@@ -1813,8 +1823,8 @@ async fn assign(args: &cli::PoolAssignArgs, config_path: Option<&Path>) -> anyho
 /// # Errors
 ///
 /// Errors when the read succeeded and the pool is not owned by `expected` and
-/// `expected` is not one of its issuers — including a pool that does not exist
-/// on this contract.
+/// `expected` is not one of its active issuers — including a revoked issuer
+/// and a pool that does not exist on this contract.
 async fn ensure_on_chain_owner<P>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     pool_id: PoolId,
@@ -1828,14 +1838,12 @@ where
         // issuer read that fails proves nothing either way, so it falls back
         // to the owner verdict.
         Ok(pool) => match grade_on_chain_owner(pool.owner, expected) {
-            OwnerVerdict::OwnedByOther(_)
-                if contract
-                    .isIssuer(pool_id, expected)
-                    .call()
-                    .await
-                    .unwrap_or(false) =>
-            {
-                Ok(())
+            OwnerVerdict::OwnedByOther(owner) => {
+                match contract.issuerValidUntil(pool_id, expected).call().await {
+                    Ok(valid_until) => grade_issuer(owner, valid_until),
+                    Err(_) => OwnerVerdict::OwnedByOther(owner),
+                }
+                .into_result(pool_id, expected)
             }
             verdict => verdict.into_result(pool_id, expected),
         },
@@ -1864,6 +1872,14 @@ enum OwnerVerdict {
     NoSuchPool,
     /// The pool exists and this address owns it instead.
     OwnedByOther(Address),
+    /// Another address owns the pool, and this keystore is an active issuer
+    /// of it.
+    Issuer,
+    /// Another address owns the pool, and this keystore is a revoked issuer
+    /// of it. Nodes take no new capability from a revoked issuer, even inside
+    /// the dispute window that keeps its older capabilities redeemable
+    /// (ADR 003 § EIP-712 Voucher Signature).
+    RevokedIssuer,
 }
 
 /// Grade the `owner` a successful `getPool` returned against the issuing
@@ -1878,6 +1894,18 @@ fn grade_on_chain_owner(on_chain: Address, expected: Address) -> OwnerVerdict {
     }
 }
 
+/// Grade the issuing keystore's `issuerValidUntil` on a pool `owner` owns.
+///
+/// `type(uint64).max` marks an active issuer, any other nonzero value a
+/// revoked one, and zero a key that was never an issuer.
+const fn grade_issuer(owner: Address, valid_until: u64) -> OwnerVerdict {
+    match valid_until {
+        u64::MAX => OwnerVerdict::Issuer,
+        0 => OwnerVerdict::OwnedByOther(owner),
+        _ => OwnerVerdict::RevokedIssuer,
+    }
+}
+
 impl OwnerVerdict {
     /// Refuse to issue a capability this verdict has proven dead.
     ///
@@ -1886,10 +1914,16 @@ impl OwnerVerdict {
     ///
     /// # Errors
     ///
-    /// Errors on every verdict except [`OwnerVerdict::Owned`].
+    /// Errors on every verdict except [`OwnerVerdict::Owned`] and
+    /// [`OwnerVerdict::Issuer`].
     fn into_result(self, pool_id: PoolId, expected: Address) -> anyhow::Result<()> {
         match self {
-            Self::Owned => Ok(()),
+            Self::Owned | Self::Issuer => Ok(()),
+            Self::RevokedIssuer => anyhow::bail!(
+                "{expected} is a revoked issuer of pool {pool_id}; nodes take no new capability \
+                 from a revoked issuer, so no token was issued — sign with the owner or an \
+                 active issuer keystore"
+            ),
             Self::NoSuchPool => anyhow::bail!(
                 "pool {pool_id} does not exist on this PaymentPool contract; a capability for a \
                  pool that was never opened is rejected at redemption, so no token was issued — \

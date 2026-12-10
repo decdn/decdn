@@ -824,6 +824,21 @@ fn a_disagreeing_owner_read_refuses_to_issue() {
     );
 }
 
+/// Only `type(uint64).max` marks an active issuer. A revoked issuer keeps a
+/// future deadline for the dispute window, and a stranger reads zero.
+#[test]
+fn issuer_standing_follows_issuer_valid_until() {
+    assert_eq!(grade_issuer(addr(0xbb), u64::MAX), OwnerVerdict::Issuer);
+    assert_eq!(
+        grade_issuer(addr(0xbb), 4_000_000_000),
+        OwnerVerdict::RevokedIssuer
+    );
+    assert_eq!(
+        grade_issuer(addr(0xbb), 0),
+        OwnerVerdict::OwnedByOther(addr(0xbb))
+    );
+}
+
 /// `getPool` zero-fills an unknown key rather than reverting, so a wrong
 /// `--pool-id` or `--pool` arrives as a
 /// *successful* read of a zero owner. That is not an ownership dispute, and
@@ -865,11 +880,11 @@ async fn an_unreachable_rpc_warns_and_still_issues() {
         .expect("offline issuance is valid by design — an unreachable RPC must not fail it");
 }
 
-/// `isIssuer`'s answer.
-fn is_issuer(answer: bool) -> alloy::primitives::Bytes {
+/// `issuerValidUntil`'s answer.
+fn issuer_valid_until(answer: u64) -> alloy::primitives::Bytes {
     use alloy::sol_types::SolCall;
 
-    PaymentPool::isIssuerCall::abi_encode_returns(&answer).into()
+    PaymentPool::issuerValidUntilCall::abi_encode_returns(&answer).into()
 }
 
 /// An issuer of a pool it does not own signs capabilities for it, so `assign`
@@ -878,11 +893,27 @@ fn is_issuer(answer: bool) -> alloy::primitives::Bytes {
 async fn an_issuer_of_the_pool_may_assign() {
     let asserter = alloy::providers::mock::Asserter::new();
     asserter.push_success(&pool_in(addr(0xbb), PaymentPool::Status::Open));
-    asserter.push_success(&is_issuer(true));
+    asserter.push_success(&issuer_valid_until(u64::MAX));
 
     ensure_on_chain_owner(&pool_on(asserter), a_pool(), addr(0xaa))
         .await
         .expect("an issuer's capability registers at redemption");
+}
+
+/// A revoked issuer still has a nonzero `issuerValidUntil` for the dispute
+/// window, but nodes take no new capability from it, so none is issued.
+#[tokio::test]
+async fn a_revoked_issuer_may_not_assign() {
+    let asserter = alloy::providers::mock::Asserter::new();
+    asserter.push_success(&pool_in(addr(0xbb), PaymentPool::Status::Open));
+    asserter.push_success(&issuer_valid_until(4_000_000_000));
+
+    let err = ensure_on_chain_owner(&pool_on(asserter), a_pool(), addr(0xaa))
+        .await
+        .expect_err("a revoked issuer's capability must not be issued");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("revoked issuer"), "{msg}");
+    assert!(msg.contains("no token was issued"), "{msg}");
 }
 
 /// A key that neither owns the pool nor issues for it signs a token that is
@@ -891,7 +922,7 @@ async fn an_issuer_of_the_pool_may_assign() {
 async fn a_key_that_is_not_an_issuer_may_not_assign() {
     let asserter = alloy::providers::mock::Asserter::new();
     asserter.push_success(&pool_in(addr(0xbb), PaymentPool::Status::Open));
-    asserter.push_success(&is_issuer(false));
+    asserter.push_success(&issuer_valid_until(0));
 
     let err = ensure_on_chain_owner(&pool_on(asserter), a_pool(), addr(0xaa))
         .await
@@ -900,7 +931,7 @@ async fn a_key_that_is_not_an_issuer_may_not_assign() {
     assert!(msg.contains("no token was issued"), "{msg}");
 }
 
-/// The owner read proves another owner. An `isIssuer` read that fails proves
+/// The owner read proves another owner. An `issuerValidUntil` read that fails proves
 /// nothing either way, so that owner verdict stands and no token is issued.
 #[tokio::test]
 async fn a_failed_issuer_read_keeps_the_owner_verdict() {
