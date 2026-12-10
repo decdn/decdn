@@ -1108,7 +1108,9 @@ Several addresses can claim one NodeId. A claim gives an address nothing that th
 - **No payment.** A requester pays the address that the `StreamResponse` `operator_sig` recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). No requester looks up a payee by NodeId.
 - **No DHT admission for itself.** A STORE names a holder that equals the handshake-authenticated NodeId ([ADR 022 § STORE Flow](022-content-discovery.md#store-flow-cache-event--dht-publish)). A claimant without the key cannot store under that NodeId.
 
-The participating set is the set of NodeIds that at least one participating address claims. So the DHT admits a NodeId for the price of one burn, whoever pays it ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). Registry dial addresses for a NodeId are the union over its claimants. iroh authenticates the key, so a bad address only loses the path race. A node keeps a region hint for a NodeId only when its claimants agree.
+The participating set is the set of NodeIds that at least one participating address claims. So the DHT admits a NodeId for the price of one burn, whoever pays it ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)). The DHT does not care which address claims a NodeId. Registry dial addresses for a NodeId are the union over its claimants. iroh authenticates the key, so a bad address only loses the path race.
+
+Outside the DHT, the operator address is the unique key. Each registry row is its own candidate: the claiming address, its NodeId, its multiaddrs and its region. A client never merges two rows that share a NodeId. The row's address is a claim until the node answers. An answer whose `operator_sig` recovers to that address confirms the row. An answer that recovers to another address refutes it, and the requester drops the row. The region of a row is its operator's region ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)), and a node keys its local reputation by operator address ([ADR 008](008-reputation.md#local-scoring)).
 
 ## Admission and Priority
 

@@ -340,7 +340,7 @@ A node follows the list of each region in this set:
 
 When `regionHint` is not a valid region code, the node follows only its configured regions. The set is local. It has no contract surface. A list outside the set does not change what the node serves. Regional compliance is the operator's legal obligation for its own node.
 
-Node region is self-reported and unverified at the protocol level. Self-attested regions are the production posture ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). A node that declares a false region stays out of its real region's list. The backstops are the operator's legal exposure in its real jurisdiction and the latency-vs.-claim reputation penalty ([ADR 001 § Consequences](001-network.md#consequences)). See [ADR 030 § Misdeclaration is operator legal exposure, not a protocol offense](030-node-region-self-attestation.md#misdeclaration-is-operator-legal-exposure-not-a-protocol-offense).
+Node region is self-reported and unverified at the protocol level. Self-attested regions are the production posture ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). A node that declares a false region stays out of its real region's list. The backstop is the operator's legal exposure in its real jurisdiction. See [ADR 030 § Misdeclaration is operator legal exposure, not a protocol offense](030-node-region-self-attestation.md#misdeclaration-is-operator-legal-exposure-not-a-protocol-offense).
 
 ### Enumerating the deny-set
 

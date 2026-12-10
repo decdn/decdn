@@ -5,10 +5,13 @@
 
 ## Context
 
-Each node declares a region at registration as `regionHint` on `OperatorRegistry` (see [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)). The region is an ISO 3166-1 alpha-2 country code. The `OperatorRegistry` refresh resolves the active set into a `NodeId → region` map. The declared region is load-bearing in two places:
+Each operator declares a region at registration as `regionHint` on `OperatorRegistry` (see [ADR 001 § Node Region Metadata](001-network.md#node-region-metadata)). The region is an ISO 3166-1 alpha-2 country code. The region belongs to the operator's registry row. Several rows can claim one NodeId ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)), so a NodeId has no single region. The `OperatorRegistry` refresh resolves the rows into an `operator address → region` map.
 
-- **Regional notice lists.** A node follows the notice list of its declared region ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
-- **Peer-selection penalty.** A pulling node applies the RTT-vs-claim reputation penalty against a node whose measured latency contradicts its declared region ([ADR 001 § Node Selection Algorithm](001-network.md#node-selection-algorithm), implemented in `crates/node/src/node_origin/mod.rs`).
+The declared region is load-bearing in one place:
+
+- **Regional notice lists.** A node follows the notice list of its own declared region ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)).
+
+Everywhere else the region is information ([§ Region is information, not a ranking signal](#region-is-information-not-a-ranking-signal)).
 
 An oracle or a third-party attestation service could check a declared region against the node's physical location. This ADR rejects that path. Self-attested regions are the production posture.
 
@@ -18,9 +21,18 @@ An oracle or a third-party attestation service could check a declared region aga
 
 A node's region is the value the operator declares at `OperatorRegistry.registerNode` and in `OperatorRegistry.updateRegion` calls ([§ Region update](#region-update)). The protocol accepts it at face value. It has no on-chain IP-geolocation check and no required third-party attestation signature. The contract stores `regionHint` as a `string` and validates only its length. It does not verify that the code names the node's physical location.
 
-### Soft mitigation: latency-vs.-claim reputation penalty (canonical)
+### Region is information, not a ranking signal
 
-The penalty in [ADR 001 § Consequences](001-network.md#consequences) is the canonical continuous mitigation. A pulling node applies a reputation penalty when observed latency contradicts the claimed region. The default heuristic is an RTT above 150 ms to a node in the same claimed region. The penalty corrects itself: a misdeclaring node loses payouts in proportion to how badly its declared region contradicts measured RTT. It adds no protocol surface. The threshold, sample size and decay curve belong to the [ADR 008](008-reputation.md#adr-008-reputation-system) reputation domain.
+Ranking uses measured RTT ([ADR 001 § Node Selection Algorithm](001-network.md#node-selection-algorithm)). A node that declares a near region but answers slowly ranks by its slow RTT. A false region therefore gains no rank, and no reputation penalty applies to it. A latency penalty would count the same RTT a second time.
+
+The region has these uses outside the notice lists:
+
+- **Client probe order.** A client in a known region opens rows of its own region first when it samples candidates ([ADR 012](012-client.md#adr-012-client-architecture-bootstrap-and-trust-model)). A false region gains at most a probe. The open measures the RTT, and the RTT ranks the node.
+- **Client region allowlist.** A user can restrict discovery to rows that declare listed regions. The filter reads declared values and does not verify them.
+- **Geo-diversity tie-break.** A pulling node breaks a ranking tie toward operators of different regions ([ADR 001 § Node Selection Algorithm](001-network.md#node-selection-algorithm)). It reads the region of the operator that the node's signed answer recovers to.
+- **Metrics.** A node counts participating operators per declared region.
+
+Each use reads one operator's row. A row that claims another operator's NodeId does not change that operator's region.
 
 ### Region update
 
@@ -32,7 +44,7 @@ A node reads its own `regionHint` from `OperatorRegistry` at each notice-list po
 
 Regional notice lists are a compliance affordance for honest operators. They do not enforce against dishonest ones. An operator who misreports its region to avoid a regional list stays subject to the content law of its physical jurisdiction. Courts reach the operator through its TOKEN deposit, its registered Ethereum address and its registered multiaddrs, with no protocol-level geolocation. Every L1 takes this posture toward validator location: the protocol provides the mechanism, and jurisdictions provide enforcement.
 
-A false region, declared at registration or set later, takes the node out of the real region's list ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). The protocol does not prevent this. Two backstops apply, and both are off-protocol: (a) the operator's legal exposure in its real jurisdiction, and (b) the latency-vs.-claim reputation penalty ([§ Soft mitigation: latency-vs.-claim reputation penalty (canonical)](#soft-mitigation-latency-vs-claim-reputation-penalty-canonical)), which taxes the false claim continuously. Region misreporting is not a protocol offense. The protocol has no ground truth to measure it against, and a ground truth would need the oracle that this ADR rejects.
+A false region, declared at registration or set later, takes the node out of the real region's list ([ADR 011 § Followed regions](011-content-takedown.md#followed-regions)). The protocol does not prevent this. The backstop is off-protocol: the operator's legal exposure in its real jurisdiction. Region misreporting is not a protocol offense. The protocol has no ground truth to measure it against, and a ground truth would need the oracle that this ADR rejects.
 
 ### A false region is detectable by third parties
 
@@ -52,12 +64,12 @@ Discovery publishes the node's direct addresses ([ADR 001 § Node Discovery (Reg
 
 ### Negative
 
-- The protocol cannot prevent a misdeclaring node from staying out of the real region's list. The backstops are off-protocol: legal exposure in the real jurisdiction and the continuous latency-vs.-claim reputation penalty.
+- The protocol cannot prevent a misdeclaring node from staying out of the real region's list. The backstop is off-protocol: legal exposure in the real jurisdiction.
 
 ### Risks
 
-- **Coordinated region-spoofing attack on a region's reputation.** A fleet of misdeclaring nodes could depress the measured reputation of a region. Three factors bound it: (a) the latency penalty, which collapses attacker reputation as fast as the network samples RTTs, (b) the capacity burn each participating node pays per epoch ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)), and (c) the on-chain registration transaction cost per node.
+- **Region-spoofing fleet.** A fleet of rows that declare a client's region gets opened first by that client. Each open measures the real RTT, and the RTT ranks the node, so the fleet gains probes and no rank. The capacity burn of each participating operator ([ADR 042 § The burn](042-participation-and-capacity-burn.md#the-burn)) and the registration transaction of each row bound the fleet.
 
 ## Cross-ADR Impact
 
-- The tuning of the [ADR 001 § Consequences](001-network.md#consequences) latency-vs-claim reputation penalty (threshold, sample size, window, decay) belongs to the [ADR 008](008-reputation.md#adr-008-reputation-system) reputation domain.
+- Reputation ([ADR 008](008-reputation.md#adr-008-reputation-system)) has no region term.
