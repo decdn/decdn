@@ -455,7 +455,7 @@ fn spawn_a_server(
 /// the discovery / resolution / open / pull branches.
 ///
 /// Returns the origin, its `CacheEngine` (so a test can read pulled bytes back
-/// from the store after `AlreadyAdmitted`), and the [`StubOpener`]'s `recorded`
+/// from the store after a pull reports [`Pulled::Filled`]), and the [`StubOpener`]'s `recorded`
 /// log so a test can assert what voucher progress was persisted (#852).
 #[allow(clippy::too_many_arguments)]
 async fn provisioned_origin(
@@ -10718,7 +10718,7 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
     let first = first.map_err(|e| anyhow::anyhow!("first concurrent fetch failed: {e}"))?;
     anyhow::ensure!(
         matches!(&first, Pulled::Filled),
-        "first concurrent pull returned {first:?} (expected AlreadyAdmitted); AmountRegression \
+        "first concurrent pull returned {first:?} (expected Filled); AmountRegression \
          would wedge the lane and cap cumulative at one pull's wire bytes, while \
          POOL_OPEN_CALLER_BUDGET expiry increments node_pull_pool_open_pending_total and \
          surfaces NotFound — check pending={} timeout={} stalled={} recorded={:?}",
@@ -10731,7 +10731,7 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
     let second = second.map_err(|e| anyhow::anyhow!("second concurrent fetch failed: {e}"))?;
     anyhow::ensure!(
         matches!(&second, Pulled::Filled),
-        "second concurrent pull returned {second:?} (expected AlreadyAdmitted); AmountRegression \
+        "second concurrent pull returned {second:?} (expected Filled); AmountRegression \
          would wedge the lane and cap cumulative at one pull's wire bytes, while \
          POOL_OPEN_CALLER_BUDGET expiry increments node_pull_pool_open_pending_total and \
          surfaces NotFound — check pending={} timeout={} stalled={} recorded={:?}",
@@ -12286,7 +12286,7 @@ async fn serve_with_deposit_ceiling(
     mut recv: iroh::endpoint::RecvStream,
     eth: &Arc<PrivateKeySigner>,
     stream_dom: &Eip712Domain,
-    payloads: &[Arc<Vec<u8>>],
+    blobs: &[ServedBlob],
     rate: u64,
     deposit: &SharedDeposit,
     resume_delay: Duration,
@@ -12296,11 +12296,11 @@ async fn serve_with_deposit_ceiling(
     let req = read_stream_request(&mut recv).await?;
     // Route on the requested hash, so one server can hold several blobs — the
     // concurrent-pulls regression test needs two pulls on ONE lane.
-    let payload: &[u8] = payloads
+    let blob = blobs
         .iter()
-        .find(|p| *support::register_payload(p.as_slice()).as_bytes() == req.hash)
-        .map(|p| p.as_slice())
+        .find(|blob| blob.hash == req.hash)
         .ok_or_else(|| anyhow::anyhow!("deposit-capped upstream: unknown hash requested"))?;
+    let payload = blob.payload.as_slice();
     let total_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
     let (resp, resp_ext) = signed_response(&req, eth, stream_dom, rate, total_bytes, None)?;
     write_frame(&mut send, &encode_stream_response(&resp, Some(&resp_ext))?)
@@ -12325,7 +12325,11 @@ async fn serve_with_deposit_ceiling(
         tokio::time::sleep(resume_delay).await;
     }
 
-    let wire = honest_bao_wire_from(payload, req.byte_offset)?;
+    let wire = if req.byte_offset == 0 {
+        blob.whole_wire.clone()
+    } else {
+        honest_bao_wire_from(payload, req.byte_offset)?
+    };
     // Proofs arrive on their own reader task, so a wait for one can also wake on a
     // sibling stream's credit without losing a half-read frame.
     let (proof_tx, mut proofs) = tokio::sync::mpsc::unbounded_channel();
@@ -12485,6 +12489,33 @@ fn payable_interval(sent: u64, settled: u64, done: bool) -> Option<u64> {
     }
 }
 
+/// One blob a deposit-capped upstream serves, with its hash and its whole-blob
+/// wire computed before any pull starts.
+///
+/// BLAKE3, the bao outboard and the wire of a multi-MiB blob take hundreds of
+/// milliseconds in a debug build. Work done per stream delays the response past
+/// the discovery open's [`decdn_node::selection::OPEN_TIMEOUT`] on a loaded
+/// runner, and the pull then misses the upstream as unreachable (#3178).
+struct ServedBlob {
+    /// The blob's BLAKE3 hash, as a request names it.
+    hash: [u8; 32],
+    /// The blob's bytes, for a range wire from a non-zero offset.
+    payload: Arc<Vec<u8>>,
+    /// The bao wire of the whole blob, which a request from offset 0 streams.
+    whole_wire: Vec<u8>,
+}
+
+impl ServedBlob {
+    /// Register `payload`'s size proof and compute its hash and whole-blob wire.
+    fn new(payload: Arc<Vec<u8>>) -> Result<Self> {
+        Ok(Self {
+            hash: *support::register_payload(payload.as_slice()).as_bytes(),
+            whole_wire: honest_bao_wire_from(payload.as_slice(), 0)?,
+            payload,
+        })
+    }
+}
+
 /// Spawn a provider that answers every open as a holder and serves under a live deposit
 /// ceiling (see [`serve_with_deposit_ceiling`]).
 #[allow(clippy::too_many_arguments)]
@@ -12492,7 +12523,7 @@ fn spawn_deposit_capped_server(
     ep: iroh::Endpoint,
     a_eth: Arc<PrivateKeySigner>,
     stream_dom: Eip712Domain,
-    payloads: Vec<Arc<Vec<u8>>>,
+    blobs: Vec<ServedBlob>,
     rate: u64,
     deposit: SharedDeposit,
     resume_delay: Duration,
@@ -12501,7 +12532,7 @@ fn spawn_deposit_capped_server(
     // Same-length blobs only, so the open's single quoted `total_bytes` is honest
     // for all of them (`two_concurrent_pulls_...` makes the same choice for the
     // same reason).
-    let payloads = Arc::new(payloads);
+    let blobs = Arc::new(blobs);
     // ONE lane, shared by every stream this upstream serves — which is what a
     // lane is: `(pool_id, signer, provider)`, not `(…, stream)`. Concurrent
     // pulls to one provider share a chain and a claim, so a per-stream view
@@ -12515,23 +12546,20 @@ fn spawn_deposit_capped_server(
             let Ok(conn) = connecting.await else { continue };
             let eth = Arc::clone(&a_eth);
             let dom = stream_dom.clone();
-            let payloads = Arc::clone(&payloads);
+            let blobs = Arc::clone(&blobs);
             let deposit = Arc::clone(&deposit);
             let lane = Arc::clone(&lane);
             tokio::spawn(serve_each_stream(conn, move |send, recv| {
                 let (eth, dom) = (Arc::clone(&eth), dom.clone());
-                let (payloads, deposit, lane) = (
-                    Arc::clone(&payloads),
-                    Arc::clone(&deposit),
-                    Arc::clone(&lane),
-                );
+                let (blobs, deposit, lane) =
+                    (Arc::clone(&blobs), Arc::clone(&deposit), Arc::clone(&lane));
                 async move {
                     serve_with_deposit_ceiling(
                         send,
                         recv,
                         &eth,
                         &dom,
-                        &payloads,
+                        &blobs,
                         rate,
                         &deposit,
                         resume_delay,
@@ -12550,7 +12578,7 @@ fn spawn_deposit_capped_server(
 struct TopUpFixture {
     origin: NodeOrigin,
     /// The engine the origin streams pulled bytes into — a test reads them back with
-    /// `engine.get(hash)` after a fetch reports `AlreadyAdmitted`.
+    /// `engine.get(hash)` after a pull reports [`Pulled::Filled`].
     engine: CacheEngine,
     /// The engine's backing directory. Held for the fixture's lifetime so its drop does
     /// not reclaim the store out from under an in-flight or still-inspected engine.
@@ -12643,11 +12671,15 @@ async fn top_up_fixture_multi_rep(
     let a_id = a_sk.public();
     let a_eth = Arc::new(PrivateKeySigner::random());
     let (ep_a, addr_a) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
+    let blobs = payloads
+        .into_iter()
+        .map(ServedBlob::new)
+        .collect::<Result<Vec<_>>>()?;
     let task_a = spawn_deposit_capped_server(
         ep_a.clone(),
         Arc::clone(&a_eth),
         stream_domain(),
-        payloads,
+        blobs,
         RATE,
         Arc::clone(&ceiling),
         setup.resume_delay,
@@ -13347,7 +13379,7 @@ async fn concurrent_pulls_resume_at_their_own_frontier_not_the_lanes() -> Result
     let got_a = got_a.map_err(|e| anyhow::anyhow!("fetch A: {e}"))?;
     anyhow::ensure!(
         matches!(&got_a, Pulled::Filled),
-        "pull A returned {got_a:?} (expected AlreadyAdmitted); a frontier overshoot past the \
+        "pull A returned {got_a:?} (expected Filled); a frontier overshoot past the \
          delivered bytes splices a gap and surfaces NotFound after the hash check, while a \
          stalled/timeout budget expiry leaves topup_log empty — got topups={:?} stalled={} \
          pending={}",
@@ -13359,7 +13391,7 @@ async fn concurrent_pulls_resume_at_their_own_frontier_not_the_lanes() -> Result
     let got_b = got_b.map_err(|e| anyhow::anyhow!("fetch B: {e}"))?;
     anyhow::ensure!(
         matches!(&got_b, Pulled::Filled),
-        "pull B returned {got_b:?} (expected AlreadyAdmitted); a frontier overshoot past the \
+        "pull B returned {got_b:?} (expected Filled); a frontier overshoot past the \
          delivered bytes splices a gap and surfaces NotFound after the hash check, while a \
          stalled/timeout budget expiry leaves topup_log empty — got topups={:?} stalled={} \
          pending={}",
