@@ -274,30 +274,128 @@ pub const GAVE_UP_EXIT: u8 = 75;
 
 /// Resolve on the first Ctrl-C, or SIGTERM on unix. From its first poll on, the
 /// signal no longer ends the process by itself, so the caller must return soon
-/// after. SIGHUP keeps its default action, so `nohup` still works.
+/// after. SIGHUP keeps its default action, so `nohup` still works. A handler
+/// that does not install is said on stderr, and its signal keeps its default
+/// action ([`StopSignals::install_or_report`]).
 pub(crate) async fn stop_signal() {
-    let interrupt = async {
-        // With no handler installed, the signal keeps its default action.
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
+    StopSignals::install_or_report().recv().await;
+}
+
+/// The name of the Ctrl-C signal in what the CLI prints.
+const INTERRUPT: &str = "Ctrl-C";
+
+/// The name of SIGTERM in what the CLI prints.
+#[cfg(unix)]
+const TERMINATE: &str = "SIGTERM";
+
+/// An installed handler for one signal.
+#[cfg(unix)]
+type Listener = tokio::signal::unix::Signal;
+
+/// An installed handler for one signal.
+#[cfg(windows)]
+type Listener = tokio::signal::windows::CtrlC;
+
+/// Install the Ctrl-C handler.
+#[cfg(unix)]
+fn listen_interrupt() -> std::io::Result<Listener> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+}
+
+/// Install the Ctrl-C handler.
+#[cfg(windows)]
+fn listen_interrupt() -> std::io::Result<Listener> {
+    tokio::signal::windows::ctrl_c()
+}
+
+/// Install the SIGTERM handler.
+#[cfg(unix)]
+fn listen_terminate() -> std::io::Result<Listener> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+
+/// The handlers for the signals that stop a command: Ctrl-C, and SIGTERM on
+/// unix. Once a handler installs, its signal no longer ends the process by
+/// itself, for the rest of the process. A signal that arrives between install
+/// and [`StopSignals::recv`] is kept, so `recv` resolves on it.
+pub(crate) struct StopSignals {
+    /// The Ctrl-C handler, `None` when it did not install.
+    interrupt: Option<Listener>,
+    /// The SIGTERM handler, `None` when it did not install.
     #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
-                term.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
+    terminate: Option<Listener>,
+}
+
+impl StopSignals {
+    /// Install every handler, for a command whose stop must drain: a signal
+    /// left at its default action would end the process at once.
+    ///
+    /// # Errors
+    ///
+    /// A handler did not install; the error names its signal.
+    pub(crate) fn install() -> anyhow::Result<Self> {
+        let installed = |signal: &str, listener: std::io::Result<Listener>| {
+            listener.map(Some).map_err(|err| {
+                anyhow::Error::new(err).context(format!("install the {signal} handler"))
+            })
+        };
+        Ok(Self {
+            interrupt: installed(INTERRUPT, listen_interrupt())?,
+            #[cfg(unix)]
+            terminate: installed(TERMINATE, listen_terminate())?,
+        })
     }
+
+    /// Install every handler that can be. One that does not is said on stderr
+    /// ([`report_unless_installed`]), since the CLI logs only when asked to.
+    pub(crate) fn install_or_report() -> Self {
+        Self {
+            interrupt: report_unless_installed(INTERRUPT, listen_interrupt()),
+            #[cfg(unix)]
+            terminate: report_unless_installed(TERMINATE, listen_terminate()),
+        }
+    }
+
+    /// Resolve on the next stop signal. Pends for ever on a signal whose
+    /// handler did not install.
+    pub(crate) async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            () = recv_on(self.interrupt.as_mut()) => {}
+            () = recv_on(self.terminate.as_mut()) => {}
+        }
+        #[cfg(not(unix))]
+        recv_on(self.interrupt.as_mut()).await;
+    }
+}
+
+/// Resolve on the next signal `listener` receives. Pends for ever with no
+/// handler, and once the signal driver is gone, which happens only as the
+/// runtime shuts down.
+async fn recv_on(listener: Option<&mut Listener>) {
+    if let Some(listener) = listener
+        && listener.recv().await.is_some()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// The handler `installed` holds, or `None` after printing
+/// [`uninstalled_line`] for `signal` on stderr.
+fn report_unless_installed<T>(signal: &str, installed: std::io::Result<T>) -> Option<T> {
+    installed
+        .map_err(|err| eprintln!("{}", uninstalled_line(signal, &err)))
+        .ok()
+}
+
+/// The warning for a `signal` handler that did not install: the signal keeps
+/// its default action, which ends the process at once, with no clean stop.
+fn uninstalled_line(signal: &str, err: &std::io::Error) -> String {
+    format!(
+        "warning: could not install the {signal} handler ({err}); {signal} will end decdn at \
+         once, without a clean stop"
+    )
 }
 
 /// A handle that resolves on the first Ctrl-C. Dropping it hands Ctrl-C back
@@ -316,11 +414,14 @@ impl Interrupt {
     /// `openPool` and `topUp` transactions `escrows` holds.
     pub(crate) fn watch(escrows: UnconfirmedEscrows) -> Self {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        // With no handler, Ctrl-C keeps its default action and there is
+        // nothing to watch.
+        let Some(mut ctrl_c) = report_unless_installed(INTERRUPT, listen_interrupt()) else {
+            return Self { rx, fired: false };
+        };
         tokio::spawn(async move {
             let mut tx = Some(tx);
-            // An `Err` means no handler could be installed, so SIGINT keeps its
-            // default action and there is nothing to watch.
-            while tokio::signal::ctrl_c().await.is_ok() {
+            while ctrl_c.recv().await.is_some() {
                 if let Some(tx) = tx.take()
                     && tx.send(()).is_ok()
                 {

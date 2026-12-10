@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use self::chain::{ChainPool, PoolChain};
 use self::keeper::{KeeperConfig, KeeperStatus};
 use self::money::MicroUsdc;
-use super::super::interrupt::stop_signal;
+use super::super::interrupt::{StopSignals, stop_signal};
 use super::super::local_http::{Body, serve, text, typed};
 use super::{ensure_owned, load_buyer_signer, parse_pool_id, resolve_verified_chain};
 
@@ -59,7 +59,8 @@ const QUIET_STOP: Duration = Duration::from_secs(1);
 /// coordinates do not resolve, the RPC serves another chain, the `--pool-id`
 /// is malformed, the keystore does not unlock, the `PaymentPool`'s `usdc()`
 /// cannot be read, the keystore neither owns the pool nor is an issuer of it,
-/// or the metrics address cannot be bound. After: see [`supervise`].
+/// the Ctrl-C or SIGTERM handler does not install, or the metrics address
+/// cannot be bound. After: see [`supervise`].
 pub(super) async fn watch_cmd(
     args: &PoolTopUpArgs,
     config_path: Option<&Path>,
@@ -79,6 +80,11 @@ pub(super) async fn watch_cmd(
     let wallet = signer.address();
     let pool = ChainPool::connect(&chain.rpc_url, chain.deployment(), signer).await?;
     ensure_owner_or_issuer(&pool, pool_id, wallet).await?;
+    // Installed before the keeper starts: a stop signal left at its default
+    // action would end the process between the approve and the top-up.
+    let mut stop = StopSignals::install().context(
+        "the keeper needs its stop signals, so a stop lets a top-up already sent finish",
+    )?;
 
     // Bound before the keeper starts: a bind failure that returned while a
     // top-up was in flight would drop it between the approve and the top-up.
@@ -123,13 +129,16 @@ pub(super) async fn watch_cmd(
                         let status = Arc::clone(&status);
                         async move { metrics_route(req.method(), req.uri().path(), &status) }
                     },
-                    stop_signal(),
+                    stop.recv(),
                 )
                 .await;
             }
-            None => stop_signal().await,
+            None => stop.recv().await,
         }
     };
+    // The abandon handlers install on their first poll, after the first stop,
+    // so only a later signal abandons the wait. The handlers `stop` installed
+    // stay in place, so these cannot fail where those did not.
     supervise(keeper, shutdown, serving, stop_signal()).await
 }
 

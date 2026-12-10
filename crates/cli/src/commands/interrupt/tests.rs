@@ -16,6 +16,24 @@ async fn wait_pends_while_nothing_fired() {
     assert!(waited.is_err());
 }
 
+#[test]
+fn a_handler_that_did_not_install_is_dropped() {
+    let installed: Option<()> =
+        report_unless_installed(INTERRUPT, Err(std::io::Error::other("no signal driver")));
+    assert!(installed.is_none());
+    assert_eq!(report_unless_installed(INTERRUPT, Ok(7)), Some(7));
+}
+
+#[test]
+fn the_install_warning_names_the_signal_and_the_lost_clean_stop() {
+    let line = uninstalled_line("SIGTERM", &std::io::Error::other("no signal driver"));
+    assert_eq!(
+        line,
+        "warning: could not install the SIGTERM handler (no signal driver); SIGTERM will end \
+         decdn at once, without a clean stop"
+    );
+}
+
 fn open_tx(byte: u8, nonce: u64) -> OpenUnconfirmed {
     OpenUnconfirmed {
         tx: Some(alloy::primitives::B256::repeat_byte(byte)),
