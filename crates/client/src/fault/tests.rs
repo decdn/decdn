@@ -362,6 +362,20 @@ fn a_timestamp_refusal_is_the_sources_and_never_fatal() {
     assert!(!super::refuses_timestamp(&refusal(StreamError::Declined)));
 }
 
+/// A stream another operator signed than the lane pays is this side's
+/// refusal of the offer: no reputation fault, and no unreachable source.
+#[test]
+fn an_operator_mismatch_is_a_refused_offer() {
+    let err = anyhow::Error::new(crate::OperatorMismatch {
+        lane: alloy::primitives::Address::repeat_byte(1),
+        signed: alloy::primitives::Address::repeat_byte(2),
+    });
+    let v = super::verdict(&err);
+    assert_eq!(v.fault, Fault::Source);
+    assert_eq!(v.cause, super::Cause::OfferRefused);
+    assert!(!v.cause.blames_source());
+}
+
 /// Only corruption, a dead connection and a silent source blame the source.
 /// This side's own deadline, policy, clock and faults, and a source's load
 /// refusals, never do, though the loop still moves the range away.

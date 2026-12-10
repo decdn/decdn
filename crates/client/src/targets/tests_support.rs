@@ -59,6 +59,7 @@ pub(crate) fn two_holder_targets() -> (ResolvedTargets, NodeCandidate, NodeCandi
         late: super::LateSlot::default(),
         opened: super::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     (targets, node_a, node_b)
 }

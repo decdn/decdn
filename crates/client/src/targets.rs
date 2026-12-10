@@ -64,16 +64,21 @@ pub(crate) struct Dropouts {
     pub(crate) declined: usize,
     /// Nodes that quoted above the fetch's rate ceiling.
     pub(crate) over_ceiling: usize,
+    /// Registry rows whose node answered for another operator than the row
+    /// claims.
+    pub(crate) refuted: usize,
 }
 
 /// The terminal "nothing can serve this blob" error for [`open_and_order`],
 /// naming the failure that actually happened (#1911). A candidate leaves the
-/// selection loop seven ways: it never answered (unreachable), it shed the
+/// selection loop eight ways: it never answered (unreachable), it shed the
 /// request with `APP_ERR_RATE_LIMITED` (rate-limited — reachable, but refusing
 /// this client's request rate), it refused the request's timestamp with
 /// `APP_ERR_TIMESTAMP_SKEW` (clock-skewed), it answered but its answer did not
-/// verify (unverifiable), it declined the blob, it quoted above the fetch's
-/// `--max-rate-per-mb` (over the ceiling), or it answered but was unusable.
+/// verify (unverifiable), its node answered for another operator than its
+/// registry row claims (refuted), it declined the blob, it quoted above the
+/// fetch's `--max-rate-per-mb` (over the ceiling), or it answered but was
+/// unusable.
 ///
 /// When at least [`CLOCK_SKEW_FATAL_MIN`] asked nodes, and most of them,
 /// refused the timestamp, the cause is this machine's clock, so that case is a
@@ -97,6 +102,7 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
         clock_skewed,
         declined,
         over_ceiling,
+        refuted,
     } = d;
     if clock_skewed >= CLOCK_SKEW_FATAL_MIN && clock_skewed.saturating_mul(2) > asked {
         return anyhow::Error::new(ResolveConfigFault(format!(
@@ -126,12 +132,17 @@ pub(crate) fn no_serve_target_error(d: Dropouts) -> anyhow::Error {
         .saturating_sub(rate_limited)
         .saturating_sub(clock_skewed)
         .saturating_sub(declined)
-        .saturating_sub(over_ceiling);
+        .saturating_sub(over_ceiling)
+        .saturating_sub(refuted);
     let named = [
         (rate_limited, "rate-limited this client's requests"),
         (clock_skewed, "refused this machine's request timestamp"),
         (declined, "declined the blob"),
         (over_ceiling, "quoted above the --max-rate-per-mb ceiling"),
+        (
+            refuted,
+            "answered for another operator than their registry row claims",
+        ),
     ]
     .into_iter()
     .filter(|&(n, _)| n > 0)
@@ -281,6 +292,11 @@ pub(crate) enum OpenOutcome {
     /// echoed field or its size proof was wrong, or its coverage disagreed
     /// with its signed `ok`.
     Unverifiable,
+    /// The answer verified, but its `operator_sig` recovered to another
+    /// operator than the one the candidate's registry row claims: the row is
+    /// refuted. Carries the row's operator, which the fetch records a failure
+    /// against in the peer store.
+    Refuted(Address),
     /// The answer was verified but unusable: a size with no valid proof, or a
     /// refusal class discovery cannot act on.
     Unusable,
@@ -299,9 +315,18 @@ impl OpenOutcome {
             | Self::RateLimited
             | Self::ClockSkewed
             | Self::Unverifiable
+            | Self::Refuted(_)
             | Self::Unusable
             | Self::Declined
             | Self::OverCeiling => None,
+        }
+    }
+
+    /// The operator of the registry row the answer refuted.
+    pub(crate) const fn refuted(&self) -> Option<Address> {
+        match self {
+            Self::Refuted(operator) => Some(*operator),
+            _ => None,
         }
     }
 }
@@ -486,6 +511,8 @@ struct OpenTally {
     /// A node refusing this machine's timestamp is reachable too, and the
     /// remedy is this machine's clock.
     dropouts: Dropouts,
+    /// The operators of the registry rows the round's answers refuted.
+    refuted: Vec<Address>,
 }
 
 impl OpenTally {
@@ -498,6 +525,7 @@ impl OpenTally {
                 asked,
                 ..Dropouts::default()
             },
+            refuted: Vec::new(),
         };
         for (outcome, conn) in outcomes {
             let d = &mut tally.dropouts;
@@ -514,6 +542,10 @@ impl OpenTally {
                 OpenOutcome::RateLimited => d.rate_limited += 1,
                 OpenOutcome::ClockSkewed => d.clock_skewed += 1,
                 OpenOutcome::Unverifiable => d.unverifiable += 1,
+                OpenOutcome::Refuted(operator) => {
+                    d.refuted += 1;
+                    tally.refuted.push(operator);
+                }
                 OpenOutcome::Declined => d.declined += 1,
                 OpenOutcome::OverCeiling => d.over_ceiling += 1,
                 OpenOutcome::Unusable => {}
@@ -594,9 +626,30 @@ pub(crate) async fn open_at(
     open((0, 0)).await
 }
 
+/// Whether an answer that recovered to `answered` refutes the registry row
+/// `cand`: the row names an operator, and it is another one. Logs the
+/// refutation.
+fn refutes(cand: &NodeCandidate, answered: Address) -> bool {
+    if cand.operator.is_zero() || answered == cand.operator {
+        return false;
+    }
+    tracing::info!(
+        node = %cand.node_id,
+        row = %cand.operator,
+        answered = %answered,
+        "the node answered for another operator than its registry row claims; dropping the row"
+    );
+    true
+}
+
 /// Classify `cand`'s discovery open result `res`. The answer was verified
-/// before `res` holds it (ADR 005 § Signer binding), and the candidate an
-/// outcome carries holds the operator the answer recovered to
+/// before `res` holds it (ADR 005 § Signer binding). A candidate from a
+/// registry row names the operator the row claims: an answer that recovers to
+/// it confirms the row, and one that recovers to another operator refutes it
+/// ([`OpenOutcome::Refuted`]), with its stream cancelled and no sample. A
+/// candidate that names no operator (a pinned node with no row) takes the
+/// operator its answer recovers to. Either way the candidate an outcome
+/// carries holds the operator the answer recovered to
 /// ([`NodeCandidate::operator`]): the provider its lane pays. A verification
 /// fault is
 /// [`OpenOutcome::Unverifiable`], requester-local policy with no reputation
@@ -631,15 +684,21 @@ pub(crate) fn classify_open(
         }
         Err(_) => return (OpenOutcome::Unreachable, None),
     };
+    // The node's operator is whoever signed the answer. A row that claims
+    // the node for another operator is refuted.
+    let answered = opened.operator();
+    if refutes(cand, answered) {
+        opened.cancel();
+        return (OpenOutcome::Refuted(cand.operator), None);
+    }
     // An open with no RTT has no open path: the connection closed under it,
     // so its stream is gone too.
     let Some((rtt_ms, _)) = opened.rtt() else {
         opened.cancel();
         return (OpenOutcome::Unreachable, None);
     };
-    // The node's operator is whoever signed the answer.
     let cand = &NodeCandidate {
-        operator: opened.operator(),
+        operator: answered,
         ..cand.clone()
     };
     let rate_per_mb = opened.rate_per_mb();
@@ -798,6 +857,7 @@ pub async fn open_and_order(
         non_holders,
         answers,
         dropouts,
+        refuted,
     } = OpenTally::of(candidates.len(), outcomes);
 
     // Terminal only when NOTHING can serve — no holder AND no reachable
@@ -850,6 +910,7 @@ pub async fn open_and_order(
         late,
         opened: OpenedSlot::new(opened),
         pool_hints,
+        refuted,
     })
 }
 
@@ -1171,9 +1232,10 @@ fn store_fast_path(
     // identity — symmetric with `resolve_bootstrap`'s outage-fallback filter. A
     // stats-only placeholder that `record_sample` created for an unknown peer
     // carries `identity_seen_at_secs == 0`, so it is always
-    // `identity_prunable`. A record whose node never answered holds no
-    // operator, and `admit_sources` leaves it out: no `0x0` payment lane is
-    // ever projected into a fetch here.
+    // `identity_prunable`. A latency sample lands only under the operator a
+    // verified answer recovered to, so a row that claims another operator's
+    // node never qualifies here; each lane still pays only the operator its
+    // stream's answer recovers to.
     let mut fresh: Vec<_> = store
         .load_all()
         .into_iter()
@@ -1202,6 +1264,7 @@ fn store_fast_path(
         late: LateSlot::default(),
         opened: OpenedSlot::default(),
         pool_hints: HashMap::new(),
+        refuted: Vec::new(),
     })
 }
 
@@ -1359,19 +1422,28 @@ pub(crate) fn select_up_to(
 
 /// Persist a discovery session's identity + answer stats off the fetch's
 /// critical path: `upsert_identity` for every registry candidate (whether or
-/// not it was asked), `record_sample` for each answer's [`Sample`], then
-/// `prune_and_cap` to bound store growth. Never awaited on the fetch path —
-/// the returned handle exists so tests can await it for determinism.
+/// not it was asked), `record_sample` for each answer's [`Sample`] under the
+/// operator the answer recovered to, `record_failure` for each `refuted`
+/// row's operator, then `prune_and_cap` to bound store growth. Never awaited
+/// on the fetch path — the returned handle exists so tests can await it for
+/// determinism.
 pub(crate) fn spawn_harvest(
     data_dir: &Path,
     registry: Vec<NodeCandidate>,
     samples: Vec<Sample>,
+    refuted: Vec<Address>,
 ) -> tokio::task::JoinHandle<()> {
     let dir = data_dir.to_path_buf();
     tokio::spawn(async move {
         let store = crate::PeerStore::open(&dir);
         let cfg = crate::StoreConfig::default();
-        harvest(&store, &registry, samples, now_secs(), &cfg);
+        let now = now_secs();
+        harvest(&store, &registry, samples, now, &cfg);
+        for operator in refuted {
+            if let Err(e) = store.record_failure(&operator, now) {
+                tracing::debug!(%operator, "could not record a refuted row in the peer store: {e:#}");
+            }
+        }
     })
 }
 
@@ -1399,23 +1471,23 @@ fn harvest(
         writes: 0,
         failed: 0,
     };
-    let mut file = |node_id: &PublicKey, what: &str, written: anyhow::Result<()>| {
+    let mut file = |operator: &Address, what: &str, written: anyhow::Result<()>| {
         tally.writes = tally.writes.saturating_add(1);
         if let Err(e) = written {
             tally.failed = tally.failed.saturating_add(1);
-            tracing::debug!(%node_id, "could not record {what} in the peer store: {e:#}");
+            tracing::debug!(%operator, "could not record {what} in the peer store: {e:#}");
         }
     };
     for cand in registry {
         file(
-            &cand.node_id,
+            &cand.operator,
             "an identity",
             store.upsert_identity(cand, now),
         );
     }
     for (node_id, rtt_ms, rate, operator) in samples {
-        let written = store.record_sample(&node_id, rtt_ms, rate, operator, now, cfg);
-        file(&node_id, "an answer sample", written);
+        let written = store.record_sample(operator, &node_id, rtt_ms, rate, now, cfg);
+        file(&operator, "an answer sample", written);
     }
     if let Err(e) = store.prune_and_cap(now, cfg) {
         tracing::debug!("could not prune the peer store: {e:#}");
@@ -1474,6 +1546,7 @@ pub fn holders_or_none(
                 late: LateSlot::default(),
                 opened: OpenedSlot::default(),
                 pool_hints: HashMap::new(),
+                refuted: Vec::new(),
             })
         }
     }
@@ -1488,7 +1561,10 @@ pub struct ResolvedTargets {
     /// candidate is a full holder. Empty on the pinned `--node-id` path: a
     /// pinned node is a full holder whatever it answers, and a lookup miss
     /// there (as everywhere else) reads as "no measured coverage", a full
-    /// holder.
+    /// holder. This map, `samples`, `opened` and `pool_hints` are keyed by
+    /// node: several registry rows may claim one node, but only the row whose
+    /// operator the node's answer recovers to yields a holder, a sample or a
+    /// stream, so each node key names one confirmed operator.
     pub(crate) coverage_by_node: HashMap<PublicKey, decdn_protocol::Coverage>,
     /// `(node_id, rtt_ms, rate_per_mb, operator)` for each node whose answer
     /// verified in this round, the RTT read as the answer arrived.
@@ -1518,6 +1594,10 @@ pub struct ResolvedTargets {
     /// `PaymentPool` contracts it accepts. A node with no entry gave no hint,
     /// or was not opened ([`crate::pool_route::PoolRoute::choose`]).
     pub(crate) pool_hints: HashMap<PublicKey, Vec<decdn_protocol::PoolAccount>>,
+    /// The operators of the registry rows this round's answers refuted
+    /// ([`OpenOutcome::Refuted`]): the fetch records a failure against each in
+    /// the peer store.
+    pub(crate) refuted: Vec<Address>,
 }
 
 impl std::fmt::Debug for ResolvedTargets {
@@ -1572,7 +1652,7 @@ impl ResolvedTargets {
                     .find(|(node_id, _, _, _)| *node_id == c.node_id)
                     .map(|&(_, _, rate, operator)| (rate, operator))
                     .or_else(|| {
-                        crate::quote::store_rate(store, &c.node_id, now_secs())
+                        crate::quote::store_rate(store, c, now_secs())
                             .map(|(_, rate, operator)| (rate, operator))
                     })?;
                 Some(crate::quote::RateHint {
@@ -1585,7 +1665,7 @@ impl ResolvedTargets {
 }
 
 /// The one candidate of a pinned `--node-id` whose answer recovered to
-/// `operator` (`Address::ZERO` when no answer verified, which makes no
+/// `operator` (`Address::ZERO` when no answer has verified, which makes no
 /// holder), with no size. [`open_pinned`] fills in the size its open proves.
 pub(crate) fn pinned_targets(node_id: PublicKey, operator: Address) -> ResolvedTargets {
     ResolvedTargets {
@@ -1607,6 +1687,7 @@ pub(crate) fn pinned_targets(node_id: PublicKey, operator: Address) -> ResolvedT
         late: LateSlot::default(),
         opened: OpenedSlot::default(),
         pool_hints: HashMap::new(),
+        refuted: Vec::new(),
     }
 }
 
@@ -1639,7 +1720,15 @@ pub async fn resolve_target_node(
     // waits for it to return.
     if let Some(pinned) = opts.pinned {
         let known = open.known_size;
-        let mut targets = open_pinned(chain, relays.first().cloned(), pinned, hash, open).await;
+        let mut targets = open_pinned(
+            chain,
+            relays.first().cloned(),
+            pinned,
+            Address::ZERO,
+            hash,
+            open,
+        )
+        .await;
         if targets.size_hint.is_none() {
             targets.size_hint = known;
         }
@@ -1721,12 +1810,17 @@ pub(crate) fn pinned_target(
 /// its lane pays, the size its answer proves is the fetch's size, and its
 /// stream is the first leg's, which the fetch adopts. An answer the node
 /// refuses still names the operator, and the lane asks the node again. An
-/// open that fails or does not verify names no operator, so it makes no
-/// holder: the fetch's next rediscovery opens the node again.
+/// open that fails or does not verify (a timeout, an unreachable node, a
+/// clock refusal, a quote over the ceiling) names no operator: the node keeps
+/// `known`, the operator an earlier verified answer named, and stays the
+/// holder. With `known` zero (no earlier answer) it makes no holder, and the
+/// fetch's next rediscovery opens the node again. Only a new answer that
+/// recovers to another operator replaces `known`.
 pub(crate) async fn open_pinned(
     chain: &ChainConfig,
     relay: Option<RelayUrl>,
     pinned: PinnedNode,
+    known: Address,
     hash: [u8; 32],
     open: OpenOpts<'_>,
 ) -> ResolvedTargets {
@@ -1761,7 +1855,7 @@ pub(crate) async fn open_pinned(
     let operator = match &outcome {
         OpenOutcome::Holder(holder, _) => holder.candidate.operator,
         OpenOutcome::NonHolder(candidate, _) => candidate.operator,
-        _ => Address::ZERO,
+        _ => known,
     };
     let mut targets = pinned_targets(pinned.node_id, operator);
     targets.size_hint = answered_size_hint(&outcome);

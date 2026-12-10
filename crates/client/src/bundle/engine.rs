@@ -752,22 +752,25 @@ impl Registry {
 
 /// The rates of `nodes`, nearest first: each node's `(rtt_ms, rate_per_mb,
 /// operator)` sample from this run, else its peer-store rate, latency and
-/// operator ([`crate::quote::store_rate`]). A node with no known rate, or
-/// whose last failure still suppresses it, is left out; one with no known RTT
-/// sorts last.
+/// operator ([`crate::quote::store_rate`]). A run sample counts for a
+/// registry row only when its operator is the row's: another row's claim on
+/// the node takes no rate from it. A node with no known rate, or whose last
+/// failure still suppresses it, is left out; one with no known RTT sorts
+/// last.
 pub(super) fn rate_hints_of(
-    nodes: &[PublicKey],
+    nodes: &[NodeCandidate],
     samples: &HashMap<PublicKey, (f64, u64, Address)>,
     store: &crate::PeerStore,
     now_secs: u64,
 ) -> Vec<crate::quote::RateHint> {
     let mut known: Vec<(f64, crate::quote::RateHint)> = nodes
         .iter()
-        .filter_map(|&node_id| {
+        .filter_map(|node| {
             let (rtt_ms, rate_per_mb, provider) = samples
-                .get(&node_id)
+                .get(&node.node_id)
                 .copied()
-                .or_else(|| crate::quote::store_rate(store, &node_id, now_secs))?;
+                .filter(|&(_, _, operator)| node.operator.is_zero() || operator == node.operator)
+                .or_else(|| crate::quote::store_rate(store, node, now_secs))?;
             Some((
                 rtt_ms,
                 crate::quote::RateHint {
@@ -1695,6 +1698,7 @@ impl<P: Provider + Clone> PullCtx<P> {
                     &self.chain,
                     self.relays.first().cloned(),
                     *pinned,
+                    Address::ZERO,
                     hash,
                     open,
                 )
@@ -1752,13 +1756,9 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// The rates of the run's nodes, nearest first ([`rate_hints_of`]): the
     /// pinned node, or every registry node the region allowlist keeps.
     pub(super) fn rate_hints(&self) -> Vec<crate::quote::RateHint> {
-        let nodes: Vec<PublicKey> = match &self.nodes.selection {
-            Selection::Pinned(pinned) => vec![pinned.node_id],
-            Selection::Registry(registry) => registry
-                .allowed(&self.site, usize::MAX)
-                .iter()
-                .map(|c| c.node_id)
-                .collect(),
+        let nodes: Vec<NodeCandidate> = match &self.nodes.selection {
+            Selection::Pinned(pinned) => vec![crate::targets::pinned_target(*pinned, None).0],
+            Selection::Registry(registry) => registry.allowed(&self.site, usize::MAX),
         };
         let samples = self
             .rate_samples

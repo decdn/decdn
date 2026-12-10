@@ -319,7 +319,7 @@ async fn a_pinned_node_that_sheds_its_open_names_no_operator() {
         known_size: None,
         spec: spec(&conns, &ctx, 0),
     };
-    let targets = open_pinned(&offline_chain(), None, pinned, [7; 32], open).await;
+    let targets = open_pinned(&offline_chain(), None, pinned, Address::ZERO, [7; 32], open).await;
 
     assert!(targets.pinned);
     assert!(targets.size_hint.is_none());
@@ -334,6 +334,37 @@ async fn a_pinned_node_that_sheds_its_open_names_no_operator() {
     );
     // One connection: a shed open is not retried.
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    client.close().await;
+    server.close().await;
+}
+
+/// A pinned re-open that does not verify keeps the operator an earlier
+/// verified answer named, so the pinned node stays the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_reopen_that_sheds_keeps_the_known_operator() {
+    let (server, target, _seen) = closing_server(decdn_protocol::APP_ERR_RATE_LIMITED).await;
+    let client = client_endpoint().await;
+    let pinned = PinnedNode {
+        node_id: server.id(),
+        addr: target.ip_addrs().next().copied(),
+    };
+    let conns = crate::Connections::new(client.clone());
+    let ctx = open_ctx();
+    let open = OpenOpts {
+        marks: None,
+        known_size: None,
+        spec: spec(&conns, &ctx, 0),
+    };
+    let known = Address::repeat_byte(0x42);
+    let targets = open_pinned(&offline_chain(), None, pinned, known, [7; 32], open).await;
+    assert_eq!(
+        targets
+            .candidates
+            .iter()
+            .map(|c| (c.node_id, c.operator))
+            .collect::<Vec<_>>(),
+        vec![(server.id(), known)]
+    );
     client.close().await;
     server.close().await;
 }
@@ -401,11 +432,11 @@ fn harvest_operator(b: u8) -> Address {
     Address::from([b; 20])
 }
 
-/// Node `b` as a registry row lists it: no operator.
+/// Node `b` as its operator's registry row lists it.
 fn harvest_candidate(b: u8) -> NodeCandidate {
     NodeCandidate {
         node_id: harvest_key(b),
-        operator: Address::ZERO,
+        operator: harvest_operator(b),
         region_hint: None,
         multiaddrs: Bytes::new(),
     }
@@ -416,14 +447,18 @@ async fn harvest_persists_identity_and_stats() {
     let dir = tempfile::tempdir().expect("tempdir");
     let regs = vec![harvest_candidate(1), harvest_candidate(2)];
     let discovered = vec![(harvest_key(1), 42.0_f64, 9_u64, harvest_operator(1))];
-    let handle = spawn_harvest(dir.path(), regs, discovered);
+    // Node 2's answer refuted its row: the row's record gets a failure.
+    let handle = spawn_harvest(dir.path(), regs, discovered, vec![harvest_operator(2)]);
     handle.await.expect("harvest task join");
 
     let store = crate::PeerStore::open(dir.path());
-    let unanswered = store.get(&harvest_key(2)).expect("registry row persisted");
-    assert_eq!(unanswered.operator, Address::ZERO);
+    let refuted = store
+        .get(&harvest_operator(2))
+        .expect("registry row persisted");
+    assert_eq!(refuted.latency_ms, None);
+    assert!(refuted.last_failure_at_secs.is_some());
     let r = store
-        .get(&harvest_key(1))
+        .get(&harvest_operator(1))
         .expect("discovered peer persisted");
     assert_eq!(r.latency_ms, Some(42.0));
     assert_eq!(r.rate_per_mb, Some(9));
@@ -492,13 +527,13 @@ fn identity_fresh_candidates_gathers_latency_stale_peers() -> anyhow::Result<()>
     for b in [1u8, 2, 3] {
         store.upsert_identity(&harvest_candidate(b), now)?;
         let stale = now - cfg.latency_ttl_secs - 1;
-        store.record_sample(&harvest_key(b), 30.0, 1, harvest_operator(b), stale, &cfg)?;
+        store.record_sample(harvest_operator(b), &harvest_key(b), 30.0, 1, stale, &cfg)?;
     }
     // Identity-stale peer (>24h since confirmed) -> excluded.
     store.upsert_identity(&harvest_candidate(4), now - cfg.identity_refresh_secs - 1)?;
     // Freshly-failed peer -> suppressed -> excluded.
     store.upsert_identity(&harvest_candidate(5), now)?;
-    store.record_failure(&harvest_key(5), now)?;
+    store.record_failure(&harvest_operator(5), now)?;
 
     let cands = identity_fresh_candidates(&store, &cfg, now);
     let ids: std::collections::HashSet<_> = cands.iter().map(|c| c.node_id).collect();
@@ -559,6 +594,7 @@ fn a_pinned_open_hints_only_a_verified_holder_size() {
         OpenOutcome::RateLimited,
         OpenOutcome::ClockSkewed,
         OpenOutcome::Unverifiable,
+        OpenOutcome::Refuted(Address::repeat_byte(8)),
         OpenOutcome::Unusable,
         OpenOutcome::Declined,
         OpenOutcome::OverCeiling,
@@ -581,13 +617,13 @@ fn fast_path_needs_min_fresh_and_ranks_by_latency() -> anyhow::Result<()> {
     let now = 10_000;
     for (b, lat) in [(1u8, 80.0), (2, 20.0), (3, 50.0)] {
         store.upsert_identity(&harvest_candidate(b), now)?;
-        store.record_sample(&harvest_key(b), lat, 1, harvest_operator(b), now, &cfg)?;
+        store.record_sample(harvest_operator(b), &harvest_key(b), lat, 1, now, &cfg)?;
     }
     // A fourth, freshly-failed record: selectable would otherwise admit it,
     // but the failure suppression must exclude it.
     store.upsert_identity(&harvest_candidate(9), now)?;
-    store.record_sample(&harvest_key(9), 5.0, 1, harvest_operator(9), now, &cfg)?;
-    store.record_failure(&harvest_key(9), now)?;
+    store.record_sample(harvest_operator(9), &harvest_key(9), 5.0, 1, now, &cfg)?;
+    store.record_failure(&harvest_operator(9), now)?;
 
     let targets =
         store_fast_path(&store, &cfg, 4, now).ok_or_else(|| anyhow::anyhow!("expected Some"))?;
@@ -608,7 +644,7 @@ fn fast_path_needs_min_fresh_and_ranks_by_latency() -> anyhow::Result<()> {
     let s2 = crate::PeerStore::open(dir2.path());
     for b in [1u8, 2] {
         s2.upsert_identity(&harvest_candidate(b), now)?;
-        s2.record_sample(&harvest_key(b), 30.0, 1, harvest_operator(b), now, &cfg)?;
+        s2.record_sample(harvest_operator(b), &harvest_key(b), 30.0, 1, now, &cfg)?;
     }
     assert!(store_fast_path(&s2, &cfg, 4, now).is_none());
     Ok(())
@@ -627,18 +663,18 @@ fn stream_opens_do_not_rank_near_nodes_behind_the_origin() -> anyhow::Result<()>
     // Path RTTs: two nearby caches and the transatlantic origin.
     for (b, rtt) in [(1u8, 57.0), (2, 78.0), (3, 394.0)] {
         store.upsert_identity(&harvest_candidate(b), now)?;
-        store.record_sample(&harvest_key(b), rtt, 1, harvest_operator(b), now, &cfg)?;
+        store.record_sample(harvest_operator(b), &harvest_key(b), rtt, 1, now, &cfg)?;
     }
     // A lane's first open files its quoted rate and no latency
     // (`LaneSources::record_open`).
     for _ in 0..5 {
         for b in [1u8, 2] {
-            store.record_open(&harvest_key(b), 4)?;
+            store.record_open(&harvest_operator(b), 4)?;
         }
     }
 
     let near = store
-        .get(&harvest_key(1))
+        .get(&harvest_operator(1))
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
     assert_eq!(near.latency_ms, Some(57.0));
     assert_eq!(near.rate_per_mb, Some(4));
@@ -659,13 +695,13 @@ fn failed_first_open_suppresses_the_peer() -> anyhow::Result<()> {
     let now = now_secs();
     for (b, rtt) in [(1u8, 57.0), (2, 78.0), (3, 90.0), (4, 394.0)] {
         store.upsert_identity(&harvest_candidate(b), now)?;
-        store.record_sample(&harvest_key(b), rtt, 1, harvest_operator(b), now, &cfg)?;
+        store.record_sample(harvest_operator(b), &harvest_key(b), rtt, 1, now, &cfg)?;
     }
     // A lane's delivery fault stamps its peer (`LaneSources::on_outcome`).
-    store.record_failure(&harvest_key(1), now)?;
+    store.record_failure(&harvest_operator(1), now)?;
 
     let failed = store
-        .get(&harvest_key(1))
+        .get(&harvest_operator(1))
         .ok_or_else(|| anyhow::anyhow!("missing"))?;
     assert!(failed.last_failure_at_secs.is_some());
     assert_eq!(failed.latency_ms, Some(57.0));
@@ -895,8 +931,8 @@ fn rate_hints_prefer_the_answer_then_the_store() -> anyhow::Result<()> {
     let cfg = crate::StoreConfig::default();
     // The store knows b at 40; a's discovery sample (1) wins over its store rate.
     let now = now_secs();
-    store.record_sample(&node_a.node_id, 10.0, 99, node_a.operator, now, &cfg)?;
-    store.record_sample(&node_b.node_id, 20.0, 40, node_b.operator, now, &cfg)?;
+    store.record_sample(node_a.operator, &node_a.node_id, 10.0, 99, now, &cfg)?;
+    store.record_sample(node_b.operator, &node_b.node_id, 20.0, 40, now, &cfg)?;
     targets.samples = vec![(node_a.node_id, 10.0, 1, node_a.operator)];
     let hints = targets.rate_hints(&store);
     let got: Vec<_> = hints.iter().map(|h| (h.provider, h.rate_per_mb)).collect();
@@ -1208,6 +1244,58 @@ async fn an_answer_routes_its_node_by_its_hint() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Two registry rows claim one node. Each is its own candidate: the row whose
+/// operator the node's answer recovers to is confirmed and makes the holder,
+/// and the other is refuted, with no sample, no holder and no stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_the_answer_refutes_makes_no_holder() -> anyhow::Result<()> {
+    use crate::opened::fake_node::{Answer, FakeNode};
+    let blob = served_blob();
+    let hash = *blake3::hash(&blob).as_bytes();
+    let node = FakeNode::spawn(Answer::Serve { blob, rate: 4 }, open_domain()).await?;
+    let client = client_endpoint().await;
+    let conns = Connections::new(client.clone());
+    let ctx = open_ctx();
+    let real = NodeCandidate {
+        operator: node.operator_address(),
+        ..node.candidate()?
+    };
+    let squatter = NodeCandidate {
+        operator: Address::repeat_byte(0x5A),
+        ..node.candidate()?
+    };
+    let res = open_candidate(&squatter, None, spec(&conns, &ctx, 0), &open_domain(), hash).await;
+    let (outcome, stream) = classify_open(&squatter, res, 0);
+    assert!(matches!(outcome, OpenOutcome::Refuted(op) if op == squatter.operator));
+    assert!(outcome.sample().is_none());
+    assert!(stream.is_none(), "a refuted row's stream is cancelled");
+
+    let targets = open_and_order(
+        &[squatter.clone(), real.clone()],
+        None,
+        hash,
+        spec(&conns, &ctx, 0),
+        no_warming(),
+        &open_domain(),
+    )
+    .await?;
+    // The round may return at the confirmed holder before the refuted row
+    // answers; whichever rows answered, only the real operator holds.
+    assert!(
+        targets
+            .candidates
+            .iter()
+            .all(|c| c.operator == real.operator),
+        "only the confirmed row is a candidate"
+    );
+    assert!(targets.samples.iter().all(|s| s.3 == real.operator));
+    assert!(targets.refuted.iter().all(|&op| op == squatter.operator));
+    assert_eq!(targets.opened.len(), 1);
+    drop(targets);
+    client.close().await;
+    Ok(())
+}
+
 /// A round keeps each holder's stream open for the fetch to adopt, and a
 /// stream nobody takes is reset when the targets drop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1329,7 +1417,7 @@ async fn a_pinned_open_keeps_its_stream() -> anyhow::Result<()> {
         known_size: None,
         spec: spec(&conns, &ctx, 0),
     };
-    let targets = open_pinned(&chain, None, pinned, hash, open).await;
+    let targets = open_pinned(&chain, None, pinned, Address::ZERO, hash, open).await;
     assert!(targets.pinned);
     assert_eq!(
         targets.size_hint.map(ProvenSize::get),

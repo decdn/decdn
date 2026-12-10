@@ -10,10 +10,11 @@ use alloy::primitives::Address;
 async fn an_open_and_a_later_fault_from_two_entries_land_in_order() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let node_id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let operator = Address::repeat_byte(3);
     crate::PeerStore::open(dir.path()).upsert_identity(
         &crate::discovery::NodeCandidate {
             node_id,
-            operator: Address::repeat_byte(3),
+            operator,
             region_hint: None,
             multiaddrs: alloy::primitives::Bytes::new(),
         },
@@ -29,14 +30,14 @@ async fn an_open_and_a_later_fault_from_two_entries_land_in_order() -> anyhow::R
     let entry_b = crate::PeerStore::open(dir.path());
     writes.queue(move || {
         PeerEvent::Open {
-            node_id,
+            operator,
             rate_per_mb: 4,
         }
         .write(&entry_a);
     });
     writes.queue(move || {
         PeerEvent::Failure {
-            node_id,
+            operator,
             at_secs: 2_000,
         }
         .write(&entry_b);
@@ -48,7 +49,7 @@ async fn an_open_and_a_later_fault_from_two_entries_land_in_order() -> anyhow::R
     )
     .await??;
     let landed = crate::PeerStore::open(dir.path())
-        .get(&node_id)
+        .get(&operator)
         .ok_or_else(|| anyhow::anyhow!("the record is missing"))?;
     assert_eq!(landed.rate_per_mb, Some(4));
     assert_eq!(landed.last_failure_at_secs, Some(2_000));
@@ -136,6 +137,7 @@ fn a_node_with_no_answered_operator_is_no_holder() {
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let mut nodes = std::collections::HashMap::new();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
@@ -164,6 +166,7 @@ fn one_operator_yields_one_holder_the_nearer_by_rank() {
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let mut nodes = std::collections::HashMap::new();
     let holders = holders_from(&targets, &no_stream(), &mut nodes);
@@ -234,6 +237,7 @@ fn a_holder_with_a_stream_starts_first() {
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let rtt_of = |holders: &[crate::Holder], who: &crate::discovery::NodeCandidate| {
         holders
@@ -403,6 +407,7 @@ fn a_rediscovery_refreshes_an_operators_node() {
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let mut nodes = std::collections::HashMap::new();
     holders_from(&targets(node(1)), &no_stream(), &mut nodes);
@@ -889,6 +894,7 @@ async fn each_pass_pays_the_holders_routed_to_its_pool() -> anyhow::Result<()> {
             (on_a.node_id, vec![pool_a.deployment.pool_account()]),
             (on_b.node_id, vec![pool_b.deployment.pool_account()]),
         ]),
+        refuted: Vec::new(),
     };
     assert_eq!(targets.first_pass(&passes), pool_a.deployment);
 
@@ -1690,6 +1696,7 @@ async fn a_built_lane_carries_the_fetch_rate_ceiling() -> anyhow::Result<()> {
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -1754,6 +1761,7 @@ async fn a_built_lane_seeds_from_the_watermark_writes_queued_before_it() -> anyh
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let holders = sources.holders_from(&targets);
     let holder = holders
@@ -1931,6 +1939,7 @@ async fn a_lane_built_on_the_runs_context_presents_the_swapped_capability() -> a
         late: crate::targets::LateSlot::default(),
         opened: crate::targets::OpenedSlot::default(),
         pool_hints: std::collections::HashMap::new(),
+        refuted: Vec::new(),
     };
     let holders = sources.holders_from(&targets);
     let holder = holders

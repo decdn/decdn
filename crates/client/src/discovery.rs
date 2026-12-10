@@ -21,7 +21,7 @@
 //! 012's retry schedule and refreshes the [`crate::PeerStore`] identity
 //! records under the client data dir on success, falling back to the store's
 //! surviving identities when the registry cannot be read. The store — one
-//! JSON file per peer under `<data_dir>/peers` — is the only filesystem state
+//! JSON file per operator under `<data_dir>/peers` — is the only filesystem state
 //! this module owns.
 
 use std::collections::HashSet;
@@ -103,11 +103,14 @@ pub const BOOTSTRAP_UNREACHABLE: &str =
 pub struct NodeCandidate {
     /// iroh endpoint id — dialed via discovery, never needs an explicit addr.
     pub node_id: PublicKey,
-    /// The operator address the node's latest verified answer recovered to
-    /// ([`crate::OpenedStream::operator`]): the provider a lane on the node
-    /// pays. `Address::ZERO` until the node has answered. A registry row does
-    /// not set it: a `NodeId` is its operator address's claim, and several
-    /// addresses may claim one (ADR 003 § `NodeId` Claims).
+    /// The operator the row claims; confirmed by the node's answer. A
+    /// `NodeId` is its operator address's claim, and several addresses may
+    /// claim one (ADR 003 § `NodeId` Claims), so each row is its own
+    /// candidate. A verified answer whose `operator_sig` recovers to this
+    /// address ([`crate::OpenedStream::operator`]) confirms the row and makes
+    /// it the provider a lane pays; one that recovers to another address
+    /// refutes the row. `Address::ZERO` for a pinned node with no row, which
+    /// takes the operator its answer names.
     pub operator: Address,
     /// The node's self-attested region (ADR 030), used for locality-aware
     /// selection. `None` when the node registered without one, or with a code
@@ -157,20 +160,9 @@ pub fn with_dial_addrs(mut target: iroh::EndpointAddr, cand: &NodeCandidate) -> 
     target
 }
 
-/// One active registry row: the node an operator address claims, and that
-/// address. A listing of the registry; the client pays no claimant it reads
-/// here, only the operator a node's answer recovers to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct NodeClaim {
-    /// The claimed node, with no operator set.
-    pub candidate: NodeCandidate,
-    /// The operator address whose row claims the node.
-    pub claimant: Address,
-}
-
-/// Distill a registry `NodeInfo` into a [`NodeClaim`], or `None` if it is
-/// not currently active or its `nodeId` is not a valid ed25519 key.
+/// Distill a registry `NodeInfo` into a [`NodeCandidate`] whose operator is the
+/// row's claimant, or `None` if the row is not currently active or its `nodeId`
+/// is not a valid ed25519 key.
 ///
 /// `is_active` is the on-chain `isActive` predicate that `getRegisteredNodes`
 /// returns per entry (registered, and its deposit covers the current epoch)
@@ -179,52 +171,22 @@ pub struct NodeClaim {
 /// stale-active nodes up front rather than paying a discovery open to a node
 /// that is on its way out. The downstream open-and-rank step is still the final
 /// arbiter of who can actually serve.
-fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<NodeClaim> {
+fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<NodeCandidate> {
     if !is_active {
         return None;
     }
     let node_id = PublicKey::from_bytes(&info.nodeId.0).ok()?;
-    Some(NodeClaim {
-        candidate: NodeCandidate {
-            node_id,
-            operator: Address::ZERO,
-            // Normalize once, here — see `NodeCandidate::region_hint`. An
-            // unparseable hint costs the node its locality bonus, not its
-            // place in the candidate set.
-            region_hint: Region::parse(&info.regionHint),
-            // Carried raw and decoded only at dial time (`dial_addrs`);
-            // malformed bytes cost a direct-dial hint, never the candidate.
-            multiaddrs: info.multiaddrs.clone(),
-        },
-        claimant: info.ethAddress,
+    Some(NodeCandidate {
+        node_id,
+        operator: info.ethAddress,
+        // Normalize once, here — see `NodeCandidate::region_hint`. An
+        // unparseable hint costs the node its locality bonus, not its
+        // place in the candidate set.
+        region_hint: Region::parse(&info.regionHint),
+        // Carried raw and decoded only at dial time (`dial_addrs`);
+        // malformed bytes cost a direct-dial hint, never the candidate.
+        multiaddrs: info.multiaddrs.clone(),
     })
-}
-
-/// One candidate per node from `claims`, in first-claim order. Several
-/// addresses may claim one `NodeId` (ADR 003 § NodeId Claims), and a node is
-/// one dial target whoever claims it. The node keeps the first non-empty
-/// multiaddrs its claims publish, and a region only while its claimants agree
-/// on it.
-#[must_use]
-#[doc(hidden)]
-pub fn candidates_of(claims: Vec<NodeClaim>) -> Vec<NodeCandidate> {
-    let mut index: std::collections::HashMap<PublicKey, usize> =
-        std::collections::HashMap::with_capacity(claims.len());
-    let mut out: Vec<NodeCandidate> = Vec::with_capacity(claims.len());
-    for NodeClaim { candidate, .. } in claims {
-        if let Some(held) = index.get(&candidate.node_id).and_then(|&i| out.get_mut(i)) {
-            if held.region_hint != candidate.region_hint {
-                held.region_hint = None;
-            }
-            if held.multiaddrs.is_empty() {
-                held.multiaddrs = candidate.multiaddrs;
-            }
-        } else {
-            index.insert(candidate.node_id, out.len());
-            out.push(candidate);
-        }
-    }
-    out
 }
 
 /// Drive `fetch_page` across the paginated `getRegisteredNodes` read, retrying on
@@ -250,7 +212,7 @@ pub fn candidates_of(claims: Vec<NodeClaim>) -> Vec<NodeCandidate> {
 ///
 /// Fails when the read's retries are exhausted, or immediately when the failure
 /// is [`is_permanent_contract_error`].
-async fn paginate_with_retry<F, Fut>(fetch_page: F) -> anyhow::Result<Vec<NodeClaim>>
+async fn paginate_with_retry<F, Fut>(fetch_page: F) -> anyhow::Result<Vec<NodeCandidate>>
 where
     F: Fn(u64) -> Fut,
     Fut: Future<
@@ -339,47 +301,28 @@ where
     Ok(out)
 }
 
-/// Read the active node set from `OperatorRegistry.getRegisteredNodes` at
-/// `operator_registry_addr` over `rpc_url`: one candidate per node
-/// ([`candidates_of`]) over [`active_claims`].
+/// Read every active registry row from `OperatorRegistry.getRegisteredNodes`
+/// at `operator_registry_addr` over `rpc_url` (a read-only HTTP provider — no
+/// signer needed for a view call): one candidate per row, its operator the
+/// row's claimant. Paginated; inactive / undecodable entries are skipped.
+/// Several addresses may claim one `NodeId` (ADR 003 § `NodeId` Claims), so a
+/// node appears once per claiming row, each row its own candidate.
 ///
 /// Uncached: this is the un-cached half, and it can sleep for the full retry
 /// schedule. For the fetch/bundle-pull bootstrap path, reach it only through
 /// [`bootstrap_nodes`] (the ADR 012 entry point) — calling this directly would
-/// silently opt out of the peer-cache fallback.
-///
-/// # Errors
-///
-/// The errors of [`active_claims`].
-#[doc(hidden)]
-pub async fn active_nodes(
-    rpc_url: &str,
-    operator_registry_addr: Address,
-) -> anyhow::Result<Vec<NodeCandidate>> {
-    active_claims(rpc_url, operator_registry_addr)
-        .await
-        .map(candidates_of)
-}
-
-/// Read every active registry row from `OperatorRegistry.getRegisteredNodes`
-/// at `operator_registry_addr` over `rpc_url` (a read-only HTTP provider — no
-/// signer needed for a view call). Paginated; inactive / undecodable entries
-/// are skipped. One row per claiming address, so a node several addresses
-/// claim appears once per claim.
-///
-/// The direct read `decdn node lookup` (#1481) uses: that command is an
-/// unpaid, one-shot listing with no client data dir to cache into, so the
-/// peer-cache layer above would have nothing to read from or write to.
+/// silently opt out of the peer-cache fallback. `decdn node lookup` (#1481)
+/// reads it directly: an unpaid, one-shot listing with no client data dir.
 ///
 /// # Errors
 ///
 /// Fails if `rpc_url` is not a valid URL (before any retry is attempted) or a
 /// `getRegisteredNodes` page call fails permanently or past its retries.
 #[doc(hidden)]
-pub async fn active_claims(
+pub async fn active_nodes(
     rpc_url: &str,
     operator_registry_addr: Address,
-) -> anyhow::Result<Vec<NodeClaim>> {
+) -> anyhow::Result<Vec<NodeCandidate>> {
     decdn_common::tls::install_crypto_provider();
     let provider = ProviderBuilder::new().connect_http(rpc_url.parse().with_context(|| {
         // An rpc_url secret commonly lives in the path/query (Infura/Alchemy
@@ -640,7 +583,7 @@ pub const SELECT_K: usize = 5;
 /// operator that registers or leaves decides who takes the slot it frees,
 /// and every client reading the same block sees the same order. A
 /// peer-store fallback or the store's identity-fresh set arrives in
-/// whatever order the filesystem returns the `<node-id>.json` entries in,
+/// whatever order the filesystem returns the `<operator>.json` entries in,
 /// stable across runs for that client. Truncating any of them as-is hands
 /// out the open slots by registration timing or filename. The shuffle is the same requester-side
 /// defense the node's DHT lookup applies (ADR 022 § `FIND_VALUE` Flow,
@@ -709,8 +652,9 @@ pub fn select_candidates_filtered(
 /// admitting at most ONE per [`NodeCandidate::operator`], without disturbing
 /// rank order. Used by the multi-source scheduler's engagement gate to pick the
 /// source set for a parallel fetch — `select_candidates`/`rank` pick a single
-/// best node, this picks a *set*. A candidate whose node has not answered
-/// (`Address::ZERO`) has no provider to pay and is left out.
+/// best node, this picks a *set*. A candidate with no operator (a pinned node
+/// that has not answered, `Address::ZERO`) has no provider to pay and is left
+/// out.
 ///
 /// One greedy pass, walking `ordered` in rank order: admit a candidate the first
 /// time its operator is seen. A candidate is skipped only when it adds no

@@ -89,8 +89,9 @@ pub struct HashCensus {
     /// node's operator, a size with no valid size proof, or a coverage that
     /// disagrees with the signed answer.
     pub unverifiable: usize,
-    /// Verified answers the census cannot use: the node declined the blob, or
-    /// refused the open for a reason that says nothing of the blob.
+    /// Verified answers the census cannot use: the node declined the blob,
+    /// refused the open for a reason that says nothing of the blob, or
+    /// answered for another operator than the registry row that named it.
     pub unusable: usize,
 }
 
@@ -310,10 +311,14 @@ pub async fn census(
         .buffer_unordered(CENSUS_CONCURRENCY)
         .collect()
         .await;
+    let refuted: Vec<Address> = outcomes
+        .iter()
+        .filter_map(|(_, _, o)| o.refuted())
+        .collect();
     let census = tally(nodes.len(), hashes, outcomes, outage_fallback);
     // Awaited, not detached: the command exits next, and the pull that
     // follows it ranks on these samples.
-    if let Err(e) = spawn_harvest(&site.data_dir, Vec::new(), census.samples()).await {
+    if let Err(e) = spawn_harvest(&site.data_dir, Vec::new(), census.samples(), refuted).await {
         tracing::warn!("could not record the quote's answer samples in the peer store: {e}");
     }
     match unanswered(&census) {
@@ -338,6 +343,7 @@ pub(crate) fn unanswered(census: &Census) -> Option<anyhow::Error> {
         clock_skewed: first.clock_skewed,
         declined: 0,
         over_ceiling: 0,
+        refuted: 0,
     }))
 }
 
@@ -394,7 +400,12 @@ pub(crate) fn tally(
             OpenOutcome::RateLimited => entry.rate_limited += 1,
             OpenOutcome::ClockSkewed => entry.clock_skewed += 1,
             OpenOutcome::Unverifiable => entry.unverifiable += 1,
-            OpenOutcome::Unusable | OpenOutcome::Declined | OpenOutcome::OverCeiling => {
+            // A refuted row is a verified answer the census cannot use for
+            // the row that claimed the node.
+            OpenOutcome::Unusable
+            | OpenOutcome::Refuted(_)
+            | OpenOutcome::Declined
+            | OpenOutcome::OverCeiling => {
                 entry.unusable += 1;
             }
         }
@@ -550,19 +561,29 @@ pub struct RateHint {
     pub rate_per_mb: u64,
 }
 
-/// A node's `(rtt_ms, rate_per_mb, operator)` as the peer store last
+/// `candidate`'s `(rtt_ms, rate_per_mb, operator)` as the peer store last
 /// recorded them, with an unknown latency as infinite, or `None` when the
-/// store knows no rate or operator for it or its last failure still
-/// suppresses it.
+/// store knows no rate for it or its last failure still suppresses it. A
+/// candidate that names an operator reads that operator's record, for the
+/// node it claims; one that names none (a pinned node) reads the latest
+/// sampled record of its node.
 pub(crate) fn store_rate(
     store: &crate::PeerStore,
-    node_id: &PublicKey,
+    candidate: &NodeCandidate,
     now_secs: u64,
 ) -> Option<(f64, u64, Address)> {
-    let record = store.get(node_id)?;
-    if record.operator.is_zero()
-        || record.failure_suppressed(now_secs, &crate::StoreConfig::default())
-    {
+    let record = if candidate.operator.is_zero() {
+        store
+            .load_all()
+            .into_iter()
+            .filter(|r| r.node_id == candidate.node_id && r.rate_per_mb.is_some())
+            .max_by_key(|r| r.last_sampled_at_secs)?
+    } else {
+        store
+            .get(&candidate.operator)
+            .filter(|r| r.node_id == candidate.node_id)?
+    };
+    if record.failure_suppressed(now_secs, &crate::StoreConfig::default()) {
         return None;
     }
     Some((

@@ -1,6 +1,13 @@
 //! Persisted per-peer knowledge base: registry-fed identity, latency and price
-//! from discovery answers, and price from stream opens, keyed by iroh
-//! [`iroh::PublicKey`], one JSON file per peer.
+//! from discovery answers, and price from stream opens, keyed by operator
+//! address, one JSON file per operator.
+//!
+//! The operator address is the key because a `NodeId` is only its operator's
+//! claim: several registry rows may claim one node (ADR 003 § `NodeId`
+//! Claims). Keyed by operator, a row that claims another operator's node
+//! writes its own record and never overwrites the real operator's region,
+//! addresses or stats. Latency and price land only under the operator a
+//! verified answer recovered to.
 
 use crate::discovery::NodeCandidate;
 use alloy::primitives::{Address, Bytes};
@@ -57,16 +64,19 @@ impl Default for StoreConfig {
     }
 }
 
-/// Everything the client knows about one peer: identity (registry-fed),
-/// the operator its answers recover to, and stats (fed by discovery answers
-/// and stream opens), aging on separate clocks.
+/// Everything the client knows about one operator's node: identity
+/// (registry-fed), and stats (fed by discovery answers and stream opens),
+/// aging on separate clocks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRecord {
-    /// iroh endpoint id — the record's key and filename.
+    /// The iroh endpoint id the operator's row claims, or the node whose
+    /// verified answer recovered to the operator. The stats describe this
+    /// node: a new node id for the operator starts them over.
     pub node_id: PublicKey,
-    /// The operator address the node's latest verified answer recovered to:
-    /// the provider its payment lane pays. `Address::ZERO` until the node has
-    /// answered; a registry read never sets it.
+    /// The operator address — the record's key and filename: a registry
+    /// row's claimant, or the operator a verified answer recovered to. A
+    /// lane on the record's node pays it, and refuses a stream another
+    /// operator signed.
     pub operator: Address,
     /// The node's self-attested region (ADR 030), or `None` when unset/invalid.
     pub region_hint: Option<Region>,
@@ -186,6 +196,39 @@ impl PeerRecord {
         });
         self.sample_count = self.sample_count.saturating_add(1);
     }
+
+    /// Point the record at `node_id`. The latency, price and failure stats
+    /// describe the record's node, so a new node starts them over; the payer
+    /// track record follows the operator and stays.
+    fn rebind(&mut self, node_id: PublicKey) {
+        if self.node_id == node_id {
+            return;
+        }
+        self.node_id = node_id;
+        self.latency_ms = None;
+        self.last_sampled_at_secs = None;
+        self.rate_per_mb = None;
+        self.sample_count = 0;
+        self.last_failure_at_secs = None;
+    }
+
+    /// A record of `operator`'s node `node_id` with no identity and no stats.
+    const fn empty(operator: Address, node_id: PublicKey) -> Self {
+        Self {
+            node_id,
+            operator,
+            region_hint: None,
+            multiaddrs: Bytes::new(),
+            identity_seen_at_secs: 0,
+            latency_ms: None,
+            last_sampled_at_secs: None,
+            rate_per_mb: None,
+            sample_count: 0,
+            last_failure_at_secs: None,
+            verified_bytes: 0,
+            lost_bytes: 0,
+        }
+    }
 }
 
 use std::path::{Path, PathBuf};
@@ -207,7 +250,8 @@ fn mutation_guard() -> MutexGuard<'static, ()> {
     MUTATION_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Directory-backed peer knowledge base: one JSON file per peer under `<data_dir>/peers`.
+/// Directory-backed peer knowledge base: one JSON file per operator under
+/// `<data_dir>/peers`.
 #[derive(Debug, Clone)]
 pub struct PeerStore {
     dir: PathBuf,
@@ -222,8 +266,8 @@ impl PeerStore {
         }
     }
 
-    fn path_for(&self, node_id: &PublicKey) -> PathBuf {
-        self.dir.join(format!("{node_id}.json"))
+    fn path_for(&self, operator: &Address) -> PathBuf {
+        self.dir.join(format!("{operator}.json"))
     }
 
     /// Read every valid record, skipping files that do not parse.
@@ -268,10 +312,10 @@ impl PeerStore {
         out
     }
 
-    /// Read one record by id.
+    /// Read one record by operator address.
     #[must_use]
-    pub fn get(&self, node_id: &PublicKey) -> Option<PeerRecord> {
-        let path = self.path_for(node_id);
+    pub fn get(&self, operator: &Address) -> Option<PeerRecord> {
+        let path = self.path_for(operator);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -306,30 +350,24 @@ impl PeerStore {
         // bytes are the ones this write produced.
         tmp.as_file().write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(self.path_for(&rec.node_id))
+        tmp.persist(self.path_for(&rec.operator))
             .map_err(|e| anyhow::anyhow!("persist peer record: {e}"))?;
         Ok(())
     }
 
-    /// Refresh identity, preserving existing stats and the operator the node's
-    /// answers recovered to: a registry row names a claimant, never the
-    /// operator a lane pays.
+    /// Refresh the identity of the registry row `cand`, under the row's
+    /// operator. The record keeps its stats while the row names the same node.
+    /// A candidate with no operator (a pinned node with no row) has no record
+    /// to refresh, and writes nothing.
     pub fn upsert_identity(&self, cand: &NodeCandidate, now_secs: u64) -> anyhow::Result<()> {
+        if cand.operator.is_zero() {
+            return Ok(());
+        }
         let _guard = mutation_guard();
-        let mut rec = self.get(&cand.node_id).unwrap_or(PeerRecord {
-            node_id: cand.node_id,
-            operator: Address::ZERO,
-            region_hint: cand.region_hint,
-            multiaddrs: cand.multiaddrs.clone(),
-            identity_seen_at_secs: now_secs,
-            latency_ms: None,
-            last_sampled_at_secs: None,
-            rate_per_mb: None,
-            sample_count: 0,
-            last_failure_at_secs: None,
-            verified_bytes: 0,
-            lost_bytes: 0,
-        });
+        let mut rec = self
+            .get(&cand.operator)
+            .unwrap_or_else(|| PeerRecord::empty(cand.operator, cand.node_id));
+        rec.rebind(cand.node_id);
         rec.region_hint = cand.region_hint;
         // Addresses ride the identity clock: refreshed on every registry read so
         // the cache tracks the latest published `multiaddrs`.
@@ -338,35 +376,28 @@ impl PeerStore {
         self.write(&rec)
     }
 
-    /// Fold a path RTT sample, set price, stamp freshness, clear any failure,
-    /// and record `operator`, the address the sampled answer's `operator_sig`
-    /// recovered to.
+    /// Fold a path RTT sample of node `node_id` into the record of
+    /// `operator`, the address the sampled answer's `operator_sig` recovered
+    /// to: set price, stamp freshness, and clear any failure. A sample of
+    /// another node than the record's starts the record's stats over.
     pub fn record_sample(
         &self,
+        operator: Address,
         node_id: &PublicKey,
         latency_ms: f64,
         rate_per_mb: u64,
-        operator: Address,
         now_secs: u64,
         cfg: &StoreConfig,
     ) -> anyhow::Result<()> {
+        if operator.is_zero() {
+            return Ok(());
+        }
         let _guard = mutation_guard();
-        let mut rec = self.get(node_id).unwrap_or(PeerRecord {
-            node_id: *node_id,
-            operator: Address::ZERO,
-            region_hint: None,
-            multiaddrs: Bytes::new(),
-            identity_seen_at_secs: 0,
-            latency_ms: None,
-            last_sampled_at_secs: None,
-            rate_per_mb: None,
-            sample_count: 0,
-            last_failure_at_secs: None,
-            verified_bytes: 0,
-            lost_bytes: 0,
-        });
+        let mut rec = self
+            .get(&operator)
+            .unwrap_or_else(|| PeerRecord::empty(operator, *node_id));
+        rec.rebind(*node_id);
         rec.fold_latency(latency_ms, cfg.ewma_alpha);
-        rec.operator = operator;
         rec.rate_per_mb = Some(rate_per_mb);
         rec.last_sampled_at_secs = Some(now_secs);
         rec.last_failure_at_secs = None;
@@ -379,9 +410,9 @@ impl PeerStore {
     /// latency includes the node's own upstream work, not just its distance. A
     /// peer with no record is left alone: a stats-only placeholder is never
     /// selectable.
-    pub fn record_open(&self, node_id: &PublicKey, rate_per_mb: u64) -> anyhow::Result<()> {
+    pub fn record_open(&self, operator: &Address, rate_per_mb: u64) -> anyhow::Result<()> {
         let _guard = mutation_guard();
-        let Some(mut rec) = self.get(node_id) else {
+        let Some(mut rec) = self.get(operator) else {
             return Ok(());
         };
         rec.rate_per_mb = Some(rate_per_mb);
@@ -389,32 +420,25 @@ impl PeerStore {
         self.write(&rec)
     }
 
-    /// Stamp a failure so the peer is suppressed from selection.
-    pub fn record_failure(&self, node_id: &PublicKey, now_secs: u64) -> anyhow::Result<()> {
+    /// Stamp a failure on `operator`'s record so it is suppressed from
+    /// selection: its node faulted, or answered for another operator than the
+    /// row claims.
+    pub fn record_failure(&self, operator: &Address, now_secs: u64) -> anyhow::Result<()> {
         let _guard = mutation_guard();
-        let Some(mut rec) = self.get(node_id) else {
+        let Some(mut rec) = self.get(operator) else {
             return Ok(());
         };
         rec.last_failure_at_secs = Some(now_secs);
         self.write(&rec)
     }
 
-    /// Seed `windows` with every operator's persisted track record. Records that
-    /// share one operator address add up: the track record follows the operator
-    /// address, not the endpoint id.
+    /// Seed `windows` with every operator's persisted track record.
     pub fn seed_windows(&self, windows: &crate::payer_window::PayerWindows) {
-        let mut by_operator: std::collections::HashMap<Address, (u64, u64)> =
-            std::collections::HashMap::new();
         for rec in self.load_all() {
             if rec.operator.is_zero() || !rec.holds_pay_ahead_history() {
                 continue;
             }
-            let entry = by_operator.entry(rec.operator).or_default();
-            entry.0 = entry.0.saturating_add(rec.verified_bytes);
-            entry.1 = entry.1.saturating_add(rec.lost_bytes);
-        }
-        for (address, (verified, lost)) in by_operator {
-            windows.seed(address, verified, lost);
+            windows.seed(rec.operator, rec.verified_bytes, rec.lost_bytes);
         }
     }
 
@@ -430,65 +454,30 @@ impl PeerStore {
     /// `windows`.
     pub fn save_windows(&self, windows: &crate::payer_window::PayerWindows) -> anyhow::Result<()> {
         let _guard = mutation_guard();
-        let records = self.load_all();
         let mut unsaved = windows.take_unsaved().into_iter();
         while let Some((address, verified, lost)) = unsaved.next() {
             if address.is_zero() {
                 continue;
             }
-            if let Err(e) = self.add_track_record(&records, address, verified, lost) {
+            let Some(mut rec) = self.get(&address) else {
+                windows.return_unsaved(address, verified, lost);
+                continue;
+            };
+            rec.verified_bytes = rec.verified_bytes.saturating_add(verified);
+            rec.lost_bytes = rec.lost_bytes.saturating_add(lost);
+            if let Err(e) = self.write(&rec) {
                 windows.return_unsaved(address, verified, lost);
                 for (address, verified, lost) in unsaved {
                     windows.return_unsaved(address, verified, lost);
                 }
                 return Err(e);
             }
-            if !records.iter().any(|r| r.operator == address) {
-                windows.return_unsaved(address, verified, lost);
-            }
         }
         Ok(())
     }
 
-    /// Add `verified` and `lost` to the stored track record of the operator at
-    /// `address`. The operator's first record by node id holds the whole count;
-    /// any further record of the same operator is folded into it and zeroed.
-    fn add_track_record(
-        &self,
-        records: &[PeerRecord],
-        address: Address,
-        verified: u64,
-        lost: u64,
-    ) -> anyhow::Result<()> {
-        let mut matching: Vec<&PeerRecord> =
-            records.iter().filter(|r| r.operator == address).collect();
-        matching.sort_by_key(|r| r.node_id.to_string());
-        let Some(first) = matching.first() else {
-            return Ok(());
-        };
-        let (stored_verified, stored_lost) = matching.iter().fold((0u64, 0u64), |(v, l), r| {
-            (
-                v.saturating_add(r.verified_bytes),
-                l.saturating_add(r.lost_bytes),
-            )
-        });
-        let mut rec = (*first).clone();
-        rec.verified_bytes = stored_verified.saturating_add(verified);
-        rec.lost_bytes = stored_lost.saturating_add(lost);
-        self.write(&rec)?;
-        for other in matching.iter().skip(1) {
-            if other.holds_pay_ahead_history() {
-                let mut other = (*other).clone();
-                other.verified_bytes = 0;
-                other.lost_bytes = 0;
-                self.write(&other)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn delete(&self, node_id: &PublicKey) -> anyhow::Result<()> {
-        match std::fs::remove_file(self.path_for(node_id)) {
+    fn delete(&self, operator: &Address) -> anyhow::Result<()> {
+        match std::fs::remove_file(self.path_for(operator)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -501,9 +490,9 @@ impl PeerStore {
         let mut records = self.load_all();
         records.retain(|r| {
             if r.identity_prunable(now_secs, cfg) {
-                if let Err(e) = self.delete(&r.node_id) {
+                if let Err(e) = self.delete(&r.operator) {
                     tracing::warn!(
-                        peer = %r.node_id,
+                        operator = %r.operator,
                         error = %e,
                         "peer store: failed to prune a stale record"
                     );
@@ -525,7 +514,7 @@ impl PeerStore {
         });
         let evict = records.len().saturating_sub(cfg.lru_cap);
         for r in records.into_iter().take(evict) {
-            self.delete(&r.node_id)?;
+            self.delete(&r.operator)?;
         }
         Ok(())
     }

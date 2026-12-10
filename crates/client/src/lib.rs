@@ -239,7 +239,7 @@ pub mod pacer;
 mod path_rtt;
 pub mod payer_window;
 /// Persisted per-peer knowledge base: registry-fed identity plus interaction-fed
-/// latency and price, keyed by iroh [`iroh::PublicKey`], one JSON file per peer.
+/// latency and price, keyed by operator address, one JSON file per operator.
 #[doc(hidden)]
 pub mod peer_store;
 // Docs live in `pool_route.rs` as `//!`, for the same reason as `sink` below.

@@ -1049,15 +1049,12 @@ fn write_dry_run_human_renders_multi_origin_kinds_in_declared_order() -> anyhow:
 
 /// `filter_candidates` (#1481): network-free filtering behind `decdn node
 /// lookup`, unit-tested without a chain or network per the task brief.
-fn lookup_candidate(seed: u8, region: &str) -> decdn_client::discovery::NodeClaim {
-    decdn_client::discovery::NodeClaim {
-        candidate: decdn_client::discovery::NodeCandidate {
-            node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-            operator: alloy::primitives::Address::ZERO,
-            region_hint: decdn_protocol::Region::parse(region),
-            multiaddrs: alloy::primitives::Bytes::new(),
-        },
-        claimant: alloy::primitives::Address::repeat_byte(seed),
+fn lookup_candidate(seed: u8, region: &str) -> decdn_client::discovery::NodeCandidate {
+    decdn_client::discovery::NodeCandidate {
+        node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
+        operator: alloy::primitives::Address::repeat_byte(seed),
+        region_hint: decdn_protocol::Region::parse(region),
+        multiaddrs: alloy::primitives::Bytes::new(),
     }
 }
 
@@ -1072,7 +1069,7 @@ fn filter_candidates_no_filter_returns_all() {
 fn filter_candidates_exact_node_id_match() {
     let a = lookup_candidate(1, "US");
     let b = lookup_candidate(2, "EU");
-    let out = filter_candidates(vec![a.clone(), b], Some(a.candidate.node_id), None);
+    let out = filter_candidates(vec![a.clone(), b], Some(a.node_id), None);
     assert_eq!(out, vec![a]);
 }
 
@@ -1108,7 +1105,7 @@ fn filter_candidates_node_id_and_region_combine() {
     let b = lookup_candidate(2, "US");
     let out = filter_candidates(
         vec![a.clone(), b],
-        Some(a.candidate.node_id),
+        Some(a.node_id),
         decdn_protocol::Region::parse("US"),
     );
     assert_eq!(out, vec![a]);

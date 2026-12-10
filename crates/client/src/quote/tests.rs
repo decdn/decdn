@@ -398,7 +398,8 @@ fn unanswered_names_the_clock_when_the_nodes_refuse_the_timestamp() {
 }
 
 /// The store's rate stands for a node unless its last failure still
-/// suppresses it; an unknown latency sorts as infinite.
+/// suppresses it; an unknown latency sorts as infinite. A row reads its own
+/// operator's record, and a pinned node with no operator reads its node's.
 #[test]
 fn store_rate_skips_a_suppressed_node() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -406,14 +407,33 @@ fn store_rate_skips_a_suppressed_node() -> anyhow::Result<()> {
     let cfg = crate::StoreConfig::default();
     let now = 1_000_000;
     let operator = Address::repeat_byte(1);
-    store.record_sample(&node_key(1), 12.0, 7, operator, now, &cfg)?;
+    let row = |seed: u8, operator: Address| NodeCandidate {
+        node_id: node_key(seed),
+        operator,
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    store.record_sample(operator, &node_key(1), 12.0, 7, now, &cfg)?;
     assert_eq!(
-        store_rate(&store, &node_key(1), now),
+        store_rate(&store, &row(1, operator), now),
         Some((12.0, 7, operator))
     );
-    store.record_failure(&node_key(1), now)?;
-    assert_eq!(store_rate(&store, &node_key(1), now), None);
-    assert_eq!(store_rate(&store, &node_key(2), now), None);
+    assert_eq!(
+        store_rate(&store, &row(1, Address::ZERO), now),
+        Some((12.0, 7, operator)),
+        "a pinned node reads its node's record"
+    );
+    assert_eq!(
+        store_rate(&store, &row(1, Address::repeat_byte(9)), now),
+        None,
+        "another operator's claim on the node has no rate"
+    );
+    store.record_failure(&operator, now)?;
+    assert_eq!(store_rate(&store, &row(1, operator), now), None);
+    assert_eq!(
+        store_rate(&store, &row(2, Address::repeat_byte(2)), now),
+        None
+    );
     Ok(())
 }
 

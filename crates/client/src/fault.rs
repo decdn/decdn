@@ -479,6 +479,10 @@ pub fn verdict(err: &anyhow::Error) -> Verdict {
         Cause::RateCeiling
     } else if err.downcast_ref::<OfferRefused>().is_some() {
         Cause::OfferRefused
+    } else if err.downcast_ref::<crate::OperatorMismatch>().is_some() {
+        // The node answered, under another operator than the lane pays: this
+        // side refuses the stream, an unscored refusal, and the set rediscovers.
+        Cause::OfferRefused
     } else if err.downcast_ref::<crate::ResumeOffsetPastEnd>().is_some() {
         Cause::OurFault
     } else if err.downcast_ref::<crate::LegNoProgress>().is_some() {

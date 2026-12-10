@@ -23,9 +23,7 @@ fn candidate_carries_registry_multiaddrs_for_dialing() {
         ])
         .unwrap(),
     );
-    let cand = candidate_from(&info, true)
-        .expect("active candidate")
-        .candidate;
+    let cand = candidate_from(&info, true).expect("active candidate");
     assert_eq!(
         cand.dial_addrs(),
         vec!["203.0.113.10:4433".parse().unwrap()]
@@ -42,9 +40,7 @@ fn with_dial_addrs_attaches_registry_address_to_target() {
         ])
         .unwrap(),
     );
-    let cand = candidate_from(&info, true)
-        .expect("active candidate")
-        .candidate;
+    let cand = candidate_from(&info, true).expect("active candidate");
     let target = with_dial_addrs(iroh::EndpointAddr::new(cand.node_id), &cand);
     let want: std::net::SocketAddr = "198.51.100.7:5000".parse().unwrap();
     assert!(
@@ -81,45 +77,48 @@ fn excludes_stale_active_node_when_isactive_false() {
     );
 }
 
-/// A registry row names its claimant and the node's region, and leaves the
-/// operator a lane pays to the node's answer.
+/// A registry row's candidate names the row's claimant as its operator and
+/// carries the row's region.
 #[test]
-fn carries_claimant_and_region_but_no_operator() {
+fn carries_claimant_as_operator_and_region() {
     let key = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
     let c = candidate_from(&node_info(*key.as_bytes(), true), true).unwrap();
-    assert_eq!(c.claimant, Address::repeat_byte(0xab));
-    assert_eq!(c.candidate.operator, Address::ZERO);
-    assert_eq!(c.candidate.region_hint, Region::parse("US"));
+    assert_eq!(c.operator, Address::repeat_byte(0xab));
+    assert_eq!(c.region_hint, Region::parse("US"));
 }
 
-/// Several addresses claiming one `NodeId` make one candidate: the node is
-/// one dial target whoever claims it, and a region its claimants disagree on
-/// is dropped.
-#[test]
-fn claims_of_one_node_make_one_candidate() {
+/// Several addresses claiming one `NodeId` make one candidate per row: each
+/// row keeps its own operator and region, and nothing merges them.
+#[tokio::test]
+async fn claims_of_one_node_stay_separate_candidates() {
     let key = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
     let other = iroh::SecretKey::from_bytes(&[10u8; 32]).public();
     let mut second = node_info(*key.as_bytes(), true);
     second.ethAddress = Address::repeat_byte(0xcd);
     second.regionHint = "DE".to_string();
-    let claims = [
+    let page = vec![
         node_info(*key.as_bytes(), true),
         node_info(*other.as_bytes(), true),
         second,
-    ]
-    .iter()
-    .filter_map(|info| candidate_from(info, true))
-    .collect::<Vec<_>>();
-    assert_eq!(claims.len(), 3);
-    let out = candidates_of(claims);
-    let ids: Vec<_> = out.iter().map(|c| c.node_id).collect();
-    assert_eq!(ids, vec![key, other]);
+    ];
+    let out = paginate_with_retry(|_| {
+        let page = page.clone();
+        async move { Ok::<_, alloy::contract::Error>((page, vec![true; 3])) }
+    })
+    .await
+    .unwrap();
+    let rows: Vec<_> = out
+        .iter()
+        .map(|c| (c.node_id, c.operator, c.region_hint))
+        .collect();
     assert_eq!(
-        out[0].region_hint, None,
-        "the claimants disagree on the region"
+        rows,
+        vec![
+            (key, Address::repeat_byte(0xab), Region::parse("US")),
+            (other, Address::repeat_byte(0xab), Region::parse("US")),
+            (key, Address::repeat_byte(0xcd), Region::parse("DE")),
+        ]
     );
-    assert_eq!(out[1].region_hint, Region::parse("US"));
-    assert!(out.iter().all(|c| c.operator.is_zero()));
 }
 
 /// An unrecognized on-chain hint must cost the node its locality bonus, not
@@ -131,8 +130,8 @@ fn an_unparseable_region_keeps_the_candidate_with_no_region() {
     let mut info = node_info(*key.as_bytes(), true);
     info.regionHint = "not-a-region".to_string();
     let c = candidate_from(&info, true).unwrap();
-    assert_eq!(c.candidate.region_hint, None, "unparseable, not rejected");
-    assert_eq!(c.claimant, Address::repeat_byte(0xab));
+    assert_eq!(c.region_hint, None, "unparseable, not rejected");
+    assert_eq!(c.operator, Address::repeat_byte(0xab));
 }
 
 /// `region` is parsed, not stored raw, so a fixture written with stray case
@@ -799,13 +798,9 @@ fn seed_store(data_dir: &Path, peers: &[NodeCandidate], now: u64) {
     }
 }
 
-/// Node `seed` as a registry row lists it: no operator, which only the
-/// node's answer names.
+/// Node `seed` as its operator's registry row lists it.
 fn row(seed: u8, region: &str) -> NodeCandidate {
-    NodeCandidate {
-        operator: Address::ZERO,
-        ..candidate(seed, region)
-    }
+    candidate(seed, region)
 }
 
 /// The identities the store at `data_dir` currently holds, projected back
