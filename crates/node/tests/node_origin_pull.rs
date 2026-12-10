@@ -17,6 +17,7 @@
 //! [`ClientHandler`] answers the discovery open and the paid pull alike, or a
 //! hand-rolled fixture stands in for it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12269,8 +12270,8 @@ impl PoolOpener for FundingOpener {
     }
 }
 
-/// Serve `payload` against the lane's credit, honouring the request's
-/// `byte_offset`, and REFUSE any proof the shared deposit cannot cover. Like an
+/// Serve the blob the request names, from `blobs`, against the lane's credit,
+/// honouring the request's `byte_offset`, and REFUSE any proof the shared deposit cannot cover. Like an
 /// honest node (ADR 003 § Credit Window), it sends a frame only when the lane's
 /// paid credit covers it, and reads proofs while the credit falls short.
 ///
@@ -12325,10 +12326,10 @@ async fn serve_with_deposit_ceiling(
         tokio::time::sleep(resume_delay).await;
     }
 
-    let wire = if req.byte_offset == 0 {
-        blob.whole_wire.clone()
+    let wire: Cow<'_, [u8]> = if req.byte_offset == 0 {
+        Cow::Borrowed(&blob.whole_wire)
     } else {
-        honest_bao_wire_from(payload, req.byte_offset)?
+        Cow::Owned(honest_bao_wire_from(payload, req.byte_offset)?)
     };
     // Proofs arrive on their own reader task, so a wait for one can also wake on a
     // sibling stream's credit without losing a half-read frame.
@@ -12493,9 +12494,12 @@ fn payable_interval(sent: u64, settled: u64, done: bool) -> Option<u64> {
 /// wire computed before any pull starts.
 ///
 /// BLAKE3, the bao outboard and the wire of a multi-MiB blob take hundreds of
-/// milliseconds in a debug build. Work done per stream delays the response past
-/// the discovery open's [`decdn_node::selection::OPEN_TIMEOUT`] on a loaded
-/// runner, and the pull then misses the upstream as unreachable (#3178).
+/// milliseconds in a debug build, and a loaded runner stretches that further.
+/// Hashing per stream runs before the response and delays it directly; building
+/// the wire per stream blocks a runtime worker that a sibling stream's open also
+/// needs. Either one pushes a response past the discovery open's
+/// [`decdn_node::selection::OPEN_TIMEOUT`], and the pull then misses the upstream
+/// as unreachable (#3178).
 struct ServedBlob {
     /// The blob's BLAKE3 hash, as a request names it.
     hash: [u8; 32],
