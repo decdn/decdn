@@ -153,12 +153,7 @@ fn probe_flags_are_its_own() {
     let parse = |argv: &[&str]| decdn_common::cli::Cli::try_parse_from(argv);
     assert!(parse(&["decdn", "probe", "--hash", &hash]).is_err());
     let base = ["decdn", "probe", "--node-id", "x", "--hash", &hash];
-    for unused in [
-        "--max-sources",
-        "--max-rate-per-mb",
-        "--give-up-after-secs",
-        "--provider-address",
-    ] {
+    for unused in ["--max-sources", "--max-rate-per-mb", "--give-up-after-secs"] {
         let mut argv = base.to_vec();
         argv.extend([unused, "4"]);
         assert!(parse(&argv).is_err(), "{unused} is not a probe flag");

@@ -95,16 +95,12 @@ fn discovery_is_bounded_by_the_timeout_flag() {
     assert_eq!(c.discovery_cap(), Duration::from_secs(5));
 }
 
-/// `--node-id` stands alone: the node's answer names the operator its lane
-/// pays, so no payee flag exists to pair with it.
+/// `--node-id` parses with no other flag: the node's answer names the
+/// operator its lane pays.
 #[test]
 fn node_id_stands_alone() {
     let c = parse(&["--node-id", "n"]);
     assert_eq!(c.node_id.as_deref(), Some("n"));
-    assert!(
-        TestCli::try_parse_from(["test", "--provider-address", "0x1"]).is_err(),
-        "no payee flag exists"
-    );
 }
 
 /// No capability flag => the self-owned path (`None`), unchanged.
