@@ -111,7 +111,7 @@ See [NAT and Multiaddr Handling](#nat-and-multiaddr-handling) below.
 
 `decdn node register` prints the parameters and submits the transaction. The Ethereum key signs only the transaction. The iroh key signs nothing. That transaction carries `termsHash`, so registration records the operator's acceptance of the current operator terms — see [§ Operator Safety Obligations](#operator-safety-obligations). `registerNode` requires `termsHash == currentTermsHash` and emits `TermsAccepted(nodeId, termsHash, timestamp)` ([ADR 003 § NodeId Binding](003-payments.md#nodeid-to-ethereum-binding)). Rebinding a NodeId later (`bindNodeId`, key rotation) carries no `termsHash`.
 
-**Gas:** about 320k–360k governance-chain gas ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
+**Gas:** about 310k–390k governance-chain gas ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
 
 **Emitted events:** `NodeRegistered`, `NodeIdBound(ethAddress, nodeId, boundEpoch)`, and `Joined` when the deposit covers an epoch. Off-chain indexers and other nodes' registry caches pick them up from the governance chain.
 
@@ -247,7 +247,7 @@ iroh handles NAT traversal transparently via QUIC hole-punching and relay fallba
 
 - The operator runs `decdn node update-multiaddrs` when the host's public address changes, or when the bring-up line names a missing address. The node does not submit the update itself. The pkarr record carries the new address in the meantime.
 - When a forwarded or load-balancer address changes, the operator updates `network.external_addrs` and restarts the node. The pkarr record then carries the new address. The operator also runs `decdn node update-multiaddrs` for the registry record.
-- No contract limits the update rate. An update costs about 60k gas and changes only what clients dial first, so a compromised key gains no spend from a flip ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
+- No contract limits the update rate. An update costs about 30k–36k gas and changes only what clients dial first, so a compromised key gains no spend from a flip ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
 
 **Multiaddr encoding:** `multiaddrs` is a packed `bytes` field: a sequence of `(uint16 length, bytes data)` entries. Each entry is a QUIC multiaddr string (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1`). A dual-stack node registers one entry per family on the same port (e.g., `/ip4/203.0.113.10/udp/4433/quic-v1` and `/ip6/2001:db8::10/udp/4433/quic-v1`). Maximum total size: 1,024 bytes (a contract constant).
 

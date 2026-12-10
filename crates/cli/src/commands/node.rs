@@ -1516,7 +1516,7 @@ fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeClaim]) -> io::Result<
     if rows.is_empty() {
         return writeln!(w, "(no matching active nodes)");
     }
-    writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
+    writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "CLAIMANT", "REGION")?;
     for r in rows {
         let node_preview = short_node_id(&node_id_hex(&r.candidate.node_id));
         let region = r
@@ -1530,13 +1530,13 @@ fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeClaim]) -> io::Result<
 
 /// `--json` array element for `decdn node lookup`: mirrors the
 /// `lane list --json` convention (stable string encoding, one Serialize
-/// view per row). `node_id`/`eth_address` are `0x…` hex strings, and
-/// `eth_address` is the registry address that claims the node;
+/// view per row). `node_id`/`claimant` are `0x…` hex strings, and
+/// `claimant` is the registry address that claims the node;
 /// `region_hint` is `null` for a node with no (or unparseable) region hint.
 #[derive(Serialize)]
 struct LookupJson {
     node_id: String,
-    eth_address: String,
+    claimant: String,
     region_hint: Option<String>,
 }
 
@@ -1544,7 +1544,7 @@ impl From<&NodeClaim> for LookupJson {
     fn from(r: &NodeClaim) -> Self {
         Self {
             node_id: node_id_hex(&r.candidate.node_id),
-            eth_address: r.claimant.to_string(),
+            claimant: r.claimant.to_string(),
             region_hint: r.candidate.region_hint.map(|region| region.to_string()),
         }
     }

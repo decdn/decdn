@@ -17,7 +17,7 @@
 //! **Why three holders.** `crate::PeerStore`'s `MIN_FRESH_CANDIDATES` (the
 //! floor `store_fast_path` enforces before it will skip discovery) is `3`, and
 //! `discovery::admit_sources` dedupes the ranked set to one node per
-//! `eth_address` — so the fast path needs at least three *distinct-operator*
+//! operator, so the fast path needs at least three *distinct-operator*
 //! candidates the store holds a fresh latency sample for. A single-node
 //! fixture (as `cli_fetch_resume`/`cli_fetch_multi_source` use) structurally
 //! cannot reach `MIN_FRESH_CANDIDATES`; three independently-funded holders of
@@ -210,7 +210,7 @@ async fn run() -> anyhow::Result<()> {
         holder_a.operator_addr() != holder_b.operator_addr()
             && holder_a.operator_addr() != holder_c.operator_addr()
             && holder_b.operator_addr() != holder_c.operator_addr(),
-        "the three holders must be distinct operators — admit_sources dedupes per eth_address, \
+        "the three holders must be distinct operators — admit_sources dedupes per operator, \
          so `store_fast_path` could never see three fresh CANDIDATES from fewer than three \
          distinct operators"
     );

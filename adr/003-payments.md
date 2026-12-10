@@ -1074,7 +1074,7 @@ event RegionUpdated(bytes32 indexed nodeId, string oldRegion, string newRegion);
 
 #### Multiaddr Update Policy
 
-`updateMultiaddrs` has no rate limit. It costs about 60k gas per call (see [Gas Costs](#gas-costs)), so the caller pays for every update.
+`updateMultiaddrs` has no rate limit. It costs about 30k–36k gas per call (see [Gas Costs](#gas-costs)), so the caller pays for every update.
 
 #### Gas Costs
 
@@ -1082,11 +1082,11 @@ These are governance-chain (L1) gas units. Operators also need gas on each payme
 
 | Operation | Estimated Gas |
 | --- | --- |
-| `registerNode()` | ~320k–360k gas |
-| `updateMultiaddrs()` | ~60k gas |
-| `deregisterNode()` | ~80k gas |
+| `registerNode()` | ~310k–390k gas |
+| `updateMultiaddrs()` | ~30k–36k gas |
+| `deregisterNode()` | up to ~170k gas |
 
-The `registerNode` range is the Foundry gas report of the `OperatorRegistry` test suite. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total). Larger payloads increase storage gas proportionally.
+The figures come from the Foundry gas report of the `OperatorRegistry` test suite. Estimates assume typical multiaddr sizes (2–4 addresses, ~200 bytes total). Larger payloads increase storage gas proportionally.
 
 #### Client Query Patterns
 
