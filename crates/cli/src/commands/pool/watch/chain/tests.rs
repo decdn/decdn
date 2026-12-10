@@ -60,6 +60,131 @@ async fn an_rpc_on_another_chain_fails_the_connect() {
     assert!(err.contains("serves chain 1"), "{err}");
 }
 
+/// A `ChainPool` on chain 1 over `url`, sending as `signer` and bounding each
+/// request at `request_timeout`, with every contract at the zero address.
+fn pool_over(url: &str, signer: PrivateKeySigner, request_timeout: Duration) -> ChainPool {
+    let owner = signer.address();
+    let provider = treasury_provider(url.parse().unwrap(), 1, signer, request_timeout).unwrap();
+    ChainPool {
+        contract: PaymentPool::new(Address::ZERO, provider.clone()),
+        provider,
+        owner,
+        token: Address::ZERO,
+        payment_pool: Address::ZERO,
+    }
+}
+
+/// The request bound the hang tests use, short so they run in real time.
+const SHORT_BOUND: Duration = Duration::from_millis(200);
+
+/// How long a hang test lets a call run before it calls the call unbounded:
+/// well past [`SHORT_BOUND`] times the requests one call makes.
+const GUARD: Duration = Duration::from_secs(10);
+
+/// A loopback RPC that accepts every connection and reads, but never
+/// answers. It serves until the returned task is aborted.
+async fn silent_rpc() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    (url, server)
+}
+
+/// An RPC that never answers ends every `ChainPool` call at the request
+/// bound with an error, so a sweep ends, counts a failure and retries at the
+/// next tick rather than holding a stop request for ever (#3180). A read
+/// that times out before a send carries no unconfirmed marker: nothing was
+/// signed.
+#[tokio::test]
+async fn every_chain_pool_call_ends_when_the_rpc_never_answers() {
+    let (url, server) = silent_rpc().await;
+    let pool = pool_over(&url, PrivateKeySigner::random(), SHORT_BOUND);
+    let id = B256::ZERO;
+    let bounded = async {
+        [
+            pool.remaining(id).await.err().unwrap(),
+            pool.top_up(id, MicroUsdc(1)).await.err().unwrap(),
+            pool.pool_owner(id).await.err().unwrap(),
+            pool.is_issuer(id, Address::ZERO).await.err().unwrap(),
+            pool.transaction(TxHash::ZERO).await.err().unwrap(),
+            pool.confirmed_nonce().await.err().unwrap(),
+            pool.pending_nonce().await.err().unwrap(),
+            pool.send_top_up_at(id, MicroUsdc(1), 0)
+                .await
+                .err()
+                .unwrap(),
+        ]
+    };
+    let errors = tokio::time::timeout(GUARD, bounded)
+        .await
+        // Each call ends at the request bound.
+        .unwrap();
+    server.abort();
+    for err in errors {
+        let shown = format!("{err:#}");
+        assert!(shown.contains("timed out"), "{shown}");
+        assert!(err.downcast_ref::<TopUpUnconfirmed>().is_none(), "{shown}");
+    }
+}
+
+/// A stub whose allowance read answers "enough" (no approve is sent) and
+/// whose `eth_sendRawTransaction` never answers.
+async fn stalled_send_rpc() -> decdn_incentive::test_rpc::GasStub {
+    use alloy::sol_types::SolValue as _;
+    decdn_incentive::test_rpc::GasStub::spawn_scripted(
+        21_000,
+        decdn_incentive::test_rpc::StubScript {
+            hang: Some("eth_sendRawTransaction"),
+            call: Some(U256::MAX.abi_encode().into()),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// A `topUp` whose send request times out may still have been broadcast, so
+/// it fails with [`TopUpUnconfirmed`] at its nonce and no hash: the keeper
+/// holds further top-ups on it rather than sending a second (#3180).
+#[tokio::test]
+async fn a_top_up_whose_send_never_answers_is_held_unconfirmed() {
+    let stub = stalled_send_rpc().await;
+    let pool = pool_over(stub.url(), PrivateKeySigner::random(), SHORT_BOUND);
+    // The send ends at the request bound.
+    let err = tokio::time::timeout(GUARD, pool.top_up(B256::ZERO, MicroUsdc(1)))
+        .await
+        .unwrap()
+        .unwrap_err();
+    // The stub answers the pending nonce with 0.
+    assert_eq!(
+        err.downcast_ref::<TopUpUnconfirmed>(),
+        Some(&TopUpUnconfirmed { tx: None, nonce: 0 }),
+        "{err:#}"
+    );
+}
+
+/// A re-sent `topUp` whose send request times out stays unconfirmed at the
+/// nonce it was sent at, as a first send does.
+#[tokio::test]
+async fn a_re_sent_top_up_whose_send_never_answers_stays_unconfirmed() {
+    let stub = stalled_send_rpc().await;
+    let pool = pool_over(stub.url(), PrivateKeySigner::random(), SHORT_BOUND);
+    // The send ends at the request bound.
+    let err = tokio::time::timeout(GUARD, pool.send_top_up_at(B256::ZERO, MicroUsdc(1), 7))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TopUpUnconfirmed>(),
+        Some(&TopUpUnconfirmed { tx: None, nonce: 7 }),
+        "{err:#}"
+    );
+}
+
 /// A deployment on chain 421614, which no stub serves.
 const fn deployment() -> Deployment {
     Deployment {
@@ -164,16 +289,7 @@ async fn no_chain_pool_error_names_the_rpc_url() {
         .unwrap()
         .port();
     let url = format!("http://127.0.0.1:{port}/v3/SECRET-API-KEY");
-    let signer = PrivateKeySigner::random();
-    let owner = signer.address();
-    let provider = treasury_provider(url.parse().unwrap(), 1, signer);
-    let pool = ChainPool {
-        contract: PaymentPool::new(Address::ZERO, provider.clone()),
-        provider,
-        owner,
-        token: Address::ZERO,
-        payment_pool: Address::ZERO,
-    };
+    let pool = pool_over(&url, PrivateKeySigner::random(), RPC_REQUEST_TIMEOUT);
     let id = B256::ZERO;
     let errors = [
         pool.remaining(id).await.err().unwrap(),
@@ -214,7 +330,13 @@ async fn treasury_provider_marks_a_failed_send_request() {
         max_priority_fee_per_gas: Some(1),
         ..Default::default()
     };
-    let provider = treasury_provider("http://127.0.0.1:1".parse().unwrap(), 1, signer);
+    let provider = treasury_provider(
+        "http://127.0.0.1:1".parse().unwrap(),
+        1,
+        signer,
+        RPC_REQUEST_TIMEOUT,
+    )
+    .unwrap();
     let err = provider.send_transaction(request).await.unwrap_err();
     assert!(
         decdn_incentive::tx::SendLegFailure::from_transport_error(&err).is_some(),
@@ -241,7 +363,8 @@ async fn treasury_provider_sends_an_estimate_with_headroom() {
         max_priority_fee_per_gas: Some(1),
         ..Default::default()
     };
-    let provider = treasury_provider(stub.url().parse().unwrap(), 1, signer);
+    let provider =
+        treasury_provider(stub.url().parse().unwrap(), 1, signer, RPC_REQUEST_TIMEOUT).unwrap();
     let _pending = provider.send_transaction(request).await.unwrap();
     assert_eq!(
         stub.sent_gas_limits(),
