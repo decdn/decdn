@@ -44,7 +44,7 @@ use crate::payment_settlement::PoolSettlementService;
 use crate::pool_store::PersistentPoolStateStore;
 use crate::stop_handle::StopHandle;
 use alloy::network::EthereumWallet;
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use decdn_common::address::parse_nonzero_address;
@@ -872,9 +872,9 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     attestations: Arc<crate::attestations::Attestations>,
     dht_handler: Arc<DhtHandler>,
     dht_routing: Arc<std::sync::Mutex<crate::dht::RoutingTable>>,
-    /// The `OperatorRegistry`'s `NodeId → regionHint` projection (ADR 030),
-    /// threaded to the node-origin pull path for the region-latency penalty.
-    registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<crate::dht::NodeId, String>>>,
+    /// The `OperatorRegistry`'s `operator address → regionHint` projection
+    /// (ADR 030), threaded to the node-origin pull path for candidate regions.
+    registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<Address, String>>>,
     client_handler: Arc<ClientHandler>,
     /// Shared with the reload state (`attach_load_shed`) and the egress-EWMA
     /// sampling tick spawned in [`spawn_background_tasks`], so all three see
@@ -1998,16 +1998,17 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         None
     };
 
-    // Local per-peer EWMA reputation score store (ADR 008 §Local Score
-    // Calculation). Reputation is local-only: a node ranks its peers solely from
-    // its own delivery observations — there is no cross-node aggregation. The
+    // Local EWMA reputation score store keyed by operator address (ADR 008
+    // §Local Score Calculation). Reputation is local-only: a node ranks
+    // operators solely from its own delivery observations — there is no
+    // cross-node aggregation. The
     // store feeds node selection via the `NodeOrigin` pull path (provisioned
     // below).
     // Opt into ADR 008 §Score Clamping's ±0.05 per-report clamp (the library
     // default is a no-op cap) so one bad interaction cannot over-penalize an
     // otherwise good peer (#1176).
     let local_reputation = Arc::new(
-        decdn_reputation::LocalReputation::new(
+        decdn_reputation::LocalReputation::<Address>::new(
             decdn_reputation::LocalReputationConfig::default()
                 .with_max_delta_per_update(decdn_reputation::LOCAL_SCORE_MAX_DELTA_PER_REPORT),
         )
@@ -2071,9 +2072,6 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // there within it.
         upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
         lookup: crate::dht::LookupConfig::default(),
-        // Own self-attested region for the ADR 030 latency-vs-claim penalty
-        // (#1177); `None` disables it (nothing to compare a peer's claim against).
-        own_region: cfg.identity.region.clone(),
         // ADR 041 buy-side profitability gate + its inputs: the policy object
         // itself, the live operator fee-share cell, the shared ADR 040
         // frequency estimator (when built), and this node's configured sell rate

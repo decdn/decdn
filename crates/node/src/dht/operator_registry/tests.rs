@@ -261,7 +261,7 @@ fn snapshot_of(ids: &[u8]) -> RegistrySnapshot {
     for &id in ids {
         snap.active.insert(nid(id));
         snap.operator_to_node.insert(addr(id), nid(id));
-        snap.regions.insert(nid(id), "DE".to_owned());
+        snap.regions.insert(addr(id), "DE".to_owned());
         snap.participation.insert(
             addr(id),
             Participation {
@@ -287,10 +287,15 @@ async fn the_boot_snapshot_seeds_every_projection() {
         handles.operator_to_node.read().unwrap().get(&addr(1)),
         Some(&nid(1))
     );
-    assert_eq!(region_of(&handles.regions, nid(1)).as_deref(), Some("DE"));
+    assert_eq!(region_of(&handles.regions, addr(1)).as_deref(), Some("DE"));
     let text = metrics.encode().unwrap();
     assert!(
         text.lines().any(|l| l == "decdn_participating_set_count 2"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l == r#"decdn_participating_set_by_region{node_region="DE"} 2"#),
         "{text}"
     );
 }
@@ -507,10 +512,10 @@ async fn a_node_id_two_addresses_claim_is_active_when_either_participates() {
     assert_eq!(swapped.active, HashSet::from([nid(7)]));
 }
 
-/// A shared `NodeId` dials on the union of its claimants' addresses, and
-/// keeps a region only while its claimants agree on it.
+/// A shared `NodeId` dials on the union of its claimants' addresses, and each
+/// claimant keeps its own region. The region count is per active operator.
 #[tokio::test]
-async fn a_shared_node_id_unions_dial_addrs_and_drops_a_split_region() {
+async fn a_shared_node_id_unions_dial_addrs_and_keeps_regions_per_operator() {
     let a: std::net::SocketAddr = "192.0.2.1:4433".parse().unwrap();
     let b: std::net::SocketAddr = "192.0.2.2:4433".parse().unwrap();
     let packed = |socks: &[std::net::SocketAddr]| {
@@ -528,15 +533,40 @@ async fn a_shared_node_id_unions_dial_addrs_and_drops_a_split_region() {
             row(8, 4, "US", Bytes::new()),
             row(8, 5, "DE", Bytes::new()),
         ],
-        vec![true; 5],
+        vec![true, true, true, true, false],
         vec![1; 5],
         vec![1; 5],
     )
     .await;
 
     assert_eq!(snap.dial_addrs.get(&nid(7)), Some(&vec![a, b]));
-    assert_eq!(snap.regions.get(&nid(7)).map(String::as_str), Some("DE"));
-    assert_eq!(snap.regions.get(&nid(8)), None, "claimants disagree");
+    let region = |op: u8| snap.regions.get(&addr(op)).map(String::as_str);
+    assert_eq!(region(3), Some("DE"));
+    assert_eq!(
+        region(4),
+        Some("US"),
+        "claimants of one NodeId keep their own"
+    );
+    assert_eq!(
+        region(5),
+        Some("DE"),
+        "an inactive operator keeps its region"
+    );
+
+    let metrics = Metrics::new();
+    publish_region_counts(
+        &RwLock::new(snap.participation.clone()),
+        &RwLock::new(snap.regions.clone()),
+        &metrics,
+    );
+    let text = metrics.encode().unwrap();
+    for line in [
+        r#"decdn_participating_set_by_region{node_region="DE"} 3"#,
+        r#"decdn_participating_set_by_region{node_region="US"} 1"#,
+        "decdn_participating_set_unknown_region 0",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+    }
 }
 
 /// The handles expose the participation map, and a re-read replaces it.

@@ -3107,11 +3107,7 @@ name = "decdn-reputation"
 version = "0.3.1"
 dependencies = [
  "anyhow",
- "iroh",
- "serde",
  "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]

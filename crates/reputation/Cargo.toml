@@ -12,15 +12,12 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-# `iroh` for `PublicKey` (the NodeId scores are keyed by). No `iroh-gossip`:
-# scoring is local-only (ADR 008), and the dependency was left over from the
-# removed network tier.
-iroh = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-anyhow = { workspace = true }
+# Generic over the peer key, so no identity crate: the node keys scores by
+# operator address. Scoring is local-only (ADR 008), so no gossip crate.
 thiserror = { workspace = true }
-serde = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
 
 [lints]
 workspace = true

@@ -544,7 +544,11 @@ impl<'a> SourceProvider for NodeSources<'a> {
                 }
                 span.record("outcome", "filled");
                 debit(bytes);
-                record_outcome(self.deps, pk, &Outcome::Delivered { bytes, elapsed });
+                record_outcome(
+                    self.deps,
+                    holder.provider,
+                    &Outcome::Delivered { bytes, elapsed },
+                );
                 OutcomeAction::Keep
             }
             LaneOutcome::Failed { err, verdict } => {

@@ -1,7 +1,7 @@
 //! One `OperatorRegistry` snapshot feeding four registry projections.
 //!
 //! [`ChainParticipatingSet`] (membership: `NodeId → active?`), the region map
-//! (`NodeId → regionHint`), the operator reverse map (`operator address → NodeId`), and the
+//! (`operator address → regionHint`), the operator reverse map (`operator address → NodeId`), and the
 //! [`DialAddrDirectory`] (`NodeId → registry multiaddrs`, as iroh direct-dial
 //! addresses) all derive from one paginated `getRegisteredNodes` read at a
 //! pinned block, beside the per-operator participation history
@@ -27,7 +27,7 @@
 //! epochs than `blockchain.deposit_warn_epochs` or when the operator is
 //! registered but has no run.
 //!
-//! The ADR-030 selection penalty reads the region map, the chain-backed origin
+//! The selection geo-diversity tie-break reads the region map, the chain-backed origin
 //! directory resolves operators locally through the reverse map with no
 //! `nodeIdOf` RPC, and every node dial (DHT included) resolves direct addresses
 //! through the dial-address directory. No projection names a payee: a
@@ -48,9 +48,10 @@
 //! active when any claimant participates. Its dial addresses are the union of
 //! its claimants' addresses: iroh authenticates the key on every dial, so an
 //! address a claimant publishes for a node it does not run only loses the path
-//! race. Its region is the one region its claimants publish, and no region
-//! when two claimants publish different ones. Projections keyed by operator
-//! address (the reverse map, participation) hold one row per address.
+//! race. Projections keyed by operator address (the region map, the reverse
+//! map, participation) hold one row per address: a region is informative, and
+//! it belongs to the operator that publishes it, so a candidate takes the
+//! region of the operator its answer recovered to.
 //!
 //! # Fatality
 //!
@@ -128,10 +129,10 @@ pub(crate) type RefreshTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub struct RegistryHandles {
     /// The participating-operator set the DHT admits records from.
     pub participating_set: Arc<dyn ParticipatingSet>,
-    /// `NodeId → regionHint`, as the canonical [`decdn_protocol::Region`] code;
-    /// an empty or invalid hint has no entry. Read by the ADR-030
-    /// region-latency penalty on the selection/pull path.
-    pub regions: Arc<RwLock<HashMap<NodeId, String>>>,
+    /// `operator address → regionHint`, as the canonical
+    /// [`decdn_protocol::Region`] code; an empty or invalid hint has no entry.
+    /// Read by the selection geo-diversity tie-break.
+    pub regions: Arc<RwLock<HashMap<Address, String>>>,
     /// `operator address → bound NodeId`, so the chain-backed origin directory
     /// can resolve operators locally with no `nodeIdOf` RPC.
     pub operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
@@ -306,10 +307,9 @@ pub(crate) struct RegistrySnapshot {
     pub(crate) participation: HashMap<Address, Participation>,
     /// `operator address → NodeId`, unfiltered.
     pub(crate) operator_to_node: HashMap<Address, NodeId>,
-    /// `NodeId → canonical regionHint`; an empty or invalid hint has no
-    /// entry, and neither has a `NodeId` whose claimants publish different
-    /// regions.
-    pub(crate) regions: HashMap<NodeId, String>,
+    /// `operator address → canonical regionHint`, unfiltered; an empty or
+    /// invalid hint has no entry.
+    pub(crate) regions: HashMap<Address, String>,
     /// `NodeId → decoded registry multiaddrs`, the union over its claimants;
     /// a node with none has no entry.
     pub(crate) dial_addrs: HashMap<NodeId, Vec<SocketAddr>>,
@@ -318,28 +318,12 @@ pub(crate) struct RegistrySnapshot {
 impl RegistrySnapshot {
     /// Fold one `getRegisteredNodes` row into every projection (see the
     /// module's § Shared claims).
-    fn add_row(
-        &mut self,
-        node: &OperatorRegistry::NodeInfo,
-        participation: Participation,
-        split_regions: &mut HashSet<NodeId>,
-    ) {
+    fn add_row(&mut self, node: &OperatorRegistry::NodeInfo, participation: Participation) {
         let node_id = NodeId::from_bytes(node.nodeId.0);
         self.participation.insert(node.ethAddress, participation);
         self.operator_to_node.insert(node.ethAddress, node_id);
-        if let Some(region) = canonical_region(&node.regionHint)
-            && !split_regions.contains(&node_id)
-        {
-            match self.regions.get(&node_id) {
-                None => {
-                    self.regions.insert(node_id, region);
-                }
-                Some(held) if *held != region => {
-                    self.regions.remove(&node_id);
-                    split_regions.insert(node_id);
-                }
-                Some(_) => {}
-            }
+        if let Some(region) = canonical_region(&node.regionHint) {
+            self.regions.insert(node.ethAddress, region);
         }
         for sock in decode_dial_addrs(&node.multiaddrs) {
             let dial = self.dial_addrs.entry(node_id).or_default();
@@ -432,7 +416,7 @@ struct Installed {
 pub(crate) struct RegistrySync<R> {
     pub(crate) reads: R,
     pub(crate) active: Arc<RwLock<HashSet<NodeId>>>,
-    pub(crate) regions: Arc<RwLock<HashMap<NodeId, String>>>,
+    pub(crate) regions: Arc<RwLock<HashMap<Address, String>>>,
     pub(crate) operator_to_node: Arc<RwLock<HashMap<Address, NodeId>>>,
     pub(crate) participation: Arc<RwLock<HashMap<Address, Participation>>>,
     pub(crate) dial_addrs: DialAddrDirectory,
@@ -489,7 +473,7 @@ impl<R: RegistryChainReads> RegistrySync<R> {
             *map = regions;
         });
         self.dial_addrs.replace_all(dial_addrs);
-        publish_region_counts(&self.active, &self.regions, &self.metrics);
+        publish_region_counts(&self.participation, &self.regions, &self.metrics);
         self.metrics.operator_registry_resync();
         true
     }
@@ -664,7 +648,6 @@ where
     P: Provider + Clone,
 {
     let mut snap = RegistrySnapshot::default();
-    let mut split_regions = HashSet::new();
     let mut offset = 0u64;
     loop {
         let resp = timed(
@@ -708,7 +691,7 @@ where
                 since,
                 bound_epoch,
             };
-            snap.add_row(node, participation, &mut split_regions);
+            snap.add_row(node, participation);
         }
         offset = offset.saturating_add(page_len);
     }
@@ -832,31 +815,31 @@ fn assemble<R: RegistryChainReads>(
 /// or not an accepted code.
 ///
 /// The contract only length-checks `regionHint`, so `" de "` can land on
-/// chain. Every region-map consumer compares codes as strings — the ADR-030
-/// penalty against the node's own normalized `identity.region` — so the map
-/// stores the [`Region::parse`] form and nothing else.
+/// chain. The selection tie-break compares codes as strings, so the map stores
+/// the [`Region::parse`] form and nothing else.
 fn canonical_region(raw: &str) -> Option<String> {
     Region::parse(raw).map(|r| r.as_str().to_owned())
 }
 
-/// Publish the participating set size per declared region (ADR 030) to
+/// Publish the participating operators per declared region (ADR 030) to
 /// `decdn_participating_set_by_region`.
 ///
-/// `regions` is unfiltered, so the count walks `active` and looks each node up.
-/// An active node with no region-map entry counts as unknown. The map holds
-/// canonical codes only ([`canonical_region`]); parsing again yields the typed
-/// key, and keeps an unparsed string from ever becoming a metric label.
+/// `regions` is unfiltered, so the count walks `participation` and looks each
+/// active operator up. An active operator with no region-map entry counts as
+/// unknown. The map holds canonical codes only ([`canonical_region`]); parsing
+/// again yields the typed key, and keeps an unparsed string from ever becoming
+/// a metric label.
 fn publish_region_counts(
-    active: &RwLock<HashSet<NodeId>>,
-    regions: &RwLock<HashMap<NodeId, String>>,
+    participation: &RwLock<HashMap<Address, Participation>>,
+    regions: &RwLock<HashMap<Address, String>>,
     metrics: &Metrics,
 ) {
-    let (counts, unknown) = with_read(active, "chain participating set", |active| {
+    let (counts, unknown) = with_read(participation, "chain participation map", |rows| {
         with_read(regions, "chain region directory", |regions| {
             let mut counts: BTreeMap<Region, usize> = BTreeMap::new();
             let mut unknown = 0usize;
-            for id in active {
-                match regions.get(id).and_then(|raw| Region::parse(raw)) {
+            for operator in rows.iter().filter(|(_, p)| p.active).map(|(a, _)| a) {
+                match regions.get(operator).and_then(|raw| Region::parse(raw)) {
                     Some(region) => *counts.entry(region).or_default() += 1,
                     None => unknown += 1,
                 }
@@ -867,16 +850,16 @@ fn publish_region_counts(
     metrics.participating_set_by_region(&counts, unknown);
 }
 
-/// Read a node's operator-attested region (ADR 030) straight from the registry's
-/// `NodeId → regionHint` projection, or `None` when the registry holds no region
-/// for it. Poison-tolerant via [`with_read`]: a writer that panicked left the map
-/// structurally intact, so recover it and log once rather than let a prior panic
-/// permanently suppress region reads (and with them the ADR-030 selection penalty).
+/// Read an operator's self-attested region (ADR 030) straight from the
+/// registry's `operator address → regionHint` projection, or `None` when the
+/// registry holds no region for it. Poison-tolerant via [`with_read`]: a writer
+/// that panicked left the map structurally intact, so recover it and log once
+/// rather than let a prior panic permanently suppress region reads.
 pub(crate) fn region_of(
-    regions: &Arc<RwLock<HashMap<NodeId, String>>>,
-    id: NodeId,
+    regions: &Arc<RwLock<HashMap<Address, String>>>,
+    operator: Address,
 ) -> Option<String> {
-    with_read(regions, "registry regions", |m| m.get(&id).cloned())
+    with_read(regions, "registry regions", |m| m.get(&operator).cloned())
 }
 
 #[cfg(test)]

@@ -59,7 +59,10 @@ use decdn_protocol::{
     ALPN_CLIENT, CHUNK_BYTES, ContentHash, Coverage, MB_BYTES, decode_message, encode_message,
     encode_stream_request, read_frame, write_frame,
 };
-use decdn_reputation::{LocalReputation, LocalReputationConfig};
+use decdn_reputation::LocalReputationConfig;
+
+/// The reputation store the node keeps, keyed by operator address.
+type LocalReputation = decdn_reputation::LocalReputation<Address>;
 use iroh::EndpointAddr;
 use iroh::endpoint::Connection;
 
@@ -883,7 +886,6 @@ async fn build_origin_with_discovery(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -1053,7 +1055,6 @@ async fn build_origin_multi_hash(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -1397,9 +1398,9 @@ async fn node_origin_pull_fills_and_records_reputation() -> Result<()> {
 
     // A's local score rose above the 0.5 neutral after a clean delivery.
     anyhow::ensure!(
-        local_rep.score(a_id) > 0.5,
+        local_rep.score(a_eth.address()) > 0.5,
         "local score should rise after a clean delivery, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     // Observability: the success + attempt counters moved.
     assert_counter(&b_metrics, "node_pull_attempts_total", 1)?;
@@ -1585,7 +1586,6 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
             max_rate_per_mb: 0,
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -2360,15 +2360,15 @@ async fn node_origin_pull_falls_through_a_stalled_candidate() -> Result<()> {
     // all is proven by the `node_pull_timeout` counter below. The staller stays
     // at the neutral cold-start 0.5.
     anyhow::ensure!(
-        (local_rep.score(s_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(s_eth.address()) - 0.5).abs() < f64::EPSILON,
         "the timed-out staller's local score must stay neutral, got {}",
-        local_rep.score(s_id)
+        local_rep.score(s_eth.address())
     );
     // The honest fallback A delivered cleanly, so its local score rose.
     anyhow::ensure!(
-        local_rep.score(a_id) > 0.5,
+        local_rep.score(a_eth.address()) > 0.5,
         "honest provider should score a clean delivery, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     assert_counter(&b_metrics, "node_pull_success_total", 1)?;
     // The stalled candidate times out on the handshake and again on its run.
@@ -2585,11 +2585,11 @@ async fn wedged_open_does_not_starve_the_candidate_loop() -> Result<()> {
     // A wedged open is OUR chain lane, not the peer's fault: neither wedged provider
     // may take a local reputation hit. This is the same exoneration
     // `PullTimeout` gets, and for the same reason.
-    for (wedged_id, label) in [(w_id, "W1"), (w2_id, "W2")] {
+    for (wedged, label) in [(w_eth.address(), "W1"), (w2_eth.address(), "W2")] {
         anyhow::ensure!(
-            (local_rep.score(wedged_id) - 0.5).abs() < f64::EPSILON,
+            (local_rep.score(wedged) - 0.5).abs() < f64::EPSILON,
             "{label}: the wedged provider's local score must stay neutral, got {}",
-            local_rep.score(wedged_id)
+            local_rep.score(wedged)
         );
     }
     assert_counter(&b_metrics, "node_pull_success_total", 1)?;
@@ -2877,9 +2877,9 @@ async fn node_origin_corruption_is_classified_and_scored() -> Result<()> {
         "corrupt delivery must not surface bytes (NotFound)"
     );
     anyhow::ensure!(
-        local_rep.score(a_id) < 0.5,
+        local_rep.score(a_eth.address()) < 0.5,
         "corruption must drop the local score below neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     assert_counter(&b_metrics, "node_pull_corruption_total", 1)?;
 
@@ -2952,9 +2952,9 @@ async fn node_origin_voucher_rejection_does_not_tar_upstream() -> Result<()> {
     let _ = got;
     // The provider is NOT tarred: no observation, score stays neutral at 0.5.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral after a voucher rejection, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     // Observability: the attempt was made and the voucher-rejected counter moved;
     // no success, no unreachable, no corruption.
@@ -2981,7 +2981,7 @@ async fn node_origin_voucher_rejection_does_not_tar_upstream() -> Result<()> {
 async fn pull_against_a_voucher_rejecting_upstream_n(
     reason: VoucherRejectReason,
     fetches: usize,
-) -> Result<(Arc<Metrics>, Arc<LocalReputation>, iroh::PublicKey, B256)> {
+) -> Result<(Arc<Metrics>, Arc<LocalReputation>, Address, B256)> {
     let payload = vec![0x33u8; 4096];
     let hash = support::register_payload(&payload);
     let pool_id = B256::repeat_byte(0xC7);
@@ -3055,13 +3055,13 @@ async fn pull_against_a_voucher_rejecting_upstream_n(
     }
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
-    Ok((b_metrics, local_rep, a_id, pool_id))
+    Ok((b_metrics, local_rep, a_eth.address(), pool_id))
 }
 
 /// The single-fetch shape, which is what most of these tests want.
 async fn pull_against_a_voucher_rejecting_upstream(
     reason: VoucherRejectReason,
-) -> Result<(Arc<Metrics>, Arc<LocalReputation>, iroh::PublicKey, B256)> {
+) -> Result<(Arc<Metrics>, Arc<LocalReputation>, Address, B256)> {
     pull_against_a_voucher_rejecting_upstream_n(reason, 1).await
 }
 
@@ -3082,7 +3082,7 @@ async fn pull_against_a_voucher_rejecting_upstream(
 /// rejection, and the provider's score stays neutral because it was right to refuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_origin_an_unverifiable_voucher_is_a_local_fault_not_a_payment_one() -> Result<()> {
-    let (metrics, local_rep, a_id, _) =
+    let (metrics, local_rep, a_operator, _) =
         pull_against_a_voucher_rejecting_upstream(VoucherRejectReason::BadSignature).await?;
 
     assert_counter(&metrics, "node_pull_local_fault_total", 1)?;
@@ -3090,9 +3090,9 @@ async fn node_origin_an_unverifiable_voucher_is_a_local_fault_not_a_payment_one(
     // And still not the provider's fault: it was right to reject what we sent.
     assert_counter(&metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_operator) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_operator)
     );
     Ok(())
 }
@@ -3190,11 +3190,11 @@ async fn local_fault_walk(candidates: usize) -> Result<()> {
 /// HARD-FAILS the client stream at the transport (connection closed before any
 /// `StreamResponse`, the discovery open included) is a GENUINE
 /// reachability failure — not a timeout, voucher rejection, or hash mismatch — so
-/// it MUST still score `Outcome::Unreachable`. This pins the boundary the fix
-/// narrowed: the new exoneration arms must not swallow real transport failures.
+/// it counts as unreachable. No answer named an operator, so no reputation
+/// outcome is recorded: reputation is keyed by operator address.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> {
+async fn node_origin_transport_failure_counts_unreachable_unscored() -> Result<()> {
     let payload = vec![0x44u8; 4096];
     let hash = support::register_payload(&payload);
 
@@ -3230,12 +3230,11 @@ async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> 
         matches!(got, Pulled::Missed),
         "a dead client stream must not surface bytes (NotFound)"
     );
-    // The transport failure IS scored against the provider: an observation with
-    // uptime_observed:false is emitted and the local score drops below neutral.
+    // The open failed before any answer recovered an operator, so no score moved.
     anyhow::ensure!(
-        local_rep.score(a_id) < 0.5,
-        "a transport failure must drop the local score below neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.snapshot().is_empty(),
+        "a failure before any answer must record no reputation, got {:?}",
+        local_rep.snapshot()
     );
     // The fix did NOT over-exonerate: this counts as unreachable, not as one of
     // the new buyer-side buckets.
@@ -4334,9 +4333,9 @@ async fn node_origin_mid_stream_silence_does_not_score_stalled_upstream() -> Res
 
     // The local score is untouched — the peer keeps its neutral default.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < 1e-9,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < 1e-9,
         "a mid-stream stall must NOT move the local score off neutral (#1797), got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4450,9 +4449,9 @@ async fn node_origin_a_silent_first_byte_is_our_deadline_not_the_peers_fault() -
     // may simply be a slow disk with a big blob.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "the local score must stay neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4553,9 +4552,9 @@ async fn node_origin_mid_stream_refusal_is_metered_not_scored() -> Result<()> {
     // The mirror of the stall test's `< 0.5`: a stall drops the score below neutral, an
     // honest refusal must not touch it.
     anyhow::ensure!(
-        local_rep.score(a_id) >= 0.5,
+        local_rep.score(a_eth.address()) >= 0.5,
         "an honest mid-stream refusal must leave the local score neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4648,9 +4647,9 @@ async fn node_origin_an_ack_wait_refusal_is_metered_not_scored() -> Result<()> {
     assert_counter(&b_metrics, "node_pull_stalled_total", 0)?;
     // The peer answered honestly, so its local score is untouched.
     anyhow::ensure!(
-        local_rep.score(a_id) >= 0.5,
+        local_rep.score(a_eth.address()) >= 0.5,
         "an honest ack-wait refusal must leave the local score neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4849,9 +4848,9 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
     // Our payment fault, not the peer's: it is not scored.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "the provider's score must stay neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -5349,16 +5348,16 @@ async fn node_origin_not_found_refusal_does_not_tar_upstream() -> Result<()> {
     // `record_outcome(Unreachable)`.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(n_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(n_eth.address()) - 0.5).abs() < f64::EPSILON,
         "an honest NotFound must leave the refusing node's local score neutral, got {}",
-        local_rep.score(n_id)
+        local_rep.score(n_eth.address())
     );
     // The refusal did not suppress scoring in general — A's clean delivery still
     // raised its local score; it is only NotFound that is exonerated.
     anyhow::ensure!(
-        local_rep.score(a_id) > 0.5,
+        local_rep.score(a_eth.address()) > 0.5,
         "A's clean delivery must raise its local score, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_n, task_a], [&ep_b, &ep_n, &ep_a]).await?;
@@ -5553,9 +5552,9 @@ async fn node_origin_declined_refusal_is_not_scored() -> Result<()> {
     assert_counter(&b_metrics, "node_pull_refused_total", 1)?;
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "a Declined refusal must leave the local score neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -5656,9 +5655,9 @@ async fn node_origin_oversized_blob_aborts_on_received_bytes_without_scoring() -
     );
     // The provider is NOT tarred: no observation, score stays at the neutral 0.5.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral after a ceiling rejection, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     // Observability: the attempt was made and the too-large counter moved; no
     // success, no unreachable, no corruption.
@@ -5870,9 +5869,9 @@ async fn node_origin_over_ceiling_rate_is_rejected_without_scoring() -> Result<(
     );
     // Buyer policy, not provider fault: the provider's local score stays neutral.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral after a rate-ceiling rejection, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     anyhow::ensure!(
         origin.is_suppressed(a_id, hash),
@@ -8862,7 +8861,7 @@ async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
 
     let ab_pool_id = B256::repeat_byte(0xA6);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, _, ep_a, task_a) = spawn_lying_node_a(served_wrong).await?;
+    let (a_id, a_addr, a_eth, ep_a, task_a) = spawn_lying_node_a(served_wrong).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x6F);
@@ -8883,7 +8882,7 @@ async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
     // A's reputation before the pull: the corrupt serve must LOWER it (#915 —
     // pre-fix, a wire-complete corrupt upstream banked a `Delivered` and the
     // score went UP).
-    let a_score_before = local_rep.score(a_id);
+    let a_score_before = local_rep.score(a_eth.address());
 
     let leaf_sk = fresh_key();
     let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
@@ -8921,7 +8920,7 @@ async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
     )?;
     // The verify verdict reached the scorer: A recorded a `Corruption` observation,
     // so its local score dropped below the pre-pull baseline (#915).
-    let a_score_after = local_rep.score(a_id);
+    let a_score_after = local_rep.score(a_eth.address());
     anyhow::ensure!(
         a_score_after < a_score_before,
         "a wire-complete corrupt upstream must be scored Corruption (score {a_score_before} -> {a_score_after})"
@@ -8976,7 +8975,7 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
 
     let ab_pool_id = B256::repeat_byte(0xA7);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, _, ep_a, task_a) = spawn_paced_lying_node_a(wire, total_bytes).await?;
+    let (a_id, a_addr, a_eth, ep_a, task_a) = spawn_paced_lying_node_a(wire, total_bytes).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x7A);
@@ -8994,7 +8993,7 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
         )
         .await?;
     let task_b = spawn_server(ep_b.clone(), handler_b);
-    let a_score_before = local_rep.score(a_id);
+    let a_score_before = local_rep.score(a_eth.address());
 
     let leaf_sk = fresh_key();
     let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
@@ -9029,7 +9028,7 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
         "node_pull_through_upstream_verify_failed_total",
         1,
     )?;
-    let a_score_after = local_rep.score(a_id);
+    let a_score_after = local_rep.score(a_eth.address());
     anyhow::ensure!(
         a_score_after < a_score_before,
         "mid-stream corruption must be scored Corruption (score {a_score_before} -> {a_score_after})"
@@ -10514,7 +10513,6 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -11811,7 +11809,6 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -12415,7 +12412,8 @@ struct TopUpFixture {
     opener: Arc<FundingOpener>,
     metrics: Arc<Metrics>,
     local_rep: Arc<LocalReputation>,
-    provider: iroh::PublicKey,
+    /// The upstream's operator address, the key its reputation is scored under.
+    provider: Address,
     recorded: Arc<Mutex<Vec<ProgressEntry>>>,
     ep_a: iroh::Endpoint,
     ep_b: iroh::Endpoint,
@@ -12560,7 +12558,7 @@ async fn top_up_fixture_multi_rep(
         opener,
         metrics,
         local_rep,
-        provider: a_id,
+        provider: a_eth.address(),
         recorded,
         ep_a,
         ep_b,
@@ -13364,7 +13362,6 @@ async fn build_origin_economics(
             max_rate_per_mb: 0,
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics,
             operator_shares: decdn_node::fee_shares::OperatorShares::new(operator_bps),
             frequency_estimator,

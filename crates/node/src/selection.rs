@@ -168,11 +168,12 @@ pub struct Candidate {
     pub rate_per_mb: u64,
     /// The path round-trip time measured on that open.
     pub rtt_ms: u32,
-    /// Local reputation in `[0.0, 1.0]` from the reputation engine.
+    /// Local reputation in `[0.0, 1.0]` of `operator`, from the reputation
+    /// engine.
     pub reputation: f32,
-    /// ISO 3166-1 alpha-2 region self-attested by the peer on-chain (ADR 030),
-    /// resolved from the `OperatorRegistry` projection. Used by the
-    /// geo-diversity tie-break tier.
+    /// ISO 3166-1 alpha-2 region `operator` self-attests on-chain (ADR 030),
+    /// resolved from the `OperatorRegistry` projection. Informative: used only
+    /// by the geo-diversity tie-break tier.
     pub region: String,
     /// On-chain stake in TOKEN base units; higher stake wins the stake
     /// tie-break tier. `0` means *known to hold no deposit* — there is no

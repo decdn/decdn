@@ -6,8 +6,8 @@
 //! holding a stale high or low score. Scores live in memory only, so a restart
 //! starts every peer at neutral.
 
-use iroh::PublicKey as NodeId;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -28,7 +28,8 @@ const DEFAULT_DECAY_HALF_LIFE_SECS: u64 = 3 * 24 * 3600; // 259_200
 const SECONDS_PER_WEEK: f64 = 7.0 * 24.0 * 3600.0;
 
 /// Number of independent score shards. Peers are spread across shards by the
-/// first byte of their [`NodeId`] (uniformly distributed for an Ed25519 key), so
+/// first byte of their key (uniformly distributed for a hash-derived key such
+/// as an Ethereum address), so
 /// a `score()` read on the selection hot path locks one shard, and the periodic
 /// `evict()` sweep walks shards one at a time instead of holding a single global
 /// write lock across an O(peers) scan. A concurrent miss then contends only with
@@ -91,7 +92,7 @@ pub enum ConfigError {
 
 /// Outcome of a single delivery interaction with a peer.
 ///
-/// Encodes the three outcome classes relevant to ADR 008 §3 scoring. Speed
+/// Encodes the three outcome classes ADR 008 §3 scores. Speed
 /// contributes only when the peer actually delivered bytes; the
 /// [`Outcome::Unreachable`] and [`Outcome::Corruption`] variants implicitly
 /// score speed as 0.
@@ -115,13 +116,6 @@ pub enum Outcome {
         /// the speed component scores.
         elapsed: Duration,
     },
-    /// Peer self-attested *this node's own* region yet the observed probe
-    /// latency exceeded the ADR 030 ceiling — the canonical region-spoofing
-    /// signal
-    /// ([ADR 030 §Soft mitigation](https://github.com/decdn/decdn/blob/main/adr/030-node-region-self-attestation.md)).
-    /// Scored as a fully negative sample (like [`Outcome::Unreachable`]); it is a
-    /// local-only observation.
-    RegionLatencyMismatch,
 }
 
 /// Tunable parameters for the local EWMA score.
@@ -223,7 +217,11 @@ struct Entry {
     last_update_secs: u64,
 }
 
-/// In-memory store of per-peer EWMA reputation scores keyed by [`NodeId`].
+/// In-memory store of per-peer EWMA reputation scores keyed by `K`.
+///
+/// The caller picks the peer identity: the node keys scores by operator
+/// address. A key's first byte picks its shard, so `K` exposes its bytes
+/// through `AsRef<[u8]>`; an empty key falls back to a neutral answer.
 ///
 /// Cheap to share across tasks via [`std::sync::Arc`]; reads use a
 /// read-lock, writes a write-lock. Idle scores decay toward neutral lazily at
@@ -234,13 +232,13 @@ struct Entry {
 /// per-candidate reads during ranking and the periodic maintenance sweep do not
 /// serialize on one global lock.
 #[derive(Debug)]
-pub struct LocalReputation {
+pub struct LocalReputation<K> {
     config: LocalReputationConfig,
     clock: Arc<dyn Clock>,
-    scores: Vec<RwLock<HashMap<NodeId, Entry>>>,
+    scores: Vec<RwLock<HashMap<K, Entry>>>,
 }
 
-impl LocalReputation {
+impl<K: Copy + Eq + Hash + AsRef<[u8]>> LocalReputation<K> {
     /// Build a new score store backed by the system clock, validating the config.
     ///
     /// Validation rejects non-finite or out-of-range parameters so a single
@@ -268,11 +266,11 @@ impl LocalReputation {
 
     /// The shard holding `peer`'s entry, chosen by the first key byte. Both
     /// lookups are `.first()`/`.get()` rather than indexing, so the anti-panic
-    /// `indexing_slicing` lint has nothing to flag; `None` is unreachable (a key
-    /// is 32 bytes and the index is taken modulo the shard count, which is the
-    /// vector's length) but lets callers fall back to a neutral answer.
-    fn shard_for(&self, peer: &NodeId) -> Option<&RwLock<HashMap<NodeId, Entry>>> {
-        let first = *peer.as_bytes().first()?;
+    /// `indexing_slicing` lint has nothing to flag. `None` means an empty key
+    /// (the index is taken modulo the shard count, which is the vector's
+    /// length) and lets callers fall back to a neutral answer.
+    fn shard_for(&self, peer: &K) -> Option<&RwLock<HashMap<K, Entry>>> {
+        let first = *peer.as_ref().first()?;
         self.scores.get(usize::from(first) % SHARD_COUNT)
     }
 
@@ -282,7 +280,7 @@ impl LocalReputation {
     /// EWMA-folded with this interaction's sample. The returned value matches a
     /// subsequent [`Self::score`] call taken at the same instant so callers
     /// logging both can avoid a re-lock.
-    pub fn record(&self, peer: NodeId, outcome: Outcome) -> f64 {
+    pub fn record(&self, peer: K, outcome: Outcome) -> f64 {
         let sample = self.interaction_score(outcome);
         let now = self.clock.now_secs();
         let Some(shard) = self.shard_for(&peer) else {
@@ -312,7 +310,7 @@ impl LocalReputation {
 
     /// Current score for `peer`, decayed toward neutral for idle time (ADR 008
     /// §Score Decay), or [`LocalReputationConfig::initial_score`] if unseen.
-    pub fn score(&self, peer: NodeId) -> f64 {
+    pub fn score(&self, peer: K) -> f64 {
         let now = self.clock.now_secs();
         let Some(shard) = self.shard_for(&peer) else {
             return self.config.initial_score;
@@ -328,7 +326,7 @@ impl LocalReputation {
 
     /// Snapshot of all observed `(peer, score)` pairs, each decayed to now
     /// (ADR 008 §Score Decay). Allocates.
-    pub fn snapshot(&self) -> Vec<(NodeId, f64)> {
+    pub fn snapshot(&self) -> Vec<(K, f64)> {
         let now = self.clock.now_secs();
         let mut out = Vec::new();
         // Poison recovery: read-only path; same reasoning as `score`.
@@ -395,11 +393,8 @@ impl LocalReputation {
             reachability: self.config.reachability_weight,
         };
         match outcome {
-            // Fully negative sample (speed 0, correctness 0, reachability 0):
-            // `Unreachable` — the peer could not be reached; and
-            // `RegionLatencyMismatch` — the ADR 030 latency-vs-claim penalty,
-            // which taxes a same-region claim contradicted by measured RTT.
-            Outcome::Unreachable | Outcome::RegionLatencyMismatch => 0.0,
+            // the peer could not be reached: a fully negative sample
+            Outcome::Unreachable => 0.0,
             // reachable but the bytes failed verification: only reachability
             Outcome::Corruption => crate::interaction::interaction_score(w, 0.0, 0.0, 1.0),
             // correctly delivered: full correctness + reachability, scaled speed

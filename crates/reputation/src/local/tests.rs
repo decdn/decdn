@@ -1,10 +1,15 @@
 use super::*;
 use anyhow::{Context, ensure};
-use iroh::SecretKey;
 use std::assert_matches;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+
+/// The peer key the tests score: a 20-byte operator address.
+type Peer = [u8; 20];
+
+/// The store under test, keyed by [`Peer`].
+type LocalReputation = super::LocalReputation<Peer>;
 
 /// Whole seconds in a week, for advancing [`ManualClock`] in the decay tests.
 const WEEK_SECS: u64 = 7 * 24 * 3600;
@@ -39,8 +44,16 @@ fn with_manual_clock(
     Ok((r, clock))
 }
 
-fn fresh_peer() -> NodeId {
-    SecretKey::generate().public()
+/// A peer no earlier call returned. The counter fills the leading bytes, so
+/// successive peers land in different shards.
+fn fresh_peer() -> Peer {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut peer = [0u8; 20];
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Some(head) = peer.get_mut(..8) {
+        head.copy_from_slice(&n.to_le_bytes());
+    }
+    peer
 }
 
 fn approx(a: f64, b: f64) -> bool {
@@ -250,21 +263,6 @@ fn builder_opts_into_adr008_per_report_clamp() -> anyhow::Result<()> {
 }
 
 #[test]
-fn region_latency_mismatch_scores_like_unreachable() -> anyhow::Result<()> {
-    // ADR 030 penalty is a fully negative sample — assert the equivalence the
-    // name promises (shared `=> 0.0` arm) directly, so the test survives any
-    // change to the default alpha/initial_score rather than pinning 0.45.
-    let r = LocalReputation::new(LocalReputationConfig::default())?;
-    let via_penalty = r.record(fresh_peer(), Outcome::RegionLatencyMismatch);
-    let via_unreachable = r.record(fresh_peer(), Outcome::Unreachable);
-    ensure!(
-        approx(via_penalty, via_unreachable),
-        "penalty {via_penalty} != unreachable {via_unreachable}"
-    );
-    Ok(())
-}
-
-#[test]
 fn reference_bps_override_changes_speed_baseline() -> anyhow::Result<()> {
     let cfg = LocalReputationConfig {
         reference_bps: 1024 * 1024, // 1 MiB/s baseline
@@ -355,7 +353,7 @@ fn snapshot_includes_all_observed_peers() -> anyhow::Result<()> {
     let p2 = fresh_peer();
     r.record(p1, Outcome::Unreachable); // 0.45
     r.record(p2, Outcome::Corruption); // 0.9*0.5 + 0.1*0.2 = 0.47
-    let snap: HashMap<NodeId, f64> = r.snapshot().into_iter().collect();
+    let snap: HashMap<Peer, f64> = r.snapshot().into_iter().collect();
     ensure!(snap.len() == 2, "expected 2 entries, got {}", snap.len());
     let s1 = *snap.get(&p1).context("p1 missing from snapshot")?;
     let s2 = *snap.get(&p2).context("p2 missing from snapshot")?;
@@ -544,7 +542,7 @@ fn evict_drops_only_idle_neutralised_entries() -> anyhow::Result<()> {
 
     r.evict();
 
-    let present: HashMap<NodeId, f64> = r.snapshot().into_iter().collect();
+    let present: HashMap<Peer, f64> = r.snapshot().into_iter().collect();
     ensure!(
         !present.contains_key(&evictable),
         "idle+neutral entry should have been evicted"
@@ -567,7 +565,7 @@ fn snapshot_reflects_decay() -> anyhow::Result<()> {
     r.record(p, delivered_full()); // 1.0 at t=0
     let hl = LocalReputationConfig::default().decay_half_life_secs;
     clock.set(2 * hl);
-    let snap: HashMap<NodeId, f64> = r.snapshot().into_iter().collect();
+    let snap: HashMap<Peer, f64> = r.snapshot().into_iter().collect();
     let s = *snap.get(&p).context("peer missing from snapshot")?;
     ensure!(
         approx_eps(s, 0.625, 1e-9),
