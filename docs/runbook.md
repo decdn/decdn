@@ -869,9 +869,11 @@ dashboard plots all three.
 **Attribute:** `decdn_node_pull_{success,unreachable,corruption}_total` carry no
 peer label. To find the peer behind a rise, run with
 `RUST_LOG=info,decdn::reputation=debug`. Every recorded reputation outcome then
-logs one `decdn::reputation` event with the peer's `NodeId`, the outcome, and the
-peer's new local score. The two `pull_through` counters above get no attribution
-from this event. `RUST_LOG` applies at startup only: a config reload (SIGHUP or
+logs one `decdn::reputation` event with the peer's operator address, the outcome,
+and the operator's new local score. A discovery open that fails before any answer
+counts `decdn_node_pull_unreachable_total` and records no outcome, so it has no
+such event. The two `pull_through` counters above get no attribution from this
+event. `RUST_LOG` applies at startup only: a config reload (SIGHUP or
 `decdn node reload`) replaces the filter with `observability.log_level` and drops
 the per-target setting, so restart the daemon with `RUST_LOG` set to restore it.
 

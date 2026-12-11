@@ -1,6 +1,6 @@
 //! Client-side node discovery (#936): read the active node set from
 //! `OperatorRegistry.getRegisteredNodes` so a client can pick a node instead of being
-//! handed an explicit `--node-id`/`--addr`/`--provider-address`. Read from
+//! handed an explicit `--node-id`/`--addr`. Read from
 //! `fetch::discover_provider` and from the discovery branch of
 //! `bundle_pull::bundle_pull`; the ranking half is also used by the target
 //! selection in `targets`. `decdn probe` deliberately still requires an
@@ -21,7 +21,7 @@
 //! 012's retry schedule and refreshes the [`crate::PeerStore`] identity
 //! records under the client data dir on success, falling back to the store's
 //! surviving identities when the registry cannot be read. The store — one
-//! JSON file per peer under `<data_dir>/peers` — is the only filesystem state
+//! JSON file per operator under `<data_dir>/peers` — is the only filesystem state
 //! this module owns.
 
 use std::collections::HashSet;
@@ -103,9 +103,15 @@ pub const BOOTSTRAP_UNREACHABLE: &str =
 pub struct NodeCandidate {
     /// iroh endpoint id — dialed via discovery, never needs an explicit addr.
     pub node_id: PublicKey,
-    /// The node's Ethereum address — the `--provider-address` discovery derives
-    /// (the lane pays it and the `operator_sig` is verified against it).
-    pub eth_address: Address,
+    /// The operator the row claims; confirmed by the node's answer. A
+    /// `NodeId` is its operator address's claim, and several addresses may
+    /// claim one (ADR 003 § `NodeId` Claims), so each row is its own
+    /// candidate. A verified answer whose `operator_sig` recovers to this
+    /// address ([`crate::OpenedStream::operator`]) confirms the row and makes
+    /// it the provider a lane pays; one that recovers to another address
+    /// refutes the row. `Address::ZERO` for a pinned node with no row, which
+    /// takes the operator its answer names.
+    pub operator: Address,
     /// The node's self-attested region (ADR 030), used for locality-aware
     /// selection. `None` when the node registered without one, or with a code
     /// outside [`Region`]'s accepted set.
@@ -154,8 +160,9 @@ pub fn with_dial_addrs(mut target: iroh::EndpointAddr, cand: &NodeCandidate) -> 
     target
 }
 
-/// Distill a registry `NodeInfo` into a [`NodeCandidate`], or `None` if it is
-/// not currently active or its `nodeId` is not a valid ed25519 key.
+/// Distill a registry `NodeInfo` into a [`NodeCandidate`] whose operator is the
+/// row's claimant, or `None` if the row is not currently active or its `nodeId`
+/// is not a valid ed25519 key.
 ///
 /// `is_active` is the on-chain `isActive` predicate that `getRegisteredNodes`
 /// returns per entry (registered, and its deposit covers the current epoch)
@@ -171,13 +178,13 @@ fn candidate_from(info: &OperatorRegistry::NodeInfo, is_active: bool) -> Option<
     let node_id = PublicKey::from_bytes(&info.nodeId.0).ok()?;
     Some(NodeCandidate {
         node_id,
-        eth_address: info.ethAddress,
+        operator: info.ethAddress,
         // Normalize once, here — see `NodeCandidate::region_hint`. An
-        // unparseable hint costs the node its locality bonus, not its place in
-        // the candidate set.
+        // unparseable hint costs the node its locality bonus, not its
+        // place in the candidate set.
         region_hint: Region::parse(&info.regionHint),
-        // Carried raw and decoded only at dial time (`dial_addrs`); malformed
-        // bytes cost a direct-dial hint, never the candidate.
+        // Carried raw and decoded only at dial time (`dial_addrs`);
+        // malformed bytes cost a direct-dial hint, never the candidate.
         multiaddrs: info.multiaddrs.clone(),
     })
 }
@@ -294,18 +301,18 @@ where
     Ok(out)
 }
 
-/// Read the active node set from `OperatorRegistry.getRegisteredNodes` at
-/// `operator_registry_addr` over `rpc_url` (a read-only HTTP provider — no signer
-/// needed for a view call). Paginated; inactive / undecodable entries are
-/// skipped.
+/// Read every active registry row from `OperatorRegistry.getRegisteredNodes`
+/// at `operator_registry_addr` over `rpc_url` (a read-only HTTP provider — no
+/// signer needed for a view call): one candidate per row, its operator the
+/// row's claimant. Paginated; inactive / undecodable entries are skipped.
+/// Several addresses may claim one `NodeId` (ADR 003 § `NodeId` Claims), so a
+/// node appears once per claiming row, each row its own candidate.
 ///
 /// Uncached: this is the un-cached half, and it can sleep for the full retry
 /// schedule. For the fetch/bundle-pull bootstrap path, reach it only through
 /// [`bootstrap_nodes`] (the ADR 012 entry point) — calling this directly would
-/// silently opt out of the peer-cache fallback. It is also, deliberately, the
-/// direct read `decdn node lookup` (#1481) uses: that command is an unpaid,
-/// one-shot listing with no client data dir to cache into, so the peer-cache
-/// layer above would have nothing to read from or write to.
+/// silently opt out of the peer-cache fallback. `decdn node lookup` (#1481)
+/// reads it directly: an unpaid, one-shot listing with no client data dir.
 ///
 /// # Errors
 ///
@@ -576,7 +583,7 @@ pub const SELECT_K: usize = 5;
 /// operator that registers or leaves decides who takes the slot it frees,
 /// and every client reading the same block sees the same order. A
 /// peer-store fallback or the store's identity-fresh set arrives in
-/// whatever order the filesystem returns the `<node-id>.json` entries in,
+/// whatever order the filesystem returns the `<operator>.json` entries in,
 /// stable across runs for that client. Truncating any of them as-is hands
 /// out the open slots by registration timing or filename. The shuffle is the same requester-side
 /// defense the node's DHT lookup applies (ADR 022 § `FIND_VALUE` Flow,
@@ -642,20 +649,22 @@ pub fn select_candidates_filtered(
 }
 
 /// Pick up to `max_sources` candidates from an already-ranked `ordered` list,
-/// admitting at most ONE per `eth_address` (operator), without disturbing rank
-/// order. Used by the multi-source scheduler's engagement gate to pick the
+/// admitting at most ONE per [`NodeCandidate::operator`], without disturbing
+/// rank order. Used by the multi-source scheduler's engagement gate to pick the
 /// source set for a parallel fetch — `select_candidates`/`rank` pick a single
-/// best node, this picks a *set*.
+/// best node, this picks a *set*. A candidate with no operator (a pinned node
+/// that has not answered, `Address::ZERO`) has no provider to pay and is left
+/// out.
 ///
 /// One greedy pass, walking `ordered` in rank order: admit a candidate the first
-/// time its `eth_address` is seen. A candidate is skipped only when it adds no
+/// time its operator is seen. A candidate is skipped only when it adds no
 /// new operator, so two equally-diversifying candidates are never reordered —
 /// the pass only skips ahead over already-represented operators.
 ///
 /// # Why the set never repeats an operator
 ///
 /// A voucher is scoped to one `(signer, provider)` lane, and `provider` IS the
-/// operator's `eth_address`. Two admitted nodes of one operator therefore become
+/// candidate's operator. Two admitted nodes of one operator therefore become
 /// two payment lanes on ONE watermark: their concurrent voucher streams regress
 /// each other, and their persisted watermarks collide under one `LaneKey`, last
 /// write winning at the LOWER value. Filling spare slots with a repeat operator
@@ -682,7 +691,7 @@ pub fn admit_sources(ordered: Vec<NodeCandidate>, max_sources: usize) -> Vec<Nod
         if out.len() >= max_sources {
             break;
         }
-        if seen_operators.insert(candidate.eth_address) {
+        if !candidate.operator.is_zero() && seen_operators.insert(candidate.operator) {
             out.push(candidate);
         }
     }
@@ -727,9 +736,9 @@ pub struct DiscoveredHolder {
 pub struct WarmingCandidate {
     /// The candidate proxy's iroh id.
     pub node_id: PublicKey,
-    /// Its Ethereum address — the `--provider-address` a warming lane pays
-    /// and the `operator_sig` is verified against.
-    pub eth_address: Address,
+    /// The operator address its answer's `operator_sig` recovered to: the
+    /// provider a warming lane pays.
+    pub operator: Address,
     /// Measured round-trip time in milliseconds, from the **live discovery
     /// open issued for this request**.
     ///

@@ -384,7 +384,7 @@ fn reset_fetch_artifacts(out: &std::path::Path) -> anyhow::Result<()> {
 }
 
 /// The `decdn get` argv (after the `get` subcommand) to pull `hash` via
-/// AUTO-DISCOVERY — deliberately no `--node-id`/`--addr`/`--provider-address`,
+/// AUTO-DISCOVERY — deliberately no `--node-id`/`--addr`,
 /// so discovery finds both holders. `--operator-registry-address` is what
 /// `resolve_target_node` reads to enumerate the active registry instead.
 /// Carries an explicit `--max-sources` so the journey's intent is visible in

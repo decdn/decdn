@@ -786,9 +786,7 @@ fn build_summary_register_submitted() {
         chain_id: 42,
         operator_registry: Address::repeat_byte(0x22),
         region: "DE".to_string(),
-        registration_nonce: 0,
         multiaddr_count: 1,
-        ed25519_sig: vec![0x22; 64],
         tx: Some(B256::repeat_byte(0x55)),
     };
     let pf = pf_with(Some(2), 100, 10, 100, 10);

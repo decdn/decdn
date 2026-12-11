@@ -388,12 +388,11 @@ impl Drop for PayerTrust {
 }
 
 /// How the command finds a blob's holders, from its flags: the `--node-id`
-/// it pins (with `--provider-address` and any `--addr`), or discovery.
+/// it pins (with any `--addr`), or discovery.
 ///
 /// # Errors
 ///
-/// A [`ResolveConfigFault`] for a malformed `--node-id` or
-/// `--provider-address`, or a `--node-id` without `--provider-address`.
+/// A [`ResolveConfigFault`] for a malformed `--node-id`.
 pub(crate) fn discovery_options(args: &cli::ClientFetchArgs) -> anyhow::Result<DiscoveryOptions> {
     pull_config(args).apply_pay_ahead();
     Ok(DiscoveryOptions {
@@ -405,25 +404,18 @@ pub(crate) fn discovery_options(args: &cli::ClientFetchArgs) -> anyhow::Result<D
     })
 }
 
-/// The node `--node-id` pins, or `None` to discover. `clap` guarantees
-/// `--provider-address` is present alongside `--node-id`.
+/// The node `--node-id` pins, or `None` to discover.
 fn pinned_node(args: &cli::ClientFetchArgs) -> anyhow::Result<Option<PinnedNode>> {
     let Some(raw) = &args.node_id else {
         return Ok(None);
     };
-    let config = |e: anyhow::Error| anyhow::Error::new(ResolveConfigFault(format!("{e:#}")));
-    let node_id = PublicKey::from_str(raw)
-        .map_err(|e| config(anyhow::anyhow!("invalid --node-id {raw:?}: {e}")))?;
-    let provider_raw = args.provider_address.as_deref().ok_or_else(|| {
-        config(anyhow::anyhow!(
-            "--provider-address is required with --node-id"
-        ))
+    let node_id = PublicKey::from_str(raw).map_err(|e| {
+        anyhow::Error::new(ResolveConfigFault(format!(
+            "invalid --node-id {raw:?}: {e}"
+        )))
     })?;
-    let provider =
-        super::chain_ctx::parse_address(provider_raw, "--provider-address").map_err(config)?;
     Ok(Some(PinnedNode {
         node_id,
-        provider,
         addr: args.addr,
     }))
 }
@@ -520,8 +512,8 @@ pub(crate) fn manifest_cap_mb(max_blob_mb: u64) -> u64 {
 ///
 /// With `--node-id` the node is dialed explicitly. Without it, `fetch`
 /// auto-discovers (#936): read the active set from `OperatorRegistry`, open a
-/// random, region-first sample of candidates, and derive `--provider-address` from each
-/// candidate's registry entry, striping across them (#1174).
+/// random, region-first sample of candidates, and pay each node's lane to the
+/// operator its answer recovers to, striping across them (#1174).
 ///
 /// # Errors
 ///
@@ -1201,10 +1193,6 @@ impl FetchHost {
         config_path: Option<&Path>,
         held_key: bool,
     ) -> anyhow::Result<(Self, Option<Delegation>)> {
-        // Before any network or keystore work, reject a flag combination clap
-        // cannot express, naming the flags the user actually typed.
-        common.validate()?;
-
         // Relays: `--relay-url` overrides `network.relay_urls` (#935). Discovery:
         // `[network.discovery]` composes operator resolution legs, else N0 (#936).
         let relays = client_endpoint::resolve_relays(common.relay_url.as_deref(), config_path)?;

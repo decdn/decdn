@@ -1052,7 +1052,7 @@ fn write_dry_run_human_renders_multi_origin_kinds_in_declared_order() -> anyhow:
 fn lookup_candidate(seed: u8, region: &str) -> decdn_client::discovery::NodeCandidate {
     decdn_client::discovery::NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[seed; 32]).public(),
-        eth_address: alloy::primitives::Address::repeat_byte(seed),
+        operator: alloy::primitives::Address::repeat_byte(seed),
         region_hint: decdn_protocol::Region::parse(region),
         multiaddrs: alloy::primitives::Bytes::new(),
     }
@@ -1071,6 +1071,19 @@ fn filter_candidates_exact_node_id_match() {
     let b = lookup_candidate(2, "EU");
     let out = filter_candidates(vec![a.clone(), b], Some(a.node_id), None);
     assert_eq!(out, vec![a]);
+}
+
+/// The listing prints the registry address that claims each node, one row
+/// per claim.
+#[test]
+fn the_lookup_table_prints_each_claimant() {
+    let mut buf = Vec::new();
+    write_lookup_table(&mut buf, &[lookup_candidate(7, "US")]).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains(&alloy::primitives::Address::repeat_byte(7).to_string()),
+        "{text}"
+    );
 }
 
 #[test]

@@ -14,15 +14,16 @@ import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/Sig
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
 import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
-import { IEd25519Verifier } from "./interfaces/IEd25519Verifier.sol";
 import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 
 /// @title OperatorRegistry
-/// @notice Binds iroh NodeIds to operator addresses (ADR 003 § Node Registry)
-///         and holds each operator's TOKEN deposit. Every 7-day epoch the
-///         registry burns `d × k × totalSupply / 1e18` from the deposit of each
-///         participating operator, where `d = max(declaredMbps, floor)`
-///         (ADR 042). Participation gates the DHT and vote credit.
+/// @notice Records the NodeId each operator address claims (ADR 003 § Node
+///         Registry) and holds each operator's TOKEN deposit. A NodeId claim
+///         is the address's own statement: the registry checks no key
+///         ownership, and several addresses may claim one NodeId. Every 7-day
+///         epoch the registry burns `d × k × totalSupply / 1e18` from the
+///         deposit of each participating operator, where
+///         `d = max(declaredMbps, floor)` (ADR 042). Participation gates the DHT and vote credit.
 /// @dev    The charge is lazy. The registry keeps a cumulative rate index
 ///         `I(e) = Σ rate(e')`, one append-only entry per epoch, with
 ///         `rate(e) = k × totalSupply / 1e18` read when epoch `e` is first
@@ -78,10 +79,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @dev Domain tag of the `migrate` acceptance message.
     bytes32 internal constant MIGRATE_TAG = keccak256("decdn.OperatorRegistry.migrate");
 
-    /// @notice Domain tag of the NodeId ownership message the Ed25519 key
-    ///         signs (`registerNode`, `bindNodeId`, `reclaimNodeId`).
-    bytes32 public constant NODE_ID_OWNERSHIP_TAG = keccak256("decdn.OperatorRegistry.nodeIdOwnership");
-
     /// @inheritdoc IOperatorRegistry
     function epochLength() external pure override returns (uint64) {
         return EPOCH_LENGTH;
@@ -94,8 +91,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice The TOKEN deposits are held and burned in.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     IERC20 public immutable token;
-    // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    IEd25519Verifier public immutable ed25519Verifier;
     /// @notice The first epoch of the rate index: the epoch after the one the
     ///         registry was deployed in. No operator participates in the
     ///         deploy epoch, since a run starts the epoch after its join.
@@ -179,9 +174,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     }
 
     mapping(address operator => NodeInfo) internal _nodes;
-    mapping(bytes32 nodeId => address operator) public nodeIdToAddress;
+    /// @notice The NodeId the operator claims, or zero.
     mapping(address operator => bytes32 nodeId) public addressToNodeId;
-    mapping(bytes32 nodeId => uint64) public registrationNonce;
 
     address[] internal _registeredAddrs;
     mapping(address operator => uint256 onePlusIndex) internal _registeredIndex;
@@ -215,21 +209,14 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     event KScaled(uint64 indexed epoch, uint256 oldK, uint256 newK);
     event MinDeclaredMbpsUpdated(uint256 oldValue, uint256 newValue);
 
-    event NodeRegistered(
-        bytes32 indexed nodeId,
-        address indexed ethAddress,
-        bytes multiaddrs,
-        string regionHint,
-        uint64 registrationNonce
-    );
-    /// @notice `ethAddress` holds `nodeId`, bound in `boundEpoch`.
+    event NodeRegistered(bytes32 indexed nodeId, address indexed ethAddress, bytes multiaddrs, string regionHint);
+    /// @notice `ethAddress` claims `nodeId`, bound in `boundEpoch`.
     event NodeIdBound(address indexed ethAddress, bytes32 indexed nodeId, uint64 boundEpoch);
     event NodeMultiaddrUpdated(bytes32 indexed nodeId, bytes multiaddrs);
     // ADR 019 § Terms Acceptance.
     event TermsAccepted(bytes32 indexed nodeId, bytes32 indexed termsHash, uint256 timestamp);
     event CurrentTermsHashUpdated(bytes32 oldHash, bytes32 newHash);
     event NodeDeregistered(bytes32 indexed nodeId);
-    event NodeIdReclaimed(bytes32 indexed nodeId, address indexed previousOwner);
     /// @notice `from` moved its registration, deposit and declaration to `to`.
     event Migrated(address indexed from, address indexed to);
     // ADR 030: region self-attestation.
@@ -249,14 +236,11 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     error DeclaredMbpsTooHigh(uint256 mbps, uint256 ceiling);
     error InsufficientDeposit(uint256 requested, uint256 available);
     error NodeAlreadyRegistered();
-    error NodeIdAlreadyBound(address currentOwner);
     error AddressAlreadyBound(bytes32 currentNodeId);
-    error InvalidEd25519Signature();
     error TermsHashMismatch(bytes32 provided, bytes32 expected);
     error ZeroTermsHash();
     error MultiaddrsTooLarge(uint256 size, uint256 ceiling);
     error NodeNotActive();
-    error NodeIdNotBound(bytes32 nodeId);
     error RegionHintTooLong(uint256 size, uint256 ceiling);
     /// @notice The address migrated its registration away.
     error AddressMigrated(address operator);
@@ -279,25 +263,15 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     // -----------------------------------------------------------------
 
     /// @param token_                   TOKEN (or the beta TOKEN); burnable.
-    /// @param ed25519Verifier_         Verifier for the NodeId ownership proof.
     /// @param admin                    Initial `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE`.
     /// @param k_                       Launch burn share per Mbps per epoch, 18 decimals.
     /// @param currentTermsHash_        Genesis operator-terms hash (ADR 019 § Terms Acceptance).
-    constructor(
-        IERC20 token_,
-        IEd25519Verifier ed25519Verifier_,
-        address admin,
-        uint256 k_,
-        bytes32 currentTermsHash_
-    ) {
-        if (address(token_) == address(0) || address(ed25519Verifier_) == address(0) || admin == address(0)) {
-            revert ZeroAddress();
-        }
+    constructor(IERC20 token_, address admin, uint256 k_, bytes32 currentTermsHash_) {
+        if (address(token_) == address(0) || admin == address(0)) revert ZeroAddress();
         if (k_ == 0) revert KStepOutOfBounds(0, 0);
         if (currentTermsHash_ == bytes32(0)) revert ZeroTermsHash();
 
         token = token_;
-        ed25519Verifier = ed25519Verifier_;
         startEpoch = _epoch() + 1;
         _cum.push(0);
         k = k_;
@@ -456,15 +430,16 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice Register the caller's node. Needs no deposit: an origin
     ///         registers and never funds one. A caller whose deposit covers
     ///         one epoch at the current rate also joins from the next epoch.
+    /// @param nodeId    The NodeId the caller claims. Other addresses may
+    ///        claim the same NodeId.
     /// @param termsHash Operator-terms hash the caller accepts. Must equal
     ///        `currentTermsHash` (ADR 019 § Terms Acceptance).
-    function registerNode(
-        bytes32 nodeId,
-        bytes calldata multiaddrs,
-        string calldata regionHint,
-        bytes32 termsHash,
-        bytes calldata ed25519Signature
-    ) external nonReentrant whenNotPaused burnsCharges {
+    function registerNode(bytes32 nodeId, bytes calldata multiaddrs, string calldata regionHint, bytes32 termsHash)
+        external
+        nonReentrant
+        whenNotPaused
+        burnsCharges
+    {
         if (termsHash != currentTermsHash) revert TermsHashMismatch(termsHash, currentTermsHash);
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
         if (nodeId == bytes32(0)) revert ZeroNodeId();
@@ -475,12 +450,10 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
             revert RegionHintTooLong({ size: bytes(regionHint).length, ceiling: MAX_REGION_HINT_BYTES });
         }
         if (_nodes[msg.sender].active) revert NodeAlreadyRegistered();
-        _checkBindingOneToOne(nodeId);
-        uint64 usedRegistrationNonce = _verifyEd25519OwnershipSignature(nodeId, ed25519Signature);
+        bytes32 currentBinding = addressToNodeId[msg.sender];
+        if (currentBinding != bytes32(0) && currentBinding != nodeId) revert AddressAlreadyBound(currentBinding);
 
-        uint64 epoch = _epoch();
-        if (addressToNodeId[msg.sender] != nodeId) nodeIdBoundEpoch[msg.sender] = epoch;
-        nodeIdToAddress[nodeId] = msg.sender;
+        if (currentBinding != nodeId) nodeIdBoundEpoch[msg.sender] = _epoch();
         addressToNodeId[msg.sender] = nodeId;
 
         NodeInfo storage info = _nodes[msg.sender];
@@ -495,7 +468,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         _tryJoin(msg.sender, a);
         _accounts[msg.sender] = a;
 
-        emit NodeRegistered(nodeId, msg.sender, multiaddrs, regionHint, usedRegistrationNonce);
+        emit NodeRegistered(nodeId, msg.sender, multiaddrs, regionHint);
         emit NodeIdBound(msg.sender, nodeId, nodeIdBoundEpoch[msg.sender]);
         // forge-lint: disable-next-line(block-timestamp)
         emit TermsAccepted(nodeId, termsHash, block.timestamp);
@@ -508,67 +481,22 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         if (!info.active) revert NodeNotActive();
         bytes32 nodeId = info.nodeId;
         info.active = false;
-        registrationNonce[nodeId] += 1;
         _removeFromRegisteredSet(msg.sender);
         _leave(msg.sender);
         emit NodeDeregistered(nodeId);
     }
 
-    /// @notice Bind a new NodeId to the caller (iroh key rotation). Records
+    /// @notice Claim a new NodeId for the caller (iroh key rotation). Records
     ///         the bind epoch.
-    function bindNodeId(bytes32 nodeId, bytes calldata ed25519Signature) external nonReentrant whenNotPaused {
+    function bindNodeId(bytes32 nodeId) external nonReentrant whenNotPaused {
         if (nodeId == bytes32(0)) revert ZeroNodeId();
         if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
-        address nodeIdOwner = nodeIdToAddress[nodeId];
-        if (nodeIdOwner != address(0) && nodeIdOwner != msg.sender) revert NodeIdAlreadyBound(nodeIdOwner);
 
-        _verifyEd25519OwnershipSignature(nodeId, ed25519Signature);
-
-        bytes32 oldNodeId = addressToNodeId[msg.sender];
-        if (oldNodeId != bytes32(0) && oldNodeId != nodeId) {
-            delete nodeIdToAddress[oldNodeId];
-            registrationNonce[oldNodeId] += 1;
-        }
-        if (oldNodeId != nodeId) nodeIdBoundEpoch[msg.sender] = _epoch();
-
-        nodeIdToAddress[nodeId] = msg.sender;
+        if (addressToNodeId[msg.sender] != nodeId) nodeIdBoundEpoch[msg.sender] = _epoch();
         addressToNodeId[msg.sender] = nodeId;
         if (_nodes[msg.sender].active) _nodes[msg.sender].nodeId = nodeId;
 
         emit NodeIdBound(msg.sender, nodeId, nodeIdBoundEpoch[msg.sender]);
-    }
-
-    /// @notice Take a NodeId back from its current holder with the NodeId's
-    ///         own Ed25519 proof. A holder registered under it leaves the
-    ///         registry and its run ends. An address that migrated away
-    ///         cannot reclaim.
-    function reclaimNodeId(bytes32 nodeId, bytes calldata ed25519Signature)
-        external
-        nonReentrant
-        whenNotPaused
-        burnsCharges
-    {
-        if (nodeId == bytes32(0)) revert ZeroNodeId();
-        if (migratedTo[msg.sender] != address(0)) revert AddressMigrated(msg.sender);
-        address currentHolder = nodeIdToAddress[nodeId];
-        if (currentHolder == address(0)) revert NodeIdNotBound(nodeId);
-
-        _verifyEd25519OwnershipSignature(nodeId, ed25519Signature);
-
-        NodeInfo storage info = _nodes[currentHolder];
-        if (info.nodeId == nodeId) {
-            if (info.active) {
-                info.active = false;
-                _removeFromRegisteredSet(currentHolder);
-                _leave(currentHolder);
-                emit NodeDeregistered(nodeId);
-            }
-            info.nodeId = bytes32(0);
-        }
-        delete nodeIdToAddress[nodeId];
-        delete addressToNodeId[currentHolder];
-
-        emit NodeIdReclaimed(nodeId, currentHolder);
     }
 
     /// @notice Move the caller's registration, NodeId, deposit and
@@ -577,9 +505,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     ///         already holds joins the moved one, so funding the target cannot
     ///         block the move. The caller settles first. A run in progress
     ///         carries over, but tenure restarts at the current epoch, and
-    ///         `newAddress` holds no capacity until the next one. The move
-    ///         increments the NodeId's registration nonce. The caller can never
-    ///         register again.
+    ///         `newAddress` holds no capacity until the next one. The caller can
+    ///         never register again.
     /// @param acceptance `newAddress`'s signature (EOA or ERC-1271) over
     ///        `migrationDigest(msg.sender, newAddress)`. It accepts the move
     ///        and the current operator terms.
@@ -630,12 +557,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         oldInfo.active = false;
         oldInfo.nodeId = bytes32(0);
 
-        nodeIdToAddress[nodeId] = newAddress;
         addressToNodeId[newAddress] = nodeId;
         delete addressToNodeId[from];
-        // Every ownership signature made for the NodeId before the move dies
-        // with it, whatever address it names.
-        registrationNonce[nodeId] += 1;
         uint64 boundEpoch = nodeIdBoundEpoch[from];
         nodeIdBoundEpoch[newAddress] = boundEpoch;
         delete nodeIdBoundEpoch[from];
@@ -855,12 +778,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
         return _nodes[ethAddress];
     }
 
-    function isActiveNode(bytes32 nodeId) external view returns (bool) {
-        address ethAddress = nodeIdToAddress[nodeId];
-        if (ethAddress == address(0)) return false;
-        return isActive(ethAddress);
-    }
-
     function getRegisteredNodeCount() external view returns (uint256) {
         return _registeredAddrs.length;
     }
@@ -1050,28 +967,6 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     // -----------------------------------------------------------------
     // Internal: registry helpers
     // -----------------------------------------------------------------
-
-    function _checkBindingOneToOne(bytes32 nodeId) internal view {
-        address nodeIdOwner = nodeIdToAddress[nodeId];
-        if (nodeIdOwner != address(0) && nodeIdOwner != msg.sender) revert NodeIdAlreadyBound(nodeIdOwner);
-        bytes32 currentBinding = addressToNodeId[msg.sender];
-        if (currentBinding != bytes32(0) && currentBinding != nodeId) revert AddressAlreadyBound(currentBinding);
-    }
-
-    /// @dev Verify the NodeId key's signature over
-    ///      `keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this),
-    ///      nodeId, msg.sender, block.chainid, registrationNonce[nodeId]))`,
-    ///      then consume the nonce. A signature therefore names one registry,
-    ///      one wallet and one use: no other deployment, call or later call
-    ///      accepts it.
-    function _verifyEd25519OwnershipSignature(bytes32 nodeId, bytes calldata sig) internal returns (uint64 nonce) {
-        nonce = registrationNonce[nodeId];
-        bytes32 messageHash = keccak256(
-            abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this), nodeId, msg.sender, block.chainid, nonce)
-        );
-        if (!ed25519Verifier.verify(nodeId, messageHash, sig)) revert InvalidEd25519Signature();
-        registrationNonce[nodeId] = nonce + 1;
-    }
 
     function _addToRegisteredSet(address operator) internal {
         if (_registeredIndex[operator] != 0) return;

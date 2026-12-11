@@ -12,7 +12,7 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 |----------|---------|-----|
 | `Token` | ERC20 with permit and burn; 1B minted once at genesis, supply only falls | [026](../adr/026-tokenomics.md) |
 | `BetaToken` | The closed beta's TOKEN: moves only from the distributor to listed operators, between them and `OperatorRegistry`, and into burns | [042](../adr/042-participation-and-capacity-burn.md) |
-| `OperatorRegistry` | NodeId registry and operator TOKEN deposits; burns `max(declaredMbps, floor) × k × totalSupply` per participating operator each epoch, and supplies participation, the per-epoch capacity and the network capacity total that `DecdnGovernor` reads; `poke` settles a lapse | [042](../adr/042-participation-and-capacity-burn.md), [036](../adr/036-capacity-voting-weight.md) |
+| `OperatorRegistry` | The NodeId each operator claims, and operator TOKEN deposits; burns `max(declaredMbps, floor) × k × totalSupply` per participating operator each epoch, and supplies participation, the per-epoch capacity and the network capacity total that `DecdnGovernor` reads; `poke` settles a lapse | [042](../adr/042-participation-and-capacity-burn.md), [036](../adr/036-capacity-voting-weight.md) |
 | `FeeRouter` | Fee-recipient router: `deposit` pays the whole amount to the fee recipient; `setFeeRecipient` (a sensitive proposal) and pause | [026](../adr/026-tokenomics.md), [016](../adr/016-contract-interactions.md#contract-feerouter) |
 | `CctpSweepReceiver` | Stateless CCTP V2 bridge adapter: receives a sweep, makes one `FeeRouter` deposit, and logs each operator's part with `SweepReceived` | [016](../adr/016-contract-interactions.md#bridge-adapters) |
 | `PaymentPool` | Payment-chain USDC pool with off-chain vouchers and on-chain redemption; pays `operatorBps` at redemption and sweeps the rest over CCTP, up to 32 operators per transfer. Built on the bridge-neutral `PaymentPoolBase` | [003](../adr/003-payments.md) |
@@ -22,7 +22,6 @@ Deployable contracts in [`src/`](src/). `PaymentPool` runs on each payment chain
 | `ContentBlacklist` | Regional notice lists of one-way deny tags, each written only by the body the foundation registers for that region, plus an append-only mutation ledger nodes follow | [011](../adr/011-content-takedown.md) |
 | `PublisherRegistry` | Permissionless namespace creation and two-step namespace ownership transfer | [002](../adr/002-content-addressing.md) |
 | `DecdnGovernor` | Capacity-weighted on-chain governor with a Timelock executor; sensitive proposals need two thirds of votes cast, a 20% quorum and a 7-day delay | [036](../adr/036-capacity-voting-weight.md), [009](../adr/009-governance.md) |
-| `Ed25519Verifier` | RFC 8032 PureEdDSA verifier (crypto-lib EIP-6565) with strict canonicalization guards | — |
 
 Library:
 
@@ -35,12 +34,12 @@ Library:
 contracts/
   src/            — contracts (PaymentPoolBase abstract) + 1 library
     interfaces/   — frozen external surfaces (I*.sol), including the CCTP V2 calls
-  test/           — Foundry suite (*.t.sol + mocks/ + ed25519-vectors/)
+  test/           — Foundry suite (*.t.sol + mocks/)
   testnet/        — LoopbackCctp (same-chain CCTP for local deploys)
   script/         — DeployProtocol (governance chain), DeployPaymentPool (each
                     payment chain), BaseProtocolDeploy,
                     TransitionToGovernor, DistributeToken (one-time operator budgets)
-  lib/            — submodules: openzeppelin-contracts, forge-std, crypto-lib
+  lib/            — submodules: openzeppelin-contracts, forge-std
 ```
 
 `TransitionToGovernor` broadcasts nothing. It prints the Timelock calldata for a
@@ -93,4 +92,3 @@ Git submodules under `lib/`:
 
 - **openzeppelin-contracts** (v5.1.0) — AccessControl, ERC20, Governor, Timelock, SafeERC20.
 - **forge-std** — Foundry test/script standard library.
-- **crypto-lib** — Smoo.th Ed25519 (EIP-6565) and SHA-512 primitives backing `Ed25519Verifier`.

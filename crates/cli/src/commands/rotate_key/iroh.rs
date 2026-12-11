@@ -1,10 +1,10 @@
 //! `decdn node rotate-key --key iroh` — rebind the wire `NodeId`
 //! (`appendix-operator-key-rotation.md` § iroh node-key rotation only).
 //!
-//! One transaction. The registry's `bindNodeId` deletes the old
-//! `nodeId → address` mapping and writes the new one in the same call, so the
-//! two ids swap atomically and the operator always has exactly one bound id
-//! mid-rotation. Everything keyed on the Ethereum address (the deposit, the
+//! One transaction. The registry's `bindNodeId` replaces the address's node-id
+//! claim in one call, so the operator always claims exactly one id
+//! mid-rotation. The claim needs no signature from the node key. Everything
+//! keyed on the Ethereum address (the deposit, the
 //! declared capacity, the tenure, every open payment pool, and every voucher
 //! already signed against one) is untouched, because the address does not
 //! change. The registry records the epoch of the new binding (`boundEpoch` in
@@ -27,10 +27,9 @@
 //! the outage the runbook's drain and stop already cover.
 //!
 //! So the new key is *staged* — generated into a temp file that
-//! [`decdn_common::identity::StagedNodeKey`] removes on drop — signed from
-//! while still staged, and committed only after the receipt carries a
-//! `NodeIdBound` log. A `--dry-run` produces genuine signatures over a genuine
-//! key and still writes nothing — literally nothing, not even `data_dir`
+//! [`decdn_common::identity::StagedNodeKey`] removes on drop — and committed
+//! only after the receipt carries a `NodeIdBound` log. A `--dry-run` names a
+//! genuine key and still writes nothing — literally nothing, not even `data_dir`
 //! itself: staging would create it as a side effect of `ensure_data_dir`, so a
 //! preview generates the key in memory only (see [`NewKey::Preview`]) rather
 //! than going through the stage that a real run uses.
@@ -45,14 +44,13 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use alloy::primitives::{Address, B256, Bytes};
+use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol_types::SolEvent as _;
 use anyhow::Context;
 use decdn_common::cli;
 use decdn_common::identity::{self, StagedNodeKey};
-use decdn_incentive::node_register;
 use decdn_incentive::operator_registry::OperatorRegistry;
 use decdn_incentive::tx::SendOutcome;
 
@@ -75,9 +73,8 @@ pub(crate) async fn run(
     let provider =
         decdn_client::provider::build_provider(&resolved.rpc_url, resolved.chain_id, &signer)?;
 
-    // Stage (or load, or preview-in-memory) the key BEFORE the nonce reads:
-    // `registrationNonce` is keyed on the id being bound, so the id has to
-    // exist first.
+    // Stage (or load, or preview-in-memory) the key before the plan: the plan
+    // names the id being bound.
     let mut new_key = NewKey::acquire(
         &resolved.data_dir,
         args.bind_existing,
@@ -121,13 +118,9 @@ pub(crate) async fn run(
     // the hash rather than read as "nothing happened".
     let mut outcome = SendOutcome::NotSent;
     let sent = decdn_incentive::tx::send_for_receipt(
-        OperatorRegistry::new(registry_addr, &provider)
-            .bindNodeId(plan.new_node_id, Bytes::from(plan.ed25519_sig.clone())),
+        OperatorRegistry::new(registry_addr, &provider).bindNodeId(plan.new_node_id),
         "bindNodeId",
-        Some(
-            "most likely the new nodeId is already bound to another address, or the ownership \
-             digest was mis-built",
-        ),
+        Some("most likely the operator address migrated away or the registry is paused"),
         &mut outcome,
     )
     .await;
@@ -248,8 +241,8 @@ fn gate_and_install(
     match new_key.commit() {
         Ok(archived) => Ok(archived),
         Err(err) => {
-            // `confirm_bound` just PROVED `nodeIdToAddress[new_node_id] ==
-            // operator`, so this is the one post-send path where the chain
+            // `confirm_bound` just PROVED `addressToNodeId[operator] ==
+            // new_node_id`, so this is the one post-send path where the chain
             // definitely names this key. Park it rather than destroy it: recovery
             // becomes a `mv` instead of a second
             // `bindNodeId`. That matters most in
@@ -337,7 +330,7 @@ fn report(plan: &Plan, json: bool, o: &RunOutcome<'_>) {
 ///
 /// `maybe_effected()` is false for `NotSent`, `Rejected` (never reached the
 /// mempool) and `Reverted` (mined, but moved no state — the sharper case, since
-/// it burned gas yet left `nodeIdToAddress` untouched). In all three the key is
+/// it burned gas yet left `addressToNodeId` untouched). In all three the key is
 /// genuinely worthless, and preserving it would only litter the data dir with
 /// key material.
 fn park_key_if_effected(key: &mut NewKey, outcome: &SendOutcome, plan: &Plan) -> Option<PathBuf> {
@@ -392,11 +385,8 @@ fn reject_eth_only_flags(args: &cli::RotateKeyArgs) -> anyhow::Result<()> {
 
 /// The key this run binds, and whether committing it replaces `node.secret`.
 ///
-/// Both arms have to sign before the transaction is sent, which is why this is
-/// an enum over a signing capability rather than over a `SecretKey`: a staged
-/// key deliberately does not hand out its secret
-/// ([`StagedNodeKey::sign`]), so "sign with whichever key we are binding" is the
-/// only shape both arms fit.
+/// A staged key does not hand out its secret, so this is an enum over where
+/// the key lives rather than over a `SecretKey`.
 enum NewKey {
     /// Freshly generated, living in a temp file. Committing archives the
     /// current `node.secret` and installs this one; dropping removes the temp.
@@ -465,13 +455,6 @@ impl NewKey {
         B256::from_slice(public.as_bytes())
     }
 
-    fn sign(&self, msg: &[u8]) -> [u8; 64] {
-        match self {
-            Self::Staged(k) => k.sign(msg).to_bytes(),
-            Self::Existing(k) | Self::Preview(k) => k.sign(msg).to_bytes(),
-        }
-    }
-
     /// Install the key, returning the archive path of the one it replaced.
     /// `None` means nothing was archived — either a fresh install, or the
     /// `--bind-existing` no-op.
@@ -531,8 +514,7 @@ impl NewKey {
     }
 }
 
-/// Everything read from chain plus the ownership signature, assembled before the
-/// confirmation gate so the operator is shown the real transaction. Owned so
+/// Everything read from chain, assembled before the confirmation gate so the operator is shown the real transaction. Owned so
 /// [`write_plan`] and [`write_disclosure`] are testable without a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -550,15 +532,9 @@ pub(crate) struct Plan {
     /// Whether this run generated the new key (and so will replace
     /// `node.secret`) or is binding one already on disk.
     pub(crate) generated: bool,
-    pub(crate) registration_nonce: u64,
-    pub(crate) ed25519_sig: Vec<u8>,
 }
 
-/// Read the binding state, refuse the runs the contract would revert or that
-/// would be a no-op, then build the ownership signature.
-///
-/// The nonce is read even on a dry run: it is an input to the digest, and a
-/// preview that signed over an invented nonce would not be a preview of anything.
+/// Read the binding state and refuse the runs that would be a no-op.
 async fn build_plan<P: Provider + Clone>(
     provider: &P,
     signer: &PrivateKeySigner,
@@ -598,51 +574,11 @@ async fn build_plan<P: Provider + Clone>(
         },
     );
 
-    // Pre-check the `NodeIdAlreadyBound` revert. `addressToNodeId` above cannot
-    // see this: it answers the other direction, so a collision with a DIFFERENT
-    // operator's binding is invisible there.
-    let holder = registry
-        .nodeIdToAddress(new_node_id)
-        .call()
-        .await
-        .with_context(|| ctx("nodeIdToAddress"))?;
-    anyhow::ensure!(
-        holder == Address::ZERO || holder == operator,
-        "node id {new_node_id} is already bound to {holder:#x}, so `bindNodeId` would revert \
-         NodeIdAlreadyBound.{}",
-        if bind_existing {
-            " Another operator holds the key on disk here; it cannot be bound to this address."
-        } else {
-            " Re-run to generate a different key — a collision with a legitimate other owner is \
-             not retryable in place."
-        },
-    );
-
     let info = registry
         .getNodeByAddress(operator)
         .call()
         .await
         .with_context(|| ctx("getNodeByAddress"))?;
-    // Keyed on the NEW id. Usually 0 for a fresh key, but not necessarily — an
-    // id that was bound and unbound before carries a bumped nonce, and signing
-    // over 0 there reverts `InvalidEd25519Signature`.
-    let registration_nonce = registry
-        .registrationNonce(new_node_id)
-        .call()
-        .await
-        .with_context(|| ctx("registrationNonce"))?;
-
-    // ed25519 ownership proof, signed by the key being bound over the contract's
-    // digest. The operator address is inside the preimage, so the proof cannot
-    // be replayed by another submitter.
-    let digest = node_register::ownership_message_digest(
-        registry_addr,
-        new_node_id,
-        operator,
-        chain_id,
-        registration_nonce,
-    );
-    let ed25519_sig = new_key.sign(digest.as_slice()).to_vec();
 
     Ok(Plan {
         operator_registry: registry_addr,
@@ -652,8 +588,6 @@ async fn build_plan<P: Provider + Clone>(
         active: info.active,
         new_node_id,
         generated: new_key.generated(),
-        registration_nonce,
-        ed25519_sig,
     })
 }
 
@@ -829,8 +763,6 @@ pub(crate) fn write_plan(
             "generated_key": p.generated,
             "preview_key": preview_key,
             "active": p.active,
-            "registration_nonce": p.registration_nonce,
-            "ed25519_sig": format!("0x{}", alloy::hex::encode(&p.ed25519_sig)),
             "bind_tx": tx_hex,
             "archived_key": archived_str,
         });
@@ -845,8 +777,6 @@ pub(crate) fn write_plan(
     writeln!(w, "generated_key={}", p.generated)?;
     writeln!(w, "preview_key={preview_key}")?;
     writeln!(w, "active={}", p.active)?;
-    writeln!(w, "registration_nonce={}", p.registration_nonce)?;
-    writeln!(w, "ed25519_sig=0x{}", alloy::hex::encode(&p.ed25519_sig))?;
     match tx_hex {
         Some(h) => writeln!(w, "bind_tx={h}")?,
         // Deliberately not `skipped`: the transaction may be in the mempool.

@@ -13,7 +13,7 @@
 //! What they do share is the failure this command exists to prevent. A node
 //! whose local key is not the on-chain-bound one is **unroutable**: peers and
 //! clients resolve a serving node to its operator through the binding
-//! (`nodeIdToAddress`), so a node serving under any other key gets no routed
+//! (`addressToNodeId`), so a node serving under any other key gets no routed
 //! traffic and no client accepts its signed responses. The node looks healthy
 //! while it earns nothing. A key change always passes through that state
 //! between the chain write and the next daemon restart, which is why the

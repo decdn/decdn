@@ -10,11 +10,7 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { OperatorRegistry } from "../src/OperatorRegistry.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { SunsettingPausable } from "../src/SunsettingPausable.sol";
-import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 import { Token } from "../src/Token.sol";
-
-import { MockEd25519Verifier } from "./mocks/MockEd25519Verifier.sol";
 
 /// @notice Shared deployment and helpers for the `OperatorRegistry` suites.
 /// @dev    `k = 1e9` with the 1B genesis supply gives a rate of exactly 1
@@ -33,7 +29,6 @@ abstract contract OperatorRegistryFixture is Test {
     address internal constant SINK = address(0x5111C);
 
     Token internal token;
-    MockEd25519Verifier internal verifier;
     OperatorRegistry internal registry;
 
     address internal admin = address(0xA11CE);
@@ -43,8 +38,7 @@ abstract contract OperatorRegistryFixture is Test {
     function setUp() public virtual {
         vm.warp(START_TS);
         token = new Token(admin);
-        verifier = new MockEd25519Verifier();
-        registry = new OperatorRegistry(token, verifier, admin, K, TERMS_HASH);
+        registry = new OperatorRegistry(token, admin, K, TERMS_HASH);
         e0 = _ep();
 
         bytes32 pauser = registry.PAUSER_ROLE();
@@ -84,7 +78,7 @@ abstract contract OperatorRegistryFixture is Test {
 
     function _register(address op) internal {
         vm.prank(op);
-        registry.registerNode(_nodeId(op), hex"c0ffee", "us-east", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), hex"c0ffee", "us-east", TERMS_HASH);
     }
 
     function _fund(address op, uint256 amount) internal {
@@ -134,7 +128,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
     function test_constructor_initialState() public view {
         assertEq(address(registry.token()), address(token));
-        assertEq(address(registry.ed25519Verifier()), address(verifier));
         assertEq(registry.startEpoch(), e0 + 1, "the index starts the epoch after deploy");
         assertEq(registry.k(), K);
         assertEq(registry.minDeclaredMbps(), 100);
@@ -165,7 +158,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     ///         epoch 1 and an operator joining in epoch 0 pays from epoch 1.
     function test_deployInEpochZero_chargesFromEpochOne() public {
         vm.warp(1000);
-        OperatorRegistry early = new OperatorRegistry(token, verifier, admin, K, TERMS_HASH);
+        OperatorRegistry early = new OperatorRegistry(token, admin, K, TERMS_HASH);
         assertEq(early.startEpoch(), 1);
         assertEq(early.currentRate(), RATE0);
         assertEq(early.cumulativeRate(0), 0);
@@ -174,7 +167,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.startPrank(op);
         token.approve(address(early), type(uint256).max);
         early.fund(op, 1000e18);
-        early.registerNode(_nodeId(op), hex"", "", TERMS_HASH, hex"01");
+        early.registerNode(_nodeId(op), hex"", "", TERMS_HASH);
         early.declareMbps(0);
         vm.stopPrank();
         assertEq(early.participatingSince(op), 1);
@@ -193,7 +186,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     ///         the step's limits measure from the launch `k`.
     function test_scaleK_inDeployEpochZero() public {
         vm.warp(1000);
-        OperatorRegistry early = new OperatorRegistry(token, verifier, admin, K, TERMS_HASH);
+        OperatorRegistry early = new OperatorRegistry(token, admin, K, TERMS_HASH);
         vm.prank(admin);
         early.scaleK(12_000, 0);
         assertEq(early.k(), 1.2e9);
@@ -206,21 +199,19 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
     function test_constructor_revertsOnZeroAddresses() public {
         vm.expectRevert(OperatorRegistry.ZeroAddress.selector);
-        new OperatorRegistry(IERC20(address(0)), verifier, admin, K, TERMS_HASH);
+        new OperatorRegistry(IERC20(address(0)), admin, K, TERMS_HASH);
         vm.expectRevert(OperatorRegistry.ZeroAddress.selector);
-        new OperatorRegistry(token, IEd25519Verifier(address(0)), admin, K, TERMS_HASH);
-        vm.expectRevert(OperatorRegistry.ZeroAddress.selector);
-        new OperatorRegistry(token, verifier, address(0), K, TERMS_HASH);
+        new OperatorRegistry(token, address(0), K, TERMS_HASH);
     }
 
     function test_constructor_revertsOnZeroK() public {
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.KStepOutOfBounds.selector, 0, 0));
-        new OperatorRegistry(token, verifier, admin, 0, TERMS_HASH);
+        new OperatorRegistry(token, admin, 0, TERMS_HASH);
     }
 
     function test_constructor_revertsOnZeroTermsHash() public {
         vm.expectRevert(OperatorRegistry.ZeroTermsHash.selector);
-        new OperatorRegistry(token, verifier, admin, K, bytes32(0));
+        new OperatorRegistry(token, admin, K, bytes32(0));
     }
 
     function test_frozenConstants_readable() public view {
@@ -259,7 +250,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         (bytes32 nodeId, bool active) = registry.nodeIdOf(op);
         assertEq(nodeId, _nodeId(op));
         assertTrue(active);
-        assertTrue(registry.isActiveNode(_nodeId(op)));
     }
 
     function test_register_withoutDeposit_thenFund_joinsFromNextEpoch() public {
@@ -570,7 +560,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         token.approve(address(registry), c.dep);
         registry.declareMbps(c.mbps);
         registry.fund(c.op, c.dep);
-        registry.registerNode(_nodeId(c.op), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(c.op), hex"", "", TERMS_HASH);
         vm.stopPrank();
         c.p = _ep();
         assertEq(registry.participatingSince(c.op), c.p + 1);
@@ -730,7 +720,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         token.approve(address(registry), dep);
         registry.declareMbps(m);
         registry.fund(op, dep);
-        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH);
         vm.stopPrank();
 
         _idleWithBurns(uint64(bound(skip, 1, 40)), burnMask);
@@ -941,8 +931,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertEq(registry.participatingSince(op), 0);
         assertEq(registry.floorMbps(op), 0);
         assertEq(registry.getRegisteredNodeCount(), 0);
-        // One for the registration signature, one for the deregister.
-        assertEq(registry.registrationNonce(_nodeId(op)), 2);
 
         _warpEpochs(4);
         assertEq(registry.projectedDeposit(op), 800e18, "no charge after leaving");
@@ -978,7 +966,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         _warpEpochs(3);
         assertFalse(registry.isActive(origin));
         assertFalse(registry.isParticipating(origin, e0 + 1));
-        assertFalse(registry.isActiveNode(_nodeId(origin)));
         assertEq(registry.declaredMbpsAtEpoch(origin, _ep()), 0);
         assertEq(registry.projectedDeposit(origin), 0);
 
@@ -1222,7 +1209,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     }
 
     function test_scaleK_neverReachesZero() public {
-        OperatorRegistry tiny = new OperatorRegistry(token, verifier, admin, 1, TERMS_HASH);
+        OperatorRegistry tiny = new OperatorRegistry(token, admin, 1, TERMS_HASH);
         vm.prank(admin);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.KStepOutOfBounds.selector, 0, 1));
         tiny.scaleK(5000, e0);
@@ -1393,13 +1380,11 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
 
         vm.startPrank(fresh);
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.registerNode(_nodeId(fresh), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(fresh), hex"", "", TERMS_HASH);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         registry.declareMbps(200);
         vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.bindNodeId(_nodeId(fresh), hex"01");
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        registry.reclaimNodeId(_nodeId(op), hex"01");
+        registry.bindNodeId(_nodeId(fresh));
         vm.stopPrank();
 
         vm.startPrank(op);
@@ -1535,7 +1520,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         bytes32 stale = keccak256("decdn operator terms v0");
         vm.prank(op);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TermsHashMismatch.selector, stale, TERMS_HASH));
-        registry.registerNode(_nodeId(op), hex"", "", stale, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "", stale);
     }
 
     function test_setCurrentTermsHash_bindsNewRegistrantsOnly() public {
@@ -1549,9 +1534,9 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         address op = _newOp("op");
         vm.prank(op);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.TermsHashMismatch.selector, TERMS_HASH, next));
-        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH);
         vm.prank(op);
-        registry.registerNode(_nodeId(op), hex"", "", next, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "", next);
         assertTrue(registry.isRegistered(op));
     }
 
@@ -1568,7 +1553,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
     function test_registerNode_storesNodeInfo() public {
         address op = _newOp("op");
         vm.expectEmit(true, true, false, true, address(registry));
-        emit OperatorRegistry.NodeRegistered(_nodeId(op), op, hex"c0ffee", "us-east", 0);
+        emit OperatorRegistry.NodeRegistered(_nodeId(op), op, hex"c0ffee", "us-east");
         _register(op);
         OperatorRegistry.NodeInfo memory info = registry.getNodeByAddress(op);
         assertEq(info.nodeId, _nodeId(op));
@@ -1576,7 +1561,6 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         assertTrue(info.active);
         assertEq(info.multiaddrs, hex"c0ffee");
         assertEq(info.regionHint, "us-east");
-        assertEq(registry.nodeIdToAddress(_nodeId(op)), op);
         assertEq(registry.addressToNodeId(op), _nodeId(op));
     }
 
@@ -1584,45 +1568,78 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         address op = _newOp("op");
         vm.startPrank(op);
         vm.expectRevert(OperatorRegistry.ZeroNodeId.selector);
-        registry.registerNode(bytes32(0), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(bytes32(0), hex"", "", TERMS_HASH);
 
         bytes memory big = new bytes(MAX_MULTIADDR + 1);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.MultiaddrsTooLarge.selector, MAX_MULTIADDR + 1, 1024));
-        registry.registerNode(_nodeId(op), big, "", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), big, "", TERMS_HASH);
 
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.RegionHintTooLong.selector, 17, 16));
-        registry.registerNode(_nodeId(op), hex"", "0123456789abcdefg", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "0123456789abcdefg", TERMS_HASH);
         vm.stopPrank();
-
-        verifier.setAccept(false);
-        vm.prank(op);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH, hex"01");
-        verifier.setAccept(true);
 
         _register(op);
         vm.prank(op);
         vm.expectRevert(OperatorRegistry.NodeAlreadyRegistered.selector);
-        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "", TERMS_HASH);
     }
 
-    function test_registerNode_nodeIdAndAddressOneToOne() public {
-        address a = _onboard("a", 0, 0);
-        address b = _newOp("b");
-        vm.prank(b);
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.NodeIdAlreadyBound.selector, a));
-        registry.registerNode(_nodeId(a), hex"", "", TERMS_HASH, hex"01");
+    // -----------------------------------------------------------------
+    // NodeId claims: several addresses may claim one NodeId
+    // -----------------------------------------------------------------
 
+    function test_registerNode_twoAddressesClaimOneNodeId() public {
+        bytes32 shared = keccak256("shared");
+        address a = _newOp("a");
+        address b = _newOp("b");
+        _fund(a, 1000e18);
+        _fund(b, 1000e18);
+        vm.prank(a);
+        registry.registerNode(shared, hex"", "", TERMS_HASH);
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit OperatorRegistry.NodeRegistered(shared, b, hex"", "");
+        vm.prank(b);
+        registry.registerNode(shared, hex"", "", TERMS_HASH);
+        _warpEpochs(1);
+
+        assertTrue(registry.isActive(a));
+        assertTrue(registry.isActive(b));
+        (bytes32 nodeIdA, bool activeA) = registry.nodeIdOf(a);
+        (bytes32 nodeIdB, bool activeB) = registry.nodeIdOf(b);
+        assertEq(nodeIdA, shared);
+        assertEq(nodeIdB, shared);
+        assertTrue(activeA);
+        assertTrue(activeB);
+        assertEq(registry.getRegisteredNodeCount(), 2);
+    }
+
+    function test_bindNodeId_toNodeIdAnotherAddressClaims() public {
+        address a = _onboard("a", 0, 0);
+        address b = _onboard("b", 0, 0);
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit OperatorRegistry.NodeIdBound(b, _nodeId(a), e0);
+        vm.prank(b);
+        registry.bindNodeId(_nodeId(a));
+
+        assertEq(registry.addressToNodeId(a), _nodeId(a), "the first claim stands");
+        assertEq(registry.addressToNodeId(b), _nodeId(a));
+        assertEq(registry.getNodeByAddress(b).nodeId, _nodeId(a));
+        assertTrue(registry.isRegistered(a));
+        assertTrue(registry.isRegistered(b));
+    }
+
+    function test_registerNode_otherNodeIdThanCurrentClaimReverts() public {
+        address a = _onboard("a", 0, 0);
         vm.prank(a);
         registry.deregisterNode();
         bytes32 other = keccak256("other");
         vm.prank(a);
         vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.AddressAlreadyBound.selector, _nodeId(a)));
-        registry.registerNode(other, hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(other, hex"", "", TERMS_HASH);
     }
 
     // -----------------------------------------------------------------
-    // NodeId binding: bind epoch, rebind, reclaim
+    // NodeId binding: bind epoch, rebind
     // -----------------------------------------------------------------
 
     function test_nodeIdBoundEpoch_recordedAndEmitted() public {
@@ -1638,12 +1655,9 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.expectEmit(true, true, false, true, address(registry));
         emit OperatorRegistry.NodeIdBound(op, rotated, e0 + 2);
         vm.prank(op);
-        registry.bindNodeId(rotated, hex"01");
+        registry.bindNodeId(rotated);
         assertEq(registry.nodeIdBoundEpoch(op), e0 + 2);
-        assertEq(registry.nodeIdToAddress(_nodeId(op)), address(0));
-        // One for the registration signature, one for the release.
-        assertEq(registry.registrationNonce(_nodeId(op)), 2);
-        assertEq(registry.registrationNonce(rotated), 1, "the bind consumes the new id's nonce");
+        assertEq(registry.addressToNodeId(op), rotated);
         assertEq(registry.getNodeByAddress(op).nodeId, rotated);
 
         // Rebinding the same NodeId keeps the epoch.
@@ -1651,7 +1665,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.expectEmit(true, true, false, true, address(registry));
         emit OperatorRegistry.NodeIdBound(op, rotated, e0 + 2);
         vm.prank(op);
-        registry.bindNodeId(rotated, hex"01");
+        registry.bindNodeId(rotated);
         assertEq(registry.nodeIdBoundEpoch(op), e0 + 2);
 
         // Re-registering under the held NodeId keeps the epoch too.
@@ -1659,24 +1673,15 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.deregisterNode();
         _warpEpochs(1);
         vm.prank(op);
-        registry.registerNode(rotated, hex"", "", TERMS_HASH, hex"01");
+        registry.registerNode(rotated, hex"", "", TERMS_HASH);
         assertEq(registry.nodeIdBoundEpoch(op), e0 + 2);
     }
 
-    function test_bindNodeId_reverts() public {
-        address a = _onboard("a", 0, 0);
+    function test_bindNodeId_revertsOnZeroNodeId() public {
         address b = _newOp("b");
-        vm.startPrank(b);
-        vm.expectRevert(OperatorRegistry.ZeroNodeId.selector);
-        registry.bindNodeId(bytes32(0), hex"01");
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.NodeIdAlreadyBound.selector, a));
-        registry.bindNodeId(_nodeId(a), hex"01");
-        vm.stopPrank();
-
-        verifier.setAccept(false);
         vm.prank(b);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.bindNodeId(_nodeId(b), hex"01");
+        vm.expectRevert(OperatorRegistry.ZeroNodeId.selector);
+        registry.bindNodeId(bytes32(0));
     }
 
     function test_bindNodeId_rebindRequiresNoTermsAcceptance() public {
@@ -1685,58 +1690,8 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         registry.setCurrentTermsHash(keccak256("decdn operator terms v2"));
         bytes32 rotated = keccak256("rotated");
         vm.prank(op);
-        registry.bindNodeId(rotated, hex"02");
+        registry.bindNodeId(rotated);
         assertEq(registry.addressToNodeId(op), rotated);
-    }
-
-    function test_reclaimNodeId_endsHoldersRun_depositStays() public {
-        address holder = _onboard("holder", 0, 1000e18);
-        address claimant = _newOp("claimant");
-        bytes32 nodeId = _nodeId(holder);
-        _warpEpochs(1);
-
-        vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.Left(holder, e0 + 1);
-        vm.expectEmit(true, true, false, true, address(registry));
-        emit OperatorRegistry.NodeIdReclaimed(nodeId, holder);
-        vm.prank(claimant);
-        registry.reclaimNodeId(nodeId, hex"01");
-
-        assertFalse(registry.isRegistered(holder));
-        assertEq(registry.participatingSince(holder), 0);
-        assertEq(_deposit(holder), 900e18);
-        assertEq(registry.nodeIdToAddress(nodeId), address(0));
-        assertEq(registry.addressToNodeId(holder), bytes32(0));
-        // The holder's registration and the reclaim each consume one.
-        assertEq(registry.registrationNonce(nodeId), 2);
-        assertEq(registry.getNodeByAddress(holder).nodeId, bytes32(0));
-
-        // The claimant registers it and restamps the bind epoch.
-        vm.prank(claimant);
-        registry.registerNode(nodeId, hex"", "", TERMS_HASH, hex"01");
-        assertEq(registry.nodeIdToAddress(nodeId), claimant);
-        assertEq(registry.nodeIdBoundEpoch(claimant), e0 + 1);
-
-        // The holder's deposit stays withdrawable.
-        vm.prank(holder);
-        registry.withdraw(type(uint256).max, holder);
-        assertEq(_deposit(holder), 0);
-    }
-
-    function test_reclaimNodeId_reverts() public {
-        address op = _newOp("op");
-        vm.startPrank(op);
-        vm.expectRevert(OperatorRegistry.ZeroNodeId.selector);
-        registry.reclaimNodeId(bytes32(0), hex"01");
-        vm.expectRevert(abi.encodeWithSelector(OperatorRegistry.NodeIdNotBound.selector, _nodeId(op)));
-        registry.reclaimNodeId(_nodeId(op), hex"01");
-        vm.stopPrank();
-
-        address holder = _onboard("holder", 0, 0);
-        verifier.setAccept(false);
-        vm.prank(op);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.reclaimNodeId(_nodeId(holder), hex"01");
     }
 
     // -----------------------------------------------------------------
@@ -1798,7 +1753,7 @@ contract OperatorRegistryTest is OperatorRegistryFixture {
         vm.prank(op);
         registry.deregisterNode();
         vm.prank(op);
-        registry.registerNode(_nodeId(op), hex"", "eu-west", TERMS_HASH, hex"01");
+        registry.registerNode(_nodeId(op), hex"", "eu-west", TERMS_HASH);
         assertEq(registry.getNodeByAddress(op).regionHint, "eu-west");
     }
 }
@@ -1936,7 +1891,7 @@ contract OperatorRegistryHandler is Test {
         address op = _actor(seed);
         bytes32 terms = registry.currentTermsHash();
         vm.prank(op);
-        try registry.registerNode(keccak256(abi.encode(op)), hex"", "", terms, hex"01") { } catch { }
+        try registry.registerNode(keccak256(abi.encode(op)), hex"", "", terms) { } catch { }
     }
 
     function deregister(uint256 seed) external {
@@ -1989,8 +1944,7 @@ contract OperatorRegistryInvariantTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         token = new Token(admin);
-        registry =
-            new OperatorRegistry(token, new MockEd25519Verifier(), admin, 1e9, keccak256("decdn operator terms v1"));
+        registry = new OperatorRegistry(token, admin, 1e9, keccak256("decdn operator terms v1"));
         handler = new OperatorRegistryHandler(registry, token, admin);
         vm.prank(admin);
         token.transfer(address(handler), 100_000_000e18);
@@ -2034,137 +1988,5 @@ contract OperatorRegistryInvariantTest is Test {
 
     function invariant_kPositive() public view {
         assertGt(registry.k(), 0);
-    }
-}
-
-/// @title OperatorRegistry with the production verifier
-/// @notice A node registers through the production {Ed25519Verifier} with a
-///         real ed25519 ownership signature, then updates its region; a
-///         corrupt or replayed signature is refused.
-/// @dev    The signature comes from `test/ed25519-vectors` (ed25519-dalek)
-///         over the `registerNode` ownership digest
-///         `keccak256(tag ‖ registry ‖ nodeId ‖ operator ‖ chainId ‖
-///         registrationNonce)`. The operator is Foundry's default account #0;
-///         `setUp` asserts the key, address and chain id match the vector and
-///         deploys the registry at `REG_REGISTRY`.
-contract OperatorRegistryRealVerifierTest is Test {
-    Token internal token;
-    Ed25519Verifier internal verifier;
-    OperatorRegistry internal registry;
-
-    address internal admin = address(0xA11CE);
-
-    // ===================================================================
-    // AUTO-GENERATED — do not edit by hand.
-    // Source: contracts/test/ed25519-vectors  (cargo run -- --write)
-    // Reference: ed25519-dalek 3.0.0 / curve25519-dalek 5.1.0
-    // ===================================================================
-
-    // -- registerNode ownership vector (OperatorRegistry.t.sol) --
-    // nodeId = ed25519 public key; chainId pinned to Foundry default 31337.
-    bytes32 internal constant REG_NODE_ID = 0xd04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737;
-    address internal constant REG_OPERATOR = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
-    uint256 internal constant REG_OP_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
-    address internal constant REG_REGISTRY = 0x00000000000000000000000000000000000dec0d;
-    uint256 internal constant REG_CHAIN_ID = 31_337;
-    // Real ed25519 signature over the digest above; never hand-edit.
-    // Regenerate with `cargo run -- --write` (see README) — a tweaked value
-    // fails verify_strict, so registerNode would revert InvalidEd25519Signature.
-    bytes internal constant REG_ED25519_SIG =
-        hex"61b24afc4be90ab80327703073769673c851aed89519271ba09f92db991f28c122b14de6ac6d8c639a6c8d52a5555e9df5ff5bab516d63667589317a3c5d9b0c";
-
-    // ===================================================================
-    // END AUTO-GENERATED
-    // ===================================================================
-
-    bytes32 internal constant REG_TERMS_HASH = keccak256("decdn operator terms v1");
-
-    function setUp() public {
-        vm.chainId(REG_CHAIN_ID);
-        assertEq(block.chainid, REG_CHAIN_ID, "chain id must match the generated vector");
-        assertEq(vm.addr(REG_OP_PK), REG_OPERATOR, "operator key/address must match the generated vector");
-
-        vm.warp(1_800_000_000);
-        token = new Token(admin);
-        verifier = new Ed25519Verifier();
-        // The registry address feeds the ownership digest, so it sits at the
-        // address the vector was signed for.
-        deployCodeTo(
-            "OperatorRegistry.sol:OperatorRegistry",
-            abi.encode(token, verifier, admin, uint256(1e9), REG_TERMS_HASH),
-            REG_REGISTRY
-        );
-        registry = OperatorRegistry(REG_REGISTRY);
-
-        vm.prank(admin);
-        token.transfer(REG_OPERATOR, 10_000e18);
-        vm.prank(REG_OPERATOR);
-        token.approve(address(registry), type(uint256).max);
-    }
-
-    function test_registerNode_realEd25519Signature_succeeds() public {
-        _fundAndRegister();
-        assertTrue(registry.isRegistered(REG_OPERATOR));
-        assertEq(registry.getNodeByAddress(REG_OPERATOR).regionHint, "us-east");
-        assertFalse(registry.isActiveNode(REG_NODE_ID), "participates from the next epoch");
-        vm.warp(block.timestamp + 7 days);
-        assertTrue(registry.isActiveNode(REG_NODE_ID));
-    }
-
-    function test_registerNode_corruptEd25519Signature_reverts() public {
-        bytes memory badSig = bytes.concat(REG_ED25519_SIG);
-        badSig[0] = bytes1(uint8(badSig[0]) ^ 0xff);
-        vm.prank(REG_OPERATOR);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, badSig);
-    }
-
-    function test_updateRegion_storesHintAndEmits() public {
-        _fundAndRegister();
-        vm.expectEmit(true, false, false, true, address(registry));
-        emit OperatorRegistry.RegionUpdated(REG_NODE_ID, "us-east", "eu-west");
-        vm.prank(REG_OPERATOR);
-        registry.updateRegion("eu-west");
-        assertEq(registry.getNodeByAddress(REG_OPERATOR).regionHint, "eu-west");
-    }
-
-    /// @notice `registerNode` consumes the nonce and `deregisterNode` advances
-    ///         it again, so the signature over nonce 0 no longer verifies.
-    function test_registerNode_replayAfterNonceBump_reverts() public {
-        _fundAndRegister();
-        assertEq(registry.registrationNonce(REG_NODE_ID), 1, "register consumes the nonce");
-        vm.prank(REG_OPERATOR);
-        registry.deregisterNode();
-        assertEq(registry.registrationNonce(REG_NODE_ID), 2);
-
-        vm.prank(REG_OPERATOR);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, REG_ED25519_SIG);
-    }
-
-    /// @notice #3124: a registration signature cannot then reclaim the NodeId
-    ///         from the wallet it named, because `registerNode` consumed its
-    ///         nonce.
-    function test_reclaimNodeId_registrationSignatureReplay_reverts() public {
-        _fundAndRegister();
-        vm.prank(REG_OPERATOR);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        registry.reclaimNodeId(REG_NODE_ID, REG_ED25519_SIG);
-    }
-
-    /// @notice #3124: the digest names the registry, so the same signature
-    ///         fails on any other deployment on the same chain.
-    function test_registerNode_otherDeployment_reverts() public {
-        OperatorRegistry other = new OperatorRegistry(token, verifier, admin, 1e9, REG_TERMS_HASH);
-        vm.prank(REG_OPERATOR);
-        vm.expectRevert(OperatorRegistry.InvalidEd25519Signature.selector);
-        other.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, REG_ED25519_SIG);
-    }
-
-    function _fundAndRegister() internal {
-        vm.startPrank(REG_OPERATOR);
-        registry.fund(REG_OPERATOR, 1000e18);
-        registry.registerNode(REG_NODE_ID, hex"", "us-east", REG_TERMS_HASH, REG_ED25519_SIG);
-        vm.stopPrank();
     }
 }

@@ -31,9 +31,8 @@
 //!    DeployProtocol.s.sol` and the `PaymentPool` via `DeployPaymentPool.s.sol`
 //!    (reading the deployed addresses from the `deployments/<chainId>.json` and
 //!    `deployments/<chainId>-payment.json` manifests).
-//! 2. Activate the node operator on-chain: `stake` + `registerNode` (the iroh
-//!    ed25519 node key signs the ownership proof the production `Ed25519Verifier`
-//!    checks; the eth key signs the EIP-712 binding).
+//! 2. Activate the node operator on-chain: `fund` + `registerNode` (the eth
+//!    key sends the transaction and claims the iroh node key's id).
 //! 3. Bring up the seller settlement service in-process
 //!    ([`PoolSettlementService::bootstrap`] + a [`PersistentPoolStateStore`] + a
 //!    [`ClientHandler`] wired with a chain `pool_view`; the owner-signed
@@ -421,8 +420,7 @@ alloy::sol! {
             bytes32 nodeId,
             bytes multiaddrs,
             string regionHint,
-            bytes32 termsHash,
-            bytes ed25519Signature
+            bytes32 termsHash
         ) external;
         function isActive(address operator) external view returns (bool);
     }
@@ -551,8 +549,8 @@ async fn run_e2e() -> anyhow::Result<()> {
     .expect("anvil RPC never came up");
 
     // ---- 2. Identities. The node holds two keys: an iroh ed25519 key (its
-    // NodeId + the registration ownership proof) and an eth key (deposit,
-    // registration sender, and the redemption-tx signer). The `client` account is
+    // NodeId) and an eth key (deposit, registration sender that claims the
+    // NodeId, and the redemption-tx signer). The `client` account is
     // the seller-path buyer that opens a pool and pays the node.
     let node_iroh_sk = fresh_key();
     let node_id = B256::from(*node_iroh_sk.public().as_bytes());
@@ -634,17 +632,6 @@ async fn run_e2e() -> anyhow::Result<()> {
     // Acceptance).
     let terms_hash = registry.currentTermsHash().call().await?;
     let bind_domain = operator_registry_domain(CHAIN_ID, operator_registry);
-    // Ed25519 ownership proof: iroh key over the production ownership digest
-    // at registrationNonce 0 — PureEdDSA, verified by the production
-    // Ed25519Verifier (dalek verify_strict parity).
-    let digest = decdn_incentive::node_register::ownership_message_digest(
-        operator_registry,
-        node_id,
-        node_addr,
-        CHAIN_ID,
-        0,
-    );
-    let ed_sig = node_iroh_sk.sign(digest.as_slice()).to_bytes().to_vec();
 
     registry
         .registerNode(
@@ -652,7 +639,6 @@ async fn run_e2e() -> anyhow::Result<()> {
             Bytes::from_static(b"/ip4/127.0.0.1/udp/4242/quic-v1"),
             "us-east-1".to_string(),
             terms_hash,
-            Bytes::from(ed_sig),
         )
         .send()
         .await?
@@ -872,7 +858,6 @@ async fn run_e2e() -> anyhow::Result<()> {
         target.clone(),
         &ctx,
         &domains.stream_dom,
-        node_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -1014,7 +999,6 @@ async fn run_e2e() -> anyhow::Result<()> {
         target.clone(),
         &second_ctx,
         &domains.stream_dom,
-        node_addr,
         *hash.as_bytes(),
         0,
         now_us(),
@@ -1355,7 +1339,6 @@ async fn run_e2e() -> anyhow::Result<()> {
         target.clone(),
         &buyer_ctx,
         &domains.stream_dom,
-        node_addr,
         *hash.as_bytes(),
         MIB as u64,
         now_us(),

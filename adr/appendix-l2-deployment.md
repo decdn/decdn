@@ -8,7 +8,7 @@ Ethereum L1 holds TOKEN, the operator deposits in `OperatorRegistry`, governance
 
 Operators pay L1 gas for these actions:
 
-- `registerNode` (Ed25519 verification) costs about 1M gas.
+- `registerNode` costs about 310k–390k gas ([ADR 003 § Gas Costs](003-payments.md#gas-costs)).
 - `fund`, `withdraw`, `declareMbps`, `migrate` and votes also run on the governance chain. The first call in an epoch also appends the epoch to the rate index ([ADR 042 § The rate index and the lazy charge](042-participation-and-capacity-burn.md#the-rate-index-and-the-lazy-charge)).
 
 These are one-time or rare actions. `decdn node deposit fund` funds 26 epochs at a time by default, so the gas stays small next to the burn. The frequent actions, payment and redemption, run on the payment chains, where gas is cheap. Operators need gas on each payment chain where they redeem and sweep.

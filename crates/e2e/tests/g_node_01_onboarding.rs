@@ -67,12 +67,11 @@
 use std::process::Output;
 use std::time::Duration;
 
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context;
 use decdn_common::admin::AdminRpcClient;
 use decdn_e2e::assert as e2e_assert;
-use decdn_e2e::bindings::OperatorRegistry;
 use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::client::{ClientFixture, DEPOSIT_MICRO_USDC};
@@ -464,86 +463,60 @@ async fn run_journey() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #1030's second negative: one node id, one owner, forever.
+/// A node id is a claim by its operator address, so a second address may
+/// claim one that another address already claims (ADR 003 § Node Registry).
 ///
-/// An impostor that could re-register someone else's `NodeId` under its own
-/// address would redirect that identity — peers and clients resolve a serving
-/// node to its operator through the binding — so the victim's signed responses
-/// would be attributed to the impostor.
-///
-/// The impostor holds a full deposit, so the only thing between it and a
-/// registration is the binding rule: the test cannot pass because of some other
-/// guard. For the same
-/// reason both signatures are genuine (`register_node_raw` signs the EIP-712
-/// binding with the impostor's own eth key and the ed25519 proof with the
-/// victim's node key, which a test can do and a real attacker cannot): this must
-/// prove the binding rule fired, not that a forged signature was caught.
-///
-/// `NodeIdAlreadyBound` has no coverage anywhere else in the repo.
+/// The second claim takes nothing from the first. Peers and clients attribute
+/// a node's responses to the address its `operator_sig` recovers to on the
+/// handshake-authenticated connection, never to a registry lookup by node id,
+/// so a claimant without the node key gains no traffic and no payment. The
+/// journey checks the chain side through the Rust bindings: both registrations
+/// land, each address keeps its own claim, and the first operator still
+/// participates.
 #[tokio::test(flavor = "multi_thread")]
-async fn node_id_reregistration_by_another_address_reverts() -> anyhow::Result<()> {
-    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_reregistration()))
+async fn node_id_claimed_by_a_second_address_leaves_the_first_claim() -> anyhow::Result<()> {
+    tokio::time::timeout(OVERALL_TIMEOUT, Box::pin(run_second_claim()))
         .await
-        .context("G-NODE-01 re-registration negative exceeded the overall timeout")??;
+        .context("G-NODE-01 second-claim journey exceeded the overall timeout")??;
     Ok(())
 }
 
-async fn run_reregistration() -> anyhow::Result<()> {
+async fn run_second_claim() -> anyhow::Result<()> {
     let chain = ChainFixture::launch().await?;
 
-    // The victim: a normally-onboarded operator holding a node id.
-    let victim = PrivateKeySigner::random();
-    let victim_secret = iroh::SecretKey::generate();
+    // The first claimant: a normally-onboarded operator.
+    let first = PrivateKeySigner::random();
+    let node_secret = iroh::SecretKey::generate();
     chain
-        .onboard_operator(
-            &victim,
-            &victim_secret,
-            "US",
-            "/ip4/127.0.0.1/udp/1/quic-v1",
-        )
+        .onboard_operator(&first, &node_secret, "US", "/ip4/127.0.0.1/udp/1/quic-v1")
         .await?;
-    let victim_node_id = B256::from_slice(victim_secret.public().as_bytes());
-    assert_eq!(
-        chain.operator_of_node_id(victim_node_id).await?,
-        victim.address(),
-        "the victim owns the id before the attempt"
-    );
+    let node_id = B256::from_slice(node_secret.public().as_bytes());
 
-    // The impostor: separately funded so it clears every precondition and
-    // reaches the binding guard.
-    let impostor = PrivateKeySigner::random();
-    let impostor_deposit = chain
-        .deposit_for_epochs(impostor.address(), decdn_e2e::chain::ONBOARD_DEPOSIT_EPOCHS)
+    // The second claimant: separately funded, claiming the same node id.
+    let second = PrivateKeySigner::random();
+    let second_deposit = chain
+        .deposit_for_epochs(second.address(), decdn_e2e::chain::ONBOARD_DEPOSIT_EPOCHS)
         .await?;
-    chain.fund_deposit(&impostor, impostor_deposit).await?;
-
-    let err = chain
-        .register_node_raw(
-            &impostor,
-            &victim_secret,
-            "US",
-            "/ip4/127.0.0.1/udp/2/quic-v1",
-        )
+    chain.fund_deposit(&second, second_deposit).await?;
+    chain
+        .register_node_raw(&second, &node_secret, "US", "/ip4/127.0.0.1/udp/2/quic-v1")
         .await
-        .err()
-        .context("registerNode must reject a node id another address already owns")?;
-    e2e_assert::expect_revert_anyhow::<OperatorRegistry::NodeIdAlreadyBound>(
-        &err,
-        "registerNode with a bound node id",
-    )?;
+        .context("registerNode must accept a node id another address already claims")?;
 
-    // The binding is untouched — the attempt must not have partially applied.
     assert_eq!(
-        chain.operator_of_node_id(victim_node_id).await?,
-        victim.address(),
-        "the victim must still own the id"
+        chain.node_id_of(first.address()).await?,
+        node_id,
+        "the first claim is untouched"
     );
     assert_eq!(
-        chain.node_id_of(impostor.address()).await?,
-        Address::ZERO.into_word(),
-        "the impostor must be bound to nothing"
+        chain.node_id_of(second.address()).await?,
+        node_id,
+        "the second address claims the same node id"
     );
-    assert!(chain.is_active(victim.address()).await?, "victim unharmed");
+    assert!(
+        chain.is_active(first.address()).await?,
+        "the first operator still participates"
+    );
     Ok(())
 }
 

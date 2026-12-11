@@ -44,7 +44,7 @@ Participation comes in runs. A run is a sequence of consecutive epochs. It start
 
 - **Join.** Three calls join an operator: `registerNode` with a deposit that covers one epoch, a `fund` that a registered operator with no run sends to its own deposit when the new deposit covers one epoch, and `rejoin()`. Each join emits `Joined(operator, sinceEpoch, floorMbps)`.
 - **Lapse.** The run ends before the first epoch the deposit cannot pay ([§ Lapse](#lapse)).
-- **Exit.** `deregisterNode` ends the run. A `reclaimNodeId` against the holder's registered NodeId ends the holder's run too. Each exit emits `Left(operator, epoch)`.
+- **Exit.** `deregisterNode` ends the run. It emits `Left(operator, epoch)`.
 - **`migrate`.** The run moves to the new address ([§ Migrate](#migrate)).
 
 The registry answers these reads:
@@ -87,7 +87,7 @@ The registry charges lazily. It settles an operator when a call next touches the
 - **The charge.** A settlement charges `d × (I(end) − I(paidThrough))`. `end` is the current epoch, or the epoch before the lapse epoch when the deposit runs out first. The settlement sets `paidThrough` to the current epoch.
 - **The lapse epoch.** The lapse epoch is the first epoch after `paidThrough` whose cumulative charge exceeds the deposit. `I` only grows, so a binary search over `I` finds it.
 - **`d` is constant between settlements.** Every call that changes `d` settles the operator first: `declareMbps`, a join and `migrate`. The charge since the last settlement therefore uses one `d`.
-- **Calls that settle.** `fund`, `withdraw`, `rejoin`, `declareMbps`, `registerNode`, `deregisterNode`, `migrate`, and `reclaimNodeId` for the displaced holder.
+- **Calls that settle.** `fund`, `withdraw`, `rejoin`, `declareMbps`, `registerNode`, `deregisterNode` and `migrate`.
 - **Views.** `currentRate()` returns the current epoch's rate per Mbps. `cumulativeRate(e)` returns `I(e)`. Both project epochs not yet appended at the current rate.
 
 ### Next-epoch rules
@@ -153,7 +153,7 @@ An operator's cost per Mbps per epoch in USDC is `k × totalSupply × price`. Go
 
 ### Origins
 
-An origin registers its NodeId with `registerNode` and the Ed25519 ownership proof, like any operator ([ADR 003 § Node Registry](003-payments.md#node-registry)). Registration needs no deposit. An origin never funds a deposit, never participates and never burns.
+An origin registers and claims its NodeId with `registerNode`, like any operator ([ADR 003 § Node Registry](003-payments.md#node-registry)). Registration needs no deposit. An origin never funds a deposit, never participates and never burns.
 
 - A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)).
@@ -164,7 +164,7 @@ An origin registers its NodeId with `registerNode` and the Ed25519 ownership pro
 
 Participation gates two things:
 
-- **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`, so one NodeId per operator is in the set ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)).
+- **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`. The set holds each NodeId that at least one participating operator claims ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)). A NodeId therefore enters the DHT for the burn of one participating claimant ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)).
 - **Vote weight.** `DecdnGovernor` counts `declaredMbpsAtEpoch(operator, e)` only while `isParticipating(operator, e)` is true for the last elapsed epoch `e`. It ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 Participation does not gate these:
@@ -186,18 +186,17 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 `migrate(newAddress, acceptance)` rotates an EOA operator's Ethereum key ([Appendix: Operator Key Rotation](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook)). It moves the registration, NodeId, deposit, declaration, floor and bind epoch to `newAddress`.
 
 - **Caller.** The caller must hold a registered node.
-- **Target.** `newAddress` has never registered, has no bound NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
+- **Target.** `newAddress` has never registered, claims no NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
 - **Acceptance.** `acceptance` is `newAddress`'s signature, EOA or ERC-1271, over `migrationDigest(from, newAddress)`. The digest is the EIP-191 personal-message hash of `keccak256(abi.encode(tag, chainId, registry, from, newAddress, currentTermsHash))`. The signature accepts the move and the current operator terms ([ADR 019 § Operator Safety Obligations](019-node-onboarding.md#operator-safety-obligations)).
 - **Settlement.** The call settles the caller first. A run in progress carries over, but tenure restarts in the current epoch. A run that starts next epoch keeps its start.
 - **Capacity.** `newAddress` holds no capacity in the current epoch. A run in progress gives `newAddress` the moved declaration from the next epoch. A run that has not started gives it from the run's first epoch. An operator with no run gets it when `newAddress` joins. The network capacity total does not change. One epoch's burn buys one epoch's vote weight, however often the operator moves.
-- **Nonce.** The call increments `registrationNonce[nodeId]`. Every ownership signature made for the NodeId before the move is then invalid, whatever address it names.
-- **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, bind or reclaim a NodeId, or migrate again.
+- **The old address.** `migratedTo(from)` records the new address. The old address can never register, be funded, declare, claim a NodeId, or migrate again.
 - **Origin seats.** `migrate` does not change `OriginAssignment`. A seat stays on the old address until any caller sends `OriginAssignment.pruneInactiveOrigin(namespaceId, from)`. The prune reads `migratedTo` and moves the seat to the registered end of the chain, when that address is not seated ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - **Events.** `Migrated(from, to)`, `NodeIdBound(to, nodeId, boundEpoch)` and `TermsAccepted`.
 
 ### Pause
 
-`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, a `declareMbps` that raises the declared capacity, `bindNodeId`, `reclaimNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a `declareMbps` that keeps or lowers the declared capacity. The burn runs during a pause, so an operator can always cut what it pays. No operator lapses or loses tenure because of a pause.
+`PAUSER_ROLE` (the emergency multisig, [ADR 009 § Emergency Multisig](009-governance.md#emergency-multisig)) pauses `registerNode`, a `declareMbps` that raises the declared capacity, `bindNodeId`, `migrate`, `updateMultiaddrs` and `updateRegion`. A pause never blocks `fund`, `withdraw`, `rejoin`, `deregisterNode` or a `declareMbps` that keeps or lowers the declared capacity. The burn runs during a pause, so an operator can always cut what it pays. No operator lapses or loses tenure because of a pause.
 
 ### Beta TOKEN
 

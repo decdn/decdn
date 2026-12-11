@@ -11,9 +11,9 @@
 //! - retains at most 10 providers per hash (top 10 by selection score);
 //! - retains entries for [`DISCOVERY_ANSWER_TTL`] (30 s), anchored at
 //!   insertion;
-//! - stores the triple `(NodeId, rate_per_mb, rtt)` plus the answer's
-//!   UNSIGNED range-keyed `Coverage` and proven size, never the signed
-//!   `StreamResponse`.
+//! - stores the triple `(NodeId, rate_per_mb, rtt)` plus the operator address
+//!   the answer recovered to and the answer's UNSIGNED range-keyed `Coverage`
+//!   and proven size, never the signed `StreamResponse`.
 //!
 //! A hit saves only the lookup and the fan-out. The pull still opens a stream
 //! on each candidate it tries, and that open's signed answer re-verifies the
@@ -82,12 +82,17 @@ const DEFAULT_CAPACITY: usize = 1024;
 const MAX_PROVIDERS_PER_HASH: usize = 10;
 
 /// One holder a discovery open found: ADR 001 §Candidate cache's entry
-/// triple (`hash → Vec<(NodeId, rate_per_mb, rtt)>`) plus the answer's
-/// unsigned range-keyed [`Coverage`] and proven size, and nothing more.
+/// triple (`hash → Vec<(NodeId, rate_per_mb, rtt)>`) plus the operator its
+/// answer recovered to and the answer's unsigned range-keyed [`Coverage`] and
+/// proven size, and nothing more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedCandidate {
     /// The provider that answered as a holder.
     pub node_id: NodeId,
+    /// The operator address its answer's `operator_sig` recovered to: the
+    /// payee of a pull from it. An address, not the signature: the pull's own
+    /// paid open recovers its answer again and pays only this operator.
+    pub operator: alloy::primitives::Address,
     /// The per-MB rate it signed on that answer.
     pub rate_per_mb: u64,
     /// The path RTT measured on that open.

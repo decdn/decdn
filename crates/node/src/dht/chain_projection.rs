@@ -1,7 +1,6 @@
 //! Shared scaffolding for the chain-backed DHT projections (#1255).
 //!
-//! Each of [`ChainParticipatingSet`](super::chain_participating_set::ChainParticipatingSet),
-//! [`ChainNodeAddressDirectory`](super::node_address::ChainNodeAddressDirectory),
+//! Each of [`ChainParticipatingSet`](super::chain_participating_set::ChainParticipatingSet)
 //! and [`ChainOriginDirectory`](super::chain_origin_directory::ChainOriginDirectory)
 //! caches chain state behind an `RwLock` and reads it on the hot path with
 //! poison-tolerant recovery. A refresh loop replaces the cache from a fresh

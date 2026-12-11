@@ -19,6 +19,8 @@ This is deliberate. Reputation is not the Sybil or corruption defense. The capac
 
 Each node maintains a per-peer score derived solely from its own interactions. No network propagation, no reporter weighting, no on-chain reputation state.
 
+The score is keyed by the peer's operator address: the address that the peer's signed answer recovers to ([ADR 005 § Signer binding](005-protocol.md#signer-binding)). A NodeId is a claim that several addresses can make ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)), so it does not name one peer. A node scores an interaction only after an answer names the operator. A peer that never answers is never ranked, so a failed open records nothing.
+
 - Score range: 0.0 to 1.0 (stored internally as u32, 0 to 1,000,000, for 6-decimal precision)
 - Initial score for new nodes: 0.5 (neutral)
 - A peer the node has never interacted with is **unscored** and treated as neutral (0.5) by the selection algorithm
@@ -84,7 +86,7 @@ A single interaction can move a peer's `local_score` by at most 0.05 in either d
 
 When multiple nodes have the same unified selection score (within 1% — see [ADR 001, Node Selection Algorithm](001-network.md#node-selection-algorithm)), select by:
 
-1. Geographic diversity (prefer nodes in regions not already selected)
+1. Geographic diversity (prefer operators whose declared regions are not already selected; [ADR 030 § Region is information, not a ranking signal](030-node-region-self-attestation.md#region-is-information-not-a-ranking-signal))
 2. Random (final tiebreaker)
 
 ```mermaid

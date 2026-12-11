@@ -23,7 +23,7 @@ use iroh::{EndpointAddr, PublicKey, RelayUrl};
 use crate::discovery::{self, NodeCandidate};
 use crate::session::{ChainConfig, DiscoveryOptions, ProxyWarmingParams, PullSite};
 use crate::targets::{
-    Dropouts, OpenOutcome, OpenSpec, candidate_target, classify_open, failover_order,
+    Dropouts, OpenOutcome, OpenSpec, Sample, candidate_target, classify_open, failover_order,
     no_serve_target_error, open_at, pinned_target, spawn_harvest,
 };
 use crate::{Connections, PoolContext};
@@ -89,8 +89,9 @@ pub struct HashCensus {
     /// node's operator, a size with no valid size proof, or a coverage that
     /// disagrees with the signed answer.
     pub unverifiable: usize,
-    /// Verified answers the census cannot use: the node declined the blob, or
-    /// refused the open for a reason that says nothing of the blob.
+    /// Verified answers the census cannot use: the node declined the blob,
+    /// refused the open for a reason that says nothing of the blob, or
+    /// answered for another operator than the registry row that named it.
     pub unusable: usize,
 }
 
@@ -137,7 +138,7 @@ impl HashCensus {
             } else {
                 non_holders.push(discovery::WarmingCandidate {
                     node_id: answer.candidate.node_id,
-                    eth_address: answer.candidate.eth_address,
+                    operator: answer.candidate.operator,
                     rtt_ms: answer.rtt_ms,
                     multiaddrs: answer.candidate.multiaddrs.clone(),
                     payment_pools: answer.payment_pools.clone(),
@@ -299,7 +300,7 @@ pub async fn census(
                 // node's permit: a node refuses one more than 30 s from its
                 // clock, and a census can run longer. The open bounds its own
                 // dial and exchange.
-                let res = open_at(target, cand, spec, stream_dom, hash).await;
+                let res = open_at(target, spec, stream_dom, hash).await;
                 let (outcome, stream) = classify_open(cand, res, 0);
                 if let Some(stream) = stream {
                     stream.cancel();
@@ -310,10 +311,14 @@ pub async fn census(
         .buffer_unordered(CENSUS_CONCURRENCY)
         .collect()
         .await;
+    let refuted: Vec<Address> = outcomes
+        .iter()
+        .filter_map(|(_, _, o)| o.refuted())
+        .collect();
     let census = tally(nodes.len(), hashes, outcomes, outage_fallback);
     // Awaited, not detached: the command exits next, and the pull that
     // follows it ranks on these samples.
-    if let Err(e) = spawn_harvest(&site.data_dir, Vec::new(), census.samples()).await {
+    if let Err(e) = spawn_harvest(&site.data_dir, Vec::new(), census.samples(), refuted).await {
         tracing::warn!("could not record the quote's answer samples in the peer store: {e}");
     }
     match unanswered(&census) {
@@ -338,6 +343,7 @@ pub(crate) fn unanswered(census: &Census) -> Option<anyhow::Error> {
         clock_skewed: first.clock_skewed,
         declined: 0,
         over_ceiling: 0,
+        refuted: 0,
     }))
 }
 
@@ -367,8 +373,8 @@ pub(crate) fn tally(
             continue;
         };
         match outcome {
-            OpenOutcome::Holder(holder, (_, _, rate_per_mb)) => entry.answers.push(NodeAnswer {
-                candidate,
+            OpenOutcome::Holder(holder, (_, _, rate_per_mb, _)) => entry.answers.push(NodeAnswer {
+                candidate: holder.candidate,
                 rtt_ms: holder.rtt_ms,
                 rate_per_mb,
                 has_blob: true,
@@ -376,9 +382,12 @@ pub(crate) fn tally(
                 coverage: holder.coverage,
                 payment_pools: holder.payment_pools,
             }),
-            OpenOutcome::NonHolder(warming, (_, _, rate_per_mb)) => {
+            OpenOutcome::NonHolder(warming, (_, _, rate_per_mb, _)) => {
                 entry.answers.push(NodeAnswer {
-                    candidate,
+                    candidate: NodeCandidate {
+                        operator: warming.operator,
+                        ..candidate
+                    },
                     rtt_ms: warming.rtt_ms,
                     rate_per_mb,
                     has_blob: false,
@@ -391,7 +400,12 @@ pub(crate) fn tally(
             OpenOutcome::RateLimited => entry.rate_limited += 1,
             OpenOutcome::ClockSkewed => entry.clock_skewed += 1,
             OpenOutcome::Unverifiable => entry.unverifiable += 1,
-            OpenOutcome::Unusable | OpenOutcome::Declined | OpenOutcome::OverCeiling => {
+            // A refuted row is a verified answer the census cannot use for
+            // the row that claimed the node.
+            OpenOutcome::Unusable
+            | OpenOutcome::Refuted(_)
+            | OpenOutcome::Declined
+            | OpenOutcome::OverCeiling => {
                 entry.unusable += 1;
             }
         }
@@ -405,32 +419,36 @@ pub(crate) fn tally(
 
 impl Census {
     /// One peer-store sample per answering node, `(node_id, rtt_ms,
-    /// rate_per_mb)`, with the lowest RTT the node answered at.
-    fn samples(&self) -> Vec<(PublicKey, f64, u64)> {
+    /// rate_per_mb, operator)`, with the lowest RTT the node answered at.
+    fn samples(&self) -> Vec<Sample> {
         let mut best = HashMap::new();
         keep_nearest(
             &mut best,
-            self.hashes
-                .iter()
-                .flat_map(|h| &h.answers)
-                .map(|a| (a.candidate.node_id, a.rtt_ms, a.rate_per_mb)),
+            self.hashes.iter().flat_map(|h| &h.answers).map(|a| {
+                (
+                    a.candidate.node_id,
+                    a.rtt_ms,
+                    a.rate_per_mb,
+                    a.candidate.operator,
+                )
+            }),
         );
         best.into_iter()
-            .map(|(node_id, (rtt, rate))| (node_id, rtt, rate))
+            .map(|(node_id, (rtt, rate, operator))| (node_id, rtt, rate, operator))
             .collect()
     }
 }
 
-/// Fold `(node_id, rtt_ms, rate_per_mb)` samples into `best`, keeping each
-/// node's sample at the lowest RTT it answered at.
+/// Fold `(node_id, rtt_ms, rate_per_mb, operator)` samples into `best`,
+/// keeping each node's sample at the lowest RTT it answered at.
 pub(crate) fn keep_nearest(
-    best: &mut HashMap<PublicKey, (f64, u64)>,
-    samples: impl IntoIterator<Item = (PublicKey, f64, u64)>,
+    best: &mut HashMap<PublicKey, (f64, u64, Address)>,
+    samples: impl IntoIterator<Item = Sample>,
 ) {
-    for (node_id, rtt_ms, rate) in samples {
-        let slot = best.entry(node_id).or_insert((rtt_ms, rate));
+    for (node_id, rtt_ms, rate, operator) in samples {
+        let slot = best.entry(node_id).or_insert((rtt_ms, rate, operator));
         if rtt_ms < slot.0 {
-            *slot = (rtt_ms, rate);
+            *slot = (rtt_ms, rate, operator);
         }
     }
 }
@@ -543,21 +561,35 @@ pub struct RateHint {
     pub rate_per_mb: u64,
 }
 
-/// A node's `(rtt_ms, rate_per_mb)` as the peer store last recorded them,
-/// with an unknown latency as infinite, or `None` when the store knows no
-/// rate for it or its last failure still suppresses it.
+/// `candidate`'s `(rtt_ms, rate_per_mb, operator)` as the peer store last
+/// recorded them, with an unknown latency as infinite, or `None` when the
+/// store knows no rate for it or its last failure still suppresses it. A
+/// candidate that names an operator reads that operator's record, for the
+/// node it claims; one that names none (a pinned node) reads the latest
+/// sampled record of its node.
 pub(crate) fn store_rate(
     store: &crate::PeerStore,
-    node_id: &PublicKey,
+    candidate: &NodeCandidate,
     now_secs: u64,
-) -> Option<(f64, u64)> {
-    let record = store.get(node_id)?;
+) -> Option<(f64, u64, Address)> {
+    let record = if candidate.operator.is_zero() {
+        store
+            .load_all()
+            .into_iter()
+            .filter(|r| r.node_id == candidate.node_id && r.rate_per_mb.is_some())
+            .max_by_key(|r| r.last_sampled_at_secs)?
+    } else {
+        store
+            .get(&candidate.operator)
+            .filter(|r| r.node_id == candidate.node_id)?
+    };
     if record.failure_suppressed(now_secs, &crate::StoreConfig::default()) {
         return None;
     }
     Some((
         record.latency_ms.unwrap_or(f64::INFINITY),
         record.rate_per_mb?,
+        record.operator,
     ))
 }
 

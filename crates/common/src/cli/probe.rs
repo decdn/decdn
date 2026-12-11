@@ -13,8 +13,9 @@ use clap::Args;
 /// pull-through, so a node that misses the blob answers a signed `NotFound`
 /// at once and fetches nothing. The command unlocks the keystore and names
 /// the pool as `decdn get` does, and pays nothing and sends no transaction.
-/// The answer's signature must recover to `--provider-address`, its echoed
-/// fields must match the request, and a size it states must carry its proof.
+/// The answer's signature names the operator a lane on the node pays, its
+/// echoed fields must match the request, and a size it states must carry its
+/// proof.
 /// The answer names the `PaymentPool` contracts the node accepts. The chain,
 /// keystore and data-dir flags resolve as for `decdn get`: flag >
 /// `[blockchain]`/`[identity]` config > default.
@@ -23,11 +24,6 @@ pub struct ProbeArgs {
     /// Target node id (iroh `EndpointId`, z-base32).
     #[arg(long, value_name = "ID")]
     pub node_id: String,
-
-    /// The node operator's Ethereum address (0x-prefixed hex): the answer's
-    /// `operator_sig` must recover to it (ADR 005 § Signer binding).
-    #[arg(long, value_name = "0xADDR")]
-    pub provider_address: String,
 
     /// BLAKE3 hash of the blob to ask about: 64 hex chars (optional `0x`
     /// prefix), the same form `cache.pinned_hashes` accepts.

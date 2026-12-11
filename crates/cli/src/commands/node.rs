@@ -1437,8 +1437,10 @@ fn format_interval(secs: u64) -> String {
 /// [`discovery::active_nodes`] builds its own signer-less read-only provider,
 /// so `chain_ctx::resolve`'s `keystore`/`data_dir` outputs are unused here.
 ///
-/// Filters (`--node-id`, `--region`) are applied by the pure, network-free
-/// `filter_candidates`, and the candidates are printed as listed.
+/// Each row is one registry claim: a node id and the operator address that
+/// claims it, so a node several addresses claim lists once per claim. Filters
+/// (`--node-id`, `--region`) are applied by the pure, network-free
+/// `filter_candidates`, and the rows are printed as listed.
 pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> anyhow::Result<()> {
     let config_path = args.chain.common.config.as_deref().or(global_config);
     let file = chain_ctx::load_config(config_path)?.file;
@@ -1461,7 +1463,7 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
         })
         .transpose()?;
 
-    let candidates = discovery::active_nodes(&resolved.rpc_url, resolved.operator_registry_address)
+    let claims = discovery::active_nodes(&resolved.rpc_url, resolved.operator_registry_address)
         .await
         .with_context(|| {
             format!(
@@ -1469,7 +1471,7 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
                 resolved.operator_registry_address
             )
         })?;
-    let rows = filter_candidates(candidates, node_id, region);
+    let rows = filter_candidates(claims, node_id, region);
 
     let mut out = io::stdout().lock();
     if args.chain.common.json {
@@ -1483,17 +1485,17 @@ pub async fn lookup(args: &cli::LookupArgs, global_config: Option<&Path>) -> any
     Ok(())
 }
 
-/// Network-free filter over active-node candidates: exact `node_id` match
+/// Network-free filter over active registry claims: exact `node_id` match
 /// and/or exact `region` match. `None` on either axis means "no filter on
-/// that axis" — with both `None` every candidate passes through unchanged.
+/// that axis": with both `None` every claim passes through unchanged.
 /// Kept pure and separate from [`lookup`] so it is unit-testable without a
 /// chain or network (#1481).
 fn filter_candidates(
-    candidates: Vec<NodeCandidate>,
+    claims: Vec<NodeCandidate>,
     node_id: Option<PublicKey>,
     region: Option<Region>,
 ) -> Vec<NodeCandidate> {
-    candidates
+    claims
         .into_iter()
         .filter(|c| node_id.is_none_or(|id| c.node_id == id))
         .filter(|c| region.is_none_or(|r| c.region_hint == Some(r)))
@@ -1514,25 +1516,26 @@ fn write_lookup_table(w: &mut impl io::Write, rows: &[NodeCandidate]) -> io::Res
     if rows.is_empty() {
         return writeln!(w, "(no matching active nodes)");
     }
-    writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "ETH_ADDRESS", "REGION")?;
+    writeln!(w, "{:<14} {:<44} {:<8}", "NODE_ID", "CLAIMANT", "REGION")?;
     for r in rows {
         let node_preview = short_node_id(&node_id_hex(&r.node_id));
         let region = r
             .region_hint
             .map_or_else(|| "?".to_string(), |x| x.to_string());
-        writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.eth_address)?;
+        writeln!(w, "{node_preview:<14} {:<44} {region:<8}", r.operator)?;
     }
     Ok(())
 }
 
-/// `--json` array element for `decdn node lookup` — mirrors the
+/// `--json` array element for `decdn node lookup`: mirrors the
 /// `lane list --json` convention (stable string encoding, one Serialize
-/// view per row). `node_id`/`eth_address` are `0x…` hex strings;
+/// view per row). `node_id`/`claimant` are `0x…` hex strings, and
+/// `claimant` is the registry address that claims the node;
 /// `region_hint` is `null` for a node with no (or unparseable) region hint.
 #[derive(Serialize)]
 struct LookupJson {
     node_id: String,
-    eth_address: String,
+    claimant: String,
     region_hint: Option<String>,
 }
 
@@ -1540,7 +1543,7 @@ impl From<&NodeCandidate> for LookupJson {
     fn from(r: &NodeCandidate) -> Self {
         Self {
             node_id: node_id_hex(&r.node_id),
-            eth_address: r.eth_address.to_string(),
+            claimant: r.operator.to_string(),
             region_hint: r.region_hint.map(|region| region.to_string()),
         }
     }

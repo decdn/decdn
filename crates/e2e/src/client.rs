@@ -66,11 +66,6 @@ pub struct PoolSession {
     ctx: PoolContext,
     target: EndpointAddr,
     stream_domain: Eip712Domain,
-    /// The delivering node's operator address — the `expected_signer` that
-    /// verifies the response `operator_sig`, and the voucher lane's `provider`.
-    /// Deliberately *not* called `provider` at the fixture level: in an
-    /// alloy-facing file that word means the RPC handle.
-    operator_addr: Address,
 }
 
 impl PoolSession {
@@ -255,7 +250,6 @@ impl ClientFixture {
                 target.clone(),
                 &session.ctx,
                 &session.stream_domain,
-                session.operator_addr,
                 *hash.as_bytes(),
                 namespace_id.to_be_bytes(),
                 0,
@@ -405,7 +399,6 @@ impl ClientFixture {
             session.target.clone(),
             &session.ctx,
             &session.stream_domain,
-            session.operator_addr,
             *hash.as_bytes(),
             namespace_id.to_be_bytes(),
             byte_offset,
@@ -487,7 +480,6 @@ impl ClientFixture {
             ctx,
             target,
             stream_domain,
-            operator_addr: node.operator_addr(),
         })
     }
 
@@ -556,7 +548,6 @@ impl ClientFixture {
         decdn_client::discovery_open(
             &Connections::new(self.endpoint.clone()),
             &target,
-            node.operator_addr(),
             &ctx,
             &stream_domain,
             *hash.as_bytes(),

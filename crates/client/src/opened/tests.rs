@@ -26,6 +26,18 @@ fn hash_of(blob: &[u8]) -> [u8; 32] {
     *blake3::hash(blob).as_bytes()
 }
 
+/// The operator key every node in these tests signs its answers with.
+fn operator() -> PrivateKeySigner {
+    PrivateKeySigner::from_bytes(&B256::repeat_byte(0x77))
+        .unwrap_or_else(|_| unreachable!("0x77.. is a valid secp256k1 scalar"))
+}
+
+/// A node that answers with `answer` under `domain`, signed by [`operator`].
+async fn spawn_node(answer: Answer, domain: Eip712Domain) -> anyhow::Result<FakeNode> {
+    FakeNode::spawn_as(answer, domain, operator()).await
+}
+
+/// A payer context of pool `pool` on the lane of [`operator`].
 fn ctx(pool: u8) -> PoolContext {
     PoolContext::new(
         B256::repeat_byte(pool),
@@ -33,6 +45,7 @@ fn ctx(pool: u8) -> PoolContext {
         Arc::new(PrivateKeySigner::random()),
         domain(),
     )
+    .with_provider(operator().address(), U256::ZERO, U256::ZERO)
 }
 
 async fn client() -> anyhow::Result<(Endpoint, Connections)> {
@@ -64,7 +77,6 @@ async fn open_on_at(
     discovery_open(
         conns,
         &node.addr,
-        node.operator_address(),
         ctx,
         &domain(),
         hash,
@@ -92,7 +104,7 @@ async fn eventually(what: &str, cond: impl Fn() -> bool) -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_discovery_open_returns_the_verified_answer() -> anyhow::Result<()> {
     let blob = blob();
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -132,7 +144,7 @@ async fn a_discovery_open_returns_the_verified_answer() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_resets_the_stream_and_keeps_the_connection() -> anyhow::Result<()> {
     let blob = blob();
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -170,7 +182,7 @@ async fn a_cancel_resets_the_stream_and_keeps_the_connection() -> anyhow::Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_coverage_inconsistent_answer_is_unverified() -> anyhow::Result<()> {
     let blob = blob();
-    let node = FakeNode::spawn(Answer::Inconsistent { blob: blob.clone() }, domain()).await?;
+    let node = spawn_node(Answer::Inconsistent { blob: blob.clone() }, domain()).await?;
     let (ep, conns) = client().await?;
     let err = open_on(&node, &conns, &ctx(1), hash_of(&blob))
         .await
@@ -186,12 +198,13 @@ async fn a_coverage_inconsistent_answer_is_unverified() -> anyhow::Result<()> {
 }
 
 /// The adopting lane pays the stream: the pull's header carries the proven
-/// size and quote, with no second open at the node. A context of another pool
-/// cannot adopt it.
+/// size and quote, with no second open at the node. A context of another pool,
+/// or of another provider than the operator that signed the answer, cannot
+/// adopt it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<()> {
     let blob = blob();
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -211,11 +224,37 @@ async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<(
         .ok_or_else(|| anyhow::anyhow!("another pool's context must not adopt"))?;
     anyhow::ensure!(err.to_string().contains("not the lane's pool"), "{err:#}");
 
+    // A lane of another provider cannot adopt it: the lane pays only the
+    // operator that signed the answer.
+    let unsigned = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
+    anyhow::ensure!(unsigned.operator() == operator().address());
+    let elsewhere = ctx
+        .clone()
+        .with_provider(Address::repeat_byte(0x99), U256::ZERO, U256::ZERO);
+    anyhow::ensure!(!unsigned.paid_by(&elsewhere));
+    let err = unsigned
+        .into_pull(
+            &elsewhere,
+            Arc::new(elsewhere.new_ledger()),
+            0,
+            0,
+            deadlines,
+        )
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("another provider's lane must not adopt"))?;
+    anyhow::ensure!(
+        err.downcast_ref::<super::OperatorMismatch>()
+            .is_some_and(|m| {
+                m.lane == Address::repeat_byte(0x99) && m.signed == operator().address()
+            }),
+        "{err:#}"
+    );
+
     let opened = open_on(&node, &conns, &ctx, hash_of(&blob)).await?;
     let (header, pull) = opened.into_pull(&ctx, Arc::new(ctx.new_ledger()), 0, 0, deadlines)?;
     anyhow::ensure!(header.total_bytes == u64::try_from(blob.len())?);
     anyhow::ensure!(header.rate_per_mb == 7);
-    anyhow::ensure!(Seen::count(&node.seen.opens) == 2, "no second open");
+    anyhow::ensure!(Seen::count(&node.seen.opens) == 3, "no further open");
     drop(pull);
     ep.close().await;
     Ok(())
@@ -226,7 +265,7 @@ async fn into_pull_adopts_the_stream_for_its_own_lane_only() -> anyhow::Result<(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_is_not_paid_under_another_capability() -> anyhow::Result<()> {
     let blob = blob();
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -269,7 +308,7 @@ async fn into_pull_refuses_a_refusal_and_an_over_ceiling_quote() -> anyhow::Resu
     let deadlines = PullDeadlines::new(OPEN, OPEN, 0)?;
     let ctx = ctx(1);
 
-    let refusing = FakeNode::spawn(
+    let refusing = spawn_node(
         Answer::Refuse {
             error: StreamError::NotFound,
             rate: 7,
@@ -290,7 +329,7 @@ async fn into_pull_refuses_a_refusal_and_an_over_ceiling_quote() -> anyhow::Resu
         "{err:#}"
     );
 
-    let dear = FakeNode::spawn(
+    let dear = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 50,
@@ -318,7 +357,7 @@ async fn into_pull_refuses_a_refusal_and_an_over_ceiling_quote() -> anyhow::Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_one_shot_dial_beside_a_pooled_connection_answers() -> anyhow::Result<()> {
     let blob = blob();
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -337,7 +376,6 @@ async fn a_one_shot_dial_beside_a_pooled_connection_answers() -> anyhow::Result<
             &ctx,
             Arc::new(ctx.new_ledger()),
             &domain(),
-            node.operator_address(),
             hash_of(&blob),
             decdn_protocol::client::NO_NAMESPACE,
             0,
@@ -378,7 +416,7 @@ async fn a_stolen_pull_pays_only_up_to_the_split() -> anyhow::Result<()> {
     let blob = blob();
     let total = u64::try_from(blob.len())?;
     let group = decdn_bao_range::CHUNK_GROUP_BYTES;
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -481,7 +519,7 @@ async fn a_stolen_pull_maps_the_split_from_its_own_start() -> anyhow::Result<()>
     let blob = blob();
     let total = u64::try_from(blob.len())?;
     let group = decdn_bao_range::CHUNK_GROUP_BYTES;
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,
@@ -530,7 +568,7 @@ async fn a_stolen_pull_maps_the_split_from_its_own_start() -> anyhow::Result<()>
 async fn a_narrowed_pull_pays_only_up_to_its_prefix() -> anyhow::Result<()> {
     let blob = blob();
     let total = u64::try_from(blob.len())?;
-    let node = FakeNode::spawn(
+    let node = spawn_node(
         Answer::Serve {
             blob: blob.clone(),
             rate: 7,

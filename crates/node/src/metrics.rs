@@ -943,13 +943,13 @@ pub struct DecdnMetrics {
     /// `decdn_operator_registry_last_resync_timestamp_seconds` stops
     /// moving means the cache is frozen, not that the network lost operators.
     pub participating_set_count: Gauge,
-    /// `decdn_participating_set_by_region{node_region}`: participating set
-    /// size per operator-declared region (ADR 030), the source of the
+    /// `decdn_participating_set_by_region{node_region}`: participating
+    /// operators per operator-declared region (ADR 030), the source of the
     /// reference network map. Each node's registry holds the whole network, so
-    /// one scrape maps every active node; aggregate across nodes with `max`,
+    /// one scrape maps every active operator; aggregate across nodes with `max`,
     /// not `sum`. A region that drops to zero loses its series rather than
-    /// exporting `0`, and the name is absent while no active node has a valid
-    /// region. Label values pass [`Region::parse`], so the ISO
+    /// exporting `0`, and the name is absent while no active operator has a
+    /// valid region. Label values pass [`Region::parse`], so the ISO
     /// allowlist bounds cardinality and an unparsable on-chain `regionHint`
     /// never reaches a label. Like `streams_active{direction}`, this labels a
     /// dimension, not a reason split, so the sibling-counter convention does
@@ -957,19 +957,10 @@ pub struct DecdnMetrics {
     participating_set_by_region: Family<NodeRegionLabels, Gauge>,
     /// `decdn_participating_set_unknown_region`: participating operators whose
     /// `regionHint` is empty or not an accepted region code. With the
-    /// per-region family it sums to `decdn_participating_set_count` after each
-    /// completed watcher tick. The count moves on each event and the region
-    /// split at the end of the tick, so the two can differ between ticks and
-    /// while the watcher is in backoff.
+    /// per-region family it sums to the number of active operators after each
+    /// registry read, which is `decdn_participating_set_count` when no two
+    /// active operators claim one `NodeId`.
     pub participating_set_unknown_region: Gauge,
-    /// `decdn_node_address_directory_size` (#831): current count of cached
-    /// `NodeId → operator address` bindings the node-to-node pull path resolves
-    /// against ([`crate::dht::node_address::ChainNodeAddressDirectory`]).
-    /// Sampled on every `NodeRegistered` / `NodeDeregistered` the watcher
-    /// applies. A binding the watcher misses (drift window) means the
-    /// orchestrator cannot pay that provider and skips it, so a collapsed or
-    /// frozen count here directly caps reachable upstream providers.
-    pub node_address_directory_size: Gauge,
     /// `decdn_node_pull_attempts_total` (#831): node-to-node cache-miss pull
     /// orchestrations that found ≥1 candidate provider to try. Denominator for
     /// the success/corruption/unreachable rates below.
@@ -1047,14 +1038,6 @@ pub struct DecdnMetrics {
     ///
     /// [`Outcome::Unreachable`]: decdn_reputation::Outcome::Unreachable
     pub node_pull_unreachable: Counter,
-    /// `decdn_node_region_latency_penalty_total` (#1177): a discovered peer
-    /// self-attested this node's own region yet answered slower than the ADR 030
-    /// latency ceiling, so it was penalized in local reputation
-    /// ([`Outcome::RegionLatencyMismatch`]). A sustained rate points at
-    /// region-spoofing peers (or a genuinely mis-set local `identity.region`).
-    ///
-    /// [`Outcome::RegionLatencyMismatch`]: decdn_reputation::Outcome::RegionLatencyMismatch
-    pub node_region_latency_penalty: Counter,
     /// `decdn_node_pull_pool_open_failures_total` (#831): a buyer
     /// `open_or_reuse_pool` failed before a pull could start. This is the
     /// node's own payment-side fault (gas, RPC, buyer store), NOT the
@@ -2858,11 +2841,6 @@ recorders! {
     /// stale) set that admission decisions read.
     participating_set_count(count: usize) => participating_set_count.set(sat(count));
 
-    /// Publish the current cached `NodeId → operator address` binding count
-    /// (#831). Sampled on every binding change the node-address watcher applies,
-    /// so it tracks the cached view the pull path resolves against.
-    node_address_directory_size(count: usize) => node_address_directory_size.set(sat(count));
-
     /// A node-to-node pull orchestration found ≥1 candidate and is attempting a
     /// fill (#831).
     node_pull_attempt => node_pull_attempts.inc();
@@ -2901,10 +2879,6 @@ recorders! {
 
     /// A discovery open or pull to a candidate failed at the transport (#831).
     node_pull_unreachable => node_pull_unreachable.inc();
-
-    /// A discovered peer claimed this node's own region but exceeded the ADR 030
-    /// latency ceiling, so it took the local reputation penalty (#1177).
-    node_region_latency_penalty => node_region_latency_penalty.inc();
 
     /// A buyer pool open/reuse failed before a pull could start (#831).
     node_pull_pool_open_failure => node_pull_pool_open_failures.inc();

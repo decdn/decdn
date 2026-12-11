@@ -1207,7 +1207,9 @@ fn an_open_without_a_size_proof_is_a_source_fault() -> anyhow::Result<()> {
             body,
             operator_sig: sig.as_bytes().to_vec(),
         };
-        super::verify_response(&resp, &ext, &domain, operator.address(), hash, ts, 0, 0)
+        let (proven, signer) = super::verify_response(&resp, &ext, &domain, hash, ts, 0, 0)?;
+        anyhow::ensure!(signer == operator.address(), "the operator is the signer");
+        Ok(proven)
     };
 
     let proven = verify(StreamResponseExt::served(
@@ -1290,7 +1292,7 @@ fn an_open_whose_coverage_disagrees_is_a_source_fault() -> anyhow::Result<()> {
         };
         // A bounded span: a refusal states no size, so only a bounded span
         // can be covered by it.
-        super::verify_response(&resp, &ext, &domain, operator.address(), hash, ts, 0, size)
+        super::verify_response(&resp, &ext, &domain, hash, ts, 0, size).map(|(proven, _)| proven)
     };
     let served = |coverage| -> anyhow::Result<StreamResponseExt> {
         Ok(StreamResponseExt::served(

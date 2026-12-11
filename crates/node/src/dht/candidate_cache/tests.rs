@@ -10,6 +10,7 @@ fn h(byte: u8) -> Hash {
 fn p(byte: u8) -> CachedCandidate {
     CachedCandidate {
         node_id: nid(byte),
+        operator: alloy::primitives::Address::repeat_byte(byte),
         rate_per_mb: u64::from(byte),
         rtt_ms: u32::from(byte),
         // A distinct one-block coverage per provider, so a round-trip that

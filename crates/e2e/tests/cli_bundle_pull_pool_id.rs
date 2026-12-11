@@ -8,9 +8,8 @@
 //! proving the whole bundle pays every provider it touches from the caller's
 //! single shared pool (ADR 003), with no per-provider open.
 //!
-//! `--provider-address` is passed alongside `--node-id` to pin every fetch to
-//! this one node, so the manifest and both entries share the same `(signer,
-//! provider)` lane. Each blob is under one `CHUNK_BYTES` of wire but their sum is
+//! `--node-id` pins every fetch to this one node, so the manifest and both
+//! entries share the same `(signer, provider)` lane. Each blob is under one `CHUNK_BYTES` of wire but their sum is
 //! over it, so the shared lane watermark crosses a chunk boundary only across
 //! the fetches — and the persisted watermark must be the EXACT aggregate wire
 //! bytes (monotone, never double-paid), the per-provider serialization holding
@@ -279,8 +278,8 @@ async fn run_bundle_get_until_ready(
 
 /// The `decdn get` argv (after the `get` subcommand) to pull the bundle whose
 /// manifest has hash `manifest` over the explicit-node path, with chain
-/// coordinates as flags so no config file is needed. `--provider-address` pins
-/// every fetch to this one node (and one lane). `--operator-registry-address` is
+/// coordinates as flags so no config file is needed. `--node-id` pins every
+/// fetch to this one node (and one lane). `--operator-registry-address` is
 /// required even on the explicit-node path: it is the EIP-712
 /// `verifyingContract` the buyer signs its ADR 005 client identity binding
 /// against, and the node refuses to serve a paid request that carries no
@@ -301,8 +300,6 @@ fn bundle_get_argv(
         node.node_id().to_string(),
         "--addr".into(),
         format!("127.0.0.1:{}", node.bind_port()),
-        "--provider-address".into(),
-        format!("{}", node.operator_addr()),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),

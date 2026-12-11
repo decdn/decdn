@@ -423,7 +423,7 @@ async fn run_pull_until_large_blob_splits(
 
 /// The `decdn get` argv (after the `get` subcommand) to pull the bundle whose
 /// manifest has hash `manifest` via AUTO-DISCOVERY — deliberately no
-/// `--node-id`/`--addr`/`--provider-address`, since multi-source only ever runs
+/// `--node-id`/`--addr`, since multi-source only ever runs
 /// on the auto-discovered candidate set. `--operator-registry-address` is what
 /// discovery enumerates the active registry from (and the EIP-712
 /// `verifyingContract` the buyer signs its ADR 005 client identity binding

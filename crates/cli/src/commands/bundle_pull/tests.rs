@@ -482,35 +482,6 @@ fn report_counts_linked_without_failing() {
     assert!(report(&rep, 0, Path::new("/out"), false).is_ok());
 }
 
-/// `--dry-run` must still enforce the flag-combination rule: a dangling
-/// `--provider-address` (no `--node-id`) is rejected even for `--dry-run`,
-/// which does not run at parse time — so `bundle_pull` calls `validate()`
-/// BEFORE the dry-run short-circuit. Asserted end-to-end: the command
-/// returns the guard error (before any network/chain I/O, since
-/// `validate()` fails first).
-#[tokio::test]
-async fn dry_run_still_rejects_a_dangling_provider_address() {
-    let addr = "0x0000000000000000000000000000000000000001";
-    let uri = format!("decdn:{}/", "ab".repeat(32));
-    let (args, uri) = get_args(
-        &uri,
-        &["-o", "out", "--dry-run", "--provider-address", addr],
-    );
-    let err = super::bundle_pull(
-        &args,
-        &Destination::of(&args, &uri),
-        &uri,
-        Some(&offline_config()),
-        (&Arc::new(ReceiptEvidence::new()), None),
-    )
-    .await
-    .expect_err("a dangling --provider-address must be rejected even for --dry-run");
-    assert!(
-        format!("{err:#}").contains("--provider-address requires --node-id"),
-        "expected the validate() guard error, got: {err:#}"
-    );
-}
-
 /// A malformed `--node-id` fails a bundle dry run with no cached manifest,
 /// as it fails one with a cached manifest at its quote: the pins are parsed
 /// before the dry run looks for the manifest.
@@ -518,18 +489,9 @@ async fn dry_run_still_rejects_a_dangling_provider_address() {
 async fn an_uncached_dry_run_rejects_a_malformed_node_id() {
     let tmp = tempfile::tempdir().expect("tmp");
     let out = tmp.path().to_str().expect("utf-8 tmp path");
-    let provider = "0x0000000000000000000000000000000000000001";
     let (args, uri) = get_args(
         &format!("decdn:{}/", "ab".repeat(32)),
-        &[
-            "-o",
-            out,
-            "--dry-run",
-            "--node-id",
-            "garbage",
-            "--provider-address",
-            provider,
-        ],
+        &["-o", out, "--dry-run", "--node-id", "garbage"],
     );
     let err = super::bundle_pull(
         &args,

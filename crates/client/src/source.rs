@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alloy::dyn_abi::Eip712Domain;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::U256;
 use decdn_bao_range::AlignedRange;
 use decdn_incentive::PoolId;
 use iroh::{Endpoint, EndpointAddr};
@@ -293,7 +293,6 @@ pub struct PeerSource<'a> {
     ctx: Arc<Mutex<PoolContext>>,
     ledger: Arc<PoolLedger>,
     stream_domain: &'a Eip712Domain,
-    expected_signer: Address,
     namespace_id: [u8; 32],
     max_blob_size_bytes: u64,
     /// The most each stream to the target may quote: the node's first quote
@@ -310,7 +309,6 @@ impl std::fmt::Debug for PeerSource<'_> {
         // so this prints only the non-sensitive routing/policy fields.
         f.debug_struct("PeerSource")
             .field("target", &self.target)
-            .field("expected_signer", &self.expected_signer)
             .field("namespace_id", &self.namespace_id)
             .field("max_blob_size_bytes", &self.max_blob_size_bytes)
             .field("rate_ceiling", &self.rate_ceiling)
@@ -321,7 +319,9 @@ impl std::fmt::Debug for PeerSource<'_> {
 
 impl<'a> PeerSource<'a> {
     /// Build a source for one gap-driven fetch against `target`, paid out of
-    /// `ledger` over `ctx`'s lane. `namespace_id` and `deadlines` are the same
+    /// `ledger` over `ctx`'s lane. `ctx.provider` is the operator an earlier
+    /// answer of `target` recovered to: a stream whose answer another operator
+    /// signed is not adopted ([`crate::OperatorMismatch`]). `namespace_id` and `deadlines` are the same
     /// buyer-side policy knobs every paid pull's open takes. `rate_ceiling` is
     /// the target's ceiling in this fetch: every stream that quotes above it is
     /// refused unpaid, and a clone of it held by another source of the same
@@ -345,7 +345,6 @@ impl<'a> PeerSource<'a> {
         ctx: Arc<Mutex<PoolContext>>,
         ledger: Arc<PoolLedger>,
         stream_domain: &'a Eip712Domain,
-        expected_signer: Address,
         namespace_id: [u8; 32],
         max_blob_size_bytes: u64,
         rate_ceiling: RateCeiling,
@@ -358,7 +357,6 @@ impl<'a> PeerSource<'a> {
             ctx,
             ledger,
             stream_domain,
-            expected_signer,
             namespace_id,
             max_blob_size_bytes,
             rate_ceiling,
@@ -436,7 +434,6 @@ impl<'a> PeerSource<'a> {
                 &ctx,
                 Arc::clone(&self.ledger),
                 self.stream_domain,
-                self.expected_signer,
                 hash,
                 self.namespace_id,
                 byte_offset,
@@ -496,7 +493,6 @@ impl<'a> PeerSource<'a> {
         let args = crate::opened::OpenArgs {
             ctx,
             stream_domain: self.stream_domain,
-            expected_signer: self.expected_signer,
             hash,
             namespace_id: self.namespace_id,
             byte_offset,

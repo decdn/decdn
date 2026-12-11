@@ -1,10 +1,9 @@
 //! Runtime-orchestrated node-to-node cache-miss pull through `NodeOrigin` (#831).
 //!
-//! `node_to_node_pull_through.rs` composes the protocol halves by hand because
-//! the runtime orchestration did not exist. This binary drives the real
-//! orchestration: a [`NodeOrigin`], provisioned with discovery (origin
-//! directory), a `NodeId → address` resolver, a buyer pool opener, and the
-//! reputation handles, on a single pull leg run ([`pull`]):
+//! `node_to_node_pull_through.rs` composes the protocol halves by hand. This
+//! binary drives the real orchestration: a [`NodeOrigin`], provisioned with
+//! discovery (origin directory), a buyer pool opener, and the reputation
+//! handles, on a single pull leg run ([`pull`]):
 //!
 //! 1. discovers upstream A (DHT lookup is empty → origin-directory fallback),
 //! 2. opens a voucher-less `cdn/client/v1` stream on A for its signed quote,
@@ -45,8 +44,7 @@ use decdn_node::dht::attestation::test_support;
 use decdn_node::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use decdn_node::dht::{
     CachedCandidate, CandidateCache, ConfigParticipatingSet, NegativeCandidateCache,
-    NodeAddressResolver, OriginDirectory, ParticipatingSet, StaticNodeAddressDirectory,
-    StaticOriginDirectory,
+    OriginDirectory, ParticipatingSet, StaticOriginDirectory,
 };
 use decdn_node::handlers::timestamp_skew::now_us;
 use decdn_node::metrics::Metrics;
@@ -61,7 +59,10 @@ use decdn_protocol::{
     ALPN_CLIENT, CHUNK_BYTES, ContentHash, Coverage, MB_BYTES, decode_message, encode_message,
     encode_stream_request, read_frame, write_frame,
 };
-use decdn_reputation::{LocalReputation, LocalReputationConfig};
+use decdn_reputation::LocalReputationConfig;
+
+/// The reputation store the node keeps, keyed by operator address.
+type LocalReputation = decdn_reputation::LocalReputation<Address>;
 use iroh::EndpointAddr;
 use iroh::endpoint::Connection;
 
@@ -451,9 +452,9 @@ fn spawn_a_server(
 }
 
 /// Build B's `NodeOrigin` with stubbed discovery (`providers` for `hash` via the
-/// origin directory), a static `addr_map` resolver, a fixed-pool opener, and
-/// real reputation/metrics handles. Tests vary `providers`/`addr_map` to drive
-/// the discovery / resolution / open / pull branches.
+/// origin directory), a fixed-pool opener, and real reputation/metrics handles.
+/// The node pays whichever operator address a peer's signed answer recovers to.
+/// Tests vary `providers` to drive the discovery / open / pull branches.
 ///
 /// Returns the origin, its `CacheEngine` (so a test can read pulled bytes back
 /// from the store after a pull reports [`Pulled::Filled`]), and the [`StubOpener`]'s `recorded`
@@ -468,7 +469,6 @@ async fn provisioned_origin(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
 ) -> (
     NodeOrigin,
     CacheEngine,
@@ -484,7 +484,6 @@ async fn provisioned_origin(
         local_rep,
         metrics,
         providers,
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES,
         0,
     )
@@ -533,7 +532,6 @@ async fn provisioned_origin_with_deadlines(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
     (pull_timeout, stall_timeout): (Duration, Duration),
     max_blob_size_bytes: u64,
 ) -> (
@@ -551,7 +549,6 @@ async fn provisioned_origin_with_deadlines(
         local_rep,
         metrics,
         providers,
-        addr_map,
         pull_timeout,
         stall_timeout,
         max_blob_size_bytes,
@@ -590,7 +587,6 @@ async fn provisioned_origin_with_ceiling(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
     max_blob_size_bytes: u64,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
     let recorded: Arc<Mutex<Vec<ProgressEntry>>> = Arc::new(Mutex::new(Vec::new()));
@@ -609,7 +605,6 @@ async fn provisioned_origin_with_ceiling(
         local_rep,
         metrics,
         providers,
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         max_blob_size_bytes,
@@ -617,7 +612,7 @@ async fn provisioned_origin_with_ceiling(
     .await
 }
 
-/// Provision a `NodeOrigin` with stubbed discovery/resolver/reputation around a
+/// Provision a `NodeOrigin` with stubbed discovery/reputation around a
 /// caller-supplied buyer `PoolOpener`, so a test can inject any opener
 /// (recording, failing, …) without re-wiring the deps.
 #[allow(clippy::too_many_arguments, clippy::expect_used)]
@@ -629,7 +624,6 @@ async fn build_origin(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
     build_origin_with_timeout(
         ep_b,
@@ -639,7 +633,6 @@ async fn build_origin(
         local_rep,
         metrics,
         providers,
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES.0,
         DEFAULT_TEST_PULL_DEADLINES.1,
         0,
@@ -659,7 +652,6 @@ async fn build_origin_with_timeout(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
     max_blob_size_bytes: u64,
@@ -672,7 +664,6 @@ async fn build_origin_with_timeout(
         local_rep,
         metrics,
         providers,
-        addr_map,
         pull_timeout,
         stall_timeout,
         max_blob_size_bytes,
@@ -699,7 +690,6 @@ async fn build_origin_with_negative_cache(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
     max_blob_size_bytes: u64,
@@ -713,7 +703,6 @@ async fn build_origin_with_negative_cache(
         local_rep,
         metrics,
         providers,
-        addr_map,
         pull_timeout,
         stall_timeout,
         max_blob_size_bytes,
@@ -742,7 +731,6 @@ async fn build_origin_with_discovery_caches(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
     max_blob_size_bytes: u64,
@@ -762,7 +750,6 @@ async fn build_origin_with_discovery_caches(
         local_rep,
         metrics,
         FixtureDiscovery::directory_only(providers, directory_namespace),
-        addr_map,
         pull_timeout,
         stall_timeout,
         max_blob_size_bytes,
@@ -820,7 +807,6 @@ async fn build_origin_with_discovery(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     discovery: FixtureDiscovery,
-    addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
     max_blob_size_bytes: u64,
@@ -873,8 +859,6 @@ async fn build_origin_with_discovery(
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(directory))
             as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -902,7 +886,6 @@ async fn build_origin_with_discovery(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -945,6 +928,8 @@ async fn build_origin_with_discovery(
 /// `(rate_per_mb, rtt_ms)`, then re-runs `rank_candidates` — so the seeded rate + fixed
 /// RTT are what feed the score. The slice order is only the provider set (also used to
 /// build the participating set the cached path re-checks); the rank is recomputed.
+///
+/// `operators` holds the operator address each node's earlier answer recovered to.
 #[allow(clippy::too_many_arguments, clippy::expect_used)]
 async fn build_origin_seeded_ranking(
     ep_b: &iroh::Endpoint,
@@ -954,7 +939,7 @@ async fn build_origin_seeded_ranking(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     ranked: &[(DhtNodeId, u64)],
-    addr_map: HashMap<DhtNodeId, Address>,
+    operators: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
@@ -969,6 +954,8 @@ async fn build_origin_seeded_ranking(
             .iter()
             .map(|&(node_id, rate_per_mb)| CachedCandidate {
                 node_id,
+                // The operator the node's earlier answer recovered to.
+                operator: operators.get(&node_id).copied().unwrap_or_default(),
                 rate_per_mb,
                 // Identical across candidates: the ranker's RTT term must not vary,
                 // or a loaded runner's live-open jitter reappears through the cache.
@@ -989,7 +976,6 @@ async fn build_origin_seeded_ranking(
         local_rep,
         metrics,
         providers,
-        addr_map,
         pull_timeout,
         stall_timeout,
         0,
@@ -1012,7 +998,6 @@ async fn build_origin_multi_hash(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: &[DhtNodeId],
-    addr_map: HashMap<DhtNodeId, Address>,
     pull_timeout: Duration,
     stall_timeout: Duration,
 ) -> (NodeOrigin, CacheEngine, tempfile::TempDir) {
@@ -1048,8 +1033,6 @@ async fn build_origin_multi_hash(
         )) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -1072,7 +1055,6 @@ async fn build_origin_multi_hash(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -1089,16 +1071,6 @@ async fn build_origin_multi_hash(
         engine: engine.clone(),
     });
     (origin, engine, engine_tmp)
-}
-
-/// Convenience: a single-provider directory entry + its resolver binding.
-fn one_provider(
-    a_dht: DhtNodeId,
-    a_eth_addr: Address,
-) -> (Vec<DhtNodeId>, HashMap<DhtNodeId, Address>) {
-    let mut addr_map = HashMap::new();
-    addr_map.insert(a_dht, a_eth_addr);
-    (vec![a_dht], addr_map)
 }
 
 /// Snapshot the `StubOpener`'s persisted-progress log (the #852 watermark the
@@ -1298,8 +1270,7 @@ async fn node_origin_pull_chains_reactive_origin_via_client_binding() -> Result<
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, engine, _recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -1309,7 +1280,6 @@ async fn node_origin_pull_chains_reactive_origin_via_client_binding() -> Result<
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -1399,8 +1369,7 @@ async fn node_origin_pull_fills_and_records_reputation() -> Result<()> {
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, engine, recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -1410,7 +1379,6 @@ async fn node_origin_pull_fills_and_records_reputation() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -1430,9 +1398,9 @@ async fn node_origin_pull_fills_and_records_reputation() -> Result<()> {
 
     // A's local score rose above the 0.5 neutral after a clean delivery.
     anyhow::ensure!(
-        local_rep.score(a_id) > 0.5,
+        local_rep.score(a_eth.address()) > 0.5,
         "local score should rise after a clean delivery, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     // Observability: the success + attempt counters moved.
     assert_counter(&b_metrics, "node_pull_attempts_total", 1)?;
@@ -1558,8 +1526,7 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
 
     // Deferred-initialisation pattern (see `node_origin` module docs): the
     // `NodeOrigin` is built empty, then provisioned with node B's own cache as
@@ -1598,8 +1565,6 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
             as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -1621,7 +1586,6 @@ async fn large_blob_fills_via_streaming_pull() -> Result<()> {
             max_rate_per_mb: 0,
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -2337,9 +2301,9 @@ async fn node_origin_pull_falls_through_a_stalled_candidate() -> Result<()> {
 
     let s_dht = DhtNodeId::from_bytes(*s_id.as_bytes());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(s_dht, s_eth.address());
-    addr_map.insert(a_dht, a_eth.address());
+    let mut operators = HashMap::new();
+    operators.insert(s_dht, s_eth.address());
+    operators.insert(a_dht, a_eth.address());
 
     let recorded: Arc<Mutex<Vec<ProgressEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let buyer = Arc::new(StubOpener {
@@ -2362,7 +2326,7 @@ async fn node_origin_pull_falls_through_a_stalled_candidate() -> Result<()> {
         &local_rep,
         &b_metrics,
         &[(s_dht, STALL_RATE), (a_dht, RATE)],
-        addr_map,
+        operators,
         // Short per-candidate budget so the stall is abandoned quickly. An equal
         // outer deadline (the #859 bug) would cancel the whole
         // fetch here; at the `NodeOrigin` level there is no outer wrapper, so this
@@ -2396,15 +2360,15 @@ async fn node_origin_pull_falls_through_a_stalled_candidate() -> Result<()> {
     // all is proven by the `node_pull_timeout` counter below. The staller stays
     // at the neutral cold-start 0.5.
     anyhow::ensure!(
-        (local_rep.score(s_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(s_eth.address()) - 0.5).abs() < f64::EPSILON,
         "the timed-out staller's local score must stay neutral, got {}",
-        local_rep.score(s_id)
+        local_rep.score(s_eth.address())
     );
     // The honest fallback A delivered cleanly, so its local score rose.
     anyhow::ensure!(
-        local_rep.score(a_id) > 0.5,
+        local_rep.score(a_eth.address()) > 0.5,
         "honest provider should score a clean delivery, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     assert_counter(&b_metrics, "node_pull_success_total", 1)?;
     // The stalled candidate times out on the handshake and again on its run.
@@ -2524,10 +2488,10 @@ async fn wedged_open_does_not_starve_the_candidate_loop() -> Result<()> {
     let w_dht = DhtNodeId::from_bytes(*w_id.as_bytes());
     let w2_dht = DhtNodeId::from_bytes(*w2_id.as_bytes());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(w_dht, w_eth.address());
-    addr_map.insert(w2_dht, w2_eth.address());
-    addr_map.insert(a_dht, a_eth.address());
+    let mut operators = HashMap::new();
+    operators.insert(w_dht, w_eth.address());
+    operators.insert(w2_dht, w2_eth.address());
+    operators.insert(a_dht, a_eth.address());
 
     let attempted: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
     let buyer = Arc::new(WedgedOpener {
@@ -2557,7 +2521,7 @@ async fn wedged_open_does_not_starve_the_candidate_loop() -> Result<()> {
         &local_rep,
         &b_metrics,
         &[(w_dht, STALL_RATE), (w2_dht, STALL_RATE), (a_dht, RATE)],
-        addr_map,
+        operators,
         per_candidate,
         stall_budget,
     )
@@ -2621,11 +2585,11 @@ async fn wedged_open_does_not_starve_the_candidate_loop() -> Result<()> {
     // A wedged open is OUR chain lane, not the peer's fault: neither wedged provider
     // may take a local reputation hit. This is the same exoneration
     // `PullTimeout` gets, and for the same reason.
-    for (wedged_id, label) in [(w_id, "W1"), (w2_id, "W2")] {
+    for (wedged, label) in [(w_eth.address(), "W1"), (w2_eth.address(), "W2")] {
         anyhow::ensure!(
-            (local_rep.score(wedged_id) - 0.5).abs() < f64::EPSILON,
+            (local_rep.score(wedged) - 0.5).abs() < f64::EPSILON,
             "{label}: the wedged provider's local score must stay neutral, got {}",
-            local_rep.score(wedged_id)
+            local_rep.score(wedged)
         );
     }
     assert_counter(&b_metrics, "node_pull_success_total", 1)?;
@@ -2699,7 +2663,7 @@ async fn pull_through_a_reported_open_failure(local: bool) -> Result<Arc<Metrics
     let (ep_b, _addr_b) = local_endpoint(b_sk, vec![]).await?;
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let addr_map = HashMap::from([(provider_dht, PrivateKeySigner::random().address())]);
+    let operators = HashMap::from([(provider_dht, PrivateKeySigner::random().address())]);
     let (origin, _engine, _engine_tmp) = build_origin_seeded_ranking(
         &ep_b,
         b_dht,
@@ -2708,7 +2672,7 @@ async fn pull_through_a_reported_open_failure(local: bool) -> Result<Arc<Metrics
         &local_rep,
         &b_metrics,
         &[(provider_dht, RATE)],
-        addr_map,
+        operators,
         Duration::from_secs(2),
         Duration::from_secs(2),
     )
@@ -2764,7 +2728,6 @@ async fn node_origin_no_providers_is_clean_miss() -> Result<()> {
         &local_rep,
         &b_metrics,
         Vec::new(),
-        HashMap::new(),
     )
     .await;
 
@@ -2803,7 +2766,6 @@ async fn an_origin_directory_entry_for_this_node_is_not_a_candidate() -> Result<
         &local_rep,
         &b_metrics,
         vec![b_dht],
-        HashMap::new(),
     )
     .await;
 
@@ -2815,50 +2777,6 @@ async fn an_origin_directory_entry_for_this_node_is_not_a_candidate() -> Result<
         "a directory listing only this node must yield NotFound"
     );
     assert_counter(&b_metrics, "node_pull_no_providers_total", 1)?;
-    shutdown([], [&ep_b]).await?;
-    Ok(())
-}
-
-/// A discovered provider with no resolvable operator address is skipped without
-/// tarnishing its reputation (payment-safety: never pay an address we can't
-/// resolve / verify an `operator_sig` against). Discovery drops it before any open,
-/// the fetch is a clean `NotFound`, and no outcome is recorded.
-#[tokio::test(flavor = "multi_thread")]
-async fn node_origin_unresolvable_address_skips_without_scoring() -> Result<()> {
-    let payload = vec![0x5Au8; 4096];
-    let hash = support::register_payload(&payload);
-    let a_id = fresh_key().public();
-    // A is never opened: the resolver cannot map it, so discovery drops it
-    // before any open, and it is never paid.
-    let (ep_b, _) = local_endpoint(fresh_key(), vec![]).await?;
-    let b_id = fresh_key().public();
-    let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
-    let b_metrics = Arc::new(Metrics::new());
-    // Provider discovered, but addr_map is EMPTY → unresolvable.
-    let (origin, _engine, recorded, _engine_tmp) = provisioned_origin(
-        &ep_b,
-        DhtNodeId::from_bytes(*b_id.as_bytes()),
-        hash,
-        B256::repeat_byte(0xA1),
-        &Arc::new(PrivateKeySigner::random()),
-        &local_rep,
-        &b_metrics,
-        vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
-        HashMap::new(),
-    )
-    .await;
-
-    let got = pull(&origin, hash)
-        .await
-        .map_err(|e| anyhow::anyhow!("fetch: {e}"))?;
-    anyhow::ensure!(
-        matches!(got, Pulled::Missed),
-        "unresolvable provider must yield NotFound"
-    );
-    anyhow::ensure!(
-        progress_log(&recorded)?.is_empty(),
-        "skipped-before-pull ⇒ nothing persisted (#852 guard)"
-    );
     shutdown([], [&ep_b]).await?;
     Ok(())
 }
@@ -2875,11 +2793,6 @@ async fn node_origin_open_unreachable_is_scored() -> Result<()> {
     let b_id = fresh_key().public();
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(
-        DhtNodeId::from_bytes(*a_id.as_bytes()),
-        Address::repeat_byte(0x44),
-    );
     let (origin, _engine, recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -2889,7 +2802,6 @@ async fn node_origin_open_unreachable_is_scored() -> Result<()> {
         &local_rep,
         &b_metrics,
         vec![DhtNodeId::from_bytes(*a_id.as_bytes())],
-        addr_map,
     )
     .await;
 
@@ -2944,8 +2856,7 @@ async fn node_origin_corruption_is_classified_and_scored() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -2955,7 +2866,6 @@ async fn node_origin_corruption_is_classified_and_scored() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -2967,9 +2877,9 @@ async fn node_origin_corruption_is_classified_and_scored() -> Result<()> {
         "corrupt delivery must not surface bytes (NotFound)"
     );
     anyhow::ensure!(
-        local_rep.score(a_id) < 0.5,
+        local_rep.score(a_eth.address()) < 0.5,
         "corruption must drop the local score below neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     assert_counter(&b_metrics, "node_pull_corruption_total", 1)?;
 
@@ -3021,8 +2931,7 @@ async fn node_origin_voucher_rejection_does_not_tar_upstream() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, _recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -3032,7 +2941,6 @@ async fn node_origin_voucher_rejection_does_not_tar_upstream() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -3044,9 +2952,9 @@ async fn node_origin_voucher_rejection_does_not_tar_upstream() -> Result<()> {
     let _ = got;
     // The provider is NOT tarred: no observation, score stays neutral at 0.5.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral after a voucher rejection, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     // Observability: the attempt was made and the voucher-rejected counter moved;
     // no success, no unreachable, no corruption.
@@ -3073,7 +2981,7 @@ async fn node_origin_voucher_rejection_does_not_tar_upstream() -> Result<()> {
 async fn pull_against_a_voucher_rejecting_upstream_n(
     reason: VoucherRejectReason,
     fetches: usize,
-) -> Result<(Arc<Metrics>, Arc<LocalReputation>, iroh::PublicKey, B256)> {
+) -> Result<(Arc<Metrics>, Arc<LocalReputation>, Address, B256)> {
     let payload = vec![0x33u8; 4096];
     let hash = support::register_payload(&payload);
     let pool_id = B256::repeat_byte(0xC7);
@@ -3098,8 +3006,7 @@ async fn pull_against_a_voucher_rejecting_upstream_n(
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -3115,7 +3022,6 @@ async fn pull_against_a_voucher_rejecting_upstream_n(
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         0,
@@ -3149,13 +3055,13 @@ async fn pull_against_a_voucher_rejecting_upstream_n(
     }
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
-    Ok((b_metrics, local_rep, a_id, pool_id))
+    Ok((b_metrics, local_rep, a_eth.address(), pool_id))
 }
 
 /// The single-fetch shape, which is what most of these tests want.
 async fn pull_against_a_voucher_rejecting_upstream(
     reason: VoucherRejectReason,
-) -> Result<(Arc<Metrics>, Arc<LocalReputation>, iroh::PublicKey, B256)> {
+) -> Result<(Arc<Metrics>, Arc<LocalReputation>, Address, B256)> {
     pull_against_a_voucher_rejecting_upstream_n(reason, 1).await
 }
 
@@ -3176,7 +3082,7 @@ async fn pull_against_a_voucher_rejecting_upstream(
 /// rejection, and the provider's score stays neutral because it was right to refuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_origin_an_unverifiable_voucher_is_a_local_fault_not_a_payment_one() -> Result<()> {
-    let (metrics, local_rep, a_id, _) =
+    let (metrics, local_rep, a_operator, _) =
         pull_against_a_voucher_rejecting_upstream(VoucherRejectReason::BadSignature).await?;
 
     assert_counter(&metrics, "node_pull_local_fault_total", 1)?;
@@ -3184,9 +3090,9 @@ async fn node_origin_an_unverifiable_voucher_is_a_local_fault_not_a_payment_one(
     // And still not the provider's fault: it was right to reject what we sent.
     assert_counter(&metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_operator) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_operator)
     );
     Ok(())
 }
@@ -3225,11 +3131,11 @@ async fn local_fault_walk(candidates: usize) -> Result<()> {
 
     let (ep_b, _) = local_endpoint(fresh_key(), vec![]).await?;
     let b_id = fresh_key().public();
-    let mut addr_map = HashMap::new();
+    let mut operators = HashMap::new();
     let ranked: Vec<(DhtNodeId, u64)> = (0..candidates)
         .map(|_| {
             let dht = DhtNodeId::from_bytes(*fresh_key().public().as_bytes());
-            addr_map.insert(dht, PrivateKeySigner::random().address());
+            operators.insert(dht, PrivateKeySigner::random().address());
             (dht, RATE)
         })
         .collect();
@@ -3252,7 +3158,7 @@ async fn local_fault_walk(candidates: usize) -> Result<()> {
         &local_rep,
         &b_metrics,
         &ranked,
-        addr_map,
+        operators,
         Duration::from_secs(20),
         Duration::ZERO,
     )
@@ -3284,17 +3190,16 @@ async fn local_fault_walk(candidates: usize) -> Result<()> {
 /// HARD-FAILS the client stream at the transport (connection closed before any
 /// `StreamResponse`, the discovery open included) is a GENUINE
 /// reachability failure — not a timeout, voucher rejection, or hash mismatch — so
-/// it MUST still score `Outcome::Unreachable`. This pins the boundary the fix
-/// narrowed: the new exoneration arms must not swallow real transport failures.
+/// it counts as unreachable. No answer named an operator, so no reputation
+/// outcome is recorded: reputation is keyed by operator address.
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)]
-async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> {
+async fn node_origin_transport_failure_counts_unreachable_unscored() -> Result<()> {
     let payload = vec![0x44u8; 4096];
     let hash = support::register_payload(&payload);
 
     let a_sk = fresh_key();
     let a_id = a_sk.public();
-    let a_eth = Arc::new(PrivateKeySigner::random());
     let (ep_a, addr_a) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let task_a = spawn_a_dead_server(ep_a.clone());
 
@@ -3305,8 +3210,7 @@ async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, _recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -3316,7 +3220,6 @@ async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> 
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -3327,12 +3230,11 @@ async fn node_origin_transport_failure_still_scores_unreachable() -> Result<()> 
         matches!(got, Pulled::Missed),
         "a dead client stream must not surface bytes (NotFound)"
     );
-    // The transport failure IS scored against the provider: an observation with
-    // uptime_observed:false is emitted and the local score drops below neutral.
+    // The open failed before any answer recovered an operator, so no score moved.
     anyhow::ensure!(
-        local_rep.score(a_id) < 0.5,
-        "a transport failure must drop the local score below neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.snapshot().is_empty(),
+        "a failure before any answer must record no reputation, got {:?}",
+        local_rep.snapshot()
     );
     // The fix did NOT over-exonerate: this counts as unreachable, not as one of
     // the new buyer-side buckets.
@@ -3840,8 +3742,7 @@ async fn node_origin_cancelled_pull_still_persists_the_acked_watermark() -> Resu
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0xD2),
@@ -3858,7 +3759,6 @@ async fn node_origin_cancelled_pull_still_persists_the_acked_watermark() -> Resu
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         Duration::from_secs(20),
         // A stall budget far longer than the cancellation below, so the inactivity
         // deadline provably is NOT what ends this pull. The drop is.
@@ -4291,8 +4191,7 @@ async fn node_origin_empty_chunk_stream_is_rejected_not_spun_on() -> Result<()> 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0xE8),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -4308,7 +4207,6 @@ async fn node_origin_empty_chunk_stream_is_rejected_not_spun_on() -> Result<()> 
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         Duration::from_secs(10),
         EMPTY_CHUNK_STALL_BUDGET,
         0,
@@ -4389,8 +4287,7 @@ async fn node_origin_mid_stream_silence_does_not_score_stalled_upstream() -> Res
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0xD1),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -4406,7 +4303,6 @@ async fn node_origin_mid_stream_silence_does_not_score_stalled_upstream() -> Res
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         // A GENEROUS open budget against a SHORT stall budget — the reverse of the
         // open-stage stall test. If the two were interchangeable the peer would be
         // exonerated by the wrong bound; sizing them this way means only the
@@ -4437,9 +4333,9 @@ async fn node_origin_mid_stream_silence_does_not_score_stalled_upstream() -> Res
 
     // The local score is untouched — the peer keeps its neutral default.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < 1e-9,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < 1e-9,
         "a mid-stream stall must NOT move the local score off neutral (#1797), got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4496,8 +4392,7 @@ async fn node_origin_a_silent_first_byte_is_our_deadline_not_the_peers_fault() -
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x7E),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -4513,7 +4408,6 @@ async fn node_origin_a_silent_first_byte_is_our_deadline_not_the_peers_fault() -
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         // A generous OPEN budget, so the open stage is provably not what ends this: the peer
         // does answer, promptly and correctly. Only the first-chunk wait can be what fires.
         Duration::from_secs(20),
@@ -4555,9 +4449,9 @@ async fn node_origin_a_silent_first_byte_is_our_deadline_not_the_peers_fault() -
     // may simply be a slow disk with a big blob.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "the local score must stay neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4608,8 +4502,7 @@ async fn node_origin_mid_stream_refusal_is_metered_not_scored() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x8B),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -4625,7 +4518,6 @@ async fn node_origin_mid_stream_refusal_is_metered_not_scored() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         // Both budgets generous: the error must be what ends this pull, not a deadline.
         // Sized so a regression cannot pass by accidentally timing out into an exonerating
         // `PullTimeout` arm instead.
@@ -4660,9 +4552,9 @@ async fn node_origin_mid_stream_refusal_is_metered_not_scored() -> Result<()> {
     // The mirror of the stall test's `< 0.5`: a stall drops the score below neutral, an
     // honest refusal must not touch it.
     anyhow::ensure!(
-        local_rep.score(a_id) >= 0.5,
+        local_rep.score(a_eth.address()) >= 0.5,
         "an honest mid-stream refusal must leave the local score neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4713,8 +4605,7 @@ async fn node_origin_an_ack_wait_refusal_is_metered_not_scored() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x4D),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -4730,7 +4621,6 @@ async fn node_origin_an_ack_wait_refusal_is_metered_not_scored() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         // Generous budgets: the refusal must end this pull, not a deadline.
         Duration::from_secs(20),
         Duration::from_secs(20),
@@ -4757,9 +4647,9 @@ async fn node_origin_an_ack_wait_refusal_is_metered_not_scored() -> Result<()> {
     assert_counter(&b_metrics, "node_pull_stalled_total", 0)?;
     // The peer answered honestly, so its local score is untouched.
     anyhow::ensure!(
-        local_rep.score(a_id) >= 0.5,
+        local_rep.score(a_eth.address()) >= 0.5,
         "an honest ack-wait refusal must leave the local score neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -4818,8 +4708,6 @@ async fn node_origin_a_wedged_provider_is_skipped_for_other_hashes() -> Result<(
         voucher_domain: voucher_dom(),
         recorded: Arc::new(Mutex::new(Vec::new())),
     }) as Arc<dyn PoolOpener>;
-    let mut addr_map = HashMap::new();
-    addr_map.insert(a_dht, a_eth.address());
     let (origin, _engine, _engine_tmp) = build_origin_multi_hash(
         &ep_b,
         b_dht,
@@ -4828,7 +4716,6 @@ async fn node_origin_a_wedged_provider_is_skipped_for_other_hashes() -> Result<(
         &local_rep,
         &b_metrics,
         &[a_dht],
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
     )
@@ -4918,8 +4805,7 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x9C),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -4935,7 +4821,6 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         // Generous, as above: the rejection must be what ends this pull, not a deadline.
         Duration::from_secs(20),
         Duration::from_secs(20),
@@ -4963,9 +4848,9 @@ async fn node_origin_a_mid_stream_voucher_rejection_still_reaches_the_lane_remed
     // Our payment fault, not the peer's: it is not scored.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "the provider's score must stay neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -5104,10 +4989,10 @@ async fn silent_upstreams_do_not_starve_the_candidate_loop() -> Result<()> {
     let s1_dht = DhtNodeId::from_bytes(*s1_id.as_bytes());
     let s2_dht = DhtNodeId::from_bytes(*s2_id.as_bytes());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(s1_dht, s1_eth.address());
-    addr_map.insert(s2_dht, s2_eth.address());
-    addr_map.insert(a_dht, a_eth.address());
+    let mut operators = HashMap::new();
+    operators.insert(s1_dht, s1_eth.address());
+    operators.insert(s2_dht, s2_eth.address());
+    operators.insert(a_dht, a_eth.address());
 
     let buyer = Arc::new(StubOpener {
         pool_id,
@@ -5130,7 +5015,7 @@ async fn silent_upstreams_do_not_starve_the_candidate_loop() -> Result<()> {
         &local_rep,
         &b_metrics,
         &[(s1_dht, STALL_RATE), (s2_dht, STALL_RATE), (a_dht, RATE)],
-        addr_map,
+        operators,
         per_candidate,
         stall_budget,
     )
@@ -5237,8 +5122,7 @@ async fn node_origin_slow_but_healthy_transfer_completes_past_pull_timeout() -> 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x51),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -5254,7 +5138,6 @@ async fn node_origin_slow_but_healthy_transfer_completes_past_pull_timeout() -> 
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         SLOW_PULL_OPEN_BUDGET,
         // Comfortably above the 600 ms inter-frame gap: this upstream is slow, not
         // silent, so the inactivity bound must never fire.
@@ -5411,9 +5294,9 @@ async fn node_origin_not_found_refusal_does_not_tar_upstream() -> Result<()> {
     let b_metrics = Arc::new(Metrics::new());
     let n_dht = DhtNodeId::from_bytes(*n_id.as_bytes());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(n_dht, n_eth.address());
-    addr_map.insert(a_dht, a_eth.address());
+    let mut operators = HashMap::new();
+    operators.insert(n_dht, n_eth.address());
+    operators.insert(a_dht, a_eth.address());
     let buyer = Arc::new(StubOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -5431,7 +5314,7 @@ async fn node_origin_not_found_refusal_does_not_tar_upstream() -> Result<()> {
         &local_rep,
         &b_metrics,
         &[(n_dht, STALL_RATE), (a_dht, RATE)],
-        addr_map,
+        operators,
         Duration::from_secs(20),
         Duration::from_secs(20),
     )
@@ -5465,16 +5348,16 @@ async fn node_origin_not_found_refusal_does_not_tar_upstream() -> Result<()> {
     // `record_outcome(Unreachable)`.
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(n_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(n_eth.address()) - 0.5).abs() < f64::EPSILON,
         "an honest NotFound must leave the refusing node's local score neutral, got {}",
-        local_rep.score(n_id)
+        local_rep.score(n_eth.address())
     );
     // The refusal did not suppress scoring in general — A's clean delivery still
     // raised its local score; it is only NotFound that is exonerated.
     anyhow::ensure!(
-        local_rep.score(a_id) > 0.5,
+        local_rep.score(a_eth.address()) > 0.5,
         "A's clean delivery must raise its local score, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_n, task_a], [&ep_b, &ep_n, &ep_a]).await?;
@@ -5540,8 +5423,7 @@ async fn refusal_suppression_after(error: StreamError, wait: Duration) -> Result
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x6B),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -5557,7 +5439,6 @@ async fn refusal_suppression_after(error: StreamError, wait: Duration) -> Result
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         0,
@@ -5645,8 +5526,7 @@ async fn node_origin_declined_refusal_is_not_scored() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, _recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -5656,7 +5536,6 @@ async fn node_origin_declined_refusal_is_not_scored() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -5673,9 +5552,9 @@ async fn node_origin_declined_refusal_is_not_scored() -> Result<()> {
     assert_counter(&b_metrics, "node_pull_refused_total", 1)?;
     assert_counter(&b_metrics, "node_pull_unreachable_total", 0)?;
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "a Declined refusal must leave the local score neutral, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
 
     shutdown([task_a], [&ep_b, &ep_a]).await?;
@@ -5753,8 +5632,7 @@ async fn node_origin_oversized_blob_aborts_on_received_bytes_without_scoring() -
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, _engine_tmp) = provisioned_origin_with_ceiling(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -5764,7 +5642,6 @@ async fn node_origin_oversized_blob_aborts_on_received_bytes_without_scoring() -
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         ceiling,
     )
     .await;
@@ -5778,9 +5655,9 @@ async fn node_origin_oversized_blob_aborts_on_received_bytes_without_scoring() -
     );
     // The provider is NOT tarred: no observation, score stays at the neutral 0.5.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral after a ceiling rejection, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     // Observability: the attempt was made and the too-large counter moved; no
     // success, no unreachable, no corruption.
@@ -5859,8 +5736,7 @@ async fn empty_blob_fetch_at_ceiling(ceiling: u64) -> Result<()> {
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, _engine_tmp) = provisioned_origin_with_ceiling(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -5870,7 +5746,6 @@ async fn empty_blob_fetch_at_ceiling(ceiling: u64) -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         ceiling,
     )
     .await;
@@ -5964,8 +5839,7 @@ async fn node_origin_over_ceiling_rate_is_rejected_without_scoring() -> Result<(
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (buyer, _recorded) = stub_opener(pool_id, &b_buyer);
     let discovery = FixtureDiscovery {
         max_rate_per_mb: RATE / 2,
@@ -5978,7 +5852,6 @@ async fn node_origin_over_ceiling_rate_is_rejected_without_scoring() -> Result<(
         &local_rep,
         &b_metrics,
         discovery,
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES.0,
         DEFAULT_TEST_PULL_DEADLINES.1,
         0,
@@ -5996,9 +5869,9 @@ async fn node_origin_over_ceiling_rate_is_rejected_without_scoring() -> Result<(
     );
     // Buyer policy, not provider fault: the provider's local score stays neutral.
     anyhow::ensure!(
-        (local_rep.score(a_id) - 0.5).abs() < f64::EPSILON,
+        (local_rep.score(a_eth.address()) - 0.5).abs() < f64::EPSILON,
         "provider score must stay neutral after a rate-ceiling rejection, got {}",
-        local_rep.score(a_id)
+        local_rep.score(a_eth.address())
     );
     anyhow::ensure!(
         origin.is_suppressed(a_id, hash),
@@ -6087,7 +5960,6 @@ async fn node_origin_reused_lane_resumes_voucher_progress() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let (_providers, addr_map) = one_provider(a_dht, a_eth.address());
     let recorded: Arc<Mutex<Vec<ProgressEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let buyer = Arc::new(StubOpener {
         pool_id,
@@ -6104,7 +5976,6 @@ async fn node_origin_reused_lane_resumes_voucher_progress() -> Result<()> {
         &local_rep,
         &b_metrics,
         &[a_dht],
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES.0,
         DEFAULT_TEST_PULL_DEADLINES.1,
     )
@@ -6231,8 +6102,7 @@ async fn node_origin_persist_failure_still_delivers_and_is_counted() -> Result<(
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let buyer = Arc::new(FailingRecordOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -6247,7 +6117,6 @@ async fn node_origin_persist_failure_still_delivers_and_is_counted() -> Result<(
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -6760,7 +6629,6 @@ async fn leaf_paced_pull_mode(
 async fn build_node_b(
     a_id: iroh::PublicKey,
     a_addr: std::net::SocketAddr,
-    a_eth_addr: Address,
     hash: Hash,
     ab_pool_id: B256,
     b_buyer: &Arc<PrivateKeySigner>,
@@ -6781,7 +6649,6 @@ async fn build_node_b(
     build_node_b_with_leaves(
         a_id,
         a_addr,
-        a_eth_addr,
         hash,
         ab_pool_id,
         b_buyer,
@@ -6818,7 +6685,6 @@ async fn build_node_b(
 async fn build_node_b_with_leaves(
     a_id: iroh::PublicKey,
     a_addr: std::net::SocketAddr,
-    a_eth_addr: Address,
     hash: Hash,
     ab_pool_id: B256,
     b_buyer: &Arc<PrivateKeySigner>,
@@ -6839,7 +6705,6 @@ async fn build_node_b_with_leaves(
     build_node_b_with_store(
         a_id,
         a_addr,
-        a_eth_addr,
         hash,
         ab_pool_id,
         b_buyer,
@@ -6859,7 +6724,6 @@ async fn build_node_b_with_leaves(
 async fn build_node_b_with_store(
     a_id: iroh::PublicKey,
     a_addr: std::net::SocketAddr,
-    a_eth_addr: Address,
     hash: Hash,
     ab_pool_id: B256,
     b_buyer: &Arc<PrivateKeySigner>,
@@ -6888,7 +6752,7 @@ async fn build_node_b_with_store(
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) = one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth_addr);
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, _engine, recorded, _engine_tmp) = provisioned_origin_with_deadlines(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -6898,7 +6762,6 @@ async fn build_node_b_with_store(
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         node_pull_deadlines,
         max_blob_size_bytes,
     )
@@ -7145,7 +7008,6 @@ async fn window_pull_through_serves_and_caches_full_blob() -> Result<()> {
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7264,7 +7126,7 @@ async fn window_pull_through_handshake_is_the_first_pull_leg() -> Result<()> {
 
     let ab_pool_id = B256::repeat_byte(0xA1);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a, a_metrics) =
+    let (a_id, a_addr, _, ep_a, task_a, a_metrics) =
         spawn_node_a_metered(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -7273,7 +7135,6 @@ async fn window_pull_through_handshake_is_the_first_pull_leg() -> Result<()> {
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7340,7 +7201,7 @@ async fn window_pull_through_completes_a_multi_mb_blob() -> Result<()> {
 
     let ab_pool_id = B256::repeat_byte(0xA3);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -7349,7 +7210,6 @@ async fn window_pull_through_completes_a_multi_mb_blob() -> Result<()> {
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7420,7 +7280,7 @@ async fn window_pull_through_listing_mid_stream_cuts_off_the_delivery() -> Resul
 
     let ab_pool_id = B256::repeat_byte(0xA7);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     // The leaf funds with `leaf_funder` but signs every voucher (and its client
@@ -7432,7 +7292,6 @@ async fn window_pull_through_listing_mid_stream_cuts_off_the_delivery() -> Resul
         build_node_b_with_leaves(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7526,7 +7385,7 @@ async fn window_pull_through_local_fault_refuses_internal_error_not_not_found() 
 
     let ab_pool_id = B256::repeat_byte(0xA1);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -7535,7 +7394,6 @@ async fn window_pull_through_local_fault_refuses_internal_error_not_not_found() 
         build_node_b_with_leaves(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7633,7 +7491,6 @@ async fn window_pull_through_honest_upstream_miss_still_refuses_not_found() -> R
         build_node_b_with_leaves(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7700,7 +7557,7 @@ async fn window_pull_through_serves_and_caches_empty_blob() -> Result<()> {
 
     let ab_pool_id = B256::repeat_byte(0xA1);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -7709,7 +7566,6 @@ async fn window_pull_through_serves_and_caches_empty_blob() -> Result<()> {
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7790,8 +7646,7 @@ async fn window_pull_through_concurrent_same_hash_single_upstream_pull() -> Resu
 
     let ab_pool_id = B256::repeat_byte(0xA8);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a, received, release) =
-        spawn_gated_node_a(&payload).await?;
+    let (a_id, a_addr, _, ep_a, task_a, received, release) = spawn_gated_node_a(&payload).await?;
 
     // Two distinct leaf lanes so the two concurrent serves do not share voucher
     // state.
@@ -7803,7 +7658,6 @@ async fn window_pull_through_concurrent_same_hash_single_upstream_pull() -> Resu
         build_node_b_with_leaves(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -7968,7 +7822,7 @@ async fn window_pull_through_bounded_unaligned_range_pulls_only_the_span() -> Re
 
     let ab_pool_id = B256::repeat_byte(0xA9);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -7977,7 +7831,6 @@ async fn window_pull_through_bounded_unaligned_range_pulls_only_the_span() -> Re
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8066,7 +7919,7 @@ async fn window_pull_through_refuses_an_offset_at_the_proven_size() -> Result<()
 
     let ab_pool_id = B256::repeat_byte(0xAB);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x8E);
@@ -8074,7 +7927,6 @@ async fn window_pull_through_refuses_an_offset_at_the_proven_size() -> Result<()
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8142,7 +7994,7 @@ async fn window_pull_through_bounded_miss_seeds_only_the_held_ranges_inside_it()
 
     let ab_pool_id = B256::repeat_byte(0xAA);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -8151,7 +8003,6 @@ async fn window_pull_through_bounded_miss_seeds_only_the_held_ranges_inside_it()
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8260,7 +8111,7 @@ async fn window_pull_through_resumed_offset_is_served_by_the_fused_path() -> Res
 
     let ab_pool_id = B256::repeat_byte(0xA7);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -8269,7 +8120,6 @@ async fn window_pull_through_resumed_offset_is_served_by_the_fused_path() -> Res
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8335,7 +8185,7 @@ async fn window_pull_through_end_past_the_blob_is_served_by_the_fused_path_clamp
 
     let ab_pool_id = B256::repeat_byte(0xA6);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -8344,7 +8194,6 @@ async fn window_pull_through_end_past_the_blob_is_served_by_the_fused_path_clamp
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8406,7 +8255,7 @@ async fn window_pull_through_drop_after_fill_bounds_upstream_spend() -> Result<(
 
     let ab_pool_id = B256::repeat_byte(0xA2);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -8415,7 +8264,6 @@ async fn window_pull_through_drop_after_fill_bounds_upstream_spend() -> Result<(
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8506,7 +8354,7 @@ async fn window_pull_through_connected_nonpaying_leaf_bounds_upstream_spend() ->
 
     let ab_pool_id = B256::repeat_byte(0xA9);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -8515,7 +8363,6 @@ async fn window_pull_through_connected_nonpaying_leaf_bounds_upstream_spend() ->
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -8650,7 +8497,7 @@ async fn window_pull_through_insufficient_deposit_refuses_before_pulling() -> Re
 
     let ab_pool_id = B256::repeat_byte(0xA3);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -8660,7 +8507,6 @@ async fn window_pull_through_insufficient_deposit_refuses_before_pulling() -> Re
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9023,7 +8869,6 @@ async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9037,7 +8882,7 @@ async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
     // A's reputation before the pull: the corrupt serve must LOWER it (#915 —
     // pre-fix, a wire-complete corrupt upstream banked a `Delivered` and the
     // score went UP).
-    let a_score_before = local_rep.score(a_id);
+    let a_score_before = local_rep.score(a_eth.address());
 
     let leaf_sk = fresh_key();
     let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
@@ -9075,7 +8920,7 @@ async fn window_pull_through_lying_upstream_is_not_cached() -> Result<()> {
     )?;
     // The verify verdict reached the scorer: A recorded a `Corruption` observation,
     // so its local score dropped below the pre-pull baseline (#915).
-    let a_score_after = local_rep.score(a_id);
+    let a_score_after = local_rep.score(a_eth.address());
     anyhow::ensure!(
         a_score_after < a_score_before,
         "a wire-complete corrupt upstream must be scored Corruption (score {a_score_before} -> {a_score_after})"
@@ -9138,7 +8983,6 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9149,7 +8993,7 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
         )
         .await?;
     let task_b = spawn_server(ep_b.clone(), handler_b);
-    let a_score_before = local_rep.score(a_id);
+    let a_score_before = local_rep.score(a_eth.address());
 
     let leaf_sk = fresh_key();
     let leaf_node_id = B256::from(*leaf_sk.public().as_bytes());
@@ -9184,7 +9028,7 @@ async fn window_pull_through_mid_stream_corruption_scores_upstream_not_local() -
         "node_pull_through_upstream_verify_failed_total",
         1,
     )?;
-    let a_score_after = local_rep.score(a_id);
+    let a_score_after = local_rep.score(a_eth.address());
     anyhow::ensure!(
         a_score_after < a_score_before,
         "mid-stream corruption must be scored Corruption (score {a_score_before} -> {a_score_after})"
@@ -9401,7 +9245,7 @@ async fn window_pull_through_underpaid_voucher_abandons_bounded() -> Result<()> 
 
     let ab_pool_id = B256::repeat_byte(0xA7);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -9410,7 +9254,6 @@ async fn window_pull_through_underpaid_voucher_abandons_bounded() -> Result<()> 
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9506,7 +9349,7 @@ async fn window_pull_through_sliver_voucher_leaves_the_rest_owed() -> Result<()>
 
     let ab_pool_id = B256::repeat_byte(0xA8);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -9515,7 +9358,6 @@ async fn window_pull_through_sliver_voucher_leaves_the_rest_owed() -> Result<()>
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9661,7 +9503,7 @@ async fn window_pull_through_sliver_vouchers_exhaust_the_proof_budget() -> Resul
 
     let ab_pool_id = B256::repeat_byte(0xA9);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -9670,7 +9512,6 @@ async fn window_pull_through_sliver_vouchers_exhaust_the_proof_budget() -> Resul
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9749,7 +9590,7 @@ async fn window_pull_through_store_record_failure_is_a_node_fault_not_an_abandon
 
     let ab_pool_id = B256::repeat_byte(0xAA);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -9758,7 +9599,6 @@ async fn window_pull_through_store_record_failure_is_a_node_fault_not_an_abandon
         build_node_b_with_store(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9840,7 +9680,7 @@ async fn window_pull_through_leaf_drop_before_paying_is_unclaimed_and_pulls_noth
 
     let ab_pool_id = B256::repeat_byte(0xAB);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -9849,7 +9689,6 @@ async fn window_pull_through_leaf_drop_before_paying_is_unclaimed_and_pulls_noth
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -9934,7 +9773,6 @@ async fn window_pull_through_leaf_gone_while_the_pull_owes_the_first_byte_ends_t
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -10016,7 +9854,7 @@ async fn window_pull_through_leaf_drop_after_paying_is_a_serve_abandon() -> Resu
 
     let ab_pool_id = B256::repeat_byte(0xAB);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -10025,7 +9863,6 @@ async fn window_pull_through_leaf_drop_after_paying_is_a_serve_abandon() -> Resu
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -10088,7 +9925,7 @@ async fn window_pull_through_oversized_upstream_stops_at_the_held_cap() -> Resul
 
     let ab_pool_id = B256::repeat_byte(0xA6);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(&payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -10108,7 +9945,6 @@ async fn window_pull_through_oversized_upstream_stops_at_the_held_cap() -> Resul
         build_node_b_with_leaves(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -10263,7 +10099,7 @@ async fn ranged_pull_under_cap(
     let hash = support::register_payload(payload);
     let ab_pool_id = B256::repeat_byte(0xC7);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a) =
+    let (a_id, a_addr, _, ep_a, task_a) =
         spawn_node_a(payload, ab_pool_id, b_buyer.address()).await?;
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
@@ -10272,7 +10108,6 @@ async fn ranged_pull_under_cap(
         build_node_b(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -10400,7 +10235,7 @@ async fn window_pull_through_with_the_cap_already_held_is_refused_before_commit(
     let cap = 64 * 1024u64;
     let ab_pool_id = B256::repeat_byte(0xC8);
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a, a_metrics) =
+    let (a_id, a_addr, _, ep_a, task_a, a_metrics) =
         spawn_node_a_metered(&payload, ab_pool_id, b_buyer.address()).await?;
     let first_eth = Arc::new(PrivateKeySigner::random());
     let first_pool = B256::repeat_byte(0x7D);
@@ -10410,7 +10245,6 @@ async fn window_pull_through_with_the_cap_already_held_is_refused_before_commit(
         build_node_b_with_leaves(
             a_id,
             a_addr,
-            a_eth.address(),
             hash,
             ab_pool_id,
             &b_buyer,
@@ -10619,7 +10453,7 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let (providers, addr_map) = one_provider(a_dht, a_eth.address());
+    let providers = vec![a_dht];
 
     let recorded: Arc<Mutex<Vec<ProgressEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let buyer = Arc::new(StubOpener {
@@ -10655,8 +10489,6 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
             (U256::ZERO, providers.clone()),
             (U256::ZERO, providers),
         ]))) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -10681,7 +10513,6 @@ async fn two_concurrent_pulls_to_one_provider_share_the_lane_ledger() -> Result<
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -10851,8 +10682,7 @@ async fn a_second_fetch_inside_the_ttl_skips_discovery_entirely() -> Result<()> 
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, engine, _recorded, _engine_tmp) = provisioned_origin(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -10862,7 +10692,6 @@ async fn a_second_fetch_inside_the_ttl_skips_discovery_entirely() -> Result<()> 
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
     )
     .await;
 
@@ -10965,8 +10794,7 @@ async fn a_fetch_past_the_ttl_opens_again() -> Result<()> {
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let b_buyer2 = Arc::clone(&b_buyer);
     let buyer = Arc::new(StubOpener {
         pool_id,
@@ -10986,7 +10814,6 @@ async fn a_fetch_past_the_ttl_opens_again() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         0,
@@ -11100,9 +10927,6 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
 
     let n_dht = DhtNodeId::from_bytes(*n_id.as_bytes());
     let h_dht = DhtNodeId::from_bytes(*h_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(n_dht, n_eth.address());
-    addr_map.insert(h_dht, h_eth.address());
 
     let buyer = Arc::new(StubOpener {
         pool_id,
@@ -11120,7 +10944,6 @@ async fn a_partial_cached_budget_falls_through_to_the_cold_path_and_meters_once(
         &local_rep,
         &b_metrics,
         vec![n_dht, h_dht],
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         0,
@@ -11325,9 +11148,6 @@ async fn a_candidate_cache_hit_still_honours_the_negative_cache() -> Result<()> 
     let b_metrics = Arc::new(Metrics::new());
     let n_dht = DhtNodeId::from_bytes(*n_id.as_bytes());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(n_dht, n_eth.address());
-    addr_map.insert(a_dht, a_eth.address());
     let buyer = Arc::new(StubOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -11343,7 +11163,6 @@ async fn a_candidate_cache_hit_still_honours_the_negative_cache() -> Result<()> 
         &local_rep,
         &b_metrics,
         vec![n_dht, a_dht],
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         0,
@@ -11459,8 +11278,7 @@ async fn an_entry_whose_every_provider_is_suppressed_is_a_miss_not_a_hit() -> Re
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let b_buyer = Arc::new(PrivateKeySigner::random());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*n_id.as_bytes()), n_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*n_id.as_bytes())];
     let buyer = Arc::new(StubOpener {
         pool_id: B256::repeat_byte(0x2F),
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -11476,7 +11294,6 @@ async fn an_entry_whose_every_provider_is_suppressed_is_a_miss_not_a_hit() -> Re
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         Duration::from_secs(20),
         Duration::from_secs(20),
         0,
@@ -11650,9 +11467,6 @@ async fn a_candidate_cache_hit_still_honours_the_wedged_provider_filter() -> Res
     let b_metrics = Arc::new(Metrics::new());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
     let h_dht = DhtNodeId::from_bytes(*h_id.as_bytes());
-    let mut addr_map = HashMap::new();
-    addr_map.insert(a_dht, a_eth.address());
-    addr_map.insert(h_dht, h_eth.address());
     let buyer = Arc::new(StubOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -11668,7 +11482,6 @@ async fn a_candidate_cache_hit_still_honours_the_wedged_provider_filter() -> Res
         &local_rep,
         &b_metrics,
         &[a_dht, h_dht],
-        addr_map,
         // Short pull/stall deadlines: fetch #3 dials the offline H at an address
         // it KNOWS (unlike the fallthrough tests' never-primed identities, a dead
         // UDP addr times out rather than refusing), and that wait is bounded by
@@ -11940,8 +11753,6 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
         vec![a_dht],
     )])));
 
-    let mut addr_map = HashMap::new();
-    addr_map.insert(a_dht, a_eth.address());
     let buyer = Arc::new(StubOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -11974,8 +11785,6 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
         participating_set: Arc::clone(&mutable_set) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::clone(&mutable_dir) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -12000,7 +11809,6 @@ async fn a_candidate_cache_hit_drops_a_provider_no_longer_admitted() -> Result<(
             // only ever spent when a test deliberately withholds settlement.
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics: std::sync::Arc::new(decdn_node::serve_economics::OffPolicy),
             operator_shares: decdn_node::fee_shares::OperatorShares::new(6000),
             frequency_estimator: None,
@@ -12604,7 +12412,8 @@ struct TopUpFixture {
     opener: Arc<FundingOpener>,
     metrics: Arc<Metrics>,
     local_rep: Arc<LocalReputation>,
-    provider: iroh::PublicKey,
+    /// The upstream's operator address, the key its reputation is scored under.
+    provider: Address,
     recorded: Arc<Mutex<Vec<ProgressEntry>>>,
     ep_a: iroh::Endpoint,
     ep_b: iroh::Endpoint,
@@ -12724,8 +12533,7 @@ async fn top_up_fixture_multi_rep(
         funds: setup.funds,
         landing_cap: setup.landing_cap_micro_usdc.map(U256::from),
     });
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let (origin, engine, engine_tmp) = build_origin_with_discovery_caches(
         &ep_b,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
@@ -12734,7 +12542,6 @@ async fn top_up_fixture_multi_rep(
         &local_rep,
         &metrics,
         providers,
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES.0,
         DEFAULT_TEST_PULL_DEADLINES.1,
         total_bytes.saturating_mul(4),
@@ -12751,7 +12558,7 @@ async fn top_up_fixture_multi_rep(
         opener,
         metrics,
         local_rep,
-        provider: a_id,
+        provider: a_eth.address(),
         recorded,
         ep_a,
         ep_b,
@@ -13503,7 +13310,6 @@ async fn build_origin_economics(
     local_rep: &Arc<LocalReputation>,
     metrics: &Arc<Metrics>,
     providers: Vec<DhtNodeId>,
-    addr_map: HashMap<DhtNodeId, Address>,
     serve_economics: Arc<dyn decdn_node::serve_economics::ServeEconomicsPolicy>,
     operator_bps: u16,
     sell_rate_base: u64,
@@ -13535,8 +13341,6 @@ async fn build_origin_economics(
         participating_set: Arc::new(participants) as Arc<dyn ParticipatingSet>,
         attestations: test_support::self_signing(),
         origin_directory: Arc::new(StaticOriginDirectory::new(dir)) as Arc<dyn OriginDirectory>,
-        addr_resolver: Arc::new(StaticNodeAddressDirectory::new(addr_map))
-            as Arc<dyn NodeAddressResolver>,
         buyer,
         buyer_pool: buyer_pool(),
         self_id: b_dht,
@@ -13558,7 +13362,6 @@ async fn build_origin_economics(
             max_rate_per_mb: 0,
             upstream_pool_refresh: Duration::from_millis(50),
             lookup: decdn_node::dht::LookupConfig::default(),
-            own_region: None,
             serve_economics,
             operator_shares: decdn_node::fee_shares::OperatorShares::new(operator_bps),
             frequency_estimator,
@@ -13679,8 +13482,7 @@ async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let warming = Arc::new(decdn_node::warming_allowance::WarmingAllowance::new(
         LEDGER_DEPOSIT,
         0,
@@ -13704,7 +13506,6 @@ async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         serve_economics,
         OP_BPS,
         SELL,
@@ -13794,7 +13595,6 @@ async fn attack_a_over_market_loss_is_bounded() -> Result<()> {
         target_b,
         &ctx_client_to_b,
         &stream_domain(),
-        b_eth.address(),
         *hash.as_bytes(),
         0,
         now_us(),
@@ -13919,8 +13719,7 @@ async fn attack_b_attempt(
 
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
-    let (providers, addr_map) =
-        one_provider(DhtNodeId::from_bytes(*a_id.as_bytes()), a_eth.address());
+    let providers = vec![DhtNodeId::from_bytes(*a_id.as_bytes())];
     let serve_economics = Arc::new(decdn_node::serve_economics::MarginPolicy::new(
         discount_bps,
         n_max,
@@ -13939,7 +13738,6 @@ async fn attack_b_attempt(
         &local_rep,
         &b_metrics,
         providers,
-        addr_map,
         serve_economics,
         op_bps,
         sell,
@@ -14031,7 +13829,6 @@ async fn attack_b_attempt(
                 target_b,
                 &ctx,
                 &stream_domain(),
-                b_eth.address(),
                 *hash.as_bytes(),
                 0,
                 now_us().saturating_add(i as u64),
@@ -14230,21 +14027,6 @@ async fn attack_b_dud_flood_is_bounded_and_vindication_works() -> Result<()> {
 // partial coverage, so the covered-only pull asks each holder only for its
 // block, one lane at a time on one shared pool.
 // ===========================================================================
-
-/// Two providers for `NodeOrigin`'s discovery: `(dht, operator)` for each of A
-/// and B. The ranged-assembly gather walks both because their coverage union is
-/// what spans the blob.
-fn two_providers(
-    a_dht: DhtNodeId,
-    a_eth: Address,
-    b_dht: DhtNodeId,
-    b_eth: Address,
-) -> (Vec<DhtNodeId>, HashMap<DhtNodeId, Address>) {
-    let mut addr_map = HashMap::new();
-    addr_map.insert(a_dht, a_eth);
-    addr_map.insert(b_dht, b_eth);
-    (vec![a_dht, b_dht], addr_map)
-}
 
 /// Spin up one PARTIAL holder: its real cache holds only the discovery blocks
 /// `coverage` names, and it serves them over the real [`ClientHandler`], whose
@@ -14512,7 +14294,6 @@ async fn build_serving_node(
     s_buyer: &Arc<PrivateKeySigner>,
     discovery: FixtureDiscovery,
     candidate_cache: CandidateCache,
-    addr_map: HashMap<DhtNodeId, Address>,
     holder_dials: &[(iroh::PublicKey, std::net::SocketAddr)],
     leaves: &[(B256, Address)],
     leaf_deposit: U256,
@@ -14550,7 +14331,6 @@ async fn build_serving_node(
         &local_rep,
         &s_metrics,
         discovery,
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES.0,
         DEFAULT_TEST_PULL_DEADLINES.1,
         0, // max_blob_size_bytes: 0 = unlimited; these tests do not exercise the size ceiling
@@ -14676,12 +14456,10 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
     )
     .await?;
 
-    let (providers, addr_map) = two_providers(
+    let providers = vec![
         DhtNodeId::from_bytes(*a_id.as_bytes()),
-        a_eth,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
-        b_eth,
-    );
+    ];
 
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x1F);
@@ -14691,7 +14469,6 @@ async fn two_partial_holders_assemble_over_the_real_paid_path() -> Result<()> {
             &s_buyer,
             FixtureDiscovery::directory_only(providers, U256::ZERO),
             CandidateCache::new(),
-            addr_map,
             &[(a_id, a_addr), (b_id, b_addr)],
             &[(leaf_pool_id, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -14975,6 +14752,15 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
     let d_dht = DhtNodeId::from_bytes(*fresh_key().public().as_bytes());
     let opened = |node_id: DhtNodeId, coverage: Coverage| CachedCandidate {
         node_id,
+        // The operator the node's earlier answer recovered to; the dead peer
+        // never answered.
+        operator: if node_id == p_dht {
+            p_eth
+        } else if node_id == o_dht {
+            o_eth
+        } else {
+            Address::ZERO
+        },
         rate_per_mb: RATE,
         rtt_ms: 1,
         coverage,
@@ -15036,12 +14822,6 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
         dht_server = Some((dht_ep, dht_task));
     }
     // D has a registered operator address, so S opens it, and the open fails.
-    let addr_map = HashMap::from([
-        (p_dht, p_eth),
-        (o_dht, o_eth),
-        (d_dht, Address::repeat_byte(0xD0)),
-    ]);
-
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x2F);
     let (handler_s, s_target, ep_s, _recorded, cache_s, s_operator, s_metrics, _) =
@@ -15050,7 +14830,6 @@ async fn serve_miss_discovery_case(case: DiscoveryCase, byte_len: u64) -> Result
             &s_buyer,
             discovery,
             candidate_cache,
-            addr_map,
             &[(p_id, p_addr), (o_id, o_addr)],
             &[(leaf_pool_id, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -15290,7 +15069,6 @@ async fn a_negative_cached_only_candidate_is_skipped_once_per_walk() -> Result<(
     let a_sk = fresh_key();
     let a_id = a_sk.public();
     let a_signer = Arc::new(PrivateKeySigner::random());
-    let a_eth = a_signer.address();
     let (ep_a, a_addr) = local_endpoint(a_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let task_a = spawn_refusing_server(
         ep_a.clone(),
@@ -15304,7 +15082,6 @@ async fn a_negative_cached_only_candidate_is_skipped_once_per_walk() -> Result<(
     let s_buyer = Arc::new(PrivateKeySigner::random());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
     let discovery = FixtureDiscovery::directory_only(vec![a_dht], U256::ZERO);
-    let addr_map = HashMap::from([(a_dht, a_eth)]);
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x3F);
     let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, _s_metrics, _) =
@@ -15313,7 +15090,6 @@ async fn a_negative_cached_only_candidate_is_skipped_once_per_walk() -> Result<(
             &s_buyer,
             discovery,
             CandidateCache::new(),
-            addr_map,
             &[(a_id, a_addr)],
             &[(leaf_pool_id, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -15467,6 +15243,8 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
     let first_coverage = Coverage::from_block_indices(2, case.first_blocks.iter().copied());
     let opened = |node_id: DhtNodeId, coverage: Coverage, rtt_ms: u32| CachedCandidate {
         node_id,
+        // The operator the node's earlier answer recovered to.
+        operator: if node_id == f_dht { f_eth } else { o_eth },
         rate_per_mb: RATE,
         rtt_ms,
         coverage,
@@ -15487,8 +15265,6 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
             opened(o_dht, Coverage::full(2), 500),
         ],
     );
-    let addr_map = HashMap::from([(f_dht, f_eth), (o_dht, o_eth)]);
-
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool_id = B256::repeat_byte(0x2E);
     let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, _s_metrics, _) =
@@ -15497,7 +15273,6 @@ async fn holder_pull_case(case: HolderPull) -> Result<FirstHolderSeen> {
             &s_buyer,
             discovery,
             candidate_cache,
-            addr_map,
             &[(f_id, f_addr), (o_id, o_addr)],
             &[(leaf_pool_id, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -15632,7 +15407,6 @@ async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Res
     // so each of S's opens for the blob stays in progress for the whole test.
     let u_sk = fresh_key();
     let u_id = u_sk.public();
-    let u_eth = Arc::new(PrivateKeySigner::random());
     let (ep_u, addr_u) = local_endpoint(u_sk, vec![ALPN_CLIENT.to_vec()]).await?;
     let u_streams = Arc::new(AtomicUsize::new(0));
     let task_u = spawn_a_counting_stalling_server(ep_u.clone(), Arc::clone(&u_streams));
@@ -15661,7 +15435,6 @@ async fn a_participating_requester_gets_not_found_with_no_upstream_open() -> Res
             &s_buyer,
             discovery,
             CandidateCache::new(),
-            HashMap::from([(u_dht, u_eth.address())]),
             &[(u_id, addr_u)],
             &[
                 (participant_ch, participant_eth.address()),
@@ -15767,7 +15540,7 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
 
     let ab_pool_id = B256::repeat_byte(0xA2);
     let s_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a, _store_a) = spawn_partial_holder(
+    let (a_id, a_addr, _, ep_a, task_a, _store_a) = spawn_partial_holder(
         &payload,
         ab_pool_id,
         s_buyer.address(),
@@ -15783,12 +15556,10 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
         2,
     )
     .await?;
-    let (providers, addr_map) = two_providers(
+    let providers = vec![
         DhtNodeId::from_bytes(*a_id.as_bytes()),
-        a_eth,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
-        b_eth,
-    );
+    ];
 
     let leaf_eths: Vec<Arc<PrivateKeySigner>> = (0..leaves)
         .map(|_| Arc::new(PrivateKeySigner::random()))
@@ -15804,7 +15575,6 @@ async fn sole_coverer_refusal_is_retried(leaves: usize) -> Result<()> {
             &s_buyer,
             FixtureDiscovery::directory_only(providers, U256::ZERO),
             CandidateCache::new(),
-            addr_map,
             &[(a_id, a_addr), (b_id, b_addr)],
             &leaf_lanes,
             U256::from(DEPOSIT_MICRO_USDC),
@@ -15923,7 +15693,7 @@ async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
 
     let ab_pool_id = B256::repeat_byte(0xA2);
     let s_buyer = Arc::new(PrivateKeySigner::random());
-    let (a_id, a_addr, a_eth, ep_a, task_a, _store_a) = spawn_partial_holder(
+    let (a_id, a_addr, _, ep_a, task_a, _store_a) = spawn_partial_holder(
         &payload,
         ab_pool_id,
         s_buyer.address(),
@@ -15931,7 +15701,7 @@ async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
         0,
     )
     .await?;
-    let (b_id, b_addr, b_eth, ep_b, task_b, _store_b) = spawn_partial_holder(
+    let (b_id, b_addr, _, ep_b, task_b, _store_b) = spawn_partial_holder(
         &payload,
         ab_pool_id,
         s_buyer.address(),
@@ -15939,12 +15709,10 @@ async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
         usize::MAX,
     )
     .await?;
-    let (providers, addr_map) = two_providers(
+    let providers = vec![
         DhtNodeId::from_bytes(*a_id.as_bytes()),
-        a_eth,
         DhtNodeId::from_bytes(*b_id.as_bytes()),
-        b_eth,
-    );
+    ];
     let leaf_eth = Arc::new(PrivateKeySigner::random());
     let leaf_pool = B256::repeat_byte(0x2F);
     let (handler_s, s_target, ep_s, _recorded, _cache_s, s_operator, s_metrics, origin_s) =
@@ -15953,7 +15721,6 @@ async fn a_sole_coverer_that_never_stops_refusing_is_dropped() -> Result<()> {
             &s_buyer,
             FixtureDiscovery::directory_only(providers, U256::ZERO),
             CandidateCache::new(),
-            addr_map,
             &[(a_id, a_addr), (b_id, b_addr)],
             &[(leaf_pool, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -16042,7 +15809,7 @@ async fn a_refusal_at_admission_of_the_adopted_stream_is_backpressure() -> Resul
     let ab_pool_id = B256::repeat_byte(0xA6);
     let s_buyer = Arc::new(PrivateKeySigner::random());
     // The only holder refuses its first stream: the discovery open S adopts.
-    let (h_id, h_addr, h_eth, ep_h, task_h, _store_h) = spawn_partial_holder(
+    let (h_id, h_addr, _, ep_h, task_h, _store_h) = spawn_partial_holder(
         &payload,
         ab_pool_id,
         s_buyer.address(),
@@ -16059,7 +15826,6 @@ async fn a_refusal_at_admission_of_the_adopted_stream_is_backpressure() -> Resul
             &s_buyer,
             FixtureDiscovery::directory_only(vec![h_dht], U256::ZERO),
             CandidateCache::new(),
-            HashMap::from([(h_dht, h_eth)]),
             &[(h_id, h_addr)],
             &[(leaf_pool_id, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -16178,7 +15944,7 @@ async fn a_serve_miss_pulls_from_a_directory_origin_with_an_empty_store() -> Res
     let total_bytes = u64::try_from(payload.len())?;
     let ab_pool_id = B256::repeat_byte(0xA7);
     let s_buyer = Arc::new(PrivateKeySigner::random());
-    let (o_id, o_addr, o_eth, ep_o, task_o, o_cache_metrics) =
+    let (o_id, o_addr, _, ep_o, task_o, o_cache_metrics) =
         spawn_fs_origin_node(&payload, ab_pool_id, s_buyer.address()).await?;
     let o_dht = DhtNodeId::from_bytes(*o_id.as_bytes());
 
@@ -16190,7 +15956,6 @@ async fn a_serve_miss_pulls_from_a_directory_origin_with_an_empty_store() -> Res
             &s_buyer,
             FixtureDiscovery::directory_only(vec![o_dht], U256::ZERO),
             CandidateCache::new(),
-            HashMap::from([(o_dht, o_eth)]),
             &[(o_id, o_addr)],
             &[(leaf_pool_id, leaf_eth.address())],
             U256::from(DEPOSIT_MICRO_USDC),
@@ -16311,7 +16076,6 @@ async fn many_concurrent_misses_share_one_upstream() -> Result<()> {
     let local_rep = Arc::new(LocalReputation::new(LocalReputationConfig::default())?);
     let b_metrics = Arc::new(Metrics::new());
     let a_dht = DhtNodeId::from_bytes(*a_id.as_bytes());
-    let (_providers, addr_map) = one_provider(a_dht, a_eth.address());
     let buyer = Arc::new(StubOpener {
         pool_id,
         deposit: U256::from(DEPOSIT_MICRO_USDC),
@@ -16327,7 +16091,6 @@ async fn many_concurrent_misses_share_one_upstream() -> Result<()> {
         &local_rep,
         &b_metrics,
         &[a_dht],
-        addr_map,
         DEFAULT_TEST_PULL_DEADLINES.0,
         DEFAULT_TEST_PULL_DEADLINES.1,
     )

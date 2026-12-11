@@ -1646,28 +1646,33 @@ fn rate_hints_of_prefer_the_run_then_the_store() -> anyhow::Result<()> {
     let store = crate::PeerStore::open(dir.path());
     let cfg = crate::StoreConfig::default();
     let now = crate::targets::now_secs();
+    let row = |seed: u8, operator: u8| NodeCandidate {
+        node_id: key(seed),
+        operator: addr(operator),
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
     // Node 1: the store says 99 at 1 ms, the run saw 4 at 50 ms.
-    store.record_sample(&key(1), 1.0, 99, now, &cfg)?;
+    store.record_sample(addr(1), &key(1), 1.0, 99, now, &cfg)?;
     // Node 2: the store alone, at 20 ms.
-    store.record_sample(&key(2), 20.0, 6, now, &cfg)?;
-    // Node 3: no rate anywhere. Node 4: only an open, so no latency.
-    store.upsert_identity(
-        &NodeCandidate {
-            node_id: key(4),
-            eth_address: addr(4),
-            region_hint: None,
-            multiaddrs: alloy::primitives::Bytes::new(),
-        },
-        now,
-    )?;
-    store.record_open(&key(4), 8)?;
+    store.record_sample(addr(2), &key(2), 20.0, 6, now, &cfg)?;
+    // Node 3: no rate anywhere. Node 4: a far sample, then a stream open,
+    // whose rate stands. Node 5: a registry row, but no answer named its
+    // operator. Operator 6's row claims node 1, which answers for operator
+    // 1: the row takes no rate from node 1's sample.
+    store.record_sample(addr(4), &key(4), 100.0, 3, now, &cfg)?;
+    store.record_open(&addr(4), 8)?;
+    store.upsert_identity(&row(5, 5), now)?;
+    store.upsert_identity(&row(1, 6), now)?;
     let nodes = [
-        (key(1), addr(1)),
-        (key(2), addr(2)),
-        (key(3), addr(3)),
-        (key(4), addr(4)),
+        row(1, 1),
+        row(2, 2),
+        row(3, 3),
+        row(4, 4),
+        row(5, 5),
+        row(1, 6),
     ];
-    let samples = HashMap::from([(key(1), (50.0, 4))]);
+    let samples = HashMap::from([(key(1), (50.0, 4, addr(1)))]);
     let hints = rate_hints_of(&nodes, &samples, &store, now);
     let got: Vec<_> = hints.iter().map(|h| (h.provider, h.rate_per_mb)).collect();
     assert_eq!(got, vec![(addr(2), 6), (addr(1), 4), (addr(4), 8)]);
@@ -3185,7 +3190,7 @@ fn cached_manifest_falls_back_to_a_fetch_on_an_unreadable_cache_file() {
 fn stripe_candidate(node: u8, operator: u8) -> NodeCandidate {
     NodeCandidate {
         node_id: iroh::SecretKey::from_bytes(&[node; 32]).public(),
-        eth_address: Address::from([operator; 20]),
+        operator: Address::from([operator; 20]),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     }

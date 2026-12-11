@@ -31,5 +31,5 @@ fn parse_nonzero_address_reports_malformed_input_with_its_label() {
 #[test]
 fn parse_address_accepts_the_zero_address_for_eoa_sites() {
     // The permissive parse must NOT reject zero — EOA/account sites rely on it.
-    parse_address(ZERO, "--provider-address").expect("zero is a valid EOA parse");
+    parse_address(ZERO, "--operator").expect("zero is a valid EOA parse");
 }

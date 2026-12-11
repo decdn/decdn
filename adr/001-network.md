@@ -19,7 +19,7 @@ All participating nodes form a flat peer mesh with no fixed routing hierarchy. N
 ```mermaid
 graph TD
     REG["OperatorRegistry<br/>active set"]
-    REG -->|bootstrap + watch events| RT["DHT routing table<br/>+ NodeId -> region map"]
+    REG -->|bootstrap + watch events| RT["DHT routing table<br/>+ operator -> region map"]
 
     RT -->|cache miss| DHT["cdn/dht/v1<br/>FIND_VALUE for hash"]
     DHT -->|providers found| OPEN["cdn/client/v1<br/>discovery open (no voucher)"]
@@ -44,7 +44,7 @@ The active set is the sole membership source. A node checks it before it initiat
 
 ### Node Region Metadata
 
-Each node declares a region — an ISO 3166-1 alpha-2 country code — on-chain as `regionHint` at `OperatorRegistry.registerNode` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). The `OperatorRegistry` refresh resolves the active set into a `NodeId → region` map alongside the routing table. Region byte-accounting and the [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation) RTT-vs-claim selection penalty read this map. The region is self-attested and accepted at face value; a pulling node applies a reputation penalty when observed latency contradicts the claimed region.
+Each operator declares a region — an ISO 3166-1 alpha-2 country code — on-chain as `regionHint` at `OperatorRegistry.registerNode` ([ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation)). The region belongs to the operator's row, so the `OperatorRegistry` refresh resolves the rows into an `operator address → region` map alongside the routing table. The geo-diversity tie-break and the per-region metrics read this map. The region is self-attested and accepted at face value. It is information and never a ranking signal ([ADR 030 § Region is information, not a ranking signal](030-node-region-self-attestation.md#region-is-information-not-a-ranking-signal)).
 
 ### Content Discovery (DHT + Discovery Open)
 
@@ -102,7 +102,7 @@ This score orders a node's upstream candidates on its cache-miss pull leg — th
 
 ### On-chain Registration
 
-Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in `OperatorRegistry`, the on-chain contract holding `NodeId → (Ethereum address, multiaddrs, region, active flag)`. The contract surface (`NodeInfo` struct, `registerNode` with atomic NodeId↔Ethereum binding and ed25519 ownership proof, `updateMultiaddrs`, `deregisterNode`, `reclaimNodeId`, events, gas costs) is specified in [ADR 003 § Node Registry](003-payments.md#node-registry). Nodes and clients build their peer view from this registry on startup (see [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) and [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure)).
+Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in `OperatorRegistry`, the on-chain contract holding `Ethereum address → (NodeId claim, multiaddrs, region, active flag)`. The contract surface (`NodeInfo` struct, `registerNode` with its NodeId claim, `updateMultiaddrs`, `deregisterNode`, events, gas costs) is specified in [ADR 003 § Node Registry](003-payments.md#node-registry). Nodes and clients build their peer view from this registry on startup (see [ADR 019](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow) and [ADR 012 § Bootstrap Procedure](012-client.md#bootstrap-procedure)).
 
 ## Consequences
 
@@ -115,13 +115,12 @@ Node identity is the iroh `NodeId` (ed25519 public key). Every node registers in
 - The candidate cache prevents redundant discovery rounds for popular content within a 30-second window
 - Once a node in a region caches a blob, other regional nodes pull from it at competitive rates rather than origin-backed prices — popular content gets cheaper as it spreads
 - The flat mesh is simple to reason about and easy to test at small scale
-- NodeId squatting is prevented by on-chain ed25519 ownership proof — an attacker cannot register a NodeId they do not control, and a legitimate owner can reclaim a squatted NodeId
+- A NodeId claim needs no on-chain key proof. A claimant without the NodeId key gets no traffic, no payment and no DHT record under that NodeId, because the iroh handshake authenticates the key and requesters pay the recovered `operator_sig` signer ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims))
 
 ### Negative
 
 - Cold cache miss adds up to 2 s latency (the open collection ceiling) vs. a pre-built content index lookup; mitigated by the candidate cache for repeated lookups within 30 seconds
 - The candidate cache introduces a brief staleness window (up to 30 s) where a node may open a stream on a provider that has evicted the blob. The signed answer of that open shows the eviction before any payment, and the node falls back to the next cached provider, then to a fresh DHT lookup and discovery round
-- Self-reported region hints (ISO 3166-1 alpha-2) are unverified; a node could misreport its region. Mitigation: a pulling node applies a reputation penalty when observed latency contradicts the claimed region (e.g., RTT > 150ms to a node in the same claimed region). The node applies the penalty to a relay RTT too. The peer controls whether hole punching selects a direct path, so an exemption for relay RTTs would let a spoofer escape the penalty. Cryptographic hardening via an IP-geolocation oracle or third-party attestation was considered and rejected — see [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation); the latency-based signal is the canonical mitigation.
+- Self-reported region hints (ISO 3166-1 alpha-2) are unverified; an operator could misreport its region. Ranking uses measured RTT, so a false region gains no rank, and no penalty applies to it ([ADR 030 § Region is information, not a ranking signal](030-node-region-self-attestation.md#region-is-information-not-a-ranking-signal)). Cryptographic hardening via an IP-geolocation oracle or third-party attestation was considered and rejected — see [ADR 030](030-node-region-self-attestation.md#adr-030-node-region-self-attestation).
 - Every transfer is paid, so nodes pulling on cache miss incur a cost recouped through subsequent client deliveries — a natural economic barrier to speculative caching
 - Origin-backed nodes are the last line of defense for availability — if all authorized origins for a blob go offline or are deregistered, the content becomes permanently unavailable (unless cached elsewhere). The protocol does not guarantee a redundancy floor: vetted publishers choose how many operators to commit per namespace via `OriginAssignment` ([ADR 011 § Origin Assignment Authority](011-content-takedown.md#origin-assignment-authority)). Content served under namespace 0 has no authorized origins and no redundancy floor — it survives only while cached somewhere.
-- `registerNode` gas cost increases ~4–7× due to on-chain ed25519 signature verification (~650k–1.15M governance-chain gas vs. ~150k without); acceptable as a one-time cost per node lifetime

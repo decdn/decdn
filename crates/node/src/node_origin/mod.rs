@@ -76,8 +76,8 @@ use crate::buyer_pool::{OpenReported, PoolOpenPending, PoolOpener};
 use crate::dht::negative_cache::Hash as DhtHash;
 use crate::dht::routing::{NodeId as DhtNodeId, RoutingTable};
 use crate::dht::{
-    CachedCandidate, CandidateCache, LookupConfig, NegativeCandidateCache, NodeAddressResolver,
-    OriginDirectory, ParticipatingSet,
+    CachedCandidate, CandidateCache, LookupConfig, NegativeCandidateCache, OriginDirectory,
+    ParticipatingSet,
 };
 use crate::metrics::Metrics;
 use crate::selection::{
@@ -529,12 +529,6 @@ pub struct NodeOriginConfig {
     pub upstream_pool_refresh: Duration,
     /// DHT lookup tuning.
     pub lookup: LookupConfig,
-    /// This node's self-attested region (`identity.region`), or `None` when
-    /// unset. Used to apply the ADR 030 latency-vs-claim penalty: a discovered
-    /// peer that claims *this* region yet answers slower than the latency ceiling
-    /// (`REGION_LATENCY_MAX_MS`) is a region-spoofing signal. `None` disables the
-    /// penalty (nothing to compare against).
-    pub own_region: Option<String>,
     /// ADR 041 buy-side profitability gate: the most this node pays upstream,
     /// per MB, on a cache-miss relay leg. `select_policy(&cfg.cache.serve_economics)`
     /// picks `OffPolicy` (no ceiling) or `MarginPolicy` at construction.
@@ -560,28 +554,6 @@ pub struct NodeOriginConfig {
     /// tag) and with the warming-credit aggregator, which applies the realized
     /// margin the serve path enqueues on each re-serve.
     pub warming: Arc<crate::warming_allowance::WarmingAllowance>,
-}
-
-/// ADR 030 default heuristic (RTT > 150ms to a same-claimed-region node). The
-/// value compared against it is a discovery open's path RTT: the direct path's
-/// QUIC estimate when hole punching selects one in time, else the selected
-/// (relay) path's. It is never the time to the answer. An RTT with no direct
-/// path behind it is compared too: the peer controls whether hole punching
-/// succeeds, so exempting a relay RTT would let a region spoofer escape the
-/// penalty by refusing direct paths. The cost is that an honest in-region peer
-/// stuck on a distant relay can read past 150ms. The threshold is a documented
-/// constant, deliberately not yet a governance knob per ADR 030 (which defers
-/// threshold/sample/decay tuning to a later ADR 008 revision).
-const REGION_LATENCY_MAX_MS: u32 = 150;
-
-/// Whether the ADR 030 latency-vs-claim penalty applies to a discovered peer.
-///
-/// It fires only when the peer self-attests the observer's *own* region
-/// (`own_region`) yet the observed open latency exceeds [`REGION_LATENCY_MAX_MS`]
-/// — the canonical region-spoofing signal. An unset own region (`None`) or an
-/// unknown peer region (empty) disables it: there is nothing to contradict.
-fn region_latency_penalty_applies(own_region: Option<&str>, claimed: &str, rtt_ms: u32) -> bool {
-    !claimed.is_empty() && own_region == Some(claimed) && rtt_ms > REGION_LATENCY_MAX_MS
 }
 
 impl NodeOriginConfig {
@@ -645,8 +617,6 @@ pub struct NodeOriginDeps {
     /// and the supplement when a ranged pull's discovered holders do not span the
     /// blob.
     pub origin_directory: Arc<dyn OriginDirectory>,
-    /// Resolves a provider `NodeId` to its registered operator Ethereum address.
-    pub addr_resolver: Arc<dyn NodeAddressResolver>,
     /// Buyer-side payment-pool service (opens/reuses this node's pool and pins a lane per
     /// provider).
     pub buyer: Arc<dyn PoolOpener>,
@@ -667,8 +637,9 @@ pub struct NodeOriginDeps {
     /// `chain_id` + the `OperatorRegistry` address, identical to the domain the
     /// serving side verifies against.
     pub bind_domain: Eip712Domain,
-    /// Local per-peer reputation score store (folded on each pull outcome).
-    pub local_rep: Arc<LocalReputation>,
+    /// Local reputation score store, keyed by operator address (folded on
+    /// each pull outcome).
+    pub local_rep: Arc<LocalReputation<Address>>,
     /// Requester-side negative cache (drops known-absent providers).
     pub negative_cache: NegativeCandidateCache,
     /// Requester-side candidate cache (ADR 001 §Candidate cache): lets a repeat
@@ -681,10 +652,10 @@ pub struct NodeOriginDeps {
     pub candidate_cache: CandidateCache,
     /// Node metrics for the paid-pull observability counters (#831).
     pub metrics: Arc<Metrics>,
-    /// The `OperatorRegistry`'s `NodeId → regionHint` projection (ADR 030),
-    /// read on the selection/pull path to apply the region-latency penalty to a
-    /// same-region peer that answers slower than the ceiling.
-    pub registry_regions: Arc<std::sync::RwLock<HashMap<DhtNodeId, String>>>,
+    /// The `OperatorRegistry`'s `operator address → regionHint` projection
+    /// (ADR 030), read to fill each candidate's region for the selection
+    /// geo-diversity tie-break.
+    pub registry_regions: Arc<std::sync::RwLock<HashMap<Address, String>>>,
     /// Resolved pull tuning.
     pub config: NodeOriginConfig,
     /// The live voucher ledger of each provider's current lane, shared by every
@@ -989,7 +960,7 @@ enum OpenDrop {
     RateLimited,
     /// The peer refused the open's timestamp with `APP_ERR_TIMESTAMP_SKEW`.
     TimestampRejected,
-    /// The peer has no resolvable operator address, or its id does not decode.
+    /// The peer's id does not decode to a key to dial.
     NoAddress,
     /// The answer failed verification: its shape, its echoed fields, its
     /// `operator_sig` recovery, its size proof, or its coverage.
@@ -1284,6 +1255,7 @@ fn cache_holders(deps: &NodeOriginDeps, target: DhtHash, ranked: &[Candidate]) {
             .iter()
             .map(|c| CachedCandidate {
                 node_id: DhtNodeId::from_bytes(c.node_id),
+                operator: c.operator,
                 rate_per_mb: c.rate_per_mb,
                 rtt_ms: c.rtt_ms,
                 coverage: c.coverage.clone(),
@@ -1325,9 +1297,9 @@ async fn open_round(
     // Open candidates CONCURRENTLY so the discovery phase is bounded by a single
     // `OPEN_CEILING` rather than `fanout × OPEN_CEILING`: a few slow or
     // unreachable peers must not burn the whole pull budget before a healthy
-    // provider is even tried. `open_candidate`'s side effects (reputation
-    // record, negative-cache insert) are all behind locks, so concurrent runs
-    // are safe; ranking afterwards makes result order irrelevant.
+    // provider is even tried. `open_candidate`'s side effects (metrics,
+    // negative-cache insert) are all behind locks, so concurrent runs are
+    // safe; ranking afterwards makes result order irrelevant.
     //
     // The collection window opens here: every open, dial included, starts at
     // once on the first poll.
@@ -1399,7 +1371,7 @@ async fn open_round(
         }
     }
     // Drop any open still pending: the loop has enough (or the set is drained). Their
-    // reputation / negative-cache side effects simply do not run for peers we never
+    // metric / negative-cache side effects simply do not run for peers we never
     // needed, and the upstream sees each such stream end unanswered.
     drop(opens);
     if sent_any {
@@ -1409,44 +1381,6 @@ async fn open_round(
     let mut resolved = selected;
     resolved.extend(skipped);
     resolved
-}
-
-/// Read one discovery open's path RTT as evidence about the peer's region
-/// claim.
-///
-/// ADR 030 canonical latency-vs-claim penalty: a peer that self-attests THIS
-/// node's own region yet answers slower than the latency ceiling is spoofing
-/// its region. A local-only signal — folded straight into the local EWMA — so
-/// it self-corrects as fast as we open and needs no new protocol surface. An
-/// RTT with no direct path behind it (`direct == false`) can be the relay
-/// detour. It still counts as evidence, because the peer controls whether a
-/// direct path forms; the logs carry `direct` so an operator can tell a relay
-/// reading from a direct one.
-fn score_open_latency(deps: &NodeOriginDeps, pk: PublicKey, region: &str, rtt: u32, direct: bool) {
-    if !direct {
-        debug!(
-            peer = %pk,
-            rtt_ms = rtt,
-            "node-origin: open RTT has no direct path behind it; ranking on the relay path's RTT"
-        );
-    }
-    if region_latency_penalty_applies(deps.config.own_region.as_deref(), region, rtt) {
-        // Log with the disambiguating context (the metric alone cannot tell a
-        // spoofer from a mis-set local `identity.region`): peer, both regions,
-        // and the observed latency vs ceiling.
-        debug!(
-            peer = %pk,
-            own_region = deps.config.own_region.as_deref().unwrap_or(""),
-            claimed_region = %region,
-            rtt_ms = rtt,
-            direct,
-            ceiling_ms = REGION_LATENCY_MAX_MS,
-            "node-origin: same-region claim contradicted by open latency; \
-             applying ADR 030 latency penalty"
-        );
-        deps.metrics.node_region_latency_penalty();
-        record_outcome(deps, pk, &Outcome::RegionLatencyMismatch);
-    }
 }
 
 /// `rank_candidates` reduced to the best-first `Candidate` list both pull paths
@@ -1474,16 +1408,15 @@ pub(super) fn lead_then_rank(
     std::iter::once(lead).chain(rank(candidates)).collect()
 }
 
-/// One discovery open of `spec` on `pk`, its answer's `operator_sig` recovering to
-/// the peer's operator address `provider_addr`, the whole open under
-/// [`OPEN_CEILING`]. A span the peer cannot serve as asked — past the blob's
+/// One discovery open of `spec` on `pk`, the whole open under
+/// [`OPEN_CEILING`]. Its answer names the operator its `operator_sig`
+/// recovers to ([`decdn_client::OpenedStream::operator`]). A span the peer cannot serve as asked — past the blob's
 /// end, or refused `Declined` — is asked once more as the whole blob, so a
 /// holder of a shorter blob still answers as one. `None` when the ceiling
 /// elapsed.
 async fn discovery_answer(
     deps: &NodeOriginDeps,
     pk: PublicKey,
-    provider_addr: Address,
     hash_bytes: [u8; 32],
     spec: &OpenSpec,
 ) -> Option<anyhow::Result<decdn_client::OpenedStream>> {
@@ -1492,7 +1425,6 @@ async fn discovery_answer(
         decdn_client::discovery_open(
             &deps.connections,
             &target,
-            provider_addr,
             &spec.ctx,
             &deps.stream_domain,
             hash_bytes,
@@ -1542,16 +1474,13 @@ type Opened = (Candidate, Option<Box<decdn_client::OpenedStream>>);
 /// above `max_rate_per_mb` excludes it. Its RTT is the connection's path RTT,
 /// never the time to the answer.
 ///
-/// Side effects: a failed open scores the provider [`Outcome::Unreachable`],
-/// except an open the provider shed with `APP_ERR_RATE_LIMITED`, which
-/// suppresses the pair for [`REFUSAL_SUPPRESSION_TTL`] and scores nothing
-/// (#1986), an open the provider refused with `APP_ERR_TIMESTAMP_SKEW`, which
-/// suppresses the pair the same way, scores nothing and warns about the clock
-/// (throttled), and an open past its ceiling, which scores nothing because the
-/// ceiling also covers this node's own wait for a discovery slot; a same-region
-/// claim answered slower than [`REGION_LATENCY_MAX_MS`] scores
-/// [`Outcome::RegionLatencyMismatch`] (ADR 030); a reachable peer that holds no
-/// block is recorded in the negative cache. A peer whose `payment_pools` hint
+/// Side effects: no open scores reputation, because reputation is keyed by the
+/// operator an answer recovers to. An open the provider shed with
+/// `APP_ERR_RATE_LIMITED` suppresses the pair for [`REFUSAL_SUPPRESSION_TTL`]
+/// (#1986), an open the provider refused with `APP_ERR_TIMESTAMP_SKEW`
+/// suppresses the pair the same way and warns about the clock (throttled), a
+/// failed open counts `decdn_node_pull_unreachable_total`, and a reachable peer
+/// that holds no block is recorded in the negative cache. A peer whose `payment_pools` hint
 /// does not route it to the buyer pool is dropped as
 /// [`OpenDrop::PoolNotAccepted`].
 // Straight-line open → classify → build; the tracing macros and the sequential
@@ -1570,15 +1499,7 @@ async fn open_candidate(
         // implies upstream state corruption — skip rather than panic.
         return Err(OpenDrop::NoAddress);
     };
-    // The answer's `operator_sig` must recover to the peer's registered operator
-    // address (ADR 005 § Signer binding). Selection reads the answer's
-    // quote and then PAYS the winner, so an unrecovered signature would let a
-    // node win on a rate it never committed to.
-    let Some(provider_addr) = deps.addr_resolver.address_of(&peer) else {
-        debug!("node-origin: discovered peer has no resolvable operator address; skipping");
-        return Err(OpenDrop::NoAddress);
-    };
-    let Some(answer) = discovery_answer(deps, pk, provider_addr, hash_bytes, spec).await else {
+    let Some(answer) = discovery_answer(deps, pk, hash_bytes, spec).await else {
         debug!(
             peer = %pk,
             ceiling = ?OPEN_CEILING,
@@ -1631,18 +1552,21 @@ async fn open_candidate(
                 debug!(error = %format_args!("{err:#}"), "node-origin: dropping an unverifiable discovery answer");
                 return Err(OpenDrop::Unverifiable);
             }
-            // A failed open is a reachability signal: the upstream could not be
-            // reached for this interaction (ADR 008 §Local Score).
+            // No answer names an operator, so nothing is scored: a candidate is
+            // ranked only after it answers, and DHT liveness drops dead peers.
             debug!(
                 peer = %pk,
-                %provider_addr,
                 error = %format_args!("{err:#}"),
-                "node-origin: discovery open failed; scoring provider unreachable"
+                "node-origin: discovery open failed; dropping the provider unscored"
             );
-            record_outcome(deps, pk, &Outcome::Unreachable);
+            deps.metrics.node_pull_unreachable();
             return Err(OpenDrop::Unreachable);
         }
     };
+    // The lane that pays for a pull from this peer pays the operator its
+    // signed answer recovered to (ADR 005 § Signer binding), and the paid
+    // open's answer must recover to the same address before any voucher.
+    let operator = opened.operator();
     // The peer answers whatever pool the open names, and lists the pools it
     // accepts. A peer whose list does not route it to the buyer pool would
     // refuse that pool at admission, so it is dropped here (ADR 005 § Payment
@@ -1695,7 +1619,7 @@ async fn open_candidate(
             DhtHash::from_bytes(hash_bytes),
             REFUSAL_SUPPRESSION_TTL,
         );
-        debug!(%provider_addr, rate_per_mb, max_rate, "node-origin: discovered holder quotes above max_rate_per_mb; excluding it");
+        debug!(%operator, rate_per_mb, max_rate, "node-origin: discovered holder quotes above max_rate_per_mb; excluding it");
         return Err(OpenDrop::OverCeiling);
     }
     let Some((rtt_ms, direct)) = opened.rtt() else {
@@ -1705,24 +1629,25 @@ async fn open_candidate(
         debug!(peer = %pk, "node-origin: discovered holder has no open path; dropping it unscored");
         return Err(OpenDrop::Unreachable);
     };
+    if !direct {
+        debug!(
+            peer = %pk,
+            rtt_ms,
+            "node-origin: open RTT has no direct path behind it; ranking on the relay path's RTT"
+        );
+    }
     let rtt = ms_to_u32(rtt_ms);
-    // Peer's self-attested region (ADR 030), resolved from the on-chain
-    // `OperatorRegistry` projection; empty when the registry has no
-    // region hint for this peer.
-    let region = crate::dht::operator_registry::region_of(
-        &deps.registry_regions,
-        DhtNodeId::from_bytes(*peer.as_bytes()),
-    )
-    .unwrap_or_default();
-    score_open_latency(deps, pk, &region, rtt, direct);
     let candidate = Candidate {
         node_id: *peer.as_bytes(),
+        operator,
         rate_per_mb,
         rtt_ms: rtt,
-        reputation: peer_reputation(deps, pk),
-        // Drives the geo-diversity tie-break tier (selection.rs) and the
-        // latency-vs-claim penalty in `score_open_latency`.
-        region,
+        reputation: peer_reputation(deps, operator),
+        // The answering operator's self-attested region (ADR 030), read from
+        // the `OperatorRegistry` projection; empty when it publishes none.
+        // Drives the geo-diversity tie-break tier (selection.rs).
+        region: crate::dht::operator_registry::region_of(&deps.registry_regions, operator)
+            .unwrap_or_default(),
         // No on-chain stake lookup is wired yet (#1470 / ADR 019). `0` is a
         // placeholder here, not an observation — which is exactly why tier 2 is
         // a uniform no-op until the lookup lands. When it does, a failed read
@@ -1789,10 +1714,9 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         // ADR 001 §Candidate cache: "verify the selected node_id is still active in
         // the local registry cache" before opening `cdn/client/v1`. The cold path
         // applies this inside `find_providers` (`filter_participating`); the hit
-        // path bypasses `find_providers`, so re-apply it here. `addr_resolver` is
-        // NOT this guard — the address binding survives a lapse (only
-        // deregistration clears it), which would otherwise let a node that lapsed inside the
-        // TTL win a paid pull the cold path denies (#1223).
+        // path bypasses `find_providers`, so re-apply it here. Without it, a node
+        // that lapsed inside the TTL would win a paid pull the cold path denies
+        // (#1223).
         //
         // NOTE: an origin from a populated `StaticOriginDirectory` (tests) that
         // does not participate is skipped here and falls through to the cold path,
@@ -1803,28 +1727,22 @@ async fn cached_candidates(deps: &NodeOriginDeps, target: DhtHash) -> Option<Vec
         if !deps.participating_set.is_active(&provider.node_id) {
             continue;
         }
-        let Ok(pk) = PublicKey::from_bytes(provider.node_id.as_bytes()) else {
+        if PublicKey::from_bytes(provider.node_id.as_bytes()).is_err() {
             // Matches `open_candidate`: a key that does not decode implies
             // upstream state corruption — skip rather than panic.
             continue;
-        };
-        let region =
-            crate::dht::operator_registry::region_of(&deps.registry_regions, provider.node_id)
-                .unwrap_or_default();
-        // Deliberately NOT re-running the ADR 030 region-latency penalty here,
-        // unlike `open_candidate`. That penalty reads an open's `rtt` as EVIDENCE
-        // against a self-attested region claim, and we already scored this rtt
-        // once — at open time, when it was evidence. A cache hit performs no
-        // open and produces no new evidence, so re-recording would charge one
-        // open's latency to the peer again on every hit inside the TTL: an EWMA
-        // beaten down by a single stale sample replayed as many times as the
-        // blob happens to be requested. Popularity is not guilt.
+        }
         candidates.push(Candidate {
             node_id: *provider.node_id.as_bytes(),
+            operator: provider.operator,
             rate_per_mb: provider.rate_per_mb,
             rtt_ms: provider.rtt_ms,
-            reputation: peer_reputation(deps, pk),
-            region,
+            reputation: peer_reputation(deps, provider.operator),
+            region: crate::dht::operator_registry::region_of(
+                &deps.registry_regions,
+                provider.operator,
+            )
+            .unwrap_or_default(),
             // See `open_candidate` above: `0` is a placeholder, not a lookup.
             stake: 0,
             // The answer's UNSIGNED coverage, stored in the cache entry alongside
@@ -2668,11 +2586,11 @@ fn classify_pull_failure(
         }
         Cause::Corruption => {
             debug!(peer = %pk, %provider_addr, error = %err, "node-origin: upstream served corrupt bytes; scoring corruption");
-            record_outcome(deps, pk, &Outcome::Corruption);
+            record_outcome(deps, provider_addr, &Outcome::Corruption);
         }
         Cause::Unreachable => {
             debug!(peer = %pk, %provider_addr, error = %format_args!("{err:#}"), "node-origin: upstream pull failed; scoring unreachable");
-            record_outcome(deps, pk, &Outcome::Unreachable);
+            record_outcome(deps, provider_addr, &Outcome::Unreachable);
         }
     }
     cause
@@ -2703,51 +2621,55 @@ pub(super) fn warn_leg_no_progress(
     );
 }
 
-/// The local reputation for `pk`, as the `f32` the selection score consumes.
-/// Reputation is local-only (ADR 008): each node ranks peers from its own
-/// observations, with no network aggregation. An unseen peer scores neutral
-/// (local `initial_score`), so a cold provider ranks neither favoured nor
-/// excluded (ADR 008 §Cold-Start).
+/// The local reputation of `operator`, as the `f32` the selection score
+/// consumes. Reputation is local-only (ADR 008) and keyed by operator address:
+/// each node ranks operators from its own observations, with no network
+/// aggregation. An unseen operator scores neutral (local `initial_score`), so a
+/// cold provider ranks neither favoured nor excluded (ADR 008 §Cold-Start).
 #[allow(clippy::cast_possible_truncation)] // reputation ∈ [0,1]; f32 has ample precision for a ranking weight.
-fn peer_reputation(deps: &NodeOriginDeps, pk: PublicKey) -> f32 {
-    deps.local_rep.score(pk) as f32
+fn peer_reputation(deps: &NodeOriginDeps, operator: Address) -> f32 {
+    deps.local_rep.score(operator) as f32
 }
 
-/// Tracing target of the per-peer reputation event [`record_outcome`] emits on
-/// every recorded outcome. The `decdn_node_pull_{success,unreachable,corruption}_total`
-/// counters are aggregates; this event names the peer and outcome behind each fold,
-/// including ADR 030 region penalties, which have no counter, and the score the peer
-/// now holds. Idle decay moves scores without an event. It logs at `debug!`, because
+/// Tracing target of the per-operator reputation event [`record_outcome`] emits
+/// on every recorded outcome. The `decdn_node_pull_{success,unreachable,corruption}_total`
+/// counters are aggregates; this event names the operator and outcome behind each
+/// fold, and the score the operator now holds. Idle decay moves scores without an
+/// event. It logs at `debug!`, because
 /// a dead peer is opened again on every cache miss. Enable it alone with
 /// `RUST_LOG=info,decdn::reputation=debug`. `RUST_LOG` applies at startup only: a
 /// config reload replaces the filter with `observability.log_level` and drops the
 /// per-target setting.
 const REPUTATION_LOG_TARGET: &str = "decdn::reputation";
 
-/// Fold a pull or discovery-open outcome into the local EWMA reputation score (ADR 008
-/// §Local Score Calculation) and bump the matching delivery metric.
-fn record_outcome(deps: &NodeOriginDeps, pk: PublicKey, outcome: &Outcome) {
-    fold_outcome(&deps.local_rep, &deps.metrics, pk, outcome);
+/// Fold a pull outcome into `operator`'s local EWMA reputation score (ADR 008
+/// §Local Score Calculation) and bump the matching delivery metric. `operator`
+/// is the address the provider's signed answer recovered to.
+fn record_outcome(deps: &NodeOriginDeps, operator: Address, outcome: &Outcome) {
+    fold_outcome(&deps.local_rep, &deps.metrics, operator, outcome);
 }
 
 /// The body of [`record_outcome`], taking the reputation table and the metrics
 /// directly so the fold, the metric, and the attribution event are testable
 /// without a full [`NodeOriginDeps`].
-fn fold_outcome(local_rep: &LocalReputation, metrics: &Metrics, pk: PublicKey, outcome: &Outcome) {
-    let score = local_rep.record(pk, *outcome);
+fn fold_outcome(
+    local_rep: &LocalReputation<Address>,
+    metrics: &Metrics,
+    operator: Address,
+    outcome: &Outcome,
+) {
+    let score = local_rep.record(operator, *outcome);
     debug!(
         target: REPUTATION_LOG_TARGET,
-        peer = %pk, ?outcome, score,
+        %operator, ?outcome, score,
         "node-origin: reputation outcome recorded"
     );
     match *outcome {
         Outcome::Delivered { .. } => metrics.node_pull_success(),
         Outcome::Corruption => metrics.node_pull_corruption(),
         Outcome::Unreachable => metrics.node_pull_unreachable(),
-        // Region-latency mismatch (ADR 030) folds into the local score above but
-        // has no delivery metric; `Outcome` is `#[non_exhaustive]`, so any future
-        // variant likewise records into the score without a metric until an
-        // explicit arm lands.
+        // `Outcome` is `#[non_exhaustive]`: a variant with no arm here records
+        // into the score without a delivery metric.
         _ => {}
     }
 }

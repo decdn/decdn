@@ -215,11 +215,10 @@ impl Buyer {
 
         let mut holders = Vec::new();
         let mut total_bytes = None;
-        for candidate in sample {
+        for mut candidate in sample {
             let Ok(opened) = discovery_open(
                 &conns,
                 &dial_target(&candidate),
-                candidate.eth_address,
                 &ctx,
                 &self.stream_domain,
                 hash,
@@ -231,8 +230,15 @@ impl Buyer {
             else {
                 continue;
             };
+            // The lane pays the operator that signed the answer, and one
+            // operator gets one lane: a second node of an operator that
+            // already has a holder is left out.
+            candidate.operator = opened.operator();
+            let repeat = holders
+                .iter()
+                .any(|h: &Holder| h.candidate.operator == candidate.operator);
             // A served answer carries a size its proof proved.
-            if opened.served() {
+            if opened.served() && !repeat {
                 total_bytes = total_bytes.or(opened.proven_size());
                 holders.push(Holder {
                     candidate,
@@ -264,7 +270,7 @@ impl Buyer {
         let mut candidates = Vec::with_capacity(holders.len());
         let mut lanes = Vec::with_capacity(holders.len());
         for holder in holders {
-            let provider = holder.candidate.eth_address;
+            let provider = holder.candidate.operator;
             let lane = LaneKey {
                 pool_id: self.pool.pool_id,
                 signer: self.payer.lane().address(),
@@ -291,7 +297,6 @@ impl Buyer {
                 Arc::clone(&ctx),
                 Arc::clone(&ledger),
                 &self.stream_domain,
-                provider,
                 decdn_protocol::client::NO_NAMESPACE,
                 // No received-byte ceiling beyond the proven size.
                 0,

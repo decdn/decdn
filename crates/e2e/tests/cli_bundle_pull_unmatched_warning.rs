@@ -12,7 +12,7 @@
 //!
 //! - the run opens the buyer pool store and binds its iroh endpoint, as every
 //!   real pull does;
-//! - `--node-id` and `--provider-address` pin a node, so node selection reads
+//! - `--node-id` pins a node, so node selection reads
 //!   no `OperatorRegistry`, which lists no node here. No node runs under
 //!   the pinned key, so a dial cannot succeed;
 //! - the run unlocks the buyer keystore, but sends no transaction;
@@ -46,7 +46,6 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 
-use alloy::signers::local::PrivateKeySigner;
 use anyhow::Context;
 use decdn_client::bundle::BundleManifest;
 use decdn_e2e::chain::ChainFixture;
@@ -279,8 +278,6 @@ fn bundle_get_argv(
         out.display().to_string(),
         "--node-id".into(),
         iroh::SecretKey::generate().public().to_string(),
-        "--provider-address".into(),
-        format!("{}", PrivateKeySigner::random().address()),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),

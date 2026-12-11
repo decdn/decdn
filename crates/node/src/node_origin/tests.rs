@@ -81,28 +81,6 @@ fn a_wedge_lifts_when_its_fixed_suppression_window_elapses() {
     );
 }
 
-#[test]
-fn region_penalty_only_for_same_region_slow_peer() {
-    // Same region, slow → penalized.
-    assert!(region_latency_penalty_applies(
-        Some("DE"),
-        "DE",
-        REGION_LATENCY_MAX_MS + 1
-    ));
-    // Same region but at/under the ceiling → not penalized (boundary is >).
-    assert!(!region_latency_penalty_applies(
-        Some("DE"),
-        "DE",
-        REGION_LATENCY_MAX_MS
-    ));
-    // Different region, however slow → not penalized (the claim is plausible).
-    assert!(!region_latency_penalty_applies(Some("DE"), "US", 5000));
-    // Own region unset → penalty disabled (nothing to compare against).
-    assert!(!region_latency_penalty_applies(None, "DE", 5000));
-    // Peer region unknown (not in the peer table) → no claim to contradict.
-    assert!(!region_latency_penalty_applies(Some("DE"), "", 5000));
-}
-
 /// The failure-class `reason` (#966) the `open_pool` kernel attaches to
 /// the `anyhow` error chain must survive the additional `.context(...)`
 /// layers `run_open` / `open_or_reuse_pool` wrap around it —
@@ -754,16 +732,17 @@ impl std::io::Write for CapturedLog {
     }
 }
 
-/// Every recorded outcome names its peer and the score it leaves. The
+/// Every recorded outcome names its operator and the score it leaves. The
 /// `node_pull_*` counters are unlabeled aggregates, so without this event an
 /// `Unreachable` penalty is a counter tick that no operator can attribute.
 #[test]
-fn a_reputation_penalty_names_the_peer_and_its_new_score() -> anyhow::Result<()> {
+fn a_reputation_penalty_names_the_operator_and_its_new_score() -> anyhow::Result<()> {
     // `docs/runbook.md` names this filter string verbatim.
     assert_eq!(REPUTATION_LOG_TARGET, "decdn::reputation");
-    let local_rep = LocalReputation::new(decdn_reputation::LocalReputationConfig::default())?;
+    let local_rep =
+        LocalReputation::<Address>::new(decdn_reputation::LocalReputationConfig::default())?;
     let metrics = Metrics::new();
-    let pk = iroh::SecretKey::generate().public();
+    let operator = Address::repeat_byte(0x42);
 
     let log = CapturedLog::default();
     let sink = log.clone();
@@ -773,7 +752,7 @@ fn a_reputation_penalty_names_the_peer_and_its_new_score() -> anyhow::Result<()>
         .with_writer(move || sink.clone())
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        fold_outcome(&local_rep, &metrics, pk, &Outcome::Unreachable);
+        fold_outcome(&local_rep, &metrics, operator, &Outcome::Unreachable);
     });
 
     let text = String::from_utf8(
@@ -786,7 +765,7 @@ fn a_reputation_penalty_names_the_peer_and_its_new_score() -> anyhow::Result<()>
         .lines()
         .find(|l| l.contains(REPUTATION_LOG_TARGET))
         .ok_or_else(|| anyhow::anyhow!("no `{REPUTATION_LOG_TARGET}` event; got:\n{text}"))?;
-    assert!(line.contains(&format!("peer={pk}")), "{line}");
+    assert!(line.contains(&format!("operator={operator}")), "{line}");
     assert!(line.contains("outcome=Unreachable"), "{line}");
     let logged: f64 = line
         .split_once("score=")
@@ -794,7 +773,7 @@ fn a_reputation_penalty_names_the_peer_and_its_new_score() -> anyhow::Result<()>
         .ok_or_else(|| anyhow::anyhow!("no score field: {line}"))?
         .parse()?;
     assert!(
-        (logged - local_rep.score(pk)).abs() < 1e-3,
+        (logged - local_rep.score(operator)).abs() < 1e-3,
         "the event carries the post-fold score: {line}"
     );
     let scrape = metrics.encode()?;
@@ -811,6 +790,7 @@ fn a_reputation_penalty_names_the_peer_and_its_new_score() -> anyhow::Result<()>
 fn holder(coverage: Coverage, total_bytes_hint: Option<u64>) -> Candidate {
     Candidate {
         node_id: [0; 32],
+        operator: Address::ZERO,
         rate_per_mb: 1,
         rtt_ms: 1,
         reputation: 1.0,

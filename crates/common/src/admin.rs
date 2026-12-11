@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// This is a correctness signal, not a liveness one. Peers and clients resolve
 /// a serving node to its operator through the on-chain binding
-/// (`OperatorRegistry.nodeIdToAddress`), so a node serving under a key no binding
+/// (`OperatorRegistry.addressToNodeId`), so a node serving under a key no binding
 /// points at gets no routed traffic and no client accepts its signed
 /// responses — a fault with no error the operator would otherwise see. A key rotation that swapped
 /// `node.secret` without submitting `bindNodeId` lands exactly here, which is

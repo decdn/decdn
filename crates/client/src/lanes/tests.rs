@@ -290,7 +290,6 @@ async fn two_entries_on_one_provider_share_one_connection() -> anyhow::Result<()
             node_addr.clone(),
             Arc::clone(&ctx),
             Arc::clone(&ledger),
-            provider,
             crate::RateCeiling::new(0),
         );
         assert!(

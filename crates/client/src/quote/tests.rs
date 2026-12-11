@@ -7,7 +7,7 @@ const MIB: u64 = 1024 * 1024;
 fn cand(seed: u8, operator: u8) -> NodeCandidate {
     NodeCandidate {
         node_id: node_key(seed),
-        eth_address: Address::repeat_byte(operator),
+        operator: Address::repeat_byte(operator),
         region_hint: None,
         multiaddrs: alloy::primitives::Bytes::new(),
     }
@@ -247,17 +247,17 @@ fn tally_sorts_outcomes_by_hash() {
             coverage: decdn_protocol::Coverage::empty(),
             payment_pools: None,
         },
-        (node_key(1), 12.0, 17),
+        (node_key(1), 12.0, 17, Address::repeat_byte(1)),
     );
     let non_holder = OpenOutcome::NonHolder(
         discovery::WarmingCandidate {
             node_id: node_key(2),
-            eth_address: Address::repeat_byte(2),
+            operator: Address::repeat_byte(2),
             rtt_ms: 8.0,
             multiaddrs: alloy::primitives::Bytes::new(),
             payment_pools: None,
         },
-        (node_key(2), 8.0, 21),
+        (node_key(2), 8.0, 21, Address::repeat_byte(2)),
     );
     let outcomes = vec![
         (0, cand(1, 1), holder),
@@ -302,7 +302,10 @@ fn samples_keep_each_nodes_nearest_answer() {
         ],
         outage_fallback: false,
     };
-    assert_eq!(census.samples(), vec![(node_key(1), 20.0, 20)]);
+    assert_eq!(
+        census.samples(),
+        vec![(node_key(1), 20.0, 20, Address::repeat_byte(1))]
+    );
 }
 
 /// A census errors only when it asked about a hash and no node answered any:
@@ -395,18 +398,42 @@ fn unanswered_names_the_clock_when_the_nodes_refuse_the_timestamp() {
 }
 
 /// The store's rate stands for a node unless its last failure still
-/// suppresses it; an unknown latency sorts as infinite.
+/// suppresses it; an unknown latency sorts as infinite. A row reads its own
+/// operator's record, and a pinned node with no operator reads its node's.
 #[test]
 fn store_rate_skips_a_suppressed_node() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = crate::PeerStore::open(dir.path());
     let cfg = crate::StoreConfig::default();
     let now = 1_000_000;
-    store.record_sample(&node_key(1), 12.0, 7, now, &cfg)?;
-    assert_eq!(store_rate(&store, &node_key(1), now), Some((12.0, 7)));
-    store.record_failure(&node_key(1), now)?;
-    assert_eq!(store_rate(&store, &node_key(1), now), None);
-    assert_eq!(store_rate(&store, &node_key(2), now), None);
+    let operator = Address::repeat_byte(1);
+    let row = |seed: u8, operator: Address| NodeCandidate {
+        node_id: node_key(seed),
+        operator,
+        region_hint: None,
+        multiaddrs: alloy::primitives::Bytes::new(),
+    };
+    store.record_sample(operator, &node_key(1), 12.0, 7, now, &cfg)?;
+    assert_eq!(
+        store_rate(&store, &row(1, operator), now),
+        Some((12.0, 7, operator))
+    );
+    assert_eq!(
+        store_rate(&store, &row(1, Address::ZERO), now),
+        Some((12.0, 7, operator)),
+        "a pinned node reads its node's record"
+    );
+    assert_eq!(
+        store_rate(&store, &row(1, Address::repeat_byte(9)), now),
+        None,
+        "another operator's claim on the node has no rate"
+    );
+    store.record_failure(&operator, now)?;
+    assert_eq!(store_rate(&store, &row(1, operator), now), None);
+    assert_eq!(
+        store_rate(&store, &row(2, Address::repeat_byte(2)), now),
+        None
+    );
     Ok(())
 }
 
@@ -486,7 +513,6 @@ async fn a_census_opens_each_node_and_cancels_every_stream() -> anyhow::Result<(
     let discovery = DiscoveryOptions {
         pinned: Some(PinnedNode {
             node_id: node.endpoint.id(),
-            provider: node.operator_address(),
             addr: node.addr.ip_addrs().next().copied(),
         }),
         ..DiscoveryOptions::default()

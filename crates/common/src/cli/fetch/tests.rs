@@ -93,38 +93,14 @@ fn discovery_always_has_a_nonzero_bound() {
 fn discovery_is_bounded_by_the_timeout_flag() {
     let c = parse(&["--timeout-ms", "5000"]);
     assert_eq!(c.discovery_cap(), Duration::from_secs(5));
-    assert!(parse(&[]).validate().is_ok(), "the defaults are legal");
 }
 
-/// `--provider-address` alone (no `--node-id`) names no node to dial and is
-/// rejected by `validate()`, even though clap itself admits it (the `requires`
-/// pairing runs only from `--node-id`'s side, so this direction needs its own
-/// runtime check).
+/// `--node-id` parses with no other flag: the node's answer names the
+/// operator its lane pays.
 #[test]
-fn provider_address_alone_is_rejected_by_validate() {
-    let addr = "0x0000000000000000000000000000000000000001";
-    let c = parse(&["--provider-address", addr]);
-    let err = c
-        .validate()
-        .expect_err("provider-address alone names no node");
-    let msg = err.to_string();
-    assert!(msg.contains("--node-id"), "{msg}");
-}
-
-#[test]
-fn provider_address_with_node_id_is_the_unchanged_auto_open_path() {
-    let addr = "0x0000000000000000000000000000000000000001";
-    let c = parse(&["--node-id", "n", "--provider-address", addr]);
-    assert!(c.validate().is_ok(), "explicit node + provider still valid");
-}
-
-#[test]
-fn node_id_alone_is_still_a_clap_error() {
-    // `--node-id` keeps `requires = "provider_address"`, enforced at the clap layer.
-    assert!(
-        TestCli::try_parse_from(["test", "--node-id", "n"]).is_err(),
-        "--node-id without --provider-address is a parse error"
-    );
+fn node_id_stands_alone() {
+    let c = parse(&["--node-id", "n"]);
+    assert_eq!(c.node_id.as_deref(), Some("n"));
 }
 
 /// No capability flag => the self-owned path (`None`), unchanged.

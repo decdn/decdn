@@ -3009,7 +3009,6 @@ dependencies = [
  "decdn-common",
  "decdn-incentive",
  "decdn-protocol",
- "ed25519-dalek",
  "iroh",
  "postcard",
  "proptest",
@@ -3021,7 +3020,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml 1.2.3+spec-1.1.0",
  "tower",
  "tracing",
  "zeroize",
@@ -3109,11 +3107,7 @@ name = "decdn-reputation"
 version = "0.3.1"
 dependencies = [
  "anyhow",
- "iroh",
- "serde",
  "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]

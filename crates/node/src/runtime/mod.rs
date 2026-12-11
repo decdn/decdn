@@ -44,7 +44,7 @@ use crate::payment_settlement::PoolSettlementService;
 use crate::pool_store::PersistentPoolStateStore;
 use crate::stop_handle::StopHandle;
 use alloy::network::EthereumWallet;
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use decdn_common::address::parse_nonzero_address;
@@ -862,7 +862,6 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     chain_sync_stop: CancellationToken,
     /// The refresh loop tasks.
     chain_sync_tasks: Vec<tokio::task::JoinHandle<()>>,
-    node_address_resolver: Option<Arc<dyn crate::dht::NodeAddressResolver>>,
     serve_rate_limiter: Arc<crate::handlers::serve_rate_limit::ServeRateLimiter>,
     dht_rate_limiter: Arc<DhtRateLimiter>,
     record_store: Arc<std::sync::Mutex<RecordStore>>,
@@ -873,9 +872,9 @@ struct ChainHandlers<P: Provider + Clone + 'static> {
     attestations: Arc<crate::attestations::Attestations>,
     dht_handler: Arc<DhtHandler>,
     dht_routing: Arc<std::sync::Mutex<crate::dht::RoutingTable>>,
-    /// The `OperatorRegistry`'s `NodeId → regionHint` projection (ADR 030),
-    /// threaded to the node-origin pull path for the region-latency penalty.
-    registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<crate::dht::NodeId, String>>>,
+    /// The `OperatorRegistry`'s `operator address → regionHint` projection
+    /// (ADR 030), threaded to the node-origin pull path for candidate regions.
+    registry_regions: Arc<std::sync::RwLock<std::collections::HashMap<Address, String>>>,
     client_handler: Arc<ClientHandler>,
     /// Shared with the reload state (`attach_load_shed`) and the egress-EWMA
     /// sampling tick spawned in [`spawn_background_tasks`], so all three see
@@ -1017,14 +1016,11 @@ async fn build_chain_and_handlers(
     // by design.
     let seated_origins = Arc::new(crate::dht::SeatedOriginSet::new());
 
-    // One OperatorRegistry snapshot feeding every registry projection (#1110). The
-    // bindings half is built only when pull-through is on; it derives from page
-    // data already read here, so it has no RPC that can fail on its own. Each
-    // read also checks this node's own operator deposit.
+    // One OperatorRegistry snapshot feeding every registry projection (#1110).
+    // Each read also checks this node's own operator deposit.
     let registry = crate::dht::operator_registry::bootstrap(
         providers.read_only(receipt_poll_interval),
         operator_registry_addr,
-        cfg.cache.node_to_node_pull_through_enabled,
         Some(crate::dht::operator_registry::OwnOperator {
             address: infra.eth_signer.address(),
             warn_epochs: cfg.blockchain.deposit_warn_epochs,
@@ -1069,17 +1065,6 @@ async fn build_chain_and_handlers(
     // DHT admission), which forces the shared stop to the LATE point in
     // shutdown.
     chain_sync_tasks.push(registry.refresh);
-
-    // NodeId → registered operator address resolver for node-to-node pulls (#831),
-    // produced by the same OperatorRegistry bootstrap as the participating set above and
-    // `Some` exactly when pull-through is enabled. Held to provision the
-    // `NodeOrigin` below.
-    let node_address_resolver: Option<Arc<dyn crate::dht::NodeAddressResolver>> =
-        if cfg.cache.node_to_node_pull_through_enabled {
-            registry.node_addresses
-        } else {
-            None
-        };
 
     // `cdn/client/v1` per-request limiter, from `[serve.rate_limit]` (ADR 005
     // §Request rate limiting). Checked once per stream before the request is
@@ -1542,7 +1527,6 @@ async fn build_chain_and_handlers(
         participating_set,
         chain_sync_stop,
         chain_sync_tasks,
-        node_address_resolver,
         serve_rate_limiter,
         dht_rate_limiter,
         record_store,
@@ -2014,16 +1998,17 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         None
     };
 
-    // Local per-peer EWMA reputation score store (ADR 008 §Local Score
-    // Calculation). Reputation is local-only: a node ranks its peers solely from
-    // its own delivery observations — there is no cross-node aggregation. The
+    // Local EWMA reputation score store keyed by operator address (ADR 008
+    // §Local Score Calculation). Reputation is local-only: a node ranks
+    // operators solely from its own delivery observations — there is no
+    // cross-node aggregation. The
     // store feeds node selection via the `NodeOrigin` pull path (provisioned
     // below).
     // Opt into ADR 008 §Score Clamping's ±0.05 per-report clamp (the library
     // default is a no-op cap) so one bad interaction cannot over-penalize an
     // otherwise good peer (#1176).
     let local_reputation = Arc::new(
-        decdn_reputation::LocalReputation::new(
+        decdn_reputation::LocalReputation::<Address>::new(
             decdn_reputation::LocalReputationConfig::default()
                 .with_max_delta_per_update(decdn_reputation::LOCAL_SCORE_MAX_DELTA_PER_REPORT),
         )
@@ -2087,9 +2072,6 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         // there within it.
         upstream_pool_refresh: crate::pool_view::POOL_REFRESH_INTERVAL,
         lookup: crate::dht::LookupConfig::default(),
-        // Own self-attested region for the ADR 030 latency-vs-claim penalty
-        // (#1177); `None` disables it (nothing to compare a peer's claim against).
-        own_region: cfg.identity.region.clone(),
         // ADR 041 buy-side profitability gate + its inputs: the policy object
         // itself, the live operator fee-share cell, the shared ADR 040
         // frequency estimator (when built), and this node's configured sell rate
@@ -2103,7 +2085,6 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
     // Arc/handle clones for the task — the originals are used later in `run()`.
     let ep_for_buyer = infra.ep.clone();
     let eth_signer_for_buyer = Arc::clone(&infra.eth_signer);
-    let resolver_opt = ch.node_address_resolver.clone();
     let node_origin_opt = infra.node_origin.clone();
     let dht_routing_c = Arc::clone(&ch.dht_routing);
     let dht_conns_c = infra.dht_conns.clone();
@@ -2159,64 +2140,51 @@ async fn spawn_background_tasks<P: Provider + Clone + 'static>(
         };
 
         // Provision the node-to-node pull origin now that the buyer service is
-        // up (#831). `node_origin_opt` is `Some` iff the feature is on; the
-        // buyer is always present at this point, so the remaining gate is the
-        // address resolver. The origin's `OnceLock` is shared with the cache
-        // chain's clone, so this set is what actually arms pull-through.
+        // up (#831). `node_origin_opt` is `Some` iff the feature is on, and
+        // the buyer is always present at this point. The origin's `OnceLock`
+        // is shared with the cache chain's clone, so this set is what actually
+        // arms pull-through.
         if let Some(origin) = node_origin_opt.as_ref() {
-            if let Some(resolver) = resolver_opt.as_ref() {
-                origin.provision(crate::node_origin::NodeOriginDeps {
-                    endpoint: ep_for_buyer.clone(),
-                    connections: pull_conns_c,
-                    dht_connections: dht_conns_c,
-                    routing_table: dht_routing_c,
-                    participating_set: participating_set_c,
-                    attestations: attestations_c,
-                    // FIND_VALUE directory reads: the last-resort fallback when
-                    // the DHT returns no providers, and the supplement when a
-                    // ranged pull's discovered holders do not span the blob (ADR 022
-                    // §FIND_VALUE Flow; #912, #2195). Shares the single origin
-                    // directory built above with the reactive pull-through gate,
-                    // so a configured `ChainOriginDirectory` backs both reads for
-                    // every node. Absent chain addresses it is empty, and both
-                    // reads find no origin.
-                    origin_directory: origin_directory_c,
-                    addr_resolver: Arc::clone(resolver),
-                    buyer: Arc::clone(&service) as Arc<dyn crate::buyer_pool::PoolOpener>,
-                    buyer_pool: buyer_route,
-                    self_id: node_origin_self_id,
-                    stream_domain: node_origin_stream_domain,
-                    bind_domain: node_origin_bind_domain,
-                    local_rep: local_reputation_c,
-                    negative_cache: crate::dht::NegativeCandidateCache::new(),
-                    candidate_cache: crate::dht::CandidateCache::new(),
-                    metrics: node_metrics_for_origin,
-                    registry_regions: registry_regions_c,
-                    config: node_origin_config,
-                    // One voucher ledger per provider lane, shared by every concurrent
-                    // pull on it (#1145 review). Built here, at the single place the pull
-                    // paths' deps are assembled, so both paths necessarily share it —
-                    // which is the point: a per-pull ledger makes concurrent pulls collide
-                    // on the same cumulative amount. See `buyer_ledgers::BuyerLedgers`.
-                    ledgers: Arc::new(crate::buyer_ledgers::BuyerLedgers::default()),
-                    // Providers suppressed after a lane-terminal voucher rejection, skipped in
-                    // ranking for a fixed window (#1145 review). In-memory, like the negative
-                    // cache beside it.
-                    wedged_providers: Arc::new(std::sync::Mutex::new(
-                        std::collections::HashMap::new(),
-                    )),
-                    engine: node_origin_engine.clone(),
-                });
-                tracing::info!(
-                    "node-to-node cache-miss pull-through provisioned and enabled (#831)"
-                );
-            } else {
-                tracing::warn!(
-                    "cache.node_to_node_pull_through_enabled is set, but the node-address \
-                     resolver failed to bootstrap; pull-through stays DISABLED this process \
-                     (restart to retry)"
-                );
-            }
+            origin.provision(crate::node_origin::NodeOriginDeps {
+                endpoint: ep_for_buyer.clone(),
+                connections: pull_conns_c,
+                dht_connections: dht_conns_c,
+                routing_table: dht_routing_c,
+                participating_set: participating_set_c,
+                attestations: attestations_c,
+                // FIND_VALUE directory reads: the last-resort fallback when
+                // the DHT returns no providers, and the supplement when a
+                // ranged pull's discovered holders do not span the blob (ADR 022
+                // §FIND_VALUE Flow; #912, #2195). Shares the single origin
+                // directory built above with the reactive pull-through gate,
+                // so a configured `ChainOriginDirectory` backs both reads for
+                // every node. Absent chain addresses it is empty, and both
+                // reads find no origin.
+                origin_directory: origin_directory_c,
+                buyer: Arc::clone(&service) as Arc<dyn crate::buyer_pool::PoolOpener>,
+                buyer_pool: buyer_route,
+                self_id: node_origin_self_id,
+                stream_domain: node_origin_stream_domain,
+                bind_domain: node_origin_bind_domain,
+                local_rep: local_reputation_c,
+                negative_cache: crate::dht::NegativeCandidateCache::new(),
+                candidate_cache: crate::dht::CandidateCache::new(),
+                metrics: node_metrics_for_origin,
+                registry_regions: registry_regions_c,
+                config: node_origin_config,
+                // One voucher ledger per provider lane, shared by every concurrent
+                // pull on it (#1145 review). Built here, at the single place the pull
+                // paths' deps are assembled, so both paths necessarily share it —
+                // which is the point: a per-pull ledger makes concurrent pulls collide
+                // on the same cumulative amount. See `buyer_ledgers::BuyerLedgers`.
+                ledgers: Arc::new(crate::buyer_ledgers::BuyerLedgers::default()),
+                // Providers suppressed after a lane-terminal voucher rejection, skipped in
+                // ranking for a fixed window (#1145 review). In-memory, like the negative
+                // cache beside it.
+                wedged_providers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                engine: node_origin_engine.clone(),
+            });
+            tracing::info!("node-to-node cache-miss pull-through provisioned and enabled (#831)");
         }
 
         // Hold the service (and thus its `AbortOnDropHandle` reclaim sweep)

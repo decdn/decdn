@@ -34,7 +34,7 @@ use crate::stream_cap::LaneStreamCap;
 use crate::streamer::stream_pacer;
 use crate::targets::{
     Answer, LateOpens, OpenOpts, OpenOutcome, OpenSpec, OpenedSlot, ResolvedTargets, cancel_all,
-    now_secs, pinned_targets, resolve_target_node, spawn_harvest,
+    now_secs, open_pinned, resolve_target_node, spawn_harvest,
 };
 use crate::{
     CredentialSlot, Holder, LaneLease, LaneLedgers, OpenedStream, PeerHealth, PeerSource,
@@ -337,6 +337,7 @@ where
     /// for [`SourceProvider::arrivals`], and its answers for the peer store
     /// ([`Self::file_answers`]). Each holder's verified quote in `targets` is
     /// its first quote in the fetch, unless it has one ([`RateCeiling`]).
+    /// Each registry row an answer refuted gets a failure in the peer store.
     pub fn holders_from(&self, targets: &ResolvedTargets) -> Vec<Holder> {
         if let Some(hint) = targets.size_hint {
             *self
@@ -351,6 +352,12 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(targets.answers.iter().cloned());
+        for &operator in &targets.refuted {
+            self.file(PeerEvent::Failure {
+                operator,
+                at_secs: now_secs(),
+            });
+        }
         let opened = targets.opened.take();
         let served: std::collections::HashSet<iroh::PublicKey> = opened.keys().copied().collect();
         if !opened.is_empty() {
@@ -372,8 +379,8 @@ where
             let Some(node_id) = self.lock_nodes().get(&holder.provider).map(|n| n.node_id) else {
                 continue;
             };
-            if let Some(&(_, _, rate_per_mb)) =
-                targets.samples.iter().find(|(id, _, _)| *id == node_id)
+            if let Some(&(_, _, rate_per_mb, _)) =
+                targets.samples.iter().find(|(id, _, _, _)| *id == node_id)
             {
                 self.rate_ceiling(holder.provider).note_quote(rate_per_mb);
             }
@@ -763,15 +770,20 @@ where
         }
         let samples = answers
             .into_iter()
-            .map(|((node_id, rtt_ms, rate_per_mb), conn)| {
+            .map(|((node_id, rtt_ms, rate_per_mb, operator), conn)| {
                 let rtt_ms = conn
                     .as_ref()
                     .and_then(crate::opened::path_rtt_ms)
                     .unwrap_or(rtt_ms);
-                (node_id, rtt_ms, rate_per_mb)
+                (node_id, rtt_ms, rate_per_mb, operator)
             })
             .collect();
-        drop(spawn_harvest(&self.deps.site.data_dir, Vec::new(), samples));
+        drop(spawn_harvest(
+            &self.deps.site.data_dir,
+            Vec::new(),
+            samples,
+            Vec::new(),
+        ));
     }
 
     /// Persist every built lane's voucher watermark, and return once the
@@ -849,11 +861,8 @@ where
     /// File a lane's first answer in the peer store: its quoted rate, with the
     /// failure stamp cleared.
     fn record_open(&self, provider: Address, rate_per_mb: u64) {
-        let Some(node_id) = self.lock_nodes().get(&provider).map(|n| n.node_id) else {
-            return;
-        };
         self.file(PeerEvent::Open {
-            node_id,
+            operator: provider,
             rate_per_mb,
         });
     }
@@ -1017,10 +1026,38 @@ where
 
     fn discover(&self, hash: [u8; 32]) -> SourceFuture<'_, Vec<Holder>> {
         Box::pin(async move {
-            // A pinned node is the only holder a rediscovery can find, and only
-            // the fetch's first size reads an answer's size, so it opens nothing.
+            // A pinned node is the only holder a rediscovery can find. It is
+            // asked again: its answer names the operator its lane pays. A
+            // re-open that does not verify keeps the operator an earlier
+            // answer named, so the node stays the holder.
             if let Some(pinned) = self.discovery.pinned {
-                return Ok(self.holders_from(&pinned_targets(pinned.node_id, pinned.provider)));
+                let known = self
+                    .lock_nodes()
+                    .values()
+                    .find(|n| n.node_id == pinned.node_id)
+                    .map_or(Address::ZERO, |n| n.operator);
+                let ctx = self.discovery_ctx().await?;
+                let open = OpenOpts {
+                    marks: None,
+                    known_size: None,
+                    spec: OpenSpec {
+                        conns: self.deps.connections,
+                        ctx: &ctx,
+                        namespace_id: self.deps.namespace_id,
+                        span: (0, 0),
+                        max_rate_per_mb: self.deps.max_rate_per_mb,
+                    },
+                };
+                let targets = open_pinned(
+                    self.deps.chain,
+                    self.relays.first().cloned(),
+                    pinned,
+                    known,
+                    hash,
+                    open,
+                )
+                .await;
+                return Ok(self.holders_from(&targets));
             }
             // A fresh look: skip the peer store's fast path. The round
             // returns at its first holder that serves the blob, and its
@@ -1057,7 +1094,8 @@ where
     /// The late answers of the latest round the holders came from, each
     /// decided as it arrives: each holder, and each non-holder the warming
     /// rule picks ([`late_join`]). Every verified answer is kept for the peer
-    /// store ([`Self::file_answers`]).
+    /// store ([`Self::file_answers`]), and a refuted registry row gets a
+    /// failure there.
     fn arrivals(&self) -> Option<SourceStream<'_, Holder>> {
         use futures_util::StreamExt as _;
         let LateOpens {
@@ -1073,6 +1111,12 @@ where
             (tail, best_holder_rtt_ms),
             move |(mut tail, mut best)| async move {
                 while let Some((outcome, conn)) = tail.next().await {
+                    if let Some(operator) = outcome.refuted() {
+                        self.file(PeerEvent::Failure {
+                            operator,
+                            at_secs: now_secs(),
+                        });
+                    }
                     if let Some(sample) = outcome.sample() {
                         self.answers
                             .lock()
@@ -1107,43 +1151,46 @@ where
 
     /// A fault whose cause blames the source stamps a failure in its
     /// peer-store record. This side's own faults, policy refusals and a
-    /// source's refusals stamp nothing.
+    /// source's refusals stamp nothing. A stream signed by another operator
+    /// than the lane pays ([`crate::OperatorMismatch`]) refutes the
+    /// provider's claim on the node: the provider gets a failure, leaves the
+    /// fetch with its node, and the set rediscovers.
     fn on_outcome(
         &self,
         holder: &Holder,
         outcome: crate::source_set::LaneOutcome<'_>,
     ) -> crate::source_set::OutcomeAction {
         let keep = crate::source_set::OutcomeAction::Keep;
-        let crate::source_set::LaneOutcome::Failed { verdict, .. } = outcome else {
+        let crate::source_set::LaneOutcome::Failed { err, verdict } = outcome else {
             return keep;
         };
+        if err.downcast_ref::<crate::OperatorMismatch>().is_some() {
+            self.lock_nodes().remove(&holder.provider);
+            self.file(PeerEvent::Failure {
+                operator: holder.provider,
+                at_secs: now_secs(),
+            });
+            return crate::source_set::OutcomeAction::Drop;
+        }
         if verdict.fault != crate::Fault::Source || !verdict.cause.blames_source() {
             return keep;
         }
-        let Some(node_id) = self.lock_nodes().get(&holder.provider).map(|n| n.node_id) else {
-            return keep;
-        };
         self.file(PeerEvent::Failure {
-            node_id,
+            operator: holder.provider,
             at_secs: now_secs(),
         });
         keep
     }
 }
 
-/// One peer-store record a fetch files about a node.
+/// One peer-store record a fetch files about an operator's node.
 #[derive(Debug, Clone, Copy)]
 enum PeerEvent {
-    /// The node answered a lane's first open at `rate_per_mb`.
-    Open {
-        node_id: iroh::PublicKey,
-        rate_per_mb: u64,
-    },
-    /// The node faulted a lane at `at_secs`.
-    Failure {
-        node_id: iroh::PublicKey,
-        at_secs: u64,
-    },
+    /// The operator's node answered a lane's first open at `rate_per_mb`.
+    Open { operator: Address, rate_per_mb: u64 },
+    /// The operator's node faulted a lane, or answered for another operator,
+    /// at `at_secs`.
+    Failure { operator: Address, at_secs: u64 },
 }
 
 impl PeerEvent {
@@ -1152,20 +1199,20 @@ impl PeerEvent {
     fn write(self, store: &crate::PeerStore) {
         match self {
             Self::Open {
-                node_id,
+                operator,
                 rate_per_mb,
             } => {
-                if let Err(e) = store.record_open(&node_id, rate_per_mb) {
+                if let Err(e) = store.record_open(&operator, rate_per_mb) {
                     tracing::debug!(
-                        %node_id,
+                        %operator,
                         "could not record a first open in the peer store: {e:#}"
                     );
                 }
             }
-            Self::Failure { node_id, at_secs } => {
-                if let Err(e) = store.record_failure(&node_id, at_secs) {
+            Self::Failure { operator, at_secs } => {
+                if let Err(e) = store.record_failure(&operator, at_secs) {
                     tracing::debug!(
-                        %node_id,
+                        %operator,
                         "could not record a source fault in the peer store: {e:#}"
                     );
                 }
@@ -1212,6 +1259,7 @@ pub(crate) fn late_join(
         | OpenOutcome::RateLimited
         | OpenOutcome::ClockSkewed
         | OpenOutcome::Unverifiable
+        | OpenOutcome::Refuted(_)
         | OpenOutcome::Unusable
         | OpenOutcome::Declined
         | OpenOutcome::OverCeiling => None,
@@ -1219,10 +1267,11 @@ pub(crate) fn late_join(
 }
 
 /// The [`Holder`] for a late `join`, its node indexed in `nodes` for
-/// `connect`, or `None` when `nodes` already has a node of the join's
-/// operator: one node per operator, and the node the set already has answered
-/// first, as in [`holders_from`]. A holder carries its answered coverage; a
-/// warming proxy carries none and is not a discovered holder.
+/// `connect`, or `None` when `nodes` already has a node of the operator the
+/// join's answer recovered to: one node per operator, and the node the set
+/// already has answered first, as in [`holders_from`]. A holder carries its
+/// answered coverage; a warming proxy carries none and is not a discovered
+/// holder.
 pub(crate) fn admit_late(
     nodes: &mut HashMap<Address, NodeCandidate>,
     join: LateJoin,
@@ -1230,7 +1279,7 @@ pub(crate) fn admit_late(
     let (candidate, holder) = match join {
         LateJoin::Holder(discovered) => {
             let holder = Holder {
-                provider: discovered.candidate.eth_address,
+                provider: discovered.candidate.operator,
                 coverage: Some(discovered.coverage),
                 rank: discovered.rtt_ms,
                 discovered_holder: true,
@@ -1239,30 +1288,33 @@ pub(crate) fn admit_late(
         }
         LateJoin::Proxy(proxy) => {
             let holder = Holder {
-                provider: proxy.eth_address,
+                provider: proxy.operator,
                 coverage: None,
                 rank: proxy.rtt_ms,
                 discovered_holder: false,
             };
             let candidate = NodeCandidate {
                 node_id: proxy.node_id,
-                eth_address: proxy.eth_address,
+                operator: proxy.operator,
                 region_hint: None,
                 multiaddrs: proxy.multiaddrs,
             };
             (candidate, holder)
         }
     };
-    if nodes.contains_key(&candidate.eth_address) {
+    if nodes.contains_key(&candidate.operator) {
         return None;
     }
-    nodes.insert(candidate.eth_address, candidate);
+    nodes.insert(candidate.operator, candidate);
     Some(holder)
 }
 
 /// The holders `targets` names, in its order, one per operator: a candidate
-/// whose on-chain provider already has a holder is skipped, so the higher
-/// ranked node wins (the rule of [`crate::discovery::admit_sources`]).
+/// whose answer recovered to an operator that already has a holder is
+/// skipped, so the higher ranked node wins (the rule of
+/// [`crate::discovery::admit_sources`]). A pinned candidate that no answer
+/// has named an operator for (`Address::ZERO`) is no holder. A lane pays only
+/// the operator its stream's verified answer recovers to.
 /// Each holder carries its answered coverage (`None`, a full holder, when
 /// nothing was measured) and its measured RTT, or its rank in the order when
 /// it was not asked. A candidate with measured coverage, and a pinned
@@ -1287,7 +1339,7 @@ pub(crate) fn holders_from(
     let rtt: HashMap<_, f64> = targets
         .samples
         .iter()
-        .map(|&(node_id, rtt_ms, _)| (node_id, rtt_ms))
+        .map(|&(node_id, rtt_ms, _, _)| (node_id, rtt_ms))
         .collect();
     let rtt_of = |rank: usize, candidate: &NodeCandidate| {
         rtt.get(&candidate.node_id)
@@ -1306,7 +1358,8 @@ pub(crate) fn holders_from(
         .next_up();
     let mut holders: Vec<Holder> = Vec::with_capacity(targets.candidates.len());
     for (rank, candidate) in targets.candidates.iter().enumerate() {
-        if holders.iter().any(|h| h.provider == candidate.eth_address) {
+        if candidate.operator.is_zero() || holders.iter().any(|h| h.provider == candidate.operator)
+        {
             continue;
         }
         let coverage = targets.coverage_by_node.get(&candidate.node_id).cloned();
@@ -1317,12 +1370,12 @@ pub(crate) fn holders_from(
                 rtt_of(rank, candidate).max(served_floor)
             };
         holders.push(Holder {
-            provider: candidate.eth_address,
+            provider: candidate.operator,
             discovered_holder: targets.pinned || coverage.is_some(),
             coverage,
             rank: rtt_ms,
         });
-        nodes.insert(candidate.eth_address, candidate.clone());
+        nodes.insert(candidate.operator, candidate.clone());
     }
     holders
 }

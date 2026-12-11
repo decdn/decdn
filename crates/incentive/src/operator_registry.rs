@@ -60,9 +60,6 @@ mod sol_types {
             /// registered and its deposit covers this epoch's burn.
             function isActive(address operator) external view returns (bool);
 
-            /// `nodeId`-keyed convenience over `isActive`.
-            function isActiveNode(bytes32 nodeId) external view returns (bool);
-
             /// The operator holds a registered node. Origins register with no
             /// deposit, so this says nothing about participation.
             function isRegistered(address operator) external view returns (bool);
@@ -125,15 +122,10 @@ mod sol_types {
             // -----------------------------------------------------------------
 
             /// Operator → `(nodeId, isActive)`. `nodeId` is `bytes32(0)` if
-            /// the operator has no binding.
+            /// the operator claims none.
             function nodeIdOf(address operator) external view returns (bytes32 nodeId, bool active);
 
-            /// Raw `nodeId → operator` binding. `address(0)` when the nodeId
-            /// is unbound. Read by `decdn node rotate-key` to pre-check the
-            /// `NodeIdAlreadyBound` revert before spending gas.
-            function nodeIdToAddress(bytes32 nodeId) external view returns (address);
-
-            /// Raw `operator → nodeId` binding. It ignores `active`, so a
+            /// Raw `operator → nodeId` claim. It ignores `active`, so a
             /// bound-but-deregistered operator still maps to its `nodeId`.
             function addressToNodeId(address operator) external view returns (bytes32);
 
@@ -165,11 +157,6 @@ mod sol_types {
 
             /// Fixed ceiling (bytes) on the packed `multiaddrs` field.
             function maxMultiaddrSize() external pure returns (uint256);
-
-            /// Per-nodeId registration nonce. Feeds the ed25519
-            /// ownership-proof digest (ADR 019 § Step 2.3). `0` for a
-            /// never-registered nodeId.
-            function registrationNonce(bytes32 nodeId) external view returns (uint64);
 
             /// Governance-canonical operator-terms hash new registrants must
             /// accept (ADR 019 § Terms Acceptance).
@@ -205,23 +192,22 @@ mod sol_types {
             // Node registry writes (ADR 019 § Step 2.3)
             // -----------------------------------------------------------------
 
-            /// Bind `nodeId` ↔ `msg.sender` and register the node. Needs no
+            /// Claim `nodeId` for `msg.sender` and register the node. Needs no
             /// deposit; a deposit that covers one epoch also joins.
             function registerNode(
                 bytes32 nodeId,
                 bytes multiaddrs,
                 string regionHint,
-                bytes32 termsHash,
-                bytes ed25519Signature
+                bytes32 termsHash
             ) external;
 
             /// Leave the registry. Ends the run; the deposit stays
             /// withdrawable.
             function deregisterNode() external;
 
-            /// Rebind the caller's operator address to `nodeId` (iroh
+            /// Claim `nodeId` for the caller's operator address (iroh
             /// node-key rotation, `decdn node rotate-key --key iroh`).
-            function bindNodeId(bytes32 nodeId, bytes ed25519Signature) external;
+            function bindNodeId(bytes32 nodeId) external;
 
             /// Move the caller's registration, node id, deposit and declaration
             /// to `newAddress` (`decdn node rotate-key --key eth`).
@@ -245,8 +231,7 @@ mod sol_types {
                 bytes32 indexed nodeId,
                 address indexed ethAddress,
                 bytes multiaddrs,
-                string regionHint,
-                uint64 registrationNonce
+                string regionHint
             );
             event NodeDeregistered(bytes32 indexed nodeId);
 

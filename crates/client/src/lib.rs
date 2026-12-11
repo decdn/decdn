@@ -117,7 +117,10 @@
 //!
 //! - **One candidate per provider.** Each [`StreamCandidate`] pays one
 //!   `(signer, provider)` lane. Two candidates for one provider sign competing
-//!   vouchers on the same lane.
+//!   vouchers on the same lane. A provider is the address a node's
+//!   `operator_sig` recovers to ([`OpenedStream::operator`]), so a lane is
+//!   bound only after its node has answered, and a stream is adopted only on
+//!   the lane of the operator that signed it.
 //! - **Always set a rate ceiling.** A [`RateCeiling`] with no first quote and
 //!   a `max_rate_per_mb` of `0` takes the first stream's quote as its ceiling,
 //!   whatever rate the node signs there.
@@ -236,7 +239,7 @@ pub mod pacer;
 mod path_rtt;
 pub mod payer_window;
 /// Persisted per-peer knowledge base: registry-fed identity plus interaction-fed
-/// latency and price, keyed by iroh [`iroh::PublicKey`], one JSON file per peer.
+/// latency and price, keyed by operator address, one JSON file per operator.
 #[doc(hidden)]
 pub mod peer_store;
 // Docs live in `pool_route.rs` as `//!`, for the same reason as `sink` below.
@@ -314,7 +317,7 @@ pub use downloader::{DownloadTarget, Downloader};
 pub use driver::PoolExhausted;
 pub use fault::PoolOpenRefused;
 pub use ledger::{Cumulative, PoolLedger};
-pub use opened::{OpenedStream, UnverifiedAnswer, discovery_open};
+pub use opened::{OpenedStream, OperatorMismatch, UnverifiedAnswer, discovery_open};
 pub use rate_ceiling::RateCeiling;
 pub use recovery::RecoveryGate;
 pub use sink::{BlobCache, NoCache, SinkFuture};
@@ -1105,10 +1108,9 @@ pub struct UpstreamRefused {
 #[derive(Clone)]
 enum Kind {
     /// Open-stage refusal: the upstream signed a [`StreamResponse`] with
-    /// `body.ok == false`, already verified against `expected_signer` by
-    /// [`verify_response`] before the value is built, so `error` is derived
-    /// *from* the response's trailing [`StreamResponseExt`] and `response`
-    /// always recovers to `expected_signer`.
+    /// `body.ok == false`, already verified by [`verify_response`] before the
+    /// value is built, so `error` is derived *from* the response's trailing
+    /// [`StreamResponseExt`] and `response` recovers to the lane's provider.
     Open {
         error: StreamError,
         // Boxed (issue #1481 review): `StreamError::VoucherRejected` grew an
@@ -1265,10 +1267,9 @@ impl UpstreamRefused {
     /// The upstream's own signed [`StreamResponse`], present iff the refusal
     /// arrived at the **open stage**. `None` for a mid-stream frame.
     ///
-    /// An attributable record, not loose diagnostics — already verified against
-    /// `expected_signer` by `verify_response` before this value is built, so a
-    /// present value always recovers to `expected_signer`: the operator address
-    /// the caller bound this pull to, which the registry binds to `nodeId`.
+    /// An attributable record, not loose diagnostics: `verify_response`
+    /// recovers its signer before this value is built, so a present value
+    /// recovers to the operator address the pull's lane pays.
     ///
     /// What it gives the caller is a non-repudiable statement of why the pull
     /// was declined, signed by the operator and usable verbatim, with no
@@ -1599,8 +1600,8 @@ impl PullDeadlines {
 /// Fetch `hash` from `target` over `cdn/client/v1` into memory, paying as bytes
 /// arrive and verifying each bao chunk group as it lands.
 ///
-/// `expected_signer` is the delivering node's Ethereum address, used to verify
-/// the response `operator_sig`. `byte_offset` resumes a partial fetch. Use
+/// The lane pays `ctx.provider`, which must be the address the node's
+/// `operator_sig` recovers to. `byte_offset` resumes a partial fetch. Use
 /// [`stream_fetch_tracked`] instead if you need to persist the voucher watermark
 /// the lane reached (#852); this convenience wrapper discards it.
 ///
@@ -1613,8 +1614,8 @@ impl PullDeadlines {
 ///
 /// # Errors
 ///
-/// Fails on connect/transport errors, an invalid response, a
-/// `operator_sig` that does not recover to `expected_signer`, a mismatched echoed
+/// Fails on connect/transport errors, an invalid response, an
+/// `operator_sig` that does not recover to `ctx.provider`, a mismatched echoed
 /// field, a mid-stream `VoucherRejected`, a hash mismatch, or a timeout.
 #[cfg(any(test, feature = "test-util"))]
 #[allow(clippy::too_many_arguments)]
@@ -1623,7 +1624,6 @@ pub async fn stream_fetch(
     target: EndpointAddr,
     ctx: &PoolContext,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     byte_offset: u64,
     timestamp_us: u64,
@@ -1634,7 +1634,6 @@ pub async fn stream_fetch(
         target,
         ctx,
         stream_domain,
-        expected_signer,
         hash,
         // `stream_fetch` models a node-to-node pull; a suite that routes on a
         // namespace calls `stream_fetch_tracked` directly.
@@ -1673,7 +1672,6 @@ pub async fn stream_fetch_on(
     warm: &WarmConnection,
     ctx: &PoolContext,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     byte_offset: u64,
     timestamp_us: u64,
@@ -1685,7 +1683,6 @@ pub async fn stream_fetch_on(
         ctx,
         ledger,
         stream_domain,
-        expected_signer,
         hash,
         // Models a node-to-node pull, matching `stream_fetch`.
         decdn_protocol::client::NO_NAMESPACE,
@@ -1719,7 +1716,6 @@ pub async fn stream_fetch_tracked(
     target: EndpointAddr,
     ctx: &PoolContext,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -1734,7 +1730,6 @@ pub async fn stream_fetch_tracked(
         target,
         ctx,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset,
@@ -1778,7 +1773,6 @@ pub async fn stream_fetch_tracked_with_progress(
     target: EndpointAddr,
     ctx: &PoolContext,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -1800,7 +1794,6 @@ pub async fn stream_fetch_tracked_with_progress(
             target,
             ctx,
             stream_domain,
-            expected_signer,
             hash,
             namespace_id,
             byte_offset,
@@ -1876,7 +1869,6 @@ pub async fn stream_fetch_shared(
     ctx: &PoolContext,
     ledger: &Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     byte_offset: u64,
     timestamp_us: u64,
@@ -1891,7 +1883,6 @@ pub async fn stream_fetch_shared(
             target,
             ctx,
             stream_domain,
-            expected_signer,
             hash,
             // Shared-lane pulls model the daemon as buyer on a node-to-node
             // fill; the requester already discovered the holder, so no namespace.
@@ -2096,7 +2087,6 @@ async fn fetch_inner(
     target: EndpointAddr,
     ctx: &PoolContext,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -2114,7 +2104,6 @@ async fn fetch_inner(
             ctx,
             Arc::clone(ledger),
             stream_domain,
-            expected_signer,
             hash,
             namespace_id,
             byte_offset,
@@ -2181,7 +2170,6 @@ async fn fetch_in_memory_once(
     ctx: &PoolContext,
     ledger: Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -2197,7 +2185,6 @@ async fn fetch_in_memory_once(
         ctx,
         ledger,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset,
@@ -2253,7 +2240,6 @@ async fn fetch_in_memory_once_on(
     ctx: &PoolContext,
     ledger: Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -2269,7 +2255,6 @@ async fn fetch_in_memory_once_on(
         ctx,
         ledger,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset,
@@ -3138,7 +3123,6 @@ pub(crate) async fn open_dialled_pull(
     ctx: &PoolContext,
     ledger: Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -3155,7 +3139,6 @@ pub(crate) async fn open_dialled_pull(
         ctx,
         ledger,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset,
@@ -3179,7 +3162,6 @@ pub async fn open_progressive_pull(
     ctx: &PoolContext,
     ledger: Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -3195,7 +3177,6 @@ pub async fn open_progressive_pull(
         ctx,
         ledger,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset,
@@ -3241,7 +3222,6 @@ pub(crate) async fn open_progressive_pull_on(
     ctx: &PoolContext,
     ledger: Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -3258,7 +3238,6 @@ pub(crate) async fn open_progressive_pull_on(
         ctx,
         ledger,
         stream_domain,
-        expected_signer,
         hash,
         namespace_id,
         byte_offset,
@@ -3289,7 +3268,6 @@ async fn open_progressive_pull_impl(
     ctx: &PoolContext,
     ledger: Arc<PoolLedger>,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     namespace_id: [u8; 32],
     byte_offset: u64,
@@ -3308,7 +3286,6 @@ async fn open_progressive_pull_impl(
         let args = opened::OpenArgs {
             ctx,
             stream_domain,
-            expected_signer,
             hash,
             // Node-to-node pull. `NO_NAMESPACE` (0) for a DHT-discovered *holder* — it
             // already holds the bytes, so the downstream node needs no namespace (ADR
@@ -4556,19 +4533,18 @@ fn voucher_rejection(
 /// Validate + verify a `StreamResponse` on receive (ADR 005).
 /// `hash` and `timestamp_us` are the request's, which the signed body echoes;
 /// `byte_offset` and `byte_len` are its span, which the coverage must agree
-/// with. Returns the proven blob size of a served response, `None` for a
-/// refusal.
-#[allow(clippy::too_many_arguments)]
+/// with. Returns the proven blob size of a served response (`None` for a
+/// refusal) and the operator address its `operator_sig` recovers to: the
+/// address a lane on this node pays (ADR 005 § Signer binding).
 fn verify_response(
     resp: &StreamResponse,
     ext: &StreamResponseExt,
     stream_domain: &Eip712Domain,
-    expected_signer: Address,
     hash: [u8; 32],
     timestamp_us: u64,
     byte_offset: u64,
     byte_len: u64,
-) -> anyhow::Result<Option<ProvenSize>> {
+) -> anyhow::Result<(Option<ProvenSize>, Address)> {
     // Rate upper bound + operator_sig length checks on the frozen base...
     resp.validate()
         .map_err(|e| anyhow::anyhow!("invalid stream response: {e}"))?;
@@ -4583,11 +4559,12 @@ fn verify_response(
     if resp.body.timestamp_us != timestamp_us {
         anyhow::bail!("response timestamp_us not echoed");
     }
-    // operator_sig must recover to the delivering node's Ethereum address.
+    // The operator is whoever signed the answer on this authenticated
+    // connection.
     let sig = Signature::try_from(resp.operator_sig.as_slice())
         .map_err(|e| anyhow::anyhow!("operator_sig parse: {e}"))?;
-    StreamSigData::from_response_body(&resp.body)
-        .verify_signer(&sig, expected_signer, stream_domain)
+    let operator = StreamSigData::from_response_body(&resp.body)
+        .recover_signer(&sig, stream_domain)
         .map_err(|e| anyhow::anyhow!("operator_sig verification failed: {e}"))?;
     // A served response states its size only in its proof (ADR 005 § Bounded
     // byte ranges), and `validate` above ties a served outcome to `ok`.
@@ -4619,7 +4596,7 @@ fn verify_response(
             resp.body.ok
         );
     }
-    Ok(proven)
+    Ok((proven, operator))
 }
 
 async fn write_message(send: &mut SendStream, msg: &ClientMessage) -> anyhow::Result<()> {

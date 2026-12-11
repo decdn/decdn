@@ -289,13 +289,11 @@ impl Default for ProxyWarmingParams {
 }
 
 /// One node every fetch of a pull is pinned to, instead of discovering the
-/// holders.
+/// holders. Its lane pays the operator its answer recovers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinnedNode {
     /// The node's iroh id.
     pub node_id: PublicKey,
-    /// The node operator's on-chain provider address, which its lane pays.
-    pub provider: Address,
     /// A direct address to dial the node at, beside its discovery records.
     pub addr: Option<SocketAddr>,
 }

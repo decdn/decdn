@@ -1,58 +1,16 @@
-//! Off-chain construction of the `OperatorRegistry.registerNode` signing inputs
+//! Off-chain encoding of the `OperatorRegistry.registerNode` `multiaddrs` field
 //! (ADR 019 § Step 2.3).
 //!
-//! The Ethereum key authenticates registration as the transaction sender, so
-//! it signs nothing else. Two byte-exact encodings the on-chain `OperatorRegistry`
-//! depends on:
-//!
-//! - [`ownership_message_digest`] reproduces
-//!   `OperatorRegistry._verifyEd25519OwnershipSignature`'s message hash
-//!   `keccak256(abi.encodePacked(NODE_ID_OWNERSHIP_TAG, address(this), nodeId,
-//!   msg.sender, block.chainid, registrationNonce))`.
-//!   The operator signs this 32-byte digest with the iroh node key; the
-//!   contract's `Ed25519Verifier` treats the digest as the ed25519 message.
-//!   A drift here makes `registerNode` revert `InvalidEd25519Signature`.
-//! - [`pack_multiaddrs`] builds the on-chain `multiaddrs` `bytes` field:
-//!   a sequence of `(uint16 length, bytes data)` entries (ADR 019 §
-//!   Multiaddr encoding). The length prefix is big-endian, matching the
-//!   `uint16` reading of the ADR. Nodes learn addresses via `cdn/dht/v1`
-//!   discovery (ADR 022) rather than from this field, so the ADR — not a consumer —
-//!   is the authority for the format. [`unpack_multiaddrs`] is its inverse,
-//!   read back only by `decdn node rotate-key --key eth` when it re-registers
-//!   an operator's existing addresses from a new Ethereum address.
-
-use alloy::primitives::{Address, B256, U256, keccak256};
-
-/// The string whose keccak256 is `OperatorRegistry.NODE_ID_OWNERSHIP_TAG`.
-pub const NODE_ID_OWNERSHIP_TAG_PREIMAGE: &str = "decdn.OperatorRegistry.nodeIdOwnership";
-
-/// On-chain ownership-proof digest signed by the iroh node key for
-/// `registerNode`, `bindNodeId` and `reclaimNodeId` (ADR 003 § Signed
-/// message).
-///
-/// Byte-matches `OperatorRegistry._verifyEd25519OwnershipSignature`:
-/// `keccak256(abi.encodePacked(tag, registry, nodeId, operator, chainId,
-/// nonce))` over the 144-byte preimage `tag(32) ‖ registry(20) ‖ nodeId(32)
-/// ‖ operator(20) ‖ chainId(uint256, 32B BE) ‖ nonce(uint64, 8B BE)`.
-/// `registry` is the `OperatorRegistry` address and `nonce` is
-/// `registrationNonce[nodeId]` read from it (0 for a never-used nodeId).
-#[must_use]
-pub fn ownership_message_digest(
-    registry: Address,
-    node_id: B256,
-    operator: Address,
-    chain_id: u64,
-    registration_nonce: u64,
-) -> B256 {
-    let mut preimage = Vec::with_capacity(144);
-    preimage.extend_from_slice(keccak256(NODE_ID_OWNERSHIP_TAG_PREIMAGE).as_slice()); // bytes32 → 32
-    preimage.extend_from_slice(registry.as_slice()); // address → 20
-    preimage.extend_from_slice(node_id.as_slice()); // bytes32 → 32
-    preimage.extend_from_slice(operator.as_slice()); // address → 20
-    preimage.extend_from_slice(&U256::from(chain_id).to_be_bytes::<32>()); // uint256 → 32 BE
-    preimage.extend_from_slice(&registration_nonce.to_be_bytes()); // uint64 → 8 BE
-    keccak256(preimage)
-}
+//! The Ethereum key authenticates registration as the transaction sender, and
+//! the node id is that sender's claim, so registration signs nothing.
+//! [`pack_multiaddrs`] builds the on-chain `multiaddrs` `bytes` field: a
+//! sequence of `(uint16 length, bytes data)` entries (ADR 019 § Multiaddr
+//! encoding). The length prefix is big-endian, matching the `uint16` reading of
+//! the ADR. Nodes learn addresses via `cdn/dht/v1` discovery (ADR 022) rather
+//! than from this field, so the ADR — not a consumer — is the authority for the
+//! format. [`unpack_multiaddrs`] is its inverse, read back only by `decdn node
+//! rotate-key --key eth` when it re-registers an operator's existing addresses
+//! from a new Ethereum address.
 
 /// Pack QUIC multiaddr strings into the on-chain `multiaddrs` `bytes` field:
 /// a sequence of `(uint16 length, bytes data)` entries with big-endian length

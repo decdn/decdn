@@ -21,7 +21,6 @@ import { OriginAssignment } from "../src/OriginAssignment.sol";
 import { ManualVettingPolicy } from "../src/ManualVettingPolicy.sol";
 import { GovernedAccessControl } from "../src/GovernedAccessControl.sol";
 import { IVettingPolicy } from "../src/interfaces/IVettingPolicy.sol";
-import { IEd25519Verifier } from "../src/interfaces/IEd25519Verifier.sol";
 import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistryOwnership.sol";
 
 /// @title BaseProtocolDeploy
@@ -125,7 +124,6 @@ abstract contract BaseProtocolDeploy is Script {
     struct DeployConfig {
         // External dependencies
         IERC20 usdc;
-        IEd25519Verifier ed25519Verifier;
         // Roles + recipients.
         address deployer;
         address emergencyMultisig;
@@ -321,13 +319,12 @@ abstract contract BaseProtocolDeploy is Script {
         d.timelock = timelock;
 
         // Fail-fast on the fields whose absence either reverts a
-        // constructor with an opaque error (`usdc`, `ed25519Verifier`,
-        // `initialTokenHolder`) or silently mis-wires a role grant downstream
-        // (`emergencyMultisig`: OriginAssignment would grant EMERGENCY_ROLE
+        // constructor with an opaque error (`usdc`, `initialTokenHolder`) or
+        // silently mis-wires a role grant downstream (`emergencyMultisig`:
+        // OriginAssignment would grant EMERGENCY_ROLE
         // to `address(0)`; `foundation`: every foundation-gated call would be
         // unreachable).
         if (address(cfg.usdc) == address(0)) revert ZeroAddress("usdc");
-        if (address(cfg.ed25519Verifier) == address(0)) revert ZeroAddress("ed25519Verifier");
         if (cfg.deployer == address(0)) revert ZeroAddress("deployer");
         if (cfg.emergencyMultisig == address(0)) revert ZeroAddress("emergencyMultisig");
         if (cfg.foundation == address(0)) revert ZeroAddress("foundation");
@@ -365,11 +362,7 @@ abstract contract BaseProtocolDeploy is Script {
             : IERC20(address(new Token(cfg.initialTokenHolder)));
 
         d.operatorRegistry = new OperatorRegistry({
-            token_: d.token,
-            ed25519Verifier_: cfg.ed25519Verifier,
-            admin: cfg.deployer,
-            k_: cfg.launchK,
-            currentTermsHash_: cfg.currentTermsHash
+            token_: d.token, admin: cfg.deployer, k_: cfg.launchK, currentTermsHash_: cfg.currentTermsHash
         });
         if (cfg.betaToken) BetaToken(address(d.token)).setRegistry(address(d.operatorRegistry));
 

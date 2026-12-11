@@ -105,8 +105,18 @@ pub(crate) struct FakeNode {
 
 impl FakeNode {
     /// Spawn a node that answers every open with `answer`, signing under
-    /// `domain`.
+    /// `domain` with an operator key of its own.
     pub(crate) async fn spawn(answer: Answer, domain: Eip712Domain) -> anyhow::Result<Self> {
+        Self::spawn_as(answer, domain, PrivateKeySigner::random()).await
+    }
+
+    /// Spawn a node as [`Self::spawn`], signing its answers with `operator`:
+    /// several nodes of one operator share the key.
+    pub(crate) async fn spawn_as(
+        answer: Answer,
+        domain: Eip712Domain,
+        operator: PrivateKeySigner,
+    ) -> anyhow::Result<Self> {
         let endpoint = Endpoint::builder(presets::Minimal)
             .alpns(vec![ALPN_CLIENT.to_vec()])
             .relay_mode(RelayMode::Disabled)
@@ -122,7 +132,6 @@ impl FakeNode {
             .find(std::net::SocketAddr::is_ipv4)
             .ok_or_else(|| anyhow::anyhow!("an IPv4 bound socket"))?;
         let addr = EndpointAddr::new(endpoint.id()).with_ip_addr(socket);
-        let operator = PrivateKeySigner::random();
         let seen = Arc::new(Seen::default());
         let task = AbortOnDropHandle::new(tokio::spawn(serve(
             endpoint.clone(),
@@ -140,8 +149,8 @@ impl FakeNode {
         })
     }
 
-    /// The node as a discovery candidate: its id, its operator address, and
-    /// its loopback socket as a registry dial address.
+    /// The node as a registry row lists it: its id and its loopback socket as
+    /// a registry dial address, with no operator until its answer names one.
     pub(crate) fn candidate(&self) -> anyhow::Result<NodeCandidate> {
         let socket = self
             .addr
@@ -155,7 +164,7 @@ impl FakeNode {
         )])?;
         Ok(NodeCandidate {
             node_id: self.endpoint.id(),
-            eth_address: self.operator.address(),
+            operator: Address::ZERO,
             region_hint: None,
             multiaddrs: Bytes::from(packed),
         })

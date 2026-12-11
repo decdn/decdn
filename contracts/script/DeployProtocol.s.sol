@@ -5,7 +5,6 @@ import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 import { BaseProtocolDeploy } from "./BaseProtocolDeploy.s.sol";
 import { IMessageTransmitterV2 } from "../src/interfaces/ICctpV2.sol";
-import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 
 /// @title DeployProtocol — production v3 contract surface deployer (issue #694)
 /// @notice Single `forge script` entry point that deploys every production
@@ -20,16 +19,6 @@ import { Ed25519Verifier } from "../src/Ed25519Verifier.sol";
 /// @dev    This is the governance-chain deploy. Each payment chain deploys its
 ///         `PaymentPool` with `DeployPaymentPool.s.sol`, pointed at the
 ///         `CctpSweepReceiver` this script deploys.
-///
-/// @dev    The production `Ed25519Verifier` (issue #669) is deployed in-script
-///         as the first broadcast step — no operator-supplied address. It wraps
-///         the audited Smoo.th Crypto Lib EIP-6565 verifier (vendored under
-///         `lib/crypto-lib`); forge deploys + links the `SCL_EIP6565` library
-///         automatically as part of the broadcast. If a native ed25519
-///         precompile ever lands on Arbitrum (RIP-6565), swap the concrete
-///         implementation here — a one-line code change gated by an ADR, per
-///         the `IEd25519Verifier` swap-out note — rather than re-introducing a
-///         deploy-time address knob.
 ///
 ///         Required env vars:
 ///           - `USDC_ADDRESS`              — governance-chain USDC (e.g. Ethereum
@@ -123,12 +112,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         _assertManifestWritable();
 
         vm.startBroadcast(cfg.deployer);
-        // Deploy the production verifier first, inside the broadcast, so it
-        // persists on-chain and forge links its `SCL_EIP6565` library. The base
-        // pipeline then consumes it like any other dependency (test harnesses
-        // inject a mock by populating `cfg.ed25519Verifier` and calling
-        // `_runFullDeploy` directly, bypassing this path).
-        cfg.ed25519Verifier = new Ed25519Verifier();
         d = _runFullDeploy(cfg);
         vm.stopBroadcast();
 
@@ -139,10 +122,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         cfg.usdc = IERC20(vm.envAddress("USDC_ADDRESS"));
         cfg.cctpMessageTransmitter = IMessageTransmitterV2(vm.envAddress("CCTP_MESSAGE_TRANSMITTER"));
         cfg.cctpTokenMessenger = vm.envAddress("CCTP_TOKEN_MESSENGER");
-        // `cfg.ed25519Verifier` is intentionally left zero here: `run()` deploys
-        // the production verifier inside the broadcast and populates it before
-        // `_runFullDeploy`. `_deployTargets`' zero-address guard still protects
-        // any caller that forgets to set it.
         cfg.emergencyMultisig = vm.envAddress("EMERGENCY_MULTISIG");
         cfg.foundation = vm.envAddress("FOUNDATION");
         cfg.initialTokenHolder = vm.envAddress("INITIAL_TOKEN_HOLDER");
@@ -211,7 +190,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         vm.serializeAddress(contracts, "CctpSweepReceiver", address(d.sweepReceiver));
         vm.serializeAddress(contracts, "ContentBlacklist", address(d.blacklist));
         vm.serializeAddress(contracts, "DecdnGovernor", address(d.governor));
-        vm.serializeAddress(contracts, "Ed25519Verifier", address(cfg.ed25519Verifier));
         vm.serializeAddress(contracts, "FeeRouter", address(d.router));
         vm.serializeAddress(contracts, "OperatorRegistry", address(d.operatorRegistry));
         vm.serializeAddress(contracts, "PublisherRegistry", address(d.registry));
@@ -220,8 +198,6 @@ contract DeployProtocol is BaseProtocolDeploy {
         vm.serializeAddress(contracts, "TimelockController", address(d.timelock));
         string memory contractsJson = vm.serializeAddress(contracts, "Token", address(d.token));
 
-        // The Ed25519Verifier is under `contracts` (this script deploys it —
-        // issue #669), not here.
         string memory deps = "externalDeps";
         vm.serializeAddress(deps, "feeRecipient", d.router.feeRecipient());
         // `address(0)` on a direct-to-Timelock deploy; otherwise the ADR 009

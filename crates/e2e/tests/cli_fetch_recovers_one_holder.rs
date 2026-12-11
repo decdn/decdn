@@ -353,8 +353,6 @@ fn fetch_argv(
         node.node_id().to_string(),
         "--addr".into(),
         format!("127.0.0.1:{}", node.bind_port()),
-        "--provider-address".into(),
-        format!("{}", node.operator_addr()),
         "--governance-rpc-url".into(),
         chain.rpc_url(),
         "--governance-chain-id".into(),
