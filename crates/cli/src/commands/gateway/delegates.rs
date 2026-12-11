@@ -10,16 +10,22 @@
 //! capabilities in the order they were registered ([`Delegates::paying`]):
 //! for a request of a namespace, the capabilities scoped to that namespace
 //! first, then the unscoped ones; for any other request, the unscoped ones
-//! alone. The gateway decides which namespace a request is of. It skips one a funding stop retired
-//! ([`Delegates::retire`]) and one inside the expiry margin nodes apply.
+//! alone. The gateway decides which namespace a request is of. It holds a
+//! capability until the capability cannot pay ([`Delegates::retire`]) or
+//! enters the expiry margin nodes apply ([`Delegates::prune`]).
+//!
+//! Every lookup is by index: a key's capability from a pool, the earliest
+//! capability that pays for a namespace, and the next capability to expire.
+//! No request walks the capabilities; only the listings do.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use alloy::primitives::Address;
 use alloy::signers::local::PrivateKeySigner;
 use decdn_common::config::inside_capability_expiry_margin;
-use decdn_incentive::{CapabilityGrant, Deployment, PoolId};
+use decdn_incentive::{CapabilityGrant, Deployment};
 
 use super::super::fetch::Credential;
 use super::worker::DelegateKey;
@@ -67,29 +73,38 @@ pub(super) struct Capability {
     pub(super) pool: String,
     /// The delegate key, EIP-55 hex.
     pub(super) signer: String,
-    /// Whether a pull stopped for funding on it.
+    /// `false`: the gateway holds no capability that cannot pay.
     pub(super) spent: bool,
 }
 
 /// A capability registered to a held key.
 struct Registered {
+    /// The key it is registered to.
+    signer: Arc<PrivateKeySigner>,
     grant: CapabilityGrant,
     /// The configured `PaymentPool` contract the capability's pool lives in:
     /// every pull it pays for pays through it.
     pool: Deployment,
     /// The namespaces it pays for, or `None` for any request.
     namespaces: Option<Vec<u64>>,
-    /// Its place in registration order.
-    order: u64,
-    /// Whether a pull stopped for funding on it.
-    spent: bool,
+    /// When the chain was last read for whether it can pay.
+    checked: Option<Instant>,
 }
 
-/// A key a capability claimed, with every capability registered to it.
-struct Delegate {
-    signer: Arc<PrivateKeySigner>,
-    /// At most one per pool.
-    capabilities: Vec<Registered>,
+impl Registered {
+    /// The contract, the pool on it, and the key.
+    const fn key(&self) -> DelegateKey {
+        (self.pool, self.grant.pool_id, self.grant.signer)
+    }
+
+    /// What a request selects this capability by: each namespace it is
+    /// scoped to, or `None` for one that pays for any request.
+    fn scopes(&self) -> Vec<Option<u64>> {
+        match &self.namespaces {
+            None => vec![None],
+            Some(namespaces) => namespaces.iter().copied().map(Some).collect(),
+        }
+    }
 }
 
 /// The delegate keys a gateway holds.
@@ -97,8 +112,17 @@ struct Delegate {
 pub(super) struct Delegates {
     /// The one key no capability claims yet.
     pending: Option<Arc<PrivateKeySigner>>,
-    /// The keys capabilities claimed, by address.
-    held: HashMap<Address, Delegate>,
+    /// Every capability, by its place in registration order.
+    capabilities: BTreeMap<u64, Registered>,
+    /// The keys capabilities claimed, each with how many it holds.
+    held: HashMap<Address, (Arc<PrivateKeySigner>, usize)>,
+    /// A key's capability from a pool: at most one.
+    by_pool: HashMap<DelegateKey, u64>,
+    /// The capabilities that pay for a namespace, and under `None` for any
+    /// request, in registration order.
+    by_scope: HashMap<Option<u64>, BTreeSet<u64>>,
+    /// Every capability by expiry.
+    by_expiry: BTreeSet<(u64, u64)>,
     /// The order the next registration takes.
     next: u64,
 }
@@ -132,24 +156,14 @@ impl Delegates {
             return Err(Refusal::UnknownKey);
         }
         if !contracts.is_empty()
-            && contracts
-                .iter()
-                .all(|&pool| self.holds(grant.signer, pool, grant.pool_id))
+            && contracts.iter().all(|&pool| {
+                self.by_pool
+                    .contains_key(&(pool, grant.pool_id, grant.signer))
+            })
         {
             return Err(Refusal::PoolTaken);
         }
         Ok(())
-    }
-
-    /// Whether `signer` holds a capability from pool `pool_id` on contract
-    /// `pool`.
-    fn holds(&self, signer: Address, pool: Deployment, pool_id: PoolId) -> bool {
-        self.held.get(&signer).is_some_and(|delegate| {
-            delegate
-                .capabilities
-                .iter()
-                .any(|r| r.pool == pool && r.grant.pool_id == pool_id)
-        })
     }
 
     /// Register `grant`, whose pool is on contract `pool`, to its key, scoped
@@ -168,100 +182,131 @@ impl Delegates {
         namespaces: Option<Vec<u64>>,
     ) -> Result<(), Refusal> {
         self.admits(&grant, &[pool])?;
+        let address = grant.signer;
+        let signer = if let Some((signer, count)) = self.held.get_mut(&address) {
+            *count = count.saturating_add(1);
+            Arc::clone(signer)
+        } else {
+            let signer = self.pending.take().ok_or(Refusal::UnknownKey)?;
+            self.held.insert(address, (Arc::clone(&signer), 1));
+            signer
+        };
+        let order = self.next;
+        self.next = self.next.saturating_add(1);
         let registered = Registered {
+            signer,
             grant,
             pool,
             namespaces,
-            order: self.next,
-            spent: false,
+            checked: None,
         };
-        self.next = self.next.saturating_add(1);
-        let signer = registered.grant.signer;
-        if let Some(delegate) = self.held.get_mut(&signer) {
-            delegate.capabilities.push(registered);
-            return Ok(());
+        self.by_pool.insert(registered.key(), order);
+        self.by_expiry.insert((registered.grant.expiry, order));
+        for scope in registered.scopes() {
+            self.by_scope.entry(scope).or_default().insert(order);
         }
-        let key = self.pending.take().ok_or(Refusal::UnknownKey)?;
-        self.held.insert(
-            signer,
-            Delegate {
-                signer: key,
-                capabilities: vec![registered],
-            },
-        );
+        self.capabilities.insert(order, registered);
         Ok(())
     }
 
-    /// Drop every capability expired at `now`, and every held key left with
-    /// none.
-    pub(super) fn prune(&mut self, now: u64) {
-        self.held.retain(|_, d| {
-            d.capabilities.retain(|r| r.grant.expiry > now);
-            !d.capabilities.is_empty()
-        });
+    /// Drop the capability at `order` from every index, and its key when the
+    /// key holds no other.
+    fn remove(&mut self, order: u64) {
+        let Some(registered) = self.capabilities.remove(&order) else {
+            return;
+        };
+        let address = registered.grant.signer;
+        self.by_pool.remove(&registered.key());
+        self.by_expiry.remove(&(registered.grant.expiry, order));
+        for scope in registered.scopes() {
+            if let Some(orders) = self.by_scope.get_mut(&scope) {
+                orders.remove(&order);
+                if orders.is_empty() {
+                    self.by_scope.remove(&scope);
+                }
+            }
+        }
+        if let Some((_, count)) = self.held.get_mut(&address) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.held.remove(&address);
+            }
+        }
     }
 
-    /// The capability the next pull pays with at `now`, for a request the
-    /// pointer of `namespace` serves, or for any other request with `None`:
-    /// among those that no funding stop retired and that are outside
-    /// `margin_secs` of their expiry, the earliest registered scoped to
-    /// `namespace`, else the earliest registered unscoped one.
+    /// Drop every capability inside `margin_secs` of its expiry at `now`:
+    /// nodes stop accepting it there, so it pays no more.
+    pub(super) fn prune(&mut self, now: u64, margin_secs: u64) {
+        while let Some(&(expiry, order)) = self.by_expiry.first() {
+            if !inside_capability_expiry_margin(expiry, margin_secs, now) {
+                break;
+            }
+            self.remove(order);
+        }
+    }
+
+    /// The capability the next pull pays with, for a request the pointer of
+    /// `namespace` serves, or for any other request with `None`: the earliest
+    /// registered scoped to `namespace`, else the earliest registered
+    /// unscoped one. `skip` names the capabilities a request already tried.
     pub(super) fn paying(
         &self,
-        now: u64,
-        margin_secs: u64,
         namespace: Option<u64>,
+        skip: &[DelegateKey],
     ) -> Option<Credential> {
-        self.held
-            .values()
-            .flat_map(|d| d.capabilities.iter().map(move |r| (d, r)))
-            .filter(|(_, r)| {
-                !r.spent && !inside_capability_expiry_margin(r.grant.expiry, margin_secs, now)
-            })
-            .filter_map(|(d, r)| match &r.namespaces {
-                None => Some((1u8, d, r)),
-                Some(scope) => namespace
-                    .is_some_and(|ns| scope.contains(&ns))
-                    .then_some((0u8, d, r)),
-            })
-            .min_by_key(|(rank, _, r)| (*rank, r.order))
-            .map(|(_, d, r)| Credential {
-                signer: Arc::clone(&d.signer),
+        let scoped = namespace.and_then(|ns| self.by_scope.get(&Some(ns)));
+        scoped
+            .into_iter()
+            .chain(self.by_scope.get(&None))
+            .flatten()
+            .filter_map(|order| self.capabilities.get(order))
+            .find(|r| !skip.contains(&r.key()))
+            .map(|r| Credential {
+                signer: Arc::clone(&r.signer),
                 grant: r.grant.clone(),
                 pool: r.pool,
             })
     }
 
-    /// Retire the capability `signer` holds from pool `pool_id` on contract
-    /// `pool` after a funding stop. It stays listed, as spent, until it
-    /// expires.
-    pub(super) fn retire(&mut self, signer: Address, pool: Deployment, pool_id: PoolId) {
-        let registered = self.held.get_mut(&signer).and_then(|d| {
-            d.capabilities
-                .iter_mut()
-                .find(|r| r.pool == pool && r.grant.pool_id == pool_id)
-        });
-        if let Some(registered) = registered {
-            registered.spent = true;
+    /// Whether the capability `key` is due a chain check at `now`: it is
+    /// held, and its last check is at least `every` old. A `true` answer
+    /// stamps the check, so a run of failed pulls costs one read per
+    /// capability per `every`.
+    pub(super) fn check_due(&mut self, key: &DelegateKey, now: Instant, every: Duration) -> bool {
+        let registered = self
+            .by_pool
+            .get(key)
+            .and_then(|order| self.capabilities.get_mut(order));
+        let Some(registered) = registered else {
+            return false;
+        };
+        let due = registered
+            .checked
+            .is_none_or(|at| now.saturating_duration_since(at) >= every);
+        if due {
+            registered.checked = Some(now);
+        }
+        due
+    }
+
+    /// Drop the capability `key`: it cannot pay.
+    pub(super) fn retire(&mut self, key: &DelegateKey) {
+        if let Some(&order) = self.by_pool.get(key) {
+            self.remove(order);
         }
     }
 
     /// Every capability, in registration order.
     pub(super) fn list(&self) -> Vec<Capability> {
-        let mut all: Vec<_> = self
-            .held
+        self.capabilities
             .values()
-            .flat_map(|d| d.capabilities.iter())
-            .collect();
-        all.sort_by_key(|r| r.order);
-        all.into_iter()
             .map(|r| Capability {
                 cap: r.grant.spending_cap,
                 expiry: r.grant.expiry,
                 namespaces: r.namespaces.clone(),
                 pool: r.grant.pool_id.to_string(),
                 signer: r.grant.signer.to_string(),
-                spent: r.spent,
+                spent: false,
             })
             .collect()
     }
@@ -269,11 +314,7 @@ impl Delegates {
     /// The `(contract, pool, signer)` of every capability, whose lanes
     /// `/_status` reads.
     pub(super) fn lanes(&self) -> Vec<DelegateKey> {
-        self.held
-            .values()
-            .flat_map(|d| d.capabilities.iter())
-            .map(|r| (r.pool, r.grant.pool_id, r.grant.signer))
-            .collect()
+        self.by_pool.keys().copied().collect()
     }
 }
 

@@ -47,9 +47,12 @@
 //! ([`EXPIRY_MARGIN_SECS`]), is refused before the chain is read.
 //! `GET /_capability` lists the capabilities in the order they were
 //! registered, which is the order the gateway pays with them: a pull goes to
-//! the first one that no funding stop retired and that is outside the expiry
-//! margin, and one whose pull stops for funding before its first byte is
-//! retired and the next one takes the request. The gateway holds several at
+//! the first one, and when a pull fails before its first byte the gateway
+//! reads the chain for whether that capability can still pay. One that
+//! cannot (its pool is closing, closed or spent, its issuer is revoked, or
+//! its registration is spent or expired) is dropped and the next one takes
+//! the request. One inside the expiry margin is dropped too, so the list
+//! holds only capabilities that can pay. The gateway holds several at
 //! once, so an operator registers the next capability before the current one
 //! runs low. These routes take no credential: nothing they do spends money
 //! without a pool owner's signature, and an operator who wants
@@ -194,7 +197,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit, mpsc, oneshot};
 
 use decdn_cache::{CacheEngine, CacheMetrics, Flights};
 
-use super::capability_pool::{CapabilityPoolError, capability_pool, read_pool_signer};
+use super::capability_pool::{CapabilityPoolError, capability_pool, exhausted, read_pool_signer};
 use super::fetch::{
     BlobFetch, CacheStores, Credential, MALFORMED_MANIFEST, MAX_MANIFEST_BYTES, manifest_cap_mb,
     resolve_chain,
@@ -218,7 +221,7 @@ use pointer::{Pointers, SetError, SignedPointer, pointer_domain};
 use rewrite::Rewrite;
 use scope::{Scope, SignedScope, scope_domain};
 use site::{Route, Site, SiteDomain};
-use worker::{Bounds, FetchBackend, Job, PullWorker, Refused};
+use worker::{Bounds, DelegateKey, FetchBackend, Job, PullWorker, Refused};
 
 /// The capability expiry margin nodes apply at the default redeem interval
 /// (ADR 003 § Revocation): inside it a node accepts no voucher under the
@@ -246,6 +249,10 @@ const KNOWN_SIGNER_LOOKUPS_PER_MINUTE: u32 = 10;
 /// How long an owner lookup may take. The lookup runs under the pointer
 /// write lock, so a hung RPC would otherwise hold every pointer write.
 const OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The least time between two chain reads of whether one capability can pay
+/// ([`Gateway::exhausted`]).
+const CAPABILITY_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A gateway pull that makes no verified progress for this long gives up, so
 /// a stuck request does not hold its pull slot. It is the gateway's default
@@ -1515,14 +1522,14 @@ impl Gateway {
         ))
     }
 
-    /// The delegate keys, with every capability expired by now dropped. No
-    /// caller holds the lock across an await.
+    /// The delegate keys, with every capability inside the expiry margin by
+    /// now dropped. No caller holds the lock across an await.
     fn delegates(&self) -> std::sync::MutexGuard<'_, Delegates> {
         let mut delegates = self
             .delegates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        delegates.prune(now_secs());
+        delegates.prune(now_secs(), EXPIRY_MARGIN_SECS);
         delegates
     }
 
@@ -1636,9 +1643,8 @@ impl Gateway {
     /// with: 422 for a malformed signature, a scope the capability's key did
     /// not sign, or no
     /// matching pool; 502 when no pool matches and a read failed. The scope
-    /// is checked against each pool's domains before any chain read. Whether
-    /// the pool can pay shows only when a pull draws on it: a funding stop
-    /// retires the capability.
+    /// is checked against each pool's domains before any chain read. A pool
+    /// that cannot pay (closing, closed, or its deposit spent) matches none.
     async fn verify_owner(
         &self,
         grant: &CapabilityGrant,
@@ -1740,21 +1746,67 @@ impl Gateway {
 
     /// The capability the next pull pays with, for a request of `namespace`
     /// (as [`Self::paid`] selects it) or, with `None`, for any other
-    /// request: the first one the gateway holds that can pay
-    /// ([`Delegates::paying`]), or `None`.
-    fn paying(&self, namespace: Option<u64>) -> Option<Credential> {
-        self.delegates()
-            .paying(now_secs(), EXPIRY_MARGIN_SECS, namespace)
+    /// request: the first one the gateway holds that this request has not
+    /// `tried` ([`Delegates::paying`]), or `None`.
+    fn paying(&self, namespace: Option<u64>, tried: &[DelegateKey]) -> Option<Credential> {
+        self.delegates().paying(namespace, tried)
     }
 
-    /// Retire the capability `credential` pays with after a funding stop. It
-    /// stays listed, as spent, until it expires.
-    fn mark_spent(&self, credential: &Credential) {
-        self.delegates().retire(
-            credential.signer.address(),
-            credential.pool,
-            credential.grant.pool_id,
-        );
+    /// Whether the next capability takes over a pull that failed on
+    /// `paying`, with a funding stop when `funding`.
+    ///
+    /// A node's refusal is not proof, so the chain decides whether the
+    /// capability is dropped ([`Self::exhausted`]): one the chain shows
+    /// unable to pay is, and the next takes the pull. A funding stop the
+    /// chain does not confirm (nodes count vouchers the chain has not
+    /// redeemed yet) leaves the capability held and adds it to `tried`, so
+    /// this request moves to the next. Any other failure the chain does not
+    /// explain is the pull's own.
+    async fn next_pays(
+        &self,
+        paying: &Credential,
+        funding: bool,
+        tried: &mut Vec<DelegateKey>,
+    ) -> bool {
+        let key = (paying.pool, paying.grant.pool_id, paying.signer.address());
+        if self.exhausted(paying, &key).await {
+            tracing::info!(
+                signer = %paying.signer.address(),
+                pool = %paying.grant.pool_id,
+                "a capability cannot pay on-chain; dropping it"
+            );
+            self.delegates().retire(&key);
+            return true;
+        }
+        if funding {
+            tried.push(key);
+        }
+        funding
+    }
+
+    /// Whether the chain shows that `paying` can pay nothing more
+    /// ([`exhausted`]). A capability is read at most once per
+    /// [`CAPABILITY_CHECK_INTERVAL`], so failed pulls cost the operator's RPC
+    /// a bounded rate of reads; between reads, and when a read fails, the
+    /// answer is `false`.
+    async fn exhausted(&self, paying: &Credential, key: &DelegateKey) -> bool {
+        let due = self
+            .delegates()
+            .check_due(key, Instant::now(), CAPABILITY_CHECK_INTERVAL);
+        let pool = self
+            .chain
+            .payment_pools
+            .iter()
+            .find(|pool| pool.deployment == paying.pool);
+        let (true, Some(pool)) = (due, pool) else {
+            return false;
+        };
+        exhausted(pool, &paying.grant, now_secs())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::debug!(error = %sanitize_err_chain(&e), "could not read whether a capability can pay");
+                false
+            })
     }
 
     /// Content on the bare host. A bundle or an entry opens as its site for
@@ -1799,12 +1851,14 @@ impl Gateway {
         } else {
             uri.namespace
         };
-        // A funding stop retires the capability and the next one takes the
-        // request, so a capability that cannot pay costs a retry, never a
-        // failed load. Each pass retires one, so the loop ends. With nothing
-        // left that can pay, a response the cache holds whole is still served.
+        // A capability that cannot pay hands the request to the next one
+        // ([`Self::next_pays`]), so it costs a retry, never a failed load.
+        // Each pass drops one or adds one to `tried`, so the loop ends. With
+        // nothing left that can pay, a response the cache holds whole is
+        // still served.
+        let mut tried = Vec::new();
         loop {
-            let Some(paying) = self.paying(namespace) else {
+            let Some(paying) = self.paying(namespace, &tried) else {
                 if let Some(response) = self.cached_only(uri, present, ask).await {
                     return response;
                 }
@@ -1812,15 +1866,10 @@ impl Gateway {
             };
             match self.serve(uri, &paying, present, ask).await {
                 Ok(response) => return response,
-                Err(PullError::Funding(e)) => {
-                    tracing::info!(
-                        error = %e,
-                        signer = %paying.signer.address(),
-                        pool = %paying.grant.pool_id,
-                        "a capability ran out"
-                    );
-                    self.mark_spent(&paying);
-                }
+                Err(e @ (PullError::Funding(_) | PullError::Other(_)))
+                    if self
+                        .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
+                        .await => {}
                 Err(e) => return pull_failed(e, uri, self.public()),
             }
         }
@@ -2511,11 +2560,11 @@ impl Gateway {
             Err(e) => return text(StatusCode::NOT_FOUND, &format!("{e}\n")),
         };
         // The manifest is a paid pull, unless the gateway holds it. As in
-        // `paid`: a funding stop retires the capability and the next one
-        // takes the pull.
+        // `paid`: a capability that cannot pay hands the pull to the next.
         let cap_mb = manifest_cap_mb(self.common.max_blob_mb);
+        let mut tried = Vec::new();
         let manifest = loop {
-            let Some(paying) = self.paying(pointer) else {
+            let Some(paying) = self.paying(pointer, &tried) else {
                 if let Some(Ok(manifest)) = self.known_manifest(site.hash, cap_mb).await {
                     break manifest;
                 }
@@ -2523,7 +2572,10 @@ impl Gateway {
             };
             match self.manifest(site.hash, site.namespace, &paying).await {
                 Ok(manifest) => break manifest,
-                Err(PullError::Funding(_)) => self.mark_spent(&paying),
+                Err(e @ (PullError::Funding(_) | PullError::Other(_)))
+                    if self
+                        .next_pays(&paying, matches!(e, PullError::Funding(_)), &mut tried)
+                        .await => {}
                 Err(e) => return pull_failed(e, &uri, true),
             }
         };
@@ -2625,8 +2677,8 @@ impl Gateway {
 /// The next frame of a streaming body, or `None` at its end: the pull's first
 /// bytes, then each chunk off the pipe, passed through the rewrite. A pull
 /// error after the first byte ends the body with an error, so a browser never
-/// takes a verified prefix for the whole file; `held` is the capability to
-/// retire on a funding stop.
+/// takes a verified prefix for the whole file; `held` is the capability a
+/// funding stop checks on-chain ([`Gateway::next_pays`]).
 async fn next_frame(
     mut s: Streaming,
     held: Arc<Credential>,
@@ -2640,7 +2692,11 @@ async fn next_frame(
             Ok(0) => {
                 if let Err(e) = finished(s.done.take()?).await {
                     if let PullError::Funding(_) = &e {
-                        gateway.mark_spent(&held);
+                        // Off the body's path: the chain read must not hold
+                        // the error frame back.
+                        tokio::spawn(async move {
+                            gateway.next_pays(&held, true, &mut Vec::new()).await;
+                        });
                     }
                     s.rewrite = None;
                     let e = std::io::Error::other(pull_error_text(&e));

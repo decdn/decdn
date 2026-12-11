@@ -1874,8 +1874,18 @@ async fn landed_chunk_counts_redemptions_and_persists_registration() -> Result<(
     }]]);
     let lanes = vec![with_reg, planned(7, 51, 100, false)];
     let metrics = Metrics::new();
+    let settled: HashSet<LaneKey> = lanes.iter().map(|lane| lane.key).collect();
 
-    record_landed_chunk(&contract, &store, &lanes, 0, &metrics).await;
+    record_landed_chunk(
+        &contract,
+        &store,
+        &lanes,
+        &settled,
+        0,
+        &RejectedClaims::default(),
+        &metrics,
+    )
+    .await;
 
     let persisted = store
         .get(registering.key())?
@@ -1912,7 +1922,9 @@ async fn landed_chunk_read_failure_persists_no_registration() -> Result<()> {
         &contract,
         &store,
         &[planned(7, 50, 100, true)],
+        &HashSet::new(),
         0,
+        &RejectedClaims::default(),
         &Metrics::new(),
     )
     .await;
@@ -1921,6 +1933,72 @@ async fn landed_chunk_read_failure_persists_no_registration() -> Result<()> {
         .get(registering.key())?
         .ok_or_else(|| anyhow::anyhow!("the registering lane's row exists"))?;
     assert_eq!(persisted.registered_until, 0);
+    Ok(())
+}
+
+/// A landed chunk that neither paid nor rejected a lane reads the lane's
+/// authorization. A signer the pool did not register (a capability from an
+/// issuer past its revocation deadline) is dead: its lane is marked for
+/// forgetting. A registered signer with no headroom left holds its claim out
+/// until a later voucher raises it. A lane the chunk paid is read only when
+/// it registers, and is never held.
+#[tokio::test]
+async fn a_landed_chunk_that_paid_a_lane_nothing_holds_or_forgets_it() -> Result<()> {
+    use decdn_incentive::MemoryPoolStateStore;
+
+    let store: Arc<dyn PoolStateStore> = Arc::new(MemoryPoolStateStore::new());
+    let unregistered = planned(7, 50, 100, true);
+    let exhausted = planned(7, 51, 100, false);
+    let paid = planned(7, 52, 100, false);
+    let contract = mocked_getauthorizations_pool(&[vec![
+        PaymentPool::Authorization {
+            cap: 0,
+            expiry: 0,
+            spent: 0,
+        },
+        PaymentPool::Authorization {
+            cap: 40,
+            expiry: u64::MAX,
+            spent: 40,
+        },
+    ]]);
+    let (dead_key, exhausted_key) = (unregistered.key, exhausted.key);
+    let settled = HashSet::from([paid.key]);
+    let rejected = RejectedClaims::default();
+    let metrics = Metrics::new();
+
+    record_landed_chunk(
+        &contract,
+        &store,
+        &[unregistered, exhausted, paid],
+        &settled,
+        0,
+        &rejected,
+        &metrics,
+    )
+    .await;
+
+    let kept = rejected.hold_out(
+        vec![
+            planned(7, 50, 100, true),
+            planned(7, 51, 100, false),
+            planned(7, 52, 100, false),
+        ],
+        &metrics,
+    );
+    let kept: Vec<LaneKey> = kept.iter().map(|plan| plan.key).collect();
+    assert_eq!(
+        kept,
+        vec![settled.iter().copied().next().unwrap_or(dead_key)]
+    );
+    assert_eq!(rejected.take_dead(), vec![dead_key]);
+    let raised = planned(7, 51, 101, false);
+    assert_eq!(raised.key, exhausted_key);
+    assert_eq!(
+        rejected.hold_out(vec![raised], &metrics).len(),
+        1,
+        "a spent cap holds the claim only until a later voucher raises it"
+    );
     Ok(())
 }
 
@@ -3905,7 +3983,7 @@ fn another_providers_rejection_is_ignored() {
     let lanes = vec![planned(1, 1, 1_000, false)];
     let named =
         record_receipt_rejected(Address::ZERO, SELLER, &receipt, &lanes, &rejected, &metrics);
-    assert_eq!(named, 0);
+    assert!(named.is_empty());
     assert_eq!(rejected.hold_out(lanes, &metrics).len(), 1);
 }
 
@@ -4980,8 +5058,16 @@ mod settlement_ledger_rows {
         );
         let store: Arc<dyn PoolStateStore> = Arc::new(decdn_incentive::MemoryPoolStateStore::new());
         let watermarks = PaymentPool::getWatermarksCall::abi_encode_returns(&vec![lane(0)]);
+        // A lane the chunk paid nothing gets its authorization read.
+        let auths = PaymentPool::getAuthorizationsCall::abi_encode_returns(&vec![
+            PaymentPool::Authorization {
+                cap: 1_000,
+                expiry: u64::MAX,
+                spent: 0,
+            },
+        ]);
         let mut rpc = ScriptedRpc::mined(mined_receipt(Address::ZERO, logs))
-            .answering_calls([Bytes::from(watermarks)]);
+            .answering_calls([Bytes::from(watermarks), Bytes::from(auths)]);
         if let Some(timestamp) = head_timestamp {
             rpc = rpc.at_head(timestamp);
         }

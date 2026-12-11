@@ -7,7 +7,18 @@ const fn owned_by(owner: Address) -> PoolSigner {
     PoolSigner {
         owner,
         issuer: false,
+        funded: true,
     }
+}
+
+#[test]
+fn a_pool_that_cannot_pay_accepts_no_capability() {
+    let owner = PrivateKeySigner::random().address();
+    let closed = PoolSigner {
+        funded: false,
+        ..owned_by(owner)
+    };
+    assert!(signer_matches(closed, owner, alloy::primitives::B256::ZERO).is_err());
 }
 
 #[test]
@@ -20,8 +31,8 @@ fn a_capability_must_be_signed_by_its_pools_owner_or_an_issuer() {
     assert!(
         signer_matches(
             PoolSigner {
-                owner,
-                issuer: true
+                issuer: true,
+                ..owned_by(owner)
             },
             other,
             pool
@@ -97,8 +108,8 @@ async fn an_issuer_signed_capability_resolves_to_its_pool() {
         assert_eq!(key, issuer_address);
         async move {
             Ok(PoolSigner {
-                owner,
                 issuer: true,
+                ..owned_by(owner)
             })
         }
     })

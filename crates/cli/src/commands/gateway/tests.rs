@@ -2134,8 +2134,9 @@ async fn the_public_gateway_api_answers_on_the_bare_host_only() {
 }
 
 /// A public gateway pays with the capabilities it holds alone: with none it
-/// answers 503, with one it serves, and one that runs out is retired and
-/// leaves 503 behind it.
+/// answers 503, and with one it serves. A funding stop that the chain does
+/// not confirm (no chain answers here) fails that request with 503 and keeps
+/// the capability: a node's word alone drops none.
 #[tokio::test]
 async fn a_public_gateway_pays_with_capabilities() {
     let (gateway, _logs, _) =
@@ -2164,16 +2165,9 @@ async fn a_public_gateway_pays_with_capabilities() {
         "{}",
         stopped.body
     );
-    let listed = gateway.capabilities();
-    assert_eq!(listed.len(), 1);
-    assert!(listed[0].spent, "the capability that ran out is retired");
+    assert_eq!(gateway.capabilities().len(), 1, "the capability stays");
     let after = request(&gateway, "decdn.test", &other, &[]).await;
-    assert_eq!(
-        after.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        after.body
-    );
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
 }
 
 /// On the public bare host a bundle or an entry redirects to its site over
@@ -2315,7 +2309,8 @@ async fn a_capability_that_cannot_pay_answers_503() {
 }
 
 /// A manifest pull no capability can pay for says nothing of the blob, so the
-/// next request, paid by a fresh capability, pulls again.
+/// next request pulls again: with the first capability, which no chain read
+/// confirms as spent here, then with the fresh one.
 #[tokio::test]
 async fn a_manifest_pull_stopped_for_funding_is_not_remembered() {
     let (gateway, logs, _) = public_gateway().await;
@@ -2335,7 +2330,7 @@ async fn a_manifest_pull_stopped_for_funding_is_not_remembered() {
             answer.body
         );
     }
-    assert_eq!(*logs.caps.lock().unwrap(), [MAX_MANIFEST_MB; 2]);
+    assert_eq!(*logs.caps.lock().unwrap(), [MAX_MANIFEST_MB; 3]);
 }
 
 /// An entry's pull is capped at the size its manifest declares, so a
@@ -3284,8 +3279,7 @@ async fn the_capability_list_keeps_its_shape() {
         let signer = delegates.pending();
         let mut held = grant(signer, 0x01, 1_900_000_000);
         held.spending_cap = 5_000;
-        delegates.register(held.clone(), TEST_POOL, None).unwrap();
-        delegates.retire(signer, TEST_POOL, held.pool_id);
+        delegates.register(held, TEST_POOL, None).unwrap();
         signer
     };
     let answer = send(&gateway, Method::GET, "127.0.0.1:8484", "/_capability", &[]).await;
@@ -3294,7 +3288,7 @@ async fn the_capability_list_keeps_its_shape() {
         answer.body,
         format!(
             "[{{\"cap\":5000,\"expiry\":1900000000,\"pool\":\"0x{}\",\"signer\":\"{signer}\",\
-             \"spent\":true}}]",
+             \"spent\":false}}]",
             "01".repeat(32),
         )
     );
@@ -4383,8 +4377,8 @@ async fn a_loopback_scoped_capability_pays_for_the_namespace_its_uri_names() {
     let (gateway, _) = site_gateway().await;
     {
         let mut delegates = gateway.delegates();
-        for (pool, pool_id, signer) in delegates.lanes() {
-            delegates.retire(signer, pool, pool_id);
+        for key in delegates.lanes() {
+            delegates.retire(&key);
         }
         let signer = delegates.pending();
         delegates
@@ -4411,8 +4405,8 @@ async fn a_loopback_scoped_capability_pays_for_the_namespace_its_site_label_name
     let (gateway, host) = site_gateway().await;
     {
         let mut delegates = gateway.delegates();
-        for (pool, pool_id, signer) in delegates.lanes() {
-            delegates.retire(signer, pool, pool_id);
+        for key in delegates.lanes() {
+            delegates.retire(&key);
         }
         let signer = delegates.pending();
         delegates

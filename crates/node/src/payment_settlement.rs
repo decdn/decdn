@@ -327,6 +327,11 @@ fn next_sweep_at(next_tick_at: u64, next_wake: Option<u64>) -> u64 {
 /// sending the same claim again only spends gas. A lane whose claim grows past
 /// the rejected one, on a later voucher, redeems again. The set lives in
 /// memory, so a restart sends each rejected claim once more.
+///
+/// It also holds the claims a landed `redeemMany` paid nothing for and did not
+/// report ([`hold_unpayable`]). A dead lane, one whose capability the pool
+/// will not register, is held at `U256::MAX`, which no claim passes, until the
+/// settlement service forgets the lane ([`Self::take_dead`]).
 #[derive(Clone, Default)]
 struct RejectedClaims(Arc<std::sync::Mutex<HashMap<LaneKey, U256>>>);
 
@@ -334,6 +339,20 @@ impl RejectedClaims {
     /// Hold `key`'s claim `owed` out of later redemptions.
     fn hold(&self, key: LaneKey, owed: U256) {
         self.lock().insert(key, owed);
+    }
+
+    /// Release and return the dead lanes.
+    fn take_dead(&self) -> Vec<LaneKey> {
+        let mut held = self.lock();
+        let dead: Vec<LaneKey> = held
+            .iter()
+            .filter(|(_, owed)| **owed == U256::MAX)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &dead {
+            held.remove(key);
+        }
+        dead
     }
 
     /// Drop every plan whose claim the pool already rejected, counting each
@@ -453,13 +472,15 @@ fn lane_paid(paid: &PaidWatermarks, st: &LaneState) -> U256 {
 
 /// Raise the paid watermark of every own lane a landed `redeemMany` paid, from
 /// the `PoolRedeemed` logs `pool` emitted in its receipt. A log of another
-/// contract or provider, or one that does not decode, is skipped.
+/// contract or provider, or one that does not decode, is skipped. Returns the
+/// lanes it paid.
 fn record_receipt_paid(
     store: &dyn PoolStateStore,
     pool: Address,
     self_address: Address,
     receipt: &TransactionReceipt,
-) {
+) -> HashSet<LaneKey> {
+    let mut paid = HashSet::new();
     for log in receipt.logs() {
         if log.address() != pool {
             continue;
@@ -478,8 +499,10 @@ fn record_receipt_paid(
                 provider: event.provider,
             };
             record_paid(store, key, U256::from(lane.newPaidCumulative));
+            paid.insert(key);
         }
     }
+    paid
 }
 
 /// Read the `ClaimsRejected` log `pool` emitted for `self_address` in a landed
@@ -489,7 +512,7 @@ fn record_receipt_paid(
 /// redemptions ([`RejectedClaims`]). A `PoolClosed` item names no signer and
 /// holds nothing: the pool projection drops a closed pool's lanes once it
 /// reads the pool. A log of another contract or provider, or one that does not
-/// decode, is skipped. Returns how many of `lanes` the log names.
+/// decode, is skipped. Returns the lanes of `lanes` the log names.
 fn record_receipt_rejected(
     pool: Address,
     self_address: Address,
@@ -497,7 +520,7 @@ fn record_receipt_rejected(
     lanes: &[PlannedLane],
     rejected: &RejectedClaims,
     metrics: &Metrics,
-) -> usize {
+) -> HashSet<LaneKey> {
     let tx = receipt.transaction_hash;
     let mut named: HashSet<LaneKey> = HashSet::new();
     for log in receipt.logs() {
@@ -532,7 +555,7 @@ fn record_receipt_rejected(
             warn!(%pool_id, %lane_signer, reason, %tx, "redeemMany rejected a claim; holding the lane's claim out until a later voucher raises it");
         }
     }
-    named.len()
+    named
 }
 
 /// The `ClaimsRejected` reason as a log field value.
@@ -660,12 +683,14 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
 
         // Forget the lanes of every pool an owner reclaimed while the node was
         // down; a lane on a pool it holds no fresh read of is read here once.
+        let rejected = RejectedClaims::default();
         let closed = ClosedPools {
             deployment,
             self_address,
             handler: Arc::clone(&handler),
             store: Arc::clone(&store),
             paid: paid.clone(),
+            rejected: rejected.clone(),
         };
         if let Some(states) = load_lanes(store.as_ref()) {
             let pools: Vec<PoolId> = states
@@ -686,7 +711,6 @@ impl<P: Provider + Clone + 'static> PoolSettlementService<P> {
         };
         let refresher = tokio::spawn(pool_refresh_loop(view, handler, deployment, closed));
 
-        let rejected = RejectedClaims::default();
         let redeemer = tokio::spawn(redeemer_loop(
             contract.clone(),
             Arc::clone(&store),
@@ -877,6 +901,7 @@ struct ClosedPools {
     handler: Arc<ClientHandler>,
     store: Arc<dyn PoolStateStore>,
     paid: PaidWatermarks,
+    rejected: RejectedClaims,
 }
 
 impl ClosedPools {
@@ -895,25 +920,33 @@ impl ClosedPools {
             if st.pool_id != pool_id || st.provider != self.self_address {
                 continue;
             }
-            let key = st.key();
-            let lane = crate::handlers::client::LaneId {
-                deployment: self.deployment,
-                key,
-            };
-            if let Err(err) = self.handler.forget_lane(lane).await {
-                warn!(error = %err, pool_id = %pool_id, signer = %key.signer, "failed to forget a closed pool's lane");
-            } else {
-                self.paid.forget(&key);
-                info!(pool_id = %pool_id, signer = %key.signer, "pool closed; dropped tracked lane");
-            }
+            self.forget_lane(st.key()).await;
+        }
+    }
+
+    /// Forget the lane `key`: no further voucher on it can be redeemed.
+    async fn forget_lane(&self, key: LaneKey) {
+        let lane = crate::handlers::client::LaneId {
+            deployment: self.deployment,
+            key,
+        };
+        if let Err(err) = self.handler.forget_lane(lane).await {
+            warn!(error = %err, pool_id = %key.pool_id, signer = %key.signer, "failed to forget an unredeemable lane");
+        } else {
+            self.paid.forget(&key);
+            info!(pool_id = %key.pool_id, signer = %key.signer, "lane unredeemable (pool closed or capability not registrable); dropped tracked lane");
         }
     }
 
     /// Forget the lanes of every pool a read found `Closed` since the last
-    /// call.
+    /// call, and every lane the redeemer found dead
+    /// ([`RejectedClaims::take_dead`]).
     async fn drain(&self, projection: &PoolProjection) {
         for pool_id in projection.take_closed() {
             self.forget(pool_id).await;
+        }
+        for key in self.rejected.take_dead() {
+            self.forget_lane(key).await;
         }
     }
 }
@@ -2513,8 +2546,9 @@ async fn submit_chunk<P: Provider + Clone>(
                 tx = %receipt.transaction_hash,
                 "batched lane redemption landed (redeemMany)"
             );
-            record_receipt_paid(store.as_ref(), *contract.address(), signer, &receipt);
-            let rejected_lanes = record_receipt_rejected(
+            let mut settled =
+                record_receipt_paid(store.as_ref(), *contract.address(), signer, &receipt);
+            let named = record_receipt_rejected(
                 *contract.address(),
                 signer,
                 &receipt,
@@ -2522,7 +2556,18 @@ async fn submit_chunk<P: Provider + Clone>(
                 rejected,
                 metrics,
             );
-            record_landed_chunk(contract, store, &lanes, rejected_lanes, metrics).await;
+            let rejected_lanes = named.len();
+            settled.extend(named);
+            record_landed_chunk(
+                contract,
+                store,
+                &lanes,
+                &settled,
+                rejected_lanes,
+                rejected,
+                metrics,
+            )
+            .await;
             // The ledger row for `decdn node earnings` (#2598): the receipt
             // carries the operator's USDC transfer.
             recorder.record_landed(contract.provider(), &receipt).await;
@@ -2676,26 +2721,41 @@ fn is_redemption_failure(outcome: &TxOutcome) -> bool {
 /// for the signer landed too. A failed or short read persists nothing for
 /// the unread lanes; the next sweep attaches their `CapabilityReg` again (a
 /// no-op on-chain) and re-reads.
+///
+/// The same read covers every lane the chunk neither paid nor rejected
+/// (`settled` holds the ones it did). The pool pays such a lane nothing and
+/// says nothing, so its authorization tells why
+/// ([`hold_unpayable`]).
 async fn record_landed_chunk<P: Provider + Clone>(
     contract: &PaymentPool::PaymentPoolInstance<P>,
     store: &Arc<dyn PoolStateStore>,
     lanes: &[PlannedLane],
-    rejected: usize,
+    settled: &HashSet<LaneKey>,
+    rejected_lanes: usize,
+    rejected: &RejectedClaims,
     metrics: &Metrics,
 ) {
-    metrics
-        .pool_redemptions(u64::try_from(lanes.len().saturating_sub(rejected)).unwrap_or(u64::MAX));
-    let registering: Vec<LaneKey> = lanes
+    metrics.pool_redemptions(
+        u64::try_from(lanes.len().saturating_sub(rejected_lanes)).unwrap_or(u64::MAX),
+    );
+    let read: Vec<&PlannedLane> = lanes
         .iter()
-        .filter(|lane| lane.register.is_some())
-        .map(|lane| lane.key)
+        .filter(|lane| lane.register.is_some() || !settled.contains(&lane.key))
         .collect();
-    for chunk in registering.chunks(WATERMARK_READ_BATCH_MAX) {
-        let pool_ids = chunk.iter().map(|key| key.pool_id).collect();
-        let signers = chunk.iter().map(|key| key.signer).collect();
+    for chunk in read.chunks(WATERMARK_READ_BATCH_MAX) {
+        let keys: Vec<LaneKey> = chunk.iter().map(|lane| lane.key).collect();
+        let pool_ids = keys.iter().map(|key| key.pool_id).collect();
+        let signers = keys.iter().map(|key| key.signer).collect();
         let builder = contract.getAuthorizations(pool_ids, signers);
         match timed(None, "post-redeem getAuthorizations", builder.call()).await {
-            Ok(auths) => record_registered_terms(store, chunk, &auths),
+            Ok(auths) => {
+                record_registered_terms(store, &keys, &auths);
+                for (lane, auth) in chunk.iter().zip(&auths) {
+                    if !settled.contains(&lane.key) {
+                        hold_unpayable(lane, auth, rejected);
+                    }
+                }
+            }
             Err(err) => {
                 warn!(
                     error = %sanitize_err_chain(&err),
@@ -2705,6 +2765,36 @@ async fn record_landed_chunk<P: Provider + Clone>(
                 break;
             }
         }
+    }
+}
+
+/// Hold out a lane that a landed `redeemMany` neither paid nor rejected, when
+/// its on-chain authorization `auth` cannot pay. A signer the pool holds no
+/// registration for, after the lane's capability rode in a landed chunk, is
+/// one the pool will not register (an issuer past its revocation deadline, or
+/// an expired capability): the lane is marked dead, and the settlement service
+/// forgets it ([`RejectedClaims::take_dead`]). A registration with its cap
+/// spent, or past its expiry, holds the claim out until a later voucher raises
+/// it. Any other lane (a drained pool, a watermark another transaction raised)
+/// stays in the next sweep.
+fn hold_unpayable(
+    lane: &PlannedLane,
+    auth: &PaymentPool::Authorization,
+    rejected: &RejectedClaims,
+) {
+    let key = lane.key;
+    match SignerAuthorization::from_onchain(auth) {
+        SignerAuthorization::Unregistered => {
+            warn!(pool_id = %key.pool_id, signer = %key.signer, "redeemMany landed and the pool registered no capability for the lane's signer; forgetting the lane");
+            rejected.hold(key, U256::MAX);
+        }
+        SignerAuthorization::Registered { cap, expiry, spent }
+            if spent >= cap || expiry <= unix_now() =>
+        {
+            debug!(pool_id = %key.pool_id, signer = %key.signer, cap, spent, expiry, "redeemMany landed and the signer's registration cannot pay; holding the lane's claim out until a later voucher raises it");
+            rejected.hold(key, lane.owed);
+        }
+        SignerAuthorization::Registered { .. } => {}
     }
 }
 
