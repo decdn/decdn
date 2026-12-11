@@ -7,7 +7,18 @@ const fn owned_by(owner: Address) -> PoolSigner {
     PoolSigner {
         owner,
         issuer: false,
+        funded: true,
     }
+}
+
+#[test]
+fn a_pool_that_cannot_pay_accepts_no_capability() {
+    let owner = PrivateKeySigner::random().address();
+    let closed = PoolSigner {
+        funded: false,
+        ..owned_by(owner)
+    };
+    assert!(signer_matches(closed, owner, alloy::primitives::B256::ZERO).is_err());
 }
 
 #[test]
@@ -20,8 +31,8 @@ fn a_capability_must_be_signed_by_its_pools_owner_or_an_issuer() {
     assert!(
         signer_matches(
             PoolSigner {
-                owner,
-                issuer: true
+                issuer: true,
+                ..owned_by(owner)
             },
             other,
             pool
@@ -97,8 +108,8 @@ async fn an_issuer_signed_capability_resolves_to_its_pool() {
         assert_eq!(key, issuer_address);
         async move {
             Ok(PoolSigner {
-                owner,
                 issuer: true,
+                ..owned_by(owner)
             })
         }
     })
@@ -162,4 +173,99 @@ async fn an_unreadable_pool_fails_the_resolution_only_when_no_pool_matches() {
     .await
     .unwrap_err();
     assert!(matches!(err, CapabilityPoolError::Unread(_)), "{err}");
+}
+
+/// A payment chain that answers `getPool`, `isIssuer` (never an issuer) and
+/// `getAuthorization` from fixed state.
+struct Chain {
+    pool: PaymentPool::Pool,
+    auth: PaymentPool::Authorization,
+}
+
+impl wiremock::Respond for Chain {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        use alloy::sol_types::SolCall as _;
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let call = &body["params"][0];
+        let data = call["input"].as_str().or(call["data"].as_str()).unwrap();
+        let selector = alloy::hex::decode(&data[..10]).unwrap();
+        let result = if selector == PaymentPool::getPoolCall::SELECTOR {
+            PaymentPool::getPoolCall::abi_encode_returns(&self.pool)
+        } else if selector == PaymentPool::getAuthorizationCall::SELECTOR {
+            PaymentPool::getAuthorizationCall::abi_encode_returns(&self.auth)
+        } else {
+            PaymentPool::isIssuerCall::abi_encode_returns(&false)
+        };
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "result": alloy::hex::encode_prefixed(result),
+        }))
+    }
+}
+
+/// Whether the chain shows the owner-signed capability exhausted at Unix
+/// time 100, on a pool in `status` with `redeemed` of its 1 000 deposit paid
+/// out and the signer's registration `(cap, expiry, spent)`.
+async fn exhausted_on(
+    status: PaymentPool::Status,
+    redeemed: u64,
+    (cap, expiry, spent): (u64, u64, u64),
+) -> bool {
+    let (pools, pool_id, owner) = two_pools();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(Chain {
+            pool: PaymentPool::Pool {
+                owner: owner.address(),
+                status,
+                disputeDeadline: 0,
+                deposit: 1_000,
+                totalRedeemed: redeemed,
+            },
+            auth: PaymentPool::Authorization { cap, expiry, spent },
+        })
+        .mount(&server)
+        .await;
+    let pool = PaymentPoolChain {
+        rpc_url: server.uri(),
+        deployment: pools[0].deployment,
+    };
+    let grant = grant_on(&owner, pool_id, pool.deployment);
+    exhausted(&pool, &grant, 100).await.unwrap()
+}
+
+/// The chain shows a capability exhausted when its pool cannot pay or its
+/// signer's registration is spent or expired, and at no other time.
+#[tokio::test]
+async fn a_capability_is_exhausted_only_when_the_chain_shows_it_cannot_pay() {
+    use PaymentPool::Status;
+    let unregistered = (0, 0, 0);
+    assert!(!exhausted_on(Status::Open, 0, unregistered).await);
+    assert!(!exhausted_on(Status::Open, 999, (500, 101, 499)).await);
+    assert!(
+        exhausted_on(Status::Open, 0, (500, u64::MAX, 500)).await,
+        "cap spent"
+    );
+    assert!(
+        exhausted_on(Status::Open, 0, (500, 100, 0)).await,
+        "expired"
+    );
+    assert!(
+        exhausted_on(Status::Open, 1_000, unregistered).await,
+        "deposit spent"
+    );
+    assert!(
+        exhausted_on(Status::Closed, 0, unregistered).await,
+        "pool closed"
+    );
+}
+
+/// A chain that does not answer proves nothing: the read is an error, which
+/// drops no capability.
+#[tokio::test]
+async fn an_unreadable_chain_shows_no_capability_exhausted() {
+    let (pools, pool_id, owner) = two_pools();
+    let grant = grant_on(&owner, pool_id, pools[0].deployment);
+    assert!(exhausted(&pools[0], &grant, 100).await.is_err());
 }

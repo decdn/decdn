@@ -190,8 +190,11 @@ impl HtmlRewrite {
     fn new() -> Self {
         let output = Output::default();
         // A `<style>` element's text arrives in chunks a URI can straddle, so
-        // it is gathered and rewritten whole.
-        let mut style = String::new();
+        // it streams through the CSS rewrite, which holds back only the tail
+        // a URI could start in. `out` carries the bytes of a character the
+        // rewrite's output split, at most three.
+        let mut css = CssRewrite::default();
+        let mut out: Vec<u8> = Vec::new();
         let settings = Settings::new_send()
             .append_element_content_handler(element!("*", |el| {
                 for name in URL_ATTRIBUTES {
@@ -204,13 +207,17 @@ impl HtmlRewrite {
                 Ok(())
             }))
             .append_element_content_handler(text!("style", move |chunk| {
-                style.push_str(chunk.as_str());
+                out.extend(css.feed(chunk.as_str().as_bytes()));
                 if chunk.last_in_text_node() {
-                    let css = std::mem::take(&mut style);
-                    chunk.replace(&rewrite_str(&css).unwrap_or(css), ContentType::Html);
-                } else {
-                    chunk.remove();
+                    out.extend(std::mem::take(&mut css).finish());
                 }
+                let whole = match std::str::from_utf8(&out) {
+                    Ok(text) => text.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                let rest = out.split_off(whole);
+                chunk.replace(&String::from_utf8_lossy(&out), ContentType::Html);
+                out = rest;
                 Ok(())
             }));
         Self {

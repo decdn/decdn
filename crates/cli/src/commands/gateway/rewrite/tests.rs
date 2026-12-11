@@ -87,6 +87,33 @@ fn html_attributes_and_style_are_rewritten_across_any_chunking() {
     }
 }
 
+/// A `<style>` element streams: its text leaves the rewrite as it arrives,
+/// so an element of any size holds no more than a URI's length, and a
+/// character the hold-back splits arrives whole.
+#[test]
+fn a_style_element_streams_and_keeps_its_characters_whole() {
+    let h = hex();
+    let rule = format!(".é {{ content: \"日本語\"; background: url(decdn:{h}) }}\n");
+    let css = rule.repeat(2_000);
+    let mut rewrite = Rewrite::for_type("text/html").unwrap();
+    let mut out = Vec::new();
+    for chunk in format!("<style>{css}").as_bytes().chunks(1_000) {
+        out.extend_from_slice(&rewrite.feed(chunk).unwrap());
+    }
+    assert!(
+        out.len() + 8_192 > css.len(),
+        "the open element let out {} of {} bytes",
+        out.len(),
+        css.len()
+    );
+    out.extend_from_slice(&rewrite.feed(b"</style>").unwrap());
+    out.extend_from_slice(&rewrite.finish().unwrap());
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("<style>{}</style>", css.replace("decdn:", "/_decdn/"))
+    );
+}
+
 #[test]
 fn other_types_are_not_rewritten() {
     for essence in ["text/plain", "application/javascript", "image/svg+xml"] {
