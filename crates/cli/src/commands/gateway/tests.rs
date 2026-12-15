@@ -100,7 +100,11 @@ fn grant(signer: Address, pool: u8, expiry: u64) -> CapabilityGrant {
         signer,
         spending_cap: 1,
         expiry,
-        owner_signature: vec![0; 65],
+        owner_signature: alloy::primitives::Signature::new(
+            alloy::primitives::U256::ZERO,
+            alloy::primitives::U256::ZERO,
+            false,
+        ),
     }
 }
 

@@ -161,7 +161,7 @@ pub fn address_of(key: &[u8]) -> Result<String, GetError> {
 /// `token` as the capability it holds.
 fn parse_capability(token: &str) -> Result<SignedCapability, GetError> {
     CapabilityGrant::from_token(token)
-        .and_then(|grant| grant.to_signed_capability())
+        .map(|grant| grant.to_signed_capability())
         .map_err(|e| invalid("capability", e))
 }
 

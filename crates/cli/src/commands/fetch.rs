@@ -2671,17 +2671,14 @@ fn fetch_summary_line(content_bytes: u64, meter: &DeliveryMeter, output: &Path) 
 ///
 /// # Errors
 ///
-/// The grant's owner signature is malformed, or the loaded key is not the
-/// signer the capability authorizes: the client can sign vouchers only as
-/// that key, and a node would refuse every one as `WrongSigner`.
+/// The loaded key is not the signer the capability authorizes: the client can
+/// sign vouchers only as that key, and a node would refuse every one as
+/// `WrongSigner`.
 pub(crate) fn delegated_slot(
     grant: &CapabilityGrant,
     signer: Arc<alloy::signers::local::PrivateKeySigner>,
 ) -> anyhow::Result<CredentialSlot> {
-    let capability = grant.to_signed_capability().map_err(|e| {
-        anyhow::anyhow!("capability token carries a malformed owner signature: {e}")
-    })?;
-    let slot = CredentialSlot::new(signer, capability).map_err(|mismatch| {
+    let slot = CredentialSlot::new(signer, grant.to_signed_capability()).map_err(|mismatch| {
         let (authorized, loaded) = (mismatch.capability_signer, mismatch.key);
         anyhow::anyhow!(
             "this capability authorizes signer {authorized}, but the loaded key is {loaded} — \

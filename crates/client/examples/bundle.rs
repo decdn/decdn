@@ -169,7 +169,7 @@ fn credential(
         &var("DECDN_KEYSTORE_PASSWORD")?,
     )?;
     let grant = CapabilityGrant::from_token(&var(capability_var)?)?;
-    Ok((Arc::new(signer), grant.to_signed_capability()?))
+    Ok((Arc::new(signer), grant.to_signed_capability()))
 }
 
 /// The environment variable `name`.

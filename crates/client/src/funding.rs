@@ -1046,9 +1046,7 @@ where
     P: alloy::providers::Provider + Clone,
 {
     let self_address = signer.address();
-    let signed_capability = grant.to_signed_capability().map_err(|e| {
-        anyhow::anyhow!("capability token carries a malformed owner signature: {e}")
-    })?;
+    let signed_capability = grant.to_signed_capability();
 
     let pool_id = grant.pool_id;
     let pool = contract.getPool(pool_id).call().await.map_err(|e| {
