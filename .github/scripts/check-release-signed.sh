@@ -6,10 +6,9 @@
 #
 # A version on either can never be replaced, so the publish-crates and
 # publish-pypi workflows upload nothing that no maintainer signature vouches
-# for. Leaving draft is
-# not proof of a signature: a release can leave draft by hand, or through an
-# aborted sign-release.sh finished manually. This checks the signatures
-# themselves:
+# for. Leaving draft is not proof of a signature: a release can leave draft by
+# hand, or through an aborted sign-release.sh finished manually. This checks the
+# signatures themselves:
 #
 # - the release is published, not a draft;
 # - SHA256SUMS.asc is a good signature over SHA256SUMS by a key in the
@@ -18,7 +17,7 @@
 #   so the tag cannot supply its own trust root;
 # - source-commit.txt.asc is a good signature over source-commit.txt by such a
 #   key, and source-commit.txt names <commit>, the commit the tag names. The
-#   signed archives were then built from the commit whose crates go out;
+#   signed archives were then built from the commit the uploads come from;
 # - every archive SHA256SUMS names carries this release's version, so the
 #   signed manifest of another release does not pass for this one;
 # - SHA256SUMS.minisig is attached. `decdn self-update` checks it, so a
@@ -92,7 +91,7 @@ verify_signed() {
      grep -qE '^\[GNUPG:\] (BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|KEYREVOKED|KEYEXPIRED) ' <<<"$status"
   then
     die "$file.asc on release $TAG is not a good signature by a live key in KEYS.
-Nothing goes to crates.io that no maintainer signature vouches for.
+Nothing goes to crates.io or PyPI that no maintainer signature vouches for.
 $(cat "$WORK/gpg.err")"
   fi
 }
@@ -100,7 +99,7 @@ verify_signed SHA256SUMS
 verify_signed source-commit.txt
 
 # One line, and the commit the tag names: the archives the signatures cover
-# were built from the source the crates are packaged from.
+# were built from the source the uploads are built from.
 [[ $(grep -c '' "$WORK/assets/source-commit.txt") -le 1 ]] ||
   die "source-commit.txt of release $TAG has more than one line"
 SOURCE_COMMIT=$(tr -d '\r' < "$WORK/assets/source-commit.txt" | head -n1)

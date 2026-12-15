@@ -1,4 +1,5 @@
 name: Publish crates
+run-name: Publish crates (${{ inputs.tag }})
 
 # Publishes the workspace to crates.io once a maintainer has signed the
 # release. scripts/sign-release.sh signs the draft that release.yml staged,

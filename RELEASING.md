@@ -95,8 +95,9 @@ scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, 
    [The devops bump](#the-devops-bump)). Over https it needs a git credential
    helper, such as `gh auth setup-git`.
 
-No step needs a crates.io token. The repository-level setup for the crates.io
-upload is in [Trusted publishing](#trusted-publishing).
+No step needs a crates.io or PyPI token. The repository-level setup for the
+uploads is in [Trusted publishing](#trusted-publishing) for crates.io and in
+[The PyPI project](#the-pypi-project) for PyPI.
 
 ## Cutting a version
 
@@ -112,10 +113,21 @@ by [`release.toml`](release.toml):
 
 `release.toml` sets `publish = false`, so this step uploads nothing: it runs
 before CI has built anything and before a human has verified anything, which is
-the wrong moment to make an irreversible crates.io upload. The upload is the
-separate, later `publish-crates.yml` run below.
+the wrong moment to make an irreversible upload. The uploads are the separate,
+later `publish-crates.yml` and `publish-pypi.yml` runs below.
 
 Cut from `main`, with a clean tree and CI green on the commit you are tagging.
+CI does not build the Python package for macOS, Windows or ARM64, so build it on
+that commit too, and wait for it to pass:
+
+```bash
+gh workflow run wheels.yml --ref main
+gh run list --workflow wheels.yml --branch main --limit 1
+```
+
+A platform that does not build at the tag keeps the whole version off PyPI. Name
+a pre-release `-alpha.N`, `-beta.N` or `-rc.N`: any other goes to crates.io but
+not to PyPI.
 
 The workspace reads `0.0.0` until the first release is cut. That is a
 statement, not a placeholder: `0.0.0` is never tagged, and the first cut is
@@ -298,8 +310,9 @@ any release flagged pre-release, skips it.
 
 Re-running is safe at any point before the release is published — signatures
 are re-uploaded with `--clobber` and the tag promotion is idempotent. Once the
-release is out of draft the script refuses to run again; re-signing a published
-release means deleting and re-cutting it.
+release is out of draft the script refuses to run again. By then it has started
+the crates.io and PyPI uploads, so a release that must change needs the next
+version ([Recovery](#recovery)).
 
 On failure the script keeps its download directory and prints the path, so you
 can inspect the bytes rather than re-downloading several hundred megabytes.
@@ -553,34 +566,57 @@ It then builds the wheels from the tag's commit, through
 [`wheels.yml`](.github/workflows/wheels.yml): Linux, macOS and Windows, each on
 x86-64 and ARM64. The Linux ones build in PyPA's `manylinux_2_28` image, so
 they run on glibc 2.28 and later. `check_wheels.py` refuses the upload unless
-there is exactly one wheel for each platform, at the tag's version. There is no
-source distribution, because the crate builds only inside the workspace. The
-wheels are not attached to the GitHub release; PyPI serves each with an
-attestation that names this workflow.
+there is exactly one wheel for each platform, at the tag's version. Four of the
+six are also loaded on their platform first; the x86-64 macOS and ARM64 Windows
+ones are only built. There is no source distribution: pip would compile it on
+every other platform, which needs a Rust and a C toolchain. The wheels are not
+attached to the GitHub release; PyPI serves each with an attestation that names
+`publish-pypi.yml`.
 
-`wheels.yml` also runs on a PR that touches the package, and weekly. Check that
-its last run on `main` is green before you tag: it is the only place that
-builds `decdn-ffi` for macOS, Windows and ARM64. Start one with
-`gh workflow run wheels.yml`.
+`wheels.yml` also runs weekly, and on a PR that touches the package or
+`Cargo.lock`. No other job builds `decdn-ffi` for macOS, Windows or ARM64.
 
 Pre-releases are uploaded too, spelled as Python does: `v1.2.0-rc.1` becomes
-`1.2.0rc1`, which pip installs only when asked to. A suffix other than `alpha`,
-`beta` or `rc` and a number has no Python spelling, and stops the run.
+`1.2.0rc1`, which pip installs only when asked to.
 
-**Re-running is safe.** The upload skips each file PyPI already has. Start it
-again with:
+**Re-running is safe for the same tag.** The upload skips each file name PyPI
+already has, without comparing the contents. *Re-run failed jobs* works for
+seven days, while the wheels are kept. To start again from scratch:
 
 ```bash
 gh workflow run publish-pypi.yml --ref main -f tag=v0.4.0
 ```
 
+Finish a partial upload within 14 days: PyPI accepts no new file for a release
+older than that.
+
+A failure here does not invalidate the release. Leave it and the tag alone.
+The workflow and its scripts come from `main`, so fix a fault in those there and
+dispatch again. The source comes from the tag, so if it does not build on some
+platform, this version never reaches PyPI: cut the next patch version with the
+fix.
+
 A file on PyPI can never be replaced, even once deleted. To withdraw a bad
 version, yank it on PyPI and cut the next patch version.
 
-**Once, before the first upload:** on PyPI, under the `decdn` project's
-*Publishing* settings, add GitHub with owner `decdn`, repository `decdn`,
-workflow `publish-pypi.yml` and environment `release`. The environment is the
-one [crates.io uses](#trusted-publishing).
+### The PyPI project
+
+An owner of the `decdn` project on PyPI does this once.
+
+**Before the first upload:** under the project's *Publishing* settings, add
+GitHub with owner `decdn`, repository `decdn`, workflow `publish-pypi.yml` and
+environment `release`. The environment is the one
+[crates.io uses](#trusted-publishing).
+
+**Once the first version has all its wheels:** the project also holds 0.1.0, the
+HTTP client from [decdn/sdk-python](https://github.com/decdn/sdk-python), as a
+wheel for any platform. On a platform without a wheel of ours, pip falls back to
+it and installs another API without an error.
+
+- Yank 0.1.0. pip and uv then report that there is no package for the platform,
+  and `decdn==0.1.0` still installs.
+- Remove the trusted publisher for `decdn/sdk-python`. While it is there, a
+  release of that repository can take the name over from this package.
 
 ## Recovery
 
@@ -617,13 +653,15 @@ package version by digest and treats tags as metadata on it, so deleting the
 wrong version removes the image behind every tag pointing at it, `latest`
 included. Match the digest against that image's digest file before deleting anything.
 
-**Crates are already on crates.io.** Then the version is spent: it cannot be
-re-cut, because `cargo publish` will refuse to replace it and no amount of
-deleting tags or releases frees it. Do not delete the tag. Yank the affected
-crates (`cargo yank`, or each crate's page on crates.io) so nothing new
-resolves to them, then cut the *next* patch version with the fix. This is why
-the crates.io upload is the last irreversible step, after every other artifact
-is verified and published — everything before it is reversible.
+**Anything is already on crates.io or PyPI.** Then the version is spent, even if
+only one of them has it, or only one file of it. No amount of deleting tags or
+releases frees it. `cargo publish` refuses to replace a crate. The PyPI upload
+skips a file name that is there, so a version cut again would end green with the
+old wheels still served. Do not delete the tag. Yank the affected crates
+(`cargo yank`, or each crate's page on crates.io) and the PyPI release so nothing
+new resolves to them, then cut the *next* patch version with the fix. This is why
+the two uploads are the last irreversible steps, after every other artifact is
+verified and published — everything before them is reversible.
 
 ## Before open-sourcing
 

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Fail unless a directory holds exactly the wheels a release of `decdn` ships.
 
-A platform without a wheel gets no package at all: there is no source
-distribution, because the crate builds only inside its workspace. And a file on
-PyPI can never be replaced. So before an upload, the directory must hold one
-wheel for each platform in PLATFORMS and nothing else, all at one version. With
---version, that version must be the release's.
+On a platform without a wheel, pip installs an older version that fits, or
+fails: there is no source distribution. And a file on PyPI can never be
+replaced. So before an upload, the directory must hold one wheel for each
+platform in PLATFORMS and nothing else, all at one version. With --version, that
+version must be the release's. Without a directory, only the version is checked.
 
-Run: python3 .github/scripts/check_wheels.py <dir> [--version 0.4.0]
+Run: python3 .github/scripts/check_wheels.py [<dir>] [--version 0.4.0]
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def check(names: list[str], version: str | None) -> list[str]:
     if version is not None:
         expected = pep440(version)
         if expected is None:
-            return [f"{version} has no Python spelling"]
+            return [f"{version}: a pre-release is -alpha.N, -beta.N or -rc.N; no other goes to PyPI"]
     found: dict[str, list[str]] = {platform: [] for platform in PLATFORMS}
     versions: set[str] = set()
     for name in names:
@@ -76,9 +76,23 @@ def check(names: list[str], version: str | None) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("directory", type=Path)
+    parser.add_argument("directory", type=Path, nargs="?")
     parser.add_argument("--version", help="the release's version, as its tag spells it")
     args = parser.parse_args()
+    if args.directory is None:
+        if args.version is None:
+            parser.error("give a directory, a --version, or both")
+        if pep440(args.version) is None:
+            print(f"error: {check([], args.version)[0]}", file=sys.stderr)
+            return 1
+        return 0
+    if not args.directory.is_dir():
+        print(
+            f"error: no wheels in {args.directory}: GitHub keeps a run's wheels for 7 days."
+            " Dispatch publish-pypi.yml again to build them anew",
+            file=sys.stderr,
+        )
+        return 1
     names = sorted(path.name for path in args.directory.iterdir())
     errors = check(names, args.version)
     for error in errors:

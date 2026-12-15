@@ -405,13 +405,19 @@ Note the fetch above used the git remote \`origin\`, while this compares against
 the GitHub API for $REPO; if DECDN_REPO points somewhere your origin does not,
 reconcile those first."
 
+# What starts the two uploads by hand, for a release that went out without them.
+START_UPLOADS="  gh workflow run publish-crates.yml --repo $REPO --ref main -f tag=$TAG
+  gh workflow run publish-pypi.yml --repo $REPO --ref main -f tag=$TAG"
+
 IS_DRAFT=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft) || die \
   "could not read release $TAG from $REPO.
 Either the workflow has not created the draft yet, or gh cannot reach GitHub.
 Check: gh release view $TAG --repo $REPO"
 case "$IS_DRAFT" in
   true) ;;
-  false) die "release $TAG is already published; nothing to do" ;;
+  false) die "release $TAG is already published, so there is nothing to sign.
+If its crates.io or PyPI upload did not start, start it (repeating one is safe):
+$START_UPLOADS" ;;
   *) die "unexpected isDraft value from gh: '$IS_DRAFT' (expected true or false)" ;;
 esac
 
@@ -799,7 +805,9 @@ fi
 gh release edit "$TAG" --repo "$REPO" --draft=false ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} || die \
   "signatures are uploaded, but the release is STILL A DRAFT; ${PROMOTED_NOTE}.
 Re-run this script, or publish manually:
-gh release edit $TAG --repo $REPO --draft=false ${PRERELEASE_FLAG[*]+"${PRERELEASE_FLAG[*]}"}"
+  gh release edit $TAG --repo $REPO --draft=false ${PRERELEASE_FLAG[*]+"${PRERELEASE_FLAG[*]}"}
+and then start the uploads, which this script did not reach:
+$START_UPLOADS"
 
 # ---- crates.io and PyPI ----------------------------------------------------
 

@@ -1,7 +1,7 @@
 """Regression tests for check-release-signed.sh.
 
-A crates.io version can never be replaced, so the publish-crates workflow
-uploads nothing until the release carries every signature a client checks,
+A version on crates.io or PyPI can never be replaced, so publish-crates and
+publish-pypi upload nothing until the release carries every signature a client checks,
 and SHA256SUMS.asc verifies against KEYS. These run the real script with a
 `gh` shim that serves a scratch release, and a scratch gpg home whose keys
 sign it.

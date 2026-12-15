@@ -19,6 +19,7 @@ on:
     branches: [main]
     paths:
       - 'crates/ffi/**'
+      - 'Cargo.lock'
       - '.github/workflows/wheels.yml'
       - '.github/scripts/build-wheel-linux.sh'
       - '.github/scripts/check_wheels.py'
@@ -78,31 +79,27 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
+          # uv runs the build of what users install, so it is pinned, to a version
+          # whose checksum the action carries.
+          version: 0.13.12
+          require-checksums: true
 
       - name: Build (Linux)
         if: runner.os == 'Linux'
         run: .github/scripts/build-wheel-linux.sh src
 
-      # `shell: bash`: the Windows runners default to pwsh.
+      # The source's own rust-toolchain.toml picks the compiler here, so that
+      # toolchain needs the target. `shell: bash`: the Windows runners default
+      # to pwsh.
       - name: Build
         if: runner.os != 'Linux'
         shell: bash
         working-directory: src
-        run: uvx maturin@1.16.0 build --release --locked --target "$TARGET" --manifest-path crates/ffi/Cargo.toml
+        run: |
+          rustup target add "$TARGET"
+          uvx maturin@1.16.0 build --release --locked --target "$TARGET" --manifest-path crates/ffi/Cargo.toml
         env:
           TARGET: ${{ matrix.target }}
-
-      # The oldest Python the package supports loads the library and calls it.
-      - name: Import it
-        if: matrix.smoke
-        shell: bash
-        working-directory: src/target/wheels
-        run: |
-          wheel=$(ls decdn-*.whl)
-          uv run --no-project --isolated --python 3.11 --with "./$wheel" python -c '
-          import decdn
-          assert decdn.address_of(bytes([7]) * 32) == "0x4a62316623ad457F02cDC5D997deD67a383EC569"
-          '
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -111,6 +108,18 @@ jobs:
           if-no-files-found: error
           # Long enough to re-run publish-pypi.yml's upload alone.
           retention-days: 7
+
+      # After the upload, so nothing runs between the build and the artifact. A
+      # failure still fails the job, and publish-pypi.yml uploads nothing. The
+      # Python is the oldest the package supports.
+      - name: Load it and open a client
+        if: matrix.smoke
+        shell: bash
+        working-directory: src/target/wheels
+        run: |
+          wheel=$(ls decdn-*.whl)
+          uv run --no-project --isolated --python 3.11 --with "./$wheel" \
+            python ../../crates/ffi/smoke.py
 
   check:
     name: Every platform has its wheel

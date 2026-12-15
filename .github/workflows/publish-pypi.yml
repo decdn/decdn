@@ -1,4 +1,5 @@
 name: Publish to PyPI
+run-name: Publish to PyPI (${{ inputs.tag }})
 
 # Publishes the `decdn` Python package to PyPI once a maintainer has signed the
 # release. scripts/sign-release.sh dispatches this workflow on `main` with the
@@ -17,7 +18,9 @@ name: Publish to PyPI
 # token. `prepare` checks the release, `wheels` runs the build, and `publish`
 # holds `id-token: write` and only uploads.
 #
-# Re-running is safe: the upload skips each file PyPI already has.
+# Re-running for the same tag is safe: the upload skips each file name PyPI
+# already has. It does not compare the bytes, so a tag that was cut again under
+# the same version would leave the old wheels up (RELEASING.md § Recovery).
 on:
   workflow_dispatch:
     inputs:
@@ -75,6 +78,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check that the version has a wheel spelling
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: python3 .github/scripts/check_wheels.py --version "$VERSION"
 
       # Full fetch: `git verify-tag` needs the annotated tag object.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,3 +159,11 @@ jobs:
         with:
           packages-dir: dist/
           skip-existing: true
+      - name: Say how to finish a failed upload
+        if: failure()
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          echo "::error::the PyPI upload of $TAG did not finish. Files it uploaded stay" \
+               "up, so some platforms can be without a wheel. Re-run the failed job, or" \
+               "run: gh workflow run publish-pypi.yml --ref main -f tag=$TAG"

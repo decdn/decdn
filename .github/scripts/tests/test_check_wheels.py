@@ -60,7 +60,7 @@ def test_two_wheels_for_one_platform_fail() -> None:
 )
 def test_any_other_file_fails(stray: str) -> None:
     [error] = check_wheels.check([*wheels(), stray], None)
-    assert stray in error
+    assert error == f"{stray} is not a wheel a release ships"
 
 
 def test_another_version_fails() -> None:
@@ -79,8 +79,21 @@ def test_a_pre_release_is_spelled_as_python_does(tag: str, python: str) -> None:
     assert check_wheels.check(wheels(python), tag) == []
 
 
-def test_a_version_python_cannot_spell_fails() -> None:
-    assert check_wheels.check(wheels(), "0.4.0-test-one") == ["0.4.0-test-one has no Python spelling"]
+# maturin builds some of these: `-1` as 0.4.0.post1, which pip takes for a final
+# release, and `-rc` as 0.4.0rc0.
+@pytest.mark.parametrize("version", ["0.4.0-test-one", "0.4.0-1", "0.4.0-rc", "0.4.0-dev.1"])
+def test_another_pre_release_is_refused(
+    version: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    [error] = check_wheels.check(wheels(), version)
+    assert error.startswith(f"{version}: a pre-release is")
+    assert run(monkeypatch, "--version", version) == 1
+    assert error in capsys.readouterr().err
+
+
+def run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
+    monkeypatch.setattr(sys, "argv", ["check_wheels.py", *args])
+    return check_wheels.main()
 
 
 def test_the_command_reports_by_its_exit_code(
@@ -88,7 +101,21 @@ def test_the_command_reports_by_its_exit_code(
 ) -> None:
     for name in wheels():
         (tmp_path / name).touch()
-    monkeypatch.setattr(sys, "argv", ["check_wheels.py", str(tmp_path), "--version", "0.4.0"])
-    assert check_wheels.main() == 0
+    assert run(monkeypatch, str(tmp_path)) == 0
+    assert run(monkeypatch, str(tmp_path), "--version", "0.4.0") == 0
+    assert run(monkeypatch, str(tmp_path), "--version", "0.4.1") == 1
     (tmp_path / wheels()[0]).unlink()
-    assert check_wheels.main() == 1
+    assert run(monkeypatch, str(tmp_path)) == 1
+
+
+def test_the_command_checks_a_version_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert run(monkeypatch, "--version", "0.4.0-rc.1") == 0
+    with pytest.raises(SystemExit):
+        run(monkeypatch)
+
+
+def test_a_missing_directory_says_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(monkeypatch, str(tmp_path / "dist")) == 1
+    assert "Dispatch publish-pypi.yml again" in capsys.readouterr().err

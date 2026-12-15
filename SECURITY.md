@@ -175,8 +175,8 @@ The `decdn` binary in `ghcr.io/decdn/decdn:<version>` is the same file.
 The library crates and both binaries are also published to crates.io
 (`decdn-node`, `decdn-cli` and the crates they depend on). **Those artifacts
 carry no maintainer signature** — crates.io has no detached-signature mechanism,
-and the `.crate` files are built and uploaded from a maintainer's machine after
-the GitHub Release is signed, not from the signed archives.
+and CI builds the `.crate` files from the signed tag after the GitHub Release is
+signed, not from the signed archives.
 
 If you need the guarantees described above, use the GitHub Release: its
 `SHA256SUMS` and container digest are what a maintainer signs. `cargo install`
@@ -193,6 +193,15 @@ original alongside it as `Cargo.toml.orig`.
 tar xzOf decdn-cli-<version>.crate decdn-cli-<version>/.cargo_vcs_info.json
 git rev-parse v<version>^{commit}
 ```
+
+### The Python package on PyPI
+
+The `decdn` wheels **carry no maintainer signature**, and `SHA256SUMS` does not
+cover them. CI builds them from the signed tag after the GitHub Release is
+signed. PyPI serves each with an attestation that names the workflow
+`publish-pypi.yml` in `decdn/decdn`. The commit in the attestation is the `main`
+commit that workflow ran from, not the tag's. Version 0.1.0 is another package:
+it comes from [decdn/sdk-python](https://github.com/decdn/sdk-python).
 
 ### `cargo binstall`
 

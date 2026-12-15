@@ -219,7 +219,7 @@ def test_missing_local_action_fails(tmp_path: Path) -> None:
 
 
 def test_reusable_workflow_is_checked_as_a_workflow(tmp_path: Path) -> None:
-    call = "jobs:\n  build:\n    uses: ./.github/workflows/security.yml\n"
+    call = "jobs:\n  call:\n    uses: ./.github/workflows/security.yml\n"
     release = swap(RELEASE, "jobs:\n", call, 1)
     assert errors_for(tmp_path / "pinned", release=release) == []
     floating = swap(SECURITY, f"trivy-action@{OTHER_SHA}", "trivy-action@v0")
@@ -228,7 +228,7 @@ def test_reusable_workflow_is_checked_as_a_workflow(tmp_path: Path) -> None:
 
 
 def test_reusable_workflow_without_a_row_fails(tmp_path: Path) -> None:
-    call = "jobs:\n  build:\n    uses: ./.github/workflows/other.yml\n"
+    call = "jobs:\n  call:\n    uses: ./.github/workflows/other.yml\n"
     errors = errors_for(tmp_path, release=swap(RELEASE, "jobs:\n", call, 1))
     assert errors and ".github/workflows/other.yml" in errors[0]
 

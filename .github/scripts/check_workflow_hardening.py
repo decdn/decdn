@@ -46,7 +46,9 @@ and installs the newest slither, astral-sh/setup-uv with no `version`
 installs the newest uv, cargo-semver-checks-action installs the `stable`
 toolchain and the newest cargo-semver-checks, and a setup-node or
 setup-python version such as `'24'` takes the newest patch. Each runs under
-a read-only token.
+a read-only token. One does not: pypa/gh-action-pypi-publish runs the GHCR image
+tagged with its own commit SHA, has no input for a digest, and holds
+`id-token: write` in publish-pypi.yml.
 
 Text, not YAML: the files are read with the standard library only, line by
 line with comments stripped, so a commented-out step is not a site. The shapes
