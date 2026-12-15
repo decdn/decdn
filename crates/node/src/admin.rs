@@ -863,7 +863,7 @@ impl AdminRpcServer for AdminRpcImpl {
         };
 
         // `load_all` on the redb-backed store is blocking I/O (the store
-        // trait is sync per ADR appendix-poc-production-seams §1). Run it
+        // trait is sync). Run it
         // on the blocking pool so we don't stall a runtime worker, then
         // build the wire DTOs off the loaded `Vec` — the cheap part. A
         // store failure surfaces as a specific RPC error so the operator
@@ -952,7 +952,7 @@ impl AdminRpcServer for AdminRpcImpl {
         };
 
         // `load_all` on the redb-backed store is blocking I/O (the store trait
-        // is sync per ADR appendix-poc-production-seams §1). Run it on the
+        // is sync). Run it on the
         // blocking pool so we don't stall a runtime worker.
         let store = Arc::clone(&store.0);
         let load = tokio::task::spawn_blocking(move || store.load_all())

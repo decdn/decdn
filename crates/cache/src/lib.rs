@@ -28,8 +28,7 @@
 //! This crate has no payment logic, so it runs on its own for local
 //! development and tests. A paid node-to-node pull fills the store through
 //! [`CacheStore`]: the node's pull leg pays a peer over `cdn/client/v1` and
-//! the engine verifies what lands. The crate has no mode branching. The node's wiring layer picks the backends
-//! ([PoC/production seams]).
+//! the engine verifies what lands. The node's wiring layer picks the backends.
 //!
 //! # Features
 //!
@@ -41,8 +40,6 @@
 //! binary that only stores and serves blobs stays small.
 //!
 //! [ADR 040]: https://github.com/decdn/decdn/blob/main/adr/040-cache-policy.md
-//! [PoC/production seams]: https://github.com/decdn/decdn/blob/main/adr/appendix-poc-production-seams.md
-
 pub mod cache_store;
 pub mod circuit_breaker;
 pub mod engine;
