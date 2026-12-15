@@ -296,6 +296,14 @@ A node refuses a hash on a followed regional list with `Declined` ([ADR 005 § O
 
 A client removes the refusing node for this hash for the rest of the fetch, and tries other nodes. A regional list binds only the nodes that follow it, and a local entry binds only one node. When every candidate refuses `Declined`, the fetch ends early with "no node will serve this" ([ADR 039 § Failure handling](039-multi-source-parallel-fetch.md#failure-handling-reassign-only-tail)).
 
+### Gateways
+
+An HTTP gateway ([Appendix: Public HTTP Gateway](appendix-gateway.md#appendix-public-http-gateway)) keeps a cache, so it follows regional lists too. It runs the same snapshot and ledger poll as a node ([§ Enumerating the deny-set](#enumerating-the-deny-set), [§ Following the mutation ledger](#following-the-mutation-ledger)). A gateway has no `regionHint` on chain. It follows the list of its own configured region (`--region` or `identity.region`) and of each region in `[content] regions`. A gateway with no region follows no list.
+
+The gateway reads its first snapshot before it serves. A gateway that cannot read the snapshot does not start. A failed poll keeps the tag set that the gateway holds.
+
+A request for a listed hash gets HTTP 451. The gateway checks the hash before a pull and before a cache read. It checks the requested hash and the hash of each entry that it serves, so a listed manifest refuses its whole bundle. On each pass the gateway also gives the tag set to its cache and evicts each held blob whose tag is listed. A later `removeTag` lifts the refusal and leaves the eviction in place.
+
 ## Consequences
 
 ### Positive

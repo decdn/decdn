@@ -205,6 +205,8 @@ self-replace = { workspace = true }
 decdn-incentive = { workspace = true, features = ["redb", "test-util"] }
 # `ScriptedSource` and `StaticSources` drive the acquire loop in unit tests.
 decdn-client = { workspace = true, features = ["test-util"] }
+# The gateway's notice-list tests seed its cache with whole blobs.
+decdn-cache = { workspace = true, features = ["test-util"] }
 # The gateway cache store's tests feed it bao through an in-memory reader.
 iroh-io = { workspace = true }
 # Integration tests in `tests/admin_rpc.rs` exercise the loopback admin

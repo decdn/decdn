@@ -250,6 +250,7 @@ async fn test_gateway_cached(
         manifests: std::sync::Mutex::new(ManifestCache::default()),
         not_manifests: std::sync::Mutex::new(NotManifests::default()),
         missing: std::sync::Mutex::default(),
+        listed: Arc::default(),
         manifest_fills: decdn_cache::Flights::default(),
         manifest_buffer: Semaphore::new(MANIFEST_BUFFER_BYTES),
         hosts: allowed_hosts("127.0.0.1:8484".parse().unwrap()),
@@ -2158,6 +2159,108 @@ async fn a_public_site_serves_to_anyone() {
         Some("text/html; charset=utf-8")
     );
     assert_eq!(page.header(header::CONTENT_SECURITY_POLICY), None);
+}
+
+/// The deny tags a notice list carries for `hashes`.
+fn listing(hashes: &[[u8; 32]]) -> std::collections::HashSet<[u8; 32]> {
+    hashes.iter().map(decdn_protocol::deny_tag).collect()
+}
+
+/// A listed blob answers 451 before any pull or size lookup.
+#[tokio::test]
+async fn a_listed_blob_is_unavailable_for_legal_reasons() {
+    let (gateway, caps, proofs) = recording_gateway_proving(
+        HashMap::from([(BLOB, Reply::Bytes(b"raw".to_vec()))]),
+        HashMap::new(),
+        &[],
+        1,
+    )
+    .await;
+    gateway.listed.set(listing(&[BLOB]));
+    let (status, body) = get(&gateway, &format!("/{}", alloy::hex::encode(BLOB))).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "a regional notice list names this blob\n"
+        )
+    );
+    assert!(caps.lock().unwrap().is_empty(), "no pull");
+    assert!(proofs.lock().unwrap().is_empty(), "no size lookup");
+}
+
+/// A listed entry of a site answers 451, the rest of the site is served, and
+/// a listed manifest takes the whole site.
+#[tokio::test]
+async fn a_listed_entry_or_manifest_is_unavailable_for_legal_reasons() {
+    let (gateway, _logs, host) = public_gateway().await;
+    gateway.listed.set(listing(&[ENTRY]));
+    let entry = request(&gateway, &host, "/a.txt", &[]).await;
+    assert_eq!(entry.status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    let page = request(&gateway, &host, "/", &[]).await;
+    assert_eq!(page.status, StatusCode::OK);
+
+    gateway.listed.set(listing(&[BLOB]));
+    let page = request(&gateway, &host, "/", &[]).await;
+    assert_eq!(page.status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    // A tag that leaves the list lifts the refusal.
+    gateway.listed.set(listing(&[]));
+    let entry = request(&gateway, &host, "/a.txt", &[]).await;
+    assert_eq!((entry.status, entry.body.as_str()), (StatusCode::OK, "abc"));
+}
+
+/// A listed entry the cache holds whole answers 451, not a cache hit.
+#[tokio::test]
+async fn a_listed_entry_the_cache_holds_is_not_served() {
+    let (gateway, _logs, host) = public_gateway().await;
+    let first = request(&gateway, &host, "/a.txt", &[]).await;
+    assert_eq!(first.status, StatusCode::OK);
+    gateway.listed.set(listing(&[ENTRY]));
+    let again = request(&gateway, &host, "/a.txt", &[]).await;
+    assert_eq!(again.status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+}
+
+/// A gateway follows its own region and `[content] regions`, each once, from
+/// the configured `ContentBlacklist`; with no region it follows none.
+#[test]
+fn a_gateway_follows_its_region_and_the_configured_ones() {
+    let chain = ChainConfig::new(
+        decdn_client::session::GovernanceChain {
+            rpc_url: "http://127.0.0.1:1".to_owned(),
+            chain_id: 421_614,
+            operator_registry: Address::repeat_byte(2),
+        },
+        vec![decdn_client::session::PaymentPoolChain {
+            rpc_url: "http://127.0.0.1:1".to_owned(),
+            deployment: TEST_POOL,
+        }],
+    )
+    .unwrap();
+    let file: FileConfig = toml::from_str(
+        "[blockchain]\ncontent_blacklist_address = \"0x00000000000000000000000000000000000000cc\"\n\
+         content_blacklist_poll_interval_sec = 60\n[content]\nregions = [\"fr\", \"DE\"]\n",
+    )
+    .unwrap();
+    let follow = follow_lists(Some("DE"), &file, &chain).unwrap().unwrap();
+    let codes: Vec<String> = follow.regions.iter().map(ToString::to_string).collect();
+    assert_eq!(codes, ["DE", "FR"]);
+    assert_eq!(follow.content_blacklist, Address::with_last_byte(0xcc));
+    assert_eq!(follow.poll, Duration::from_secs(60));
+    assert_eq!(follow.rpc_url, "http://127.0.0.1:1");
+
+    assert!(
+        follow_lists(None, &FileConfig::default(), &chain)
+            .unwrap()
+            .is_none()
+    );
+    let bad: FileConfig = toml::from_str("[content]\nregions = [\"XX1\"]\n").unwrap();
+    assert!(follow_lists(None, &bad, &chain).is_err());
+    let slow: FileConfig = toml::from_str(
+        "[blockchain]\ncontent_blacklist_address = \"0x00000000000000000000000000000000000000cc\"\n\
+         content_blacklist_poll_interval_sec = 301\n",
+    )
+    .unwrap();
+    assert!(follow_lists(Some("DE"), &slow, &chain).is_err());
 }
 
 /// A public gateway answers its capability API on its bare host, to any

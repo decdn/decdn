@@ -208,6 +208,7 @@ The answers:
 | Status | When | Carries |
 |--------|------|---------|
 | 404 | No node holds the blob. | A text body. |
+| 451 | A regional notice list that the gateway follows names the blob (see [Notice lists](#notice-lists)). | A text body. |
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
 | 502 | The upstream pull failed. | A bare body. The detail is in the log. |
 | 429 | The pull queue is full, or the manifest buffer budget is spent. | `Retry-After`, a text body. |
@@ -345,6 +346,24 @@ navigation to a site origin with `Sec-Fetch-Site: cross-site` or
 other page can send, and the page cannot be framed. The consent covers one
 navigation, and the gateway records nothing. A public gateway shows no
 interstitial.
+
+## Notice lists
+
+The gateway follows the regional notice lists of `ContentBlacklist`, as a
+node does
+([ADR 011 § Gateways](011-content-takedown.md#gateways)). It follows the
+list of its own region (`--region` or `identity.region`) and of each region
+in `[content] regions`. It reads the lists from the governance chain, at the
+address `blockchain.content_blacklist_address` or the known chain gives, every
+`blockchain.content_blacklist_poll_interval_sec` (300 by default, at most
+300). A public gateway that follows no region logs a warning at start.
+
+The gateway reads its first snapshot before it serves, and does not start
+when it cannot read it. A request for a listed hash answers 451 before any
+pull and before any cache read. The gateway checks the requested hash and
+the hash of each entry that it serves. A listed manifest thus refuses its
+whole bundle, and a listed entry refuses only that entry. Each pass also
+evicts each listed blob that the cache holds.
 
 ## Metrics
 
