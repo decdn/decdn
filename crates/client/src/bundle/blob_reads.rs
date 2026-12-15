@@ -6,7 +6,9 @@
 //! read-ahead past the last read. A read elsewhere is answered from the store
 //! when the store holds its bytes; otherwise the run ends and another starts at
 //! the read's offset. Every run of one reader fills the same store and fetches
-//! only what is missing, so no byte is paid for twice.
+//! only what is missing from it, so no stored byte is paid for twice. A run
+//! that ends in the middle of its fetch loses what it had paid for and not
+//! stored yet, which lies within its read-ahead.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -43,8 +45,8 @@ pub struct BlobRead {
 #[non_exhaustive]
 pub struct BlobPart {
     /// Verified bytes from the read's offset: at least one and at most
-    /// [`BlobRead::max_len`], or none at or past the end of the blob. At most
-    /// 1 MiB.
+    /// [`BlobRead::max_len`], and at most 1 MiB. None at or past the end of the
+    /// blob, and for a `max_len` of 0.
     pub bytes: Bytes,
     /// The blob's size.
     pub total_bytes: u64,
@@ -68,6 +70,8 @@ pub(super) struct FailedRead {
     /// The fetch had already failed when the read came: no read waited on it,
     /// and this one has not been tried.
     pub(super) untried: bool,
+    /// Whether the server answered another read before this one.
+    pub(super) answered: bool,
 }
 
 /// A read's error, and whether the fetch failed before the read
@@ -178,6 +182,7 @@ where
         reads: &mut mpsc::Receiver<BlobRead>,
         cancel: &CancellationToken,
     ) -> Result<(), FailedRead> {
+        let mut answered = false;
         let served = loop {
             let answer = tokio::select! {
                 biased;
@@ -193,12 +198,14 @@ where
                     // A caller that has left meanwhile finds the bytes in the
                     // store if it reads them again.
                     let _left = read.reply.send(Ok(BlobPart::new(bytes, self.size)));
+                    answered = true;
                 }
                 Some(Err(Fault { error, untried })) => {
                     break Err(FailedRead {
                         read,
                         error,
                         untried,
+                        answered,
                     });
                 }
             }
@@ -224,6 +231,11 @@ where
             return Ok(Bytes::new());
         }
         if let Some(run) = &mut self.run {
+            if run.drive.has_failed()
+                && let Some(held) = run.reader.held(offset, max_len).await?
+            {
+                return Ok(held);
+            }
             if let Some(error) = run.drive.take_error() {
                 return Err(Fault {
                     error,

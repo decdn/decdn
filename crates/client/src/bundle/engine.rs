@@ -1339,6 +1339,54 @@ fn blob_rerun(err: &anyhow::Error, rerun: Option<PoolReplaced>) -> Option<PoolRe
     }
 }
 
+/// What a reader does about a read that a pass failed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextTry {
+    /// Try it against the pool that a funding recovery step opened.
+    Replaced(PoolReplaced),
+    /// Start the passes afresh: the fetch failed while nobody read.
+    Afresh,
+    /// Try it on the next pool a holder is routed to.
+    NextPool,
+    /// Give it the error: an escrow is in doubt, and another pass could send a
+    /// second one beside it.
+    Fail,
+}
+
+/// What to do about a read that a pass failed on with `error`. `untried` is
+/// [`FailedRead::untried`], `in_doubt` is [`PullCtx::escrow_in_doubt`], and
+/// `rerun` is the replacement the pass already ran against.
+fn next_try(
+    error: &anyhow::Error,
+    untried: bool,
+    in_doubt: bool,
+    rerun: Option<PoolReplaced>,
+) -> NextTry {
+    if in_doubt {
+        return NextTry::Fail;
+    }
+    match blob_rerun(error, rerun) {
+        Some(new) => NextTry::Replaced(new),
+        None if untried => NextTry::Afresh,
+        None => NextTry::NextPool,
+    }
+}
+
+/// The bytes of `read` that a reader's store for the blob `hash` holds, if it
+/// holds any.
+///
+/// # Errors
+///
+/// The store cannot open or be read.
+async fn stored(
+    stores: &ScratchStores<'_>,
+    (hash, size): ([u8; 32], crate::ProvenSize),
+    read: &BlobRead,
+) -> anyhow::Result<Option<Bytes>> {
+    let store = crate::StreamStores::open(stores, hash, size.get()).await?;
+    crate::streamer::held_bytes(&store, read.offset, read.max_len).await
+}
+
 /// Whether `read` is answered by the blob's `size` alone: it asks for no byte,
 /// or starts at or past the end.
 const fn asks_no_byte(read: &BlobRead, size: crate::ProvenSize) -> bool {
@@ -1987,6 +2035,20 @@ impl<P: Provider + Clone> PullCtx<P> {
         self.passes.start(self.pass.pool.deployment);
     }
 
+    /// Start the passes afresh for an application that asks again after a
+    /// failure. It may have funded the wallet or swapped in a credential since,
+    /// so each node that refused the funds is asked again, and each pool may
+    /// take a funding recovery step. An unconfirmed escrow still refuses every
+    /// deposit.
+    fn ask_again(&mut self) {
+        self.health.clear_unaffordable();
+        for pass in std::iter::once(&self.pass).chain(self.parked.values()) {
+            pass.recovery.ask_again();
+            pass.funding.clear_shortfall();
+        }
+        self.restart_passes();
+    }
+
     /// Move the run onto pool `next` for the next pass. A pool an earlier
     /// pass paid through comes back with its lanes and funding facts; a new
     /// one is connected and its token read. The pool it leaves is parked.
@@ -2180,8 +2242,8 @@ impl<P: Provider + Clone> PullCtx<P> {
     }
 
     /// Serve `reads` of the blob `hash` until they close or `cancel` fires,
-    /// and say how it ended. The bytes gather in a store in `scratch`, removed
-    /// at the end.
+    /// and say how it ended. The bytes gather in a store in a subdirectory of
+    /// `scratch`, removed at the end.
     ///
     /// The reader runs one pass per pool that a holder is routed to, and once
     /// more against a pool a funding recovery step opened, as
@@ -2199,7 +2261,8 @@ impl<P: Provider + Clone> PullCtx<P> {
         cancel: &CancellationToken,
     ) -> BundleEnd {
         self.restart_passes();
-        let stores = ScratchStores::new(scratch);
+        let scratch = scratch.join(blake3::Hash::from_bytes(hash).to_hex().as_str());
+        let stores = ScratchStores::new(&scratch);
         let mut config = PullConfig::new();
         if let Some(bytes) = read_ahead {
             config = config.with_read_ahead_bytes(bytes);
@@ -2224,6 +2287,14 @@ impl<P: Provider + Clone> PullCtx<P> {
                 let _left = read.reply.send(Ok(BlobPart::new(Bytes::new(), size)));
                 continue;
             }
+            // After a failed pass: what the store holds needs no node.
+            if let Some(size) = size
+                && let Some(held) = stored(&stores, (hash, size), &read).await.transpose()
+            {
+                let part = held.map(|bytes| BlobPart::new(bytes, size));
+                let _left = read.reply.send(part);
+                continue;
+            }
             let pass = &mut self.pass;
             leave_carried_replacement(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
             let served = self
@@ -2233,10 +2304,15 @@ impl<P: Provider + Clone> PullCtx<P> {
                 read,
                 error,
                 untried,
+                answered,
             }) = served
             else {
                 break;
             };
+            if answered {
+                // The pool it ran against served, so a replacement is a new one.
+                rerun = None;
+            }
             let retry = self.retry_stream(&error, untried, &mut rerun);
             match cancel.run_until_cancelled(retry).await {
                 None => break,
@@ -2246,7 +2322,7 @@ impl<P: Provider + Clone> PullCtx<P> {
                     if self.escrow_in_doubt() {
                         break;
                     }
-                    self.restart_passes();
+                    self.ask_again();
                 }
             }
         }
@@ -2266,37 +2342,38 @@ impl<P: Provider + Clone> PullCtx<P> {
     }
 
     /// Set up the pass after one that ended with `error`, for the read it left
-    /// unanswered: against the pool a funding recovery step opened (`rerun`
-    /// holds it, so a second replacement in a row ends there), afresh when the
-    /// read is `untried` and no escrow is in doubt, or on the next pool a
-    /// holder is routed to. `false` when none is left, so the read gets
-    /// `error`.
+    /// unanswered ([`next_try`]). `rerun` holds the pool a funding recovery
+    /// step opened, so a second replacement in a row ends there. `false` when
+    /// no pass is left, so the read gets `error`.
     async fn retry_stream(
         &mut self,
         error: &anyhow::Error,
         untried: bool,
         rerun: &mut Option<PoolReplaced>,
     ) -> bool {
-        if let Some(new) = blob_rerun(error, *rerun) {
-            if let Some(observer) = &self.observer {
-                observer.pool_replaced(&new);
-            }
-            let pass = &mut self.pass;
-            start_pass_on_new_pool(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
-            *rerun = Some(new);
-            return true;
-        }
+        let next = next_try(error, untried, self.escrow_in_doubt(), *rerun);
         *rerun = None;
-        if untried && !self.escrow_in_doubt() {
-            // The fetch failed while nobody read.
-            tracing::debug!(
-                error = %sanitize_err_chain(error),
-                "a stream's read-ahead failed between reads; the next read starts again"
-            );
-            self.restart_passes();
-            return true;
+        match next {
+            NextTry::Replaced(new) => {
+                if let Some(observer) = &self.observer {
+                    observer.pool_replaced(&new);
+                }
+                let pass = &mut self.pass;
+                start_pass_on_new_pool(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+                *rerun = Some(new);
+                true
+            }
+            NextTry::Afresh => {
+                tracing::debug!(
+                    error = %sanitize_err_chain(error),
+                    "a stream's read-ahead failed between reads; the next read starts again"
+                );
+                self.ask_again();
+                true
+            }
+            NextTry::NextPool => self.next_blob_pool(error).await,
+            NextTry::Fail => false,
         }
-        self.next_blob_pool(error).await
     }
 
     /// Whether the run sent an `openPool` or `topUp` that no local record
@@ -2324,6 +2401,7 @@ impl<P: Provider + Clone> PullCtx<P> {
             read,
             error,
             untried: false,
+            answered: false,
         };
         // A holder refuses a range past the end, so a read in the middle of a
         // blob of unknown size asks for the size first.

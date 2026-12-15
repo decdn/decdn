@@ -114,7 +114,8 @@ impl PeerHealth {
     }
 
     /// Make every source priced out at the current funding usable again: a
-    /// swapped credential changes what the sources refused.
+    /// swapped credential, or an application that asks again, changes what the
+    /// sources refused.
     #[doc(hidden)]
     pub fn clear_unaffordable(&self) {
         for health in self.lock().values_mut() {

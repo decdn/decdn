@@ -106,13 +106,15 @@ The app pays with its download key and the token:
   `Client.stream(uri, key, capability, listener)` reads a blob, or one file of
   a bundle, without a destination: `BlobReader.read(offset, max_bytes)` at any
   offset, and `size()`. A player that seeks pays for what it plays and a
-  read-ahead, not for what it skips. `swap` and `running_low` work as for a
+  read-ahead at each place it plays from, not for a long stretch it skips. `swap` and `running_low` work as for a
   download. After `NewCapability`, the next read goes on once `swap` handed the
-  reader a new one.
+  reader a new one. A reader whose capability could not pay for the bundle's
+  file list has ended: open another. End one with `finish()`, which reports a
+  deposit that may not have arrived.
 
   The downloads and readers of one key run one after another, and an open
   reader holds its key. Give what must run at once a key each, with a
-  capability each. A swap to a key in use is refused.
+  capability each. A swap to a key in use fails with `KeyInUse`.
 
 How long a download key lives, and whether it survives a restart, is the app's
 choice. A new key needs a new capability.

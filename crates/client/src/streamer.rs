@@ -126,16 +126,15 @@ impl<'a> ScratchStores<'a> {
         }
     }
 
-    /// Stop the store and remove its directory. A store no stream opened has
-    /// neither.
+    /// Stop the store and remove its directory, also what a failed open left.
     ///
     /// # Errors
     ///
-    /// The store cannot stop, or the directory cannot be removed.
+    /// The directory cannot be removed.
     pub(crate) async fn remove(self) -> anyhow::Result<()> {
         match self.dir.into_inner() {
             Some(dir) => dir.remove().await,
-            None => Ok(()),
+            None => crate::ranged_store::remove_store_dir(self.scratch).await,
         }
     }
 }
@@ -827,6 +826,12 @@ impl<S> StreamDrive<'_, S> {
         self.error.take()
     }
 
+    /// Whether the fetch ended with an error that [`Self::take_error`] still
+    /// holds.
+    pub(crate) const fn has_failed(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// Run the drive to its end and return the error the fetch ended with. A
     /// consumer that read to the end of the stream calls this before it reports
     /// success: after the last verified byte, the fetch still awaits its lane
@@ -941,6 +946,33 @@ async fn present_frontier<S: StreamStore>(store: &S, start: u64) -> anyhow::Resu
             .find(|&(run_start, len)| run_start <= start && start < run_start.saturating_add(len))
             .map_or(start, |(run_start, len)| run_start.saturating_add(len)),
     )
+}
+
+/// Up to `max_len` verified bytes at `offset` that `store` already holds, at
+/// most [`MAX_READ_CHUNK`]. `None` when it does not hold the byte at `offset`.
+///
+/// # Errors
+///
+/// A store fault.
+pub(crate) async fn held_bytes<S: StreamStore>(
+    store: &S,
+    offset: u64,
+    max_len: usize,
+) -> anyhow::Result<Option<Bytes>> {
+    let held = present_frontier(store, offset)
+        .await?
+        .saturating_sub(offset);
+    let len = held
+        .min(MAX_READ_CHUNK)
+        .min(u64::try_from(max_len).unwrap_or(u64::MAX));
+    if len == 0 {
+        return Ok(None);
+    }
+    let bytes = store
+        .read(offset, len)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("read held bytes"))?;
+    Ok(Some(bytes))
 }
 
 /// Wait until verified bytes past `cursor` are in the store, then read up to
@@ -1061,29 +1093,14 @@ impl<S: StreamStore> LiveReader<S> {
         self.state.consumed.notify_waiters();
     }
 
-    /// Up to `max_len` verified bytes at `offset` that the store already
-    /// holds, read apart from the stream: [`Self::position`] stays. `None`
-    /// when the store does not hold the byte at `offset`.
+    /// [`held_bytes`] of the stream's store, read apart from the stream:
+    /// [`Self::position`] stays.
     ///
     /// # Errors
     ///
     /// A store fault.
     pub(crate) async fn held(&self, offset: u64, max_len: usize) -> anyhow::Result<Option<Bytes>> {
-        let store = &self.state.store;
-        let held = present_frontier(store, offset)
-            .await?
-            .saturating_sub(offset);
-        let len = held
-            .min(MAX_READ_CHUNK)
-            .min(u64::try_from(max_len).unwrap_or(u64::MAX));
-        if len == 0 {
-            return Ok(None);
-        }
-        let bytes = store
-            .read(offset, len)
-            .await
-            .map_err(|e| anyhow::Error::new(e).context("read held bytes"))?;
-        Ok(Some(bytes))
+        held_bytes(&self.state.store, offset, max_len).await
     }
 
     /// The next verified bytes of the stream, at most `max_len` of them, once

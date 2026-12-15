@@ -3,14 +3,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alloy::primitives::{Address, B256};
+use alloy::primitives::{Address, B256, TxHash};
 use decdn_client::FundingEvent;
 use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
-use decdn_client::buyer_pool::UnconfirmedEscrows;
+use decdn_client::buyer_pool::{UnconfirmedEscrows, escrowed_but_untracked};
 use decdn_incentive::{Capability, operator_registry_domain};
+use futures_util::FutureExt as _;
 use tokio::sync::watch;
 
-use super::payment::Payer;
+use super::payment::{Payer, Payment};
 use super::worker::{ended, refuse_foreign, tell_running_low};
 use super::*;
 
@@ -418,10 +419,7 @@ async fn a_swap_takes_only_a_key_nothing_else_pays_with() {
     begins(&download).await;
     begins(&other).await;
     let err = download.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap_err();
-    assert!(
-        matches!(&err, GetError::InvalidArgument { reason } if reason.contains("another")),
-        "{err:?}"
-    );
+    assert_eq!(err, GetError::KeyInUse);
     other.cancel();
     soon(other.wait()).await.unwrap_err();
     // It is free as soon as the other one has ended.
@@ -473,7 +471,7 @@ async fn only_a_download_with_a_capability_takes_another() {
         delegated.swap(&KEY, &token(&new_key)).is_err(),
         "another key's"
     );
-    let Payer::Capability(slot) = &delegated.handle.payment.payer else {
+    let Payer::Capability(slot) = &delegated.handle.state.payment.payer else {
         panic!("a capability pays")
     };
     let expected = PrivateKeySigner::from_slice(&new_key).unwrap().address();
@@ -499,9 +497,65 @@ async fn only_a_download_with_a_capability_takes_another() {
     assert!(late.is_err(), "nothing pays with it any more");
 }
 
+/// The state of a download that pays with [`KEY`].
+fn state_of_key() -> State {
+    let payment = Payment::new(&KEY, None, &Arc::default()).unwrap();
+    State::new(CancellationToken::new(), payment)
+}
+
+/// Every end of a download names a deposit it left in doubt: a client opened
+/// anew could send another.
+#[test]
+fn a_download_that_ends_names_its_deposit_in_doubt() {
+    let nothing_sent = state_of_key();
+    nothing_sent
+        .deposits
+        .set(UnconfirmedEscrows::default())
+        .unwrap();
+    nothing_sent.end(Ok(()));
+    assert_eq!(nothing_sent.ended().now_or_never(), Some(Ok(())));
+    let other = GetError::Other {
+        reason: "no file".to_owned(),
+    };
+    for result in [Ok(()), Err(GetError::Cancelled), Err(other)] {
+        let sent = UnconfirmedEscrows::default();
+        let tx = TxHash::repeat_byte(0xab);
+        sent.hold_untracked_for_test(&escrowed_but_untracked(
+            "topped up by 5 USDC",
+            tx,
+            "disk full",
+        ));
+        let state = state_of_key();
+        state.deposits.set(sent).unwrap();
+        state.end(result.clone());
+        let Some(Err(GetError::DepositUnconfirmed { reason })) = state.ended().now_or_never()
+        else {
+            panic!("{result:?} hides the deposit");
+        };
+        assert!(reason.contains("topped up by 5 USDC"), "{reason}");
+        let cause = result.err().map_or_default(|err| err.to_string());
+        assert!(reason.contains(&cause), "{reason}");
+    }
+}
+
+/// A download swapped to another key while it waits in the queue starts on
+/// that key, and holds it.
+#[tokio::test]
+async fn a_swap_before_the_start_takes_the_key() {
+    let keys = Arc::default();
+    let pay = |key: &[u8; 32]| Arc::new(Payment::new(key, Some(token(key)), &keys).unwrap());
+    let (payment, other) = (pay(&KEY), pay(&OTHER_KEY));
+    payment.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap();
+    soon(payment.hold()).await;
+    let mut waits = Box::pin(other.hold());
+    assert!((&mut waits).now_or_never().is_none());
+    payment.release();
+    soon(waits).await;
+}
+
 #[test]
 fn a_download_reports_its_bytes() {
-    let state = State::new(CancellationToken::new());
+    let state = state_of_key();
     let progress = |received, total| Progress { received, total };
     assert_eq!(state.progress(), progress(0, None));
     state.plan(Some(100));
@@ -512,7 +566,7 @@ fn a_download_reports_its_bytes() {
     state.delivered("b", 500);
     assert_eq!(state.progress(), progress(100, Some(100)), "never past it");
     // Files that were in place report nothing.
-    let state = State::new(CancellationToken::new());
+    let state = state_of_key();
     state.plan(Some(100));
     state.end(Ok(()));
     assert_eq!(state.progress(), progress(100, Some(100)));
@@ -568,7 +622,6 @@ fn an_application_can_tell_the_errors_apart() {
 /// A pull that ended, but left files out, did not succeed.
 #[test]
 fn a_download_succeeds_with_every_file() {
-    let ended = |end, failures| ended(end, failures, &UnconfirmedEscrows::default());
     assert_eq!(ended(BundleEnd::Complete, vec![]), Ok(()));
     let files = vec![FileFailure {
         path: "a".to_owned(),

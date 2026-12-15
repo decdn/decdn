@@ -1102,6 +1102,25 @@ fn a_blob_fetch_runs_once_more_against_a_replaced_pool() {
     assert_eq!(blob_rerun(&give_up(), None), None);
 }
 
+/// A read that failed is tried again where that can help, and never once an
+/// escrow is in doubt.
+#[test]
+fn a_failed_read_is_tried_again_unless_an_escrow_is_in_doubt() {
+    let replaced = replacement(0x01, 0x02);
+    let replacing = anyhow::Error::new(replaced);
+    let fault = give_up();
+    for (error, untried, rerun, next) in [
+        (&replacing, false, None, NextTry::Replaced(replaced)),
+        (&replacing, true, None, NextTry::Replaced(replaced)),
+        (&replacing, false, Some(replaced), NextTry::NextPool),
+        (&fault, true, None, NextTry::Afresh),
+        (&fault, false, None, NextTry::NextPool),
+    ] {
+        assert_eq!(next_try(error, untried, false, rerun), next);
+        assert_eq!(next_try(error, untried, true, rerun), NextTry::Fail);
+    }
+}
+
 /// #2517: a group the pull never settled counts each of its entries as not
 /// run, so the counts add up to the entry count.
 #[test]

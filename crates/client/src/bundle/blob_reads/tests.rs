@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -93,6 +95,8 @@ fn payload(len: u64) -> anyhow::Result<Vec<u8>> {
 /// The caller's side: sends one read at a time and waits for its answer.
 struct Caller {
     reads: mpsc::Sender<BlobRead>,
+    /// How often the server recorded the lanes' vouchers.
+    recorded: Rc<Cell<usize>>,
 }
 
 impl Caller {
@@ -179,7 +183,10 @@ async fn serve_from<T>(
             &stores,
         )
     };
-    let persist = || -> Pin<Box<dyn Future<Output = ()>>> { Box::pin(std::future::ready(())) };
+    let recorded = Rc::new(Cell::new(0));
+    let persist = || -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async { recorded.set(recorded.get() + 1) })
+    };
     let blob_reads = BlobReads::new(
         (
             source.root(),
@@ -197,7 +204,13 @@ async fn serve_from<T>(
             None => Ok(()),
         }
     };
-    let (served, returned) = tokio::join!(serving, script(Caller { reads: tx }));
+    let (served, returned) = tokio::join!(
+        serving,
+        script(Caller {
+            reads: tx,
+            recorded: Rc::clone(&recorded),
+        })
+    );
     Ok((served, returned?))
 }
 
@@ -351,21 +364,48 @@ async fn a_paused_reader_stops_at_its_read_ahead() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A caller that gives a read up loses nothing: the next read is served, and
-/// no byte is fetched again.
-#[tokio::test]
-async fn a_read_given_up_loses_nothing() -> anyhow::Result<()> {
+/// A caller gives up a read that waits, and reads a little further on. It gets
+/// the bytes of the second place, and no byte is fetched again.
+#[tokio::test(start_paused = true)]
+async fn a_read_given_up_does_not_answer_the_next() -> anyhow::Result<()> {
     let blob = payload(3 * MIB)?;
-    let source = ScriptedSource::new(blob.clone())?.throttled(Duration::from_millis(1));
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let source = ScriptedSource::new(blob.clone())?.gated_on(gate);
     let (served, got) = serve(&source, None, &CancellationToken::new(), async |caller| {
-        drop(caller.ask(0, 1000).await?);
-        tokio::task::yield_now().await;
-        drop(caller.ask(0, 1000).await?);
+        let given_up = caller.ask(0, 1000).await?;
+        while source.opened_ranges().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(given_up);
+        let answer = caller.ask(20_000, 1000).await?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        open.send(true)?;
+        let part = answer.await??;
+        anyhow::ensure!(!part.bytes.is_empty());
+        anyhow::ensure!(part.bytes == slice(&blob, 20_000, u64::try_from(part.bytes.len())?)?);
         caller.read_all(0, 3 * MIB).await
     })
     .await?;
     anyhow::ensure!(served.is_ok() && got == blob);
     anyhow::ensure!(opened_twice(&source) == 0, "{:?}", source.opened_ranges());
+    Ok(())
+}
+
+/// The vouchers of a stream are recorded once it ends, not once its reader
+/// closes: an application can be killed in between.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_ends_records_its_vouchers() -> anyhow::Result<()> {
+    let source = ScriptedSource::new(payload(16 * MIB)?)?;
+    let (served, ()) = serve(&source, None, &CancellationToken::new(), async |caller| {
+        caller.read(0, 1000).await?;
+        anyhow::ensure!(caller.recorded.get() == 0);
+        caller.read(12 * MIB, 1000).await?;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        anyhow::ensure!(caller.recorded.get() == 1, "{}", caller.recorded.get());
+        Ok(())
+    })
+    .await?;
+    anyhow::ensure!(served.is_ok());
     Ok(())
 }
 
@@ -387,11 +427,12 @@ async fn a_failed_read_comes_back_with_the_typed_error() -> anyhow::Result<()> {
         read,
         error,
         untried,
+        answered,
     }) = served
     else {
         anyhow::bail!("the read must fail");
     };
-    anyhow::ensure!(!untried && (read.offset, read.max_len) == (5, 10));
+    anyhow::ensure!(!untried && !answered && (read.offset, read.max_len) == (5, 10));
     anyhow::ensure!(
         error.downcast_ref::<crate::GaveUp>() == Some(&crate::GaveUp { idle: limit }),
         "{error:#}"
@@ -424,7 +465,38 @@ async fn a_read_after_the_fetch_failed_comes_back_untried() -> anyhow::Result<()
     let Err(failed) = served else {
         anyhow::bail!("the read must come back");
     };
-    anyhow::ensure!(failed.untried, "{:#}", failed.error);
+    anyhow::ensure!(failed.untried && failed.answered, "{:#}", failed.error);
+    Ok(())
+}
+
+/// What a failed fetch had stored is read without it, and only a read past it
+/// fails.
+#[tokio::test(start_paused = true)]
+async fn stored_bytes_outlive_the_fetch_that_failed() -> anyhow::Result<()> {
+    let blob = payload(8 * MIB)?;
+    let source = ScriptedSource::new(blob.clone())?
+        .refusing_opens_from(1, || anyhow::anyhow!("simulated transport reset"));
+    let limit = Duration::from_secs(30);
+    let (served, _answer) = serve(
+        &source,
+        Some(limit),
+        &CancellationToken::new(),
+        async |caller| {
+            let first = source_window();
+            caller.read(0, 1000).await?;
+            tokio::time::sleep(limit * 10).await;
+            for (offset, len) in [(1000, first - 1000), (0, 1000)] {
+                let got = caller.read_all(offset, len).await?;
+                anyhow::ensure!(got == slice(&blob, offset, len)?, "{offset}");
+            }
+            caller.ask(first, 10).await
+        },
+    )
+    .await?;
+    let Err(failed) = served else {
+        anyhow::bail!("the last read must fail");
+    };
+    anyhow::ensure!(failed.read.offset == source_window());
     Ok(())
 }
 

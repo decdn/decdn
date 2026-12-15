@@ -41,6 +41,7 @@ tracing = { workspace = true }
 uniffi = { workspace = true }
 
 [dev-dependencies]
+decdn-client = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

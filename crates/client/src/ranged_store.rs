@@ -186,20 +186,33 @@ impl BlobDir {
             .with_context(|| format!("shut down store {}", self.path.display()))
     }
 
-    /// Stop the store and remove its directory.
+    /// Stop the store and remove its directory, also when it cannot stop.
     ///
     /// # Errors
     ///
-    /// The store cannot stop, or the directory cannot be removed.
+    /// The directory cannot be removed.
     pub(crate) async fn remove(self) -> anyhow::Result<()> {
-        self.shutdown().await?;
-        match tokio::fs::remove_dir_all(&self.path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => {
-                Err(anyhow::Error::from(e)
-                    .context(format!("remove store dir {}", self.path.display())))
-            }
+        if let Err(err) = self.shutdown().await {
+            tracing::debug!(
+                error = %decdn_common::redact::sanitize_err_chain(&err),
+                "a store that is removed did not stop"
+            );
+        }
+        remove_store_dir(&self.path).await
+    }
+}
+
+/// Remove the store directory `path`, if there is one.
+///
+/// # Errors
+///
+/// The directory cannot be removed.
+pub(crate) async fn remove_store_dir(path: &Path) -> anyhow::Result<()> {
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            Err(anyhow::Error::from(e).context(format!("remove store dir {}", path.display())))
         }
     }
 }

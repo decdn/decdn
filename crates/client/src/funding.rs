@@ -316,6 +316,15 @@ impl RunFunding {
             .clone()
     }
 
+    /// Forget the shortfall, so the run tries its next top-up: the wallet may
+    /// hold more by now.
+    pub(crate) fn clear_shortfall(&self) {
+        *self
+            .shortfall
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Diagnose a failed top-up leg (`err`) for `pool_id` by reading the
     /// wallet's USDC balance. When the wallet holds less than `additional`,
     /// which no retry fixes, record the shortfall and return its warning; it

@@ -56,15 +56,17 @@ impl Payment {
     /// Hold the key, once every download before this one is done with it. The
     /// order is that of the calls.
     pub(crate) fn hold(self: &Arc<Self>) -> impl Future<Output = ()> + use<> {
+        // Held until the wait has its place, so no swap falls in between.
+        let held = self.held();
         let key = match &self.payer {
             Payer::Capability(slot) => slot.current().signer.address(),
             Payer::Own(key) => key.address(),
         };
-        let already = self
-            .held()
+        let already = held
             .as_ref()
             .is_some_and(|held| held.iter().any(|(of, _)| *of == key));
         let wait = (!already).then(|| self.keys.hold(key));
+        drop(held);
         let this = Arc::clone(self);
         async move {
             if let Some(wait) = wait {
@@ -115,7 +117,7 @@ impl Payment {
             None
         } else {
             let guard = self.keys.try_hold(address);
-            Some(guard.ok_or_else(|| invalid("key", "another download pays with this key"))?)
+            Some(guard.ok_or(GetError::KeyInUse)?)
         };
         slot.swap(key, capability)
             .map_err(|e| invalid("capability", e))?;

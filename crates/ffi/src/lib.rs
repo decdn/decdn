@@ -50,8 +50,10 @@ pub struct ClientConfig {
     /// low can go unnoticed. Never use a copy of it: the nodes refuse payments
     /// that go back on recorded ones.
     ///
-    /// It also needs room for what each open [`BlobReader`] has read, which is
-    /// deleted once the reader is released.
+    /// It also needs room for what each open [`BlobReader`] has read and its
+    /// read-ahead. That is deleted once the reader has stopped, or, when the
+    /// application was killed, as a client next opens the directory. The file
+    /// list of each bundle a reader read from stays, so it is paid for once.
     pub data_dir: String,
     /// The JSON-RPC endpoint of the chain the nodes are registered on.
     pub governance_rpc_url: String,
@@ -150,8 +152,8 @@ fn parse_capability(token: &str) -> Result<SignedCapability, GetError> {
 /// Why a client or a download failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum GetError {
-    /// The download was cancelled, or its client shut down. Starting it again
-    /// resumes it.
+    /// The download or reader was cancelled, or its client shut down. Starting
+    /// a download again resumes it. A new reader starts from nothing.
     #[error("the download was cancelled")]
     Cancelled,
     /// A setting or an argument is wrong. The same call fails again.
@@ -160,11 +162,16 @@ pub enum GetError {
         /// Which one, and why.
         reason: String,
     },
+    /// Another download or reader pays with the key of a swap, has paid with
+    /// it, or waits for it. The swap works once that one has ended.
+    #[error("another download pays with this key")]
+    KeyInUse,
     /// Another client is using the data directory.
     #[error("another client is using this data directory")]
     Busy,
-    /// The capability is spent, expired or refused. Another download with a
-    /// new one resumes.
+    /// The capability is spent, expired or refused. Starting the download again
+    /// with a new one resumes it. A reader takes a new one by
+    /// [`BlobReader::swap`], and the next read goes on.
     #[error("{reason}")]
     NewCapability {
         /// What the nodes refused.
@@ -187,7 +194,8 @@ pub enum GetError {
         reason: String,
     },
     /// No byte arrived for 10 minutes, as when no node has the content.
-    /// Starting the download again resumes it.
+    /// Starting the download again resumes it, and the next read of a reader
+    /// tries again.
     #[error("{reason}")]
     NoProgress {
         /// What went wrong.
@@ -195,7 +203,8 @@ pub enum GetError {
     },
     /// A deposit of the key's own USDC was sent, and it is not known to have
     /// arrived. The key's next download waits for it, up to a minute, before
-    /// it deposits again. A client opened anew does not know of it.
+    /// it deposits again. A client opened anew does not know of it. It comes
+    /// before any other result, so the content can be in place.
     #[error("{reason}")]
     DepositUnconfirmed {
         /// The deposit.
@@ -232,7 +241,8 @@ pub struct RunningLow {
     pub headroom: u64,
     /// What the rest of the download costs, at the highest price of a node, in
     /// micro-USDC. A new capability must cover more: payment runs a little
-    /// ahead of delivery.
+    /// ahead of delivery. For a reader it is the cost from where it reads to
+    /// the end of the file, also when the application reads less.
     pub projected_need: u64,
     /// When it expires, in Unix seconds.
     pub expires_at: u64,
@@ -261,12 +271,12 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for ListenerError {
 pub trait FundingListener: Send + Sync {
     /// The capability's cap or time runs out, or the nodes refuse it. Get one
     /// with a higher cap and a later expiry from the publisher's backend, and
-    /// hand it to [`Download::swap`], here or later.
+    /// hand it to [`Download::swap`] or [`BlobReader::swap`], here or later.
     ///
     /// It is called once for each capability, on a thread of its own. The
     /// download goes on meanwhile. Once nothing is left to pay with, it waits a
-    /// minute for the swap and then fails with [`GetError::NewCapability`]. A
-    /// call that fails is ignored.
+    /// minute for the swap and then fails with [`GetError::NewCapability`]. Of
+    /// a reader, only the read that waits fails. A call that fails is ignored.
     fn running_low(&self, event: RunningLow) -> Result<(), ListenerError>;
 }
 
@@ -301,7 +311,7 @@ pub struct Client {
 
 #[uniffi::export]
 impl Client {
-    /// Open a client. Nothing is downloaded or paid until the first `get`.
+    /// Open a client. Nothing is downloaded or paid until the first `get` or `stream`.
     #[uniffi::constructor]
     pub async fn open(config: ClientConfig) -> Result<Arc<Self>, GetError> {
         let (jobs, queue) = mpsc::unbounded_channel();
@@ -318,7 +328,8 @@ impl Client {
     }
 
     /// Start a download of the `decdn:` URI `uri`. It waits for every download
-    /// started before it with the same `key` or into the same `out`.
+    /// and reader started before it with the same `key`. Two downloads into the
+    /// same `out` never run at once, and either can go first.
     ///
     /// A blob lands at the file `out`, and replaces one that is there. A
     /// bundle, or one file of a bundle, lands in the directory `out` at its
@@ -350,7 +361,6 @@ impl Client {
         let _ = handle.client.jobs.send(Job {
             uri,
             work: Work::Files { out: out.into() },
-            payment: Arc::clone(&handle.payment),
             listener,
             state: Arc::clone(&handle.state),
         });
@@ -367,8 +377,10 @@ impl Client {
     ///
     /// The reader pays for what is read and for up to `read_ahead` bytes past
     /// it, 16 MiB by default and 1 MiB at least, and stops there until the next
-    /// read. Before the first one it pays only for the manifest of a bundle it
-    /// has not read from yet.
+    /// read. Before the first one it pays only for the file list of a bundle
+    /// that no reader has read from yet. Each read elsewhere starts another
+    /// read-ahead. One in the middle of a fetch also loses what is paid for and
+    /// not stored yet: up to `read_ahead` bytes, paid for again if read later.
     #[uniffi::method(default(capability = None, listener = None, read_ahead = None))]
     pub fn stream(
         self: Arc<Self>,
@@ -391,18 +403,17 @@ impl Client {
         let _ = handle.client.jobs.send(Job {
             uri,
             work: Work::Stream {
-                reads: queue,
+                reads: Some(queue),
                 read_ahead,
             },
-            payment: Arc::clone(&handle.payment),
             listener,
             state: Arc::clone(&handle.state),
         });
         Ok(Arc::new(BlobReader { handle, reads }))
     }
 
-    /// Cancel every download and reader and stop, which can take up to a minute. Once this
-    /// returns, another client can open the data directory.
+    /// Cancel every download and reader and stop, which can take up to a
+    /// minute. Once this returns, another client can open the data directory.
     pub async fn shutdown(&self) {
         self.closed.cancel();
         self.done.cancelled().await;
@@ -412,9 +423,9 @@ impl Client {
 impl Client {
     /// A job of this client that `key` pays for.
     fn handle(self: Arc<Self>, key: &[u8], capability: Option<String>) -> Result<Handle, GetError> {
+        let payment = Payment::new(key, capability, &self.keys)?;
         Ok(Handle {
-            payment: Arc::new(Payment::new(key, capability, &self.keys)?),
-            state: Arc::new(State::new(self.closed.child_token())),
+            state: Arc::new(State::new(self.closed.child_token(), payment)),
             client: self,
         })
     }
@@ -425,7 +436,6 @@ impl Client {
 #[derive(Debug)]
 struct Handle {
     state: Arc<State>,
-    payment: Arc<Payment>,
     /// Keeps the client running: a garbage collector may release the
     /// application's own reference as soon as the job has started.
     client: Arc<Client>,
@@ -434,17 +444,6 @@ struct Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.state.cancel();
-    }
-}
-
-impl Handle {
-    /// Pay with `capability` for `key` from now on ([`Payment::swap`]).
-    fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
-        if self.state.is_over() {
-            // The job may still wait in the queue to be dropped.
-            self.payment.release();
-        }
-        self.payment.swap(key, capability)
     }
 }
 
@@ -481,16 +480,20 @@ impl Download {
 
     /// Pay with `capability` for `key` from now on. A capability for the same
     /// key must raise the cap or the expiry of the one before it, and lower
-    /// neither. What the key has spent counts against its cap. Fails for a key
-    /// that another download pays with or waits for, for a download that has
-    /// ended, and for one without a capability, which pays by itself.
+    /// neither. What the key has spent counts against its cap. The key before it
+    /// stays in use until this download ends.
+    ///
+    /// Fails with [`GetError::KeyInUse`] for a key that another download or
+    /// reader uses, and also for a download that has ended and for one without a
+    /// capability, which pays by itself.
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
-        self.handle.swap(key, capability)
+        self.handle.state.payment.swap(key, capability)
     }
 }
 
-/// Reads one blob of a [`Client`] at any offset. Releasing it ends it, and
-/// deletes what it fetched.
+/// Reads one blob of a [`Client`] at any offset. End with [`Self::finish`].
+/// Releasing it ends it too, but hides a deposit that may not have arrived.
+/// What it fetched is deleted either way.
 #[derive(Debug, uniffi::Object)]
 pub struct BlobReader {
     handle: Handle,
@@ -499,24 +502,31 @@ pub struct BlobReader {
 
 #[uniffi::export]
 impl BlobReader {
-    /// The blob's size, in bytes.
+    /// The blob's size, in bytes. It waits and fails as [`Self::read`] does.
     pub async fn size(&self) -> Result<u64, GetError> {
         Ok(self.part(0, 0).await?.total_bytes)
     }
 
     /// Up to `max_bytes` verified bytes from `offset`: at least one, and none
-    /// only at or past the end. It returns the first that are there, at most
-    /// 1 MiB, so read on from where they end.
+    /// only at or past the end or for a `max_bytes` of 0. It returns the first
+    /// that are there, at most 1 MiB, so read on from where they end.
     ///
     /// Reads are answered one at a time. Reading on is fast, as the next bytes
-    /// are fetched ahead. A read elsewhere fetches from there, and leaves out
-    /// what lies between. Bytes read before are read again for free.
+    /// are fetched ahead. A read elsewhere fetches from there. It leaves out
+    /// what lies between, unless that is about 1 MiB or less. Bytes read before are read again for free, also
+    /// when no node can be reached or paid.
+    ///
+    /// A read first waits for what was started before the reader with its key.
+    /// It fails with [`GetError::NoProgress`] after 10 minutes without a new
+    /// byte, as when no node has the content. Cancelling a read loses nothing,
+    /// but the reader still fetches what it asked for, and the read-ahead.
     ///
     /// A read that fails does not end the reader, and the next one tries again:
     /// after [`GetError::NewCapability`], [`Self::swap`] first. A reader that
-    /// could not start, that was cancelled, or that left a deposit unconfirmed
-    /// has ended, and gives every read the same error. Cancelling a read is
-    /// safe.
+    /// was cancelled, that left a deposit unconfirmed, or that could not start
+    /// has ended. It gives every read the same error, and refuses a swap: open
+    /// another. One that could not get the file list of its bundle, as when the
+    /// capability does not pay for it, could not start.
     pub async fn read(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, GetError> {
         if max_bytes == 0 {
             return Ok(Vec::new());
@@ -527,13 +537,25 @@ impl BlobReader {
     /// Pay with `capability` for `key` from now on, as [`Download::swap`]
     /// does.
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
-        self.handle.swap(key, capability)
+        self.handle.state.payment.swap(key, capability)
     }
 
     /// End the reader, and the reads that wait on it. It lets go of its key and
-    /// its disk space once it has stopped, which can take up to a minute.
+    /// its disk space once it has stopped, which can take up to a minute:
+    /// [`Self::finish`] waits for that.
     pub fn cancel(&self) {
         self.handle.state.cancel();
+    }
+
+    /// End the reader as [`Self::cancel`] does, and wait until it has stopped.
+    /// Fails with what ended the reader before, or with
+    /// [`GetError::DepositUnconfirmed`] when it left a deposit in doubt.
+    pub async fn finish(&self) -> Result<(), GetError> {
+        self.cancel();
+        match self.handle.state.ended().await {
+            Err(GetError::Cancelled) => Ok(()),
+            result => result,
+        }
     }
 }
 
@@ -548,7 +570,11 @@ impl BlobReader {
         if self.reads.send(read).await.is_ok()
             && let Ok(answer) = answer.await
         {
-            return answer.map_err(|err| GetError::of(&err));
+            return answer.map_err(|err| {
+                let err = GetError::of(&err);
+                let in_doubt = self.handle.state.deposit_in_doubt(Some(&err));
+                in_doubt.unwrap_or(err)
+            });
         }
         // The reader has ended, or is about to.
         self.handle.state.ended().await?;

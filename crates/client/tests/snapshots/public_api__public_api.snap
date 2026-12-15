@@ -55,7 +55,7 @@ pub async fn decdn_client::bundle::BundlePuller::finish(self)
 pub fn decdn_client::bundle::BundlePuller::funding_shortfall(&self) -> core::option::Option<alloc::string::String>
 pub async fn decdn_client::bundle::BundlePuller::pull(&mut self, &decdn_client::bundle::BundleManifest, &std::path::Path, bool, &tokio_util::sync::cancellation_token::CancellationToken) -> decdn_client::bundle::BundleOutcome
 pub fn decdn_client::bundle::BundlePuller::replacements(&self) -> alloc::vec::Vec<decdn_client::source::PoolReplaced>
-pub async fn decdn_client::bundle::BundlePuller::stream_blob(&mut self, [u8; 32], &std::path::Path, core::option::Option<u64>, &mut tokio::sync::mpsc::bounded::Receiver<decdn_client::bundle::BlobRead>, &tokio_util::sync::cancellation_token::CancellationToken) -> decdn_client::bundle::BundleEnd
+pub async fn decdn_client::bundle::BundlePuller::stream_blob(&mut self, [u8; 32], &std::path::Path, core::option::Option<u64>, tokio::sync::mpsc::bounded::Receiver<decdn_client::bundle::BlobRead>, &tokio_util::sync::cancellation_token::CancellationToken) -> decdn_client::bundle::BundleEnd
 pub const fn decdn_client::bundle::BundlePuller::unconfirmed_escrows(&self) -> &decdn_client::buyer_pool::UnconfirmedEscrows
 impl core::fmt::Debug for decdn_client::bundle::BundlePuller
 pub fn decdn_client::bundle::BundlePuller::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result

@@ -16,7 +16,7 @@ use decdn_client::bundle::{
     select_nodes,
 };
 use decdn_client::buyer_pool::{
-    EscrowUntracked, OpenUnconfirmed, TopUpUnconfirmed, UnconfirmedEscrows, WalletShortfall,
+    EscrowUntracked, OpenUnconfirmed, TopUpUnconfirmed, WalletShortfall,
 };
 use decdn_client::fault::LaneBuildFault;
 use decdn_client::provider::build_read_provider;
@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::deposits::{Counts, Deposits};
 use crate::locks::{Guard, Locks};
-use crate::payment::{Payer, Payment};
+use crate::payment::Payer;
 use crate::state::{Observer, State};
 use crate::{FileFailure, FundingListener, GetError, RunningLow};
 
@@ -77,7 +77,8 @@ pub(crate) enum Work {
     Files { out: PathBuf },
     /// Answer `reads` of it.
     Stream {
-        reads: mpsc::Receiver<BlobRead>,
+        /// `None` once the job has taken them.
+        reads: Option<mpsc::Receiver<BlobRead>>,
         read_ahead: Option<u64>,
     },
 }
@@ -87,23 +88,13 @@ pub(crate) enum Work {
 pub(crate) struct Job {
     pub(crate) uri: DecdnUri,
     pub(crate) work: Work,
-    pub(crate) payment: Arc<Payment>,
     pub(crate) listener: Option<Arc<dyn FundingListener>>,
     pub(crate) state: Arc<State>,
 }
 
-impl Job {
-    /// End with `result`, unless the job has ended. Whoever learns of it can
-    /// pay with the job's keys at once.
-    fn end(&self, result: Result<(), GetError>) {
-        self.payment.release();
-        self.state.end(result);
-    }
-}
-
 impl Drop for Job {
     fn drop(&mut self) {
-        self.end(Err(if self.state.cancel.is_cancelled() {
+        self.state.end(Err(if self.state.cancel.is_cancelled() {
             GetError::Cancelled
         } else {
             GetError::Other {
@@ -236,10 +227,11 @@ impl Worker {
         while running.next().await.is_some() {}
     }
 
-    /// Run `job` once no job before it uses its key or its destination.
+    /// Run `job` once every job before it is done with its key, and no job uses
+    /// its destination.
     fn run(&self, mut job: Job) -> impl Future<Output = ()> + use<'_> {
         // The key's queue is in the order of these calls.
-        let key = job.payment.hold();
+        let key = job.state.payment.hold();
         async move {
             let cancel = job.state.cancel.clone();
             let ready = async {
@@ -254,12 +246,13 @@ impl Worker {
             };
             if job.state.begin() {
                 let result = Box::pin(self.download(&mut job)).await;
-                job.end(result);
+                job.state.end(result);
             }
         }
     }
 
     /// A hold on the destination `out`, once no other job uses it.
+    #[must_use = "dropping the hold lets the next job in"]
     async fn place(&self, out: &Path) -> Guard {
         let out = std::path::absolute(out).unwrap_or_else(|_| out.to_owned());
         self.outs.hold(out).await
@@ -267,7 +260,7 @@ impl Worker {
 
     async fn download(&self, job: &mut Job) -> Result<(), GetError> {
         let ready = async {
-            self.settle(&job.payment.payer).await?;
+            self.settle(&job.state.payment.payer).await?;
             self.puller(job).await.map_err(|err| GetError::of(&err))
         };
         let mut puller = job
@@ -277,7 +270,9 @@ impl Worker {
             .await
             .ok_or(GetError::Cancelled)??;
         let escrows = puller.unconfirmed_escrows().clone();
-        let (payment, listener) = (Arc::clone(&job.payment), job.listener.clone());
+        // A worker that dies still names them.
+        let _ = job.state.deposits.set(escrows.clone());
+        let (payment, listener) = (Arc::clone(&job.state.payment), job.listener.clone());
         let result = {
             let fetch = self.fetch(&mut puller, job);
             match (&payment.payer, listener) {
@@ -325,7 +320,7 @@ impl Worker {
             ..DiscoveryOptions::default()
         };
         let nodes = select_nodes(&settings.chain, &site, &discovery).await?;
-        let funding = match &job.payment.payer {
+        let funding = match &job.state.payment.payer {
             Payer::Capability(slot) => Funding::Delegated {
                 slot: slot.clone(),
                 pool: settings.pool,
@@ -362,6 +357,7 @@ impl Worker {
         match &mut job.work {
             Work::Files { out } => Self::fetch_files(puller, uri, out, state).await,
             Work::Stream { reads, read_ahead } => {
+                let reads = reads.take().ok_or(GetError::Cancelled)?;
                 self.stream(puller, uri, (reads, *read_ahead), &state.cancel)
                     .await
             }
@@ -376,7 +372,6 @@ impl Worker {
         state: &Arc<State>,
     ) -> Result<(), GetError> {
         let cancel = &state.cancel;
-        let escrows = puller.unconfirmed_escrows().clone();
         let entry = match &uri.target {
             UriTarget::Blob => {
                 let state = Arc::clone(state);
@@ -387,7 +382,7 @@ impl Worker {
                 let end = puller
                     .fetch_blob(uri.hash, out, Some(&progress), cancel)
                     .await;
-                return ended(end, Vec::new(), &escrows);
+                return ended(end, Vec::new());
             }
             UriTarget::Bundle => None,
             UriTarget::BundleEntry(path) => Some(path),
@@ -397,7 +392,16 @@ impl Worker {
         if let Some(path) = entry {
             keep_entry(&mut manifest, path)?;
         }
-        refuse_foreign(&manifest, out)?;
+        // It can read whole files, and the other jobs run on this thread.
+        let check = {
+            let (manifest, out) = (manifest.clone(), out.to_owned());
+            tokio::task::spawn_blocking(move || refuse_foreign(&manifest, &out))
+        };
+        match cancel.run_until_cancelled(check).await {
+            None => return Err(GetError::Cancelled),
+            Some(Ok(checked)) => checked?,
+            Some(Err(err)) => return Err(GetError::other(&err.into())),
+        }
         let outcome = puller.pull(&manifest, out, false, cancel).await;
         let failures = outcome
             .report
@@ -408,7 +412,7 @@ impl Worker {
                 reason: failure.error,
             })
             .collect();
-        ended(outcome.end, failures, &escrows)
+        ended(outcome.end, failures)
     }
 
     /// Answer `reads` of the one file `uri` names, until they close or
@@ -417,10 +421,9 @@ impl Worker {
         &self,
         puller: &mut BundlePuller,
         uri: &DecdnUri,
-        (reads, read_ahead): (&mut mpsc::Receiver<BlobRead>, Option<u64>),
+        (reads, read_ahead): (mpsc::Receiver<BlobRead>, Option<u64>),
         cancel: &CancellationToken,
     ) -> Result<(), GetError> {
-        let escrows = puller.unconfirmed_escrows().clone();
         let data_dir = &self.settings.data_dir;
         let hash = match &uri.target {
             UriTarget::Blob => uri.hash,
@@ -446,25 +449,28 @@ impl Worker {
         let end = puller
             .stream_blob(hash, &scratch, read_ahead, reads, cancel)
             .await;
-        ended(end, Vec::new(), &escrows)
+        if let Err(error) = tokio::fs::remove_dir_all(&scratch).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "what a reader fetched could not be deleted");
+        }
+        ended(end, Vec::new())
     }
 }
 
-/// The manifest of the bundle `hash`, kept in `dir`. A cancel in the middle of
-/// its fetch names a deposit it left unconfirmed.
+/// The manifest of the bundle `hash`, kept in `dir`.
 async fn manifest(
     puller: &mut BundlePuller,
     hash: [u8; 32],
     dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<BundleManifest, GetError> {
-    let escrows = puller.unconfirmed_escrows().clone();
     let fetched = cancel
         .run_until_cancelled(puller.fetch_manifest(hash, dir, true))
         .await;
     match fetched {
         Some(manifest) => manifest.map_err(|err| GetError::of(&err)),
-        None => Err(cancelled(&escrows)),
+        None => Err(GetError::Cancelled),
     }
 }
 
@@ -489,39 +495,18 @@ fn unsupported(target: &UriTarget) -> GetError {
     }
 }
 
-/// What a pull that ended with `end` gives the application. A cancel that left
-/// a deposit unconfirmed names it, by the pull's `escrows`: nothing else does.
-pub(crate) fn ended(
-    end: BundleEnd,
-    failures: Vec<FileFailure>,
-    escrows: &UnconfirmedEscrows,
-) -> Result<(), GetError> {
+/// What a pull that ended with `end` gives the application.
+pub(crate) fn ended(end: BundleEnd, failures: Vec<FileFailure>) -> Result<(), GetError> {
     match end {
         BundleEnd::Complete if failures.is_empty() => Ok(()),
         BundleEnd::Complete => Err(GetError::Files { files: failures }),
-        BundleEnd::Interrupted => Err(cancelled(escrows)),
+        BundleEnd::Interrupted => Err(GetError::Cancelled),
         BundleEnd::FundingNeeded { error, .. } | BundleEnd::Stopped(error) => {
             Err(GetError::of(&error))
         }
         end => Err(GetError::Other {
             reason: format!("the download ended: {end:?}"),
         }),
-    }
-}
-
-/// The error of a cancel, which names a deposit that a pull's `escrows` hold.
-fn cancelled(escrows: &UnconfirmedEscrows) -> GetError {
-    let (pending, untracked) = (escrows.pending(), escrows.untracked());
-    let held: Vec<String> = pending
-        .iter()
-        .map(ToString::to_string)
-        .chain(untracked.iter().map(ToString::to_string))
-        .collect();
-    if held.is_empty() {
-        return GetError::Cancelled;
-    }
-    GetError::DepositUnconfirmed {
-        reason: format!("cancelled in the middle of a deposit: {}", held.join("; ")),
     }
 }
 
