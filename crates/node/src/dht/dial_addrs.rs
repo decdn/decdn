@@ -1,5 +1,5 @@
-//! `NodeId → registry-published direct dial addresses` (ADR 001 § Node
-//! Discovery), mirrored into an iroh [`MemoryLookup`] that the runtime registers
+//! `NodeId → registry-published direct dial addresses` (ADR 001 § Node Discovery
+//! (Registry)), mirrored into an iroh [`MemoryLookup`] that the runtime registers
 //! on the node's endpoint.
 //!
 //! The `OperatorRegistry` refresh keeps this directory in step with each

@@ -1,6 +1,6 @@
 //! End-to-end integration coverage for the iterative `FindValue`
-//! lookup path (ADR 022 §`FIND_VALUE` Flow, §Routing Table,
-//! §Lookup integrity). Issue #711.
+//! lookup path and its lookup-integrity filters (ADR 022 § `FIND_VALUE` Flow
+//! (Cache Miss → DHT Lookup), § Routing Table). Issue #711.
 //!
 //! `dht_lookup.rs` already pins the single-hop lookup invariants
 //! (happy path, the participating-set and negative-cache response filters,

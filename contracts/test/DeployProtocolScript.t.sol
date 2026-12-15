@@ -51,7 +51,7 @@ contract DeployProtocolScriptTest is Test, DeployProtocol {
     uint256 internal constant CHAIN_ID_OVERWRITE = 31_337_696;
     uint256 internal constant CHAIN_ID_RUN_GUARD = 31_337_697;
 
-    // ADR 019 § Terms Acceptance — non-zero genesis terms hash the script
+    // ADR 016 § Operator-terms acceptance: the non-zero genesis terms hash the script
     // requires (OperatorRegistry rejects the zero sentinel).
     bytes32 internal constant TEST_TERMS_HASH = keccak256("decdn operator terms v1");
     // k = 1e-9: with the 1B genesis supply, 1 TOKEN per Mbps per epoch.

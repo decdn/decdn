@@ -124,8 +124,7 @@ async fn wallet_providers_send_an_estimate_with_headroom() {
     assert_eq!(stub.sent_gas_limits(), vec![padded, padded]);
 }
 
-/// `admin_stop_order` defaults to `Early` (the original
-/// `appendix-local-admin-http` ordering) — the admin server stops
+/// `admin_stop_order` defaults to `Early`: the admin server stops
 /// before `router.shutdown` for SIGINT/SIGTERM and for any drain
 /// RPC that didn't ask for `wait_admin`.
 #[test]
@@ -1101,7 +1100,7 @@ async fn loopback_endpoint_with_transport(
 }
 
 /// The inbound connection receive window bounds the stream data one peer can
-/// park in this node's transport buffers (ADR 013 § Wire Framing). The node's
+/// park in this node's transport buffers (ADR 005 § Frame ceilings). The node's
 /// handler here accepts every stream and reads nothing, which is what a stalled
 /// request read looks like below `read_frame`. The peer writes into many streams
 /// at once; QUIC flow control must block it once the connection holds

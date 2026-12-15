@@ -28,8 +28,8 @@ pub const MAX_RATE_PER_MB: u64 = 1000;
 ///
 /// ADR 005 § Signer binding mandates `operator_sig` is **non-empty** and that
 /// requesters MUST reject missing/zero-length signatures — it does not itself
-/// fix a byte length. Off-chain `operator_sig` producers are EOA-only — ADR 024
-/// §Off-Chain ERC-1271 Verification: "Every signature deCDN produces or
+/// fix a byte length. Off-chain `operator_sig` producers are EOA-only. ADR 024
+/// § Off-Chain Signature Verification — EOA Recovery Only: "Every signature deCDN produces or
 /// verifies off-chain … is the fixed 65-byte secp256k1 `r‖s‖v` form" — which
 /// is always exactly this length. Enforcing exactly this length off-chain is
 /// the correct, intentionally-strict bound for the EOA producer set. When
@@ -78,8 +78,8 @@ pub enum MessageValidationError {
     },
     /// A wire [`crate::client::ClientBinding`]'s `binding_signature` is not
     /// [`crate::client::BINDING_SIG_LEN`] bytes. The `BindNodeId` attestation
-    /// is the same EOA off-chain signing form (ADR 024 §Off-Chain ERC-1271
-    /// Verification); receivers reject deviations before `decdn_incentive`
+    /// is the same EOA off-chain signing form (ADR 024 § Off-Chain Signature
+    /// Verification — EOA Recovery Only); receivers reject deviations before `decdn_incentive`
     /// recovers the bound address.
     #[error("ClientBinding.binding_signature has invalid length {len} (EOA form is 65 bytes)")]
     InvalidBindingSigLen {
@@ -105,7 +105,7 @@ pub enum MessageValidationError {
     #[error("StreamResponse.error carries VoucherRejected (a mid-stream-only code)")]
     VoucherRejectedInResponse,
     /// A [`crate::client::ChunkData`] carries a zero-length payload. ADR 005
-    /// §Frame size permits a *shorter* final frame, never an *empty*
+    /// § Per-stream states permits a *shorter* final frame, never an *empty*
     /// one: an empty frame advances neither the receiver's cumulative byte count
     /// nor its voucher accounting, so an unbounded run of them drives the receive
     /// loop without application-level progress (#1088). Enforced by
@@ -119,8 +119,8 @@ pub enum MessageValidationError {
     EmptyChunk,
     /// The postcard message body of a [`crate::client::ChunkData`] frame —
     /// discriminant + length prefix + payload, which is the length the framing prefix
-    /// announces — exceeds [`crate::client::MAX_CHUNK_FRAME`] (ADR 013 §Wire
-    /// Framing).
+    /// announces — exceeds [`crate::client::MAX_CHUNK_FRAME`] (ADR 005 § Frame
+    /// ceilings).
     ///
     /// The field is named for what it holds: this is always larger than the
     /// `payload_len` the caller passed in, so comparing it against that is a category

@@ -47,17 +47,7 @@ Participation comes in runs. A run is a sequence of consecutive epochs. It start
 - **Exit.** `deregisterNode` ends the run. It emits `Left(operator, epoch)`.
 - **`migrate`.** The run moves to the new address ([§ Migrate](#migrate)).
 
-The registry answers these reads:
-
-| View | Returns |
-| --- | --- |
-| `isRegistered(op)` | True while `op` holds a registered node. An origin is registered and never participates. |
-| `isParticipating(op, e)` | True when `op` participates in `e`. Epochs before the current run read false. Epochs after the current one are projected at the current rate. |
-| `isActive(op)` | `isParticipating(op, currentEpoch)`. |
-| `participatingSince(op)` | First epoch of the current run, or 0 when there is none or the run has lapsed. |
-| `declaredMbpsAtEpoch(op, e)` | `d(op)` as it stood when epoch `e` began ([§ Next-epoch rules](#next-epoch-rules)). |
-| `totalDeclaredMbpsAtEpoch(e)` | The network sum of `d` over the operators whose stored account holds a run, in epoch `e` ([§ The capacity total](#the-capacity-total)). |
-| `nodeIdBoundEpoch(op)` | The epoch `op`'s current NodeId was bound ([§ NodeId bind epoch](#nodeid-bind-epoch)). |
+The registry views are listed in [ADR 016 § Contract: OperatorRegistry](016-contract-interactions.md#contract-operatorregistry). `isParticipating(op, e)` reads false for epochs before the current run and projects epochs after the current one at the current rate. `participatingSince(op)` returns the first epoch of the current run, or 0 when there is none. `isActive(op)` is `isParticipating(op, currentEpoch)`. An origin is registered and never participates.
 
 The charge for an epoch is made at its start. Participation is therefore fixed for the whole epoch.
 
@@ -136,7 +126,7 @@ Every operator pays for at least a floor capacity.
 
 ### k
 
-`k` is the burn share of TOKEN supply per Mbps per epoch. It has 18 decimals and is always above 0, so participation is never free. The constructor takes the launch `k`. `DeployProtocol` reads it from the required `LAUNCH_K` variable ([ADR 016 § Deployment Order and Initialization Dependencies](016-contract-interactions.md#deployment-order-and-initialization-dependencies)).
+`k` is the burn share of TOKEN supply per Mbps per epoch. It has 18 decimals and is always above 0, so participation is never free. The constructor takes the launch `k` ([ADR 016 § Deployment Order and Initialization Dependencies](016-contract-interactions.md#deployment-order-and-initialization-dependencies)).
 
 `scaleK(bps, epoch)` is the only setter. Only `GOVERNANCE_ROLE` (the Timelock) calls it.
 
@@ -153,7 +143,7 @@ An operator's cost per Mbps per epoch in USDC is `k × totalSupply × price`. Go
 
 ### Origins
 
-An origin registers and claims its NodeId with `registerNode`, like any operator ([ADR 003 § Node Registry](003-payments.md#node-registry)). Registration needs no deposit. An origin never funds a deposit, never participates and never burns.
+An origin registers and claims its NodeId with `registerNode`, like any operator ([ADR 016 § Node registry](016-contract-interactions.md#node-registry)). Registration needs no deposit. An origin never funds a deposit, never participates and never burns.
 
 - A vetted publisher seats the origin in `OriginAssignment` for its own namespaces. `addOrigin` and `pruneInactiveOrigin` check `isRegistered` ([ADR 011 § Contract: OriginAssignment](011-content-takedown.md#contract-originassignment)).
 - An origin signs origin attestations for the namespaces that seat it, appears in their origin directory and serves their content. Nodes pay it like any node ([ADR 022 § Origin Attestation](022-content-discovery.md#origin-attestation)).
@@ -164,7 +154,7 @@ An origin registers and claims its NodeId with `registerNode`, like any operator
 
 Participation gates two things:
 
-- **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`. The set holds each NodeId that at least one participating operator claims ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)). A NodeId therefore enters the DHT for the burn of one participating claimant ([ADR 003 § NodeId Claims](003-payments.md#nodeid-claims)).
+- **DHT admission.** Only participating operators enter the routing table, take K-closest placement, answer `FIND_NODE` and hold STORE records. The node's registry projection reads participation at each epoch boundary and follows `NodeIdBound`. The set holds each NodeId that at least one participating operator claims ([ADR 022](022-content-discovery.md#adr-022--content-discovery-at-scale)). A NodeId therefore enters the DHT for the burn of one participating claimant ([ADR 016 § NodeId claims](016-contract-interactions.md#nodeid-claims)).
 - **Vote weight.** `DecdnGovernor` counts `declaredMbpsAtEpoch(operator, e)` only while `isParticipating(operator, e)` is true for the last elapsed epoch `e`. It ramps tenure from `participatingSince` ([ADR 036 § Behaviors that follow from the formula](036-capacity-voting-weight.md#behaviors-that-follow-from-the-formula)).
 
 Participation does not gate these:
@@ -172,8 +162,6 @@ Participation does not gate these:
 - **Payment.** A client pays any node it reaches. Payment stays content-agnostic ([ADR 003](003-payments.md#adr-003-payment-model)).
 - **Origin attestation.** The verifier admits a signer that is registered and seated.
 - **Traffic.** A requester orders holders by its own RTT, price and local reputation measurements. Declared capacity plays no part. A higher declaration buys only more vote weight.
-
-`getRegisteredNodes(offset, limit)` returns every registered node, origins and lapsed operators included, in one call with three parallel arrays: `active[i] = isActive(op)`, `since[i] = participatingSince(op)` and `boundEpoch[i] = nodeIdBoundEpoch(op)`.
 
 ### NodeId bind epoch
 
@@ -183,7 +171,7 @@ A node may use `participatingSince` and the bind epoch in its own admission poli
 
 ### Migrate
 
-`migrate(newAddress, acceptance)` rotates an EOA operator's Ethereum key ([Appendix: Operator Key Rotation](appendix-operator-key-rotation.md#appendix-operator-key-rotation-runbook)). It moves the registration, NodeId, deposit, declaration, floor and bind epoch to `newAddress`.
+`migrate(newAddress, acceptance)` rotates an EOA operator's Ethereum key ([ADR 016 § Operator keys and rotation](016-contract-interactions.md#operator-keys-and-rotation)). It moves the registration, NodeId, deposit, declaration, floor and bind epoch to `newAddress`.
 
 - **Caller.** The caller must hold a registered node.
 - **Target.** `newAddress` has never registered, claims no NodeId and did not migrate away. Otherwise the call reverts `MigrationTargetUsed`. A deposit that `newAddress` already holds joins the moved deposit, so a `fund` to the target cannot block the move.
@@ -204,9 +192,9 @@ The closed beta runs the production contracts with `BetaToken`, a TOKEN that has
 
 - **Supply.** `BetaToken` mints 1,000,000,000 tokens once, in its constructor, to the distributor. The supply equals production TOKEN's, so `k` reads the same on both.
 - **Transfers.** A transfer passes only from the distributor to a listed operator, from a listed operator to the registry, or from the registry to a listed operator. Burns pass. Every other transfer reverts `TransferNotAllowed`.
-- **Setup.** The distributor lists operators with `setListed` and names the registry once with `setRegistry`. `DeployProtocol` deploys `BetaToken` when `BETA_TOKEN=true`, and the distributor must be the deployer.
+- **Setup.** The distributor lists operators with `setListed` and names the registry once with `setRegistry`. The distributor is the deployer.
 - **Funding on the beta.** `fund` stays permissionless in the registry, but the token admits a transfer into the registry only from a listed operator.
-- **Distribution.** `DistributeToken.s.sol` sends each listed operator one budget: a 100 Mbps seat for `EPOCHS` epochs at `K_WAD`, plus `BUFFER_BPS` (default 25%). There are no top-ups.
+- **Distribution.** The distributor sends each listed operator one budget for a 100 Mbps seat over a fixed number of epochs, plus a buffer. There are no top-ups.
 
 ### Parameters
 
@@ -245,7 +233,7 @@ Governance cannot move a contract bound.
 
 - **[ADR 003: Payment Model](003-payments.md#adr-003-payment-model):** `OperatorRegistry` holds the node registry. Payment is not gated by participation.
 - **[ADR 009: Governance Model](009-governance.md#adr-009-governance-model):** `scaleK` and `setMinDeclaredMbps` are ordinary proposals. The canceller multisig can cancel a queued `k` step that would revert.
-- **[ADR 016: Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** Carries the `OperatorRegistry` surface, the deployment inputs `LAUNCH_K` and `BETA_TOKEN`, and the tunable-economics rows for `k` and `minDeclaredMbps`.
+- **[ADR 016: Smart Contract Interaction Model](016-contract-interactions.md#adr-016-smart-contract-interaction-model):** Carries the `OperatorRegistry` surface, the NodeId claim rules, the deployment order and the tunable-economics rows for `k` and `minDeclaredMbps`.
 - **[ADR 019: Node Onboarding](019-node-onboarding.md#adr-019-node-onboarding-and-bootstrapping-flow):** An operator declares capacity, funds its deposit and registers. An origin registers with no deposit.
 - **[ADR 022: Content Discovery](022-content-discovery.md#adr-022--content-discovery-at-scale):** DHT admission follows participation per epoch.
 - **[ADR 026: Tokenomics](026-tokenomics.md#adr-026-tokenomics):** TOKEN's one protocol use is the burn.

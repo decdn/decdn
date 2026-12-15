@@ -1,5 +1,5 @@
-//! Iterative `FindValue` lookup loopback (ADR 022
-//! §`FIND_VALUE` Flow + §Lookup integrity).
+//! Iterative `FindValue` lookup loopback, lookup-integrity filters included
+//! (ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup)).
 //!
 //! Spins up one or more DHT-server endpoints with seeded routing
 //! tables / record stores, then drives [`decdn_node::dht::find_providers`]

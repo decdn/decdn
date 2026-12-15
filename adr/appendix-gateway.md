@@ -5,10 +5,8 @@
 > contracts see ordinary paid pulls and nothing else. An operator can run a
 > gateway with a different policy, or none.
 
-**Date:** 2026-10-24 — **Status:** Accepted (`decdn gateway --public-url`
-ships). **Touches:** `decdn` CLI (`gateway`, `publish point`), `decdn-client`
-(byte windows), `decdn-incentive` (the buyer-pool snapshot), `decdn-cache`
-(the gateway cache).
+**Date:** 2026-10-24
+**Status:** Accepted
 
 ## Context
 
@@ -53,28 +51,23 @@ holds at most one capability per pool. The gateway answers:
 
 The gateway makes all checks that need no chain read before it reads the
 pool. Thus a capability that cannot register costs the operator's RPC
-nothing. The gateway refuses a key that holds a capability from the pool id
-on every configured contract before the read. Otherwise the read finds the
-pool's contract, and the gateway checks the key on that contract.
+nothing.
 
 `GET /_capability` lists the capabilities in the order of registration. Each
 entry has `cap`, `expiry`, `pool`, `signer` and `spent`. A scoped entry also
 has `namespaces`. The gateway pays each pull with the first capability in
 that order that can pay, after the [scope](#scope) rule. A capability can
 pay when no funding stop retired it and when it is outside the expiry
-margin of the nodes: one redeem interval plus 120 s before its `expiry`
-([ADR 003 § Revocation](003-payments.md#revocation)). A capability whose
-pull stops for funding before its first byte is retired, and the next one
-takes the request. A retired capability stays in the list, with `spent`
-true, until it expires. The gateway holds many capabilities at one time.
-Thus an operator registers the next capability before the current one runs
-low, and the gateway does not stop.
+margin of the nodes ([ADR 003 § Revocation](003-payments.md#revocation)). A
+capability whose pull stops for funding before its first byte is retired,
+and the next one takes the request. A retired capability stays in the list,
+with `spent` true, until it expires. Thus an operator registers the next
+capability before the current one runs low, and the gateway does not stop.
 
 These routes need no credential. Nothing they do spends money without a
 pool owner's signature. An operator who wants authentication puts a proxy
-in front of the gateway. `GET /_capability` and
-[`/_status`](#state) carry public data: pools, caps, expiries and the spend
-of each key. An operator's controller reads them to see what is left.
+in front of the gateway. `GET /_capability` and [`/_status`](#state) carry
+public data: pools, caps, expiries and the spend of each key.
 
 The keys and the capabilities live in memory only. A restart drops all of
 them. The operator's controller then gets the new pending key and registers
@@ -94,32 +87,26 @@ The domain is `decdn-capability-scope`, version `1`, with the payment chain
 id and the `PaymentPool` address of the capability's pool as
 `verifyingContract`. `signer` and `poolId` name the capability, so a scope
 does not move to another capability. The scope signature must recover the
-pool's on-chain owner. Before any chain read, the gateway keeps only the
-configured contracts under whose domains the capability and the scope
-recover the same signer. `PUT /_capability` carries
-it as `"scope": {"namespaces": [7, 9], "signature": "0x…"}`.
-`decdn pool assign --namespace <id>` signs one, and prints the whole
-`PUT /_capability` body. `decdn pool assign --any-namespace` prints the body
-with `"scope": "any"`.
+pool's on-chain owner. `PUT /_capability` carries it as
+`"scope": {"namespaces": [7, 9], "signature": "0x…"}`.
 
 On a public gateway, a scoped capability pays only for a request that a
 namespace pointer serves: a request on `<ns>.<host>`, or on the bare host of a
 gateway that serves `<ns>` there ([Hosts](#hosts)), for the bundle that the
 pointer names, with `ns` in the scope. The namespace's owner signs the
 pointer. Thus another client can make the capability pay only for content
-that the owner chose to serve. A request names a namespace in two more ways:
-a `?ns=` query and a `<ns>-<hash32>` site label. Anyone can write these, so
-on a public gateway they select no scoped capability.
+that the owner chose to serve. A `?ns=` query and a `<ns>-<hash32>` site
+label also name a namespace. Anyone can write these, so on a public gateway
+they select no scoped capability.
 
 A loopback gateway holds no pointers. Only the clients of the user and the
-pages that the [browser check](#cross-origin-reads) lets through reach it. There, the
-namespace that a request's `decdn:` URI names (`?ns=`, or the site label)
-selects a scoped capability.
+pages that the [browser check](#cross-origin-reads) lets through reach it.
+There, the namespace that a request's `decdn:` URI names (`?ns=`, or the
+site label) selects a scoped capability.
 
 For a request of a namespace, the gateway pays with a capability scoped to
 that namespace first, and then with an `"any"` capability. For every other
-request, it pays with an `"any"` capability. The gateway cache serves a repeated request
-with no pull, so repeated requests spend no more of the cap.
+request, it pays with an `"any"` capability.
 
 The scope controls which content a capability pays for. It does not control
 which website asks. An `Origin` header proves nothing outside a browser, so
@@ -140,75 +127,64 @@ terminates TLS. A request names what it wants by its `Host`:
 Every other `Host` is refused. The gateway's own listen address reaches the
 bare host, for a health check. Each site host and each namespace host is one
 label under `<host>`. Thus one certificate for `<host>` and `*.<host>` covers
-every host that the gateway answers. A `?ns=` hint of more than 10 digits fits
-no site label. A request that redirects to a site with such a hint gets 400. A
-`Host` with such a hint is refused.
+every host that the gateway answers. A request that redirects to a site with
+a `?ns=` hint of more than 10 digits gets 400. A `Host` with such a hint is
+refused.
 
 A publisher can run a gateway on its own hostname and keep its paths.
-`decdn gateway --public-url <origin> --namespace <ns>` makes the bare host
-serve namespace `<ns>` as `<ns>.<host>` serves it: the bundle its pointer
-names, as a website, with the site policy, `HEAD` and ranges. A path on the
-bare host is a path inside that bundle. Thus a publisher bundles the folder
-that was its old URL root, and every old link stays valid. The bare host
-then answers no raw `/<hash>`, so the namespace owns its whole path space.
-The other host forms do not change. A gateway serves one namespace on its
-bare host. A publisher with two hostnames runs two gateways. The pointer
-`url` for `<ns>` names the bare origin. `/_status` is the health check.
+`--namespace <ns>` makes the bare host serve namespace `<ns>` as
+`<ns>.<host>` serves it: the bundle its pointer names, as a website. A path
+on the bare host is a path inside that bundle. Thus a publisher bundles the
+folder that was its old URL root, and every old link stays valid. The bare
+host then answers no raw `/<hash>`. The other host forms do not change. A
+gateway serves one namespace on its bare host. The pointer `url` for `<ns>`
+names the bare origin.
 
-The gateway does not serve the hostnames of other publishers. That needs a
-certificate per customer domain and a proof of domain control. A gateway
+The gateway does not serve the hostnames of other publishers. A gateway
 operator decides that as a product.
 
 A site is a separate browser origin. It is a separate site, with its own
 cookies, only when `<host>` is a public suffix. The operator registers the
 host on the Public Suffix List.
 
-The API (`/_delegate`, `/_capability`, `/_pointer` and
-[`/_status`](#state)) answers on the bare host only, also with `--namespace`.
-On every other host it answers 404. Without `--namespace`, `/` keeps its
-short page.
-The browser's `Sec-Fetch-*` headers decide nothing: the gateway pays. A
-`/_decdn/` request with no `Sec-Fetch-Mode` is a navigation.
+The API (`/_delegate`, `/_capability`, `/_pointer` and [`/_status`](#state))
+answers on the bare host only, also with `--namespace`. On every other host
+it answers 404. The browser's `Sec-Fetch-*` headers decide nothing: the
+gateway pays. A `/_decdn/` request with no `Sec-Fetch-Mode` is a navigation.
 
 ## Payment
 
-Each pull pays with the first [capability](#capabilities) that can pay. The
-pulls under one capability that run at one time share one payer. The buyer
-store lives in a directory that the gateway removes when it stops, because
-the keys whose lanes it records live in memory. A pull keeps a small
-read-ahead, so a client that drops a response leaves little paid and not
-delivered.
+Each pull pays with the first [capability](#capabilities) that can pay. A
+pull keeps a small read-ahead, so a client that drops a response leaves
+little paid and not delivered.
 
 An entry's pull is capped at the size its manifest declares. A manifest
 cannot make the gateway pay for more than it says. An entry whose pull, by
 that size, passes `--max-blob-mb` answers 413 before any pull of the entry.
 
-A raw blob has no manifest. The gateway uses the verified size of the blob.
-Every node that states a size sends its size proof, and the fetch verifies
-the proof against the hash before it uses the size
-([ADR 005 § Bounded byte ranges](005-protocol.md#bounded-byte-ranges)). So
-the server can stop reading a body at its `Content-Length`, and a short pull
-never ends as a whole response. The gateway caps the pull of the blob at that
-size, as it caps the pull of an entry. The empty root has a size of zero and
-needs no pull.
+A raw blob has no manifest. The gateway caps its pull at its verified size
+([ADR 005 § Bounded byte ranges](005-protocol.md#bounded-byte-ranges)).
+Before it answers a raw blob of unknown size, the gateway resolves the
+holders and takes the first size that one of them proves. That lookup pays
+for one chunk group at most. A response whose pull passes `--max-blob-mb`
+answers 413 before any pull. A fault before any holder proves a size ends
+the request as it ends a pull.
 
-Before it answers a raw blob of unknown size, the gateway learns its size. It
-resolves the holders of the blob and takes the first size that one of them
-proves: the answer to a discovery open, or the header of an open of the
-blob's first byte.
-That open pays for one chunk group at most. The gateway keeps the size as a
-verified size. A
-response whose pull passes `--max-blob-mb` answers 413 before any pull. The
-pull is the whole blob, or the chunk-group span of the one `Range`, so a
-range of a large blob is served. A
-funding stop ends the request as it ends a pull. A fault before any holder
-proves a size, such as no holder, also ends the request as it ends a pull.
+A blob that is not a manifest never becomes one, so the gateway remembers
+such hashes and answers a repeat bundle request with 404 and no pull.
 
-A blob that is not a manifest does not become one. Its hash fixes its bytes.
-The manifest cap stops a pull only on verified bytes or a proven size. The
-gateway keeps up to 1024 such hashes. It drops the least recently used hash
-first. A repeat request for a kept hash as a bundle answers 404 and starts no
-pull. The gateway does not keep a pull that fails upstream or on funding.
+The gateway keeps what its pulls deliver in a cache of verified chunk groups
+([ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)).
+A request whose bytes the cache holds at the proven size is a hit. A hit
+starts no pull and spends no capability, so a gateway serves a hit when no
+capability can pay.
+
+The gateway runs a bounded number of pulls at once, with a bounded queue. A
+request past the queue, or a manifest pull past the manifest buffer budget,
+gets 429 with `Retry-After`. A pull has no overall deadline. It gives up
+after `--give-up-after-secs` with no verified byte, or when its response
+does not read for that time. A public gateway sees its proxy, not the
+client, so a limit per client belongs on the proxy.
 
 The answers:
 
@@ -216,7 +192,7 @@ The answers:
 |--------|------|---------|
 | 503 | No capability that the gateway holds can pay, and the cache does not hold the response. | `Retry-After: 60`, `Link: <decdn:…>; rel="alternate"`, JSON `{"error", "uri", "retry_after_secs"}` |
 | 502 | The upstream pull failed. | A bare body. The detail is in the log. |
-| 429 | The pull queue is full, or the manifest buffer budget is spent (see [Pull slots](#pull-slots)). | `Retry-After: 2`, a text body. |
+| 429 | The pull queue is full, or the manifest buffer budget is spent. | `Retry-After`, a text body. |
 
 A paying client continues from the `decdn:` URI on its own. A loopback
 gateway answers 402 with a text body when no capability can pay.
@@ -245,11 +221,8 @@ stored from that signer, so a replayed or reordered pointer changes nothing,
 and a namespace that comes back to a former owner cannot be rolled back to a
 pointer they signed before.
 
-`decdn publish point <ns> decdn:<hash>/ --gateway <origin>` signs a pointer
-with the namespace owner's keystore and sends it as `PUT /_pointer` on the
-bare host, a JSON body `{"namespace", "root", "seq", "signature"}`. `seq`
-defaults to the Unix time, so each publish advances it. The CLI makes no RPC
-call. The gateway answers:
+`PUT /_pointer` on the bare host takes a JSON body
+`{"namespace", "root", "seq", "signature"}`. The gateway answers:
 
 | Status | When |
 |--------|------|
@@ -261,33 +234,15 @@ call. The gateway answers:
 | 429 | The gateway's owner lookups for this minute are spent. `Retry-After` says when. |
 | 502 | The owner could not be read on-chain. |
 
-The gateway resolves the registry from `--publisher-registry-address`, else
-`blockchain.publisher_registry_address` in the config file, else the built-in
-testnet's when it runs on that chain. It recovers the signer and reads
-`PublisherRegistry.ownerOf` for each pointer that passes the `seq` check.
-The reads come out of a budget per minute, so an anonymous flood of
-well-formed pointers costs the operator's RPC a bounded amount. A signer the
-gateway stored a pointer from before was the owner once; it draws on a
-smaller budget of its own per namespace, which a stranger's keys cannot
-spend, so the flood does not keep a publisher from updating. A first pointer,
-or a new owner's, waits for the shared budget. Limits per client belong on
-the proxy, which knows the client. The owner read and the
-store are one step, so two pointers for one namespace resolve in the order
-their owners were read.
+The gateway reads `PublisherRegistry.ownerOf` for each pointer that passes
+the `seq` check, from a budget per minute, so a flood of pointers costs the
+operator's RPC a bounded amount and does not keep a former signer from
+updating.
 
 A `GET` never reads the owner. After a transfer on-chain the gateway serves
 the former owner's bundle until the new owner points the namespace, on each
 gateway separately. The new owner's first pointer replaces the held one
-whatever the held `seq`. A transfer away from a compromised key ends that
-key's hold with one `decdn publish point`.
-
-Pointers live in `<data-dir>/pointers/<ns>.json`, one file per namespace,
-with the signer each recovered to, the highest `seq` stored from each
-signer, and the governance chain id and registry the owner was read on. The gateway
-reads them at start and fails to start on a damaged file, or on a file
-stored for another deployment: the same data dir on another chain or
-registry does not serve pointers nobody there signed. A restart changes no
-pointer.
+whatever the held `seq`. Pointers survive a restart.
 
 ## Ranges
 
@@ -304,11 +259,9 @@ BEP 19 webseed is a plain URL with ranges, so it needs nothing more.
 `HEAD` on an entry answers from the bundle manifest: the entry's length and
 hash, at no pull of the entry. `HEAD` on a raw blob, on the bare host or under
 a site's `/_decdn/`, answers from the verified size, at no pull. `HEAD` on a
-raw blob of unknown size learns its size first, as its `GET` does. A fault
-that ends the size lookup ends the `HEAD` with the status that it gives a
-`GET`. `HEAD`
-of a bundle or an entry under a site's `/_decdn/` redirects to the site of
-that bundle.
+raw blob of unknown size learns its size first, as its `GET` does, and a
+fault ends it with the status that it gives a `GET`. `HEAD` of a bundle or
+an entry under a site's `/_decdn/` redirects to the site of that bundle.
 
 ## Cross-origin reads
 
@@ -325,11 +278,10 @@ in front of it can. `Content-Encoding` then tells a page that
 503 answer names the `decdn:` URI to fetch elsewhere, in its body and in
 `Link`.
 
-`OPTIONS` on a known host is a preflight. A preflight pulls nothing. It
-counts as an ok answer in the metrics. On a content path the answer is 204,
-with `Access-Control-Allow-Methods: GET, HEAD` and
-`Access-Control-Allow-Headers: range`. On `/_pointer` of the bare host the
-answer is 204, with `Access-Control-Allow-Methods: PUT` and
+`OPTIONS` on a known host is a preflight. A preflight pulls nothing. On a
+content path the answer is 204, with `Access-Control-Allow-Methods: GET, HEAD`
+and `Access-Control-Allow-Headers: range`. On `/_pointer` of the bare host
+the answer is 204, with `Access-Control-Allow-Methods: PUT` and
 `Access-Control-Allow-Headers: content-type`. Thus a page can sign a pointer
 with a wallet and send it. On `/_capability` of the bare host the methods
 are `GET, PUT`, and on `/_delegate` and `/_status` the method is `GET`. All
@@ -356,158 +308,36 @@ A client outside a browser (the SDKs, the CLI, `curl`) sends none of these
 headers, and the gateway serves it. A browser sends them, and a page script
 cannot change them. Thus a page that the user visits can make the gateway
 pay only for content that the browser opens as a whole page, and the page
-reads no answer. A browser that sends no `Sec-Fetch-Site` is refused. On a site origin,
-a request from a page also must be the site's own (`same-origin`), the
-user's (`none`), or a top-level navigation that the user lets through (see
-below). On the bare host, a browser's
+reads no answer. On a site origin, a request from a page also must be the
+site's own (`same-origin`), the user's (`none`), or a top-level navigation
+that the user lets through (see below). On the bare host, a browser's
 navigation (`Sec-Fetch-Mode: navigate`) to a bundle or an entry redirects to
 the bundle's site. A loopback gateway sends no CORS headers, so a page on
 another origin reads no answer.
 
 A site page spends the gateway's capabilities on the content that it loads.
-Thus a loopback gateway asks the user before a link on another site opens a
-site. A top-level navigation to a site origin with `Sec-Fetch-Site:
-cross-site` or `same-site` gets an interstitial page. The page names the site
-host, the bundle hash and the namespace. It tells the user that the site
-spends the gateway's capabilities. The site serves nothing for that
-navigation. The interstitial is on the site origin and keeps no state.
-Continue is a link to the same URL (`href=""`). When the user selects it, the
-browser sends a navigation with `Sec-Fetch-Site: same-origin`, and the site
-serves it. No other page can send a same-origin navigation to the site. The
-interstitial has `frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no
-other page can frame it. The consent applies to one navigation only. The
-gateway records nothing. A second link from another site asks again. A typed
-URL or a bookmark (`none`), the site's own navigation (`same-origin`) and a
-client outside a browser get no interstitial. A public gateway shows no
+Thus a loopback gateway shows an interstitial page for a top-level
+navigation to a site origin with `Sec-Fetch-Site: cross-site` or
+`same-site`. Its Continue link sends a `same-origin` navigation, which no
+other page can send, and the page cannot be framed. The consent covers one
+navigation, and the gateway records nothing. A public gateway shows no
 interstitial.
-
-## Cache
-
-The gateway keeps what its pulls deliver. Each pull streams into a cache
-under `<data-dir>/cache`. The cache is the node's cache engine with no origin
-([ADR 040](040-cache-policy.md#adr-040-pluggable-cache-admission-and-eviction-policies)).
-It verifies each chunk group against the
-hash of the blob before it keeps the group. It keeps the blob under the size
-that a holder proved.
-
-A request is a cache hit when the cache holds every byte of the response:
-the whole blob, or the chunk groups of its one `Range`. The cache must also
-hold the blob under the size that the response states. The gateway serves a
-hit from the cache. A hit starts no pull and spends no capability. Thus a hit
-is served when no capability can pay. A blob that the
-cache holds whole answers `HEAD` with its length, and needs no size lookup.
-
-A bundle manifest that the cache holds whole is read from the cache, with no
-pull. Thus a site entry, or the `index.html` at a site's `/`, is a hit when
-the cache holds the manifest and the entry.
-
-A request that the cache holds only in part is not a hit. It streams as a
-pull. The pull fetches only the chunk groups that the cache does not hold.
-
-The eviction loop of the node runs on the cache. It keeps the cache under
-`--cache-mb` (10240 by default). It also keeps the free-disk margin of the
-node on the volume. It releases the least recently used blobs first. A hit
-counts as a use. The loop releases no blob that a pull is filling or a hit is
-reading: a release lets GC remove the blob, and GC that removes a blob under a
-fill loses the writes that follow.
-`--cache-mb 0` turns the cache off. Each pull then fills a scratch directory,
-and the gateway removes the directory when the pull ends.
-
-Concurrent pulls of one blob fill one cache entry. Each pull fetches the
-chunk groups that are missing when it plans a range. Thus two concurrent
-pulls can pay for the same chunk group once each.
-
-## Pull slots
-
-The gateway runs at most 16 pulls at once. Each pull holds a slot. A request
-that finds no free slot waits for one. At most 64 pulls wait at once. The
-gateway refuses a request at once when all 64 places in the queue are full.
-The answer is 429 with `Retry-After: 2` and a text body. The request starts
-no pull. A client retries after the wait.
-
-A request whose client goes away gives up its pull at once. A waiting pull
-leaves the queue. A running pull stops and frees its slot.
-
-Each pull reads into a 256 KiB buffer for its first frame. Thus the running
-and waiting pulls hold at most 20 MiB of these buffers.
-
-Manifest pulls share one buffer budget of four full manifests. A manifest
-pull takes budget as its bytes arrive. When the budget is spent, the gateway
-stops the pull and answers 429 in the same form. This refusal comes after
-the pull has started and has read its first frame.
-
-A pull has no overall deadline and no floor on its byte rate. A large blob
-from slow holders is a valid pull. A pull gives up after
-`--give-up-after-secs` (120 by default) with no verified byte. The fetch
-stops this clock while verified bytes wait for the response to read them.
-Thus a response that does not read can keep its slot with no end. A second
-limit prevents this. A pull also gives up when it waits for the same time
-to write to its response. The response then ends with an error after the
-bytes already in the pipe. This limit applies to the loopback gateway too.
-
-The limit restarts each time the response reads a frame from the pull. A
-frame holds up to 256 KiB. Thus a response that reads slowly keeps its slot
-while it reads each frame within the limit. At the default limit, a
-response that reads slower than about 2 KiB/s loses its slot. Clients that
-each read a little faster than this can still hold every slot.
-
-A pull counts as in flight until it ends. The count does not include a
-connection that stays open after its pull ends.
-
-A public gateway sees its proxy, not the client. Thus the gateway sets no
-limit per client. A limit per client on concurrent requests belongs on the
-proxy.
 
 ## Metrics
 
-Every gateway counts what it serves, the loopback gateway too.
-`--metrics-listen <loopback address>` serves two routes:
-
-| Route | Answers |
-|-------|---------|
-| `GET /metrics` | Prometheus text. |
-| `GET /_status` | The state of the gateway as one JSON document (see [State](#state)), with no token. |
-
-The listener answers only its own loopback names in `Host`
-(`<listen address>`, `localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>`).
-It refuses every other `Host` with 403. Thus a web page that rebinds its name
-to the loopback address cannot read `/_status`.
-
-The series follow
-[Observability and Metrics](appendix-observability.md#appendix-observability-and-metrics):
-one unlabeled sibling counter per outcome, every series exported from the
-start.
-
-| Series | Type | Counts |
-|--------|------|--------|
-| `decdn_gateway_bytes_served_total` | counter | Content bytes handed to responses. A node counts bao wire bytes in `decdn_bytes_served_total`, for every requester. For one whole-blob pull, the node counts about 0.4% more than this counter. For a range, the node counts the wire bytes of the chunk-group-aligned span. The node also counts manifest pulls. |
-| `decdn_gateway_requests_ok_total` | counter | Answers with success or a redirect. |
-| `decdn_gateway_requests_not_found_total` | counter | Answers 404. |
-| `decdn_gateway_requests_refused_total` | counter | Answers refused: an unknown host, a refused browser request, a bad URI, a method, and a range past the end, all before a pull, and every 429 of a busy gateway. |
-| `decdn_gateway_requests_payment_required_total` | counter | Answers 402: a loopback gateway holds no capability that can pay. |
-| `decdn_gateway_pull_failures_funding_total` | counter | Answers 503: a public gateway holds no capability that can pay. |
-| `decdn_gateway_pull_failures_other_total` | counter | Answers 502. |
-| `decdn_gateway_pulls_active` | gauge | Pulls handed to the worker and not yet ended. |
-| `decdn_gateway_pointer_updates_total` | counter | Namespace pointers stored through `PUT /_pointer`. |
-| `decdn_gateway_cache_hits_total` | counter | Responses served from the cache, with no pull (see [Cache](#cache)). |
-
-The exposition is for the operator's scraper. The listener takes a loopback
-address only.
+Every gateway counts what it serves. `--metrics-listen <loopback address>`
+serves `GET /metrics` (Prometheus text) and [`GET /_status`](#state). The
+listener answers only its own loopback names in `Host` and refuses every
+other `Host` with 403, so a page that rebinds its name to the loopback
+address cannot read `/_status`. The series follow
+[Observability and Metrics § Naming Convention](appendix-observability.md#naming-convention).
 
 ## State
 
-`GET /_status` gives the state of the gateway as one JSON document. The
-operator reads it with `decdn dashboard`
-([Binaries § Dashboard](appendix-binaries.md#dashboard)), which polls it
-every 2 seconds. The gateway serves no dashboard. The counters do not
-count `/_status` requests on a loopback gateway's own host. A publisher who
-wants to see how a site is served runs a loopback gateway and
-`decdn dashboard`.
-
-`/_status` answers on the gateway's bare host, and on `--metrics-listen`
-when the operator sets it. It needs no token in either place.
-
-`/_status` holds these fields:
+`GET /_status` gives the state of the gateway as one JSON document, with no
+token. It answers on the gateway's bare host, and on `--metrics-listen` when
+the operator sets it. `decdn dashboard`
+([Binaries § Dashboard](appendix-binaries.md#dashboard)) reads it.
 
 | Field | Holds |
 |-------|-------|
@@ -530,16 +360,8 @@ A key's spend is what it signed for on this gateway. Other signers of the
 same pool spend from it too, so the pool can hold less than the cap less the
 spend. The capability's `cap` bounds the key's spend over every gateway.
 
-The pull worker owns the store and reads it. The store holds what each pull
-wrote when it ended. Thus the lanes in `pools` lag the pulls in flight. A key's spend and bytes include the pulls in flight. For
-each lane, the gateway uses the larger of two values: the stored value, and
-the value in the live voucher ledger of a pull in flight. The gateway reads
-the live ledgers before the store, so a pull that ends during the read is
-not lost. A read that takes more than 5 seconds fills `pool_error`.
-
 A loopback gateway's `/_status` grants no cross-origin read: its preflight
 answers 403. A public gateway's `/_status` is readable by every origin.
-`decdn dashboard` reads `/_status` from its own process, not from a browser.
 
 ## Non-goals
 

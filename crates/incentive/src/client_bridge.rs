@@ -9,7 +9,7 @@
 //! EIP-712 typed data `{pool_id, signer, provider, amount, bytes_delivered,
 //! chain_root, chunk_price}`
 //! — and `pool_id`, `signer`, and `provider` are **not** on the wire (ADR 005
-//! §Voucher wire format). They come from stream context: `pool_id` from the
+//! § Client identity binding). They come from stream context: `pool_id` from the
 //! signed `StreamRequest`, `signer` the capability key, and `provider` this
 //! node. [`wire_voucher_to_signed`] reconstructs the [`SignedVoucher`] from a
 //! wire voucher plus that context, widening `u64 → U256` (infallible);
@@ -20,7 +20,8 @@
 //! [`voucher_reject_reason`] maps an off-chain [`PoolError`] to the wire
 //! [`VoucherRejectReason`] a node returns mid-stream. It is exhaustive with no
 //! wildcard so that adding a `PoolError` variant fails to compile until the wire
-//! enum and ADR 005 §Mirror obligation are updated.
+//! enum and the reason table of ADR 005 § `VoucherRejected` semantics are
+//! updated.
 
 use alloy::primitives::{Address, B256, Signature, U256};
 
@@ -98,9 +99,9 @@ pub fn signed_to_wire_voucher(signed: &SignedVoucher) -> Result<WireVoucher, Wir
 /// Map an off-chain [`PoolError`] to the wire [`VoucherRejectReason`] a node
 /// returns mid-stream. Every variant is a permanent rejection.
 ///
-/// **Exhaustive, no wildcard (ADR 005 §Mirror obligation).** A new `PoolError`
-/// variant breaks this match at compile time, forcing a coordinated update of
-/// [`VoucherRejectReason`] and the retry-semantics table.
+/// **Exhaustive, no wildcard (ADR 005 § `VoucherRejected` semantics).** A new
+/// `PoolError` variant breaks this match at compile time, forcing a
+/// coordinated update of [`VoucherRejectReason`] and the retry-semantics table.
 ///
 /// `BadPreimage` bridges too — the hash-chain walk is a lane-state check like
 /// the monotonicity guards, so it belongs in the same taxonomy. The other three

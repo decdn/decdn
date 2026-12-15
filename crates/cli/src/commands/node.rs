@@ -1,5 +1,5 @@
 //! `decdn node ...` — operator-local admin commands that talk to a running
-//! node over its loopback JSON-RPC admin surface (`appendix-local-admin-http`).
+//! node over its loopback JSON-RPC admin surface (`appendix-binaries.md` § Admin surface).
 
 use std::io;
 use std::io::Write as _;
@@ -429,7 +429,7 @@ pub async fn reload(args: &cli::ReloadArgs, global_config: Option<&Path>) -> any
 }
 
 /// `decdn node drain`: call `admin_v1_drain` on the running node to trigger
-/// graceful shutdown (issue #244, `appendix-local-admin-http.md`).
+/// graceful shutdown (issue #244, `appendix-binaries.md` § Admin surface).
 ///
 /// Without `--wait`: fire-and-forget — returns `drain_initiated=true` as
 /// soon as the trigger is queued; observe completion via process exit

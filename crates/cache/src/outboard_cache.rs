@@ -1,6 +1,6 @@
 //! A byte-bounded, least-recently-used memory cache of origin outboards, each
-//! read from behind a blob's `.meta` header (ADR 037 § Range-scoped origin
-//! pull).
+//! read from behind a blob's `.meta` header (ADR 037 § Origin-tier
+//! pull-through: ranged fetch + external outboard).
 //!
 //! An outboard is content-derived and `blob / 256` bytes. Every draw of a fill
 //! reads it from this cache, so the origin serves it once per hash while the

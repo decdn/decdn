@@ -1,6 +1,6 @@
 //! `decdn node sweep` and `decdn node receive-sweeps`: move the operator's
 //! protocol share from the payment chains to the governance chain (ADR 003 §
-//! Redemption-path interface, ADR 016 § Bridge adapters).
+//! `FeeRouter` Integration, ADR 016 § Bridge adapters).
 //!
 //! Each `redeemMany` leaves the protocol share of its payout in the pool, as
 //! `pending(operator)`. `sweep` sends a batch of shares: the operator's own,

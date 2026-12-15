@@ -388,7 +388,7 @@ lol_html = "3"
 # `decdn-node` tree via `hyper-util`, so this pins no new crate.
 socket2 = "0.6"
 
-# Admin JSON-RPC surface (appendix-local-admin-http.md)
+# Admin JSON-RPC surface (appendix-binaries.md § Admin surface)
 # The server half is a `decdn-node` feature, not a workspace one: the client
 # SDK and the CLI only call the admin RPC (#2454).
 jsonrpsee = { version = "0.26", features = ["client-core", "macros"] }

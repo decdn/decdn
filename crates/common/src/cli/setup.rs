@@ -24,7 +24,7 @@ pub struct SetupArgs {
     pub mbps: u64,
 
     /// ISO 3166-1 alpha-2 country code submitted as the on-chain `regionHint`
-    /// (ADR 030) at registration — e.g. `US`, `DE`. Self-reported.
+    /// (ADR 001 § Node Region Metadata) at registration — e.g. `US`, `DE`. Self-reported.
     #[arg(long, value_name = "CODE")]
     pub region: String,
 
@@ -49,8 +49,8 @@ pub struct SetupArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Accept the network's current operator terms non-interactively (ADR 019
-    /// § Terms Acceptance). Separate from `--yes` (which only skips the deposit
+    /// Accept the network's current operator terms non-interactively (ADR 016
+    /// § Operator-terms acceptance). Separate from `--yes` (which only skips the deposit
     /// confirmation): terms acceptance is always its own explicit act. On a
     /// terminal the terms are shown and confirmed interactively instead.
     #[arg(long = "accept-terms")]

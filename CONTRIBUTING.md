@@ -459,9 +459,20 @@ Operator runbook entries go in [docs/runbook.md](docs/runbook.md); cross-referen
 **Conventions:**
 
 - File naming: `NNN-topic.md` (zero-padded 3-digit prefix). Check `adr/` for the current highest number to determine the next sequence.
-- Write ADR prose in [ASD-STE100 Simplified Technical English](https://en.wikipedia.org/wiki/Simplified_Technical_English): short sentences, active voice, present tense, one idea per sentence, simple approved vocabulary. Every ADR already follows this — keep new ADRs and edits consistent with it.
+- Write ADR prose in [ASD-STE100 Simplified Technical English](https://en.wikipedia.org/wiki/Simplified_Technical_English): short sentences, active voice, present tense, one idea per sentence, simple approved vocabulary. Keep new ADRs and edits consistent with it.
 - When changing any ADR, check for cross-ADR consistency — terms, parameters, and protocol names must match across all ADRs and `architecture.md`. This is the most common source of bugs in this repo.
 - `architecture.md` must be updated whenever an ADR changes a user-visible summary point
+
+**Section names.** Recurring sections other than `Context`, `Decision` and `Consequences` use one name each, so the reading-order book filter (`adr/_build/strip-meta-sections.lua`) keys off a stable set:
+
+| `## H2` | Purpose | In the reading-order book? |
+| --- | --- | --- |
+| **Cross-ADR Impact** | How this ADR relates to or couples with other ADRs | Yes |
+| **Deferred & Open** | Deferred work and open questions | No, stripped |
+| **Non-Goals** | Scope exclusions | Yes |
+| **References** | Bibliography and external links | Yes |
+
+ADRs carry no `Alternatives Considered` section; git history holds rejected designs. The numeric `adrs.pdf` keeps every section.
 
 **Consistency checks when editing ADRs:**
 
@@ -497,7 +508,7 @@ The pieces live in two crates, in this order:
 pub const ALPN_FOO: &[u8] = b"cdn/foo/v1";
 ```
 
-The `cdn/<name>/v<n>` shape and the version suffix are mandatory — version bumps are how wire-breaking changes are signalled per [ADR 013](adr/013-schema-evolution.md).
+The `cdn/<name>/v<n>` shape and the version suffix are mandatory. A wire change updates every side in the same release ([ADR 005 § Protocol enums](adr/005-protocol.md#protocol-enums)).
 
 #### 2. Add wire types in a new `crates/protocol/src/<name>.rs` module
 
@@ -543,7 +554,7 @@ The handler MUST:
 - Hold a `_guard = self.metrics.connection_guard()` for the lifetime of an accepted connection so `decdn_active_connections` is correct.
 - If the handler keeps a connection open between streams, call `permit.park(&limiter)` when the connection goes idle and `permit.wake(&limiter)` when its next stream arrives. A parked connection holds an idle slot, not a work slot, so it takes no slot that work needs. On a refused park, keep the work slot only briefly: close the connection soon after the last answer is delivered, as the DHT handler (once the answer is acknowledged) and the client handler (after the unpaid idle) do. On a refused wake, close it with `APP_ERR_RATE_LIMITED` and the reason's `as_str()`.
 - Wrap each ordered protocol step in a `tokio::time::timeout`. The DHT handler uses `FIRST_STREAM_TIMEOUT = 5s`, `READ_TIMEOUT = 5s` and `CLOSE_TIMEOUT = 3s`. Without timeouts a single peer can pin a handler task indefinitely by stalling at any step.
-- Map frame/decode errors to ADR 013 [Application Error Codes](adr/013-schema-evolution.md#application-error-codes) — `0x01 UNSUPPORTED_MESSAGE`, `0x02 MESSAGE_TOO_LARGE`, `0x03 MALFORMED_MESSAGE` — and propagate them via `RecvStream::stop` / `SendStream::reset`. For 1:1 connection-stream protocols also call `conn.close(VarInt::from_u32(code), b"...")` so the code reaches the peer deterministically.
+- Map frame/decode errors to the [ADR 005 application error codes](adr/005-protocol.md#application-error-codes) — `0x01 UNSUPPORTED_MESSAGE`, `0x02 MESSAGE_TOO_LARGE`, `0x03 MALFORMED_MESSAGE` — and propagate them via `RecvStream::stop` / `SendStream::reset`. For 1:1 connection-stream protocols also call `conn.close(VarInt::from_u32(code), b"...")` so the code reaches the peer deterministically.
 - Match every `FrameError` variant explicitly when mapping to app codes — the explicit match makes a future `#[non_exhaustive]` addition fail the build instead of silently collapsing into `MALFORMED_MESSAGE`.
 - Increment a metric on success (e.g. `self.metrics.foo_request()`) and emit `tracing::warn!(app_code, error = %e, ...)` on each rejected request.
 
@@ -606,4 +617,4 @@ Mirror [`crates/node/tests/dht_loopback.rs`](crates/node/tests/dht_loopback.rs):
 
 - **Anti-panic policy** (see [Code Style](#code-style)): no `unwrap`, `expect`, `panic!`, or `arr[i]` indexing. The handler runs on every accepted connection — a panic crashes one task per connection and risks leaking handler state through the `JoinSet`.
 - **ADR cross-references in module docs**: every handler module's doc-comment header should name the ALPN it serves and the ADR section that defines its message format and error codes (see the `dht.rs` header for the pattern).
-- **Variant-order discipline**: when adding fields, follow [ADR 013](adr/013-schema-evolution.md) — append-only for Tier 1, frozen-body split for signed payloads. Don't reorder existing variants.
+- **Wire shape**: postcard is positional, so the declaration order of fields and enum variants is the wire format. Keep signed fields in the inner signed body and unsigned fields outside it ([ADR 005 § Signed and unsigned fields](adr/005-protocol.md#signed-and-unsigned-fields)). A change to a message shape or an enum order updates every side in the same PR ([ADR 005 § Protocol enums](adr/005-protocol.md#protocol-enums)).

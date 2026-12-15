@@ -1,6 +1,6 @@
 //! ISO 3166-1 alpha-2 region-code validation.
 //!
-//! `identity.region` (ADR 030) ends up in log fields and metric labels, so
+//! `identity.region` (ADR 001 § Node Region Metadata) ends up in log fields and metric labels, so
 //! this allowlist is what stops arbitrary bytes (control chars, non-ASCII,
 //! oversized strings) from corrupting them. The config resolver
 //! (`decdn_common::config::normalize_region`) calls [`is_valid_region`] so

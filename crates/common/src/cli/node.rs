@@ -1,7 +1,7 @@
 //! Arguments for the `decdn node` subcommand group.
 //!
 //! `node` is the operator-local admin namespace: subcommands talk to the
-//! loopback admin HTTP surface (`adr/appendix-local-admin-http.md`) exposed by a running node.
+//! loopback admin HTTP surface (`adr/appendix-binaries.md` § Admin surface) exposed by a running node.
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -68,7 +68,7 @@ pub enum NodeCommand {
     /// pool's USDC transfers to that operator.
     Earnings(EarningsArgs),
     /// Send the operator's pending protocol share to the governance chain
-    /// (ADR 003 § Redemption-path interface). For each payment pool it reads
+    /// (ADR 003 § `FeeRouter` Integration). For each payment pool it reads
     /// `pending` for the operator and every `--with` operator, and calls
     /// `sweep(operators)` with the operators that have a share. The pool sets
     /// no floor, so any non-zero batch total is sent. The sweep burns the USDC over CCTP;
@@ -106,7 +106,7 @@ pub enum NodeCommand {
     /// a path on disk there's nothing to re-read.
     Reload(ReloadArgs),
     /// Trigger graceful shutdown of the running node via `admin_v1_drain`
-    /// (issue #244, `adr/appendix-local-admin-http.md`). Equivalent to `kill -TERM <pid>` but goes
+    /// (issue #244, `adr/appendix-binaries.md` § Admin surface). Equivalent to `kill -TERM <pid>` but goes
     /// through the loopback admin surface, so operator tooling that already
     /// speaks JSON-RPC doesn't need to also know which PID to signal. The
     /// runtime begins the same graceful shutdown sequence SIGTERM triggers
@@ -157,14 +157,14 @@ pub enum NodeCommand {
     /// signer pays the gas. Pass `--dry-run` to print the plan without
     /// submitting.
     Poke(PokeArgs),
-    /// Leave the registry on-chain via `deregisterNode` (ADR 003 § Node
-    /// Registry), the reverse of `decdn node register`. The node stops
+    /// Leave the registry on-chain via `deregisterNode` (ADR 016 § Node
+    /// registry), the reverse of `decdn node register`. The node stops
     /// participating, and its deposit stays in the registry, withdrawable
     /// with `decdn node deposit withdraw`. Pass `--dry-run` to print the
     /// plan without submitting.
     Deregister(DeregisterArgs),
     /// Rotate an operator key and keep the on-chain binding in step
-    /// (`adr/appendix-operator-key-rotation.md`, #1034). `--key` chooses which
+    /// (`docs/runbook.md` § Rotating operator keys, #1034). `--key` chooses which
     /// key, because the two paths are not comparable in cost or effect.
     ///
     /// `--key iroh` rebinds the wire node id through `bindNodeId`. One
@@ -201,7 +201,7 @@ pub enum NodeCommand {
     /// submitting.
     UpdateMultiaddrs(UpdateMultiaddrsArgs),
     /// (Re)attest this node's region on-chain via `OperatorRegistry.updateRegion`
-    /// (ADR 030). The one-command fix for a node that registered the wrong
+    /// (ADR 001 § Node Region Metadata). The one-command fix for a node that registered the wrong
     /// `regionHint` (`decdn node register --region`) or whose operator has
     /// physically relocated: it corrects the region without a destructive
     /// deregister/re-register cycle (which `register` alone cannot do — a second
@@ -566,7 +566,7 @@ pub struct ReloadArgs {
 }
 
 /// `decdn node drain` — trigger graceful shutdown of the running node via
-/// `admin_v1_drain` (issue #244, `adr/appendix-local-admin-http.md`). Fires the same runtime shutdown
+/// `admin_v1_drain` (issue #244, `adr/appendix-binaries.md` § Admin surface). Fires the same runtime shutdown
 /// path as SIGTERM without needing the process PID.
 ///
 /// Without `--wait`, the command is fire-and-forget: it returns
@@ -661,7 +661,7 @@ pub struct ChainArgs {
 #[derive(Args, Debug)]
 pub struct RegisterArgs {
     /// ISO 3166-1 alpha-2 country code submitted as the on-chain
-    /// `regionHint` (ADR 030). Self-reported, accepted at face value.
+    /// `regionHint` (ADR 001 § Node Region Metadata). Self-reported, accepted at face value.
     #[arg(long, value_name = "CODE")]
     pub region: String,
 
@@ -680,8 +680,8 @@ pub struct RegisterArgs {
     #[arg(long = "multiaddr", value_name = "MA")]
     pub multiaddrs: Vec<String>,
 
-    /// Accept the network's current operator terms non-interactively (ADR 019
-    /// § Terms Acceptance). On a terminal the terms are shown and confirmed
+    /// Accept the network's current operator terms non-interactively (ADR 016
+    /// § Operator-terms acceptance). On a terminal the terms are shown and confirmed
     /// interactively; in automation/headless contexts this flag records the
     /// operator's acceptance (registration will not proceed without it).
     #[arg(long = "accept-terms")]
@@ -719,7 +719,7 @@ pub enum RotateKeyTarget {
 }
 
 /// `decdn node rotate-key` — the operator key-rotation runbook
-/// (`adr/appendix-operator-key-rotation.md`) as a command (#1034).
+/// (`docs/runbook.md` § Rotating operator keys) as a command (#1034).
 ///
 /// Rotation is the one operator procedure where a half-completed run is worse
 /// than no run: a node whose local key is not the on-chain-bound one serves
@@ -763,7 +763,7 @@ pub struct RotateKeyArgs {
 
     /// (`--key eth`) Accept the network's current operator terms
     /// non-interactively. The new address's acceptance signature commits to
-    /// the current terms hash (ADR 019 § Terms Acceptance); `--key iroh`
+    /// the current terms hash (ADR 016 § Operator-terms acceptance); `--key iroh`
     /// never does, because rebinding names no terms.
     #[arg(long = "accept-terms")]
     pub accept_terms: bool,
@@ -918,8 +918,8 @@ pub struct PokeArgs {
     pub chain: ChainArgs,
 }
 
-/// `decdn node deregister` — leave the registry via `deregisterNode` (ADR 003
-/// § Node Registry, #1359).
+/// `decdn node deregister` — leave the registry via `deregisterNode` (ADR 016
+/// § Node registry, #1359).
 ///
 /// Flagless beyond the confirmation gate: `deregisterNode()` takes no
 /// arguments, so the operator signer is the whole input. Deregistration is a
@@ -962,7 +962,7 @@ pub struct UpdateMultiaddrsArgs {
 }
 
 /// `decdn node update-region` — (re)attest the operator's region via
-/// `OperatorRegistry.updateRegion` (ADR 030). See [`NodeCommand::UpdateRegion`] for
+/// `OperatorRegistry.updateRegion` (ADR 001 § Node Region Metadata). See [`NodeCommand::UpdateRegion`] for
 /// the full description. Performs an on-chain transaction rather than talking to
 /// a running node's admin RPC.
 #[derive(Args, Debug)]
@@ -991,7 +991,7 @@ pub struct LookupArgs {
     #[arg(long = "node-id", value_name = "ID")]
     pub node_id: Option<String>,
 
-    /// Filter to nodes whose self-attested region hint (ADR 030) matches this
+    /// Filter to nodes whose self-attested region hint (ADR 001 § Node Region Metadata) matches this
     /// ISO 3166-1 alpha-2 code exactly (case-insensitive — normalized the
     /// same way as `decdn node register --region`).
     #[arg(long, value_name = "CODE")]

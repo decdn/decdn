@@ -46,7 +46,7 @@ contract DeployUSDC is ERC20 {
 
 /// @title DeployProtocolTest — companion in-process test for the production
 ///        deploy script (issue #694).
-/// @notice Asserts the post-deploy role topology matches ADR 016 § Role Matrix
+/// @notice Asserts the post-deploy role topology matches ADR 016 § Role Assignments
 ///         and that `_assertNoBackDoors` is a real guard, not a no-op.
 ///         The script itself runs the same `_runFullDeploy` pipeline under
 ///         `vm.startBroadcast`; this test runs it under the test contract's
@@ -198,7 +198,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     // The emergency multisig must hold PAUSER_ROLE on every deployed Pausable
-    // target at the end of deploy (ADR 016 § Role Inventory). No constructor
+    // target at the end of deploy (ADR 016 § Role Assignments). No constructor
     // grants it, so a missing wiring step would leave the protocol with no live
     // pauser until a 48h-delayed governance proposal.
     function test_roleMatrix_pauserIsEmergencyMultisig() public view {
@@ -226,7 +226,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     }
 
     // -----------------------------------------------------------------
-    // Cross-contract wiring (ADR 016 § Post-Deployment Initialization)
+    // Cross-contract wiring (ADR 016 § Deployment Order and Initialization Dependencies)
     // -----------------------------------------------------------------
 
     function test_crossContractWiring_peerBindings() public view {
@@ -651,7 +651,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
 
     /// @notice The role matrix on the targets is IDENTICAL to the default deploy,
     ///         which keeps the 48-hour delay on every bootstrap-phase parameter
-    ///         change (ADR 009 § Capabilities). A design that gave the multisig
+    ///         change (ADR 009 § Bootstrap-multisig phase). A design that gave the multisig
     ///         GOVERNANCE_ROLE directly would pass every other assertion in this
     ///         file while letting it act instantly.
     function test_bootstrap_timelockStillHoldsGovernanceOnTargets() public {
@@ -982,7 +982,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
         script.transitionBatchChecked(bd.timelock, address(other.governor), bootstrapMultisig, cancellerMultisig);
     }
 
-    /// @notice Irreversibility, the property ADR 009 § Transition promises: with its
+    /// @notice Irreversibility, the property ADR 009 § Bootstrap-multisig phase promises: with its
     ///         PROPOSER_ROLE gone the multisig cannot even schedule the proposal that
     ///         would reinstate it. Nothing enforces this but the role itself, so it is
     ///         worth asserting rather than assuming.
@@ -1051,7 +1051,7 @@ contract DeployProtocolTest is Test, BaseProtocolDeploy {
     /// @notice A typo'd or dead EOA in `BOOTSTRAP_MULTISIG` would become the only
     ///         party able to schedule, with the Governor unseated, the deployer
     ///         renounced, no on-chain recovery, and a green deploy. ADR 009
-    ///         § Composition specifies a multisig, so require code.
+    ///         § Bootstrap-multisig phase specifies a multisig, so require code.
     function test_bootstrap_revertsWhenMultisigIsNotAContract() public {
         DeployConfig memory bad = _testConfig();
         bad.bootstrapMultisig = address(0xDEAD);

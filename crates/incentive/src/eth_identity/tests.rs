@@ -87,8 +87,8 @@ fn force_overwrites_existing_keystore() {
 }
 
 /// `--force` must archive (not delete) the prior keystore so the
-/// operator key-rotation runbook (`appendix-operator-key-rotation.md`
-/// §1 step 9, §5 rollback) has the previous ciphertext to fall back on.
+/// operator key-rotation runbook (`docs/runbook.md` § Rotating operator
+/// keys) has the previous ciphertext to fall back on.
 #[test]
 fn force_archives_old_keystore_to_bak() {
     let tmp = make_data_dir();

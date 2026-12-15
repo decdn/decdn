@@ -248,7 +248,8 @@ impl NodeFixture {
     /// (`pool_min_remaining_deposit_micro_usdc`) in the daemon's config and restart
     /// the daemon so the new value takes effect.
     ///
-    /// This is the node's refundable floor `M` (ADR 003 § Sizing): the pre-serve
+    /// This is the node's refundable floor `M` (ADR 003 § Pool solvency and the
+    /// refundable floor `M`): the pre-serve
     /// gate refuses to open a stream unless the pool's remaining minus `M` covers
     /// the reserved credit window. Journeys that size a pool's deposit against `M`
     /// scale `M` alongside the rate so the open-gate headroom and the

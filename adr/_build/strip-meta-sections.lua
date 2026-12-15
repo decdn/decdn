@@ -26,8 +26,8 @@
 -- cross-references pointing at the stripped sections (same-file and
 -- cross-file) to plain text so typst doesn't choke on dangling labels.
 --
--- Wired into the reading-order book build only (see adr/README.md
--- § Building a single PDF). The numeric build keeps everything so it stays
+-- Wired into the reading-order book build only (see the adr/Makefile
+-- header). The numeric build keeps everything so it stays
 -- usable as the complete-spec reference.
 
 local strip_patterns = {

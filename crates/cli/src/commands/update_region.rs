@@ -1,5 +1,5 @@
 //! `decdn node update-region` — (re)attest the operator's region on-chain
-//! (ADR 030).
+//! (ADR 001 § Node Region Metadata).
 //!
 //! An operator who ran `decdn node register` with the wrong `--region`, or whose
 //! node has physically relocated, needs to correct the on-chain `regionHint`

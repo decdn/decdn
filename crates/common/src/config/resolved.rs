@@ -559,7 +559,7 @@ pub struct ResolvedObservability {
     pub metrics_port: u16,
     /// IP address to bind the metrics HTTP server on.
     pub metrics_bind: std::net::IpAddr,
-    /// Loopback admin HTTP port (`appendix-local-admin-http.md`). `None` disables the admin
+    /// Loopback admin HTTP port (`appendix-binaries.md` § Admin surface). `None` disables the admin
     /// server entirely; `Some(port)` binds on `127.0.0.1:<port>`.
     pub admin_port: Option<u16>,
     /// OTLP gRPC collector endpoint (if set, span export is enabled). Resolution

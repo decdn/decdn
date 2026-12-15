@@ -435,7 +435,8 @@ async fn distinct_lanes_register_resolve_and_forget_concurrently() {
 }
 
 /// The floor-`M` solvency arithmetic with a NON-ZERO floor `M`
-/// (`pool_remaining_covers_window`, ADR 003 §Sizing). The node keeps serving a
+/// (`pool_remaining_covers_window`, ADR 003 § Pool solvency and the refundable
+/// floor `M`). The node keeps serving a
 /// pool only while its on-chain remaining minus `M` still covers the priced
 /// span; it refuses once the refundable floor would be dipped into.
 #[tokio::test]

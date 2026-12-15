@@ -457,7 +457,7 @@ abstract contract PaymentPoolBase is ReentrancyGuard, SunsettingPausable, EIP712
         uint256 capacity;
     }
 
-    /// @notice The sole redemption entry point (ADR 003 § Batch redemption):
+    /// @notice The sole redemption entry point (ADR 003 § Redemption and Close):
     ///         per pool, register every capability, then redeem every voucher.
     ///         Pays `operatorBps` of the total paid to `msg.sender` in the same
     ///         transaction and accrues the rest in `pending[msg.sender]`.

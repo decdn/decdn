@@ -92,7 +92,7 @@ pub struct ClientFetchArgs {
 
     /// Client region used to prefer same-region nodes when auto-discovering
     /// (#936). Matched against each node's on-chain self-attested region
-    /// (`OperatorRegistry` `regionHint`, ISO 3166-1 alpha-2 per ADR 030 — e.g. `US`,
+    /// (`OperatorRegistry` `regionHint`, ISO 3166-1 alpha-2 per ADR 001 § Node Region Metadata, e.g. `US`,
     /// `DE`); case and surrounding whitespace are normalized away, so any
     /// spelling of a valid code works. Overrides `identity.region`; when unset
     /// (and no config region), discovery skips the region-first ordering.
@@ -109,7 +109,8 @@ pub struct ClientFetchArgs {
     /// Engages only when it strictly helps (see `--proxy-warming-rtt-threshold-ms`
     /// / `--proxy-warming-margin-ms`); otherwise routes direct.
     ///
-    /// **Defaults on (ADR 037 § Fallback).** A chosen proxy that declines or
+    /// **Defaults on (ADR 037 § Client selection policy: latency-driven proxy
+    /// preference).** A chosen proxy that declines or
     /// stalls is not a regression: it cools, and the fetch carries on from the
     /// other candidates and the direct holder over the SAME shared pool (each
     /// provider is its own lane, so no new on-chain deposit is escrowed),

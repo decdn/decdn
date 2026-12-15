@@ -1,4 +1,4 @@
-//! Operator-terms acceptance at registration (ADR 019 § Terms Acceptance).
+//! Operator-terms acceptance at registration (ADR 016 § Operator-terms acceptance).
 //!
 //! The canonical operator terms ship embedded in the binary ([`TERMS_TEXT`]);
 //! their `keccak256` is the exact preimage the on-chain `currentTermsHash`
@@ -17,7 +17,8 @@ use anyhow::Context;
 
 /// The canonical operator terms, embedded from this crate's `TERMS.md` so the
 /// displayed text is the exact preimage of the recorded hash — there is no
-/// external document to fetch or substitute (ADR 019 § Terms Acceptance).
+/// external document to fetch or substitute (ADR 016 § Operator-terms
+/// acceptance).
 ///
 /// The file lives in the crate rather than at the repo root because `include_str!`
 /// may not escape the package: a path outside it is unreachable from the
@@ -73,7 +74,7 @@ pub enum Decision {
     NeedFlag,
     /// The embedded terms do not match the network's current terms; the client
     /// is stale and must be updated before it can register
-    /// (ADR 019 § Governance-canonical terms version).
+    /// (ADR 016 § Operator-terms acceptance).
     StaleClient,
 }
 
@@ -116,7 +117,7 @@ pub fn ensure_accepted(chain_terms_hash: B256, accept_flag: bool) -> anyhow::Res
         Decision::StaleClient => anyhow::bail!(
             "operator terms mismatch: this build ships terms {} ({:#x}) but the network's \
              current terms are {:#x}. Update `decdn` to a build whose terms match the network \
-             (ADR 019 § Terms Acceptance), then retry.",
+             (ADR 016 § Operator-terms acceptance), then retry.",
             terms_version(),
             local,
             chain_terms_hash,
