@@ -156,7 +156,9 @@ async fn keys(
     // Each key with the capabilities its publisher issues it: one that runs out
     // early, and one that does not.
     let mut keys = serde_json::Map::new();
-    for name in ["main", "raised", "replaced", "waiting"] {
+    for name in [
+        "main", "raised", "replaced", "waiting", "reader", "streamed",
+    ] {
         let key = PrivateKeySigner::random();
         let signer = key.address().to_string();
         let short = owner.assign(chain, &signer, SHORT_CAP_MICRO_USDC).await?;
@@ -171,12 +173,20 @@ async fn keys(
             }),
         );
     }
-    // Two that pay for themselves, and only `own` can.
+    // Three that pay for themselves. Only `own` can: `gasless` has no ETH for
+    // it, and `broke` has nothing.
+    let gasless = PrivateKeySigner::random();
     chain.fund_eth(own.address(), 1).await?;
-    chain
-        .mint_usdc(own.address(), U256::from(OWN_MICRO_USDC))
-        .await?;
-    for (name, key) in [("own", own), ("broke", &PrivateKeySigner::random())] {
+    for key in [own, &gasless] {
+        chain
+            .mint_usdc(key.address(), U256::from(OWN_MICRO_USDC))
+            .await?;
+    }
+    for (name, key) in [
+        ("own", own),
+        ("gasless", &gasless),
+        ("broke", &PrivateKeySigner::random()),
+    ] {
         keys.insert(
             name.to_owned(),
             serde_json::json!({"key": key.to_bytes(), "address": key.address().to_string()}),

@@ -299,6 +299,90 @@ async fn downloads_of_one_key_queue_and_those_of_another_run_beside_them() {
     client.shutdown().await;
 }
 
+/// An open reader holds its key, also between reads.
+#[tokio::test]
+async fn a_reader_queues_with_the_downloads_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let stream = || {
+        Arc::clone(&client)
+            .stream(URI, &KEY, None, None, None)
+            .unwrap()
+    };
+    let (reader, next) = (stream(), stream());
+    let out = dir.path().join("out").display().to_string();
+    let download = Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap();
+    stays_queued(&download).await;
+    // A reader in the queue ends at once, and so do the reads that wait on it.
+    let (read, ()) = tokio::join!(soon(next.read(0, 1)), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        next.cancel();
+    });
+    assert_eq!(read, Err(GetError::Cancelled));
+    stays_queued(&download).await;
+    let (size, ()) = tokio::join!(soon(reader.size()), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reader.cancel();
+    });
+    assert_eq!(size, Err(GetError::Cancelled));
+    begins(&download).await;
+    client.shutdown().await;
+    assert_eq!(soon(stream().size()).await, Err(GetError::Cancelled));
+}
+
+/// Every read of a reader that could not start says why.
+#[tokio::test]
+async fn a_reader_that_cannot_start_fails_every_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let reader = Arc::clone(&client)
+        .stream(URI, &KEY, None, None, None)
+        .unwrap();
+    let err = soon(reader.size()).await.unwrap_err();
+    assert!(matches!(err, GetError::Other { .. }), "{err:?}");
+    assert_eq!(soon(reader.read(5, 10)).await, Err(err));
+    assert_eq!(soon(reader.read(5, 0)).await, Ok(vec![]));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_whole_bundle_is_no_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let stream = |uri: &str| {
+        Arc::clone(&client)
+            .stream(uri, &KEY, None, None, None)
+            .map(drop)
+    };
+    let err = stream(&format!("{URI}/")).unwrap_err();
+    assert!(
+        matches!(&err, GetError::InvalidArgument { reason } if reason.contains("uri")),
+        "{err:?}"
+    );
+    stream(&format!("{URI}/a/file")).unwrap();
+    client.shutdown().await;
+}
+
+/// A client that was killed leaves what its readers fetched.
+#[tokio::test]
+async fn a_client_deletes_what_the_readers_of_a_killed_one_left() {
+    let dir = tempfile::tempdir().unwrap();
+    // The client creates its own directory.
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    soon(client.shutdown()).await;
+    let left = dir.path().join("client").join("streams").join("0");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("blobs.db"), "left").unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    assert!(!left.parent().unwrap().exists());
+    // Another client that cannot open the directory leaves it alone.
+    std::fs::create_dir_all(&left).unwrap();
+    soon(Client::open(config(&dir))).await.unwrap_err();
+    assert!(left.exists());
+    client.shutdown().await;
+}
+
 /// Two downloads into one place would share its files.
 #[tokio::test]
 async fn downloads_into_one_place_queue() {

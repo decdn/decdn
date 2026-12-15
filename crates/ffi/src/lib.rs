@@ -1,6 +1,7 @@
 //! [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings for the deCDN
 //! client SDK, for applications in Kotlin, Swift and Python: download a
-//! `decdn:` URI to files, and pay the nodes that serve it.
+//! `decdn:` URI to files, or read it at any offset, and pay the nodes that
+//! serve it.
 //!
 //! The application holds the key that pays. With a capability token from a
 //! publisher, the publisher's pool pays. Without one, the key's own USDC does.
@@ -19,11 +20,12 @@ use std::sync::Arc;
 
 use alloy::primitives::{Address, U256};
 use alloy::signers::local::PrivateKeySigner;
+use decdn_client::bundle::{BlobPart, BlobRead};
 use decdn_client::session::{ChainConfig, GovernanceChain, PaymentPoolChain};
-use decdn_client::uri::DecdnUri;
+use decdn_client::uri::{DecdnUri, UriTarget};
 use decdn_common::config::DEFAULT_BUYER_WORKING_DEPOSIT_MICRO_USDC;
 use decdn_incentive::{CapabilityGrant, Deployment, SignedCapability};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 mod deposits;
@@ -35,7 +37,7 @@ mod worker;
 use locks::Locks;
 use payment::Payment;
 use state::State;
-use worker::{Job, Settings};
+use worker::{Job, Settings, Work};
 
 uniffi::setup_scaffolding!();
 
@@ -47,6 +49,9 @@ pub struct ClientConfig {
     /// records what each key has spent, and without it a capability that runs
     /// low can go unnoticed. Never use a copy of it: the nodes refuse payments
     /// that go back on recorded ones.
+    ///
+    /// It also needs room for what each open [`BlobReader`] has read, which is
+    /// deleted once the reader is released.
     pub data_dir: String,
     /// The JSON-RPC endpoint of the chain the nodes are registered on.
     pub governance_rpc_url: String,
@@ -278,7 +283,8 @@ pub struct Progress {
 
 /// Downloads `decdn:` URIs. The downloads of one key run one at a time, in the
 /// order they were started, and those of different keys run at once. A bundle
-/// fetches several files at once.
+/// fetches several files at once. A [`BlobReader`] counts as a download for as
+/// long as it is open.
 ///
 /// End with `shutdown`. A Python interpreter that exits with a client open can
 /// crash.
@@ -343,7 +349,7 @@ impl Client {
         // A client that is shut down drops the job, which cancels it.
         let _ = handle.client.jobs.send(Job {
             uri,
-            out: out.into(),
+            work: Work::Files { out: out.into() },
             payment: Arc::clone(&handle.payment),
             listener,
             state: Arc::clone(&handle.state),
@@ -351,7 +357,51 @@ impl Client {
         Ok(Arc::new(Download { handle }))
     }
 
-    /// Cancel every download and stop, which can take up to a minute. Once this
+    /// Read the `decdn:` URI `uri` at any offset, for a player or a file view.
+    /// It names a blob or one file of a bundle.
+    ///
+    /// `key`, `capability` and `listener` are as in [`Self::get`], and so is the
+    /// wait for what was started before with the same `key`: an open reader
+    /// holds its key until it is released or cancelled. To read two files at
+    /// once, use two keys.
+    ///
+    /// The reader pays for what is read and for up to `read_ahead` bytes past
+    /// it, 16 MiB by default and 1 MiB at least, and stops there until the next
+    /// read. Before the first one it pays only for the manifest of a bundle it
+    /// has not read from yet.
+    #[uniffi::method(default(capability = None, listener = None, read_ahead = None))]
+    pub fn stream(
+        self: Arc<Self>,
+        uri: &str,
+        key: &[u8],
+        capability: Option<String>,
+        listener: Option<Arc<dyn FundingListener>>,
+        read_ahead: Option<u64>,
+    ) -> Result<Arc<BlobReader>, GetError> {
+        let uri: DecdnUri = parse("uri", uri)?;
+        if matches!(uri.target, UriTarget::Bundle) {
+            return Err(invalid(
+                "uri",
+                "it names a whole bundle, not one of its files",
+            ));
+        }
+        let handle = self.handle(key, capability)?;
+        let (reads, queue) = mpsc::channel(1);
+        // A client that is shut down drops the job, which cancels it.
+        let _ = handle.client.jobs.send(Job {
+            uri,
+            work: Work::Stream {
+                reads: queue,
+                read_ahead,
+            },
+            payment: Arc::clone(&handle.payment),
+            listener,
+            state: Arc::clone(&handle.state),
+        });
+        Ok(Arc::new(BlobReader { handle, reads }))
+    }
+
+    /// Cancel every download and reader and stop, which can take up to a minute. Once this
     /// returns, another client can open the data directory.
     pub async fn shutdown(&self) {
         self.closed.cancel();
@@ -436,6 +486,73 @@ impl Download {
     /// ended, and for one without a capability, which pays by itself.
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
         self.handle.swap(key, capability)
+    }
+}
+
+/// Reads one blob of a [`Client`] at any offset. Releasing it ends it, and
+/// deletes what it fetched.
+#[derive(Debug, uniffi::Object)]
+pub struct BlobReader {
+    handle: Handle,
+    reads: mpsc::Sender<BlobRead>,
+}
+
+#[uniffi::export]
+impl BlobReader {
+    /// The blob's size, in bytes.
+    pub async fn size(&self) -> Result<u64, GetError> {
+        Ok(self.part(0, 0).await?.total_bytes)
+    }
+
+    /// Up to `max_bytes` verified bytes from `offset`: at least one, and none
+    /// only at or past the end. It returns the first that are there, at most
+    /// 1 MiB, so read on from where they end.
+    ///
+    /// Reads are answered one at a time. Reading on is fast, as the next bytes
+    /// are fetched ahead. A read elsewhere fetches from there, and leaves out
+    /// what lies between. Bytes read before are read again for free.
+    ///
+    /// A read that fails does not end the reader, and the next one tries again:
+    /// after [`GetError::NewCapability`], [`Self::swap`] first. A reader that
+    /// could not start, that was cancelled, or that left a deposit unconfirmed
+    /// has ended, and gives every read the same error. Cancelling a read is
+    /// safe.
+    pub async fn read(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, GetError> {
+        if max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.part(offset, max_bytes).await?.bytes.into())
+    }
+
+    /// Pay with `capability` for `key` from now on, as [`Download::swap`]
+    /// does.
+    pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
+        self.handle.swap(key, capability)
+    }
+
+    /// End the reader, and the reads that wait on it. It lets go of its key and
+    /// its disk space once it has stopped, which can take up to a minute.
+    pub fn cancel(&self) {
+        self.handle.state.cancel();
+    }
+}
+
+impl BlobReader {
+    async fn part(&self, offset: u64, max_bytes: u32) -> Result<BlobPart, GetError> {
+        let (reply, answer) = oneshot::channel();
+        let read = BlobRead {
+            offset,
+            max_len: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            reply,
+        };
+        if self.reads.send(read).await.is_ok()
+            && let Ok(answer) = answer.await
+        {
+            return answer.map_err(|err| GetError::of(&err));
+        }
+        // The reader has ended, or is about to.
+        self.handle.state.ended().await?;
+        Err(GetError::Cancelled)
     }
 }
 

@@ -6,12 +6,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use alloy::primitives::U256;
 use anyhow::Context as _;
 use decdn_client::bundle::{
-    BundleEnd, BundleManifest, BundlePuller, ForeignReason, Funding, foreign_paths, select_nodes,
+    BlobRead, BundleEnd, BundleManifest, BundlePuller, ForeignReason, Funding, foreign_paths,
+    select_nodes,
 };
 use decdn_client::buyer_pool::{
     EscrowUntracked, OpenUnconfirmed, TopUpUnconfirmed, UnconfirmedEscrows, WalletShortfall,
@@ -34,7 +36,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::deposits::{Counts, Deposits};
-use crate::locks::Locks;
+use crate::locks::{Guard, Locks};
 use crate::payment::{Payer, Payment};
 use crate::state::{Observer, State};
 use crate::{FileFailure, FundingListener, GetError, RunningLow};
@@ -47,6 +49,13 @@ const REGISTRY_TIMEOUT: Duration = Duration::from_secs(30);
 /// download that takes a new capability needs a moment to judge it: until
 /// then, the signal is still the one for the capability before it.
 const LOW_SETTLES: Duration = Duration::from_secs(1);
+
+/// Where a client keeps the bytes of its open readers, under its data
+/// directory: one directory each.
+const STREAMS_DIR: &str = "streams";
+
+/// Where a client keeps the manifests its readers found their files in.
+const BUNDLES_DIR: &str = "bundles";
 
 /// The stack of the worker thread: what a pull has on a main thread.
 const STACK_BYTES: usize = 8 << 20;
@@ -62,11 +71,22 @@ pub(crate) struct Settings {
     pub(crate) deposit: U256,
 }
 
-/// One download of the queue. One that is dropped unfinished was cancelled, or
-/// its worker died.
+/// What a job does with the content of its URI.
+pub(crate) enum Work {
+    /// Write it to files.
+    Files { out: PathBuf },
+    /// Answer `reads` of it.
+    Stream {
+        reads: mpsc::Receiver<BlobRead>,
+        read_ahead: Option<u64>,
+    },
+}
+
+/// One download or reader of the queue. One that is dropped unfinished was
+/// cancelled, or its worker died.
 pub(crate) struct Job {
     pub(crate) uri: DecdnUri,
-    pub(crate) out: PathBuf,
+    pub(crate) work: Work,
     pub(crate) payment: Arc<Payment>,
     pub(crate) listener: Option<Arc<dyn FundingListener>>,
     pub(crate) state: Arc<State>,
@@ -164,6 +184,8 @@ struct Worker {
     deposits: Deposits,
     /// The destinations in use: two downloads into one would share its files.
     outs: Locks<PathBuf>,
+    /// The readers so far: each one's number names its directory.
+    readers: AtomicU64,
 }
 
 impl Worker {
@@ -172,6 +194,15 @@ impl Worker {
             StoreError::AlreadyOpen { .. } => GetError::Busy,
             err => GetError::other(&anyhow::Error::new(err).context("open the data directory")),
         })?;
+        // The store's lock is held, so these are a client's that was killed.
+        let streams = settings.data_dir.join(STREAMS_DIR);
+        match tokio::fs::remove_dir_all(&streams).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                let err = anyhow::Error::new(err).context("clear the readers' directory");
+                return Err(GetError::other(&err));
+            }
+            _ => {}
+        }
         let endpoint = endpoint::client_endpoint(&settings.relays, &ResolvedDiscovery::default())
             .await
             .map_err(|err| GetError::other(&err))?;
@@ -181,6 +212,7 @@ impl Worker {
             store: Arc::new(store),
             deposits: Deposits::default(),
             outs: Locks::default(),
+            readers: AtomicU64::new(0),
         })
     }
 
@@ -205,27 +237,35 @@ impl Worker {
     }
 
     /// Run `job` once no job before it uses its key or its destination.
-    fn run(&self, job: Job) -> impl Future<Output = ()> + use<'_> {
+    fn run(&self, mut job: Job) -> impl Future<Output = ()> + use<'_> {
         // The key's queue is in the order of these calls.
         let key = job.payment.hold();
         async move {
             let cancel = job.state.cancel.clone();
             let ready = async {
                 key.await;
-                let out = std::path::absolute(&job.out).unwrap_or_else(|_| job.out.clone());
-                self.outs.hold(out).await
+                match &job.work {
+                    Work::Files { out } => Some(self.place(out).await),
+                    Work::Stream { .. } => None,
+                }
             };
-            let Some(_out) = cancel.run_until_cancelled(ready).await else {
+            let Some(_place) = cancel.run_until_cancelled(ready).await else {
                 return;
             };
             if job.state.begin() {
-                let result = Box::pin(self.download(&job)).await;
+                let result = Box::pin(self.download(&mut job)).await;
                 job.end(result);
             }
         }
     }
 
-    async fn download(&self, job: &Job) -> Result<(), GetError> {
+    /// A hold on the destination `out`, once no other job uses it.
+    async fn place(&self, out: &Path) -> Guard {
+        let out = std::path::absolute(out).unwrap_or_else(|_| out.to_owned());
+        self.outs.hold(out).await
+    }
+
+    async fn download(&self, job: &mut Job) -> Result<(), GetError> {
         let ready = async {
             self.settle(&job.payment.payer).await?;
             self.puller(job).await.map_err(|err| GetError::of(&err))
@@ -237,15 +277,13 @@ impl Worker {
             .await
             .ok_or(GetError::Cancelled)??;
         let escrows = puller.unconfirmed_escrows().clone();
+        let (payment, listener) = (Arc::clone(&job.payment), job.listener.clone());
         let result = {
             let fetch = self.fetch(&mut puller, job);
-            match (&job.payment.payer, &job.listener) {
+            match (&payment.payer, listener) {
                 (Payer::Capability(slot), Some(listener)) => {
-                    let told = tell_running_low(
-                        slot.funding_events(),
-                        || slot.generation(),
-                        Arc::clone(listener),
-                    );
+                    let told =
+                        tell_running_low(slot.funding_events(), || slot.generation(), listener);
                     tokio::select! {
                         result = fetch => result,
                         never = told => match never {},
@@ -255,7 +293,7 @@ impl Worker {
             }
         };
         puller.finish().await;
-        if let Payer::Own(key) = &job.payment.payer {
+        if let Payer::Own(key) = &payment.payer {
             self.deposits.hold(key.address(), escrows.pending());
         }
         result
@@ -319,42 +357,45 @@ impl Worker {
         .await
     }
 
-    async fn fetch(&self, puller: &mut BundlePuller, job: &Job) -> Result<(), GetError> {
-        let cancel = &job.state.cancel;
+    async fn fetch(&self, puller: &mut BundlePuller, job: &mut Job) -> Result<(), GetError> {
+        let (uri, state) = (&job.uri, &job.state);
+        match &mut job.work {
+            Work::Files { out } => Self::fetch_files(puller, uri, out, state).await,
+            Work::Stream { reads, read_ahead } => {
+                self.stream(puller, uri, (reads, *read_ahead), &state.cancel)
+                    .await
+            }
+        }
+    }
+
+    /// Write the content of `uri` to `out`.
+    async fn fetch_files(
+        puller: &mut BundlePuller,
+        uri: &DecdnUri,
+        out: &Path,
+        state: &Arc<State>,
+    ) -> Result<(), GetError> {
+        let cancel = &state.cancel;
         let escrows = puller.unconfirmed_escrows().clone();
-        let (hash, out) = (job.uri.hash, job.out.as_path());
-        let entry = match &job.uri.target {
+        let entry = match &uri.target {
             UriTarget::Blob => {
-                let state = Arc::clone(&job.state);
+                let state = Arc::clone(state);
                 let progress = move |received, total| {
                     state.plan(Some(total));
                     state.delivered("", received);
                 };
-                let end = puller.fetch_blob(hash, out, Some(&progress), cancel).await;
+                let end = puller
+                    .fetch_blob(uri.hash, out, Some(&progress), cancel)
+                    .await;
                 return ended(end, Vec::new(), &escrows);
             }
             UriTarget::Bundle => None,
             UriTarget::BundleEntry(path) => Some(path),
-            target => {
-                return Err(GetError::Other {
-                    reason: format!("a URI that names {target:?} is not supported"),
-                });
-            }
+            target => return Err(unsupported(target)),
         };
-        let fetched = cancel
-            .run_until_cancelled(puller.fetch_manifest(hash, out, true))
-            .await;
-        let mut manifest = match fetched {
-            None => return ended(BundleEnd::Interrupted, Vec::new(), &escrows),
-            Some(manifest) => manifest.map_err(|err| GetError::of(&err))?,
-        };
+        let mut manifest = manifest(puller, uri.hash, out, cancel).await?;
         if let Some(path) = entry {
-            manifest.entries.retain(|entry| entry.path == *path);
-            if manifest.entries.is_empty() {
-                return Err(GetError::Other {
-                    reason: format!("the bundle has no file {path}"),
-                });
-            }
+            keep_entry(&mut manifest, path)?;
         }
         refuse_foreign(&manifest, out)?;
         let outcome = puller.pull(&manifest, out, false, cancel).await;
@@ -369,6 +410,83 @@ impl Worker {
             .collect();
         ended(outcome.end, failures, &escrows)
     }
+
+    /// Answer `reads` of the one file `uri` names, until they close or
+    /// `cancel` fires. What they fetch is deleted at the end.
+    async fn stream(
+        &self,
+        puller: &mut BundlePuller,
+        uri: &DecdnUri,
+        (reads, read_ahead): (&mut mpsc::Receiver<BlobRead>, Option<u64>),
+        cancel: &CancellationToken,
+    ) -> Result<(), GetError> {
+        let escrows = puller.unconfirmed_escrows().clone();
+        let data_dir = &self.settings.data_dir;
+        let hash = match &uri.target {
+            UriTarget::Blob => uri.hash,
+            UriTarget::BundleEntry(path) => {
+                let bundles = data_dir.join(BUNDLES_DIR);
+                // Two fetches of one manifest would share its file.
+                let name = blake3::Hash::from_bytes(uri.hash).to_hex();
+                let place = bundles.join(name.as_str());
+                let wait = self.place(&place);
+                let Some(_place) = cancel.run_until_cancelled(wait).await else {
+                    return Err(GetError::Cancelled);
+                };
+                let mut manifest = manifest(puller, uri.hash, &bundles, cancel).await?;
+                keep_entry(&mut manifest, path)?;
+                // Every entry of one path is the same file.
+                let entry = manifest.entries.first();
+                entry.ok_or_else(|| no_file(path))?.hash
+            }
+            target => return Err(unsupported(target)),
+        };
+        let reader = self.readers.fetch_add(1, Ordering::Relaxed);
+        let scratch = data_dir.join(STREAMS_DIR).join(reader.to_string());
+        let end = puller
+            .stream_blob(hash, &scratch, read_ahead, reads, cancel)
+            .await;
+        ended(end, Vec::new(), &escrows)
+    }
+}
+
+/// The manifest of the bundle `hash`, kept in `dir`. A cancel in the middle of
+/// its fetch names a deposit it left unconfirmed.
+async fn manifest(
+    puller: &mut BundlePuller,
+    hash: [u8; 32],
+    dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<BundleManifest, GetError> {
+    let escrows = puller.unconfirmed_escrows().clone();
+    let fetched = cancel
+        .run_until_cancelled(puller.fetch_manifest(hash, dir, true))
+        .await;
+    match fetched {
+        Some(manifest) => manifest.map_err(|err| GetError::of(&err)),
+        None => Err(cancelled(&escrows)),
+    }
+}
+
+/// Leave only the file at `path` in `manifest`.
+fn keep_entry(manifest: &mut BundleManifest, path: &str) -> Result<(), GetError> {
+    manifest.entries.retain(|entry| entry.path == path);
+    if manifest.entries.is_empty() {
+        return Err(no_file(path));
+    }
+    Ok(())
+}
+
+fn no_file(path: &str) -> GetError {
+    GetError::Other {
+        reason: format!("the bundle has no file {path}"),
+    }
+}
+
+fn unsupported(target: &UriTarget) -> GetError {
+    GetError::Other {
+        reason: format!("a URI that names {target:?} is not supported"),
+    }
 }
 
 /// What a pull that ended with `end` gives the application. A cancel that left
@@ -381,26 +499,29 @@ pub(crate) fn ended(
     match end {
         BundleEnd::Complete if failures.is_empty() => Ok(()),
         BundleEnd::Complete => Err(GetError::Files { files: failures }),
-        BundleEnd::Interrupted => {
-            let (pending, untracked) = (escrows.pending(), escrows.untracked());
-            let held: Vec<String> = pending
-                .iter()
-                .map(ToString::to_string)
-                .chain(untracked.iter().map(ToString::to_string))
-                .collect();
-            if held.is_empty() {
-                return Err(GetError::Cancelled);
-            }
-            Err(GetError::DepositUnconfirmed {
-                reason: format!("cancelled in the middle of a deposit: {}", held.join("; ")),
-            })
-        }
+        BundleEnd::Interrupted => Err(cancelled(escrows)),
         BundleEnd::FundingNeeded { error, .. } | BundleEnd::Stopped(error) => {
             Err(GetError::of(&error))
         }
         end => Err(GetError::Other {
             reason: format!("the download ended: {end:?}"),
         }),
+    }
+}
+
+/// The error of a cancel, which names a deposit that a pull's `escrows` hold.
+fn cancelled(escrows: &UnconfirmedEscrows) -> GetError {
+    let (pending, untracked) = (escrows.pending(), escrows.untracked());
+    let held: Vec<String> = pending
+        .iter()
+        .map(ToString::to_string)
+        .chain(untracked.iter().map(ToString::to_string))
+        .collect();
+    if held.is_empty() {
+        return GetError::Cancelled;
+    }
+    GetError::DepositUnconfirmed {
+        reason: format!("cancelled in the middle of a deposit: {}", held.join("; ")),
     }
 }
 
