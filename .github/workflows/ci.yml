@@ -312,8 +312,13 @@ jobs:
               - '**/*.snap'
               # The known-answer vectors crates/seal's tests include.
               - 'crates/seal/testdata/**'
-              # The Python programs a crate's tests run.
+              # The Python programs a crate's tests run, and the Python package
+              # with its readme and licenses.
               - 'crates/**/*.py'
+              - 'crates/**/pyproject.toml'
+              - 'crates/ffi/python/**'
+              - 'crates/ffi/LICENSE-*'
+              - '.github/scripts/check-python-types.sh'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -700,11 +705,15 @@ jobs:
       # journeys run.
       - name: Build daemon + CLI for cross-layer fixtures
         run: cargo build -p decdn-node -p decdn-cli
-      # The Python journey loads this library, and generates its bindings with
-      # the binary built beside it. A build of its own: one `cargo build` with
-      # the others would unify their features.
-      - name: Build app bindings for the Python journey
-        run: cargo build -p decdn-ffi --features bindgen
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # The Python journey unpacks this wheel out of target/wheels. The version
+      # of maturin is the one crates/ffi/pyproject.toml requires.
+      - name: Build the Python package for its journey
+        run: uvx maturin@1.16.0 build --manifest-path crates/ffi/Cargo.toml --profile dev --locked
+      - name: Check the types of the Python package
+        run: .github/scripts/check-python-types.sh
       # Cross-layer journeys (G-NODE-04 blacklist compliance #1031, the
       # CLI journeys and the rest of `crates/e2e/tests`).
       # --test-threads 2: each journey runs its own anvil + forge deploy +

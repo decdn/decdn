@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "decdn"
+description = "deCDN client: download and stream content-addressed files from a decentralized CDN, and pay per megabyte."
+readme = "python/README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-*"]
+requires-python = ">=3.11"
+keywords = ["decdn", "cdn", "blake3", "content-addressed", "p2p"]
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://decdn.org"
+Repository = "https://github.com/decdn/decdn"
+Issues = "https://github.com/decdn/decdn/issues"
+
+[tool.maturin]
+bindings = "uniffi"
+module-name = "decdn._native"
+python-source = "python"

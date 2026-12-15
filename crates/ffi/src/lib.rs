@@ -7,11 +7,18 @@
 //! money it spends ([`Funds`]): a publisher's, under its capability token, or
 //! the key's own USDC.
 //!
-//! The bindings are generated from the built library:
+//! For Python, [maturin](https://www.maturin.rs) builds the `decdn` package
+//! into `target/wheels`, from `pyproject.toml` and `python/` beside this crate:
+//!
+//! ```bash
+//! uvx maturin@1.16.0 build --release --manifest-path crates/ffi/Cargo.toml
+//! ```
+//!
+//! For Kotlin and Swift, generate the bindings from the built library:
 //!
 //! ```bash
 //! cargo build -p decdn-ffi --features bindgen
-//! target/debug/uniffi-bindgen generate --language python --out-dir out \
+//! target/debug/uniffi-bindgen generate --language kotlin --out-dir out \
 //!     target/debug/libdecdn_ffi.so
 //! ```
 
@@ -264,8 +271,9 @@ pub struct RunningLow {
     /// What it can still pay, in micro-USDC.
     pub headroom: u64,
     /// What the rest of the download costs, at the highest price of a node, in
-    /// micro-USDC. A new capability must cover more: payment runs a little
-    /// ahead of delivery. For a reader it is the cost from where it reads to
+    /// micro-USDC. A capability's cap counts what the key has spent already, so
+    /// raise the old cap by more than this: payment runs a little ahead of
+    /// delivery. For a reader it is the cost from where it reads to
     /// the end of the file, also when the application reads less.
     pub projected_need: u64,
     /// When it expires, in Unix seconds.

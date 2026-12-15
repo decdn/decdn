@@ -1,4 +1,4 @@
-"""An application that downloads and streams through the decdn bindings.
+"""An application that downloads and streams through the decdn package.
 
 `ffi_python.rs` runs it against a local chain and node, with its settings as
 one JSON argument. It uses the standard library only.
@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-import decdn_ffi as decdn
+import decdn
 
 SETTINGS = json.loads(sys.argv[1])
 SCRATCH = Path(SETTINGS["scratch"])

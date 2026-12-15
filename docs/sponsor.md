@@ -90,12 +90,13 @@ seconds.
 The app pays with its download key and the token:
 
 - **CLI**: `decdn get <uri> --capability <token> --keystore <download key>`.
-- **App bindings** (`decdn-ffi`, for Kotlin, Swift and Python, generated from
-  the built library as its crate docs show): `Client.get(uri, out, key,
-  funds, listener)`, where `funds` is `Funds.CAPABILITY(token)`. (Names here
-  are the Python ones. Kotlin has `Funds.Capability(token)`, and Swift
-  `.capability(token: token)`.) The app asks your backend for the token with
-  the key's address, `address_of(key)`.
+- **App bindings** (the `decdn` package for Python, and `decdn-ffi` for Kotlin
+  and Swift, built as its crate docs show):
+  `Client.get(uri, out, key, funds, listener)`, where
+  `funds` is `Funds.CAPABILITY(token)`. (Names here are the Python ones.
+  Kotlin has `Funds.Capability(token)`, and Swift `.capability(token: token)`.)
+  The app asks your backend for the token with the key's address,
+  `address_of(key)`.
   `funds` has no default: an app that got no token cannot spend the key's own
   USDC by leaving it out. The listener's `running_low` hears once of each
   capability that runs low, while the download goes on. The app then asks

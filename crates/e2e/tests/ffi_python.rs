@@ -1,11 +1,10 @@
-//! A Python application that downloads through the generated `decdn-ffi`
-//! bindings: the whole of what an application embeds, from the foreign
-//! language down to the chain. The application is `ffi_python/smoke.py`, which
-//! says what each part proves.
+//! A Python application that downloads through the `decdn` wheel: the whole of
+//! what an application embeds, from the package down to the chain. The
+//! application is `ffi_python/smoke.py`, which says what each part proves.
 //!
 //! ```bash
 //! cargo build -p decdn-node -p decdn-cli
-//! cargo build -p decdn-ffi --features bindgen
+//! uvx maturin@1.16.0 build -m crates/ffi/Cargo.toml --profile dev
 //! cargo nextest run -p decdn-e2e --features anvil-e2e -E 'binary(ffi_python)'
 //! ```
 
@@ -45,7 +44,7 @@ async fn a_python_application_downloads_and_pays() -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     ensure_decdn_cli_built()?;
     let dir = tempfile::tempdir()?;
-    python_bindings(dir.path())?;
+    install_wheel(dir.path())?;
 
     let chain = ChainFixture::launch().await?;
     let (warm, small, large) = (blob(1, MIB), blob(2, MIB), blob(3, 32 * MIB));
@@ -212,33 +211,45 @@ fn blob(seed: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// Generate the Python bindings of the built `decdn-ffi` into `dir`, with the
-/// library beside them, where they load it from.
-fn python_bindings(dir: &Path) -> anyhow::Result<()> {
-    let library = format!("libdecdn_ffi{}", std::env::consts::DLL_SUFFIX);
-    let (bindgen, built) = (built("uniffi-bindgen")?, built(&library)?);
-    let output = std::process::Command::new(bindgen)
-        .args(["generate", "--language", "python", "--no-format"])
-        .arg("--out-dir")
+/// Unpack the built `decdn` wheel into `dir`, where Python imports it from.
+fn install_wheel(dir: &Path) -> anyhow::Result<()> {
+    let wheel = built_wheel()?;
+    let output = std::process::Command::new("python3")
+        .args(["-m", "zipfile", "-e"])
+        .arg(&wheel)
         .arg(dir)
-        .arg(&built)
         .output()
-        .context("run uniffi-bindgen")?;
+        .context("run python3")?;
     anyhow::ensure!(
         output.status.success(),
-        "uniffi-bindgen failed: {}",
+        "{} does not unpack: {}",
+        wheel.display(),
         String::from_utf8_lossy(&output.stderr)
     );
-    std::os::unix::fs::symlink(&built, dir.join(library)).context("link the library")
+    Ok(())
 }
 
-/// `file` in the directory cargo leaves built binaries and libraries in.
-fn built(file: &str) -> anyhow::Result<PathBuf> {
-    let path = profile_dir()?.join(file);
-    anyhow::ensure!(
-        path.exists(),
-        "{} not found; run `cargo build -p decdn-ffi --features bindgen` first",
-        path.display()
-    );
-    Ok(path)
+/// The `decdn` wheel that was built last.
+fn built_wheel() -> anyhow::Result<PathBuf> {
+    let profile = profile_dir()?;
+    let wheels = profile
+        .parent()
+        .context("no target directory")?
+        .join("wheels");
+    let mut newest = None;
+    for entry in std::fs::read_dir(&wheels).into_iter().flatten() {
+        let entry = entry?;
+        let path = entry.path();
+        let ours = entry.file_name().to_string_lossy().starts_with("decdn-");
+        if ours && path.extension().is_some_and(|of| of == "whl") {
+            newest = newest.max(Some((entry.metadata()?.modified()?, path)));
+        }
+    }
+    let (_, wheel) = newest.with_context(|| {
+        format!(
+            "no decdn wheel in {}; run `uvx maturin@1.16.0 build -m crates/ffi/Cargo.toml --profile dev` first",
+            wheels.display()
+        )
+    })?;
+    Ok(wheel)
 }
