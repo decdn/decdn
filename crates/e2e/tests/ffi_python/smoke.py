@@ -30,7 +30,8 @@ OWN = decdn.Funds.OWN()
 
 class Key:
     """A key that pays. Its `short` capability runs out a few MiB into the
-    large blob, and its `ample` one does not."""
+    large blob, and its `ample` one does not. One that pays for itself has
+    neither."""
 
     def __init__(self, name):
         key = SETTINGS["keys"][name]

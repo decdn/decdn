@@ -164,10 +164,9 @@ fn a_key_has_its_address() {
         "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     );
     for bad in [&b"hunter2"[..], &[0; 32]] {
-        let err = address_of(bad).unwrap_err();
-        assert!(matches!(err, GetError::InvalidArgument { .. }), "{err:?}");
-        // It is about a secret.
-        assert!(!err.to_string().contains("hunter2"), "{err}");
+        // The whole message: the key is a secret, in any spelling.
+        let reason = "key: not a 32-byte secp256k1 private key".to_owned();
+        assert_eq!(address_of(bad), Err(GetError::InvalidArgument { reason }));
     }
 }
 

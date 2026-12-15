@@ -3,9 +3,9 @@
 //! `decdn:` URI to files, or read it at any offset, and pay the nodes that
 //! serve it.
 //!
-//! The application holds the key that pays, and says for each download whose
-//! money that is ([`Funds`]): a publisher's, under its capability token, or the
-//! key's own USDC.
+//! The application holds the key that pays, and names for each download whose
+//! money it spends ([`Funds`]): a publisher's, under its capability token, or
+//! the key's own USDC.
 //!
 //! The bindings are generated from the built library:
 //!
@@ -363,7 +363,7 @@ impl Client {
     ///
     /// `key` is the secp256k1 private key that pays, 32 bytes, and `funds` is
     /// whose money it pays with. `listener` hears of a capability that runs
-    /// low.
+    /// low, and of nothing with [`Funds::Own`].
     ///
     /// Use a key with one client at a time: two clients on one capability
     /// spoil each other's payments.
@@ -505,8 +505,10 @@ impl Download {
     /// stays in use until this download ends.
     ///
     /// Fails with [`GetError::KeyInUse`] for a key that another download or
-    /// reader uses, and also for a download that has ended and for one that
-    /// pays with [`Funds::Own`].
+    /// reader uses, which can work later. It never works for a download that
+    /// pays with [`Funds::Own`], which fails with
+    /// [`GetError::InvalidArgument`], or for one that has ended, which fails
+    /// with [`GetError::Other`].
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
         self.handle.state.payment.swap(key, capability)
     }
