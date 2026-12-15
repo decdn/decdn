@@ -3,8 +3,9 @@
 //! `decdn:` URI to files, or read it at any offset, and pay the nodes that
 //! serve it.
 //!
-//! The application holds the key that pays. With a capability token from a
-//! publisher, the publisher's pool pays. Without one, the key's own USDC does.
+//! The application holds the key that pays, and says for each download whose
+//! money that is ([`Funds`]): a publisher's, under its capability token, or the
+//! key's own USDC.
 //!
 //! The bindings are generated from the built library:
 //!
@@ -73,9 +74,9 @@ pub struct ClientConfig {
     /// The most to pay a node for a MiB, in micro-USDC. `0` sets no limit.
     #[uniffi(default = 0)]
     pub max_rate_per_mb: u64,
-    /// What a download without a capability deposits into its key's pool, in
-    /// micro-USDC. `None` is 10 USDC. It tops the pool up to this as it spends,
-    /// so this limits no download's cost.
+    /// What a download that pays with [`Funds::Own`] deposits into its key's
+    /// pool, in micro-USDC. `None` is 10 USDC. It tops the pool up to this as
+    /// it spends, so this limits no download's cost.
     #[uniffi(default = None)]
     pub deposit: Option<u64>,
 }
@@ -142,11 +143,34 @@ fn parse_key(key: &[u8]) -> Result<Arc<PrivateKeySigner>, GetError> {
         .map_err(|_| invalid("key", "not a 32-byte secp256k1 private key"))
 }
 
+/// The Ethereum address of `key`, a secp256k1 private key of 32 bytes. A
+/// publisher's backend issues a capability to this address, and
+/// [`Funds::Own`] spends the USDC it holds.
+#[uniffi::export]
+pub fn address_of(key: &[u8]) -> Result<String, GetError> {
+    Ok(parse_key(key)?.address().to_string())
+}
+
 /// `token` as the capability it holds.
 fn parse_capability(token: &str) -> Result<SignedCapability, GetError> {
     CapabilityGrant::from_token(token)
         .and_then(|grant| grant.to_signed_capability())
         .map_err(|e| invalid("capability", e))
+}
+
+/// Whose money pays for a download.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum Funds {
+    /// A publisher's: its pool pays, up to the cap of a capability.
+    Capability {
+        /// The publisher's `dcap1:` token for the key that pays.
+        token: String,
+    },
+    /// The key's own USDC. The download **spends it**: it deposits
+    /// [`ClientConfig::deposit`] into a pool of the key's and tops it up as
+    /// needed, and the key pays the gas. What a deposit does not spend stays in
+    /// the pool, and later downloads use it.
+    Own,
 }
 
 /// Why a client or a download failed.
@@ -337,26 +361,23 @@ impl Client {
     /// of another bundle, such as an older version. It fails before it replaces
     /// a file that did not come from a bundle, or that changed since.
     ///
-    /// `key` is the secp256k1 private key that pays, 32 bytes. `capability` is
-    /// the publisher's `dcap1:` token for that key. Without one, the download
-    /// **spends the key's own USDC**: it deposits [`ClientConfig::deposit`]
-    /// into a pool of the key's and tops it up as needed, and the key pays the
-    /// gas. What a deposit does not spend stays in the pool, and later
-    /// downloads use it.
+    /// `key` is the secp256k1 private key that pays, 32 bytes, and `funds` is
+    /// whose money it pays with. `listener` hears of a capability that runs
+    /// low.
     ///
     /// Use a key with one client at a time: two clients on one capability
     /// spoil each other's payments.
-    #[uniffi::method(default(capability = None, listener = None))]
+    #[uniffi::method(default(listener = None))]
     pub fn get(
         self: Arc<Self>,
         uri: &str,
         out: String,
         key: &[u8],
-        capability: Option<String>,
+        funds: Funds,
         listener: Option<Arc<dyn FundingListener>>,
     ) -> Result<Arc<Download>, GetError> {
         let uri: DecdnUri = parse("uri", uri)?;
-        let handle = self.handle(key, capability)?;
+        let handle = self.handle(key, funds)?;
         // A client that is shut down drops the job, which cancels it.
         let _ = handle.client.jobs.send(Job {
             uri,
@@ -370,7 +391,7 @@ impl Client {
     /// Read the `decdn:` URI `uri` at any offset, for a player or a file view.
     /// It names a blob or one file of a bundle.
     ///
-    /// `key`, `capability` and `listener` are as in [`Self::get`], and so is the
+    /// `key`, `funds` and `listener` are as in [`Self::get`], and so is the
     /// wait for what was started before with the same `key`: an open reader
     /// holds its key until it is released or cancelled. To read two files at
     /// once, use two keys.
@@ -381,12 +402,12 @@ impl Client {
     /// that no reader has read from yet. Each read elsewhere starts another
     /// read-ahead. One in the middle of a fetch also loses what is paid for and
     /// not stored yet: up to `read_ahead` bytes, paid for again if read later.
-    #[uniffi::method(default(capability = None, listener = None, read_ahead = None))]
+    #[uniffi::method(default(listener = None, read_ahead = None))]
     pub fn stream(
         self: Arc<Self>,
         uri: &str,
         key: &[u8],
-        capability: Option<String>,
+        funds: Funds,
         listener: Option<Arc<dyn FundingListener>>,
         read_ahead: Option<u64>,
     ) -> Result<Arc<BlobReader>, GetError> {
@@ -397,7 +418,7 @@ impl Client {
                 "it names a whole bundle, not one of its files",
             ));
         }
-        let handle = self.handle(key, capability)?;
+        let handle = self.handle(key, funds)?;
         let (reads, queue) = mpsc::channel(1);
         // A client that is shut down drops the job, which cancels it.
         let _ = handle.client.jobs.send(Job {
@@ -422,8 +443,8 @@ impl Client {
 
 impl Client {
     /// A job of this client that `key` pays for.
-    fn handle(self: Arc<Self>, key: &[u8], capability: Option<String>) -> Result<Handle, GetError> {
-        let payment = Payment::new(key, capability, &self.keys)?;
+    fn handle(self: Arc<Self>, key: &[u8], funds: Funds) -> Result<Handle, GetError> {
+        let payment = Payment::new(key, funds, &self.keys)?;
         Ok(Handle {
             state: Arc::new(State::new(self.closed.child_token(), payment)),
             client: self,
@@ -484,8 +505,8 @@ impl Download {
     /// stays in use until this download ends.
     ///
     /// Fails with [`GetError::KeyInUse`] for a key that another download or
-    /// reader uses, and also for a download that has ended and for one without a
-    /// capability, which pays by itself.
+    /// reader uses, and also for a download that has ended and for one that
+    /// pays with [`Funds::Own`].
     pub fn swap(&self, key: &[u8], capability: &str) -> Result<(), GetError> {
         self.handle.state.payment.swap(key, capability)
     }

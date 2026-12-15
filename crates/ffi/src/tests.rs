@@ -72,6 +72,11 @@ fn token_for(key: &[u8; 32], spending_cap: u64, expiry: u64) -> String {
     CapabilityGrant::from_signed_capability(&signed).to_token()
 }
 
+/// What `token` pays with.
+fn capability(token: String) -> Funds {
+    Funds::Capability { token }
+}
+
 async fn soon<T>(step: impl Future<Output = T>) -> T {
     tokio::time::timeout(SOON, step).await.expect("in time")
 }
@@ -130,22 +135,40 @@ fn a_malformed_setting_is_named() {
 async fn a_malformed_argument_is_refused_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let client = soon(Client::open(config(&dir))).await.unwrap();
-    let get = |uri: &str, key: &[u8], capability: Option<String>| {
+    let get = |uri: &str, key: &[u8], funds: Funds| {
         Arc::clone(&client)
-            .get(uri, "out".to_owned(), key, capability, None)
+            .get(uri, "out".to_owned(), key, funds, None)
             .map(drop)
             .unwrap_err()
             .to_string()
     };
-    let err = get("https://example.com", &KEY, None);
+    let err = get("https://example.com", &KEY, Funds::Own);
     assert!(err.contains("uri"), "{err}");
-    let err = get(URI, b"short", None);
+    let err = get(URI, b"short", Funds::Own);
     assert!(err.contains("key"), "{err}");
-    let err = get(URI, &KEY, Some("nonsense".to_owned()));
+    let err = get(URI, &KEY, capability("nonsense".to_owned()));
     assert!(err.contains("capability"), "{err}");
-    let err = get(URI, &KEY, Some(token(&[8; 32])));
+    let err = get(URI, &KEY, capability(token(&[8; 32])));
     assert!(err.contains("capability"), "another key's: {err}");
     client.shutdown().await;
+}
+
+/// The address an application names to its backend. The key is the first
+/// account of anvil's, whose address is published.
+#[test]
+fn a_key_has_its_address() {
+    let key =
+        alloy::hex::decode("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+    assert_eq!(
+        address_of(&key.unwrap()).unwrap(),
+        "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    );
+    for bad in [&b"hunter2"[..], &[0; 32]] {
+        let err = address_of(bad).unwrap_err();
+        assert!(matches!(err, GetError::InvalidArgument { .. }), "{err:?}");
+        // It is about a secret.
+        assert!(!err.to_string().contains("hunter2"), "{err}");
+    }
 }
 
 #[tokio::test]
@@ -177,7 +200,7 @@ async fn a_download_outlives_the_applications_reference_to_its_client() {
     let dir = tempfile::tempdir().unwrap();
     let client = soon(Client::open(config(&dir))).await.unwrap();
     let out = dir.path().join("out").display().to_string();
-    let download = client.get(URI, out, &KEY, None, None).unwrap();
+    let download = client.get(URI, out, &KEY, Funds::Own, None).unwrap();
     // The RPC refuses it: the download ran.
     let err = soon(download.wait()).await.unwrap_err();
     assert!(matches!(err, GetError::Other { .. }), "{err:?}");
@@ -197,7 +220,9 @@ async fn a_download_of_a_client_that_died_is_not_cancelled() {
         closed,
         done,
     });
-    let download = client.get(URI, "out".to_owned(), &KEY, None, None).unwrap();
+    let download = client
+        .get(URI, "out".to_owned(), &KEY, Funds::Own, None)
+        .unwrap();
     let err = soon(download.wait()).await.unwrap_err();
     assert!(matches!(err, GetError::Other { .. }), "{err:?}");
 }
@@ -210,7 +235,9 @@ async fn a_released_download_is_cancelled() {
     let client = soon(Client::open(config)).await.unwrap();
     let get = || {
         let out = dir.path().join("out").display().to_string();
-        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+        Arc::clone(&client)
+            .get(URI, out, &KEY, Funds::Own, None)
+            .unwrap()
     };
     let (running, queued) = (get(), get());
     for download in [queued, running] {
@@ -230,7 +257,9 @@ async fn a_cancel_ends_a_queued_and_a_running_download() {
     let client = soon(Client::open(config)).await.unwrap();
     let get = || {
         let out = dir.path().join("out").display().to_string();
-        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+        Arc::clone(&client)
+            .get(URI, out, &KEY, Funds::Own, None)
+            .unwrap()
     };
     let (running, queued) = (get(), get());
     let still = tokio::time::timeout(Duration::from_millis(100), running.wait()).await;
@@ -276,17 +305,15 @@ async fn downloads_of_one_key_queue_and_those_of_another_run_beside_them() {
     let dir = tempfile::tempdir().unwrap();
     let (config, _rpc) = config_stuck(&dir);
     let client = soon(Client::open(config)).await.unwrap();
-    let get = |key: &[u8; 32], out: &str, capability| {
+    let get = |key: &[u8; 32], out: &str, funds| {
         let out = dir.path().join(out).display().to_string();
-        Arc::clone(&client)
-            .get(URI, out, key, capability, None)
-            .unwrap()
+        Arc::clone(&client).get(URI, out, key, funds, None).unwrap()
     };
-    let first = get(&KEY, "1", None);
+    let first = get(&KEY, "1", Funds::Own);
     // The same key, although someone else's pool pays.
-    let second = get(&KEY, "2", Some(token(&KEY)));
-    let third = get(&KEY, "3", None);
-    let other = get(&OTHER_KEY, "4", None);
+    let second = get(&KEY, "2", capability(token(&KEY)));
+    let third = get(&KEY, "3", Funds::Own);
+    let other = get(&OTHER_KEY, "4", Funds::Own);
     begins(&first).await;
     begins(&other).await;
     stays_queued(&second).await;
@@ -308,12 +335,14 @@ async fn a_reader_queues_with_the_downloads_of_its_key() {
     let client = soon(Client::open(config)).await.unwrap();
     let stream = || {
         Arc::clone(&client)
-            .stream(URI, &KEY, None, None, None)
+            .stream(URI, &KEY, Funds::Own, None, None)
             .unwrap()
     };
     let (reader, next) = (stream(), stream());
     let out = dir.path().join("out").display().to_string();
-    let download = Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap();
+    let download = Arc::clone(&client)
+        .get(URI, out, &KEY, Funds::Own, None)
+        .unwrap();
     stays_queued(&download).await;
     // A reader in the queue ends at once, and so do the reads that wait on it.
     let (read, ()) = tokio::join!(soon(next.read(0, 1)), async {
@@ -338,7 +367,7 @@ async fn a_reader_that_cannot_start_fails_every_read() {
     let dir = tempfile::tempdir().unwrap();
     let client = soon(Client::open(config(&dir))).await.unwrap();
     let reader = Arc::clone(&client)
-        .stream(URI, &KEY, None, None, None)
+        .stream(URI, &KEY, Funds::Own, None, None)
         .unwrap();
     let err = soon(reader.size()).await.unwrap_err();
     assert!(matches!(err, GetError::Other { .. }), "{err:?}");
@@ -353,7 +382,7 @@ async fn a_whole_bundle_is_no_stream() {
     let client = soon(Client::open(config(&dir))).await.unwrap();
     let stream = |uri: &str| {
         Arc::clone(&client)
-            .stream(uri, &KEY, None, None, None)
+            .stream(uri, &KEY, Funds::Own, None, None)
             .map(drop)
     };
     let err = stream(&format!("{URI}/")).unwrap_err();
@@ -392,7 +421,9 @@ async fn downloads_into_one_place_queue() {
     let client = soon(Client::open(config)).await.unwrap();
     let get = |key: &[u8; 32], out: &str| {
         let out = dir.path().join(out).display().to_string();
-        Arc::clone(&client).get(URI, out, key, None, None).unwrap()
+        Arc::clone(&client)
+            .get(URI, out, key, Funds::Own, None)
+            .unwrap()
     };
     let first = get(&KEY, "out");
     begins(&first).await;
@@ -412,7 +443,7 @@ async fn a_swap_takes_only_a_key_nothing_else_pays_with() {
     let get = |key: &[u8; 32], out: &str| {
         let out = dir.path().join(out).display().to_string();
         Arc::clone(&client)
-            .get(URI, out, key, Some(token(key)), None)
+            .get(URI, out, key, capability(token(key)), None)
             .unwrap()
     };
     let (download, other) = (get(&KEY, "1"), get(&OTHER_KEY, "2"));
@@ -443,7 +474,9 @@ async fn a_shutdown_cancels_every_download() {
     let client = soon(Client::open(config)).await.unwrap();
     let get = || {
         let out = dir.path().join("out").display().to_string();
-        Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap()
+        Arc::clone(&client)
+            .get(URI, out, &KEY, Funds::Own, None)
+            .unwrap()
     };
     let downloads = [get(), get()];
     soon(client.shutdown()).await;
@@ -457,15 +490,15 @@ async fn only_a_download_with_a_capability_takes_another() {
     let dir = tempfile::tempdir().unwrap();
     let (config, _rpc) = config_stuck(&dir);
     let client = soon(Client::open(config)).await.unwrap();
-    let get = |capability| {
+    let get = |funds| {
         Arc::clone(&client)
-            .get(URI, "out".to_owned(), &KEY, capability, None)
+            .get(URI, "out".to_owned(), &KEY, funds, None)
             .unwrap()
     };
     let new_key = [9; 32];
-    let own = get(None);
+    let own = get(Funds::Own);
     assert!(own.swap(&KEY, &token(&KEY)).is_err());
-    let delegated = get(Some(token(&KEY)));
+    let delegated = get(capability(token(&KEY)));
     delegated.swap(&new_key, &token(&new_key)).unwrap();
     assert!(
         delegated.swap(&KEY, &token(&new_key)).is_err(),
@@ -499,7 +532,7 @@ async fn only_a_download_with_a_capability_takes_another() {
 
 /// The state of a download that pays with [`KEY`].
 fn state_of_key() -> State {
-    let payment = Payment::new(&KEY, None, &Arc::default()).unwrap();
+    let payment = Payment::new(&KEY, Funds::Own, &Arc::default()).unwrap();
     State::new(CancellationToken::new(), payment)
 }
 
@@ -543,7 +576,7 @@ fn a_download_that_ends_names_its_deposit_in_doubt() {
 #[tokio::test]
 async fn a_swap_before_the_start_takes_the_key() {
     let keys = Arc::default();
-    let pay = |key: &[u8; 32]| Arc::new(Payment::new(key, Some(token(key)), &keys).unwrap());
+    let pay = |key: &[u8; 32]| Arc::new(Payment::new(key, capability(token(key)), &keys).unwrap());
     let (payment, other) = (pay(&KEY), pay(&OTHER_KEY));
     payment.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap();
     soon(payment.hold()).await;

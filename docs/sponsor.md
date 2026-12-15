@@ -92,7 +92,10 @@ The app pays with its download key and the token:
 - **CLI**: `decdn get <uri> --capability <token> --keystore <download key>`.
 - **App bindings** (`decdn-ffi`, for Kotlin, Swift and Python, generated from
   the built library as its crate docs show): `Client.get(uri, out, key,
-  capability, listener)`. The listener's `running_low` hears once of each
+  funds, listener)`, where `funds` is `Funds.Capability(token)`. The app asks
+  your backend for the token with the key's address, `address_of(key)`.
+  `funds` has no default: an app that got no token cannot spend the key's own
+  USDC by leaving it out. The listener's `running_low` hears once of each
   capability that runs low, while the download goes on. The app then asks
   your backend for a new one and hands it to `Download.swap(key, capability)`.
   The download goes on under it, with no byte fetched or paid twice
@@ -103,7 +106,7 @@ The app pays with its download key and the token:
   pool topped up. Either way, the same `get` later resumes from what reached
   the disk.
 
-  `Client.stream(uri, key, capability, listener)` reads a blob, or one file of
+  `Client.stream(uri, key, funds, listener)` reads a blob, or one file of
   a bundle, without a destination: `BlobReader.read(offset, max_bytes)` at any
   offset, and `size()`. A player that seeks pays for what it plays and a
   read-ahead at each place it plays from, not for a long stretch it skips. `swap` and `running_low` work as for a
@@ -121,8 +124,7 @@ choice. A new key needs a new capability.
 
 For downloads with no app of your own, [decdn/onramp](https://github.com/decdn/onramp)
 is a reference onramp: a gate page and the `decdn.sh` / `decdn.ps1` installers.
-It still asks a separate signer service for its capabilities, and needs its
-in-process signer before it runs on a `decdn` release without that service.
+It signs its capabilities itself, with an issuer key.
 
 ## What your backend owns
 

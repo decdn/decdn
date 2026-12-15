@@ -24,15 +24,20 @@ CLIENT = SCRATCH / "client"
 # What the node charges for a MiB, in micro-USDC.
 RATE = 10
 
+# A key's own USDC.
+OWN = decdn.Funds.OWN()
+
 
 class Key:
-    """A key that pays. Its `short` token runs out a few MiB into the large
-    blob, and its `ample` one does not."""
+    """A key that pays. Its `short` capability runs out a few MiB into the
+    large blob, and its `ample` one does not."""
 
     def __init__(self, name):
         key = SETTINGS["keys"][name]
         self.bytes = bytes.fromhex(key["key"].removeprefix("0x"))
-        self.short, self.ample = key.get("short"), key.get("ample")
+        if "short" in key:
+            self.short = decdn.Funds.CAPABILITY(key["short"])
+            self.ample = decdn.Funds.CAPABILITY(key["ample"])
         self.address = key["address"]
 
 
@@ -40,11 +45,11 @@ MAIN = Key("main")
 
 
 class Swapper(decdn.FundingListener):
-    """Answers a capability that runs low with `token` for `key`, as an
+    """Answers a capability that runs low with `capability` for `key`, as an
     application that asks its backend does."""
 
-    def __init__(self, key, token):
-        self.key, self.token = key, token
+    def __init__(self, key, capability):
+        self.key, self.capability = key, capability
         self.download = None
         self.events = []
 
@@ -52,7 +57,7 @@ class Swapper(decdn.FundingListener):
         self.events.append(event)
         # A backend takes a while.
         time.sleep(0.5)
-        self.download.swap(self.key.bytes, self.token)
+        self.download.swap(self.key.bytes, self.capability.token)
 
 
 class Failing(decdn.FundingListener):
@@ -231,7 +236,7 @@ async def a_cancel_in_the_middle_of_a_deposit_names_it(client):
     key, out = Key("own"), SCRATCH / "deposit"
     rpc("evm_setAutomine", False)
     try:
-        download = client.get(BUNDLE["uri"], str(out / "bundle"), key.bytes)
+        download = client.get(BUNDLE["uri"], str(out / "bundle"), key.bytes, OWN)
         # The pool may spend the key's USDC, and then it does.
         await sends(key, 1)
         rpc("evm_mine")
@@ -252,9 +257,27 @@ async def sends(key, count):
         await asyncio.sleep(0.1)
 
 
+async def a_download_says_what_pays_for_it(client):
+    """An application whose backend gave it no capability spends nothing."""
+    key = Key("own")
+    assert decdn.address_of(key.bytes) == key.address, key.address
+    out = str(SCRATCH / "unpaid.bin")
+    for start in [
+        lambda: client.get(SMALL["uri"], out, key.bytes),
+        lambda: client.stream(SMALL["uri"], key.bytes),
+        lambda: client.get(SMALL["uri"], out, key.bytes, None),
+    ]:
+        try:
+            start()
+        except (TypeError, ValueError, AttributeError) as error:
+            print(f"  {error!r}", flush=True)
+            continue
+        raise AssertionError("nothing pays for it")
+
+
 async def a_key_that_cannot_pay_is_told_so(client):
     key = Key("broke")
-    download = client.get(SMALL["uri"], str(SCRATCH / "broke.bin"), key.bytes)
+    download = client.get(SMALL["uri"], str(SCRATCH / "broke.bin"), key.bytes, OWN)
     error = await raises(decdn.GetError.OwnFunds, download.wait())
     assert key.address.lower() in error.reason.lower(), error
 
@@ -262,7 +285,7 @@ async def a_key_that_cannot_pay_is_told_so(client):
 async def a_key_pays_for_itself(client):
     key, out = Key("own"), SCRATCH / "own.bin"
     while True:
-        download = client.get(SMALL["uri"], str(out), key.bytes)
+        download = client.get(SMALL["uri"], str(out), key.bytes, OWN)
         try:
             await download.wait()
             break
@@ -272,7 +295,7 @@ async def a_key_pays_for_itself(client):
             await asyncio.sleep(1)
     check_file(out, SMALL)
     try:
-        download.swap(MAIN.bytes, MAIN.ample)
+        download.swap(MAIN.bytes, MAIN.ample.token)
     except decdn.GetError.InvalidArgument:
         return
     raise AssertionError("it has no capability to swap")
@@ -401,7 +424,7 @@ async def a_reader_goes_on_after_a_late_swap():
         # What it has is still there, with nothing to pay for more.
         again = read_all(reader, 0, len(got))
         assert await asyncio.wait_for(again, 5) == got
-        reader.swap(key.bytes, key.ample)
+        reader.swap(key.bytes, key.ample.token)
         rest = read_all(reader, len(got), len(blob))
         assert await asyncio.wait_for(rest, 60) == blob[len(got) :]
     finally:
@@ -411,7 +434,7 @@ async def a_reader_goes_on_after_a_late_swap():
 async def a_reader_outlives_a_read_that_fails(client):
     """Its key cannot pay for the gas of its pool, and then it can."""
     key = Key("gasless")
-    reader = client.stream(SMALL["uri"], key.bytes)
+    reader = client.stream(SMALL["uri"], key.bytes, OWN)
     await raises(decdn.GetError.OwnFunds, reader.read(0, 1000))
     rpc("anvil_setBalance", key.address, hex(10**18))
     blob = content(SMALL)
@@ -490,6 +513,7 @@ async def main():
             a_capability_that_runs_low_is_raised,
             a_capability_that_runs_low_is_replaced_by_another_keys,
             a_download_cancelled_while_it_waits_for_a_swap_resumes,
+            a_download_says_what_pays_for_it,
             a_key_that_cannot_pay_is_told_so,
             # The next part finds the pool, and deposits nothing more.
             a_cancel_in_the_middle_of_a_deposit_names_it,

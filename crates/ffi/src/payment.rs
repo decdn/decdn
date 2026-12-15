@@ -8,7 +8,7 @@ use decdn_client::CredentialSlot;
 use decdn_incentive::Capability;
 
 use crate::locks::{Guard, Locks};
-use crate::{GetError, invalid, parse_capability, parse_key};
+use crate::{Funds, GetError, invalid, parse_capability, parse_key};
 
 /// What a download pays from.
 #[derive(Debug)]
@@ -31,17 +31,16 @@ pub(crate) struct Payment {
 }
 
 impl Payment {
-    /// Pay with `key`, under the token `capability` or from its own pool. The
-    /// client's downloads share `keys`.
+    /// Pay with `key` out of `funds`. The client's downloads share `keys`.
     pub(crate) fn new(
         key: &[u8],
-        capability: Option<String>,
+        funds: Funds,
         keys: &Arc<Locks<Address>>,
     ) -> Result<Self, GetError> {
         let key = parse_key(key)?;
-        let payer = match capability {
-            None => Payer::Own(key),
-            Some(token) => Payer::Capability(
+        let payer = match funds {
+            Funds::Own => Payer::Own(key),
+            Funds::Capability { token } => Payer::Capability(
                 CredentialSlot::new(key, parse_capability(&token)?)
                     .map_err(|e| invalid("capability", e))?,
             ),
