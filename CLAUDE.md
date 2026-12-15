@@ -99,4 +99,4 @@ The two node binaries share `common` for config schema, identity, and admin wire
 - TOKEN for participation (a per-epoch burn from each operator's deposit, ADR 042), USDC for payments (dual-currency model)
 - Payment is content-agnostic by design — no on-chain content gates. Compliance is enforced by the content blacklist that nodes follow, not by gating delivery on content.
 - "Unnecessary at tens of nodes but earns its keep at scale" is not a valid reason to drop a feature. Drop-cases must hold at all scales.
-- Domain crates (`cache`, `reputation`, etc.) are "leaf" — no mode branching or `#[cfg(feature = "poc")]`. The `node` crate's wiring layer selects backends/implementations. See [adr/appendix-poc-production-seams.md](adr/appendix-poc-production-seams.md) for the full Rust implementation pattern.
+- Domain crates (`cache`, `reputation`, etc.) define traits and hold no deployment branching. The `node` crate's wiring layer selects backends/implementations.

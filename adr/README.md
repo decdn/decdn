@@ -26,7 +26,7 @@ For first-time readers, follow this thematic order rather than the numeric one. 
 7. **Operations** — node onboarding.
 8. **Supporting infrastructure** — schema evolution, privacy analysis.
 
-Plus a set of **appendices** documenting reference patterns, operator runbooks, and operational layers built on top of the protocol (observability, governance chain and payment chain admission, PoC/production seam architecture, local admin HTTP surface, operator key rotation, operator protocol-upgrade runbook, the binary split, and the bundle format).
+Plus a set of **appendices** documenting reference patterns, operator runbooks, and operational layers built on top of the protocol (observability, governance chain and payment chain admission, local admin HTTP surface, operator key rotation, operator protocol-upgrade runbook, the binary split, and the bundle format).
 
 The numeric index in [`architecture.md` § Architectural Decisions](architecture.md#architectural-decisions) stays as the canonical per-ADR reference.
 
@@ -39,7 +39,7 @@ Terms used across multiple ADRs are defined in [`glossary.md`](glossary.md), gro
 This directory contains two kinds of documents:
 
 - **Core protocol ADRs** (`NNN-name.md`) — invariants every conforming node, client, or contract must implement the same way for the network to function. These are the canonical specification.
-- **Appendices** (`appendix-name.md`) — patterns, reference implementations, operational guidance, and optional layers built **on top of** the protocol. Alternative implementations are acceptable. Examples: the recommended observability metric registry, governance chain and payment chain admission, the Rust implementation pattern for PoC/production seams, the local admin HTTP surface, the operator key-rotation runbook, and the operator protocol-upgrade runbook.
+- **Appendices** (`appendix-name.md`) — patterns, reference implementations, operational guidance, and optional layers built **on top of** the protocol. Alternative implementations are acceptable. Examples: the recommended observability metric registry, governance chain and payment chain admission, the local admin HTTP surface, the operator key-rotation runbook, and the operator protocol-upgrade runbook.
 
 Appendices are listed in [`architecture.md` § Appendices — Reference Patterns](architecture.md#appendices--reference-patterns). They are deliberately **not** numbered as ADRs because they document optional patterns rather than core protocol decisions.
 

@@ -373,8 +373,7 @@ pub const DEFAULT_SERVE_ECONOMICS_WARMING_REFILL: u64 = 58;
 /// § Signer binding).
 /// Arbitrum Sepolia — the initial network target; matches the chain id bound
 /// on the runtime `PrivateKeySigner` (`decdn_incentive::eth_identity`). To
-/// target a different chain, override via `blockchain.chain_id` (see
-/// `appendix-poc-production-seams.md` §Seam 8).
+/// target a different chain, override via `blockchain.chain_id`.
 pub const DEFAULT_CHAIN_ID: u64 = 421_614;
 
 /// Default and largest seconds between two blacklist ledger polls (ADR 011
@@ -899,8 +898,7 @@ pub fn resolve_discovery(file: &FileConfig) -> anyhow::Result<ResolvedDiscovery>
 /// iroh `NodeId` — the canonical 64-char lowercase-hex form — and a parseable
 /// `SocketAddr`)
 /// using the same parsers the node uses; the authoritative build into iroh
-/// types happens in the `node` wiring layer (`build_endpoint`), per the
-/// discovery-provider seam in `adr/appendix-poc-production-seams.md`. Echoed
+/// types happens in the `node` wiring layer (`build_endpoint`). Echoed
 /// URLs are run through [`redact_userinfo`](crate::redact) so a credential-
 /// bearing typo never reaches an error string, matching the relay-URL path.
 ///

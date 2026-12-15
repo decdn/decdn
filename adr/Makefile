@@ -80,7 +80,7 @@ BOOK_SRCS := \
   _build/part-9-appendices.md \
   appendix-bundles.md appendix-observability.md \
   appendix-l2-deployment.md \
-  appendix-poc-production-seams.md appendix-binaries.md \
+  appendix-binaries.md \
   appendix-local-admin-http.md appendix-operator-key-rotation.md \
   appendix-operator-upgrade-path.md appendix-gateway.md \
   appendix-pull-receipts.md \

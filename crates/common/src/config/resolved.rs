@@ -44,8 +44,7 @@ pub struct ResolvedNetwork {
 /// Resolved discovery providers (#818). Strings are already shape-validated at
 /// resolution (`pkarr_url` a parseable URL, `dns_origin` non-empty, each peer
 /// `node_id` a valid iroh `NodeId`, each `addr` a `SocketAddr`); the node wiring
-/// layer parses them into iroh types — the discovery-provider seam, per
-/// `adr/appendix-poc-production-seams.md`.
+/// layer (`build_endpoint`) parses them into iroh types.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ResolvedDiscovery {
     /// pkarr relay URL to publish this node's address record to.

@@ -12,9 +12,7 @@ a wire concern.
 
 Admission and eviction are pluggable behind clean trait boundaries in
 `crates/cache`. The `node` crate selects and wires concrete implementations;
-`cache` defines no mode branching and holds no policy semantics itself. This
-follows the leaf/wiring seam pattern in
-[appendix-poc-production-seams.md](appendix-poc-production-seams.md#appendix-pocproduction-seam-architecture-rust-implementation).
+`cache` holds no policy semantics itself.
 
 Ingest stays bounded to paid demand: a node ingests content only behind a
 live, paying client. Admission policy narrows what a node keeps after ingest;
