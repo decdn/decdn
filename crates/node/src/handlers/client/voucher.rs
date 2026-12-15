@@ -679,7 +679,7 @@ impl ClientHandler {
                 // aggregate span it covers (`applied.*_delta()` is measured against
                 // the lane watermark, so it is order-independent).
                 //
-                // Advertised-rate check (ADR 003 §Voucher withholding). Match every
+                // Advertised-rate check (ADR 003 §Chunk Cadence). Match every
                 // `RateError` arm (#845) so a future variant is a build failure here.
                 match verify_rate(applied.amount_delta(), applied.bytes_delta(), rate_per_mb) {
                     Ok(()) => {}
