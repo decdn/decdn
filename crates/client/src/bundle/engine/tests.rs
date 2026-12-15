@@ -1059,7 +1059,10 @@ async fn a_blob_fetch_that_ignores_its_halt_is_dropped() {
 #[tokio::test(start_paused = true)]
 async fn a_blob_fetch_ends_with_its_own_error() {
     let stop = StopPolicy::new(true, None, Arc::default());
-    let ended = halt_on_cancel(&CancellationToken::new(), &stop, async { Err(give_up()) }).await;
+    let ended = halt_on_cancel(&CancellationToken::new(), &stop, async {
+        Err::<(), _>(give_up())
+    })
+    .await;
     let err = ended.and_then(Result::err).expect("the fetch failed");
     assert!(err.downcast_ref::<crate::GaveUp>().is_some(), "{err:#}");
     assert!(!stop.is_halted());

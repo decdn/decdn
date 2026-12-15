@@ -55,14 +55,17 @@ use alloy::dyn_abi::Eip712Domain;
 use alloy::primitives::Address;
 use alloy::providers::Provider;
 use anyhow::{Context as _, anyhow, bail};
+use bytes::Bytes;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::Deployment;
 use decdn_incentive::buyer_pool::BuyerPoolStore;
 use decdn_incentive::payment_pool::PaymentPool;
 use futures_util::StreamExt as _;
 use iroh::{Endpoint, PublicKey, RelayUrl};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use super::blob_reads::{BlobPart, BlobRead, BlobReads, FailedRead};
 use super::landing::Landing;
 use super::run_store::RunStore;
 use super::skip_cache::{self, SavedManifest, SavedMtime};
@@ -91,7 +94,8 @@ use crate::targets::{
 };
 use crate::{
     Connections, CredentialSlot, DownloadTarget, Downloader, FundingNeeded, LaneLedgers,
-    PeerHealth, PoolReplaced, ProgressCallback, PullDeadlines, RecoveryGate, RunDemand, StopPolicy,
+    PeerHealth, PoolReplaced, ProgressCallback, PullConfig, PullDeadlines, RecoveryGate, RunDemand,
+    ScratchStores, StopPolicy, Streamer,
 };
 
 /// Group manifest entries by their blob `hash`, preserving first-seen order both
@@ -1278,7 +1282,7 @@ fn pass_stop(stopped: Option<anyhow::Error>, halted: bool) -> Option<anyhow::Err
 /// the run, and [`halt_on_cancel`] for a cancelled blob: one lane-build drain
 /// ([`BUILD_DRAIN`]) plus 10 s for an item to reach it. A funding step in
 /// progress when the halt lands runs first, and can outlast the bound.
-const GROUP_DRAIN: std::time::Duration =
+pub(super) const GROUP_DRAIN: std::time::Duration =
     BUILD_DRAIN.saturating_add(std::time::Duration::from_secs(10));
 
 /// Run a blob's `fetch`, which stops on `stop`, until it ends or `cancel`
@@ -1287,11 +1291,11 @@ const GROUP_DRAIN: std::time::Duration =
 /// A cancel halts the fetch and waits up to [`GROUP_DRAIN`] for it to end: a
 /// fetch that ends by itself closes its store, so the next one can open it at
 /// once, and one that lands its blob meanwhile has landed it.
-async fn halt_on_cancel(
+async fn halt_on_cancel<T>(
     cancel: &CancellationToken,
     stop: &StopPolicy,
-    fetch: impl Future<Output = anyhow::Result<()>>,
-) -> Option<anyhow::Result<()>> {
+    fetch: impl Future<Output = anyhow::Result<T>>,
+) -> Option<anyhow::Result<T>> {
     let mut fetch = std::pin::pin!(fetch);
     tokio::select! {
         biased;
@@ -1299,7 +1303,7 @@ async fn halt_on_cancel(
         () = cancel.cancelled() => stop.halt(),
     }
     match tokio::time::timeout(GROUP_DRAIN, fetch).await {
-        Ok(Ok(())) => Some(Ok(())),
+        Ok(Ok(landed)) => Some(Ok(landed)),
         Ok(Err(err)) => {
             tracing::debug!(error = %sanitize_err_chain(&err), "a cancelled blob fetch ended");
             None
@@ -1333,6 +1337,12 @@ fn blob_rerun(err: &anyhow::Error, rerun: Option<PoolReplaced>) -> Option<PoolRe
         Some(_) => None,
         None => err.downcast_ref::<PoolReplaced>().copied(),
     }
+}
+
+/// Whether `read` is answered by the blob's `size` alone: it asks for no byte,
+/// or starts at or past the end.
+const fn asks_no_byte(read: &BlobRead, size: crate::ProvenSize) -> bool {
+    read.max_len == 0 || read.offset >= size.get()
 }
 
 /// The run's jobs cap ([`PullCtx::gate`]): one permit per hash group at work.
@@ -1618,7 +1628,7 @@ impl<P: Provider + Clone> PullCtx<P> {
         stop: &StopPolicy,
         (max_blob_bytes, store): (u64, Option<BlobDir>),
     ) -> anyhow::Result<()> {
-        let targets = self.entry_targets(hash).await?;
+        let targets = self.entry_targets(hash, FirstLeg::Whole).await?;
         self.acquire_entry(
             &targets,
             (hash, staging, store),
@@ -1641,14 +1651,18 @@ impl<P: Provider + Clone> PullCtx<P> {
     /// One entry's holders: the pinned node, opened for the blob's proven
     /// size, or a fresh round of discovery opens over the entry's own
     /// registry sample (proxy-warming non-holders first when they help, then
-    /// holders by rank). The opens name the run's payer and ask for the whole
-    /// blob, so the entry's first fetch adopts the winner's stream as its
-    /// first leg ([`LaneSources::first_claim`]). An entry resolves them once
+    /// holders by rank). The opens name the run's payer and ask for the span
+    /// of `first_leg`, so the entry's first fetch adopts the winner's stream as
+    /// its first leg ([`LaneSources::first_claim`]). An entry resolves them once
     /// and every fetch of the entry reuses them. A resolution that fails for
     /// any reason but the configuration ([`holders_or_none`]) starts the
     /// entry with no holder, and its acquire loop discovers them.
-    async fn entry_targets(&self, hash: [u8; 32]) -> anyhow::Result<ResolvedTargets> {
-        holders_or_none(self.resolve_entry_targets(hash).await)
+    async fn entry_targets(
+        &self,
+        hash: [u8; 32],
+        first_leg: FirstLeg,
+    ) -> anyhow::Result<ResolvedTargets> {
+        holders_or_none(self.resolve_entry_targets(hash, first_leg).await)
     }
 
     /// The context the run's discovery opens send
@@ -1676,7 +1690,11 @@ impl<P: Provider + Clone> PullCtx<P> {
 
     /// [`Self::entry_targets`] before a failure is sorted into a configuration
     /// fault or an empty start.
-    async fn resolve_entry_targets(&self, hash: [u8; 32]) -> anyhow::Result<ResolvedTargets> {
+    async fn resolve_entry_targets(
+        &self,
+        hash: [u8; 32],
+        first_leg: FirstLeg,
+    ) -> anyhow::Result<ResolvedTargets> {
         // Every holder, a pinned one too, is opened first: its answer names
         // the operator its lane pays.
         let ctx = self.discovery_ctx().await?;
@@ -1684,7 +1702,7 @@ impl<P: Provider + Clone> PullCtx<P> {
             conns: &self.connections,
             ctx: &ctx,
             namespace_id: self.namespace_id,
-            span: discovery_span(hash, FirstLeg::Whole, self.max_blob_bytes),
+            span: discovery_span(hash, first_leg, self.max_blob_bytes),
             max_rate_per_mb: self.max_rate_per_mb,
         };
         match &self.nodes.selection {
@@ -1769,6 +1787,45 @@ impl<P: Provider + Clone> PullCtx<P> {
         rate_hints_of(&nodes, &samples, &store, now_secs())
     }
 
+    /// The lanes of one blob's fetch over `deps`, on the run's shared pool,
+    /// ledgers and stream cap.
+    fn lane_sources<'a>(&'a self, deps: &'a LaneDeps<'a, P>) -> LaneSources<'a, P> {
+        LaneSources::new(
+            deps,
+            &self.discovery,
+            &self.relays,
+            match &self.payer {
+                RunPayer::Delegated(slot) => LanePayer::Delegated(slot),
+                RunPayer::Owned(payer) => LanePayer::Owned(payer),
+            },
+            &self.pass.voucher_dom,
+            Some(&self.open_lock),
+            Some(&self.pass.ledgers),
+            Some(&self.lane_cap),
+            &self.pass.recovery,
+        )
+    }
+
+    /// The holders in `targets` this pass pays.
+    ///
+    /// # Errors
+    ///
+    /// Every holder takes another pool ([`Self::routed_elsewhere`]).
+    fn payable_holders(
+        &self,
+        sources: &LaneSources<'_, P>,
+        targets: &ResolvedTargets,
+    ) -> anyhow::Result<Vec<crate::Holder>> {
+        let holders = sources.holders_from(targets);
+        if holders.is_empty() && self.routed_elsewhere(targets) {
+            return Err(anyhow!(
+                "every holder of this entry takes payment through another pool; that pool's \
+                 pass fetches it"
+            ));
+        }
+        Ok(holders)
+    }
+
     /// Fill blob `hash` into `store` through the acquire loop, across
     /// `targets`' holders. The blob is exported to `staging` once every byte is
     /// present. An entry passes the run's store ([`Self::entry_store`]): a
@@ -1808,28 +1865,9 @@ impl<P: Provider + Clone> PullCtx<P> {
         max_blob_bytes: u64,
     ) -> anyhow::Result<()> {
         let deps = self.drive_deps(max_blob_bytes)?;
-        let sources = LaneSources::new(
-            &deps,
-            &self.discovery,
-            &self.relays,
-            match &self.payer {
-                RunPayer::Delegated(slot) => LanePayer::Delegated(slot),
-                RunPayer::Owned(payer) => LanePayer::Owned(payer),
-            },
-            &self.pass.voucher_dom,
-            Some(&self.open_lock),
-            Some(&self.pass.ledgers),
-            Some(&self.lane_cap),
-            &self.pass.recovery,
-        );
+        let sources = self.lane_sources(&deps);
         let in_run_store = store.is_some();
-        let holders = sources.holders_from(targets);
-        if holders.is_empty() && self.routed_elsewhere(targets) {
-            return Err(anyhow!(
-                "every holder of this entry takes payment through another pool; that pool's \
-                 pass fetches it"
-            ));
-        }
+        let holders = self.payable_holders(&sources, targets)?;
         // A fetch dropped by a cancel, or still running [`GROUP_DRAIN`] after
         // a sibling's command-wide fault ([`run_groups`]), queues every lane's
         // vouchers for recording too.
@@ -2122,7 +2160,7 @@ impl<P: Provider + Clone> PullCtx<P> {
     ) -> Option<anyhow::Result<()>> {
         let found = async {
             let slot = FetchSlot::acquire(&self.gate).await?;
-            anyhow::Ok((slot, self.entry_targets(hash).await?))
+            anyhow::Ok((slot, self.entry_targets(hash, FirstLeg::Whole).await?))
         };
         let (_slot, targets) = match cancel.run_until_cancelled(found).await? {
             Ok(found) => found,
@@ -2139,6 +2177,221 @@ impl<P: Provider + Clone> PullCtx<P> {
             self.max_blob_bytes,
         );
         halt_on_cancel(cancel, &stop, fetch).await
+    }
+
+    /// Serve `reads` of the blob `hash` until they close or `cancel` fires,
+    /// and say how it ended. The bytes gather in a store in `scratch`, removed
+    /// at the end.
+    ///
+    /// The reader runs one pass per pool that a holder is routed to, and once
+    /// more against a pool a funding recovery step opened, as
+    /// [`Self::fetch_blob`] does. A pass that fails leaves the read it failed
+    /// on to the next one, which resumes the store. With no pass left, the
+    /// read gets the error, and the read after it starts the passes afresh,
+    /// unless an `openPool` or `topUp` is left unconfirmed: another pass could
+    /// send a second one beside it, so the reader ends.
+    pub(super) async fn stream_blob(
+        &mut self,
+        hash: [u8; 32],
+        scratch: &Path,
+        read_ahead: Option<u64>,
+        reads: &mut mpsc::Receiver<BlobRead>,
+        cancel: &CancellationToken,
+    ) -> BundleEnd {
+        self.restart_passes();
+        let stores = ScratchStores::new(scratch);
+        let mut config = PullConfig::new();
+        if let Some(bytes) = read_ahead {
+            config = config.with_read_ahead_bytes(bytes);
+        }
+        let lanes = config.streamer_lane_cap.min(self.discovery.max_sources);
+        let config = config.with_streamer_lane_cap(lanes);
+        let mut size = None;
+        let mut rerun = None;
+        let mut unanswered = None;
+        loop {
+            let read = match unanswered.take() {
+                Some(read) => read,
+                None => match cancel.run_until_cancelled(reads.recv()).await.flatten() {
+                    Some(read) => read,
+                    None => break,
+                },
+            };
+            if read.reply.is_closed() {
+                continue;
+            }
+            if let Some(size) = size.filter(|size| asks_no_byte(&read, *size)) {
+                let _left = read.reply.send(Ok(BlobPart::new(Bytes::new(), size)));
+                continue;
+            }
+            let pass = &mut self.pass;
+            leave_carried_replacement(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+            let served = self
+                .stream_blob_once((hash, &mut size), (&stores, config), read, reads, cancel)
+                .await;
+            let Err(FailedRead {
+                read,
+                error,
+                untried,
+            }) = served
+            else {
+                break;
+            };
+            let retry = self.retry_stream(&error, untried, &mut rerun);
+            match cancel.run_until_cancelled(retry).await {
+                None => break,
+                Some(true) => unanswered = Some(read),
+                Some(false) => {
+                    let _left = read.reply.send(Err(error));
+                    if self.escrow_in_doubt() {
+                        break;
+                    }
+                    self.restart_passes();
+                }
+            }
+        }
+        if let Err(err) = stores.remove().await {
+            tracing::warn!(
+                error = %sanitize_err_chain(&err),
+                "a stream's scratch store could not be removed"
+            );
+        }
+        pull_end(
+            cancel.is_cancelled(),
+            None,
+            None,
+            self.escrows.pending(),
+            self.escrows.untracked(),
+        )
+    }
+
+    /// Set up the pass after one that ended with `error`, for the read it left
+    /// unanswered: against the pool a funding recovery step opened (`rerun`
+    /// holds it, so a second replacement in a row ends there), afresh when the
+    /// read is `untried` and no escrow is in doubt, or on the next pool a
+    /// holder is routed to. `false` when none is left, so the read gets
+    /// `error`.
+    async fn retry_stream(
+        &mut self,
+        error: &anyhow::Error,
+        untried: bool,
+        rerun: &mut Option<PoolReplaced>,
+    ) -> bool {
+        if let Some(new) = blob_rerun(error, *rerun) {
+            if let Some(observer) = &self.observer {
+                observer.pool_replaced(&new);
+            }
+            let pass = &mut self.pass;
+            start_pass_on_new_pool(&pass.recovery, &mut pass.ledgers, &mut pass.funding);
+            *rerun = Some(new);
+            return true;
+        }
+        *rerun = None;
+        if untried && !self.escrow_in_doubt() {
+            // The fetch failed while nobody read.
+            tracing::debug!(
+                error = %sanitize_err_chain(error),
+                "a stream's read-ahead failed between reads; the next read starts again"
+            );
+            self.restart_passes();
+            return true;
+        }
+        self.next_blob_pool(error).await
+    }
+
+    /// Whether the run sent an `openPool` or `topUp` that no local record
+    /// credits.
+    fn escrow_in_doubt(&self) -> bool {
+        !self.escrows.pending().is_empty() || !self.escrows.untracked().is_empty()
+    }
+
+    /// One pass of [`Self::stream_blob`] on the current pool: `read`, then
+    /// every read of `reads`. `size` keeps the blob's size once the pass
+    /// learns it.
+    ///
+    /// # Errors
+    ///
+    /// The read the pass failed on.
+    async fn stream_blob_once(
+        &self,
+        (hash, size): ([u8; 32], &mut Option<crate::ProvenSize>),
+        (stores, config): (&ScratchStores<'_>, PullConfig),
+        read: BlobRead,
+        reads: &mut mpsc::Receiver<BlobRead>,
+        cancel: &CancellationToken,
+    ) -> Result<(), FailedRead> {
+        let failed = |read, error| FailedRead {
+            read,
+            error,
+            untried: false,
+        };
+        // A holder refuses a range past the end, so a read in the middle of a
+        // blob of unknown size asks for the size first.
+        let first_leg = if read.max_len > 0 && (read.offset == 0 || size.is_some()) {
+            FirstLeg::Streamed {
+                window: (read.offset, 0),
+                read_ahead: config.read_ahead_bytes,
+            }
+        } else {
+            FirstLeg::Size
+        };
+        // The time since the last read is no lack of progress.
+        self.stop.clock.tick();
+        let deps = match self.drive_deps(self.max_blob_bytes) {
+            Ok(deps) => deps,
+            Err(error) => return Err(failed(read, error)),
+        };
+        let targets = Box::pin(self.entry_targets(hash, first_leg));
+        let targets = match cancel.run_until_cancelled(targets).await {
+            None => return Ok(()),
+            Some(Ok(targets)) => targets,
+            Some(Err(error)) => return Err(failed(read, error)),
+        };
+        let sources = self.lane_sources(&deps);
+        let holders = match self.payable_holders(&sources, &targets) {
+            Ok(holders) => holders,
+            Err(error) => return Err(failed(read, error)),
+        };
+        // A reader its caller drops queues every lane's vouchers for recording.
+        let on_drop = SettleOnDrop::new(|| sources.persist_watermarks_detached());
+        let stop = self.stop.next_pass();
+        let served = async {
+            let claim = sources.first_claim(hash, holders, first_leg, &self.health, &stop);
+            let claim = match halt_on_cancel(cancel, &stop, Box::pin(claim)).await {
+                None => return Ok(()),
+                Some(Ok(claim)) => claim,
+                Some(Err(error)) => return Err(failed(read, error)),
+            };
+            *size = Some(claim.total_bytes);
+            let streamer = || {
+                let mut streamer = Streamer::with_stores(&sources, sources.funder(), stores)
+                    .holders(claim.holders.clone())
+                    .health(Arc::clone(&self.health))
+                    .recovery(Arc::clone(&self.pass.recovery))
+                    .ledgers(&self.pass.ledgers)
+                    .max_blob_bytes(self.max_blob_bytes);
+                if let Some(slot) = sources.credentials() {
+                    streamer = streamer.credentials(slot);
+                }
+                streamer
+            };
+            let persist = || -> std::pin::Pin<Box<dyn Future<Output = ()> + '_>> {
+                Box::pin(sources.persist_watermarks())
+            };
+            let server =
+                BlobReads::new((hash, claim.total_bytes), config, &stop, streamer, &persist);
+            Box::pin(server.serve(read, reads, cancel)).await
+        }
+        .await;
+        on_drop.disarm();
+        sources.persist_watermarks().await;
+        served.map_err(|failed| match &self.hints {
+            Some(hints) => FailedRead {
+                error: hints.annotate(failed.error, &sources.fault_context()),
+                ..failed
+            },
+            None => failed,
+        })
     }
 
     /// Pull every entry of `manifest` into `out_root`, and say how it ended.

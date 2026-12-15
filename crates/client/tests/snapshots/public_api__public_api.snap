@@ -27,6 +27,13 @@ pub decdn_client::bundle::Funding::Delegated::slot: decdn_client::credential::Cr
 pub decdn_client::bundle::Funding::SelfOwned
 pub decdn_client::bundle::Funding::SelfOwned::deposit: decdn_client::session::DepositPolicy
 pub decdn_client::bundle::Funding::SelfOwned::owner: alloc::sync::Arc<alloy_signer_local::PrivateKeySigner>
+#[non_exhaustive] pub struct decdn_client::bundle::BlobPart
+pub decdn_client::bundle::BlobPart::bytes: bytes::bytes::Bytes
+pub decdn_client::bundle::BlobPart::total_bytes: u64
+pub struct decdn_client::bundle::BlobRead
+pub decdn_client::bundle::BlobRead::max_len: usize
+pub decdn_client::bundle::BlobRead::offset: u64
+pub decdn_client::bundle::BlobRead::reply: tokio::sync::oneshot::Sender<anyhow::Result<decdn_client::bundle::BlobPart>>
 #[non_exhaustive] pub struct decdn_client::bundle::BundleManifest
 pub decdn_client::bundle::BundleManifest::entries: alloc::vec::Vec<decdn_client::bundle::ManifestEntry>
 impl decdn_client::bundle::BundleManifest
@@ -48,6 +55,7 @@ pub async fn decdn_client::bundle::BundlePuller::finish(self)
 pub fn decdn_client::bundle::BundlePuller::funding_shortfall(&self) -> core::option::Option<alloc::string::String>
 pub async fn decdn_client::bundle::BundlePuller::pull(&mut self, &decdn_client::bundle::BundleManifest, &std::path::Path, bool, &tokio_util::sync::cancellation_token::CancellationToken) -> decdn_client::bundle::BundleOutcome
 pub fn decdn_client::bundle::BundlePuller::replacements(&self) -> alloc::vec::Vec<decdn_client::source::PoolReplaced>
+pub async fn decdn_client::bundle::BundlePuller::stream_blob(&mut self, [u8; 32], &std::path::Path, core::option::Option<u64>, &mut tokio::sync::mpsc::bounded::Receiver<decdn_client::bundle::BlobRead>, &tokio_util::sync::cancellation_token::CancellationToken) -> decdn_client::bundle::BundleEnd
 pub const fn decdn_client::bundle::BundlePuller::unconfirmed_escrows(&self) -> &decdn_client::buyer_pool::UnconfirmedEscrows
 impl core::fmt::Debug for decdn_client::bundle::BundlePuller
 pub fn decdn_client::bundle::BundlePuller::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -724,14 +732,14 @@ pub fn decdn_client::streamer::StreamDrive<'_, S>::drop(&mut self)
 pub struct decdn_client::streamer::Streamer<'a, P, F, O>
 impl<'a, P, F> decdn_client::streamer::Streamer<'a, P, F>
 pub fn decdn_client::streamer::Streamer<'a, P, F>::new(P, F, &'a std::path::Path) -> Self
-impl<P, F, O> decdn_client::streamer::Streamer<'_, P, F, O> where P: SourceProvider, F: decdn_client::source::Funder, O: StreamStores
-pub async fn decdn_client::streamer::Streamer<'_, P, F, O>::open<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a
-pub async fn decdn_client::streamer::Streamer<'_, P, F, O>::open_range<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, (u64, u64), &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a
-impl<P, F, O> decdn_client::streamer::Streamer<'_, P, F, O>
-pub fn decdn_client::streamer::Streamer<'_, P, F, O>::credentials(self, decdn_client::credential::CredentialSlot) -> Self
-pub fn decdn_client::streamer::Streamer<'_, P, F, O>::holders(self, alloc::vec::Vec<decdn_client::source_set::Holder>) -> Self
-pub const fn decdn_client::streamer::Streamer<'_, P, F, O>::max_blob_bytes(self, u64) -> Self
-pub fn decdn_client::streamer::Streamer<'_, P, F, O>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
+impl<'s, P, F, O> decdn_client::streamer::Streamer<'s, P, F, O> where P: SourceProvider, F: decdn_client::source::Funder, O: StreamStores
+pub async fn decdn_client::streamer::Streamer<'s, P, F, O>::open<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a, 's: 'a
+pub async fn decdn_client::streamer::Streamer<'s, P, F, O>::open_range<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, (u64, u64), &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a, 's: 'a
+impl<'s, P, F, O> decdn_client::streamer::Streamer<'s, P, F, O>
+pub fn decdn_client::streamer::Streamer<'s, P, F, O>::credentials(self, decdn_client::credential::CredentialSlot) -> Self
+pub fn decdn_client::streamer::Streamer<'s, P, F, O>::holders(self, alloc::vec::Vec<decdn_client::source_set::Holder>) -> Self
+pub const fn decdn_client::streamer::Streamer<'s, P, F, O>::max_blob_bytes(self, u64) -> Self
+pub fn decdn_client::streamer::Streamer<'s, P, F, O>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
 impl<P, F, O> core::fmt::Debug for decdn_client::streamer::Streamer<'_, P, F, O>
 pub fn decdn_client::streamer::Streamer<'_, P, F, O>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub mod decdn_client::unseal
@@ -1055,14 +1063,14 @@ pub fn decdn_client::streamer::StreamDrive<'_, S>::drop(&mut self)
 pub struct decdn_client::Streamer<'a, P, F, O>
 impl<'a, P, F> decdn_client::streamer::Streamer<'a, P, F>
 pub fn decdn_client::streamer::Streamer<'a, P, F>::new(P, F, &'a std::path::Path) -> Self
-impl<P, F, O> decdn_client::streamer::Streamer<'_, P, F, O> where P: SourceProvider, F: decdn_client::source::Funder, O: StreamStores
-pub async fn decdn_client::streamer::Streamer<'_, P, F, O>::open<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a
-pub async fn decdn_client::streamer::Streamer<'_, P, F, O>::open_range<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, (u64, u64), &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a
-impl<P, F, O> decdn_client::streamer::Streamer<'_, P, F, O>
-pub fn decdn_client::streamer::Streamer<'_, P, F, O>::credentials(self, decdn_client::credential::CredentialSlot) -> Self
-pub fn decdn_client::streamer::Streamer<'_, P, F, O>::holders(self, alloc::vec::Vec<decdn_client::source_set::Holder>) -> Self
-pub const fn decdn_client::streamer::Streamer<'_, P, F, O>::max_blob_bytes(self, u64) -> Self
-pub fn decdn_client::streamer::Streamer<'_, P, F, O>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
+impl<'s, P, F, O> decdn_client::streamer::Streamer<'s, P, F, O> where P: SourceProvider, F: decdn_client::source::Funder, O: StreamStores
+pub async fn decdn_client::streamer::Streamer<'s, P, F, O>::open<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a, 's: 'a
+pub async fn decdn_client::streamer::Streamer<'s, P, F, O>::open_range<'a>(self, [u8; 32], decdn_bao_range::size_proof::ProvenSize, (u64, u64), &decdn_client::config::PullConfig, alloc::sync::Arc<dyn decdn_client::sink::BlobCache>, decdn_client::stop::StopPolicy) -> anyhow::Result<(decdn_client::streamer::VerifiedReader<<O as >::Store>, decdn_client::streamer::StreamDrive<'a, <O as >::Store>)> where P: 'a, F: 'a, 's: 'a
+impl<'s, P, F, O> decdn_client::streamer::Streamer<'s, P, F, O>
+pub fn decdn_client::streamer::Streamer<'s, P, F, O>::credentials(self, decdn_client::credential::CredentialSlot) -> Self
+pub fn decdn_client::streamer::Streamer<'s, P, F, O>::holders(self, alloc::vec::Vec<decdn_client::source_set::Holder>) -> Self
+pub const fn decdn_client::streamer::Streamer<'s, P, F, O>::max_blob_bytes(self, u64) -> Self
+pub fn decdn_client::streamer::Streamer<'s, P, F, O>::recovery(self, alloc::sync::Arc<decdn_client::recovery::RecoveryGate>) -> Self
 impl<P, F, O> core::fmt::Debug for decdn_client::streamer::Streamer<'_, P, F, O>
 pub fn decdn_client::streamer::Streamer<'_, P, F, O>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct decdn_client::UnprovenSize
