@@ -100,7 +100,8 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let own = PrivateKeySigner::random();
-    let keys = keys(&chain, &owner, &own).await?;
+    let gasless = PrivateKeySigner::random();
+    let keys = keys(&chain, &owner, &own, &gasless).await?;
 
     let close_pool = PaymentPool::closePoolCall {
         poolId: owner.pool_id,
@@ -139,11 +140,17 @@ async fn run() -> anyhow::Result<()> {
         .await
         .context("run python3")?;
     anyhow::ensure!(status.success(), "smoke.py failed: {status}");
-    assert_eq!(
-        chain.usdc_balance(own.address()).await?,
-        U256::from(OWN_MICRO_USDC - OWN_DEPOSIT_MICRO_USDC),
-        "the self-funded key deposited what it was told to"
-    );
+    for key in [own, gasless] {
+        deposited_once(&chain, &key).await?;
+    }
+    Ok(())
+}
+
+/// `key` paid one deposit out of its USDC, and no second one.
+async fn deposited_once(chain: &ChainFixture, key: &PrivateKeySigner) -> anyhow::Result<()> {
+    let left = chain.usdc_balance(key.address()).await?;
+    let expected = U256::from(OWN_MICRO_USDC - OWN_DEPOSIT_MICRO_USDC);
+    anyhow::ensure!(left == expected, "{} holds {left}", key.address());
     Ok(())
 }
 
@@ -152,11 +159,14 @@ async fn keys(
     chain: &ChainFixture,
     owner: &PoolOwner,
     own: &PrivateKeySigner,
+    gasless: &PrivateKeySigner,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     // Each key with the capabilities its publisher issues it: one that runs out
     // early, and one that does not.
     let mut keys = serde_json::Map::new();
-    for name in ["main", "raised", "replaced", "waiting"] {
+    for name in [
+        "main", "raised", "replaced", "waiting", "reader", "streamed", "seeker", "late",
+    ] {
         let key = PrivateKeySigner::random();
         let signer = key.address().to_string();
         let short = owner.assign(chain, &signer, SHORT_CAP_MICRO_USDC).await?;
@@ -171,12 +181,19 @@ async fn keys(
             }),
         );
     }
-    // Two that pay for themselves, and only `own` can.
+    // Three that pay for themselves. Only `own` can at first: `gasless` has no
+    // ETH for it until the application gets it some, and `broke` has nothing.
     chain.fund_eth(own.address(), 1).await?;
-    chain
-        .mint_usdc(own.address(), U256::from(OWN_MICRO_USDC))
-        .await?;
-    for (name, key) in [("own", own), ("broke", &PrivateKeySigner::random())] {
+    for key in [own, gasless] {
+        chain
+            .mint_usdc(key.address(), U256::from(OWN_MICRO_USDC))
+            .await?;
+    }
+    for (name, key) in [
+        ("own", own),
+        ("gasless", gasless),
+        ("broke", &PrivateKeySigner::random()),
+    ] {
         keys.insert(
             name.to_owned(),
             serde_json::json!({"key": key.to_bytes(), "address": key.address().to_string()}),

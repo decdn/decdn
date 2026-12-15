@@ -87,7 +87,7 @@ A serving node refuses a stream it will not serve at the requester's current fun
 
 **A stream that ends early leaves no delivered byte unpaid.** The node sends a frame only when the stream's credit covers it ([Credit Window](#credit-window)). The stream's unused credit stays with the node. The buyer queues the missing bytes again from its verified frontier, and the next stream pays for them.
 
-**A further step needs verified progress.** The first recovery step of a fetch is always allowed. A further step is allowed only after the buyer received and BLAKE3-verified at least one new byte from any node since its last step. A node cannot fake a verified byte, so a node that lies with `Unfunded`, or that sets a large private `M`, costs the buyer at most one recovery step. `M` is each node's own choice: a refusal on one node's floor does not move the buyer's deposit while any other node serves.
+**A further step needs verified progress.** The first recovery step of a fetch is always allowed. A further step is allowed only after the buyer received and BLAKE3-verified at least one new byte from any node since its last step. A node cannot fake a verified byte, so a node that lies with `Unfunded`, or that sets a large private `M`, costs the buyer at most one recovery step. A read that an application makes after a failed read counts as a new fetch. `M` is each node's own choice: a refusal on one node's floor does not move the buyer's deposit while any other node serves.
 
 #### Minimum deposit
 

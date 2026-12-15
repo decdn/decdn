@@ -312,6 +312,13 @@ impl RecoveryGate {
         SwapStep::Swapped
     }
 
+    /// Start the progress rule afresh, as in a new fetch: the next step needs
+    /// no new byte. A caller whose application asks again after a failure may
+    /// have funds, or a credential, that the last step did not find.
+    pub(crate) fn ask_again(&self) {
+        self.lock().last_step = None;
+    }
+
     /// Take a step under the progress rule: the first step always, a further
     /// one only when a byte was verified since the last.
     fn take_step(&self) -> bool {

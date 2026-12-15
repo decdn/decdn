@@ -3,13 +3,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use alloy::primitives::{Address, B256};
+use alloy::primitives::{Address, B256, TxHash};
 use decdn_client::FundingEvent;
 use decdn_client::bundle::{BundleEnd, BundleManifest, ManifestEntry};
-use decdn_client::buyer_pool::UnconfirmedEscrows;
+use decdn_client::buyer_pool::{UnconfirmedEscrows, escrowed_but_untracked};
 use decdn_incentive::{Capability, operator_registry_domain};
+use futures_util::FutureExt as _;
 use tokio::sync::watch;
 
+use super::payment::{Payer, Payment};
 use super::worker::{ended, refuse_foreign, tell_running_low};
 use super::*;
 
@@ -190,6 +192,7 @@ async fn a_download_of_a_client_that_died_is_not_cancelled() {
     let (closed, done) = (CancellationToken::new(), CancellationToken::new());
     let client = Arc::new(Client {
         jobs,
+        keys: Arc::default(),
         _on_drop: closed.clone().drop_guard(),
         closed,
         done,
@@ -211,7 +214,7 @@ async fn a_released_download_is_cancelled() {
     };
     let (running, queued) = (get(), get());
     for download in [queued, running] {
-        let state = Arc::clone(&download.state);
+        let state = Arc::clone(&download.handle.state);
         drop(download);
         assert_eq!(soon(state.ended()).await, Err(GetError::Cancelled));
     }
@@ -244,6 +247,192 @@ async fn a_cancel_ends_a_queued_and_a_running_download() {
     assert!(still.is_err(), "it runs on");
     running.cancel();
     assert_eq!(soon(running.wait()).await, Err(GetError::Cancelled));
+    client.shutdown().await;
+}
+
+/// Waits until `download` has left the queue.
+async fn begins(download: &Download) {
+    let state = &download.handle.state;
+    soon(async {
+        while !state.has_begun() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// `download` is still in the queue a while later.
+async fn stays_queued(download: &Download) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let state = &download.handle.state;
+    assert!(!state.has_begun() && !state.is_over());
+}
+
+const OTHER_KEY: [u8; 32] = [9; 32];
+
+/// Two downloads at once on one key would sign competing payments.
+#[tokio::test]
+async fn downloads_of_one_key_queue_and_those_of_another_run_beside_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |key: &[u8; 32], out: &str, capability| {
+        let out = dir.path().join(out).display().to_string();
+        Arc::clone(&client)
+            .get(URI, out, key, capability, None)
+            .unwrap()
+    };
+    let first = get(&KEY, "1", None);
+    // The same key, although someone else's pool pays.
+    let second = get(&KEY, "2", Some(token(&KEY)));
+    let third = get(&KEY, "3", None);
+    let other = get(&OTHER_KEY, "4", None);
+    begins(&first).await;
+    begins(&other).await;
+    stays_queued(&second).await;
+
+    first.cancel();
+    assert_eq!(soon(first.wait()).await, Err(GetError::Cancelled));
+    begins(&second).await;
+    stays_queued(&third).await;
+    drop(second);
+    begins(&third).await;
+    client.shutdown().await;
+}
+
+/// An open reader holds its key, also between reads.
+#[tokio::test]
+async fn a_reader_queues_with_the_downloads_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let stream = || {
+        Arc::clone(&client)
+            .stream(URI, &KEY, None, None, None)
+            .unwrap()
+    };
+    let (reader, next) = (stream(), stream());
+    let out = dir.path().join("out").display().to_string();
+    let download = Arc::clone(&client).get(URI, out, &KEY, None, None).unwrap();
+    stays_queued(&download).await;
+    // A reader in the queue ends at once, and so do the reads that wait on it.
+    let (read, ()) = tokio::join!(soon(next.read(0, 1)), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        next.cancel();
+    });
+    assert_eq!(read, Err(GetError::Cancelled));
+    stays_queued(&download).await;
+    let (size, ()) = tokio::join!(soon(reader.size()), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reader.cancel();
+    });
+    assert_eq!(size, Err(GetError::Cancelled));
+    begins(&download).await;
+    client.shutdown().await;
+    assert_eq!(soon(stream().size()).await, Err(GetError::Cancelled));
+}
+
+/// Every read of a reader that could not start says why.
+#[tokio::test]
+async fn a_reader_that_cannot_start_fails_every_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let reader = Arc::clone(&client)
+        .stream(URI, &KEY, None, None, None)
+        .unwrap();
+    let err = soon(reader.size()).await.unwrap_err();
+    assert!(matches!(err, GetError::Other { .. }), "{err:?}");
+    assert_eq!(soon(reader.read(5, 10)).await, Err(err));
+    assert_eq!(soon(reader.read(5, 0)).await, Ok(vec![]));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_whole_bundle_is_no_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    let stream = |uri: &str| {
+        Arc::clone(&client)
+            .stream(uri, &KEY, None, None, None)
+            .map(drop)
+    };
+    let err = stream(&format!("{URI}/")).unwrap_err();
+    assert!(
+        matches!(&err, GetError::InvalidArgument { reason } if reason.contains("uri")),
+        "{err:?}"
+    );
+    stream(&format!("{URI}/a/file")).unwrap();
+    client.shutdown().await;
+}
+
+/// A client that was killed leaves what its readers fetched.
+#[tokio::test]
+async fn a_client_deletes_what_the_readers_of_a_killed_one_left() {
+    let dir = tempfile::tempdir().unwrap();
+    // The client creates its own directory.
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    soon(client.shutdown()).await;
+    let left = dir.path().join("client").join("streams").join("0");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("blobs.db"), "left").unwrap();
+    let client = soon(Client::open(config(&dir))).await.unwrap();
+    assert!(!left.parent().unwrap().exists());
+    // Another client that cannot open the directory leaves it alone.
+    std::fs::create_dir_all(&left).unwrap();
+    soon(Client::open(config(&dir))).await.unwrap_err();
+    assert!(left.exists());
+    client.shutdown().await;
+}
+
+/// Two downloads into one place would share its files.
+#[tokio::test]
+async fn downloads_into_one_place_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |key: &[u8; 32], out: &str| {
+        let out = dir.path().join(out).display().to_string();
+        Arc::clone(&client).get(URI, out, key, None, None).unwrap()
+    };
+    let first = get(&KEY, "out");
+    begins(&first).await;
+    let second = get(&OTHER_KEY, "./out/");
+    stays_queued(&second).await;
+    drop(first);
+    begins(&second).await;
+    client.shutdown().await;
+}
+
+/// A swap cannot put two downloads on one key either.
+#[tokio::test]
+async fn a_swap_takes_only_a_key_nothing_else_pays_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _rpc) = config_stuck(&dir);
+    let client = soon(Client::open(config)).await.unwrap();
+    let get = |key: &[u8; 32], out: &str| {
+        let out = dir.path().join(out).display().to_string();
+        Arc::clone(&client)
+            .get(URI, out, key, Some(token(key)), None)
+            .unwrap()
+    };
+    let (download, other) = (get(&KEY, "1"), get(&OTHER_KEY, "2"));
+    begins(&download).await;
+    begins(&other).await;
+    let err = download.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap_err();
+    assert_eq!(err, GetError::KeyInUse);
+    other.cancel();
+    soon(other.wait()).await.unwrap_err();
+    // It is free as soon as the other one has ended.
+    download.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap();
+    let queued = get(&OTHER_KEY, "3");
+    stays_queued(&queued).await;
+    // Payments under the key before go on for a moment, so it is held too.
+    let before = get(&KEY, "4");
+    stays_queued(&before).await;
+    download.swap(&KEY, &token(&KEY)).unwrap();
+    drop(download);
+    begins(&queued).await;
+    begins(&before).await;
     client.shutdown().await;
 }
 
@@ -282,7 +471,7 @@ async fn only_a_download_with_a_capability_takes_another() {
         delegated.swap(&KEY, &token(&new_key)).is_err(),
         "another key's"
     );
-    let Payer::Capability(slot) = &delegated.payer else {
+    let Payer::Capability(slot) = &delegated.handle.state.payment.payer else {
         panic!("a capability pays")
     };
     let expected = PrivateKeySigner::from_slice(&new_key).unwrap().address();
@@ -308,9 +497,65 @@ async fn only_a_download_with_a_capability_takes_another() {
     assert!(late.is_err(), "nothing pays with it any more");
 }
 
+/// The state of a download that pays with [`KEY`].
+fn state_of_key() -> State {
+    let payment = Payment::new(&KEY, None, &Arc::default()).unwrap();
+    State::new(CancellationToken::new(), payment)
+}
+
+/// Every end of a download names a deposit it left in doubt: a client opened
+/// anew could send another.
+#[test]
+fn a_download_that_ends_names_its_deposit_in_doubt() {
+    let nothing_sent = state_of_key();
+    nothing_sent
+        .deposits
+        .set(UnconfirmedEscrows::default())
+        .unwrap();
+    nothing_sent.end(Ok(()));
+    assert_eq!(nothing_sent.ended().now_or_never(), Some(Ok(())));
+    let other = GetError::Other {
+        reason: "no file".to_owned(),
+    };
+    for result in [Ok(()), Err(GetError::Cancelled), Err(other)] {
+        let sent = UnconfirmedEscrows::default();
+        let tx = TxHash::repeat_byte(0xab);
+        sent.hold_untracked_for_test(&escrowed_but_untracked(
+            "topped up by 5 USDC",
+            tx,
+            "disk full",
+        ));
+        let state = state_of_key();
+        state.deposits.set(sent).unwrap();
+        state.end(result.clone());
+        let Some(Err(GetError::DepositUnconfirmed { reason })) = state.ended().now_or_never()
+        else {
+            panic!("{result:?} hides the deposit");
+        };
+        assert!(reason.contains("topped up by 5 USDC"), "{reason}");
+        let cause = result.err().map_or_default(|err| err.to_string());
+        assert!(reason.contains(&cause), "{reason}");
+    }
+}
+
+/// A download swapped to another key while it waits in the queue starts on
+/// that key, and holds it.
+#[tokio::test]
+async fn a_swap_before_the_start_takes_the_key() {
+    let keys = Arc::default();
+    let pay = |key: &[u8; 32]| Arc::new(Payment::new(key, Some(token(key)), &keys).unwrap());
+    let (payment, other) = (pay(&KEY), pay(&OTHER_KEY));
+    payment.swap(&OTHER_KEY, &token(&OTHER_KEY)).unwrap();
+    soon(payment.hold()).await;
+    let mut waits = Box::pin(other.hold());
+    assert!((&mut waits).now_or_never().is_none());
+    payment.release();
+    soon(waits).await;
+}
+
 #[test]
 fn a_download_reports_its_bytes() {
-    let state = State::new(CancellationToken::new());
+    let state = state_of_key();
     let progress = |received, total| Progress { received, total };
     assert_eq!(state.progress(), progress(0, None));
     state.plan(Some(100));
@@ -321,7 +566,7 @@ fn a_download_reports_its_bytes() {
     state.delivered("b", 500);
     assert_eq!(state.progress(), progress(100, Some(100)), "never past it");
     // Files that were in place report nothing.
-    let state = State::new(CancellationToken::new());
+    let state = state_of_key();
     state.plan(Some(100));
     state.end(Ok(()));
     assert_eq!(state.progress(), progress(100, Some(100)));
@@ -377,7 +622,6 @@ fn an_application_can_tell_the_errors_apart() {
 /// A pull that ended, but left files out, did not succeed.
 #[test]
 fn a_download_succeeds_with_every_file() {
-    let ended = |end, failures| ended(end, failures, &UnconfirmedEscrows::default());
     assert_eq!(ended(BundleEnd::Complete, vec![]), Ok(()));
     let files = vec![FileFailure {
         path: "a".to_owned(),

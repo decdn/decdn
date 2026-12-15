@@ -30,6 +30,9 @@ decdn-incentive = { workspace = true, features = ["redb"] }
 alloy = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
+# `FuturesUnordered` runs a client's downloads on its one thread: a pull's
+# future is not `Send`.
+futures-util = { workspace = true }
 iroh = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -38,6 +41,7 @@ tracing = { workspace = true }
 uniffi = { workspace = true }
 
 [dev-dependencies]
+decdn-client = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -48,6 +48,22 @@ async fn a_second_step_without_a_verified_byte_is_refused() {
     assert_eq!(funder.calls().len(), 1, "no funding call without progress");
 }
 
+/// An application that asks again may have funds the last step did not find.
+#[tokio::test]
+async fn an_application_that_asks_again_gets_a_step() {
+    let gate = RecoveryGate::new();
+    let mut top_ups = 0;
+    let funder = FakeFunder::new(Recovery::Unavailable);
+    for calls in 1..=2 {
+        let stepped = gate
+            .step(&funder, DEPOSIT, &mut top_ups, || DEPOSIT, U256::ZERO)
+            .await;
+        assert_matches!(stepped, Stepped::Unavailable, "{stepped:?}");
+        assert_eq!(funder.calls().len(), calls);
+        gate.ask_again();
+    }
+}
+
 #[tokio::test]
 async fn a_verified_byte_since_the_last_step_allows_another() {
     let gate = RecoveryGate::new();

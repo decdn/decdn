@@ -1017,6 +1017,13 @@ async fn a_later_lane_build_skips_the_refill_after_a_wallet_shortfall() {
 
     let (later, _) = run_in(&store, &signer, ChainAdoption::Allowed, vec![], &funding).await;
     later.expect("the later build reads nothing from the chain");
+
+    // An application that asks again may have funded the wallet.
+    funding.clear_shortfall();
+    let answers = refill_fails_with_wallet(0);
+    let (again, drained) = run_in(&store, &signer, ChainAdoption::Allowed, answers, &funding).await;
+    again.expect("the pool can still pay");
+    assert!(drained, "the refill fires again");
 }
 
 /// A refill that fails while the wallet holds enough USDC is not a

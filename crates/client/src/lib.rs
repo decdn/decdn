@@ -14,6 +14,7 @@
 //! | Save one blob, or a set of blobs, to files as fast as possible, and resume a partial download | [`Downloader`] |
 //! | Read one blob in order, and pay only for what your reader reaches | [`Streamer`] |
 //! | Pull a whole bundle manifest into a directory, with discovery, funding, resume and dedup handled | [`bundle::BundlePuller`] |
+//! | Read one blob at any offset, with discovery and funding handled, and pay nothing to go back | [`bundle::BundlePuller::stream_blob`] |
 //!
 //! The [`Downloader`] stripes a blob
 //! across every holder at once, and writes each verified range into a store

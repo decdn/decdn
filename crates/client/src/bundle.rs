@@ -58,6 +58,7 @@ use crate::{
     ProgressClock, RunDemand, StopPolicy,
 };
 
+mod blob_reads;
 mod engine;
 mod landing;
 mod manifest_cache;
@@ -65,6 +66,8 @@ mod run_store;
 mod skip_cache;
 #[cfg(test)]
 mod tests;
+
+pub use blob_reads::{BlobPart, BlobRead};
 
 #[doc(hidden)]
 pub use crate::lane_sources::FaultContext;
@@ -985,6 +988,44 @@ impl BundlePuller {
         cancel: &CancellationToken,
     ) -> BundleEnd {
         Box::pin(self.ctx.fetch_blob(hash, dest, on_progress, cancel)).await
+    }
+
+    /// Serve `reads` of the blob `hash`, at any offset, until the channel
+    /// closes or `cancel` fires, and say how it ended. A read gets the first
+    /// verified bytes at its offset, so it can be shorter than it asked for.
+    ///
+    /// Reads are answered one at a time, in order. While they follow each other
+    /// the puller fetches, and pays for, up to `read_ahead` bytes past the last
+    /// one (16 MiB when `None`; never under about 1 MiB), and between reads it
+    /// stops there. A read elsewhere starts the read-ahead at its own offset.
+    /// What was fetched stays in a store in a subdirectory of `scratch`, named
+    /// by `hash`, until the call ends, which removes the subdirectory. Reading
+    /// it again pays nothing and needs no node. Two calls at once for one blob
+    /// need two directories. A read elsewhere in the middle of a fetch loses
+    /// what is paid for and not stored yet: up to `read_ahead` bytes, paid for
+    /// again if read later.
+    ///
+    /// A read that fails gets its error, typed as [`Self::fetch_blob`]'s is, and
+    /// the next read tries again: with the credential swapped in since, or with
+    /// another top-up from the wallet. One that leaves an `openPool` or `topUp`
+    /// unconfirmed ends the call too ([`BundleEnd::Stopped`]), as another try
+    /// could send a second one beside it. Otherwise the returned end names no
+    /// read's error: it is [`BundleEnd::Complete`], or
+    /// [`BundleEnd::Interrupted`] on `cancel`. Every read left unanswered, the
+    /// queued ones included, has its reply dropped.
+    pub async fn stream_blob(
+        &mut self,
+        hash: [u8; 32],
+        scratch: &Path,
+        read_ahead: Option<u64>,
+        mut reads: tokio::sync::mpsc::Receiver<BlobRead>,
+        cancel: &CancellationToken,
+    ) -> BundleEnd {
+        Box::pin(
+            self.ctx
+                .stream_blob(hash, scratch, read_ahead, &mut reads, cancel),
+        )
+        .await
     }
 
     /// Every pool replacement this puller's funding recovery steps made, in

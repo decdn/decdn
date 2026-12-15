@@ -42,6 +42,7 @@ use crate::credential::CredentialSlot;
 use crate::downloader::PullParts;
 use crate::driver::{PacingWait, WaitReason};
 use crate::health::PeerHealth;
+use crate::ledgers::LaneLedgers;
 use crate::pacer::{DownstreamFrontier, PULL_WINDOW_FLOOR, WindowPacer};
 use crate::ranged_store::BlobDir;
 use crate::recovery::RecoveryGate;
@@ -122,6 +123,18 @@ impl<'a> ScratchStores<'a> {
         Self {
             scratch,
             dir: tokio::sync::OnceCell::const_new(),
+        }
+    }
+
+    /// Stop the store and remove its directory, also what a failed open left.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be removed.
+    pub(crate) async fn remove(self) -> anyhow::Result<()> {
+        match self.dir.into_inner() {
+            Some(dir) => dir.remove().await,
+            None => crate::ranged_store::remove_store_dir(self.scratch).await,
         }
     }
 }
@@ -340,7 +353,7 @@ pub(crate) const fn stream_pacer(read_ahead: u64) -> WindowPacer {
 
 /// Run the streaming fetch into the store through [`crate::acquire`], bounded
 /// to one read-ahead window ahead of the consumer's cursor and capped to
-/// `lane_cap` concurrent lanes, then (on a clean finish) tee the whole verified
+/// [`PullConfig::streamer_lane_cap`] concurrent lanes, then (on a clean finish) tee the whole verified
 /// blob to `cache` for revisits.
 ///
 /// A source that faults cools and returns, and its remainder moves to another
@@ -349,9 +362,9 @@ pub(crate) const fn stream_pacer(read_ahead: u64) -> WindowPacer {
 async fn run_drive<P, F, S>(
     state: Arc<StreamState<S>>,
     parts: PullParts<P, F>,
+    ledgers: Option<&LaneLedgers>,
     stop: StopPolicy,
-    read_ahead: u64,
-    lane_cap: usize,
+    config: PullConfig,
     cache: Arc<dyn BlobCache>,
     hash: [u8; 32],
 ) -> anyhow::Result<()>
@@ -369,7 +382,7 @@ where
         credentials,
         max_blob_bytes,
     } = parts;
-    let pacer = stream_pacer(read_ahead);
+    let pacer = stream_pacer(config.read_ahead_bytes);
     let on_progress = {
         let state = Arc::clone(&state);
         // Each verified-progress report may mean new bytes in the store: wake the
@@ -408,10 +421,10 @@ where
         credentials: credentials.as_ref(),
         // Small, bounded front parallelism: a paced stream wants a little
         // same-region fan-out, not a full download's striping.
-        max_lanes: lane_cap.max(1),
+        max_lanes: config.streamer_lane_cap.max(1),
         stop: &stop,
         on_progress: Some(&on_progress),
-        ledgers: None,
+        ledgers,
         pacing: Some(&pacing),
         max_blob_bytes,
         run: None,
@@ -511,6 +524,9 @@ where
 pub struct Streamer<'a, P, F, O = ScratchStores<'a>> {
     /// The sources, payment seams and cap the stream fetches with.
     parts: PullParts<P, F>,
+    /// The run's voucher ledgers, when the stream shares its pool with other
+    /// fetches ([`Self::ledgers`]).
+    ledgers: Option<&'a LaneLedgers>,
     /// Opens each stream's fill store.
     stores: O,
     /// The borrow the default [`ScratchStores`] holds.
@@ -535,7 +551,7 @@ impl<'a, P, F> Streamer<'a, P, F> {
     }
 }
 
-impl<P, F, O> Streamer<'_, P, F, O> {
+impl<'s, P, F, O> Streamer<'s, P, F, O> {
     /// Build a streamer as [`Streamer::new`] does, filling each stream into
     /// the store `stores` opens.
     #[doc(hidden)]
@@ -543,6 +559,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     pub fn with_stores(provider: P, funder: F, stores: O) -> Self {
         Self {
             parts: PullParts::new(provider, funder),
+            ledgers: None,
             stores,
             scratch: PhantomData,
         }
@@ -583,6 +600,15 @@ impl<P, F, O> Streamer<'_, P, F, O> {
         self
     }
 
+    /// Read and credit every lane `ledgers` holds for the stream's view of
+    /// its pool deposit, as [`crate::Downloader::fetch_to_paths_shared`] does:
+    /// streams that draw on one pool cannot jointly over-draw it.
+    #[must_use]
+    pub(crate) const fn ledgers(mut self, ledgers: &'s LaneLedgers) -> Self {
+        self.ledgers = Some(ledgers);
+        self
+    }
+
     /// Cap the stream at `max_blob_bytes` (`0` for no cap). A window whose
     /// bytes under the proven size would hold more than the cap ends the
     /// stream with [`crate::BlobTooLarge`]
@@ -594,7 +620,7 @@ impl<P, F, O> Streamer<'_, P, F, O> {
     }
 }
 
-impl<P, F, O> Streamer<'_, P, F, O>
+impl<'s, P, F, O> Streamer<'s, P, F, O>
 where
     P: SourceProvider,
     F: Funder,
@@ -646,6 +672,7 @@ where
         stop: StopPolicy,
     ) -> anyhow::Result<(VerifiedReader<O::Store>, StreamDrive<'a, O::Store>)>
     where
+        's: 'a,
         P: 'a,
         F: 'a,
     {
@@ -685,6 +712,7 @@ where
         stop: StopPolicy,
     ) -> anyhow::Result<(VerifiedReader<O::Store>, StreamDrive<'a, O::Store>)>
     where
+        's: 'a,
         P: 'a,
         F: 'a,
     {
@@ -726,9 +754,9 @@ where
         let fetch = Box::pin(run_drive(
             Arc::clone(&state),
             self.parts,
+            self.ledgers,
             stop,
-            config.read_ahead_bytes,
-            config.streamer_lane_cap,
+            *config,
             cache,
             hash,
         ));
@@ -796,6 +824,12 @@ impl<S> StreamDrive<'_, S> {
     /// to act on the error's type takes it here.
     pub const fn take_error(&mut self) -> Option<anyhow::Error> {
         self.error.take()
+    }
+
+    /// Whether the fetch ended with an error that [`Self::take_error`] still
+    /// holds.
+    pub(crate) const fn has_failed(&self) -> bool {
+        self.error.is_some()
     }
 
     /// Run the drive to its end and return the error the fetch ended with. A
@@ -914,6 +948,33 @@ async fn present_frontier<S: StreamStore>(store: &S, start: u64) -> anyhow::Resu
     )
 }
 
+/// Up to `max_len` verified bytes at `offset` that `store` already holds, at
+/// most [`MAX_READ_CHUNK`]. `None` when it does not hold the byte at `offset`.
+///
+/// # Errors
+///
+/// A store fault.
+pub(crate) async fn held_bytes<S: StreamStore>(
+    store: &S,
+    offset: u64,
+    max_len: usize,
+) -> anyhow::Result<Option<Bytes>> {
+    let held = present_frontier(store, offset)
+        .await?
+        .saturating_sub(offset);
+    let len = held
+        .min(MAX_READ_CHUNK)
+        .min(u64::try_from(max_len).unwrap_or(u64::MAX));
+    if len == 0 {
+        return Ok(None);
+    }
+    let bytes = store
+        .read(offset, len)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("read held bytes"))?;
+    Ok(Some(bytes))
+}
+
 /// Wait until verified bytes past `cursor` are in the store, then read up to
 /// [`MAX_READ_CHUNK`] of them. `None` is the end of the stream: the cursor has
 /// reached the window's end or the size a leg proved. A drive failure surfaces
@@ -999,13 +1060,68 @@ impl<S> std::fmt::Debug for VerifiedReader<S> {
 }
 
 impl<S: StreamStore> LiveReader<S> {
-    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    /// The blob offset of the next byte this reader hands out.
+    pub(crate) fn position(&self) -> u64 {
+        self.state.cursor.load(Ordering::SeqCst)
+    }
+
+    /// The end of the verified bytes that run from the window's start: what
+    /// this reader hands out with no more fetching.
+    ///
+    /// # Errors
+    ///
+    /// The store cannot name its present ranges.
+    pub(crate) async fn frontier(&self) -> anyhow::Result<u64> {
+        present_frontier(&self.state.store, self.state.start).await
+    }
+
+    /// Move on to `offset` without handing out the bytes before it. An
+    /// `offset` at or before [`Self::position`] changes nothing. The fetch
+    /// still fills what is skipped.
+    pub(crate) fn skip_to(&mut self, offset: u64) {
+        let ahead = offset.saturating_sub(self.position());
+        if ahead == 0 {
+            return;
+        }
+        match usize::try_from(ahead) {
+            Ok(ahead) if ahead < self.buffered.len() => drop(self.buffered.split_to(ahead)),
+            _ => self.buffered = Bytes::new(),
+        }
+        // A read in flight started at the old position.
+        self.read = None;
+        self.state.cursor.store(offset, Ordering::SeqCst);
+        self.state.consumed.notify_waiters();
+    }
+
+    /// [`held_bytes`] of the stream's store, read apart from the stream:
+    /// [`Self::position`] stays.
+    ///
+    /// # Errors
+    ///
+    /// A store fault.
+    pub(crate) async fn held(&self, offset: u64, max_len: usize) -> anyhow::Result<Option<Bytes>> {
+        held_bytes(&self.state.store, offset, max_len).await
+    }
+
+    /// The next verified bytes of the stream, at most `max_len` of them, once
+    /// the paired [`StreamDrive`] lands them; empty at the end of the stream.
+    /// Dropping the future loses no byte.
+    ///
+    /// # Errors
+    ///
+    /// A store fault, or the fetch failed before the next byte
+    /// ([`StreamDrive::take_error`] holds the typed error).
+    pub(crate) async fn next(&mut self, max_len: usize) -> io::Result<Bytes> {
+        std::future::poll_fn(|cx| self.poll_next(cx, max_len)).await
+    }
+
+    fn poll_next(&mut self, cx: &mut Context<'_>, max_len: usize) -> Poll<io::Result<Bytes>> {
         loop {
             // 1. Hand out any bytes already read from the store.
             if !self.buffered.is_empty() {
-                let n = self.buffered.len().min(buf.remaining());
+                let n = self.buffered.len().min(max_len);
                 if n == 0 {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(Bytes::new()));
                 }
                 // Convert BEFORE handing out any bytes, so a (practically
                 // impossible) failure surfaces as an error rather than
@@ -1014,11 +1130,10 @@ impl<S: StreamStore> LiveReader<S> {
                     return Poll::Ready(Err(io::Error::other("read length does not fit u64")));
                 };
                 let chunk = self.buffered.split_to(n);
-                buf.put_slice(&chunk);
                 self.state.cursor.fetch_add(taken, Ordering::SeqCst);
                 // Unpark a pull parked on a full read-ahead window.
                 self.state.consumed.notify_waiters();
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(chunk));
             }
             // 2. Wait for (or start) the read of the next verified span.
             let read = self.read.get_or_insert_with(|| {
@@ -1033,7 +1148,7 @@ impl<S: StreamStore> LiveReader<S> {
                 }
                 Poll::Ready(Ok(None)) => {
                     self.read = None;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(Bytes::new()));
                 }
                 Poll::Ready(Err(e)) => {
                     self.read = None;
@@ -1064,7 +1179,11 @@ impl<S: StreamStore> AsyncRead for VerifiedReader<S> {
                 }
                 Poll::Ready(Ok(()))
             }
-            VerifiedReader::Live(live) => live.poll_read(cx, buf),
+            VerifiedReader::Live(live) => {
+                let chunk = std::task::ready!(live.poll_next(cx, buf.remaining()))?;
+                buf.put_slice(&chunk);
+                Poll::Ready(Ok(()))
+            }
         }
     }
 }

@@ -1059,7 +1059,10 @@ async fn a_blob_fetch_that_ignores_its_halt_is_dropped() {
 #[tokio::test(start_paused = true)]
 async fn a_blob_fetch_ends_with_its_own_error() {
     let stop = StopPolicy::new(true, None, Arc::default());
-    let ended = halt_on_cancel(&CancellationToken::new(), &stop, async { Err(give_up()) }).await;
+    let ended = halt_on_cancel(&CancellationToken::new(), &stop, async {
+        Err::<(), _>(give_up())
+    })
+    .await;
     let err = ended.and_then(Result::err).expect("the fetch failed");
     assert!(err.downcast_ref::<crate::GaveUp>().is_some(), "{err:#}");
     assert!(!stop.is_halted());
@@ -1097,6 +1100,25 @@ fn a_blob_fetch_runs_once_more_against_a_replaced_pool() {
     assert_eq!(blob_rerun(&replaced, None), Some(first));
     assert_eq!(blob_rerun(&anyhow::Error::new(second), Some(first)), None);
     assert_eq!(blob_rerun(&give_up(), None), None);
+}
+
+/// A read that failed is tried again where that can help, and never once an
+/// escrow is in doubt.
+#[test]
+fn a_failed_read_is_tried_again_unless_an_escrow_is_in_doubt() {
+    let replaced = replacement(0x01, 0x02);
+    let replacing = anyhow::Error::new(replaced);
+    let fault = give_up();
+    for (error, untried, rerun, next) in [
+        (&replacing, false, None, NextTry::Replaced(replaced)),
+        (&replacing, true, None, NextTry::Replaced(replaced)),
+        (&replacing, false, Some(replaced), NextTry::NextPool),
+        (&fault, true, None, NextTry::Afresh),
+        (&fault, false, None, NextTry::NextPool),
+    ] {
+        assert_eq!(next_try(error, untried, false, rerun), next);
+        assert_eq!(next_try(error, untried, true, rerun), NextTry::Fail);
+    }
 }
 
 /// #2517: a group the pull never settled counts each of its entries as not

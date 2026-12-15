@@ -1,4 +1,4 @@
-"""An application that downloads through the decdn bindings.
+"""An application that downloads and streams through the decdn bindings.
 
 `ffi_python.rs` runs it against a local chain and node, with its settings as
 one JSON argument. It uses the standard library only.
@@ -278,6 +278,156 @@ async def a_key_pays_for_itself(client):
     raise AssertionError("it has no capability to swap")
 
 
+def content(blob):
+    return Path(blob["path"]).read_bytes()
+
+
+async def read_all(reader, offset, end):
+    """The bytes of `reader` from `offset` to `end`."""
+    parts = []
+    while offset < end:
+        part = await reader.read(offset, min(end - offset, 1 << 20))
+        assert part, f"no byte at {offset} of {end}"
+        parts.append(part)
+        offset += len(part)
+    return b"".join(parts)
+
+
+def readers():
+    """Where the client keeps what each open reader fetched."""
+    streams = CLIENT / "streams"
+    return list(streams.iterdir()) if streams.exists() else []
+
+
+async def closes(reader):
+    """End `reader`, the only one, which deletes what it fetched."""
+    await reader.finish()
+    await raises(decdn.GetError.Cancelled, reader.size())
+    assert not readers(), readers()
+
+
+async def a_reader_reads_anywhere(client):
+    blob, key = content(LARGE), Key("reader")
+    reader = client.stream(LARGE["uri"], key.bytes, key.ample, read_ahead=2 << 20)
+    size = await reader.size()
+    assert size == len(blob), size
+    tail = size - 100_000
+    for offset, end in [(0, 3 << 20), (tail, size), (5, 1000), (10 << 20, 11 << 20)]:
+        assert await read_all(reader, offset, end) == blob[offset:end], (offset, end)
+    assert await reader.read(size, 10) == b""
+    assert await reader.read(0, 0) == b""
+    try:
+        await asyncio.wait_for(reader.read(20 << 20, 10), 0.001)
+    except asyncio.TimeoutError:
+        # Given up on purpose, as a player that seeks does.
+        pass
+    assert await read_all(reader, 0, size) == blob
+    assert len(readers()) == 1, readers()
+    await closes(reader)
+
+
+async def a_seek_pays_for_no_more_than_the_read_ahead(client):
+    """Its capability pays for about 3 MiB: enough for 1 MiB of read-ahead at
+    each of two places, and not for the default one."""
+    key, blob = Key("seeker"), content(LARGE)
+    reader = client.stream(LARGE["uri"], key.bytes, key.short, read_ahead=1 << 20)
+    for offset in [0, 20 << 20]:
+        part = await asyncio.wait_for(reader.read(offset, 1000), 20)
+        assert part == blob[offset : offset + len(part)], offset
+        # It reads ahead, and stops there.
+        await asyncio.sleep(1)
+    await closes(reader)
+
+
+async def a_reader_reads_one_file_of_a_bundle(client):
+    key = Key("reader")
+    reader = client.stream(BUNDLE["uri"] + "a/small.bin", key.bytes, key.ample)
+    blob = content(SMALL)
+    # The first read is not at the start, and its size is not known yet.
+    assert await read_all(reader, 500_000, 600_000) == blob[500_000:600_000]
+    assert await reader.size() == len(blob)
+    await closes(reader)
+    reader = client.stream(BUNDLE["uri"] + "b/small.bin", key.bytes, key.ample)
+    error = await raises(decdn.GetError.Other, reader.size())
+    assert "b/small.bin" in error.reason, error
+    await raises(decdn.GetError.Other, reader.read(0, 1))
+    try:
+        client.stream(BUNDLE["uri"], key.bytes, key.ample)
+    except decdn.GetError.InvalidArgument:
+        return
+    raise AssertionError("a whole bundle is no file")
+
+
+async def an_open_reader_holds_up_only_its_own_key(client):
+    key, out = Key("reader"), SCRATCH / "beside"
+    reader = client.stream(LARGE["uri"], key.bytes, key.ample)
+    await reader.read(0, 1000)
+    same = client.get(SMALL["uri"], str(out / "same.bin"), key.bytes, key.ample)
+    other = client.get(LARGE["uri"], str(out / "other.bin"), MAIN.bytes, MAIN.ample)
+    await other.wait()
+    check_file(out / "other.bin", LARGE)
+    assert same.progress().total is None, same.progress()
+    await read_all(reader, 0, 4 << 20)
+    reader.cancel()
+    await same.wait()
+    check_file(out / "same.bin", SMALL)
+
+
+async def a_readers_capability_that_runs_low_is_raised(client):
+    key = Key("streamed")
+    listener = Swapper(key, key.ample)
+    reader = client.stream(LARGE["uri"], key.bytes, key.short, listener)
+    listener.download = reader
+    blob = content(LARGE)
+    assert await read_all(reader, 0, len(blob)) == blob
+    assert len(listener.events) == 1, listener.events
+    await closes(reader)
+
+
+async def a_reader_goes_on_after_a_late_swap():
+    """The new capability comes once the read has failed. That takes the minute
+    a fetch waits for one, so it runs beside the other parts."""
+    client, key = await open_client(SCRATCH / "late"), Key("late")
+    try:
+        reader = client.stream(LARGE["uri"], key.bytes, key.short)
+        blob, got = content(LARGE), b""
+        try:
+            while True:
+                got += await reader.read(len(got), 1 << 20)
+        except decdn.GetError.NewCapability:
+            # The capability is spent, and nobody swapped it in time.
+            pass
+        assert got and got == blob[: len(got)], len(got)
+        # What it has is still there, with nothing to pay for more.
+        again = read_all(reader, 0, len(got))
+        assert await asyncio.wait_for(again, 5) == got
+        reader.swap(key.bytes, key.ample)
+        rest = read_all(reader, len(got), len(blob))
+        assert await asyncio.wait_for(rest, 60) == blob[len(got) :]
+    finally:
+        await client.shutdown()
+
+
+async def a_reader_outlives_a_read_that_fails(client):
+    """Its key cannot pay for the gas of its pool, and then it can."""
+    key = Key("gasless")
+    reader = client.stream(SMALL["uri"], key.bytes)
+    await raises(decdn.GetError.OwnFunds, reader.read(0, 1000))
+    rpc("anvil_setBalance", key.address, hex(10**18))
+    blob = content(SMALL)
+    while True:
+        try:
+            part = await reader.read(0, 1000)
+            break
+        except decdn.GetError.OwnFunds as error:
+            # The node takes a while to see the new pool.
+            print(f"  {error!r}", flush=True)
+            await asyncio.sleep(1)
+    assert part == blob[: len(part)]
+    assert await read_all(reader, len(part), len(blob)) == blob[len(part) :]
+    await closes(reader)
+
+
 async def a_data_directory_serves_one_client_at_a_time(client):
     await raises(decdn.GetError.Busy, open_client())
 
@@ -328,6 +478,7 @@ def rpc(method, *params):
 
 async def main():
     client = await open_client()
+    late = asyncio.create_task(a_reader_goes_on_after_a_late_swap())
     try:
         for part in [
             a_blob_downloads_to_a_file,
@@ -343,17 +494,30 @@ async def main():
             # The next part finds the pool, and deposits nothing more.
             a_cancel_in_the_middle_of_a_deposit_names_it,
             a_key_pays_for_itself,
+            a_reader_reads_anywhere,
+            a_seek_pays_for_no_more_than_the_read_ahead,
+            a_reader_reads_one_file_of_a_bundle,
+            an_open_reader_holds_up_only_its_own_key,
+            a_readers_capability_that_runs_low_is_raised,
+            a_reader_outlives_a_read_that_fails,
             a_data_directory_serves_one_client_at_a_time,
             a_client_pays_no_more_than_its_limit,
             # Last: the publisher pays for nothing after it.
             a_closed_pool_is_the_publishers_to_fix,
         ]:
+            if part is a_closed_pool_is_the_publishers_to_fix:
+                print(a_reader_goes_on_after_a_late_swap.__name__, flush=True)
+                await asyncio.wait_for(late, 120)
             started = time.monotonic()
             print(part.__name__, flush=True)
             await asyncio.wait_for(part(client), 60)
             print(f"  {time.monotonic() - started:.1f} s", flush=True)
+        late.result()
     finally:
         # An interpreter that exits with a client open can crash.
+        late.cancel()
+        [ended] = await asyncio.gather(late, return_exceptions=True)
+        print(f"late swap: {ended!r}", flush=True)
         await client.shutdown()
     # Another client can have the directory now.
     await (await open_client()).shutdown()

@@ -1,12 +1,15 @@
 //! One download as its handle and the client's worker both see it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use decdn_client::PoolReplaced;
 use decdn_client::bundle::{BundleObserver, FileObserver};
+use decdn_client::buyer_pool::UnconfirmedEscrows;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::payment::Payment;
 use crate::{GetError, Progress};
 
 /// A download's shared state.
@@ -14,6 +17,10 @@ use crate::{GetError, Progress};
 pub(crate) struct State {
     /// Fired by the handle, or by the client as it shuts down.
     pub(crate) cancel: CancellationToken,
+    /// What pays. Its keys are let go as the download ends.
+    pub(crate) payment: Arc<Payment>,
+    /// The deposits the download sent, once it has started.
+    pub(crate) deposits: OnceLock<UnconfirmedEscrows>,
     now: watch::Sender<Now>,
 }
 
@@ -30,9 +37,11 @@ struct Now {
 }
 
 impl State {
-    pub(crate) fn new(cancel: CancellationToken) -> Self {
+    pub(crate) fn new(cancel: CancellationToken, payment: Payment) -> Self {
         Self {
             cancel,
+            payment: Arc::new(payment),
+            deposits: OnceLock::new(),
             now: watch::Sender::new(Now::default()),
         }
     }
@@ -47,30 +56,65 @@ impl State {
     }
 
     /// Cancel the download. A queued one ends now, and a running one once it
-    /// has stopped.
+    /// has stopped: until then it pays.
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
         self.now.send_if_modified(|now| {
             let queued = !now.started && now.result.is_none();
             if queued {
+                self.payment.release();
                 now.result = Some(Err(GetError::Cancelled));
             }
             queued
         });
     }
 
-    /// End the download with `result`, unless it has ended.
+    /// End the download with `result`, unless it has ended. A deposit in doubt
+    /// comes first. Whoever learns of the end can pay with its keys at once.
     pub(crate) fn end(&self, result: Result<(), GetError>) {
         self.now.send_if_modified(|now| {
             let running = now.result.is_none();
             if running {
-                now.result = Some(result);
+                self.payment.release();
+                now.result = Some(match self.deposit_in_doubt(result.as_ref().err()) {
+                    Some(in_doubt) => Err(in_doubt),
+                    None => result,
+                });
             }
             running
         });
     }
 
+    /// The error that names the deposits of the download which may or may not
+    /// mine, beside what it failed with, `cause`. `None` when there is none, or
+    /// `cause` is about one already.
+    pub(crate) fn deposit_in_doubt(&self, cause: Option<&GetError>) -> Option<GetError> {
+        if matches!(cause, Some(GetError::DepositUnconfirmed { .. })) {
+            return None;
+        }
+        let sent = self.deposits.get()?;
+        let pending = sent.pending().into_iter().map(|one| one.to_string());
+        let untracked = sent.untracked().into_iter().map(|one| one.to_string());
+        let held: Vec<String> = pending.chain(untracked).collect();
+        if held.is_empty() {
+            return None;
+        }
+        let mut reason = held.join("; ");
+        tracing::warn!(deposits = %reason, "a download ended with a deposit in doubt");
+        if let Some(cause) = cause {
+            reason = format!("{cause}, with a deposit in doubt: {reason}");
+        }
+        Some(GetError::DepositUnconfirmed { reason })
+    }
+
+    /// Whether the worker took the download from the queue.
+    #[cfg(test)]
+    pub(crate) fn has_begun(&self) -> bool {
+        self.now.borrow().started
+    }
+
     /// Whether the download has ended.
+    #[cfg(test)]
     pub(crate) fn is_over(&self) -> bool {
         self.now.borrow().result.is_some()
     }
@@ -121,6 +165,18 @@ impl State {
 pub(crate) struct Observer(pub(crate) Arc<State>);
 
 impl BundleObserver for Observer {
+    fn warning(&self, warning: &str) {
+        tracing::warn!(warning, "a download goes on after a fault");
+    }
+
+    fn pool_replaced(&self, replaced: &PoolReplaced) {
+        tracing::warn!(
+            closed = %replaced.closed,
+            opened = %replaced.opened,
+            "a closed payment pool was replaced; it may hold a balance to reclaim"
+        );
+    }
+
     fn run_started(&self, total: Option<u64>) {
         self.0.plan(total);
     }

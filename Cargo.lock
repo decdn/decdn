@@ -2988,6 +2988,7 @@ dependencies = [
  "decdn-client",
  "decdn-common",
  "decdn-incentive",
+ "futures-util",
  "iroh",
  "tempfile",
  "thiserror 2.0.21",
