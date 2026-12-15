@@ -354,9 +354,11 @@ node does
 ([ADR 011 § Gateways](011-content-takedown.md#gateways)). It follows the
 list of its own region (`--region` or `identity.region`) and of each region
 in `[content] regions`. It reads the lists from the governance chain, at the
-address `blockchain.content_blacklist_address` or the known chain gives, every
+address that `--content-blacklist-address`,
+`blockchain.content_blacklist_address` or the known chain gives, every
 `blockchain.content_blacklist_poll_interval_sec` (300 by default, at most
-300). A public gateway that follows no region logs a warning at start.
+300). A public gateway with no region does not start. A loopback gateway with
+no region follows no list.
 
 The gateway reads its first snapshot before it serves, and does not start
 when it cannot read it. A request for a listed hash answers 451 before any

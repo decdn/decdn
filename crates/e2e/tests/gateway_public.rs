@@ -59,7 +59,7 @@ use decdn_e2e::chain::ChainFixture;
 use decdn_e2e::cli::{decdn_command, ensure_decdn_cli_built};
 use decdn_e2e::node::NodeFixture;
 use decdn_e2e::pool_owner::{
-    PoolOwner, chain_flags, node_flags, private_tempdir, register_capability,
+    PoolOwner, chain_flags, node_flags, notice_list_flags, private_tempdir, register_capability,
 };
 use decdn_e2e::ports::PortReservation;
 use reqwest::StatusCode;
@@ -172,6 +172,7 @@ async fn run() -> anyhow::Result<()> {
                     &format!("{}", chain.addrs().publisher_registry),
                 ]),
                 chain_flags(&chain),
+                notice_list_flags(&chain),
                 node_flags(&chain, &node),
             ]
             .concat(),
@@ -670,6 +671,7 @@ async fn run_cached() -> anyhow::Result<()> {
                     &format!("{}", chain.addrs().publisher_registry),
                 ]),
                 chain_flags(&chain),
+                notice_list_flags(&chain),
                 node_flags(&chain, &node),
             ]
             .concat(),

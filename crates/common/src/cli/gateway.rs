@@ -36,6 +36,13 @@ pub struct GatewayArgs {
     #[arg(long, value_name = "MIB", default_value_t = 10240)]
     pub cache_mb: u64,
 
+    /// `ContentBlacklist` address whose regional notice lists the gateway
+    /// follows for its `--region` and `[content] regions`. Defaults to
+    /// `blockchain.content_blacklist_address` in the config file, else the
+    /// built-in testnet's.
+    #[arg(long, value_name = "ADDR")]
+    pub content_blacklist_address: Option<String>,
+
     /// Discovery and chain flags, as `decdn get` takes them. The gateway
     /// holds its own delegate keys and pays only with the capabilities
     /// registered to them (`PUT /_capability`), so the keystore and

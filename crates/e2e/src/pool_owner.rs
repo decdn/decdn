@@ -290,6 +290,19 @@ pub fn pool_flags(chain: &ChainFixture) -> Vec<String> {
     ]
 }
 
+/// The notice-list flags a public `gateway` needs: a region to follow, and
+/// the anvil `ContentBlacklist` to read it from, which no built-in chain
+/// names.
+#[must_use]
+pub fn notice_list_flags(chain: &ChainFixture) -> Vec<String> {
+    vec![
+        "--region".into(),
+        "US".into(),
+        "--content-blacklist-address".into(),
+        chain.addrs().content_blacklist.to_string(),
+    ]
+}
+
 /// The governance and payment pool coordinates as flags, as `get` and
 /// `gateway` take them, so no config file is needed. One anvil serves both
 /// chains.

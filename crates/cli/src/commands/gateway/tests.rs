@@ -2220,8 +2220,18 @@ async fn a_listed_entry_the_cache_holds_is_not_served() {
     assert_eq!(again.status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
 }
 
+/// [`ListFlags`] of a loopback gateway in `region`, with no address flag.
+const fn loopback_in(region: Option<&str>) -> ListFlags<'_> {
+    ListFlags {
+        region,
+        content_blacklist: None,
+        public: false,
+    }
+}
+
 /// A gateway follows its own region and `[content] regions`, each once, from
-/// the configured `ContentBlacklist`; with no region it follows none.
+/// the configured `ContentBlacklist`. A loopback gateway with no region
+/// follows none; a public one refuses to start.
 #[test]
 fn a_gateway_follows_its_region_and_the_configured_ones() {
     let chain = ChainConfig::new(
@@ -2241,26 +2251,45 @@ fn a_gateway_follows_its_region_and_the_configured_ones() {
          content_blacklist_poll_interval_sec = 60\n[content]\nregions = [\"fr\", \"DE\"]\n",
     )
     .unwrap();
-    let follow = follow_lists(Some("DE"), &file, &chain).unwrap().unwrap();
+    let follow = follow_lists(loopback_in(Some("DE")), &file, &chain)
+        .unwrap()
+        .unwrap();
     let codes: Vec<String> = follow.regions.iter().map(ToString::to_string).collect();
     assert_eq!(codes, ["DE", "FR"]);
     assert_eq!(follow.content_blacklist, Address::with_last_byte(0xcc));
     assert_eq!(follow.poll, Duration::from_secs(60));
     assert_eq!(follow.rpc_url, "http://127.0.0.1:1");
 
+    // The flag wins over the config file.
+    let flagged = ListFlags {
+        content_blacklist: Some("0x00000000000000000000000000000000000000dd"),
+        ..loopback_in(Some("DE"))
+    };
+    let follow = follow_lists(flagged, &file, &chain).unwrap().unwrap();
+    assert_eq!(follow.content_blacklist, Address::with_last_byte(0xdd));
+
     assert!(
-        follow_lists(None, &FileConfig::default(), &chain)
+        follow_lists(loopback_in(None), &FileConfig::default(), &chain)
             .unwrap()
             .is_none()
     );
+    let public = ListFlags {
+        public: true,
+        ..loopback_in(None)
+    };
+    let refused = follow_lists(public, &FileConfig::default(), &chain).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("set --region"),
+        "{refused:#}"
+    );
     let bad: FileConfig = toml::from_str("[content]\nregions = [\"XX1\"]\n").unwrap();
-    assert!(follow_lists(None, &bad, &chain).is_err());
+    assert!(follow_lists(loopback_in(None), &bad, &chain).is_err());
     let slow: FileConfig = toml::from_str(
         "[blockchain]\ncontent_blacklist_address = \"0x00000000000000000000000000000000000000cc\"\n\
          content_blacklist_poll_interval_sec = 301\n",
     )
     .unwrap();
-    assert!(follow_lists(Some("DE"), &slow, &chain).is_err());
+    assert!(follow_lists(loopback_in(Some("DE")), &slow, &chain).is_err());
 }
 
 /// A public gateway answers its capability API on its bare host, to any

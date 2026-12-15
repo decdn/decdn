@@ -298,7 +298,7 @@ A client removes the refusing node for this hash for the rest of the fetch, and 
 
 ### Gateways
 
-An HTTP gateway ([Appendix: Public HTTP Gateway](appendix-gateway.md#appendix-public-http-gateway)) keeps a cache, so it follows regional lists too. It runs the same snapshot and ledger poll as a node ([§ Enumerating the deny-set](#enumerating-the-deny-set), [§ Following the mutation ledger](#following-the-mutation-ledger)). A gateway has no `regionHint` on chain. It follows the list of its own configured region (`--region` or `identity.region`) and of each region in `[content] regions`. A gateway with no region follows no list.
+An HTTP gateway ([Appendix: Public HTTP Gateway](appendix-gateway.md#appendix-public-http-gateway)) keeps a cache, so it follows regional lists too. It runs the same snapshot and ledger poll as a node ([§ Enumerating the deny-set](#enumerating-the-deny-set), [§ Following the mutation ledger](#following-the-mutation-ledger)). A gateway has no `regionHint` on chain. It follows the list of its own configured region (`--region` or `identity.region`) and of each region in `[content] regions`. A public gateway serves content from anyone to anyone, so it must follow at least one region: a public gateway with no region does not start. A loopback gateway serves one user's own requests, so it can run with no region, and then it follows no list.
 
 The gateway reads its first snapshot before it serves. A gateway that cannot read the snapshot does not start. A failed poll keeps the tag set that the gateway holds.
 

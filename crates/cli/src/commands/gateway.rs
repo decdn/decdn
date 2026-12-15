@@ -383,7 +383,12 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     let file = load_file_config(config_path)?;
     fill_chain_defaults(&mut common, &file)?;
     let resolved = resolve_chain(&common, &file)?;
-    let follow = follow_lists(resolved.site.region.as_deref(), &file, &resolved.config)?;
+    let flags = ListFlags {
+        region: resolved.site.region.as_deref(),
+        content_blacklist: args.content_blacklist_address.as_deref(),
+        public: public_url.is_some(),
+    };
+    let follow = follow_lists(flags, &file, &resolved.config)?;
     let chain = resolved.config;
     // A gateway on the wrong chain fails at startup, not on its first pull.
     chain.verify().await?;
@@ -407,7 +412,7 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
         .map(|(engine, metrics)| start_eviction(engine, metrics, args.cache_mb, &root));
     let cache = cache.map(|(engine, _)| engine);
     let listed = Arc::new(blacklist::Listed::default());
-    let lists = start_lists(follow, public_url.is_some(), &listed, cache.as_ref()).await?;
+    let lists = start_lists(follow, &listed, cache.as_ref()).await?;
     let pulls = PullWorker::start(
         FetchBackend {
             common: common.clone(),
@@ -458,32 +463,6 @@ pub async fn gateway(args: &GatewayArgs, config_path: Option<&Path>) -> anyhow::
     drop(temp_store);
     close_cache(eviction, cache.as_ref()).await;
     served
-}
-
-/// Follow the notice lists `follow` names into `listed` and `cache`
-/// ([`blacklist::follow`]), or none: a public gateway that follows none says
-/// so in its log.
-///
-/// # Errors
-///
-/// The first snapshot of the lists cannot be read.
-async fn start_lists(
-    follow: Option<blacklist::Follow>,
-    public: bool,
-    listed: &Arc<blacklist::Listed>,
-    cache: Option<&CacheEngine>,
-) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
-    let Some(follow) = follow else {
-        if public {
-            tracing::warn!(
-                "the gateway follows no regional notice list: set --region or [content] regions"
-            );
-        }
-        return Ok(None);
-    };
-    Ok(Some(
-        blacklist::follow(follow, Arc::clone(listed), cache.cloned()).await?,
-    ))
 }
 
 /// Stop the eviction loop, wait for its sweep to end, then shut `cache` down,
@@ -791,24 +770,35 @@ fn fill_blob_cap(common: &mut ClientFetchArgs, public: bool) {
     });
 }
 
-/// Chain coordinates neither a flag nor the config file sets come from the
-/// built-in testnet, so `decdn gateway` runs with no config.
-/// The regional notice lists the gateway follows: those of `region` (its own,
-/// `--region` or `identity.region`) and of every region in
-/// `[content] regions`, read from the `ContentBlacklist` that
+/// Where the gateway's notice lists come from, as its flags give them.
+#[derive(Debug, Clone, Copy)]
+struct ListFlags<'a> {
+    /// `--region` or `identity.region`: the gateway's own region.
+    region: Option<&'a str>,
+    /// `--content-blacklist-address`.
+    content_blacklist: Option<&'a str>,
+    /// Whether the gateway is public (`--public-url`).
+    public: bool,
+}
+
+/// The regional notice lists the gateway follows: those of its own region
+/// and of every region in `[content] regions`, read from the
+/// `ContentBlacklist` that `--content-blacklist-address`,
 /// `blockchain.content_blacklist_address` or the known chain names, every
-/// `blockchain.content_blacklist_poll_interval_sec`. `None` when it follows no
-/// region.
+/// `blockchain.content_blacklist_poll_interval_sec`. `None` when a loopback
+/// gateway follows no region.
 ///
 /// # Errors
 ///
-/// A region code is invalid, the poll interval is outside 1 to 300 seconds,
-/// or a region is followed with no `ContentBlacklist` address.
+/// A public gateway follows no region, a region code is invalid, the poll
+/// interval is outside 1 to 300 seconds, or a region is followed with no
+/// `ContentBlacklist` address.
 fn follow_lists(
-    region: Option<&str>,
+    flags: ListFlags<'_>,
     file: &FileConfig,
     chain: &ChainConfig,
 ) -> anyhow::Result<Option<blacklist::Follow>> {
+    let region = flags.region;
     let mut regions = Vec::new();
     for code in region.into_iter().map(str::to_owned).chain(
         file.content
@@ -824,17 +814,28 @@ fn follow_lists(
         }
     }
     if regions.is_empty() {
+        // A public gateway serves anyone's content under its own hostname,
+        // so it answers to the lists of where it runs.
+        anyhow::ensure!(
+            !flags.public,
+            "a public gateway follows the regional notice lists of where it runs: set --region \
+             (or identity.region) or [content] regions"
+        );
         return Ok(None);
     }
     let bc = file.blockchain.as_ref();
-    let address = match bc.and_then(|b| b.content_blacklist_address.clone()) {
+    let configured = flags
+        .content_blacklist
+        .map(str::to_owned)
+        .or_else(|| bc.and_then(|b| b.content_blacklist_address.clone()));
+    let address = match configured {
         Some(address) => address,
         None => known_chains::resolve(None)?
             .map(|known| known.addresses().map(|a| a.content_blacklist))
             .transpose()?
             .context(
                 "the gateway follows a regional notice list but no ContentBlacklist is known: \
-                 set blockchain.content_blacklist_address",
+                 set --content-blacklist-address or blockchain.content_blacklist_address",
             )?,
     };
     let content_blacklist = parse_nonzero_address(&address, "content_blacklist_address")?;
@@ -853,6 +854,27 @@ fn follow_lists(
     }))
 }
 
+/// Follow the notice lists `follow` names into `listed` and `cache`
+/// ([`blacklist::follow`]); `None` when it names none.
+///
+/// # Errors
+///
+/// The first snapshot of the lists cannot be read.
+async fn start_lists(
+    follow: Option<blacklist::Follow>,
+    listed: &Arc<blacklist::Listed>,
+    cache: Option<&CacheEngine>,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(follow) = follow else {
+        return Ok(None);
+    };
+    Ok(Some(
+        blacklist::follow(follow, Arc::clone(listed), cache.cloned()).await?,
+    ))
+}
+
+/// Chain coordinates neither a flag nor the config file sets come from the
+/// built-in testnet, so `decdn gateway` runs with no config.
 fn fill_chain_defaults(common: &mut ClientFetchArgs, file: &FileConfig) -> anyhow::Result<()> {
     let bc = file.blockchain.as_ref();
     let Some(chain) = known_chains::resolve(None)? else {
