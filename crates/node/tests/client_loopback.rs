@@ -11227,7 +11227,7 @@ async fn assert_stream_reset(recv: &mut RecvStream, code: u32) -> anyhow::Result
 
 /// An underpaying closing voucher (correct cumulative bytes, an amount far below
 /// the quoted-rate minimum) stops delivery with a clean `Underpaid` rejection
-/// (ADR 003 §Voucher withholding). The lane has accepted no voucher yet, so there
+/// (ADR 003 §Chunk Cadence). The lane has accepted no voucher yet, so there
 /// is no watermark to hand back and the rejection carries no bundle. The money
 /// half: the lane watermark never advances, so the underpaid bytes are never
 /// credited.

@@ -1475,7 +1475,7 @@ pub enum VoucherRejectReason {
     ChunkPriceMismatch,
     /// The voucher advances the lane, but the span it adds over the node's
     /// last-accepted watermark pays below the quoted `rate_per_mb` (ADR 003
-    /// §Voucher withholding). The node stops delivery and credits nothing.
+    /// §Chunk Cadence). The node stops delivery and credits nothing.
     ///
     /// An honest payer reaches this only when its local watermark has diverged
     /// from the node's: its cumulative carries bytes the node never accepted a
