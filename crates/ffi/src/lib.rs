@@ -7,11 +7,18 @@
 //! money it spends ([`Funds`]): a publisher's, under its capability token, or
 //! the key's own USDC.
 //!
-//! The bindings are generated from the built library:
+//! For Python, [maturin](https://www.maturin.rs) builds the `decdn` package
+//! into `target/wheels`, from `pyproject.toml` and `python/` beside this crate:
+//!
+//! ```bash
+//! uvx maturin@1.16.0 build --release --manifest-path crates/ffi/Cargo.toml
+//! ```
+//!
+//! For Kotlin and Swift, generate the bindings from the built library:
 //!
 //! ```bash
 //! cargo build -p decdn-ffi --features bindgen
-//! target/debug/uniffi-bindgen generate --language python --out-dir out \
+//! target/debug/uniffi-bindgen generate --language kotlin --out-dir out \
 //!     target/debug/libdecdn_ffi.so
 //! ```
 
