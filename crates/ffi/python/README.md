@@ -10,9 +10,9 @@ It is the deCDN client itself, built from Rust. It needs no `decdn` program besi
 pip install decdn
 ```
 
-Wheels are for Linux (glibc 2.28 or later), macOS and Windows, on x86-64 and ARM64, with Python 3.11 or later.
+Wheels are for Linux (glibc 2.28 or later), macOS and Windows, on x86-64 and ARM64, with Python 3.11 or later. There is none for musl, such as Alpine.
 
-**Looking for 0.1?** `decdn` 0.1 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-python](https://github.com/decdn/sdk-python)). Its API is different. To stay on it, pin `decdn<0.2`.
+**Looking for 0.1?** `decdn` 0.1 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-python](https://github.com/decdn/sdk-python)). Its API is different. To stay on it, pin `decdn==0.1.0`.
 
 ## Download a file
 

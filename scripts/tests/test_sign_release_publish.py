@@ -45,7 +45,7 @@ case "$1 $2" in
   "api repos"*)
     git rev-parse "refs/tags/${2##*/}" ;;
   "release view")
-    echo true ;;
+    echo "${GH_IS_DRAFT:-true}" ;;
   "release download")
     tag="$3"; version="${tag#v}"; dir=""
     while [ $# -gt 0 ]; do [ "$1" = "--dir" ] && dir="$2"; shift; done
@@ -79,7 +79,7 @@ case "$1 $2" in
           case "$f" in *.minisig) printf '%s %s\n' "$f" "$(head -n1 "$f")" >> "$GH_UPLOAD_LOG" ;; esac ;;
       esac
     done ;;
-  "release edit") exit 0 ;;
+  "release edit") [ "${GH_EDIT:-}" != fail ] ;;
   "workflow run")
     [ "${GH_DISPATCH:-}" = fail ] && { echo "gh shim: dispatch refused" >&2; exit 1; }
     exit 0 ;;
@@ -363,7 +363,7 @@ def test_a_stable_release_opens_the_devops_bump(release):
 
 
 @pytest.mark.parametrize("tag", ["v0.0.0", "v0.0.0-rc1"])
-def test_publishing_dispatches_the_crates_io_upload_on_main(release, tag):
+def test_publishing_dispatches_both_uploads_on_main(release, tag):
     fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
     release.tag(tag, fpr)
 
@@ -371,8 +371,11 @@ def test_publishing_dispatches_the_crates_io_upload_on_main(release, tag):
 
     assert result.returncode == 0, output(result)
     calls = release.calls(release.gh_log, "workflow run")
-    assert calls == [f"workflow run publish-crates.yml --repo decdn/decdn --ref main -f tag={tag}"]
-    # The release is out of draft before the upload starts.
+    assert calls == [
+        f"workflow run {workflow} --repo decdn/decdn --ref main -f tag={tag}"
+        for workflow in ("publish-crates.yml", "publish-pypi.yml")
+    ]
+    # The release is out of draft before an upload starts.
     log = release.gh_log.read_text().splitlines()
     edit = next(i for i, line in enumerate(log) if line.startswith("release edit"))
     assert log.index(calls[0]) > edit
@@ -385,11 +388,27 @@ def test_a_failed_dispatch_only_warns_and_says_how_to_retry(release):
     result = release.publish("v0.0.0", GH_DISPATCH="fail")
 
     assert result.returncode == 0, output(result)
-    retry = "gh workflow run publish-crates.yml --repo decdn/decdn --ref main -f tag=v0.0.0"
-    assert "the crates.io upload did NOT start" in result.stderr, output(result)
-    # Said at the failure, and again last.
-    assert result.stderr.count(retry) == 2
+    # One failure does not stop the other.
+    assert len(release.calls(release.gh_log, "workflow run")) == 2
+    for workflow, registry in [("publish-crates.yml", "crates.io"), ("publish-pypi.yml", "PyPI")]:
+        retry = f"gh workflow run {workflow} --repo decdn/decdn --ref main -f tag=v0.0.0"
+        assert f"the {registry} upload did NOT start" in result.stderr, output(result)
+        # Said at the failure, and again last.
+        assert result.stderr.count(retry) == 2
     assert result.stderr.rstrip().endswith(retry)
+
+
+@pytest.mark.parametrize("env", [{"GH_IS_DRAFT": "false"}, {"GH_EDIT": "fail"}])
+def test_a_stop_before_the_uploads_says_how_to_start_them(release, env):
+    fpr = release.gen_key("Maintainer <me@decdn.org>", publish=True)
+    release.tag("v0.0.0", fpr)
+
+    result = release.publish("v0.0.0", **env)
+
+    assert result.returncode != 0, output(result)
+    assert not release.calls(release.gh_log, "workflow run")
+    for workflow in ("publish-crates.yml", "publish-pypi.yml"):
+        assert f"gh workflow run {workflow} --repo decdn/decdn --ref main -f tag=v0.0.0" in result.stderr
 
 
 def test_the_skip_switch_opens_no_devops_bump(release):
