@@ -312,9 +312,13 @@ jobs:
               - '**/*.snap'
               # The known-answer vectors crates/seal's tests include.
               - 'crates/seal/testdata/**'
-              # The Python programs a crate's tests run, and the Python package.
+              # The Python programs a crate's tests run, and the Python package
+              # with its readme and licenses.
               - 'crates/**/*.py'
               - 'crates/**/pyproject.toml'
+              - 'crates/ffi/python/**'
+              - 'crates/ffi/LICENSE-*'
+              - '.github/scripts/check-python-types.sh'
               - '.github/workflows/ci.yml'
             adr:
               - 'adr/**/*.md'
@@ -708,6 +712,8 @@ jobs:
       # of maturin is the one crates/ffi/pyproject.toml requires.
       - name: Build the Python package for its journey
         run: uvx maturin@1.16.0 build --manifest-path crates/ffi/Cargo.toml --profile dev --locked
+      - name: Check the types of the Python package
+        run: .github/scripts/check-python-types.sh
       # Cross-layer journeys (G-NODE-04 blacklist compliance #1031, the
       # CLI journeys and the rest of `crates/e2e/tests`).
       # --test-threads 2: each journey runs its own anvil + forge deploy +

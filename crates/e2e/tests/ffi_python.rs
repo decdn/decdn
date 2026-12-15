@@ -211,7 +211,7 @@ fn blob(seed: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// Unpack the built `decdn` wheel into `dir`, as an installer does.
+/// Unpack the built `decdn` wheel into `dir`, where Python imports it from.
 fn install_wheel(dir: &Path) -> anyhow::Result<()> {
     let wheel = built_wheel()?;
     let output = std::process::Command::new("python3")

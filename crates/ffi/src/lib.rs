@@ -271,8 +271,9 @@ pub struct RunningLow {
     /// What it can still pay, in micro-USDC.
     pub headroom: u64,
     /// What the rest of the download costs, at the highest price of a node, in
-    /// micro-USDC. A new capability must cover more: payment runs a little
-    /// ahead of delivery. For a reader it is the cost from where it reads to
+    /// micro-USDC. A capability's cap counts what the key has spent already, so
+    /// raise the old cap by more than this: payment runs a little ahead of
+    /// delivery. For a reader it is the cost from where it reads to
     /// the end of the file, also when the application reads less.
     pub projected_need: u64,
     /// When it expires, in Unix seconds.

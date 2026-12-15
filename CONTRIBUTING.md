@@ -233,7 +233,7 @@ only), each at the commit its own pin names:
 - The TypeScript SDK, `@decdn/client`, is
   [decdn/sdk-typescript](https://github.com/decdn/sdk-typescript). The pin is
   `.github/sdk-typescript.sha`.
-- The Python SDK, the `decdn` PyPI package, is
+- The Python SDK, `decdn` 0.1 on PyPI, is
   [decdn/sdk-python](https://github.com/decdn/sdk-python). The pin is
   `.github/sdk-python.sha`.
 

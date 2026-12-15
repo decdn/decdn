@@ -4,4 +4,5 @@
 `Client.stream` reads at any offset. `Funds` says whose money pays.
 """
 
-from ._native import *  # noqa: F403
+from ._native.decdn_ffi import *  # noqa: F403
+from ._native.decdn_ffi import __all__ as __all__

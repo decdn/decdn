@@ -12,7 +12,7 @@ pip install decdn
 
 Wheels are for Linux (glibc 2.28 or later), macOS and Windows, on x86-64 and ARM64, with Python 3.11 or later.
 
-**Coming from 0.1?** `decdn` 0.1 was a client for a `decdn gateway` running beside the application. This package replaces it and has another API. To keep the old one, pin `decdn<0.2`.
+**Looking for 0.1?** `decdn` 0.1 is another package under this name: an HTTP client for a `decdn gateway`, local or public ([decdn/sdk-python](https://github.com/decdn/sdk-python)). Its API is different. To stay on it, pin `decdn<0.2`.
 
 ## Download a file
 
@@ -41,7 +41,7 @@ def ask_backend(address: str) -> str:
 
 
 async def main() -> None:
-    key = os.urandom(32)
+    key = os.urandom(32)  # Store it: what pays is tied to this key.
     token = ask_backend(decdn.address_of(key))
     client = await decdn.Client.open(CONFIG)
     try:
@@ -56,14 +56,16 @@ asyncio.run(main())
 
 Always end with `shutdown()`: an interpreter that exits with a client open can crash.
 
-`download.progress()` says how far it is, and `download.cancel()` stops it. The same `get` resumes from what reached the disk. A URI can also name a bundle (`decdn:<hash>/`) or one file of it (`decdn:<hash>/path/to/file`). Those land in a directory.
+`<hash>` is the file's BLAKE3 hash, 64 hex characters, and comes from its publisher. Paths are `str`.
+
+Keep the `Download` until it ends: dropping it cancels the download. `download.progress()` says how far it is, and `download.cancel()` stops it. The same `get` resumes from what reached the disk. A URI can also name a bundle (`decdn:<hash>/`) or one file of it (`decdn:<hash>/path/to/file`). Those land in a directory.
 
 ## Say who pays
 
 Each download names its funds. There is no default, so a missing token is an error and never a payment.
 
 - `Funds.CAPABILITY(token)`: a publisher pays. Its backend signs a token for your key's address, with a spending cap and an expiry ([how to sign one](https://github.com/decdn/decdn/blob/main/docs/sponsor.md)).
-- `Funds.OWN()`: your key pays with its own USDC, and with ETH for gas. The download deposits `ClientConfig.deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads.
+- `Funds.OWN()`: your key pays with its own USDC, and with ETH for gas. The download deposits `ClientConfig.deposit` micro-USDC, 10 USDC by default, and tops that up as it spends. What it does not spend stays in the key's pool for later downloads. The deposit is no limit on the cost: `ClientConfig.max_rate_per_mb` caps what a node may charge for a MiB.
 
 Keep a key for as long as its capability or pool is in use, and keep `data_dir` with it: it records what each key has spent.
 
@@ -78,7 +80,8 @@ class Renew(decdn.FundingListener):
         self.download: decdn.Download | None = None
 
     def running_low(self, event: decdn.RunningLow) -> None:
-        # Ask for a cap that covers more than `event.projected_need`.
+        # The cap counts what the key has spent already. Raise the old cap by
+        # more than `event.projected_need`, and move the expiry on.
         token = ask_backend(decdn.address_of(self.key))
         if self.download is not None:
             self.download.swap(self.key, token)
@@ -93,7 +96,7 @@ def download_and_renew(
     return download
 ```
 
-Without a swap, a spent capability ends the download with `GetError.NewCapability`. Start it again with a new token, and it resumes.
+An exception in `running_low` is ignored, and the listener does not hear of that capability again. Once nothing is left to pay with, the download waits a minute for a swap and then fails with `GetError.NewCapability`. Start it again with a new token, and it resumes.
 
 ## Stream a file
 
@@ -117,7 +120,23 @@ The downloads and readers of one key run one after another, and an open reader h
 
 ## Errors
 
-Every failure is a `decdn.GetError`, and its subclass says what to do:
+A client, download or reader fails with a subclass of `decdn.GetError`:
+
+```python
+async def finish(download: decdn.Download) -> bool:
+    try:
+        await download.wait()
+    except decdn.GetError.Files as error:
+        for file in error.files:
+            print(f"{file.path}: {file.reason}")
+    except decdn.GetError.NewCapability as error:
+        print(f"ask for a new token: {error.reason}")
+    except decdn.GetError as error:
+        print(f"failed: {error}")
+    else:
+        return True
+    return False
+```
 
 | Error | What happened |
 |---|---|
@@ -129,7 +148,11 @@ Every failure is a `decdn.GetError`, and its subclass says what to do:
 | `KeyInUse` | Another download or reader pays with the key of a swap. |
 | `Busy` | Another client uses the data directory. |
 | `Files` | Some files of a bundle failed: `error.files` names them. |
-| `Cancelled`, `InvalidArgument`, `Other` | As they say. |
+| `Cancelled` | The download was cancelled, or its client shut down. |
+| `InvalidArgument` | A setting or an argument is wrong. `error.reason` names it. |
+| `Other` | Anything else, such as an RPC endpoint that does not answer. `error.reason` says what. |
+
+An argument of the wrong type is a Python error, such as `TypeError`, and starts nothing.
 
 ## License
 
