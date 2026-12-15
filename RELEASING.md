@@ -3,8 +3,8 @@
 Releases are cut locally and signed with a maintainer's own GPG key. CI builds
 the artifacts but signs nothing — there is no signing key in Actions secrets.
 Once a maintainer has signed and published the release, CI uploads the crates
-to crates.io through trusted publishing, which needs no stored credential
-either.
+to crates.io and the Python package to PyPI through trusted publishing, which
+needs no stored credential either.
 
 A release is therefore two commands with a CI build between them, and a CI
 publish after:
@@ -14,7 +14,8 @@ cargo release patch --execute              # cut, sign and push the tag
                                            # (the FIRST release is `minor`: 0.0.0 -> 0.1.0)
 # ...wait for the tag-push run to finish...
 scripts/sign-release.sh v0.1.2             # verify, sign, publish, tag images, open the devops bump
-# ...publish-crates.yml then uploads the crates to crates.io
+# ...publish-crates.yml then uploads the crates to crates.io, and
+# publish-pypi.yml the Python package to PyPI
 ```
 
 ## One-time setup
@@ -233,9 +234,10 @@ names that archive; uploads the ten `.asc` files,
 signed digest on GHCR; mirrors those same digests to Docker Hub; for a stable
 release, pushes each Docker Hub overview; checks that every promoted repository
 is pullable without credentials; and flips the release out of draft. It then
-dispatches the crates.io upload on `main`
-([Publishing to crates.io](#publishing-to-cratesio)), prints the command that
-finds the run, and opens the devops bump PR
+dispatches the crates.io and PyPI uploads on `main`
+([Publishing to crates.io](#publishing-to-cratesio),
+[Publishing to PyPI](#publishing-to-pypi)), prints the commands that find the
+runs, and opens the devops bump PR
 ([The devops bump](#the-devops-bump)).
 
 The mirror is a manifest copy, not a rebuild: `docker buildx imagetools create`
@@ -538,6 +540,47 @@ A team owner publishes updates but cannot change the owner list or a crate's
 trusted publishers. Only an individual owner does that, so do not remove
 yourself once the team is added — that would leave nobody able to grant or
 revoke access again. `cargo owner --list <crate>` confirms the result.
+
+## Publishing to PyPI
+
+[`.github/workflows/publish-pypi.yml`](.github/workflows/publish-pypi.yml)
+uploads the `decdn` Python package, which maturin builds from `crates/ffi`.
+`sign-release.sh` dispatches it on `main` beside the crates.io upload, and it
+trusts a release by the same rules: the tag is signed by a key in `KEYS` from
+`main`, and `check-release-signed.sh` passes.
+
+It then builds the wheels from the tag's commit, through
+[`wheels.yml`](.github/workflows/wheels.yml): Linux, macOS and Windows, each on
+x86-64 and ARM64. The Linux ones build in PyPA's `manylinux_2_28` image, so
+they run on glibc 2.28 and later. `check_wheels.py` refuses the upload unless
+there is exactly one wheel for each platform, at the tag's version. There is no
+source distribution, because the crate builds only inside the workspace. The
+wheels are not attached to the GitHub release; PyPI serves each with an
+attestation that names this workflow.
+
+`wheels.yml` also runs on a PR that touches the package, and weekly. Check that
+its last run on `main` is green before you tag: it is the only place that
+builds `decdn-ffi` for macOS, Windows and ARM64. Start one with
+`gh workflow run wheels.yml`.
+
+Pre-releases are uploaded too, spelled as Python does: `v1.2.0-rc.1` becomes
+`1.2.0rc1`, which pip installs only when asked to. A suffix other than `alpha`,
+`beta` or `rc` and a number has no Python spelling, and stops the run.
+
+**Re-running is safe.** The upload skips each file PyPI already has. Start it
+again with:
+
+```bash
+gh workflow run publish-pypi.yml --ref main -f tag=v0.4.0
+```
+
+A file on PyPI can never be replaced, even once deleted. To withdraw a bad
+version, yank it on PyPI and cut the next patch version.
+
+**Once, before the first upload:** on PyPI, under the `decdn` project's
+*Publishing* settings, add GitHub with owner `decdn`, repository `decdn`,
+workflow `publish-pypi.yml` and environment `release`. The environment is the
+one [crates.io uses](#trusted-publishing).
 
 ## Recovery
 

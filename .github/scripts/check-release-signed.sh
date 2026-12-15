@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Refuses to let a release reach crates.io unless a maintainer has signed it.
+# Refuses to let a release reach crates.io or PyPI unless a maintainer has
+# signed it.
 #
 # Usage:  .github/scripts/check-release-signed.sh <tag> <KEYS file> <commit>
 #
-# A crates.io version can never be replaced, so the publish-crates workflow
-# uploads nothing that no maintainer signature vouches for. Leaving draft is
+# A version on either can never be replaced, so the publish-crates and
+# publish-pypi workflows upload nothing that no maintainer signature vouches
+# for. Leaving draft is
 # not proof of a signature: a release can leave draft by hand, or through an
 # aborted sign-release.sh finished manually. This checks the signatures
 # themselves:

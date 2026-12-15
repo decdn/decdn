@@ -40,9 +40,9 @@
 #                         after the release is published
 #
 # Once the release is published, the script dispatches
-# .github/workflows/publish-crates.yml on main, which uploads the crates to
-# crates.io through trusted publishing, and prints the command that finds the
-# run.
+# .github/workflows/publish-crates.yml and publish-pypi.yml on main, which
+# upload the crates to crates.io and the Python package to PyPI through trusted
+# publishing, and prints the commands that find the runs.
 #
 # Re-running is safe at any point before the release is published: signatures
 # are re-uploaded with --clobber and the tag promotion is idempotent. Once the
@@ -801,24 +801,34 @@ gh release edit "$TAG" --repo "$REPO" --draft=false ${PRERELEASE_FLAG[@]+"${PRER
 Re-run this script, or publish manually:
 gh release edit $TAG --repo $REPO --draft=false ${PRERELEASE_FLAG[*]+"${PRERELEASE_FLAG[*]}"}"
 
-# ---- crates.io -------------------------------------------------------------
+# ---- crates.io and PyPI ----------------------------------------------------
 
-# publish-crates.yml checks this release's signatures again and uploads the
-# crates through crates.io trusted publishing, with no crates.io token here. It
-# runs on `main`, never on the tag: the `release` environment hands out the
-# crates.io token only to a run from `main`. Its errors show in the run, not in
-# this terminal. A failed dispatch only warns: the release is already out.
-echo
-echo "==> Starting the crates.io upload"
-CRATES_CMD="gh workflow run publish-crates.yml --repo $REPO --ref main -f tag=$TAG"
-if gh workflow run publish-crates.yml --repo "$REPO" --ref main -f tag="$TAG"; then
-  echo "    publish-crates.yml runs on main against $TAG. Follow it with:"
-  echo "    gh run list --repo $REPO --workflow publish-crates.yml --limit 1"
-else
-  echo "warning: could not start publish-crates.yml; the crates are NOT on crates.io." >&2
-  echo "         Start it with: $CRATES_CMD" >&2
-  CRATES_FAILED=1
-fi
+# publish-crates.yml and publish-pypi.yml check this release's signatures again.
+# They upload the crates and the Python package through trusted publishing, with
+# no registry token here. They run on `main`, never on the tag: the `release`
+# environment hands out a token only to a run from `main`. Their errors show in
+# the runs, not in this terminal. A failed dispatch only warns: the release is
+# already out.
+
+# start_upload <workflow> <registry> <what>: dispatch <workflow>, which uploads
+# <what> to <registry>, or add it to UPLOADS_FAILED.
+UPLOADS_FAILED=()
+start_upload() {
+  local workflow="$1" registry="$2" what="$3"
+  local -a run=(gh workflow run "$workflow" --repo "$REPO" --ref main -f "tag=$TAG")
+  echo
+  echo "==> Starting the $registry upload"
+  if "${run[@]}"; then
+    echo "    $workflow runs on main against $TAG. Follow it with:"
+    echo "    gh run list --repo $REPO --workflow $workflow --limit 1"
+  else
+    echo "warning: could not start $workflow; $what NOT on $registry." >&2
+    echo "         Start it with: ${run[*]}" >&2
+    UPLOADS_FAILED+=("$registry" "${run[*]}")
+  fi
+}
+start_upload publish-crates.yml crates.io "the crates are"
+start_upload publish-pypi.yml PyPI "the Python package is"
 
 # ---- downstream ------------------------------------------------------------
 
@@ -921,7 +931,7 @@ if [[ -n "${OVERVIEW_FAILED:-}" ]]; then
 elif [[ -n "${OVERVIEW_NOTE:-}" ]]; then
   echo "Docker Hub overviews: ${OVERVIEW_NOTE}"
 fi
-if [[ -n "${CRATES_FAILED:-}" ]]; then
-  echo "warning: the crates.io upload did NOT start. Run:" >&2
-  echo "         $CRATES_CMD" >&2
-fi
+for ((i = 0; i < ${#UPLOADS_FAILED[@]}; i += 2)); do
+  echo "warning: the ${UPLOADS_FAILED[i]} upload did NOT start. Run:" >&2
+  echo "         ${UPLOADS_FAILED[i + 1]}" >&2
+done

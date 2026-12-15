@@ -15,7 +15,8 @@ Six rules keep every token narrow and the code fixed:
 1. Every remote `uses:` names a full 40-hex commit SHA. A tag or branch can be
    moved to other code; a SHA cannot. A `docker://` ref names an
    `@sha256:` digest for the same reason. A local `./…` action is checked
-   in, and its own `action.yml` is held to rules 1, 2, 5 and 6.
+   in, and its own `action.yml` is held to rules 1, 2, 5 and 6. A local
+   reusable workflow is held to every rule, as any workflow is.
 2. Every `actions/checkout` step sets `persist-credentials: false` under its
    `with:`, so no later step finds the token in the checkout's git config.
 3. The workflow-level `permissions:` exists and grants no `write`, so a job
@@ -85,6 +86,7 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     },
     ".github/workflows/codeql.yml": {"analyze": {"security-events"}},
     ".github/workflows/publish-crates.yml": {"publish": {"id-token"}},
+    ".github/workflows/publish-pypi.yml": {"publish": {"id-token"}},
     ".github/workflows/release.yml": {
         "draft": {"contents"},
         "upload-assets": {"contents"},
@@ -94,6 +96,7 @@ WRITE_JOBS: dict[str, dict[str, set[str]]] = {
     ".github/workflows/sdk-contract.yml": {},
     ".github/workflows/security.yml": {},
     ".github/workflows/toolchain-bump.yml": {},
+    ".github/workflows/wheels.yml": {},
 }
 INSTALL_ACTION = "taiki-e/install-action"
 PINNED_TOOL = re.compile(r"^[A-Za-z0-9_.-]+@\d+\.\d+\.\d+$")
@@ -492,7 +495,8 @@ def check(repo_root: Path) -> tuple[list[str], int]:
     # to the same pinning rules. One may reference another, or itself.
     while pending:
         rel = pending.pop()
-        if rel in seen_local:
+        # A reusable workflow: its WRITE_JOBS row has it checked above.
+        if rel in seen_local or rel in WRITE_JOBS:
             continue
         seen_local.add(rel)
         candidates = [repo_root / rel / "action.yml", repo_root / rel / "action.yaml"]

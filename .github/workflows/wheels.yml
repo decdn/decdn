@@ -1,0 +1,129 @@
+name: Wheels
+
+# Builds the `decdn` Python package for every platform it ships to, from
+# crates/ffi. It publishes nothing: publish-pypi.yml calls it with the commit of
+# a signed release and uploads the result.
+#
+# It also runs on a PR that touches the package and once a week, because no
+# other job builds `decdn-ffi` for macOS, Windows or ARM64. A dependency that
+# breaks one of them shows here before a release does.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build
+        required: true
+        type: string
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/ffi/**'
+      - '.github/workflows/wheels.yml'
+      - '.github/scripts/build-wheel-linux.sh'
+      - '.github/scripts/check_wheels.py'
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            smoke: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            smoke: true
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            smoke: true
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            smoke: true
+          # Cross-compiled, as the release's CLI for this target is.
+          - target: aarch64-pc-windows-msvc
+            runner: windows-latest
+    # No compiler cache: a release build restores nothing another run could
+    # have written.
+    steps:
+      # The scripts are this workflow's own, and the source is `ref`. For a
+      # release that is main and the tag's commit. Otherwise both are the commit
+      # the run is for.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: src
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: .github/scripts/build-wheel-linux.sh src
+
+      # `shell: bash`: the Windows runners default to pwsh.
+      - name: Build
+        if: runner.os != 'Linux'
+        shell: bash
+        working-directory: src
+        run: uvx maturin@1.16.0 build --release --locked --target "$TARGET" --manifest-path crates/ffi/Cargo.toml
+        env:
+          TARGET: ${{ matrix.target }}
+
+      # The oldest Python the package supports loads the library and calls it.
+      - name: Import it
+        if: matrix.smoke
+        shell: bash
+        working-directory: src/target/wheels
+        run: |
+          wheel=$(ls decdn-*.whl)
+          uv run --no-project --isolated --python 3.11 --with "./$wheel" python -c '
+          import decdn
+          assert decdn.address_of(bytes([7]) * 32) == "0x4a62316623ad457F02cDC5D997deD67a383EC569"
+          '
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.target }}
+          path: src/target/wheels/*.whl
+          if-no-files-found: error
+          # Long enough to re-run publish-pypi.yml's upload alone.
+          retention-days: 7
+
+  check:
+    name: Every platform has its wheel
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - run: python3 .github/scripts/check_wheels.py dist

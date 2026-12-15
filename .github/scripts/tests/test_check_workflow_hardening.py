@@ -218,6 +218,21 @@ def test_missing_local_action_fails(tmp_path: Path) -> None:
     assert errors == [".github/actions/setup: referenced as a local action, but has no action.yml"]
 
 
+def test_reusable_workflow_is_checked_as_a_workflow(tmp_path: Path) -> None:
+    call = "jobs:\n  build:\n    uses: ./.github/workflows/security.yml\n"
+    release = swap(RELEASE, "jobs:\n", call, 1)
+    assert errors_for(tmp_path / "pinned", release=release) == []
+    floating = swap(SECURITY, f"trivy-action@{OTHER_SHA}", "trivy-action@v0")
+    [error] = errors_for(tmp_path / "floating", release=release, security=floating)
+    assert "security.yml" in error and "not pinned" in error
+
+
+def test_reusable_workflow_without_a_row_fails(tmp_path: Path) -> None:
+    call = "jobs:\n  build:\n    uses: ./.github/workflows/other.yml\n"
+    errors = errors_for(tmp_path, release=swap(RELEASE, "jobs:\n", call, 1))
+    assert errors and ".github/workflows/other.yml" in errors[0]
+
+
 def test_file_with_no_uses_fails(tmp_path: Path) -> None:
     security = "permissions:\n  contents: read\njobs:\n  scan:\n    steps:\n      - run: true\n"
     errors = errors_for(tmp_path, security=security)
