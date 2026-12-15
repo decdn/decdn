@@ -40,7 +40,8 @@ import { IPublisherRegistryOwnership } from "../src/interfaces/IPublisherRegistr
 /// @dev    Phases:
 ///           1. `_deployTimelock`        — TimelockController (deployer as admin;
 ///                                         empty proposers; open executor).
-///                                         ADR 016 § Deployment Order step 3
+///                                         ADR 016 § Deployment Order and
+///                                         Initialization Dependencies, step 2
 ///                                         (TOKEN/USDC precede it in the ADR, but
 ///                                         TOKEN is co-deployed in phase 2 and
 ///                                         USDC is an external input — so the
@@ -161,7 +162,7 @@ abstract contract BaseProtocolDeploy is Script {
         // OperatorRegistry params. `launchK` is the burn share per Mbps per
         // epoch, 18 decimals (ADR 042 § k).
         uint256 launchK;
-        // ADR 019 § Terms Acceptance — genesis operator-terms hash
+        // ADR 016 § Operator-terms acceptance: genesis operator-terms hash
         // (keccak256 of the shipped TERMS.md). The foundation swaps it post-deploy
         // via OperatorRegistry.setCurrentTermsHash.
         bytes32 currentTermsHash;
@@ -237,8 +238,8 @@ abstract contract BaseProtocolDeploy is Script {
     ///         `_assertNoBackDoors` would pass, because it asks whether the deployer
     ///         holds GOVERNANCE_ROLE/DEFAULT_ADMIN_ROLE, not whether it can schedule.
     error BootstrapMultisigIsDeployer(address account);
-    /// @notice `DeployConfig.bootstrapMultisig` holds no code. ADR 009 § Composition
-    ///         specifies a 5-of-9 multisig; a typo'd or dead EOA here becomes the only
+    /// @notice `DeployConfig.bootstrapMultisig` holds no code. ADR 009 § Bootstrap-multisig
+    ///         phase specifies a 5-of-9 multisig; a typo'd or dead EOA here becomes the only
     ///         party that can ever schedule, with the Governor unseated and the
     ///         deployer renounced — permanently ungovernable, with no on-chain
     ///         recovery and a green deploy.
@@ -416,8 +417,8 @@ abstract contract BaseProtocolDeploy is Script {
     //   - default (`bootstrapMultisig == 0`) — the Governor, so capacity-weighted
     //     DAO voting is live from block one.
     //   - bootstrap — the bootstrap multisig, and the Governor gets NOTHING. It is
-    //     deployed and its vote-weight sources are wired (ADR 009 § Transition: wired
-    //     at deployment, not at transition), but with no PROPOSER_ROLE no DAO proposal
+    //     deployed and its vote-weight sources are wired (ADR 009 § Bootstrap-multisig
+    //     phase: wired at deployment, not at transition), but with no PROPOSER_ROLE no DAO proposal
     //     can reach execution while the operator set is too thin for capacity-weighted
     //     voting to be safe.
     function _deployGovernor(DeployConfig memory cfg, Deployment memory d) internal {
@@ -516,8 +517,8 @@ abstract contract BaseProtocolDeploy is Script {
         d.originAssignment.grantRole(d.originAssignment.EMERGENCY_ROLE(), cfg.emergencyMultisig);
 
         // PAUSER_ROLE → the emergency multisig on every Pausable target (ADR 016
-        // § Role Inventory: `EMERGENCY_ROLE` holds `pause()` on fund-holding /
-        // Pausable contracts, a 3-of-5 multisig). No constructor grants
+        // § Role Assignments: the emergency multisig, a 3-of-5, holds
+        // `PAUSER_ROLE` on OperatorRegistry and FeeRouter). No constructor grants
         // PAUSER_ROLE, so without this wiring the system comes up with no live
         // pauser. Granted here, before the handoff (the deployer holds
         // FOUNDATION_ROLE, PAUSER_ROLE's admin), so the multisig can pause from

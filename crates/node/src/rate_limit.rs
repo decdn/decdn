@@ -288,8 +288,8 @@ impl LayeredRateLimiter {
         Ok(())
     }
 
-    /// Stage 2 of the two-stage batch admission (ADR 022 §Batch token
-    /// accounting). After [`Self::check`] has charged the stage-1 frame token,
+    /// Stage 2 of the two-stage batch admission (ADR 022 § DHT Rate
+    /// Limiting). After [`Self::check`] has charged the stage-1 frame token,
     /// this consumes up to `extra` (= `n - 1` for a batch of `n` hashes) more
     /// units narrowest-first, each unit identical to what one separate
     /// `StoreRequest` admission would charge — so the per-second work ceiling

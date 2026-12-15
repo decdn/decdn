@@ -6,7 +6,7 @@
 //! as bytes arrive (the signing primitives live in [`crate::voucher`]; the
 //! requester in `decdn-node` drives them), and lets the redeeming provider —
 //! or, if abandoned, its own `closePool` + grace-window `reclaim` — recover
-//! the residual deposit (ADR 003 §node→node).
+//! the residual deposit (ADR 003 § Redemption and Close).
 //!
 //! This is the *buyer's* mirror of [`crate::lane::LaneState`] /
 //! [`crate::store::PoolStateStore`], which track the *seller's* view. The

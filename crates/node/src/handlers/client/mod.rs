@@ -547,7 +547,7 @@ enum ServeRejectReason {
     /// [`StreamError::Declined`] (ADR 005 §Open-time refusal classes).
     RangeNotSatisfiable,
     /// A pull-through request this node cannot land under its `max_blob_size`
-    /// cap on bytes held for one blob (ADR 005 §`max_blob_size` enforcement):
+    /// cap on bytes held for one blob (ADR 005 § Error Handling and Retry Semantics):
     /// the node already holds the cap's worth before it commits, or its fill
     /// ends at the cap mid-stream. The node reads only its own store, never
     /// the upstream's `total_bytes` (#1895), and never the request's offset. Ships the wire [`StreamError::Declined`] (see
@@ -790,8 +790,8 @@ pub struct ClientHandlerDeps {
     /// The served per-MB price, fixed at startup. Reprice by restarting the
     /// daemon (see `runtime::reload::warn_restart_required_sections`).
     pub rate_per_mb: u64,
-    /// Peers this node quotes zero (`payment.free_peers`, ADR 005 § Quote
-    /// rules). A hot reload swaps the set in place, and each request reads
+    /// Peers this node quotes zero (`payment.free_peers`,
+    /// ADR 005 § Quote rules). A hot reload swaps the set in place, and each request reads
     /// it once. Empty quotes `rate_per_mb` to every peer.
     pub free_peers: FreePeers,
     /// Cap on concurrently served streams within one connection — the
@@ -2334,8 +2334,8 @@ enum FirstMessage {
 
 /// Read the first framed [`ClientMessage`] on a stream with a timeout. A
 /// [`ClientMessage::StreamRequest`] yields [`FirstMessage::Delivery`] (with its
-/// [`StreamRequestExt`] parsed from the trailing bytes, ADR 005 § Wire
-/// framing; an absent extension yields `StreamRequestExt::default()`). Any other
+/// [`StreamRequestExt`] parsed from the trailing bytes,
+/// ADR 005 § Wire framing; an absent extension yields `StreamRequestExt::default()`). Any other
 /// variant is a protocol fault.
 ///
 /// The read is capped at [`decdn_protocol::MAX_CLIENT_CONTROL_FRAME`]. A request

@@ -18,9 +18,10 @@
 //!     `decdn_incentive`.
 //!     The outcome (the size proof or the refusal class) is unsigned.
 //!   - `Voucher.signature` — an EIP-712 secp256k1 voucher signature; the wire
-//!     carries `{signature, amount}` and the receiver reconstructs the full typed
-//!     data `{poolId, signer, provider, amount, bytesDelivered}` from stream
-//!     context (ADR 005 §Voucher wire format, `decdn_incentive::Voucher`).
+//!     carries `{signature, amount, bytes_delivered, chain_root, chunk_price}`
+//!     and the receiver reconstructs the full typed data `{poolId, signer,
+//!     provider, amount, bytesDelivered, chainRoot, chunkPrice}` from stream
+//!     context (ADR 005 § Client identity binding, `decdn_incentive::Voucher`).
 //!
 //! # Signed and unsigned fields (ADR 005 § Signed and unsigned fields)
 //!
@@ -920,8 +921,8 @@ pub const CHUNK_FRAME_HEADERS_MAX: usize = 11;
 /// ([`encode_chunk_frame_headers`]) and send the payload uncopied beside them.
 ///
 /// The non-empty floor is checked here rather than inherited from [`ChunkData::new`],
-/// since no [`ChunkData`] is built. That keeps the ADR 005 §Non-empty chunk invariant
-/// true of every frame this crate can emit, by either door.
+/// since no [`ChunkData`] is built. That keeps the non-empty chunk rule of ADR 005
+/// § Per-stream states true of every frame this crate can emit, by either door.
 ///
 /// # Errors
 ///
@@ -1091,7 +1092,7 @@ pub(crate) const fn chunk_frame_postcard_len(payload_len: usize) -> usize {
     1usize.saturating_add(varint).saturating_add(payload_len)
 }
 
-/// Payer → node cumulative payment voucher (ADR 005 §Voucher wire format).
+/// Payer → node cumulative payment voucher (ADR 005 § Client identity binding).
 ///
 /// The wire carries `{signature, amount, bytes_delivered, chain_root,
 /// chunk_price}`; the receiver reconstructs the full EIP-712 typed data
@@ -1238,7 +1239,7 @@ pub struct WatermarkBundle {
     /// The preimage bytes at `verified_index`; all-zero when the node has
     /// verified none. Echoed so a re-seeding signer folds
     /// `verified_index × chunk_price` back into the amount it re-signs rather
-    /// than dropping the frontier (ADR 005 §Watermark bundle).
+    /// than dropping the frontier (ADR 005 § `VoucherRejected` semantics).
     pub tip: [u8; 32],
     /// The `chunk_price` the node's last-accepted voucher was signed at.
     pub chunk_price: u64,
@@ -1351,7 +1352,7 @@ impl StreamError {
 /// mirror `decdn_incentive::PoolError` ∪ `VoucherError` one-to-one; the
 /// handler-side conversion `voucher_reject_reason` matches those exhaustively
 /// so a new `PoolError` variant fails to compile until this enum is extended
-/// (ADR 005 §Mirror obligation). The other variants are emitted directly by the
+/// (ADR 005 § `VoucherRejected` semantics). The other variants are emitted directly by the
 /// `cdn/client/v1` handler: [`Self::CapabilityExpired`] fires when the signer's
 /// capability has passed its expiry; [`Self::PoolExhausted`] fires when the
 /// pool's remaining deposit can no longer fund further credit;

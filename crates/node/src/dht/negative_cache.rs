@@ -12,8 +12,9 @@
 //!   suppression structure, not a record of signed statements.
 //!
 //! The DHT iterative lookup ([`super::lookup`]) consumes
-//! [`NegativeCandidateCache::contains_active`] as the third ADR 022
-//! §Lookup-integrity filter on `FindValueResponse.providers`.
+//! [`NegativeCandidateCache::contains_active`] as the third lookup-integrity
+//! filter on `FindValueResponse.providers` (ADR 022 § `FIND_VALUE` Flow (Cache
+//! Miss → DHT Lookup)).
 //! [`NegativeCandidateCache::record_failure`] is the producer-side hook
 //! for the node's outbound discovery opens.
 
@@ -122,7 +123,7 @@ impl NegativeCandidateCache {
         }
     }
 
-    /// Filter 3 (ADR 022 § Lookup integrity): returns `true` iff
+    /// Filter 3 (ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup)): returns `true` iff
     /// `(node_id, hash)` is in the cache and its TTL hasn't elapsed.
     /// A live hit bumps the entry to the front of the LRU ordering
     /// (index 0) **without refreshing the entry's expiry** — TTL is

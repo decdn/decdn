@@ -1,10 +1,11 @@
 //! Participating-set abstraction (ADR 022 §STORE Flow, §FIND\_VALUE Flow).
 //!
 //! The DHT handler consults the participating set on every `Store` admission
-//! (reject records from publishers outside the set per ADR 022 §STORE Flow
-//! line 140) and the requester-side iterative lookup consults it on
-//! every response (ADR 022 §Lookup integrity step 2 — drop non-participating
-//! `NodeId`s from `providers` and `closer_nodes`). This module owns the
+//! (reject records from publishers outside the set per ADR 022 §STORE Flow)
+//! and the requester-side iterative lookup consults it on every response
+//! (lookup-integrity invariant 2 in ADR 022 § `FIND_VALUE` Flow (Cache Miss →
+//! DHT Lookup): drop non-participating `NodeId`s from `providers` and
+//! `closer_nodes`). This module owns the
 //! trait + an in-memory implementation suitable for tests / the no-op
 //! runtime default; the chain-backed `ChainParticipatingSet` lives next to it
 //! in [`super::chain_participating_set`] and is wired by the runtime once the

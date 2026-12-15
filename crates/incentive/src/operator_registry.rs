@@ -158,8 +158,8 @@ mod sol_types {
             /// Fixed ceiling (bytes) on the packed `multiaddrs` field.
             function maxMultiaddrSize() external pure returns (uint256);
 
-            /// Governance-canonical operator-terms hash new registrants must
-            /// accept (ADR 019 § Terms Acceptance).
+            /// Foundation-canonical operator-terms hash new registrants must
+            /// accept (ADR 016 § Operator-terms acceptance).
             function currentTermsHash() external view returns (bytes32);
 
             // -----------------------------------------------------------------

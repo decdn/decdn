@@ -25,8 +25,8 @@ pub const MAX_PROVIDER_ATTEMPTS: usize = 3;
 /// 250-300 ms inter-continental RTTs this budget is sized against, the dial and
 /// the exchange each fit well inside it, so a node whose only candidate is an
 /// inter-continental origin keeps it instead of dropping it as unreachable and
-/// signing a `NotFound` for content that origin serves (#2366). ADR 001 § Open
-/// response collection.
+/// signing a `NotFound` for content that origin serves (#2366).
+/// ADR 001 § Open response collection.
 ///
 /// Lives here, beside the deadline arithmetic that has to budget for it, rather than in
 /// `node_origin` where it is used (#1145 review). Every term of [`outer_pull_deadline`] is

@@ -1633,7 +1633,8 @@ fn resolve_blockchain_into(
     // pools without a manual approve step (ADR 003 § Deposit Economics).
     let buyer_max_approve = file.and_then(|b| b.buyer_max_approve).unwrap_or(true);
 
-    // The node's refundable floor `M` (ADR 003 § Sizing). No `> 0` check — `0`
+    // The node's refundable floor `M` (ADR 003 § Pool solvency and the
+    // refundable floor `M`). No `> 0` check — `0`
     // is a legal (if aggressive) operator choice that keeps no reserve at all.
     let pool_min_remaining_deposit_micro_usdc = file
         .and_then(|b| b.pool_min_remaining_deposit_micro_usdc)

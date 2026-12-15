@@ -44,8 +44,8 @@ interface IGovernorTimelock {
 ///         multisig's `PROPOSER_ROLE`, so it can never schedule anything again —
 ///         including a proposal to reinstate itself. That is the precise claim; the
 ///         DAO that inherits the role could in principle vote to re-grant it, which
-///         is what ADR 009 § Transition means by "the bootstrap-multisig cannot be
-///         reinstated" — no *standing* party can undo it.
+///         is why ADR 009 § Bootstrap-multisig phase says no *standing* party can
+///         reverse the transition.
 ///
 ///         **Check pending operations first.** An operation the multisig
 ///         scheduled before the transition stays executable after it, and the

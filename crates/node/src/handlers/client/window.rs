@@ -139,7 +139,7 @@ impl ClientHandler {
         // 011 §On Blacklist Event, in-flight termination), which matters most here
         // because this path is simultaneously *acquiring* the blob upstream.
 
-        // Held-bytes gate (ADR 005 §`max_blob_size` enforcement). The cap bounds
+        // Held-bytes gate (ADR 005 § Error Handling and Retry Semantics). The cap bounds
         // the bytes this node holds for one blob, not the offsets it serves. This
         // path runs only for a range with a byte the node lacks, so a node that
         // already holds the cap's worth of the blob cannot land it: it refuses
@@ -704,7 +704,7 @@ impl ClientHandler {
         // A blob larger than the node's cap on bytes held gets an exclusive fill: it
         // stores the blob up to the cap and hands every later verified leaf to this
         // serve leg alone, so own origin serves a blob of any size (ADR 005
-        // §`max_blob_size` enforcement). It attaches to no live fill, and no other
+        // § Error Handling and Retry Semantics). It attaches to no live fill, and no other
         // serve attaches to it.
         let claim = if self.cache.exceeds_held_cap(total_bytes) {
             self.cache.claim_exclusive_fill(
@@ -979,8 +979,8 @@ impl ClientHandler {
 
     /// Seed the shared fill session's outboard with proof nodes for ranges this
     /// node ALREADY holds. The pull leg captures only ranges it ADMITS, but a
-    /// range-minimized serve-miss can start with held ranges (ADR 037 §held ranges
-    /// read locally); their proof nodes are never admitted, so a coherent encoder
+    /// range-minimized serve-miss can start with held ranges, which it reads
+    /// locally (ADR 037 § Node serving: window-paced pull-through); their proof nodes are never admitted, so a coherent encoder
     /// that `load`s a held span's node would otherwise park until the pull ends and
     /// then fail "outboard node never captured". `outboard_pairs` over the held
     /// part of this serve's range ([`held_seed_ranges`]) emits exactly the proof

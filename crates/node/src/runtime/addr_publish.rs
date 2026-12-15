@@ -1,5 +1,5 @@
-//! Which of the node's own addresses its pkarr record carries (ADR 001 § Node
-//! Discovery).
+//! Which of the node's own addresses its pkarr record carries
+//! (ADR 001 § Node Discovery (Registry)).
 //!
 //! iroh's `PkarrPublisher` publishes only the relay URL by default. A node's
 //! publisher uses [`node_publish_filter`] instead: the relay URL plus every

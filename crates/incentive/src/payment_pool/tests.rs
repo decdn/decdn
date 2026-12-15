@@ -417,8 +417,8 @@ fn get_pools_by_ids_signature_matches_contract() {
     );
 }
 
-/// Batch companion selector for `getAuthorization` (ADR 003 § redeemer
-/// batching).
+/// Batch companion selector for `getAuthorization` (ADR 003
+/// § `PaymentPool`).
 #[test]
 fn get_authorizations_signature_matches_contract() {
     use alloy::sol_types::SolCall;

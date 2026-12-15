@@ -157,8 +157,8 @@ pub enum NodeCommand {
     /// signer pays the gas. Pass `--dry-run` to print the plan without
     /// submitting.
     Poke(PokeArgs),
-    /// Leave the registry on-chain via `deregisterNode` (ADR 003 § Node
-    /// Registry), the reverse of `decdn node register`. The node stops
+    /// Leave the registry on-chain via `deregisterNode` (ADR 016 § Node
+    /// registry), the reverse of `decdn node register`. The node stops
     /// participating, and its deposit stays in the registry, withdrawable
     /// with `decdn node deposit withdraw`. Pass `--dry-run` to print the
     /// plan without submitting.
@@ -680,8 +680,8 @@ pub struct RegisterArgs {
     #[arg(long = "multiaddr", value_name = "MA")]
     pub multiaddrs: Vec<String>,
 
-    /// Accept the network's current operator terms non-interactively (ADR 019
-    /// § Terms Acceptance). On a terminal the terms are shown and confirmed
+    /// Accept the network's current operator terms non-interactively (ADR 016
+    /// § Operator-terms acceptance). On a terminal the terms are shown and confirmed
     /// interactively; in automation/headless contexts this flag records the
     /// operator's acceptance (registration will not proceed without it).
     #[arg(long = "accept-terms")]
@@ -763,7 +763,7 @@ pub struct RotateKeyArgs {
 
     /// (`--key eth`) Accept the network's current operator terms
     /// non-interactively. The new address's acceptance signature commits to
-    /// the current terms hash (ADR 019 § Terms Acceptance); `--key iroh`
+    /// the current terms hash (ADR 016 § Operator-terms acceptance); `--key iroh`
     /// never does, because rebinding names no terms.
     #[arg(long = "accept-terms")]
     pub accept_terms: bool,

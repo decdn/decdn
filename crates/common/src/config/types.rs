@@ -300,9 +300,10 @@ pub struct BlockchainConfig {
     pub buyer_max_approve: Option<bool>,
     /// The node's refundable floor `M` (base units, `µUSDC`): the minimum
     /// remaining on-chain pool balance the node insists on keeping in reserve
-    /// (ADR 003 § Sizing, `M = k·ρ·B·Δ` — a function of the redeem cadence `k`,
-    /// the node's advertised rate `ρ`, the credit window `B`, and the round-trip
-    /// slack `Δ`). The node stops serving a pool once its remaining on-chain
+    /// (ADR 003 § Pool solvency and the refundable floor `M`: `M = k·ρ·B·Δ`, a
+    /// function of the safety factor `k`, the price per bandwidth-time `ρ`, the
+    /// aggregate bandwidth `B` the pool is defended against, and the detection
+    /// delay `Δ`). The node stops serving a pool once its remaining on-chain
     /// balance minus `M` can no longer cover the next credit window, so a buyer
     /// that drains its pool balance cannot leave the node's already-delivered,
     /// not-yet-redeemed bytes stranded. Absent => default (1 USDC =

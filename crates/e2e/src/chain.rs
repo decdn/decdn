@@ -148,7 +148,8 @@ pub struct ContractAddrs {
     pub operator_registry: Address,
     /// `PaymentPool` — the shared USDC pools clients fund and sellers redeem.
     pub payment_pool: Address,
-    /// `FeeRouter` — splits redeemed revenue per ADR 026 § FeeRouter split.
+    /// `FeeRouter`: pays the swept service fee to the fee recipient (ADR 026
+    /// § Fee split).
     pub fee_router: Address,
     /// `Token` — the TOKEN ERC-20 used for participation.
     pub token: Address,
@@ -717,7 +718,7 @@ impl ChainFixture {
         let op_provider = self.provider_for(operator);
         let registry = OperatorRegistry::new(self.addrs.operator_registry, &op_provider);
 
-        // ADR 019 § Terms Acceptance — registration names the on-chain
+        // ADR 016 § Operator-terms acceptance: registration names the on-chain
         // `currentTermsHash`; read it back so this matches whatever genesis
         // terms the deploy committed.
         let terms_hash = registry
@@ -1826,7 +1827,7 @@ async fn run_deploy_script(
             // The burn share.
             .env("LAUNCH_K", LAUNCH_K)
             .env("FEE_RECIPIENT", FEE_RECIPIENT.to_string())
-            // ADR 019 § Terms Acceptance — DeployProtocol.s.sol requires a
+            // ADR 016 § Operator-terms acceptance: DeployProtocol.s.sol requires a
             // non-zero genesis terms hash (OperatorRegistry rejects the zero
             // sentinel); registration reads it back from the contract.
             //

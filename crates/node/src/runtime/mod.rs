@@ -1045,8 +1045,8 @@ async fn build_chain_and_handlers(
     let registered_operators =
         crate::dht::attestation::RegisteredOperators::new(Arc::clone(&operator_to_node))
             .with_refresh(registry.unknown_operator.clone());
-    // Registry multiaddrs as an endpoint address lookup (ADR 001 § Node
-    // Discovery): every bare-`NodeId` dial resolves the node's registry
+    // Registry multiaddrs as an endpoint address lookup
+    // (ADR 001 § Node Discovery (Registry)): every bare-`NodeId` dial resolves the node's registry
     // addresses alongside its pkarr record, so a peer stays directly dialable
     // when the pkarr server is unreachable or its record is not yet published.
     // The same registry snapshot keeps the lookup current.

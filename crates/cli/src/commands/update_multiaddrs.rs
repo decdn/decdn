@@ -1,5 +1,5 @@
 //! `decdn node update-multiaddrs` — (re)publish the operator's dialable QUIC
-//! addresses on-chain (ADR 019 § Multiaddr encoding, #1908).
+//! addresses on-chain (ADR 019 § NAT and Multiaddr Handling, #1908).
 //!
 //! An operator who ran `decdn node register` with no `--multiaddr` published an
 //! empty set and is stranded on the iroh relay path: client→node transfers pin

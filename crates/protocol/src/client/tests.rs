@@ -721,8 +721,9 @@ fn encode_chunk_frame_golden_bytes() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn encode_chunk_frame_rejects_an_empty_payload() {
-    // The floor moved off `ChunkData::new` for this path, so it needs its own pin:
-    // ADR 005 §Non-empty chunk must hold for every frame the crate can emit.
+    // This path builds no `ChunkData`, so the floor needs its own pin: the
+    // non-empty chunk rule of ADR 005 § Per-stream states must hold for every
+    // frame the crate can emit.
     assert_eq!(
         crate::client::encode_chunk_frame(&[]),
         Err(MessageValidationError::EmptyChunk)
@@ -811,8 +812,9 @@ async fn encode_chunk_frame_headers_matches_framed_encode_chunk_frame()
 /// The floor and the ceiling of the hot-path encoders, which inherit neither
 /// from `encode_chunk_frame`.
 ///
-/// The floor is ADR 005 §Non-empty chunk (#1088): `encode_chunk_frame_headers` is
-/// the door the serve paths use and it is built on `encode_chunk_data_header`, so
+/// The floor is the non-empty chunk rule of ADR 005 § Per-stream states (#1088):
+/// `encode_chunk_frame_headers` is the door the serve paths use and it is built
+/// on `encode_chunk_data_header`, so
 /// the invariant the pull-side inactivity deadline rests on is only as good as
 /// their own rejection.
 ///

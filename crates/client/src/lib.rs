@@ -3523,7 +3523,7 @@ impl UpstreamPull {
             return Ok(());
         }
         // Gate the floor across our own payment: while we owe the covering proof
-        // the upstream legitimately pauses (ADR 005 §Payment pacing), so that
+        // the upstream legitimately pauses (ADR 005 § Per-stream states), so that
         // pause is self-inflicted, not a sender stall (#1797).
         let pay_started = tokio::time::Instant::now();
         self.floor.pause(pay_started);
@@ -4381,7 +4381,8 @@ impl StreamMeter {
                     // Roll. The new voucher's `amount` already folds this
                     // chain's frontier — every reveal advanced the committed
                     // cumulative as it went — so the fold is the frontier
-                    // actually reached, never a flat 255 (ADR 003 §Rollover).
+                    // actually reached, never a flat 255 (ADR 003 § Chain
+                    // length and rollover).
                     let (proof, root) =
                         send_voucher(&mut *send, ctx, ledger, rate_per_mb, 0, EpochAction::Roll)
                             .await?;

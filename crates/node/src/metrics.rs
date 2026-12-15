@@ -574,8 +574,8 @@ pub struct DecdnMetrics {
     /// `decdn_inbound_connections_relayed_total`.
     pub inbound_connections_relayed: Counter,
     /// `1` when `network.external_addrs` configures an address, or else when
-    /// the host's default route has a public source address (ADR 001 § Node
-    /// Discovery); `0` when the node is behind NAT. Sampled at bring-up.
+    /// the host's default route has a public source address
+    /// (ADR 001 § Node Discovery (Registry)); `0` when the node is behind NAT. Sampled at bring-up.
     /// Operator-visible name: `decdn_node_public_address`.
     pub node_public_address: Gauge,
     /// `cdn/dht/v1` requests rejected by the per-peer (`NodeId`) token
@@ -655,7 +655,8 @@ pub struct DecdnMetrics {
     /// `decdn_dht_store_rejected_unattested_total`.
     pub dht_store_rejected_unattested: Counter,
     /// DHT providers a lookup dropped because their origin attestation was
-    /// not valid (ADR 022 § Lookup integrity, invariant 4). A rate that rises
+    /// not valid (lookup-integrity invariant 4, ADR 022 § `FIND_VALUE` Flow
+    /// (Cache Miss → DHT Lookup)). A rate that rises
     /// with every lookup says the receivers this node asks store records they
     /// should have rejected. Operator-visible
     /// name: `decdn_dht_lookup_provider_unattested_total`.
@@ -697,7 +698,7 @@ pub struct DecdnMetrics {
     pub dht_batch_store_received: Counter,
     /// Hashes in a `BatchStore` acked `false` purely because the
     /// two-stage rate-limit budget was exhausted before reaching them
-    /// (the `n - k` tail, ADR 022 §Batch token accounting / AC 18) — NOT
+    /// (the `n - k` tail, ADR 022 § DHT Rate Limiting) — NOT
     /// counted as a per-hash `Store` rejection because they were never
     /// processed. Sustained growth means publishers are sending batches
     /// larger than the per-peer burst allows in one window; the publisher
@@ -1664,7 +1665,7 @@ pub struct DecdnMetrics {
     /// not run, and a pull-through fill that finds no upstream or cannot run.
     /// Wire class `NotFound` (ADR 005 § Open-time refusal classes). Visible name:
     /// `decdn_serve_stream_rejected_cache_miss_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_cache_miss: Counter,
     /// `serve_stream` requests refused because their `payment_pool` names a
@@ -1680,7 +1681,7 @@ pub struct DecdnMetrics {
     /// node's own side. Wire class `Declined`, never an absence. A sustained
     /// rate points to a local store or backend problem. Visible name:
     /// `decdn_serve_stream_rejected_internal_error_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_internal_error: Counter,
     /// `serve_stream` requests refused on an unknown / never-opened lane, for a
@@ -1690,7 +1691,7 @@ pub struct DecdnMetrics {
     /// lane existence), so this server-side counter is the only place the
     /// distinction lives. Visible name:
     /// `decdn_serve_stream_rejected_unknown_lane_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_unknown_lane: Counter,
     /// `serve_stream` requests refused because they carry no verified client
@@ -1699,7 +1700,7 @@ pub struct DecdnMetrics {
     /// `cache_miss` when it does not. Wire class `NotFound`, so a client cannot
     /// learn which lanes exist. Visible name:
     /// `decdn_serve_stream_rejected_owner_mismatch_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_owner_mismatch: Counter,
     /// `serve_stream` requests reset because the client binding failed to
@@ -1731,7 +1732,7 @@ pub struct DecdnMetrics {
     /// Wire class `Unfunded`: every guard runs past the lane-ownership proof, so
     /// its audience is the proven requester (ADR 005 §Open-time refusal classes).
     /// Visible name: `decdn_serve_stream_rejected_insufficient_deposit_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_insufficient_deposit: Counter,
     /// Delivery refused at admission because a wired `PoolView` could not confirm
@@ -1745,16 +1746,16 @@ pub struct DecdnMetrics {
     /// kept distinct from `insufficient_deposit` so a real drained-pool refusal is
     /// not conflated with an unconfirmed or unreachable pool. Visible name:
     /// `decdn_serve_stream_rejected_pool_unconfirmed_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_pool_unconfirmed: Counter,
     /// Delivery refused at admission because the request's pool is `Closing`
-    /// on-chain: it takes no top-up, and its redemption ends at the dispute
-    /// deadline (ADR 003 §Pool solvency). Wire class `Unfunded` for a requester
+    /// on-chain: it takes no top-up, and its redemption ends when the grace
+    /// window closes (ADR 003 § Redemption and Close). Wire class `Unfunded` for a requester
     /// that holds a lane on the pool, so its owner opens a new pool, and as
     /// `NotFound` for anyone else. Visible name:
     /// `decdn_serve_stream_rejected_pool_closing_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_pool_closing: Counter,
     /// Delivery refused at admission because the request's voucher signer
@@ -1769,7 +1770,7 @@ pub struct DecdnMetrics {
     /// `cap` at other nodes; the owner raises the signer's cap or delegates a
     /// fresh capability. Visible name:
     /// `decdn_serve_stream_rejected_signer_cap_exhausted_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_signer_cap_exhausted: Counter,
     /// Delivery refused at admission because the request's voucher signer holds
@@ -1780,7 +1781,7 @@ pub struct DecdnMetrics {
     /// differs: a larger cap does not help, and the owner delegates a fresh
     /// capability with a later expiry. Visible name:
     /// `decdn_serve_stream_rejected_capability_expired_total`.
-    /// A deferred admission (ADR 005 §Deferred admission) sends the refusal as a
+    /// A deferred admission (ADR 005 § Admission) sends the refusal as a
     /// `StreamError` after the signed answer, not as a signed `ok: false`.
     pub serve_stream_rejected_capability_expired: Counter,
     /// `decdn_capability_intake_dropped_total{reason}`: owner-signed
@@ -1800,8 +1801,8 @@ pub struct DecdnMetrics {
     /// A live serve was stopped MID-STREAM because the request's voucher signer
     /// drained its shared on-chain `cap` at other nodes AFTER admission — the
     /// event-fed projection's `signer_spent` rose until the `cap − spent` headroom
-    /// the node holds on the lane no longer covers a serve floor (ADR 003 §Pool
-    /// solvency). The mid-stream twin of `serve_stream_rejected_signer_cap_exhausted`
+    /// the node holds on the lane no longer covers a serve floor
+    /// (ADR 003 § Pool solvency and the refundable floor `M`). The mid-stream twin of `serve_stream_rejected_signer_cap_exhausted`
     /// (which is the admit-time refusal), kept distinct so a running value flags
     /// cross-node cap drain on long streams — the large-blob over-delivery this
     /// re-check bounds — rather than an open-time refusal. The stream stops in-band
@@ -1816,7 +1817,7 @@ pub struct DecdnMetrics {
     pub serve_stream_midstream_signer_cap_exhausted: Counter,
     /// A pull-through serve stopped MID-STREAM because its fill ended at this
     /// node's cap on bytes held for one blob (`max_blob_size`, ADR 005
-    /// §`max_blob_size` enforcement): the node served the bytes that landed and
+    /// § Error Handling and Retry Semantics): the node served the bytes that landed and
     /// refuses the rest with a mid-stream `Declined`, so the requester asks
     /// another node. The mid-stream twin of `serve_stream_rejected_blob_too_large`
     /// (the open-time refusal of a node that already holds the cap's worth). A
@@ -1826,7 +1827,7 @@ pub struct DecdnMetrics {
     /// `decdn_serve_origin_passthrough_streams_total`: own-origin serves that
     /// passed at least one leaf through from the origin without storing it,
     /// because this node holds its cap on bytes of the blob (`max_blob_size`,
-    /// ADR 005 §`max_blob_size` enforcement). Pass-through bytes are verified
+    /// ADR 005 § Error Handling and Retry Semantics). Pass-through bytes are verified
     /// against `H` like stored ones. A rising value means clients fetch more of
     /// this node's own-origin blobs than its cap lets it keep, and each such
     /// stream costs origin egress. Not a refusal and not a fault; an `info!`
@@ -1844,7 +1845,7 @@ pub struct DecdnMetrics {
     pub serve_stream_rejected_range_not_satisfiable: Counter,
     /// Delivery refused because a pull-through request needs a byte this node
     /// lacks while it already holds its `max_blob_size` cap's worth of the blob
-    /// (ADR 005 §`max_blob_size` enforcement). The node refuses before it
+    /// (ADR 005 § Error Handling and Retry Semantics). The node refuses before it
     /// commits to the stream, so no byte is bought upstream. Signed as
     /// `Declined`. A rising value means clients ask this node for more of a
     /// blob than its cap lets it hold. An own-origin stream is never refused
@@ -3125,7 +3126,7 @@ recorders! {
 
     /// Record a `serve_stream` pull-through refused because the node already
     /// holds its `max_blob_size` cap's worth of the blob (ADR 005
-    /// §`max_blob_size` enforcement).
+    /// § Error Handling and Retry Semantics).
     serve_stream_rejected_blob_too_large => serve_stream_rejected_blob_too_large.inc();
 
     /// Record a `serve_stream` delivery refused because the blob is on the
@@ -3136,8 +3137,8 @@ recorders! {
     /// on the operator's `security.deny_regions` list.
     serve_stream_rejected_region_denied => serve_stream_rejected_region_denied.inc();
 
-    /// Record a `serve_stream` delivery refused because the blob is on the
-    /// governance blacklist (ADR 011 §On Blacklist Event).
+    /// Record a `serve_stream` delivery refused because the blob is on a
+    /// regional notice list this node follows (ADR 011 § Enforcement).
     serve_stream_rejected_chain_hash_denied => serve_stream_rejected_chain_hash_denied.inc();
 
     /// Record a `serve_stream` delivery declined by the origin-only policy
@@ -3169,8 +3170,8 @@ recorders! {
     /// while chain-stale).
     serve_stream_rejected_chain_stale => serve_stream_rejected_chain_stale.inc();
 
-    /// Record an in-flight delivery cut off at an MB boundary because a takedown
-    /// landed after the stream opened (ADR 011 §On Blacklist Event).
+    /// Record an in-flight delivery cut off at a chunk boundary because a
+    /// takedown landed after the stream opened (ADR 011 § Enforcement).
     serve_stream_terminated_takedown => serve_stream_terminated_takedown.inc();
 
     /// Record an in-flight delivery cut off at a frame boundary because the
@@ -3476,7 +3477,7 @@ recorders! {
 
     /// Record `count` `BatchStore` hashes deferred (acked `false`)
     /// because the two-stage rate-limit budget ran out before reaching
-    /// them (ADR 022 §Batch token accounting, #648).
+    /// them (ADR 022 § DHT Rate Limiting, #648).
     dht_batch_store_hashes_deferred_rate_limit(count: u64)
         => dht_batch_store_hashes_deferred_rate_limit.inc_by(count);
 

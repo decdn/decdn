@@ -1,7 +1,7 @@
 //! On-chain `PaymentPool` buyer-side service (#744).
 //!
 //! The node is the *buyer* when it pulls content from an upstream provider on a
-//! cache miss (ADR 003 §node→node). It owns one `PaymentPool` and signs vouchers
+//! cache miss (ADR 003 § Node-to-node redemptions). It owns one `PaymentPool` and signs vouchers
 //! against per-`(signer, provider)` lanes of that single pool: the deposit fans
 //! out across every upstream it pays. This service owns the on-chain half of that
 //! path that the off-chain voucher signer in [`decdn_client`] leaves
@@ -2711,11 +2711,11 @@ enum Reconciled {
 /// tracks no open pool on this deployment, after dropping a tracked row that
 /// belongs to another deployment or reads as no longer open.
 ///
-/// The buyer store is the node's only record that it owns a pool, and ADR 003
-/// §`node→node` is unambiguous about what that record is for: "A pool is opened
-/// once and reused. There is no per-node, per-fetch, or per-client open", and
-/// "Owner funds are therefore never stranded". A store that is reset — a moved
-/// data dir, a redeployed host — breaks both. The node forgets a funded pool,
+/// The buyer store is the node's only record that it owns a pool, and
+/// ADR 003 § Deposit Economics is unambiguous about what that record is for:
+/// "A pool is opened once and reused. There is no per-node, per-fetch, or
+/// per-client open". A store that is reset (a moved data dir, a redeployed
+/// host) breaks that, and strands owner funds. The node forgets a funded pool,
 /// `openPool`s a second deposit beside it, forgets that one too, and once the
 /// wallet is drained every pull fails `ERC20: transfer amount exceeds balance`
 /// with its own escrow sitting idle on-chain (#2072).
@@ -3831,11 +3831,11 @@ async fn first_receipt<P: Provider>(
 }
 
 /// Background reclaim sweep: complete the grace-window `reclaim` of the node's
-/// pool once it has been closed and its dispute window has elapsed, refunding the
+/// pool once it has been closed and its grace window has elapsed, refunding the
 /// residual and dropping the local row. Best-effort — errors are logged, never
 /// fatal. The node does not auto-close its pool (it is long-lived and reused); a
 /// close is initiated on shutdown/operator action, and this sweep finishes the
-/// refund permissionlessly (ADR 003 § grace-window close).
+/// refund permissionlessly (ADR 003 § Redemption and Close).
 async fn reclaim_loop<P: Provider + Clone>(
     contract: PaymentPool::PaymentPoolInstance<P>,
     store: Arc<dyn BuyerPoolStore>,

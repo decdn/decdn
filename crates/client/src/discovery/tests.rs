@@ -947,7 +947,7 @@ fn registry_failure_without_a_store_reports_the_adr_error() {
         format!("{err}"),
         "Cannot reach bootstrap sources. Check network connectivity and RPC endpoint \
          configuration.",
-        "the ADR 012 § Bootstrap step 4 wording, verbatim"
+        "the bootstrap-failure wording (ADR 012 § Bootstrap Procedure, step 4), verbatim"
     );
     assert_eq!(format!("{err}"), BOOTSTRAP_UNREACHABLE);
     // The registry failure stays in the chain as the cause, and `main()`
@@ -1047,8 +1047,9 @@ fn proxy_warming_picks_qualifying_candidates_nearest_first() {
 /// A NaN best-holder RTT must fail closed (route direct) rather than sneak
 /// past the trigger comparison, and must never panic the sort.
 ///
-/// The companion region guarantee (ADR 037 §"Ranking key is measured RTT
-/// only") is enforced structurally, not by this test: `WarmingCandidate`
+/// The companion region guarantee (ADR 037 § Client selection policy:
+/// latency-driven proxy preference, "Ranking key is measured RTT only") is
+/// enforced structurally, not by this test: `WarmingCandidate`
 /// has no region field, so `proxy_warming_order` cannot consult one. Adding
 /// such a field would require editing the struct — a visible, reviewable
 /// change — which is the point.

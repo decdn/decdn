@@ -17,8 +17,8 @@ import { IOperatorRegistry } from "./interfaces/IOperatorRegistry.sol";
 import { DeclaredMbpsHistoryLib } from "./DeclaredMbpsHistoryLib.sol";
 
 /// @title OperatorRegistry
-/// @notice Records the NodeId each operator address claims (ADR 003 § Node
-///         Registry) and holds each operator's TOKEN deposit. A NodeId claim
+/// @notice Records the NodeId each operator address claims (ADR 016 § Node
+///         registry) and holds each operator's TOKEN deposit. A NodeId claim
 ///         is the address's own statement: the registry checks no key
 ///         ownership, and several addresses may claim one NodeId. Every 7-day
 ///         epoch the registry burns `d × k × totalSupply / 1e18` from the
@@ -180,8 +180,8 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     address[] internal _registeredAddrs;
     mapping(address operator => uint256 onePlusIndex) internal _registeredIndex;
 
-    /// @notice The operator-terms hash new registrants accept (ADR 019 §
-    ///         Terms Acceptance). The `FOUNDATION_ROLE` holder sets it.
+    /// @notice The operator-terms hash new registrants accept (ADR 016 §
+    ///         Operator-terms acceptance). The `FOUNDATION_ROLE` holder sets it.
     bytes32 public currentTermsHash;
 
     // -----------------------------------------------------------------
@@ -213,7 +213,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @notice `ethAddress` claims `nodeId`, bound in `boundEpoch`.
     event NodeIdBound(address indexed ethAddress, bytes32 indexed nodeId, uint64 boundEpoch);
     event NodeMultiaddrUpdated(bytes32 indexed nodeId, bytes multiaddrs);
-    // ADR 019 § Terms Acceptance.
+    // ADR 016 § Operator-terms acceptance.
     event TermsAccepted(bytes32 indexed nodeId, bytes32 indexed termsHash, uint256 timestamp);
     event CurrentTermsHashUpdated(bytes32 oldHash, bytes32 newHash);
     event NodeDeregistered(bytes32 indexed nodeId);
@@ -265,7 +265,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @param token_                   TOKEN (or the beta TOKEN); burnable.
     /// @param admin                    Initial `DEFAULT_ADMIN_ROLE` + `GOVERNANCE_ROLE`.
     /// @param k_                       Launch burn share per Mbps per epoch, 18 decimals.
-    /// @param currentTermsHash_        Genesis operator-terms hash (ADR 019 § Terms Acceptance).
+    /// @param currentTermsHash_        Genesis operator-terms hash (ADR 016 § Operator-terms acceptance).
     constructor(IERC20 token_, address admin, uint256 k_, bytes32 currentTermsHash_) {
         if (address(token_) == address(0) || admin == address(0)) revert ZeroAddress();
         if (k_ == 0) revert KStepOutOfBounds(0, 0);
@@ -433,7 +433,7 @@ contract OperatorRegistry is IOperatorRegistry, GovernedAccessControl, Reentranc
     /// @param nodeId    The NodeId the caller claims. Other addresses may
     ///        claim the same NodeId.
     /// @param termsHash Operator-terms hash the caller accepts. Must equal
-    ///        `currentTermsHash` (ADR 019 § Terms Acceptance).
+    ///        `currentTermsHash` (ADR 016 § Operator-terms acceptance).
     function registerNode(bytes32 nodeId, bytes calldata multiaddrs, string calldata regionHint, bytes32 termsHash)
         external
         nonReentrant

@@ -411,7 +411,7 @@ impl LaneState {
     ///
     /// Counting only the signed cumulative would understate a lane by up to one
     /// whole chain, which is what `M` and the redemption floor are sized
-    /// against (ADR 003 §Tracking owed vs. paid).
+    /// against (ADR 003 § Pool solvency and the refundable floor `M`).
     #[must_use]
     pub fn owed(&self) -> U256 {
         self.live_claim().map_or(U256::ZERO, |c| c.value())
@@ -790,9 +790,10 @@ impl LaneState {
                 });
             }
         } else {
-            // The fold binds both axes (ADR 003 §Rollover): a voucher that pays
-            // the whole claim but signs fewer bytes than the frontier proved
-            // would still retire those chunks from the lane's byte claim.
+            // The fold binds both axes (ADR 003 § Chain length and rollover): a
+            // voucher that pays the whole claim but signs fewer bytes than the
+            // frontier proved would still retire those chunks from the lane's
+            // byte claim.
             if let Some(live) = self.live_claim() {
                 if live.value() > signed.voucher.amount {
                     return Err(PoolError::UnderFold {

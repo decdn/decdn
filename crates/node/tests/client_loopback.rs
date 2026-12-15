@@ -6,7 +6,8 @@
 //! lane state advances; the error paths prove a zero-rate response is
 //! rejected on receive (#252), an unknown lane is cleanly refused pre-serve
 //! with `NotFound` (the #327 boundary), and a transient
-//! persist-write failure cleanly ABORTS the stream (ADR 003 §332) — no in-band
+//! persist-write failure cleanly ABORTS the stream (ADR 003 § Off-chain voucher
+//! state persistence) — no in-band
 //! reject reason, just a clean finish — so the client resends the same voucher
 //! on a fresh stream.
 //!
@@ -2915,7 +2916,7 @@ async fn concurrent_same_lane_streams_aggregate_across_the_chunk_boundary() -> a
 /// A SKIP-AHEAD voucher — one whose cumulative `bytes_delivered` assumes
 /// another same-lane stream's bytes are already settled, sent before that
 /// stream is paid — is accepted. The voucher's cumulative bytes come from the
-/// WIRE (ADR 005 §Voucher wire format), self-described and signed by the
+/// WIRE (ADR 005 § Payment lanes and concurrent streams), self-described and signed by the
 /// client, so the node verifies it directly against the lane's pinned signer
 /// instead of reconstructing a per-stream cumulative from the shared lane
 /// counter plus this stream's delivered delta. Such a reconstruction would make
@@ -7972,7 +7973,7 @@ fn denied_hashes(hashes: &[Hash]) -> decdn_cache::DeniedHashes {
     )
 }
 
-/// ADR 011 §Local Denylist / §On Blacklist Event step 2: a denied hash is
+/// ADR 011 § Local Denylist: a denied hash is
 /// refused even though the node still physically holds the bytes.
 ///
 /// Two properties in one test. `CacheEngine::refuses` makes the blob report
@@ -8287,8 +8288,8 @@ async fn regionally_listed_hash_is_refused_as_declined() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// ADR 011 §On Blacklist Event: "In-flight streams for a blacklisted hash are
-/// terminated at the next MB boundary."
+/// ADR 011 § Enforcement: an in-flight stream for a listed hash ends at the
+/// next chunk boundary.
 ///
 /// The open-time gates cannot cover this: a takedown that lands *after* a stream
 /// opens would otherwise let a multi-GB blob run to completion minutes into a

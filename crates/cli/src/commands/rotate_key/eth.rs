@@ -623,7 +623,7 @@ async fn migrate<P: Provider + Clone, S: Signer + Sync>(
     tx: &mut Option<B256>,
 ) -> anyhow::Result<()> {
     let registry_addr = plan.registry;
-    // ADR 019 § Terms Acceptance: the acceptance digest commits to the current
+    // ADR 016 § Operator-terms acceptance: the acceptance digest commits to the current
     // terms hash, so the operator accepts those terms here.
     let terms_hash = registry
         .currentTermsHash()

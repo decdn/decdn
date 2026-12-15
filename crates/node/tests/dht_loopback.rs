@@ -750,8 +750,8 @@ mod error_codes {
 
     /// `BatchStore` whose batch-level `holder` does not equal the
     /// authenticated QUIC `NodeId` → `APP_ERR_MALFORMED_MESSAGE` (0x03),
-    /// stream-close-without-ack. Per ADR 022 §Batch token accounting
-    /// step 2 the receiver rejects the **entire** batch with
+    /// stream-close-without-ack. Per ADR 022 § STORE Flow (Cache Event → DHT
+    /// Publish) the receiver rejects the **entire** batch with
     /// `MALFORMED_MESSAGE` on a holder mismatch (distinct from the
     /// per-hash `Store` path, which acks `accepted: false`): a batch
     /// claiming an identity the connection cannot prove is malformed.
@@ -1260,8 +1260,8 @@ mod store_admission {
     }
 }
 
-// ADR 022 §STORE Flow Batched STORE + §Batch token accounting (#648,
-// ACs 17-18). The handler admits `BatchStore`: a single batch-level
+// ADR 022 § STORE Flow (Cache Event → DHT Publish) and § DHT Rate Limiting
+// (#648). The handler admits `BatchStore`: a single batch-level
 // holder check, then per-hash admission (rate limit + participation filter +
 // record-store insert) matching what `n` separate `Store`s would do,
 // with one `bool` per hash in request order.

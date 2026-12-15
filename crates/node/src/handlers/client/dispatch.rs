@@ -583,8 +583,8 @@ impl ClientHandler {
                 .await;
         }
 
-        // Local-denylist gate (ADR 011 §Local Denylist, §On Blacklist Event
-        // step 2: "reject any new StreamRequest for the hash immediately").
+        // Local-denylist gate (ADR 011 § Local Denylist): refuse any new
+        // `StreamRequest` for a listed hash at once.
         //
         // This sits ABOVE the availability check on purpose. `is_evicted` below
         // is only consulted on the `Ok(false)` arm — it answers "we used to have

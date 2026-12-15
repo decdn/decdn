@@ -154,8 +154,8 @@ fn into_randomised_providers_truncates_to_k_and_shuffles() {
     );
 }
 
-/// ADR 022 § Lookup integrity mandates that the negative-cache filter applies
-/// only to `providers`, never `closer_nodes`. A peer that
+/// ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup) mandates that the
+/// negative-cache filter applies only to `providers`, never `closer_nodes`. A peer that
 /// previously denied holding `target` may still legitimately
 /// route towards it, so dropping it from `closer_nodes` would
 /// silently strand lookups whose only path passes through that
@@ -178,7 +178,8 @@ fn fold_response_negative_cache_does_not_drop_closer_nodes() {
     cache.record_failure(nid(0x10), target);
 
     // Responder 0x20 returns 0x05 + 0x10 in BOTH fields. Per
-    // ADR 022 § Lookup integrity only `providers` is filtered.
+    // ADR 022 § FIND_VALUE Flow (Cache Miss → DHT Lookup) only `providers` is
+    // filtered.
     let resp = decdn_protocol::dht::FindValueResponse {
         hash: target,
         providers: vec![provider(nid(0x05)), provider(nid(0x10))],

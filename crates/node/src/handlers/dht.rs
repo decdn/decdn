@@ -11,11 +11,13 @@
 //!   `providers` leave out a record whose attestation expired or whose
 //!   attesting origin lost its seat in the attested namespace;
 //!   its `closer_nodes` name only participating peers (ADR 022 §Routing Table); per
-//!   ADR 022 §Lookup integrity the requester-side filters (XOR-distance,
+//!   ADR 022 § `FIND_VALUE` Flow (Cache Miss → DHT Lookup) the requester-side
+//!   lookup-integrity filters (XOR-distance,
 //!   participating set, negative-cache, randomisation) stay the
 //!   requester's job and live in the iterative-lookup module
 //!   ([`crate::dht::lookup`]).
-//! - `BatchStore` admission (ADR 022 §Batch token accounting, #648):
+//! - `BatchStore` admission (ADR 022 § STORE Flow (Cache Event → DHT Publish)
+//!   and § DHT Rate Limiting, #648):
 //!   one batch-level `holder == authenticated NodeId` check (mismatch
 //!   closes the stream with `MALFORMED_MESSAGE`), two-stage rate-limit
 //!   accounting (stage 1 charged the inbound frame in `serve`; stage 2
@@ -430,7 +432,7 @@ impl DhtHandler {
     /// Insert or refresh the peer in the routing table if it participates.
     /// Takes an [`AuthenticatedNodeId`] — only the QUIC-bound identity may seed the
     /// table, never a wire-provided `requester`/`holder` (the
-    /// routing-table-poisoning guard, ADR 022 §Lookup integrity). Silently
+    /// routing-table-poisoning guard, ADR 022 § Routing Table). Silently
     /// ignores the node's own id (the table itself enforces that, but
     /// skipping the lock-acquire is cheap).
     fn note_peer_seen(&self, peer: AuthenticatedNodeId) {
@@ -478,8 +480,8 @@ impl DhtHandler {
 
         // Most variants produce a response frame. `BatchStore` may
         // instead reject the whole batch with a stream-close-without-ack
-        // (holder mismatch → `MALFORMED_MESSAGE`, ADR 022 §Batch token
-        // accounting step 2) — `dispatch` signals that with `Err(code)`.
+        // (holder mismatch → `MALFORMED_MESSAGE`, ADR 022 § STORE Flow (Cache
+        // Event → DHT Publish)) — `dispatch` signals that with `Err(code)`.
         // That is a *deliberate* protocol rejection already counted by its
         // specific counter (`dht_store_rejected_holder_mismatch`), so we
         // close the stream and return `Ok(Refused)`: returning `Err` would make
@@ -523,8 +525,8 @@ impl DhtHandler {
     /// Returns `Err(app_code)` when the variant must be answered with a
     /// stream-close-without-ack rather than a response frame — the only
     /// such case today is a `BatchStore` whose batch-level `holder` does
-    /// not match the authenticated `NodeId` (ADR 022 §Batch token
-    /// accounting step 2: reject the whole batch with `MALFORMED_MESSAGE`).
+    /// not match the authenticated `NodeId` (ADR 022 § STORE Flow (Cache Event
+    /// → DHT Publish): reject the whole batch with `MALFORMED_MESSAGE`).
     //
     // `msg` is moved-in so the `BatchStore` arm can take ownership of
     // `BatchStoreRequest::hashes` without re-allocating. The `Copy`
@@ -552,8 +554,8 @@ impl DhtHandler {
         })
     }
 
-    /// `BatchStore` admission (ADR 022 §STORE Flow Batched STORE + §Batch
-    /// token accounting, #648). A single batch-level decision followed by
+    /// `BatchStore` admission (ADR 022 § STORE Flow (Cache Event → DHT Publish)
+    /// and § DHT Rate Limiting, #648). A single batch-level decision followed by
     /// per-hash admission identical to `n` separate `Store`s:
     ///
     /// 1. **Holder check (once).** `holder == authenticated NodeId`. On
@@ -561,7 +563,8 @@ impl DhtHandler {
     ///    (`Err(0x03)`) — a stream-close-without-ack — because a batch
     ///    claiming an identity the connection can't prove is malformed
     ///    (this is stricter than the per-hash `Store` path, which acks
-    ///    `accepted: false`; see ADR 022 §Batch token accounting step 2).
+    ///    `accepted: false`; see ADR 022 § STORE Flow (Cache Event → DHT
+    ///    Publish)).
     /// 2. **Stage-2 rate limit.** Stage 1 already charged the inbound
     ///    frame in [`Self::serve`]; here we charge up to `n - 1` more
     ///    tokens via [`DhtRateLimiter::admit_batch_extra`]. The first
@@ -857,8 +860,8 @@ impl DhtHandler {
 
     /// `FindValue` flow (ADR 022 §FIND\_VALUE Flow, responder side):
     /// the responder returns its known holders for `hash` plus the
-    /// K-closest participating peers from the routing table. Per ADR 022 §Lookup
-    /// integrity, requester-side filtering (XOR-distance check, active-
+    /// K-closest participating peers from the routing table. Per the
+    /// lookup-integrity rules in the same section, requester-side filtering (XOR-distance check, active-
     /// participation filter, negative-cache consultation, randomisation)
     /// stays the requester's job: this node filters only its own
     /// `closer_nodes` against its participating set, and does not filter `providers`.

@@ -109,7 +109,8 @@ pub struct ClientFetchArgs {
     /// Engages only when it strictly helps (see `--proxy-warming-rtt-threshold-ms`
     /// / `--proxy-warming-margin-ms`); otherwise routes direct.
     ///
-    /// **Defaults on (ADR 037 § Fallback).** A chosen proxy that declines or
+    /// **Defaults on (ADR 037 § Client selection policy: latency-driven proxy
+    /// preference).** A chosen proxy that declines or
     /// stalls is not a regression: it cools, and the fetch carries on from the
     /// other candidates and the direct holder over the SAME shared pool (each
     /// provider is its own lane, so no new on-chain deposit is escrowed),

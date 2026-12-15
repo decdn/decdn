@@ -91,8 +91,8 @@ use crate::metrics::Metrics;
 use decdn_common::redact::sanitize_err_chain;
 use decdn_incentive::operator_registry::OperatorRegistry;
 
-/// Page size for the paginated `getRegisteredNodes` read. Matches ADR 019 § Step
-/// 3.3's worked-example limit.
+/// Page size for the paginated `getRegisteredNodes` read. Matches the `limit=100`
+/// read in ADR 019 § Step 3.2 — Build initial node view from on-chain registry.
 const PAGE_SIZE: u64 = 100;
 
 /// How often the registry snapshot is re-read. Five minutes keeps a deposit,

@@ -511,7 +511,7 @@ struct Inner {
     /// `arc-swap` 1.9.2 does not give a `dyn` trait object.
     admission: ArcSwap<Arc<dyn crate::policy::AdmissionPolicy>>,
     /// Generic `hash -> Segment` membership the engine tracks with no meaning
-    /// attached (ADR 040 §1). Admission stores the label it chose; the eviction
+    /// attached (ADR 040 § Signals in, decisions at the sweep). Admission stores the label it chose; the eviction
     /// policy reads and moves it at the sweep. Pure in-memory metadata — the
     /// blob's normal commit tag still provides GC protection, so no tag I/O is
     /// tied to it. Only non-default (`Probation`) entries are stored; an absent
@@ -4098,8 +4098,8 @@ impl CacheEngine {
         self.admission_segment(ctx)
     }
 
-    /// Set `hash`'s generic segment membership (ADR 040 §1). Pure in-memory
-    /// metadata — the blob's commit tag still protects it from GC, so this does
+    /// Set `hash`'s generic segment membership (ADR 040 § Signals in, decisions
+    /// at the sweep). Pure in-memory metadata — the blob's commit tag still protects it from GC, so this does
     /// no tag I/O. [`crate::policy::Segment::Main`] is the absent default, so
     /// setting `Main` removes any entry; under `AlwaysAdmit` (always `Main`)
     /// this is a no-op and the map stays empty.
@@ -5353,8 +5353,9 @@ impl CacheEngine {
     }
 
     /// Emit the hit signal for `hash`: bump its LRU recency AND forward one
-    /// sighting to the shared frequency estimator (ADR 040 §Hit signal). This is
-    /// the one hit sighting a served request produces.
+    /// sighting to the shared frequency estimator (ADR 040 § The hit signal and
+    /// its shared estimator). This is the one hit sighting a served request
+    /// produces.
     ///
     /// Every client-facing serve chokepoint calls this exactly once per served
     /// request — the `node` crate's `deliver` / `serve_leg` on the paid serve

@@ -261,8 +261,8 @@ impl ClientHandler {
         paid: &mut u64,
     ) -> anyhow::Result<ServeEnd> {
         // The client-facing `cdn/client/v1` payload is ALWAYS the bao interleaved
-        // verified-stream encoding — there is no raw-byte path (ADR 038 §Serve
-        // side, AC#4). `export_bao_range_stream` reads the persisted outboard and
+        // verified-stream encoding — there is no raw-byte path
+        // (ADR 038 § Serve side). `export_bao_range_stream` reads the persisted outboard and
         // emits proof+data for the chunk-group-aligned span covering the request; it
         // works on a complete blob AND on the *partial* blob an origin-tier range
         // pull imported, and never re-hashes held content. A whole-blob request

@@ -628,8 +628,8 @@ async fn run_e2e() -> anyhow::Result<()> {
         .await?;
 
     // `termsHash` is read from the deployed contract so registration matches
-    // whatever genesis terms the deploy script committed (ADR 019 § Terms
-    // Acceptance).
+    // whatever genesis terms the deploy script committed
+    // (ADR 016 § Operator-terms acceptance).
     let terms_hash = registry.currentTermsHash().call().await?;
     let bind_domain = operator_registry_domain(CHAIN_ID, operator_registry);
 
@@ -1594,7 +1594,7 @@ async fn run_deploy_script(
                 "FEE_RECIPIENT",
                 "0x000000000000000000000000000000000000fee0",
             )
-            // ADR 019 § Terms Acceptance — DeployProtocol.s.sol requires a
+            // ADR 016 § Operator-terms acceptance: DeployProtocol.s.sol requires a
             // non-zero genesis terms hash (OperatorRegistry rejects the zero
             // sentinel). The registration path reads it back from the contract.
             .env(
